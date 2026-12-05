@@ -107,7 +107,7 @@ CHOICES: tuple[tuple[str, str], ...] = (
     ("n", "deny"),
     ("y", "allow"),
     ("esc", "stop"),
-    ("A", "allow all"),
+    ("A", "auto-approve"),
 )
 
 #: The hazard clause, in words rather than the parser's own bracket token.
@@ -324,7 +324,7 @@ class ApprovalBlock(TranscriptBlock):
     BINDINGS = [
         ("y", "answer('y')", "Allow"),
         ("n", "answer('n')", "Deny"),
-        ("A", "answer('a')", "Allow all"),
+        ("A", "answer('a')", "Allow + auto-approve"),
     ]
 
     #: The answer keys, excluded from the typing passthrough below. Spelled out
@@ -956,11 +956,26 @@ ALLOW_ASK_CONSEQUENCE = "run this call and ask again next time"
 #: The same consequence once the gate is auto: telling the reader to expect a
 #: prompt that will not come is the stale-copy defect this pair removes.
 ALLOW_AUTO_CONSEQUENCE = "run this call; later calls are auto"
+#: The Allow consequence on a PERSON-ONLY card, which no auto mode may answer.
+#: "ask again next time" is the wrong promise there, and the card carries no mode
+#: line at all (its policy chrome is off), so nothing else would say why only
+#: Allow/Deny are offered. Shorter than ALLOW_ASK_CONSEQUENCE, so no authored row
+#: width moves.
+PERSON_ONLY_CONSEQUENCE = "only you can approve this"
 
 APPROVAL_CHOICES: tuple[tuple[str, str, str], ...] = (
     ("Allow", "y", ALLOW_ASK_CONSEQUENCE),
     ("Deny", "n", "refuse this call; the turn continues"),
-    ("Allow all", "A", "stop asking for this session"),
+    # "Auto-approve", not "Allow all" (operator request, 2026-11-24): the row
+    # changes the SESSION's approval mode, and "allow all" read as "allow all
+    # of this batch". The consequence names the scope and the limit, because
+    # a user deciding to stop being asked needs to know what still protects
+    # them — guardrail refusals and the dangerous-delete review are enforced
+    # below this gate and auto does not disarm them. `/approvals ask` (or a
+    # click on the band's `!`) takes it back.
+    # "Allow + auto-approve" (design D4): the row ALSO allows this call, and
+    # a label naming only the mode hid that it answers the request too.
+    ("Allow + auto-approve", "A", "this session; guardrails still apply"),
 )
 
 #: Answer key -> the label the picker hands back, so the two ways of answering
@@ -980,6 +995,14 @@ APPROVAL_KEY_BY_LABEL: dict[str, str] = {label: key for label, key, _ in APPROVA
 #: did not fire: "allow all" answered the one call and the very next tool asked
 #: again, which is the opposite of what the row promises.
 ALLOW_ALL_KEY = "A"
+
+#: The limit of auto, worded once for every surface (design D6; the relay card's
+#: ``relay.approvals.card.guardrails_still_apply`` says the same sentence).
+#: Auto skips THIS prompt only; guardrail refusals and the dangerous-delete
+#: review are enforced below the gate and still run.
+GUARDRAIL_NOTE = "Guardrail refusals and dangerous-delete review still apply."
+#: The width-forced form D6 permits; same claim, fewer cells.
+GUARDRAIL_NOTE_SHORT = "Guardrails still apply."
 ALLOW_ALL_ANSWER = "a"
 
 
@@ -1194,8 +1217,39 @@ class ApprovalPrompt(AskPickerScreen):
         if reveal:
             return lines
         cap = self._question_bound(width, len(lines))
+        #: Read by ``_row_label`` (D2). A flag set here, not a re-measure there,
+        #: because the label is read while the layout that decides the cut is
+        #: still being computed.
+        self._post_cut = len(lines) > cap
         if len(lines) <= cap:
             return lines
+        if getattr(self, "_community_post", False) and cap > self._post_header_rows(width):
+            # The cut row names what is hidden and the key that shows it: a
+            # post card's tail is the post itself, which ``y`` will not approve
+            # unread (R1-5; ``_post_unread``). Only once the whole header is
+            # drawn: at 80x24 the dock affords exactly the header (title,
+            # audience, "shown as your own post"), and those rows outrank the
+            # hint — ``y`` opens the whole post either way. Raising the bound
+            # instead was measured windowing Deny off the card.
+            from local_operator.i18n.keys import tui_community as community_copy
+
+            kept = lines[: max(0, cap - 1)]
+            more = len(lines) - len(kept)
+            hint = tr("tui.community")(community_copy.post_card_more(count=more))
+            return [*kept, truncate_cells(hint, max(1, width))]
+        if getattr(self, "_community_post", False):
+            # Header-only card (80x24): no row to spare for the hint above, so
+            # the cut row's own ellipsis names the hidden post and its key
+            # (design review D2). A bare "…" made a one-line post and a
+            # 66-line one look identical, and Allow look like approving text
+            # already seen.
+            from local_operator.i18n.keys import tui_community as community_copy
+
+            cue = tr("tui.community")(community_copy.post_card_cut())
+            room = max(1, width - cell_len(cue) - 1)
+            tail = truncate_cells(lines[max(0, cap - 1)], room)
+            tail = tail[:-1].rstrip() if tail.endswith("…") else tail
+            return [*lines[: max(0, cap - 1)], truncate_cells(f"{tail} {cue}", max(1, width))]
         tail = truncate_cells(lines[max(0, cap - 1)], max(1, width - 2))
         tail = tail[:-1].rstrip() if tail.endswith("…") else tail
         return [*lines[: max(0, cap - 1)], f"{tail} …"]
@@ -1230,6 +1284,7 @@ class ApprovalPrompt(AskPickerScreen):
         policy: ApprovalPolicy | None = None,
         on_set_session_auto: Callable[[], ApprovalSettingOutcome | None] | None = None,
         on_set_global_auto: Callable[[], ApprovalSettingOutcome | None] | None = None,
+        on_set_session_ask: Callable[[], ApprovalSettingOutcome | None] | None = None,
         person_only: bool = False,
         notice: str = "",
     ) -> None:
@@ -1237,6 +1292,14 @@ class ApprovalPrompt(AskPickerScreen):
 
         #: Drives the profile-diff question LAYOUT only (``_question_lines``).
         self._profile_save = never_auto_approved(tool_name)
+        from local_operator.harness.approval import COMMUNITY_POST_GATE
+
+        #: A chief of staff's community post (R1-5, RFC T6: never approve text
+        #: you have not read in full). When the card cuts the post, ``y``
+        #: opens the whole post (``community_post_view``) instead of approving,
+        #: until the reader has scrolled it to the end once.
+        self._community_post = tool_name == COMMUNITY_POST_GATE
+        self._post_read = False
         #: Drives the answer and setting refusals and the chrome (S-59): a
         #: profile save, or any card the host raised in a Team-Bridge-latched
         #: session. ``A``, ``S`` and ``G`` are inert on such a card and only
@@ -1291,6 +1354,7 @@ class ApprovalPrompt(AskPickerScreen):
         self._policy = policy or ApprovalPolicy()
         self._on_set_session_auto = on_set_session_auto
         self._on_set_global_auto = on_set_global_auto
+        self._on_set_session_ask = on_set_session_ask
         #: Painted spans, in BODY-LINE coordinates: ``(row, start, end, scope)``
         #: for the callout, and ``(row, start, end, answer_index)`` for the
         #: compact rail. Both are re-recorded on every paint from the same plan
@@ -1374,6 +1438,7 @@ class ApprovalPrompt(AskPickerScreen):
         self._ANSWER_KEYS = frozenset({"y", "n"})
         self._on_set_session_auto = None
         self._on_set_global_auto = None
+        self._on_set_session_ask = None
         self._latched_notice = clean
         self._latched_take = 0
         self._latched_rows_cache = None
@@ -1435,7 +1500,10 @@ class ApprovalPrompt(AskPickerScreen):
         """
         if self._person_only or self._answer is not None or self._policy.saving:
             return
-        callback = self._on_set_session_auto if scope == "session" else self._on_set_global_auto
+        if scope == "session" and self._session_is_auto():
+            callback = self._on_set_session_ask
+        else:
+            callback = self._on_set_session_auto if scope == "session" else self._on_set_global_auto
         if callback is None:
             return
         self._policy = replace(self._policy, saving=scope, status="", detail="")
@@ -1733,28 +1801,37 @@ class ApprovalPrompt(AskPickerScreen):
         else: a click on the separator or the gap must not activate a
         destination (the spec's "no overlapping padding" rule).
         """
+        # WHILE THE SESSION IS AUTO, [S] IS THE WAY BACK (review R1-M2): a
+        # card parked before an `S` press outlives the switch, and offering
+        # "auto this session" again would be a no-op where the reader needs
+        # the reverse. One vocabulary at every width (R1-N3): "Auto-approve"
+        # shortens to "Auto", never to a different word.
+        back = self._session_is_auto()
         if width >= self._HANDLES_FULL_MIN:
             parts = [
-                ("Set auto for this session [S]", "handle"),
+                (
+                    "Always ask this session [S]" if back else "Auto-approve this session [S]",
+                    "handle",
+                ),
                 ("  ·  ", "state"),
-                ("Set auto for all sessions [G]", "handle"),
+                ("Auto-approve all sessions [G]", "handle"),
             ]
         elif width >= self._HANDLES_MEDIUM_MIN:
             parts = [
-                ("[S] Auto for this session", "handle"),
+                ("[S] Always ask" if back else "[S] Auto-approve session", "handle"),
                 (" · ", "state"),
-                ("[G] Auto for all sessions", "handle"),
+                ("[G] Auto-approve all", "handle"),
             ]
         elif width >= self._HANDLES_SHORT_MIN:
             parts = [
-                ("[S] Session auto", "handle"),
+                ("[S] Always ask" if back else "[S] Auto session", "handle"),
                 (" · ", "state"),
-                ("[G] All-session auto", "handle"),
+                ("[G] Auto all", "handle"),
             ]
         else:
             parts = [
-                ("auto ", "state"),
-                ("S:session", "handle"),
+                ("" if back else "auto ", "state"),
+                ("S:ask" if back else "S:session", "handle"),
                 (" ", "state"),
                 ("G:all", "handle"),
             ]
@@ -1765,10 +1842,29 @@ class ApprovalPrompt(AskPickerScreen):
                 # `[S]`/`S:session` are the SESSION forms; "sessions" also
                 # contains "session", so a substring test on the bare word
                 # mislabels the global destination.
-                scope = "session" if ("[S]" in text or text == "S:session") else "global"
+                scope = "session" if ("[S]" in text or text in ("S:session", "S:ask")) else "global"
                 spans.append((spent, spent + cell_len(text), scope))
             spent += cell_len(text)
         return parts, spans
+
+    def _session_is_auto(self) -> bool:
+        """Is THIS session's gate auto by its own choice (so `S` means "ask")?"""
+        return self._policy.mode == "auto" and self._policy.provenance == "session"
+
+    def _state_row(self, state: str, width: int) -> Text:
+        """The mode line, carrying the limit of auto whenever it fits (design D2).
+
+        The note used to live only in the `A` row's description, and the card's
+        allocator drops descriptions first at short heights (100x30), so the
+        one sentence that says what still protects an auto session vanished
+        exactly where the card is tight. The mode line is never dropped, so the
+        note rides it: the full wording (D6, shared with the relay card) when
+        it fits, a shortened form otherwise, nothing only below that.
+        """
+        for note in (GUARDRAIL_NOTE, GUARDRAIL_NOTE_SHORT):
+            if cell_len(state) + 1 + cell_len(note) <= width:
+                return self._styled(((state, "state"), (" " + note, "state")))
+        return self._styled(((state, "state"),))
 
     def _styled(self, parts: tuple[tuple[str, str], ...], *, overflow: bool = True) -> Text:
         """One row from ``(text, kind)`` parts; ``kind`` is state or handle."""
@@ -1877,7 +1973,7 @@ class ApprovalPrompt(AskPickerScreen):
         if two_row:
             parts, spans = self._handles(width)
             return (
-                [self._styled(((state, "state"),)), self._styled(tuple(parts))],
+                [self._state_row(state, width), self._styled(tuple(parts))],
                 [(1, start, end, scope) for start, end, scope in spans],
             )
         # The combined row uses the COMPACT state in every form: it is the only
@@ -1887,7 +1983,7 @@ class ApprovalPrompt(AskPickerScreen):
         if width >= self._COMBINED_FULL_MIN:
             parts = [
                 (f"{prefix} · auto: ", "state"),
-                ("[S]session", "handle"),
+                ("[S]ask" if self._session_is_auto() else "[S]session", "handle"),
                 (" ", "state"),
                 ("[G]all sessions", "handle"),
             ]
@@ -1902,7 +1998,7 @@ class ApprovalPrompt(AskPickerScreen):
         spent = 0
         for text, kind in parts:
             if kind == "handle":
-                scope = "session" if ("[S]" in text or text == "S:session") else "global"
+                scope = "session" if ("[S]" in text or text in ("S:session", "S:ask")) else "global"
                 spans.append((spent, spent + cell_len(text), scope))
             spent += cell_len(text)
         if spent > width:
@@ -1911,7 +2007,7 @@ class ApprovalPrompt(AskPickerScreen):
             # keep one row.
             handle_parts, handle_spans = self._handles(width)
             return (
-                [self._styled(((state, "state"),)), self._styled(tuple(handle_parts))],
+                [self._state_row(state, width), self._styled(tuple(handle_parts))],
                 [(1, start, end, scope) for start, end, scope in handle_spans],
             )
         return [self._styled(tuple(parts))], [(0, start, end, scope) for start, end, scope in spans]
@@ -1922,11 +2018,14 @@ class ApprovalPrompt(AskPickerScreen):
         A parked card can outlive the mode it was raised under: pressing `S`/`G`
         makes the NEXT gate auto while this one still asks, and leaving "ask
         again next time" under Allow states the opposite of the saved policy the
-        callout above just announced (UX/design round 1, U3/D3). Only the Allow
-        row changes; its replacement is shorter at every authored width, so no
-        row moves and no budget changes.
+        callout above just announced (UX/design round 1, U3/D3). A person-only
+        card inverts it: no auto answers it, ever, so the Allow row says so
+        instead. Only the Allow row changes; its replacement is shorter at every
+        authored width, so no row moves and no budget changes.
         """
         text = super()._row_description(index)
+        if self._person_only and text == ALLOW_ASK_CONSEQUENCE:
+            return PERSON_ONLY_CONSEQUENCE
         if not self._person_only and self._policy.mode == "auto" and text == ALLOW_ASK_CONSEQUENCE:
             return ALLOW_AUTO_CONSEQUENCE
         return text
@@ -2250,10 +2349,69 @@ class ApprovalPrompt(AskPickerScreen):
         """
         if self._person_only and key not in {"y", "n"}:
             return
+        if key == "y" and self._post_unread():
+            # Every Allow route (letter, enter on the row, click, composer
+            # routing) lands here, so this is the one place the read-in-full
+            # rule needs to live. Deny stays one key.
+            self._open_post_view()
+            return
         if key == ALLOW_ALL_KEY:
             self.resolve(True, answer=ALLOW_ALL_ANSWER)
             return
         self.resolve(key == "y", answer=key)
+
+    def _row_label(self, index: int) -> str:
+        """Allow says what ``y`` does on a post card that hides the post (D2).
+
+        ``y`` opens the whole post first (``_post_unread``); a label still
+        reading "Allow" promised an approval the key does not give.
+        """
+        label = super()._row_label(index)
+        if (
+            label == "Allow"
+            and getattr(self, "_community_post", False)
+            and getattr(self, "_post_cut", False)
+            and not self._post_read
+        ):
+            from local_operator.i18n.keys import tui_community as community_copy
+
+            return tr("tui.community")(community_copy.post_allow_unread())
+        return label
+
+    def _post_header_rows(self, width: int) -> int:
+        """Rows the post card's header (everything above the ``┊`` text) wraps to."""
+        from local_operator.tui.widgets.community_post_view import split_card
+        from local_operator.tui.widgets.transcript import wrap_cells
+
+        header, _body = split_card(self.question.question)
+        return sum(len(wrap_cells(line, width) or [""]) for line in header)
+
+    def _post_unread(self) -> bool:
+        """Whether this is a post card whose text the reader has not yet seen whole.
+
+        "Seen whole" is either the card drawing every question row right now,
+        or the full-post screen having been scrolled to its end once.
+        """
+        if not getattr(self, "_community_post", False) or self._post_read:
+            return False
+        plan = self._layout()
+        return len(plan.question) < len(self._question_lines(plan.width, reveal=True))
+
+    def _open_post_view(self) -> None:
+        """Push the whole post (pinned header, scrolling text); note when it was read."""
+        from local_operator.tui.widgets.community_post_view import CommunityPostScreen
+
+        if self._answer is not None or not self.is_mounted:
+            return
+
+        def closed(read: bool | None) -> None:
+            if read:
+                self._post_read = True
+            if self.is_mounted:
+                self._repaint()
+                self.focus()
+
+        self.app.push_screen(CommunityPostScreen(self.question.question), closed)
 
     def _answered(self, answers: dict[str, list[str]] | None) -> None:
         """Bridge the picker's label answer onto the gate's boolean.
@@ -2290,6 +2448,13 @@ class ApprovalPrompt(AskPickerScreen):
         """
         character = event.character
         if character is None:
+            return
+        if character == "v" and getattr(self, "_community_post", False) and self._answer is None:
+            # ``v``: read the whole post (R1-5). Consumed so it never reaches
+            # the composer; not an answer.
+            event.stop()
+            event.prevent_default()
+            self._open_post_view()
             return
         if character in LATCHED_INERT_KEYS and self._latched_notice and self._answer is None:
             # A withdrawn key on a latched card: consumed (it must not reach

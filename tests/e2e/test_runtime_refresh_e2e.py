@@ -29,19 +29,21 @@ import asyncio
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import time
 import uuid
 from pathlib import Path
+from threading import Event
 from typing import Any
 
 import pytest
 
 import local_operator
 from local_operator.session.errors import RuntimeRetiring
-from local_operator.session.runtime import registry
+from local_operator.session.runtime import journal, registry
 from local_operator.session.runtime.inbox import (
     SPOOL_RECEIPT_PROMPT,
     SPOOL_RECEIPT_WAKE,
@@ -67,6 +69,7 @@ FORBIDDEN = ("/stop", "interrupted", "stopped")
 
 OLD_MARKER = "46a4e9b1234567890abcdef v0.49.8\n"
 NEW_MARKER = "f4a70b991234567890abcdef v0.49.9\n"
+LATEST_MARKER = "a78b4d991234567890abcdef v0.49.10\n"
 
 
 def _seed(config_dir: Path, session_id: str) -> None:
@@ -182,7 +185,11 @@ def _descendant_commands(root_pid: int) -> list[tuple[int, str, bool]]:
     empty headers parses the same on macOS and the Linux runner.
     """
     table = subprocess.run(
-        ["ps", "-A", "-o", "pid=,ppid=,args="], capture_output=True, text=True, timeout=30
+        ["ps", "-A", "-o", "pid=,ppid=,args="],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
     ).stdout
     children: dict[int, list[int]] = {}
     commands: dict[int, str] = {}
@@ -209,11 +216,13 @@ def _parked_sleep_pids(root_pid: int, seconds: int) -> list[int]:
     and a wrapper's argv repeats the command line; the leaf is the one that is
     actually sleeping, and the one safe to signal.
     """
-    wanted = f"sleep {seconds}"
     return [
         pid
         for pid, args, leaf in _descendant_commands(root_pid)
-        if leaf and args.strip().split("/")[-1].endswith(wanted)
+        if leaf
+        and len(argv := args.split()) == 2
+        and Path(argv[0]).name == "sleep"
+        and argv[1] == str(seconds)
     ]
 
 
@@ -235,13 +244,55 @@ def _release_parked_sleep(root_pid: int, seconds: int) -> int:
     return signalled
 
 
+# Give the runtime a chance to reap the tool before reaping the runtime itself.
+BUSY_REAP_TIMEOUT_S = 10
+
+
+def _parked_bash_pgid(child: subprocess.Popen[bytes]) -> int | None:
+    """Prove that the mock sleep belongs to a detached tool of OUR runtime."""
+    if not _alive(child):
+        return None
+    parked = _parked_sleep_pids(child.pid, ARMED_HOLD_S)
+    if len(parked) != 1:
+        return None
+    try:
+        pgid = os.getpgid(parked[0])
+        sid = os.getsid(parked[0])
+    except ProcessLookupError:
+        return None
+    # A descendant cannot join a different session's group. The tool creates
+    # its own session, whose leader PID is also the group ID; neither the
+    # runtime's own group nor an ambiguous process-table match is usable.
+    if pgid == sid and pgid > 1 and pgid not in (child.pid, os.getpgrp()) and _alive(child):
+        return pgid
+    return None
+
+
+def _reap_parked_bash(child: subprocess.Popen[bytes], recorded_pgid: int | None) -> None:
+    # Do not signal a cached PGID after its process might have exited/reused it.
+    # Look under the live test-owned runtime again; this also covers a failure
+    # before the normal path got as far as recording the tool group.
+    pgid = _parked_bash_pgid(child)
+    if pgid is None or (recorded_pgid is not None and recorded_pgid != pgid):
+        return
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+        deadline = time.monotonic() + BUSY_REAP_TIMEOUT_S
+        while time.monotonic() < deadline:
+            os.killpg(pgid, 0)
+            time.sleep(0.05)
+    except ProcessLookupError:
+        return
+    raise AssertionError(f"test-owned Bash group {pgid} was not reaped by runtime {child.pid}")
+
+
 async def _never_take_over() -> Any:
     raise AssertionError("a viewer never takes over a session")
 
 
-def _flip(prefix: Path) -> None:
-    """What ``lop-update`` does last: rewrite the marker to the new build."""
-    (prefix / ".lop-source").write_text(NEW_MARKER, encoding="utf-8")
+def _flip(prefix: Path, marker: str = NEW_MARKER) -> None:
+    """What ``lop-update`` does last: expose the new build's marker."""
+    (prefix / ".lop-source").write_text(marker, encoding="utf-8")
 
 
 def _stale_child_env(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -813,20 +864,18 @@ async def test_a_watched_idle_runtime_refreshes_and_the_viewer_rebinds_silently(
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups and ps")
 async def test_a_busy_runtime_waits_and_refreshes_when_its_turn_ends(
     headless_tui_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Design test 14: never mid-turn.
+    """A live turn outlasts two flips; its viewer rebinds only to the latest build.
 
-    The mock provider's ``[bash:N]`` marker calls the REAL ``bash`` tool
-    with ``sleep N`` — a runtime that is genuinely busy (a tool slot held, the
-    turn lock taken) for a known duration, on a config that auto-approves so
-    the gate never parks it. The refresh must not fire while that sleeps;
-    once the turn ends the old pid retires and a successor is engaged — with
-    none of :data:`FORBIDDEN` on screen at any point, and the turn's reply
-    persisted (the update did not cost the work).
+    Wait for the old runtime to acknowledge the intermediate build before the
+    second flip. Otherwise the two writes might collapse into a single observed
+    update and never exercise a departure already planned for a superseded build.
     """
     from local_operator.session.attached import AttachedSession
+    from local_operator.session.runtime import launch
 
     _stale_child_env(monkeypatch)
     config = headless_tui_env
@@ -845,10 +894,33 @@ async def test_a_busy_runtime_waits_and_refreshes_when_its_turn_ends(
     monkeypatch.setenv("LOP_SESSION_GRACE_S", "120")
 
     child = _spawn(config, prefix, session_id)
+    spawned = [child.pid]
+    closing = Event()
+    real_spawn = launch._spawn_runtime
+
+    def kill_group(pid: int) -> None:
+        try:
+            os.killpg(pid, 9)
+        except ProcessLookupError:
+            pass
+
+    def track_spawn(sid: str, *args: Any, **kwargs: Any) -> subprocess.Popen[bytes]:
+        candidate = real_spawn(sid, *args, **kwargs)
+        if sid == session_id and kwargs.get("config_dir") == config:
+            # A failed assertion can close the viewer before the already-forked
+            # successor publishes a registry record; a scan alone would miss it.
+            spawned.append(candidate.pid)
+            if closing.is_set():
+                kill_group(candidate.pid)
+        return candidate
+
+    monkeypatch.setattr(launch, "_spawn_runtime", track_spawn)
     viewer = None
+    parked_pgid = None
     try:
         record = await _wait_for_record(config, session_id)
         old_pid = int(record.pid)
+        assert old_pid == child.pid and record.source_ref == OLD_MARKER.split()[0]
         viewer = await AttachedSession.connect(
             record, session_id, config_dir=config, takeover_factory=_never_take_over
         )
@@ -862,36 +934,58 @@ async def test_a_busy_runtime_waits_and_refreshes_when_its_turn_ends(
                 await wait_for_adoption(app, pilot)
                 app._loaded_build = BuildStamp(version=record.version, source_ref=record.source_ref)
                 await pilot.pause()
-                # A turn that holds the bash tool for ~6 s: BUSY by every
-                # measure (turn lock, streaming, a running tool).
-                await viewer.prompt("please [bash:6]")
+                await viewer.prompt(f"please [bash:{ARMED_HOLD_S}]")
                 deadline = time.monotonic() + 30
                 while time.monotonic() < deadline:
-                    state = getattr(viewer, "frontend_state", None)
-                    if state is not None and getattr(state, "streaming", False):
+                    parked = _parked_sleep_pids(old_pid, ARMED_HOLD_S)
+                    if parked:
                         break
-                    await pilot.pause()
                     await asyncio.sleep(0.05)
                 else:
-                    raise AssertionError("the runtime never started the turn")
+                    raise AssertionError("the turn never reached its bash tool")
+                parked_pgid = _parked_bash_pgid(child)
+                assert parked_pgid is not None, "the parked tool must own a detached process group"
 
                 _flip(prefix)
-                # Long enough for settle + stagger + several checks to have
-                # passed had the runtime wrongly considered itself idle, and
-                # short enough that the sleep is still running.
-                held_until = time.monotonic() + 3.0
-                while time.monotonic() < held_until:
-                    assert _alive(child), "a BUSY runtime retired mid-turn"
-                    await pilot.pause()
-                    await asyncio.sleep(0.1)
+                middle_ref = NEW_MARKER.split()[0][:7]
+                deadline = time.monotonic() + 30
+                while time.monotonic() < deadline:
+                    assert _alive(child), "the runtime retired before finishing the turn"
+                    if any(
+                        middle_ref in line and "no new work will be admitted" in line
+                        for line in _lines_for_pid(old_pid)
+                    ):
+                        break
+                    await asyncio.sleep(0.05)
+                else:
+                    raise AssertionError("the original runtime never acknowledged the first flip")
 
-                # The sleep ends, the turn completes; the runtime is now idle
-                # AND stale, and must retire on its own.
+                _flip(prefix, LATEST_MARKER)
+                assert _alive(child), "the runtime retired on the second flip"
+                assert _parked_sleep_pids(old_pid, ARMED_HOLD_S) == parked
+                assert viewer.runtime_pid == old_pid
+                assert viewer.frontend_state.streaming
+                assert _completion_attention(config, session_id) == []
+                assert _release_parked_sleep(old_pid, ARMED_HOLD_S) == len(parked)
+
+                # The tool finishes on our release, not on a timing guess. The
+                # runtime must now retire itself, without a stop or cancellation.
                 deadline = time.monotonic() + 30
                 while time.monotonic() < deadline and _alive(child):
                     await pilot.pause()
                     await asyncio.sleep(0.05)
                 assert not _alive(child), "the runtime never retired after its turn ended"
+                assert child.returncode == 0, f"the old runtime exited {child.returncode}"
+                outcomes = _completion_attention(config, session_id)
+                assert [row.get("kind") for row in outcomes] == ["complete"], outcomes
+                exit_record = journal.read_exit_record(config / "sessions" / session_id)
+                assert exit_record is not None and exit_record.pid == old_pid
+                assert not exit_record.requested, exit_record
+                # The reason names the original retirement decision; the exit
+                # detail re-reads the destination after the turn is done.
+                latest_ref = LATEST_MARKER.split()[0]
+                assert latest_ref[:7] in exit_record.detail, exit_record
+                assert middle_ref not in exit_record.detail, exit_record
 
                 deadline = time.monotonic() + 30
                 new_record = None
@@ -901,12 +995,18 @@ async def test_a_busy_runtime_waits_and_refreshes_when_its_turn_ends(
                         new_record is not None
                         and int(new_record.pid) != old_pid
                         and not viewer.is_cold
+                        and viewer.runtime_pid == int(new_record.pid)
                     ):
                         break
                     await pilot.pause()
                     await asyncio.sleep(0.05)
-                assert new_record is not None and int(new_record.pid) != old_pid
-                assert not viewer.is_cold
+                else:
+                    raise AssertionError("the viewer never bound to the successor runtime")
+                assert new_record is not None and int(new_record.pid) in spawned
+                assert (
+                    new_record.source_ref == latest_ref
+                ), "the viewer rebound to a superseded build"
+                print(f"ACTUAL refresh: pid={old_pid} -> {new_record.pid} build={latest_ref}")
                 await pilot.pause()
                 text = transcript_text(app)
                 for word in FORBIDDEN:
@@ -915,17 +1015,18 @@ async def test_a_busy_runtime_waits_and_refreshes_when_its_turn_ends(
                     "Hello from the mock provider!" in text
                 ), "the turn that was live during the update must have completed"
     finally:
-        if viewer is not None:
-            try:
-                await viewer.dispose()
-            except Exception:  # noqa: BLE001
-                pass
-        for pid in {child.pid, *(int(r.pid) for r, _ in registry.scan(config))}:
-            try:
-                os.kill(pid, 9)
-            except ProcessLookupError:
-                pass
-        child.wait(timeout=10)
+        try:
+            _reap_parked_bash(child, parked_pgid)
+        finally:
+            if viewer is not None:
+                try:
+                    await viewer.dispose()
+                except Exception:  # noqa: BLE001
+                    pass
+            closing.set()
+            for pid in tuple(spawned):
+                kill_group(pid)
+            child.wait(timeout=BUSY_REAP_TIMEOUT_S)
 
 
 def test_an_unwatched_idle_runtime_retires_and_spawns_nothing(

@@ -30,14 +30,20 @@ import socket
 import stat
 import struct
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
+
+from local_operator.secrets.errors import BrokerUnavailable
 
 #: Wire protocol version. Sent on every request and checked by the broker: the
 #: operator updates the runtime underneath live sessions (``AGENTS.md``), so a
 #: newer client meeting an older broker is routine, not exceptional, and must
 #: produce a clear message instead of a confusing parse error.
 PROTOCOL_VERSION = 1
+
+# EX_NOPERM: no usable rendezvous, not a startup race.
+BROKER_BIND_REFUSED_EXIT_CODE = 77
 
 #: Ceiling on a single frame. Comfortably above any credential — a 4096-bit RSA
 #: key in PEM is ~3 KiB — and small enough that a hostile length prefix cannot
@@ -50,6 +56,36 @@ _HEADER = struct.Struct(">I")
 SOCKET_FILENAME = "broker.sock"
 #: Filename of the lock that serialises lazy broker startup.
 LOCK_FILENAME = "broker.lock"
+
+#: The successor's temporary rendezvous during a roll (``secrets.roll``). BESIDE
+#: the canonical socket, so the hand-off is a same-directory, same-filesystem
+#: ``rename`` (atomic) and inherits the same 0700 directory (security R4).
+#:
+#: **Exactly as long as ``SOCKET_FILENAME``, and that is load-bearing.**
+#: ``socket_path`` picks the natural directory whenever ``broker.sock`` fits
+#: ``MAX_SOCKET_PATH``; the plan's ``broker.sock.next`` was five bytes longer, so
+#: a config dir whose canonical socket sat at 99-103 bytes could never bind its
+#: successor (measured: a 108-byte temp path beside a 103-byte canonical one in
+#: ``test_cli.py``'s tmp dir, every restart refused). Equal length means the
+#: temp name fits wherever the canonical one does, without moving the
+#: rendezvous rule older builds also follow.
+SUCCESSOR_SOCKET_FILENAME = "broker.next"
+
+#: The "a roll is in progress" sentinel (security R1). Written by the roller
+#: before anything moves and removed when it is done; it holds no secret, only
+#: the old pid and a deadline. A client whose retrieval meets an unreachable or
+#: refusing broker while it exists WAITS instead of degrading to the unnotified
+#: local decrypt (``client.retrieve``).
+ROLLING_FILENAME = "broker.rolling"
+
+#: The ONE client-side budget for a retrieval that meets a roll, a crash or a
+#: stalled broker (security R1: "waits (bounded, ≤8 s) or fails"). It lives
+#: here, not in ``client``, because both sides derive from it (#4389 R3-2): the
+#: client clips every phase to it, and the broker's ``ROLL_GRACE_S`` hold is
+#: derived FROM it with an explicit margin so a held read is always answered
+#: before the client gives up. ``protocol`` is the one module both already
+#: import, so neither has to import the other.
+ROLL_WAIT_S = 8.0
 
 #: macOS ``sockaddr_un.sun_path`` is 104 bytes and ``bind()`` fails silently
 #: past it. Measured on this machine: a 103-byte path binds, 104 fails. The
@@ -108,7 +144,12 @@ def _runtime_fallback_dir(secrets_directory: Path) -> Path:
     prevents is silent.
     """
     digest = hashlib.sha256(str(secrets_directory).encode("utf-8")).hexdigest()[:12]
-    return Path(tempfile.gettempdir()) / f"lop-secrets-{_uid_token()}-{digest}"
+    try:
+        root = Path(tempfile.gettempdir())
+    except FileNotFoundError as exc:
+        # gettempdir probes its candidates and raises ENOENT when none is writable.
+        raise BrokerUnavailable("no usable temporary directory for the broker socket") from exc
+    return root / f"lop-secrets-{_uid_token()}-{digest}"
 
 
 def ensure_runtime_dir(directory: Path) -> Path:
@@ -171,7 +212,7 @@ def socket_path(base: Path | None = None) -> Path:
 
     directory = secrets_dir(base)
     candidate = directory / SOCKET_FILENAME
-    if len(str(candidate)) <= MAX_SOCKET_PATH:
+    if len(os.fsencode(candidate)) <= MAX_SOCKET_PATH:
         return candidate
     return _runtime_fallback_dir(directory) / SOCKET_FILENAME
 
@@ -186,6 +227,16 @@ def lock_path(base: Path | None = None) -> Path:
     thing.
     """
     return socket_path(base).parent / LOCK_FILENAME
+
+
+def successor_socket_path(base: Path | None = None) -> Path:
+    """Where a successor broker listens until the roll renames it into place."""
+    return socket_path(base).parent / SUCCESSOR_SOCKET_FILENAME
+
+
+def rolling_path(base: Path | None = None) -> Path:
+    """The roll-in-progress sentinel, beside the socket it describes."""
+    return socket_path(base).parent / ROLLING_FILENAME
 
 
 def encode_bytes(raw: bytes) -> str:
@@ -209,17 +260,38 @@ def send_frame(connection: socket.socket, payload: dict[str, Any]) -> None:
     connection.sendall(_HEADER.pack(len(body)) + body)
 
 
-def _recv_exactly(connection: socket.socket, count: int) -> bytes:
+def _arm(connection: socket.socket, deadline: float | None) -> None:
+    """Clip ``connection``'s timeout to what is left of a ``time.monotonic`` deadline.
+
+    Raises ``socket.timeout`` (an ``OSError``) when nothing is left, so a phase
+    that would start AFTER the caller's budget never starts (#4389 S5/CR9): a
+    timeout computed once and reused per phase let a reply split across several
+    receives spend that timeout again on each one. ``None`` leaves the socket
+    as configured — the broker side and every unbudgeted caller.
+    """
+    if deadline is None:
+        return
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise socket.timeout("the caller's deadline passed before this phase began")
+    current = connection.gettimeout()
+    connection.settimeout(left if current is None else min(current, left))
+
+
+def _recv_exactly(connection: socket.socket, count: int, deadline: float | None = None) -> bytes:
     """Read exactly ``count`` bytes or raise.
 
     ``recv`` on a stream socket may return short for any reason; a reader that
     treats one ``recv`` as one message works for small frames on an idle
     machine and corrupts under load, which is the worst possible failure
     distribution for a security boundary.
+
+    ``deadline`` re-arms the timeout before EVERY ``recv`` (see :func:`_arm`).
     """
     chunks: list[bytes] = []
     remaining = count
     while remaining > 0:
+        _arm(connection, deadline)
         chunk = connection.recv(remaining)
         if not chunk:
             raise ProtocolError("connection closed mid-frame")
@@ -228,13 +300,13 @@ def _recv_exactly(connection: socket.socket, count: int) -> bytes:
     return b"".join(chunks)
 
 
-def recv_frame(connection: socket.socket) -> dict[str, Any]:
-    """Read one length-prefixed JSON frame."""
-    length = _HEADER.unpack(_recv_exactly(connection, _HEADER.size))[0]
+def recv_frame(connection: socket.socket, deadline: float | None = None) -> dict[str, Any]:
+    """Read one length-prefixed JSON frame, every receive inside ``deadline`` if given."""
+    length = _HEADER.unpack(_recv_exactly(connection, _HEADER.size, deadline))[0]
     if length > MAX_FRAME_BYTES:
         raise ProtocolError(f"peer announced a {length}-byte frame; the limit is {MAX_FRAME_BYTES}")
     try:
-        payload = json.loads(_recv_exactly(connection, length).decode("utf-8"))
+        payload = json.loads(_recv_exactly(connection, length, deadline).decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ProtocolError(f"malformed frame: {exc}") from exc
     if not isinstance(payload, dict):

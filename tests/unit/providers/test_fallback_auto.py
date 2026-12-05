@@ -111,6 +111,17 @@ def test_legacy_and_fixed_effort_still_carry_or_win() -> None:
     assert spec_for_target(base, FallbackTarget("radient/auto", "low")).reasoning_effort == "low"
 
 
+def test_role_suggestion_depth_does_not_carry_to_a_fallback_model() -> None:
+    base = build_model_spec("openai", "gpt-6.1-sol").model_copy(
+        update={"reasoning_effort": "high", "reasoning_effort_model_only": True}
+    )
+    retry = spec_for_target(base, FallbackTarget("openai/gpt-6.1-sol"))
+    assert retry.reasoning_effort == "high"
+    target = spec_for_target(base, FallbackTarget("radient/auto"))
+    assert target.reasoning_effort == target.reasoning_default_effort == "auto"
+    assert spec_for_target(base, FallbackTarget("radient/auto", "low")).reasoning_effort == "low"
+
+
 def test_auto_survives_settings_write_display_and_original_snapshot(tmp_path: Path) -> None:
     manager = ConfigManager(tmp_path)
     setting = settings_io.BY_KEY["retry.fallbackChains"]

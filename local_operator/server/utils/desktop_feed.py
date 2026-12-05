@@ -48,8 +48,9 @@ them actually moved, plus one bounded authoritative read every
 read. That is what makes detection p50 ~60 ms where the per-session poll's floor
 was 1 s.
 
-COST, CONTINUED — the FIVE 1 s invalidation probes are NOT in that eight-stat figure:
-the approvals one (two directory stats; record reads only on movement/expiry,
+COST, CONTINUED — the SIX 1 s invalidation probes are NOT in that eight-stat figure:
+the voice slot's (one ``os.stat`` of ``voice/active.json``, a read only when it
+moved), the approvals one (two directory stats; record reads only on movement/expiry,
 with failures backing off on the same clock), the catalogue's, the authoring one
 (O(profiles)), the code-request one (one ``readdir`` of the derived code-request
 index plus one ``os.stat`` per session WITH rows — usually
@@ -155,7 +156,9 @@ from local_operator.server.utils.desktop_sessions import (
     REPLAY_COUNT,
     SUBSCRIBER_COUNT,
     WATCH_TTL,
+    PreEncodedFrame,
 )
+from local_operator.server.utils.executors import run_background, run_interactive
 from local_operator.session import catalog
 from local_operator.session.attention import AttentionStore
 from local_operator.session.model_selection import session_uses_test_hosting
@@ -163,6 +166,7 @@ from local_operator.session.runtime import registry
 from local_operator.session.runtime.presence import DesktopPresence, desktop_presence
 from local_operator.session.runtime.types import RUN_DIRNAME, SessionRecord
 from local_operator.tui.sidebar_pins import PINS_FILE
+from local_operator.voice import slot as voice_slot
 from local_operator.wakes.store import read_index
 
 logger = logging.getLogger(__name__)
@@ -542,8 +546,10 @@ class DesktopFeed:
         *,
         bridged: Callable[[], Any] | None = None,
         presence: DesktopDeliveryPublisher | None = None,
+        executors: Any = None,
     ) -> None:
         self.root = root
+        self._executors = executors
         self.sessions_dir = root / "sessions"
         #: The sidebar's own pin index, watched by the catalogue probe so a pin
         #: written by EITHER surface moves the invalidation token. Taken from the
@@ -773,6 +779,13 @@ class DesktopFeed:
         #: keeps a failing producer to one attempt per ITEM_RETRY_BACKOFF_S
         #: instead of one per tick.
         self._item_retry_after: dict[str, float] = {}
+        # -- the voice channel (machine-wide, docs/design/qwen-voice.md) --------
+        #: The voice slot file's stat token. One ``os.stat`` per probe, on the
+        #: list-invalidation cadence: the slot is written by whichever server
+        #: process handled the toggle, so a frame from THIS feed is the only way
+        #: another window learns that voice moved.
+        self._voice_token: tuple[int, int, int] | None = None
+        self._voice_probed_at = 0.0
 
         # -- the per-session status channel ------------------------------------
         #: The discovery-record directory (``run/mobile``). Resolved HERE as a
@@ -956,7 +969,7 @@ class DesktopFeed:
         hoisted off the loop and handed to :meth:`subscribe` as a VALUE, which
         keeps the floor-read-before-publish ordering identical to the sync path.
         """
-        baseline = await asyncio.to_thread(self.store.revision)
+        baseline = await run_interactive(self._executors, self.store.revision)
         return self.subscribe(baseline_completion_sequence=baseline[0])
 
     def unsubscribe(self, subscription: FeedSubscription) -> None:
@@ -1047,8 +1060,8 @@ class DesktopFeed:
         ``notification`` is an edge whose whole value is timeliness. Both sides
         of the comparison are the durable completion sequence (R3).
         """
-        frame = self._frame(frame_type, payload, session_id=session_id)
-        size = len(json.dumps(frame))
+        frame = PreEncodedFrame(self._frame(frame_type, payload, session_id=session_id))
+        size = frame.byte_len
         for subscription in list(self.subscribers.values()):
             # ``only`` scopes a frame to the subscriptions that advertised the
             # capability it needs (contract §5.3: an ``update`` frame goes ONLY
@@ -1096,7 +1109,7 @@ class DesktopFeed:
         baseline_ready = self._baseline_ready
         try:
             try:
-                await asyncio.to_thread(self._take_baseline)
+                await run_background(self._executors, self._take_baseline)
             except Exception as error:  # noqa: BLE001 — fail the connection, not hang it
                 if baseline_ready is not None and not baseline_ready.done():
                     baseline_ready.set_exception(error)
@@ -1286,8 +1299,26 @@ class DesktopFeed:
             self._approvals_pending = None
             self._approvals_expiry = 0.0
             self._approvals_pair_request = None
-        candidates = [*records, *self._wake_index, *self._monitor_index, *names]
-        states = self.store.state_many([f"session/{session_id}" for session_id in candidates])
+        # The VOICE baseline, same no-replay rule: the slot as it stood at
+        # connect is what the client's own `GET /v1/desktop/voice` returns.
+        self._voice_token = voice_slot.slot_token(self.root)
+        # Filter candidate IDs to visible user sessions before querying SQLite:
+        # ``_catalogue_probe`` already populated ``self._user_cache`` for every
+        # directory in ``names``, and ``_row_for`` immediately discards hidden
+        # subagent dirs anyway — avoiding passing ~14,000 subagent IDs to
+        # ``AttentionStore.state_many``.
+        live_candidates = [
+            session_id
+            for session_id in dict.fromkeys((*records, *self._wake_index, *self._monitor_index))
+            if self._user_session(session_id)
+        ]
+        user_names = [name for name in names if self._user_cache.get(name) is True]
+        candidates = list(dict.fromkeys((*live_candidates, *user_names)))
+        states = (
+            self.store.state_many([f"session/{session_id}" for session_id in candidates])
+            if candidates
+            else {}
+        )
         for identity, state in states.items():
             self._attention[self._session_id(identity)] = state
         for session_id in candidates:
@@ -1307,6 +1338,22 @@ class DesktopFeed:
                 # would cost a connecting client one invalidation per row.
                 self._position_seen[session_id] = position
 
+    def _poll_doorbells(
+        self,
+    ) -> tuple[
+        tuple[tuple[int, int, int] | None, ...],
+        tuple[int, int, int] | None,
+        tuple[int, int, int] | None,
+        tuple[tuple[int, int, int] | None, ...],
+    ]:
+        """Sample all four quiet-tick stat doorbells (8 stats total) in one worker call."""
+        return (
+            _db_fingerprint(self.store.path),
+            _fingerprint(self._registry_dir),
+            _fingerprint(self.config_path),
+            _db_fingerprint(self.notifications.path),
+        )
+
     async def _tick(self) -> None:
         # A fresh presence answer per tick: both banner legs share this one
         # (``_tick_presence``), and a stale one from the previous pass would
@@ -1316,10 +1363,16 @@ class DesktopFeed:
         # The tick's own number, so a frame that may only be published once per
         # tick can say which tick it is in (the catalogue invalidation, finding 8).
         self._tick_index += 1
-        # 1. THE DOORBELL. Three stats, no SQL, no connection — the database and
-        # each journal sidecar (R1; see ``_db_fingerprint`` for why the main file
-        # alone is not a doorbell).
-        fingerprint = await asyncio.to_thread(_db_fingerprint, self.store.path)
+        # 1. THE BATCHED DOORBELLS. Eight stats across four paths in ONE
+        # ``executors.background`` worker hop (attention.db + sidecars,
+        # run/mobile, config.yml, notifications.db + sidecars) — no SQL, no
+        # connection, and 4x fewer thread-pool round-trips per quiet tick.
+        (
+            fingerprint,
+            registry_fingerprint,
+            config_fingerprint,
+            notifications_fingerprint,
+        ) = await run_background(self._executors, self._poll_doorbells)
         # THE BOUNDED AUTHORITATIVE RECOVERY (R1). A "nothing moved" answer is not
         # proof, so the revision is ALSO read on its own slow clock and a move
         # found there publishes exactly as a doorbell move would. Without this the
@@ -1338,7 +1391,7 @@ class DesktopFeed:
             # an optimisation. A heal moves neither `MAX(sequence)` nor
             # `SUM(acknowledged)` — it moves the `supersedes` counter — so a tick
             # that trusted the delta alone would miss it entirely.
-            revision = await asyncio.to_thread(self.store.revision)
+            revision = await run_background(self._executors, self.store.revision)
             if revision != self._revision:
                 # Deliberately NOT wrapped in a try/except here: the exception has
                 # to reach `_poll_loop`, which keeps the poller alive and logs it.
@@ -1367,7 +1420,6 @@ class DesktopFeed:
         # the directory did, once through the probe below (a session's first
         # record has no cached file to compare, and that is the case that
         # fallback exists for).
-        registry_fingerprint = await asyncio.to_thread(_fingerprint, self._registry_dir)
         if registry_fingerprint != self._registry_fingerprint or self._record_pending:
             # Deliberately NOT wrapped: the exception has to reach ``_poll_loop``,
             # which keeps the poller alive. The ORDER is what matters — the
@@ -1375,7 +1427,7 @@ class DesktopFeed:
             # for the records that were not read, so a transient read failure
             # costs a retry rather than the event.
             try:
-                moved = await asyncio.to_thread(self._reread_moved_records)
+                moved = await run_background(self._executors, self._reread_moved_records)
                 if moved:
                     await self._publish_status_changes(moved)
                 elif registry_fingerprint is not None:
@@ -1408,9 +1460,8 @@ class DesktopFeed:
         # manager's in-memory defaults along with the written key, so THAT one
         # frame names every materialized key beside the semantic one; a config
         # already carrying its defaults frames exactly the keys a caller moved.
-        config_fingerprint = await asyncio.to_thread(_fingerprint, self.config_path)
         if not self._config_primed or config_fingerprint != self._config_fingerprint:
-            values = await asyncio.to_thread(_read_config_values, self.config_path)
+            values = await run_background(self._executors, _read_config_values, self.config_path)
             if not self._config_primed:
                 # Defensive pre-baseline prime (tests drive ``_tick`` directly):
                 # nothing to compare against, so nothing is news.
@@ -1436,8 +1487,10 @@ class DesktopFeed:
                         # rename a malformed file aside, and a watcher must
                         # never be the thing that does.
                         raw = values.get("language")
-                        language = await asyncio.to_thread(
-                            resolve_language, raw if isinstance(raw, str) else "auto"
+                        language = await run_background(
+                            self._executors,
+                            resolve_language,
+                            raw if isinstance(raw, str) else "auto",
                         )
                         # The same doorbell is the server's only view of a
                         # language written by ANOTHER process (CLI/TUI/hand
@@ -1496,12 +1549,16 @@ class DesktopFeed:
         # 8. THE INBOX INVALIDATION (docs/design/notifications-inbox.md §5.3):
         # three stats per tick on ``notifications.db`` and its two sidecars —
         # the documented eight-stat tick — and the asks index on the 1 s probe.
-        await self._maybe_emit_notifications()
+        await self._maybe_emit_notifications(fingerprint=notifications_fingerprint)
         await self._maybe_emit_approvals()
         # 9. THE ITEM BANNER LEG (docs/design/notifications-inbox.md §5.3/rung 2):
         # only while a live desktop lease advertises the `update` kind, and only
         # for revisions nothing has claimed yet.
         await self._emit_item_notifications()
+        # 10. THE VOICE SLOT. Outside the doorbell branch for the authoring
+        # channel's reason: the slot lives under the config root, which the
+        # five-stat doorbell never looks at.
+        await self._maybe_emit_voice()
 
     # -- the item banner leg (contract §3.5, rung 2) -------------------------
 
@@ -1607,7 +1664,8 @@ class DesktopFeed:
             return
         store = NotificationStore(self.root)
         try:
-            pending = await asyncio.to_thread(
+            pending = await run_background(
+                self._executors,
                 lambda: [
                     dict(row)
                     for row in store.undelivered(
@@ -1619,7 +1677,7 @@ class DesktopFeed:
                         # one event (``delivery.PARK_ITEM_PREFIXES``).
                         exclude_prefixes=PARK_ITEM_PREFIXES,
                     )
-                ]
+                ],
             )
         except Exception:  # noqa: BLE001 - a banner never breaks the feed
             return
@@ -1695,7 +1753,9 @@ class DesktopFeed:
         won: list[dict[str, Any]] = []
         for row in rows:
             try:
-                got = await asyncio.to_thread(store.claim_delivery, str(row["id"]), "feed")
+                got = await run_background(
+                    self._executors, store.claim_delivery, str(row["id"]), "feed"
+                )
             except Exception:  # noqa: BLE001 - released below, retried next tick
                 await self._release_item_claims(store, list(already or []) + won)
                 self._items_owed = True
@@ -1714,8 +1774,12 @@ class DesktopFeed:
         for row in rows:
             self._item_retry_after[str(row.get("id"))] = time.monotonic() + ITEM_RETRY_BACKOFF_S
             try:
-                await asyncio.to_thread(
-                    store.release_delivery, str(row["id"]), int(row["revision"]), "feed"
+                await run_background(
+                    self._executors,
+                    store.release_delivery,
+                    str(row["id"]),
+                    int(row["revision"]),
+                    "feed",
                 )
             except Exception:  # noqa: BLE001 - an unreleased claim is logged, not raised
                 logger.warning("feed: could not release item claim %s", row.get("id"))
@@ -1736,6 +1800,25 @@ class DesktopFeed:
             "priority": "high",
             "dedupe_key": "item:digest:" + ";".join(str(row.get("id") or "") for row in rows),
         }
+
+    async def _maybe_emit_voice(self) -> None:
+        """Publish ``type: "voice"`` with ``{active}`` when the slot moved.
+
+        A LEVEL, not an edge: the payload is the slot as it now is, so a burst of
+        switches that lands inside one probe is one frame carrying the latest
+        holder. That is all a renderer needs, since it shows only who holds the
+        slot now. ``CATALOGUE_PROBE_INTERVAL_S``, the module's one list cadence.
+        """
+        now = time.monotonic()
+        if now - self._voice_probed_at < CATALOGUE_PROBE_INTERVAL_S:
+            return
+        self._voice_probed_at = now
+        token = await run_background(self._executors, voice_slot.slot_token, self.root)
+        if token == self._voice_token:
+            return
+        self._voice_token = token
+        slot = await run_background(self._executors, voice_slot.read_slot, self.root)
+        self._publish("voice", {"active": slot.public() if slot is not None else None})
 
     async def _maybe_probe_unattributed(self) -> None:
         """The doorbell's unattributed-move fallback, RATE-LIMITED (NIT 1).
@@ -1777,9 +1860,9 @@ class DesktopFeed:
         write a cursor before the emission it describes has happened.
         """
         published, acknowledgements, superseded = await asyncio.gather(
-            asyncio.to_thread(self.store.published_since, self._published_sequence),
-            asyncio.to_thread(self.store.acknowledgement_map),
-            asyncio.to_thread(self.store.superseded_since, self._supersede_cursor),
+            run_background(self._executors, self.store.published_since, self._published_sequence),
+            run_background(self._executors, self.store.acknowledgement_map),
+            run_background(self._executors, self.store.superseded_since, self._supersede_cursor),
         )
         changed: list[str] = []
         fresh: list[dict[str, Any]] = []
@@ -1811,7 +1894,7 @@ class DesktopFeed:
         ]
         states: dict[str, dict[str, Any]] = {}
         if identities:
-            states = await asyncio.to_thread(self.store.state_many, identities)
+            states = await run_background(self._executors, self.store.state_many, identities)
             for identity in identities:
                 state = states.get(identity)
                 if state is not None:
@@ -1930,15 +2013,21 @@ class DesktopFeed:
             if route.get("origin") == "mobile":
                 # Only a mobile-origin row reads the device registry; off the
                 # loop like the test-hosting read below.
-                policy = await asyncio.to_thread(
-                    self._focus_policy_for, self._session_id(identity), presence, route
+                policy = await run_background(
+                    self._executors,
+                    self._focus_policy_for,
+                    self._session_id(identity),
+                    presence,
+                    route,
                 )
             else:
                 policy = self._focus_policy_for(self._session_id(identity), presence, route)
             if policy is None:
                 continue
-            if await asyncio.to_thread(
-                session_uses_test_hosting, self.sessions_dir / self._session_id(identity)
+            if await run_background(
+                self._executors,
+                session_uses_test_hosting,
+                self.sessions_dir / self._session_id(identity),
             ):
                 # A mock conversation in this store, whoever ran it. Asked LAST
                 # of the candidate filters, because it is the only one that
@@ -1962,7 +2051,8 @@ class DesktopFeed:
         candidates.sort(key=lambda item: item[4])
         for identity, token, kind, policy, sequence in candidates[:BURST_LIMIT]:
             try:
-                payload = await asyncio.to_thread(
+                payload = await run_background(
+                    self._executors,
                     notification_payload,
                     cast(NotificationKind, kind),
                     session_dir=self.sessions_dir / self._session_id(identity),
@@ -2141,7 +2231,7 @@ class DesktopFeed:
         now = time.monotonic()
         if now - self._catalogue_probed_at >= CATALOGUE_PROBE_INTERVAL_S:
             self._catalogue_probed_at = now
-            token, names = await asyncio.to_thread(self._catalogue_probe)
+            token, names = await run_background(self._executors, self._catalogue_probe)
             if token != self._catalogue_token:
                 self._catalogue_token = token
                 self._catalogue_names = names
@@ -2233,9 +2323,14 @@ class DesktopFeed:
             joined = ",".join(names)
             previous = self._user_cache
             self._user_cache = {name: previous[name] for name in names if name in previous}
-            for name in names:
-                if name not in self._user_cache:
-                    self._user_cache[name] = self._is_user_session(name)
+            missing = [name for name in names if name not in self._user_cache]
+            if missing:
+                seeded = self._seed_user_cache_from_origin_cache(missing)
+                if seeded:
+                    self._user_cache.update(seeded)
+                for name in missing:
+                    if name not in self._user_cache:
+                        self._user_cache[name] = self._is_user_session(name)
             self._probe_state = (names_tuple, joined)
         # A STABLE digest, not `hash()`: the token is opaque to the client but it
         # is compared across reconnects, and Python's string hashing is salted
@@ -2263,6 +2358,58 @@ class DesktopFeed:
             + repr(_fingerprint(self.pins_path))
         )
         return zlib.crc32(key.encode()) & 0x7FFFFFFF, names_tuple
+
+    def _seed_user_cache_from_origin_cache(self, missing: list[str]) -> dict[str, bool]:
+        """Seed ``_user_cache`` from ``cache/origin-verdicts.json`` without opening ``origin.json``.
+
+        Only directories absent from the origin cache or whose ``origin.json``
+        stat key (or directory inode) moved fall through to
+        :meth:`_is_user_session`. Strictly read-only: creates nothing when the
+        cache file is absent.
+        """
+        from local_operator import resume
+
+        entries, _ = resume._load_origin_cache(resume.origin_cache_path(self.root))
+        if not entries:
+            return {}
+        if not any(name in entries for name in missing):
+            return {}
+        dir_inos: dict[str, int] = {}
+        try:
+            with os.scandir(self.sessions_dir) as scan:
+                for entry in scan:
+                    try:
+                        dir_inos[entry.name] = entry.inode()
+                    except OSError:
+                        pass
+        except OSError:
+            dir_inos = {}
+        sessions_root = os.fspath(self.sessions_dir)
+        origin_name = resume.ORIGIN_NAME
+        resolved: dict[str, bool] = {}
+        for name in missing:
+            cached_entry = entries.get(name)
+            if not isinstance(cached_entry, dict):
+                continue
+            origin = cached_entry.get("origin")
+            if not isinstance(origin, str):
+                continue
+            cached_ino = cached_entry.get("ino")
+            dir_ino = dir_inos.get(name)
+            if cached_ino is not None and dir_ino is not None and cached_ino != dir_ino:
+                continue
+            key = cached_entry.get("key")
+            if isinstance(key, list) and len(key) == 2:
+                try:
+                    marker_stat = os.stat(os.path.join(sessions_root, name, origin_name))
+                except OSError:
+                    continue
+                if [marker_stat.st_mtime, marker_stat.st_size] != key:
+                    continue
+            elif cached_ino is None or dir_ino is None:
+                continue
+            resolved[name] = resume.is_user_session_origin(origin)
+        return resolved
 
     # -- authoring (profiles and teams) --------------------------------------
 
@@ -2292,7 +2439,7 @@ class DesktopFeed:
         now = time.monotonic()
         if now - self._authoring_probed_at >= CATALOGUE_PROBE_INTERVAL_S:
             self._authoring_probed_at = now
-            token = await asyncio.to_thread(self._authoring_probe)
+            token = await run_background(self._executors, self._authoring_probe)
             if token != self._authoring_token:
                 self._authoring_token = token
                 self._authoring_invalidated = True
@@ -2386,7 +2533,7 @@ class DesktopFeed:
         if now - self._avatar_probed_at < CATALOGUE_PROBE_INTERVAL_S:
             return
         self._avatar_probed_at = now
-        shas = await asyncio.to_thread(self._avatar_probe)
+        shas = await run_background(self._executors, self._avatar_probe)
         previous = self._avatar_shas
         self._avatar_shas = shas
         if previous is None:
@@ -2421,7 +2568,7 @@ class DesktopFeed:
         now = time.monotonic()
         if now - self._code_requests_probed_at >= CATALOGUE_PROBE_INTERVAL_S:
             self._code_requests_probed_at = now
-            tokens = await asyncio.to_thread(self._code_requests_probe)
+            tokens = await run_background(self._executors, self._code_requests_probe)
             for session_id, token in tokens.items():
                 if self._code_requests_tokens.get(session_id) != token:
                     self._code_requests_invalidated.add(session_id)
@@ -2451,7 +2598,11 @@ class DesktopFeed:
             )
         self._code_requests_invalidated.clear()
 
-    async def _maybe_emit_notifications(self) -> None:
+    async def _maybe_emit_notifications(
+        self,
+        *,
+        fingerprint: tuple[tuple[int, int, int] | None, ...] | None = None,
+    ) -> None:
         """The inbox invalidation: the item list or the open-ask set moved.
 
         TWO DOORBELLS, ONE FRAME (``docs/design/notifications-inbox.md`` §5.3).
@@ -2468,7 +2619,10 @@ class DesktopFeed:
         items — the client refetches ``GET /v1/desktop/notifications``. At most
         one frame per tick, because this runs once per tick.
         """
-        fingerprint = await asyncio.to_thread(_db_fingerprint, self.notifications.path)
+        if fingerprint is None:
+            fingerprint = await run_background(
+                self._executors, _db_fingerprint, self.notifications.path
+            )
         moved = fingerprint != self._notifications_fingerprint or self._notifications_pending
         # Ask identity/content can change without changing either count. Keep
         # its dirty bit through a failed read; clearing it would lose the only
@@ -2477,7 +2631,7 @@ class DesktopFeed:
         now = time.monotonic()
         if now - self._asks_probed_at >= CATALOGUE_PROBE_INTERVAL_S:
             self._asks_probed_at = now
-            token = await asyncio.to_thread(self._asks_probe)
+            token = await run_background(self._executors, self._asks_probe)
             if token != self._asks_token:
                 self._asks_token = token
                 self._asks_pending = asks_moved = True
@@ -2488,7 +2642,7 @@ class DesktopFeed:
         self._notifications_moved = moved
         if not moved:
             return
-        state = await asyncio.to_thread(self._notifications_state_or_none)
+        state = await run_background(self._executors, self._notifications_state_or_none)
         if state is None:
             # A contended or damaged store is retried on the next tick rather
             # than dropped: the fingerprint is not advanced, and the tick
@@ -2561,7 +2715,7 @@ class DesktopFeed:
             return
         self._approvals_probed_at = now
         try:
-            token, pending, expiry = await asyncio.to_thread(self._approval_snapshot)
+            token, pending, expiry = await run_background(self._executors, self._approval_snapshot)
         except Exception:  # noqa: BLE001 — optional authority failure is unknown, not empty
             return
         pair_request = self._approvals_pair_request_seen
@@ -3062,14 +3216,16 @@ class DesktopFeed:
         scanned: list[tuple[Any, str]] = []
         if self._registry_dir.is_dir():
             scanned, wake_index, monitor_index = await asyncio.gather(
-                asyncio.to_thread(registry.scan, self.root, check_zombie=None, reap=False),
-                asyncio.to_thread(read_index, self.root),
-                asyncio.to_thread(read_monitor_index, self.root),
+                run_background(
+                    self._executors, registry.scan, self.root, check_zombie=None, reap=False
+                ),
+                run_background(self._executors, read_index, self.root),
+                run_background(self._executors, read_monitor_index, self.root),
             )
         else:
             wake_index, monitor_index = await asyncio.gather(
-                asyncio.to_thread(read_index, self.root),
-                asyncio.to_thread(read_monitor_index, self.root),
+                run_background(self._executors, read_index, self.root),
+                run_background(self._executors, read_monitor_index, self.root),
             )
         records: dict[str, tuple[Any, str]] = {}
         paths: dict[str, Path] = {}
@@ -3152,8 +3308,10 @@ class DesktopFeed:
                 self._attention[self._session_id(identity)] = state
         missing = [session_id for session_id in ids if session_id not in self._attention]
         if missing:
-            fetched = await asyncio.to_thread(
-                self.store.state_many, [f"session/{session_id}" for session_id in missing]
+            fetched = await run_background(
+                self._executors,
+                self.store.state_many,
+                [f"session/{session_id}" for session_id in missing],
             )
             for session_id in missing:
                 state = fetched.get(f"session/{session_id}")
@@ -3285,12 +3443,12 @@ class DesktopFeed:
         elif self._authoring_token is None:
             # A synchronous subscriber has no poller task, but still needs the
             # same first-connection boundary before its open snapshot.
-            await asyncio.to_thread(self._take_baseline)
+            await run_interactive(self._executors, self._take_baseline)
         # Reserve the envelope BEFORE snapshot reads yield. Level edges queued
         # during these reads must compare newer than this open, not be dropped
         # because the open was stamped after an older snapshot finished.
         frame = self._frame("open", {})
-        snapshot = await asyncio.to_thread(self._badge_open_snapshot)
+        snapshot = await run_interactive(self._executors, self._badge_open_snapshot)
         attention, catalogue_revision, authoring_revision, attention_status, notifications = (
             snapshot
         )
@@ -3307,8 +3465,8 @@ class DesktopFeed:
 
         approvals_pairing: str | None = None
         try:
-            approvals_pending, approvals_pair_request, approvals_pairing = await asyncio.to_thread(
-                read_approvals
+            approvals_pending, approvals_pair_request, approvals_pairing = await run_interactive(
+                self._executors, read_approvals
             )
             # A subscriber snapshot is local; only the ticker commits the
             # shared edge baseline, or subscriber B can consume A's next edge.

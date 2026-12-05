@@ -89,11 +89,14 @@ import base64
 import hashlib
 import io
 from collections import OrderedDict
+from collections.abc import Mapping
 from typing import Any
 
 from local_operator.helpers import heif_image_module, pillow_image_module
 from local_operator.media import ImageInfo, png_structure_fault, sniff_image
 from local_operator.optional import missing_extra_error
+
+_ORIGINAL_PILLOW_IMAGE_MODULE = pillow_image_module
 
 #: Long-edge ceiling in pixels for an image handed to a provider.
 #:
@@ -230,6 +233,19 @@ IMAGE_MAX_BYTES = 1024 * 1024
 #: JPEG quality used for that fallback. 85 is the standard visually-lossless
 #: point; on the sampled files it turned 1.9 MB of re-encoded PNG into 271 KB.
 IMAGE_JPEG_QUALITY = 85
+#: Raw decoded-byte floor above which an opaque, non-animated PNG on the wire
+#: (MCP tool screenshots and ``read`` tool image reads) is eligible for
+#: same-dimension JPEG re-encoding via :func:`maybe_compress_opaque_png_to_jpeg`.
+#: Assets smaller than 64 KiB (icons, tiny crops, compact flat captures) stay
+#: verbatim to avoid unnecessary decode/encode work and lossy re-encoding of
+#: already-compact payloads; 64 KiB captures mid-size 100-250 KiB screenshots
+#: that previously passed through uncompressed and triggered wire-byte flushes.
+PNG_WIRE_COMPRESS_MIN_BYTES = 64 * 1024
+#: JPEG quality for same-dimension wire compression of opaque PNG screenshots.
+#: Slightly higher than :data:`IMAGE_JPEG_QUALITY` (85) so sharp UI text kept
+#: at native pixel resolution stays crisp for visual grounding and click
+#: coordinate accuracy.
+PNG_WIRE_JPEG_QUALITY = 88
 #: The base64 wall a REPAIR is measured against, the byte counterpart to
 #: :data:`IMAGE_REFUSAL_MAX_EDGE`. Providers reject an image block over 5 MB of
 #: base64, and dimensions alone cannot see that coming: a 1900x1900 noise PNG is
@@ -544,6 +560,44 @@ _LINE_ART_MAX_TRANSITION_DENSITY = 0.15
 #: cut that further but add per-crop overhead without changing the result.
 _LINE_ART_BAND_ROWS = 512
 
+#: Maximum distinct colors for :func:`_is_low_color_line_art`. Real desktop,
+#: browser, and photographic captures carry hundreds to tens of thousands of
+#: colors so Pillow's C ``getcolors(maxcolors=16)`` bails out in <1 ms, while
+#: RGB-expanded snapcompact frames and crisp diagrams/schematics stay <= 16
+#: colors and avoid lossy JPEG DCT ringing on 1px strokes.
+_LOW_COLOR_LINE_ART_MAX_COLORS = 16
+
+#: Minimum per-channel intensity span required for a low-color image to be
+#: classified as high-contrast line art rather than low-contrast flat fill.
+_LOW_COLOR_LINE_ART_MIN_CONTRAST = 64
+
+
+def _horizontal_transition_density(gray: Any) -> float | None:
+    """Fraction of horizontally adjacent pixel pairs that differ in ``gray``.
+
+    Runs banded in C via ``PIL.ImageChops.difference`` so peak RAM stays
+    bounded and Pillow stays off the module-level import graph.
+    """
+    from PIL import ImageChops
+
+    width, height = gray.size
+    if width < 2 or height < 1:
+        return None
+    transitions = 0
+    compared = (width - 1) * height
+    for top in range(0, height, _LINE_ART_BAND_ROWS):
+        bottom = min(top + _LINE_ART_BAND_ROWS, height)
+        strip = gray.crop((0, top, width, bottom))
+        rows = bottom - top
+        delta = ImageChops.difference(
+            strip.crop((0, 0, width - 1, rows)),
+            strip.crop((1, 0, width, rows)),
+        )
+        # histogram()[0] is the count of identical pairs; everything above
+        # it is a transition, whatever the magnitude of the change.
+        transitions += sum(delta.histogram()[1:])
+    return transitions / compared
+
 
 def _is_line_art(image: Any) -> bool:
     """Is this image hard-edged black-and-white line art?
@@ -598,39 +652,158 @@ def _is_line_art(image: Any) -> bool:
     if image.mode not in ("1", "L"):
         return False
     try:
-        # Imported inside the function, like every other Pillow use here:
-        # `imaging` is reachable from the core import path and a module-level
-        # `from PIL import ...` costs ~23 ms and ~7.6 MB RSS on runs that never
-        # touch an image. `tests/unit/test_import_graph.py` pins that.
-        from PIL import ImageChops
-
         if image.getcolors(maxcolors=2) is None:
             return False
         gray = image if image.mode == "L" else image.convert("L")
-        width, height = gray.size
-        if width < 2 or height < 1:
-            return False
-        # Count horizontally adjacent pairs that differ, one horizontal band at
-        # a time. Within a band the count is the number of non-zero pixels in
-        # |strip - strip shifted left one column|, which Pillow computes in C.
-        transitions = 0
-        compared = (width - 1) * height
-        for top in range(0, height, _LINE_ART_BAND_ROWS):
-            bottom = min(top + _LINE_ART_BAND_ROWS, height)
-            strip = gray.crop((0, top, width, bottom))
-            rows = bottom - top
-            delta = ImageChops.difference(
-                strip.crop((0, 0, width - 1, rows)),
-                strip.crop((1, 0, width, rows)),
-            )
-            # histogram()[0] is the count of identical pairs; everything above
-            # it is a transition, whatever the magnitude of the change.
-            transitions += sum(delta.histogram()[1:])
-        # ``compared`` cannot be zero: the guard above establishes width >= 2
-        # and height >= 1, so there is always at least one adjacent pair.
-        return transitions / compared <= _LINE_ART_MAX_TRANSITION_DENSITY
+        try:
+            density = _horizontal_transition_density(gray)
+            return density is not None and density <= _LINE_ART_MAX_TRANSITION_DENSITY
+        finally:
+            if gray is not image:
+                gray.close()
     except Exception:  # noqa: BLE001 — a heuristic must never fail an image
         return False
+
+
+def _is_low_color_line_art(image: Any) -> bool:
+    """Whether a ``1``, ``L``, or ``RGB`` image is low-color, high-contrast line art.
+
+    Unlike :func:`_is_line_art` (which excludes ``RGB`` because it gates
+    NEAREST-vs-LANCZOS downscaling), this guards same-dimension lossy JPEG
+    re-encoding in :func:`maybe_compress_opaque_png_to_jpeg`. RGB-expanded
+    pixel-font frames (e.g. snapcompact archives) and crisp <=16-color text or
+    schematic diagrams suffer visible JPEG DCT ringing on 1px strokes, so they
+    stay lossless PNG even when an uncompressed PNG would shrink >=2x as JPEG.
+    Normal desktop/browser screenshots and photos have >16 distinct colors and
+    exit in <1 ms at the C ``getcolors`` gate.
+    """
+    if image.mode not in ("1", "L", "RGB"):
+        return False
+    try:
+        colors = image.getcolors(maxcolors=_LOW_COLOR_LINE_ART_MAX_COLORS)
+        if colors is None or len(colors) < 2:
+            return False
+        if image.mode == "1":
+            # Pillow mode "1" reports pixel values as 0/1 rather than 0/255;
+            # two distinct bilevel values are full black-vs-white contrast.
+            contrast = 255
+        elif image.mode == "L":
+            values = [int(value) for _count, value in colors]
+            contrast = max(values) - min(values)
+        else:
+            contrast = max(
+                max(int(pixel[ch]) for _count, pixel in colors)
+                - min(int(pixel[ch]) for _count, pixel in colors)
+                for ch in range(3)
+            )
+        if contrast < _LOW_COLOR_LINE_ART_MIN_CONTRAST:
+            return False
+        gray = image if image.mode == "L" else image.convert("L")
+        try:
+            density = _horizontal_transition_density(gray)
+            return density is not None and density <= _LINE_ART_MAX_TRANSITION_DENSITY
+        finally:
+            if gray is not image:
+                gray.close()
+    except Exception:  # noqa: BLE001 — a heuristic must never fail an image
+        return False
+
+
+def _resolve_pillow_image_module() -> Any | None:
+    """Load Pillow lazily while honoring monkeypatches on imaging or helpers."""
+    try:
+        import local_operator.helpers as helpers_module
+
+        if pillow_image_module is not _ORIGINAL_PILLOW_IMAGE_MODULE:
+            return pillow_image_module()
+        return helpers_module.pillow_image_module()
+    except Exception:  # noqa: BLE001 — optional imaging extra degrades cleanly
+        return None
+
+
+def maybe_compress_opaque_png_to_jpeg(
+    decoded: bytes,
+    *,
+    max_pixels: int = IMAGE_MAX_PIXELS,
+    min_bytes: int = PNG_WIRE_COMPRESS_MIN_BYTES,
+    quality: int = PNG_WIRE_JPEG_QUALITY,
+) -> bytes | None:
+    """Re-encode an opaque non-animated PNG to same-dimension JPEG for wire savings.
+
+    Returns JPEG bytes ONLY when ``len(decoded) >= min_bytes``, re-encoding
+    succeeds at the exact original ``(width, height)`` pixel geometry, and the
+    result cuts raw payload size by at least 2x (``len(jpeg) * 2 <= len(decoded)``).
+
+    Returns ``None`` (caller forwards the PNG verbatim) in every guarded case:
+    below ``min_bytes``, missing/failing Pillow, decode error, ``max_pixels``
+    bomb guard, non-PNG format, animated PNG, transparency (any alpha pixel <
+    255 or a PNG ``tRNS`` chunk), bilevel/palette/high-bit-depth modes (only
+    8-bit ``RGB``/``L``/``RGBA``/``LA`` qualify), non-identity EXIF orientation
+    (tag 274 absent/1 only), low-color high-contrast line art (including
+    RGB-expanded glyphs/diagrams via :func:`_is_low_color_line_art`), or
+    insufficient byte reduction.
+    """
+    if len(decoded) < min_bytes:
+        return None
+    image_module = _resolve_pillow_image_module()
+    if image_module is None:
+        return None
+
+    try:
+        with image_module.open(io.BytesIO(decoded)) as img:
+            if img.format != "PNG":
+                return None
+            width, height = img.size
+            if width <= 0 or height <= 0 or width * height > max_pixels:
+                return None
+            if getattr(img, "is_animated", False) or getattr(img, "n_frames", 1) > 1:
+                return None
+            mode = img.mode
+            if mode not in {"RGB", "L", "RGBA", "LA"}:
+                return None
+            # PNG tRNS chunks can designate a transparent key color even on RGB/L.
+            if "transparency" in img.info:
+                return None
+            getexif = getattr(img, "getexif", None)
+            exif = getexif() if callable(getexif) else None
+            if isinstance(exif, Mapping) and exif.get(_EXIF_ORIENTATION_TAG, 1) not in (1, None):
+                return None
+
+            img.load()
+
+            encode_img: Any = img
+            converted: Any = None
+            try:
+                if mode in {"RGBA", "LA"}:
+                    if img.getchannel("A").getextrema() != (255, 255):
+                        return None
+                    converted = img.convert("RGB" if mode == "RGBA" else "L")
+                    encode_img = converted
+
+                # Keep low-color, high-contrast line art (including RGB-expanded
+                # glyphs/snapcompact frames and schematics) lossless PNG so JPEG
+                # DCT ringing cannot degrade sharp 1px strokes.
+                if _is_low_color_line_art(encode_img):
+                    return None
+
+                # Critical invariant: NEVER resize or crop — click/tap coordinates
+                # calibrated against the screenshot require strictly identical
+                # pixel geometry.
+                if encode_img.size != (width, height):
+                    return None
+
+                buf = io.BytesIO()
+                encode_img.save(buf, format="JPEG", quality=quality, optimize=True)
+                jpeg_bytes = buf.getvalue()
+            finally:
+                if converted is not None:
+                    converted.close()
+    except Exception:  # noqa: BLE001 — any Pillow/codec failure falls back to verbatim PNG
+        return None
+
+    if not jpeg_bytes or len(jpeg_bytes) * 2 > len(decoded):
+        return None
+    return jpeg_bytes
 
 
 def _is_line_art_bytes(data: bytes, info: ImageInfo) -> bool:

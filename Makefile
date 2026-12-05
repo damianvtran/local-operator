@@ -15,7 +15,7 @@
 #
 
 # Declare all targets as phony (not representing files)
-.PHONY: server dev-server cli openapi test test-affected merge-gate fast-gate coverage format lint type-check check-changed adapter-osworld security clean help setup-python install
+.PHONY: server dev-server cli openapi test test-affected test-cached merge-gate fast-gate release-check coverage format lint type-check check-changed adapter-osworld security clean help setup-python install
 
 # Default target when running 'make' without arguments
 .DEFAULT_GOAL := help
@@ -149,6 +149,25 @@ test-affected: ## Run the tests this branch's diff affects; print PR evidence
 	@base="$$(git merge-base origin/main HEAD 2>/dev/null || git rev-parse origin/main)"; \
 	.venv/bin/python scripts/affected_tests.py --since "$$base" --python .venv/bin/python --evidence
 
+# Run unit tests with content-addressed cross-branch caching (shared across local
+# worktrees in ~/.cache/local-operator/test-cache/v1/). Pure in-process unit test
+# files whose exact runtime + top-level-import + data + directory + env inputs are
+# unchanged skip instantly; GUARD_TESTS, subprocess/walk tests, tests/e2e/, and
+# any edited/impacted test always run. Pass TESTS="tests/unit/..." to target a
+# directory or file, NO_CACHE=1 to bypass lookup, and PYTEST_ARGS="-k ..." for
+# extra pytest flags; default runs the branch's affected selection.
+test-cached: ## Run unit tests with cross-branch content-addressed caching
+	@extra_flags=""; \
+	if [ -n "$(NO_CACHE)" ] && [ "$(NO_CACHE)" != "0" ]; then extra_flags="--no-cache"; fi; \
+	pytest_tail=""; \
+	if [ -n "$(PYTEST_ARGS)" ]; then pytest_tail="-- $(PYTEST_ARGS)"; fi; \
+	if [ -n "$(TESTS)" ]; then \
+		.venv/bin/python scripts/test_cache.py run --python .venv/bin/python $$extra_flags $(TESTS) $$pytest_tail; \
+	else \
+		base="$$(git merge-base origin/main HEAD 2>/dev/null || git rev-parse origin/main)"; \
+		.venv/bin/python scripts/test_cache.py run --python .venv/bin/python $$extra_flags --affected --since "$$base" $$pytest_tail; \
+	fi
+
 # RE-ARM THE MERGE GATE on PR=<number>.
 #
 # The full suite runs on a pull request ONLY for a `labeled` event, because
@@ -194,13 +213,41 @@ test-affected: ## Run the tests this branch's diff affects; print PR evidence
 # Auth failures refuse; unusable responses require the manual override. The explicit
 # I_KNOW_A_GATE_RUN_EXISTS=1 override skips the lookup with a visible warning,
 # so even an unreachable API cannot prevent an intentional arm.
+#
+# FAST-CI FIRST (GH #4194/#4215/#4145). Before ANY label write the ritual runs
+# the same cost-gate helper the runner's `precondition` job runs
+# (scripts/fast_gate_check.py --local) and REFUSES to arm unless `CI Gate` is
+# already green on this exact head. Why: the runner check is fail-closed and
+# deliberately never waits (a waiting precondition would hold a runner from the
+# same saturated pool the pending ci.yml run is queued for; ci.yml pull_request
+# runs measured 2026-11-17..18, n=140: median 46 min, p90 137 min, max 210 min
+# created->completed). So arming early bought a red `Merge gate (full suite)`
+# that looked like a test failure and a manual re-arm: 21 of 92 red gate runs
+# 2026-11-15..18 were exactly `ci.yml run <id> is queued, not finished`.
+# Refusing here costs no runner minutes and leaves no red check. Helper exit
+# codes: 0 green -> arm; 1 not green (pending/red/absent) -> refuse, no label
+# changed; 3 could not decide (API/token unavailable locally) -> warn and arm,
+# because the runner still decides fail-closed and a local outage must not
+# block an arm. FAST_GATE_HELPER is overridable only so the hygiene test can
+# stub the decision; the runner never reads it.
+# Helpers resolve from the checkout the gate is run IN (git root of the
+# invocation cwd, which is also the repo `gh` acts on), not from the Makefile's
+# own directory: `make -f <copy elsewhere>/Makefile merge-gate` used to look for
+# scripts/ next to the copy, and a missing advisory helper read as a lookup
+# outage that armed WITHOUT duplicate detection. Falls back to the Makefile's
+# directory outside a git checkout (`:=` captures it before MAKEFILE_LIST grows).
+MERGE_GATE_MAKEFILE_DIR := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
+MERGE_GATE_ROOT = $(or $(shell git rev-parse --show-toplevel 2>/dev/null),$(MERGE_GATE_MAKEFILE_DIR))
+FAST_GATE_HELPER ?= $(MERGE_GATE_ROOT)/scripts/fast_gate_check.py
+# Not overridable: tests stub `gh` beneath it, never the advisory itself.
+MERGE_GATE_ADVISORY_HELPER = $(MERGE_GATE_ROOT)/scripts/merge_gate_advisory.py
 # Prints the triggered run and how to follow it.
 # One-shot client check of the cost gate the full suite's `precondition` job
 # enforces on the runner (scripts/fast_gate_check.py, GH #4074): is `CI Gate`
 # green for this PR's exact head? Prints the verdict and exits; it NEVER waits
 # (poll with `gh pr checks <n> --watch` or a monitor, not a sleeping runner or
-# a blocked make). Run it before `make merge-gate` to avoid arming a gate that
-# will fail fast on a pending/red head.
+# a blocked make). `make merge-gate` runs the same check itself before arming
+# and refuses on a pending/red head, so this target is for a quick look.
 fast-gate: ## Check fast CI is green for PR=<number>'s head (no waiting)
 	@set -e; \
 	if [ -z "$(PR)" ]; then echo "usage: make fast-gate PR=<number>" >&2; exit 2; fi; \
@@ -212,22 +259,76 @@ fast-gate: ## Check fast CI is green for PR=<number>'s head (no waiting)
 	python3 "$(dir $(abspath $(lastword $(MAKEFILE_LIST))))scripts/fast_gate_check.py" --local \
 	  --event pull_request --repo "$$repo" --pr "$(PR)" --head-sha "$$1" --head-repo "$$2"
 
+# THE RELEASE PRE-CUT CHECK (GH #4074 cut 1). Ordinary main pushes are batched
+# (the hourly schedule tests the newest tip), so "main was green recently" no
+# longer proves the commit you tag was tested. Run this with the EXACT SHA you
+# pass to `gh release create --target`; it exits 0 only when a full-suite run
+# on that SHA concluded success with the full matrix (both Python legs, linux
+# and macOS tui-e2e, coverage, a green aggregate). A batched/skipped run is a
+# run-level "success" with nothing run, which is why the jobs are read.
+# Deliberately NOT a step in publish.yml: that runs after the tag and Release
+# exist, so a refusal there would strand a half-made release.
+release-check: ## Refuse a release cut unless SHA=<40-hex> has a green full-matrix full-suite run
+	@set -e; \
+	if [ -z "$(SHA)" ]; then echo "usage: make release-check SHA=<40-hex main SHA>" >&2; exit 2; fi; \
+	repo="$$(gh repo view --json nameWithOwner --jq .nameWithOwner)"; \
+	python3 "$(dir $(abspath $(lastword $(MAKEFILE_LIST))))scripts/fast_gate_check.py" --local \
+	  --event release-check --release-check --repo "$$repo" --sha "$(SHA)"
+
+# RERUN-FAILED FIRST (GH #4074, cut 2). When the newest full-suite
+# pull_request run for the PR's CURRENT head completed failure/cancelled/
+# timed_out, the ritual runs `gh run rerun <id> --failed` instead of the label
+# dance. Why: a red gate used to cost a whole new full run (190 of 539 gate
+# runs failed, Nov 17-23), usually for one red shard. A failed-only rerun
+# re-runs the failed and fail-fast-cancelled shards plus their dependents
+# (coverage-report, the aggregate) and keeps the passing shards, all on the
+# SAME run: same head SHA, same `changes` outputs (so the same `gate_base` merge
+# tree), same carried precondition. Measured on run 45325871121 (PR #4508):
+# attempt 1 had shard 3 failed and 0/2/4 cancelled; attempt 2 re-ran exactly
+# those four, listed shards 1/5 + tui-e2e as carried `success`, and
+# coverage-report combined attempt-1 coverage artifacts. The aggregate still
+# passes only when every needed job of the run is success/skipped (see
+# full-suite.yml `merge-gate`). Anything else takes the FRESH label arm below:
+# a new head (no run for this SHA), a green or still-active newest run, a
+# refused rerun (e.g. a run older than GitHub's 30-day rerun window), or
+# MERGE_GATE_FRESH=1 (the owner wants the PR re-tested on today's main tip:
+# a rerun keeps the original run's `gate_base`). The path taken is printed as
+# `path: RERUN-FAILED` / `path: FRESH ...`. The duplicate-arm advisory and the
+# fast-CI pre-check above run first on both paths, unchanged.
+MERGE_GATE_FRESH ?=
 merge-gate: ## Re-arm the full-suite merge gate on PR=<number>
 	@set -e; \
 	if [ -z "$(PR)" ]; then echo "usage: make merge-gate PR=<number>" >&2; exit 2; fi; \
+	for helper in "$(FAST_GATE_HELPER)" "$(MERGE_GATE_ADVISORY_HELPER)"; do \
+	  [ -f "$$helper" ] || { echo "make merge-gate: helper not found: $$helper (resolved from $(MERGE_GATE_ROOT)); run it from inside a local-operator checkout; no label changed" >&2; exit 1; }; \
+	done; \
 	command -v jq >/dev/null 2>&1 \
 	  || { echo "make merge-gate: jq is required (the run list is filtered with 'jq --arg', which gh's --jq cannot take); install it, e.g. 'brew install jq'" >&2; exit 1; }; \
-	spec="$$(gh pr view "$(PR)" --json state,headRefOid,headRefName \
-	  --jq '.state + " " + .headRefOid + " " + .headRefName')" \
+	spec="$$(gh pr view "$(PR)" --json state,headRefOid,headRefName,headRepository,headRepositoryOwner \
+	  --jq '.state + " " + .headRefOid + " " + .headRefName + " " + .headRepositoryOwner.login + "/" + .headRepository.name')" \
 	  || { echo "make merge-gate: PR #$(PR) not found (gh pr view failed); pass the number, e.g. PR=3631" >&2; exit 1; }; \
-	set -- $$spec; state="$$1"; head_sha="$$2"; head="$$3"; \
+	set -- $$spec; state="$$1"; head_sha="$$2"; head="$$3"; head_repo="$$4"; \
 	if [ "$$state" != "OPEN" ]; then \
 	  echo "make merge-gate: PR #$(PR) is $$state, not OPEN; only an open PR can be re-armed" >&2; exit 1; \
+	fi; \
+	repo="$$(gh repo view --json nameWithOwner --jq .nameWithOwner)" || repo=""; \
+	fast_rc=0; \
+	fast_out="$$(python3 "$(FAST_GATE_HELPER)" --local --event pull_request --repo "$$repo" \
+	  --pr "$(PR)" --head-sha "$$head_sha" --head-repo "$$head_repo" 2>&1)" || fast_rc=$$?; \
+	if [ "$$fast_rc" = 0 ]; then \
+	  printf '%s\n' "$$fast_out" | sed -n '/^FAST-CI/{p;q;}'; \
+	elif [ "$$fast_rc" = 3 ]; then \
+	  echo "WARNING: could not confirm fast CI locally; arming anyway, the runner's precondition still fails closed: $$(printf '%s\n' "$$fast_out" | sed -n '/^FAST-CI/{p;q;}')" >&2; \
+	else \
+	  echo "make merge-gate: NOT ARMED on PR #$(PR) ($$head_sha); no label changed. Arming now would only produce a red 'PRECONDITION NOT MET' gate." >&2; \
+	  printf '%s\n' "$$fast_out" >&2; \
+	  echo "  wait for CI Gate (gh pr checks $(PR) --watch, or a monitor), then re-run: make merge-gate PR=$(PR)" >&2; \
+	  exit 1; \
 	fi; \
 	if [ "$(I_KNOW_A_GATE_RUN_EXISTS)" = "1" ]; then \
 	  echo "WARNING: I_KNOW_A_GATE_RUN_EXISTS=1: existing-gate lookup did not run (skipped); intentionally arming without duplicate detection" >&2; \
 	else \
-	advisory_helper="$(dir $(abspath $(lastword $(MAKEFILE_LIST))))scripts/merge_gate_advisory.py"; \
+	advisory_helper="$(MERGE_GATE_ADVISORY_HELPER)"; \
 	advisory_deadline="$$(python3 -c 'import time; print(time.monotonic() + 17)')"; \
 	for active_status in queued in_progress pending waiting requested; do \
 	  if active="$$(python3 "$$advisory_helper" "$$advisory_deadline" \
@@ -253,9 +354,42 @@ merge-gate: ## Re-arm the full-suite merge gate on PR=<number>
 	  fi; \
 	done; \
 	fi; \
-	prev="$$(gh run list --workflow=full-suite.yml --event=pull_request --branch "$$head" --limit 20 \
-	  --json databaseId,headSha \
-	  | jq -r --arg sha "$$head_sha" '[.[] | select(.headSha == $$sha)] | .[0].databaseId // empty')" || prev=""; \
+	newest="$$(gh run list --workflow=full-suite.yml --event=pull_request --branch "$$head" --limit 20 \
+	  --json databaseId,headSha,status,conclusion,attempt,url \
+	  | jq -r --arg sha "$$head_sha" '[.[] | select(.headSha == $$sha)] | .[0] | select(. != null) | "\(.databaseId) \(.status // "-") \(.conclusion // "-") \(.attempt // 0) \(.url // "-")"')" || newest=""; \
+	prev="$${newest%% *}"; \
+	if [ -n "$$newest" ] && [ "$(MERGE_GATE_FRESH)" != "1" ]; then \
+	  set -- $$newest; rr_id="$$1"; rr_status="$$2"; rr_conclusion="$$3"; rr_attempt="$$4"; rr_url="$$5"; \
+	  if [ "$$rr_status" = completed ] && case "$$rr_conclusion" in failure|cancelled|timed_out) true;; *) false;; esac; then \
+	    if rr_err="$$(gh run rerun "$$rr_id" --failed 2>&1)"; then \
+	      rr_now=""; i=0; \
+	      while [ $$i -lt 12 ]; do \
+	        i=$$((i + 1)); \
+	        rr_now="$$(gh run view "$$rr_id" --json attempt --jq .attempt 2>/dev/null)" || rr_now=""; \
+	        if [ -n "$$rr_now" ] && [ "$$rr_now" -gt "$$rr_attempt" ] 2>/dev/null; then break; fi; \
+	        rr_now=""; sleep 5; \
+	      done; \
+	      if [ -z "$$rr_now" ]; then \
+	        echo "make merge-gate: gh accepted 'gh run rerun $$rr_id --failed' but the run's attempt did not move past $$rr_attempt within 60 s; no label changed" >&2; \
+	        echo "  check: gh run view $$rr_id; a fresh run instead: make merge-gate PR=$(PR) MERGE_GATE_FRESH=1" >&2; \
+	        exit 1; \
+	      fi; \
+	      echo "path: RERUN-FAILED (run $$rr_id was $$rr_conclusion on $$head_sha; attempt $$rr_attempt -> $$rr_now; passing shards kept, failed/cancelled shards and the aggregate re-run; no label changed)"; \
+	      echo "re-armed the merge gate on PR #$(PR) ($$head)"; \
+	      echo "  run:    $$rr_url"; \
+	      echo "  follow: gh run watch $$rr_id --exit-status"; \
+	      echo "  checks: gh pr checks $(PR)"; \
+	      exit 0; \
+	    fi; \
+	    echo "path: FRESH (fallback): 'gh run rerun $$rr_id --failed' refused: $$(printf '%s' "$$rr_err" | tr '\n' ' ')" >&2; \
+	  else \
+	    echo "path: FRESH: newest gate run $$rr_id on $$head_sha is $$rr_status/$$rr_conclusion, not a completed failure/cancel to re-run"; \
+	  fi; \
+	elif [ "$(MERGE_GATE_FRESH)" = "1" ]; then \
+	  echo "path: FRESH: MERGE_GATE_FRESH=1 asked for a whole new run"; \
+	else \
+	  echo "path: FRESH: no earlier gate run on $$head_sha (new head, or none listed)"; \
+	fi; \
 	since="$$(date -u +%Y-%m-%dT%H:%M:%SZ)"; \
 	gh label create ready-to-merge --color 0E8A16 \
 	  --description "Run the full-suite merge gate on this PR" 2>/dev/null || true; \

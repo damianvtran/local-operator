@@ -2549,10 +2549,15 @@ def test_the_hint_fits_one_line_at_every_width():
     import asyncio
 
     async def run():
-        for width, height in ((50, 16), (60, 20), (70, 24), (110, 24), (160, 40)):
-            app = OperatorApp(lambda: _factory(FakeSession()))
-            async with app.run_test(size=(width, height)) as pilot:
-                screen = await _push(pilot, app, _tall_report_agg())
+        sizes = ((50, 16), (60, 20), (70, 24), (110, 24), (160, 40))
+        app = OperatorApp(lambda: _factory(FakeSession()))
+        async with app.run_test(size=sizes[0]) as pilot:
+            screen = await _push(pilot, app, _tall_report_agg())
+            for width, height in sizes:
+                if (app.size.width, app.size.height) != (width, height):
+                    await pilot.resize_terminal(width, height)
+                    await pilot.pause()
+                assert (app.size.width, app.size.height) == (width, height)
                 box = screen._hint.content_size.width
                 text = screen._hint_text(scrollable=True).plain
                 assert cell_len(text) <= box, (
@@ -2573,26 +2578,20 @@ def test_the_hint_fits_one_line_at_every_width():
 
 
 def test_the_hint_sheds_esc_before_it_abbreviates_the_expand_key():
-    """D5 — the ladder contradicted its own documented rule at its third rung.
-
-    The rule beside the tiers is that ``esc back`` is shed BEFORE the expand
-    keys: ``esc`` is the one key a reader tries unprompted on a modal, and
-    ``enter``/``e`` are the ones they cannot guess. The 44-50 column band broke
-    it — boxes of 33-39 cells took ``esc back · ↑↓ row · enter · e all`` (33
-    cells) and left ``enter · e all`` to be read as two unexplained keys, while
-    ``↑↓ row · enter expand · e all`` is 29 cells and fits every box in the band.
-
-    Pinned as the rule rather than as a string: any tier that keeps ``esc back``
-    while abbreviating ``expand`` away is the inversion, at any width.
-    """
+    """D5 — the ladder contradicted its own documented rule at its third rung."""
     import asyncio
 
     async def run():
         seen_short_tier = False
-        for width in range(40, 76, 2):
-            app = OperatorApp(lambda: _factory(FakeSession()))
-            async with app.run_test(size=(width, 24)) as pilot:
-                screen = await _push(pilot, app, _tall_report_agg())
+        widths = range(40, 76, 2)
+        app = OperatorApp(lambda: _factory(FakeSession()))
+        async with app.run_test(size=(40, 24)) as pilot:
+            screen = await _push(pilot, app, _tall_report_agg())
+            for width in widths:
+                if app.size.width != width:
+                    await pilot.resize_terminal(width, 24)
+                    await pilot.pause()
+                assert app.size.width == width
                 text = screen._hint_text(scrollable=True).plain
                 assert cell_len(text) <= screen._hint.content_size.width, text
                 if "esc back" in text:

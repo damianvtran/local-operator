@@ -304,6 +304,31 @@ def test_an_edited_mirror_becomes_locally_authored_and_stops_following_its_origi
     assert peer_registry.get_agent_system_prompt(author_id) == "v2 written HERE"
 
 
+def test_peer_bundle_does_not_activate_or_erase_local_role_suggestions(tmp_path: Path) -> None:
+    author, peer = _root(tmp_path / "author"), _root(tmp_path / "peer")
+    agent_id = _make_agent(author, "scout", prompt="original")
+    source = AgentRegistry(author)
+    source.update_agent(
+        agent_id, _edit_fields(suggested_model="test/source-only", suggested_effort="low")
+    )
+    bundle = definitions.local_bundle(author)
+    assert "source-only" not in json.dumps(bundle)
+    origin = bundle["origin_device"]
+    # An unknown field in an old or forged bundle is not local authority.
+    bundle["agents"][0]["fields"]["suggested_model"] = "test/peer-authored"
+    assert definitions.apply_bundle(peer, bundle, origin_device=origin)["installed"]
+    receiver = AgentRegistry(peer)
+    assert receiver.get_agent(agent_id).suggested_model == ""
+    receiver.update_agent(
+        agent_id, _edit_fields(suggested_model="test/receiver-only", suggested_effort="high")
+    )
+    source.set_agent_system_prompt(agent_id, "updated")
+    updated = definitions.apply_bundle(peer, definitions.local_bundle(author), origin_device=origin)
+    assert updated["updated"]
+    row = AgentRegistry(peer).get_agent(agent_id)
+    assert (row.suggested_model, row.suggested_effort) == ("test/receiver-only", "high")
+
+
 def test_a_mirror_follows_its_origin_and_a_different_origin_may_not_take_the_name(
     tmp_path: Path,
 ) -> None:

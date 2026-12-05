@@ -96,6 +96,8 @@ class FakeSession:
         #: double. Declared here rather than attached per-test so the shape is
         #: part of the double's contract.
         self.mcp_manager: Any = None
+        #: A fired cache keep-alive's task, which ``is_busy`` counts as work.
+        self._keepalive_fire_task: asyncio.Future[None] | None = None
         #: The boot record the listing consults when there is NO manager, since
         #: discovery that raised never assigns one and records itself here
         #: instead. ``None`` is the not-yet-wired state; a test wanting the
@@ -245,6 +247,56 @@ class FakeSession:
 
             store = self._variables = VariableStore(cwd="/tmp", env={})
         return store
+
+    # -- operator -> subagent composer family (docs/SUBAGENT_COMPOSER.md §3) --
+    # ``SessionProtocol`` declares these five on BOTH session kinds, so a double
+    # without them no longer types as a session at all: every boot against it
+    # becomes a pyright error, which is the drift the declaration exists to
+    # catch. Mirror the owner (``Session._child_comms``) rather than invent an
+    # ack: delegate to ``_subagent_comms`` when a test installed one, otherwise
+    # refuse with ``unknown_job`` exactly as a session that never delegated does.
+
+    def _child_comms(self) -> Any:
+        from local_operator.session.errors import ChildInputRefused
+
+        comms = getattr(self, "_subagent_comms", None)
+        if comms is None or not callable(getattr(comms, "operator_input", None)):
+            raise ChildInputRefused("unknown_job", job_id="")
+        return comms
+
+    async def child_input(
+        self,
+        job_id: str,
+        message: Any,
+        *,
+        delivery: str | None = None,
+        resume: bool = False,
+        model: str | None = None,
+    ) -> dict[str, Any]:
+        return await self._child_comms().operator_input(
+            job_id, message, delivery=delivery, resume=resume, model=model
+        )
+
+    async def child_set_model(
+        self,
+        job_id: str,
+        *,
+        provider: str | None = None,
+        model_id: str | None = None,
+        effort: str | None = None,
+    ) -> dict[str, Any]:
+        return await self._child_comms().operator_set_model(
+            job_id, provider=provider, model_id=model_id, effort=effort
+        )
+
+    async def child_recall(self, job_id: str, command_id: str) -> bool:
+        return bool(self._child_comms().recall_steer(job_id, command_id))
+
+    async def child_pause(self, job_id: str, *, reason: str = "") -> dict[str, Any]:
+        return await self._child_comms().operator_pause(job_id, reason=reason)
+
+    async def child_status(self, job_id: str) -> dict[str, Any]:
+        return self._child_comms().child_status(job_id)
 
     async def variables_op(
         self, action: str, key: str = "", value: str = "", value_type: str = ""
@@ -683,6 +735,22 @@ async def test_a_signal_exit_refuses_parked_and_later_gates() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_reopened_serving_handle_parks_a_card_instead_of_refusing() -> None:
+    """R1 on #4355, on the production handle: after the reopen a gate parks a card."""
+    handle, _ = make_handle(auto_approve=False)
+    handle.refuse_gates_for_exit()
+    assert await asyncio.wait_for(handle._approval_gate("bash", "x"), timeout=1) is False
+    handle.reopen_gates_after_yield()
+    parked = asyncio.ensure_future(handle._approval_gate("bash", "Allow?"))
+    await asyncio.sleep(0)
+    assert not parked.done(), "the gate parked on the operator instead of refusing"
+    assert len(handle._pending_futures) == 1
+    (request_id,) = handle._pending_futures
+    await handle.approval_answer(request_id, True, False)
+    assert await asyncio.wait_for(parked, timeout=1) is True
+
+
+@pytest.mark.asyncio
 async def test_a_signal_between_two_questions_does_not_park_the_second() -> None:
     """m1 (agent review round 2 on #3028): the exit flag is re-read per question.
 
@@ -848,6 +916,21 @@ async def test_detached_background_work_is_busy_until_done() -> None:
     handle._background_tasks.add(future)
     assert handle.is_busy() is True
     future.set_result(None)
+    assert handle.is_busy() is False
+
+
+@pytest.mark.asyncio
+async def test_an_in_flight_cache_keepalive_fire_is_busy_until_done() -> None:
+    """The fire runs as a SESSION background task after the wake pump returns.
+
+    Uncounted, the relaunched runtime idle-exited 3 s later and cancelled any
+    ping slower than that (15% of ping-shaped requests on the chief of staff).
+    """
+    handle, session = make_handle()
+    fire: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    session._keepalive_fire_task = fire
+    assert handle.is_busy() is True
+    fire.set_result(None)
     assert handle.is_busy() is False
 
 

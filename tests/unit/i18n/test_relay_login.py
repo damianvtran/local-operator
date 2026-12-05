@@ -343,6 +343,11 @@ def test_script_comment_escape_mutations_fail_normal_gate(
     path.parent.mkdir(parents=True)
     path.write_text(source)
     monkeypatch.setattr(i18n_check, "REPO", tmp_path)
+    # Stub shipped catalogue validation: these synthetic temp-tree tests exercise
+    # the HTML/JS login scanner gate, while shipped catalogues are checked in
+    # ``test_check.py``. Without the stub each parametrized case re-validates
+    # every shipped catalogue file in the repo.
+    monkeypatch.setattr(i18n_check, "check_catalogues", lambda: [])
     assert i18n_check.main([]) == 1
 
 
@@ -361,6 +366,7 @@ def test_script_comments_and_allowlisted_keys_still_pass_normal_gate(
     path.parent.mkdir(parents=True)
     path.write_text(source)
     monkeypatch.setattr(i18n_check, "REPO", tmp_path)
+    monkeypatch.setattr(i18n_check, "check_catalogues", lambda: [])
     assert i18n_check.main([]) == 0
 
 
@@ -376,6 +382,7 @@ def test_mutation_fails_normal_checker(i18n_check, monkeypatch, tmp_path) -> Non
     source = (ROOT / "local_operator/mobile/daemon.py").read_text()
     path.write_text(source.replace("</form>", "<p>New login copy</p></form>"))
     monkeypatch.setattr(i18n_check, "REPO", tmp_path)
+    monkeypatch.setattr(i18n_check, "check_catalogues", lambda: [])
     assert i18n_check.main([]) == 1
 
 

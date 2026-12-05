@@ -23,16 +23,21 @@ import contextlib
 import copy
 import email.utils
 import functools
+import hashlib
 import json
 import logging
 import math
+import os
 import re
 import time
 import unicodedata
+import urllib.parse
 import uuid
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections import Counter, OrderedDict
+from collections.abc import AsyncIterator, Collection, Mapping, Sequence
 from datetime import timezone
-from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
+from itertools import groupby
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol, runtime_checkable
 
 import httpx
 
@@ -45,6 +50,7 @@ from local_operator.compaction.tokens import (
     document_render_excess,
     estimate_messages_tokens,
 )
+from local_operator.env import DEFAULT_RADIENT_API_BASE_URL
 from local_operator.harness.types import (
     AgentTool,
     AudioContent,
@@ -66,13 +72,25 @@ from local_operator.harness.types import (
 )
 from local_operator.incidents import CONTEXT_LENGTH_MARKERS
 from local_operator.model import tariff
+from local_operator.model.ids import (
+    _strip_gemini_segment,
+    gemini_model_version,
+    is_gemini_2_5_or_later,
+    is_gemini_3_or_later,
+    is_gemini_4_or_later,
+    is_gemini_model,
+    openai_developer_instructions_model,
+)
 from local_operator.model.speed import (
     DIALECT_ANTHROPIC_SPEED,
     DIALECT_SERVICE_TIER,
     FastModeSupport,
     fast_mode_support,
 )
-from local_operator.providers.account_affinity import set_wire_hint
+from local_operator.providers.account_affinity import (
+    record_inline_ui_wire_receipt,
+    set_wire_hint,
+)
 from local_operator.providers.context import bind_native_context
 from local_operator.providers.documents import (
     DocumentBudget,
@@ -84,7 +102,13 @@ from local_operator.providers.documents import (
     document_text_cap,
     fallback_document_text,
 )
-from local_operator.providers.failover import ProviderError
+from local_operator.providers.failover import (
+    RADIENT_PROMO_BILLING_CODES,
+    RADIENT_PROMO_ERROR_CODES,
+    ProviderError,
+    extract_radient_promo_code,
+    is_radient_provider,
+)
 from local_operator.providers.image_rejection import stream_with_rejected_image_retry
 from local_operator.providers.replay import (
     REASONING_ECHO_PLACEHOLDER,
@@ -271,6 +295,24 @@ def _stream_id(value: Any) -> str | None:
         return None
     trimmed = value.strip()
     return trimmed or None
+
+
+def _native_stream_start(
+    request: ChatRequest,
+    response_id: str,
+    *,
+    cache_miss_type: str | None = None,
+    cache_missed_tokens: int = 0,
+) -> StreamStartEvent:
+    event = StreamStartEvent(
+        response_id=response_id,
+        cache_miss_type=cache_miss_type,
+        cache_missed_tokens=cache_missed_tokens,
+    )
+    # Failover may change the wire selector without changing the display
+    # model. Do not put a native response ID in that display model's namespace.
+    event._native_selector = (request.model.provider, request.model.model_id)
+    return event
 
 
 #: Longest provider display name we will carry back as a cache pin.
@@ -541,18 +583,180 @@ def _extract_error_message(response: httpx.Response, payload: Any = _UNSET) -> s
             upstream = _openrouter_upstream_text(error)
             if message and upstream and upstream not in message:
                 return _capped(f"{message}: {upstream}")
-            resolved = message or upstream or _first_text(error.get("status"), error.get("code"))
+            resolved = (
+                message
+                or upstream
+                or _first_text(error.get("status"), error.get("code"), error.get("type"))
+            )
             if resolved:
                 return _capped(resolved)
         else:
-            direct = _first_text(error, payload.get("message"), payload.get("detail"))
+            direct = _first_text(
+                error,
+                payload.get("message"),
+                payload.get("detail"),
+                payload.get("code"),
+                payload.get("type"),
+            )
             if direct:
                 return _capped(direct)
+        # Never fall back to dumping raw JSON containing an unvalidated
+        # ``action_url`` field when a structured payload has no text.
+        if "action_url" in payload or (isinstance(error, Mapping) and "action_url" in error):
+            return ""
     return _capped(response.text)
 
 
 def _capped(text: str) -> str:
     return text.strip()[:MAX_ERROR_MESSAGE_CHARS].strip()
+
+
+_RESPONSES_EVENT_DISCRIMINATORS: frozenset[str] = frozenset({"response.failed", "error"})
+
+
+def _response_request_url(response: httpx.Response) -> httpx.URL | None:
+    """Return ``response.request.url`` when attached, else ``None``."""
+    try:
+        return response.request.url
+    except RuntimeError:
+        return None
+
+
+def _is_radient_request(
+    provider: str | None = None,
+    url: str | httpx.URL | None = None,
+) -> bool:
+    """Whether a wire error came from Radient (provider flavour or official host).
+
+    Mirrors :meth:`OpenAICompatClient._radient_correlation_headers`: an explicit
+    ``radient`` / ``radient-key`` provider matches even against custom or
+    loopback base URLs, and a custom provider targeting ``api.radienthq.com``
+    matches by host. Any other provider or host stays isolated from Radient
+    promo handling.
+    """
+    if is_radient_provider(provider):
+        return True
+    if url is not None:
+        try:
+            parsed = url if isinstance(url, httpx.URL) else httpx.URL(str(url))
+            if (parsed.host or "").lower() == "api.radienthq.com":
+                return True
+        except Exception:
+            return False
+    return False
+
+
+def _extract_error_code_from_mapping(
+    mapping: Mapping[str, Any],
+    *,
+    prefer_radient_promo: bool = False,
+    skip_types: frozenset[str] = frozenset(),
+) -> str | None:
+    """Extract ``code`` / ``type`` from one error mapping."""
+    candidates: list[str] = []
+    for key in ("code", "type"):
+        raw = mapping.get(key)
+        if not isinstance(raw, str):
+            continue
+        cleaned = raw.strip()
+        if not cleaned:
+            continue
+        if key == "type" and cleaned in skip_types:
+            continue
+        candidates.append(cleaned)
+    if prefer_radient_promo:
+        for candidate in candidates:
+            if candidate.lower() in RADIENT_PROMO_ERROR_CODES:
+                return candidate.lower()
+    return candidates[0] if candidates else None
+
+
+def _extract_error_code(payload: Any, *, prefer_radient_promo: bool = False) -> str | None:
+    """Extract a structured string error code/type from an error JSON payload.
+
+    Inspects nested ``error`` (or ``response.error``) before top-level
+    ``code`` / ``type`` and ignores SSE event discriminators
+    (``response.failed`` / ``error``). Prefers a known Radient promo code over a
+    generic envelope type ONLY when ``prefer_radient_promo=True`` (Radient
+    requests), so e.g. ``{"type": "invalid_request_error", "code":
+    "promo_request_cost_limit"}`` keeps the promo code without affecting other
+    providers.
+    """
+    if not isinstance(payload, Mapping):
+        return None
+    candidates: list[str] = []
+    error = payload.get("error")
+    if isinstance(error, Mapping):
+        nested = _extract_error_code_from_mapping(error, prefer_radient_promo=prefer_radient_promo)
+        if nested is not None:
+            candidates.append(nested)
+    response_obj = payload.get("response")
+    if isinstance(response_obj, Mapping):
+        resp_error = response_obj.get("error")
+        if isinstance(resp_error, Mapping):
+            nested = _extract_error_code_from_mapping(
+                resp_error, prefer_radient_promo=prefer_radient_promo
+            )
+            if nested is not None:
+                candidates.append(nested)
+    top = _extract_error_code_from_mapping(
+        payload,
+        prefer_radient_promo=prefer_radient_promo,
+        skip_types=_RESPONSES_EVENT_DISCRIMINATORS,
+    )
+    if top is not None:
+        candidates.append(top)
+    if prefer_radient_promo:
+        for candidate in candidates:
+            if candidate.lower() in RADIENT_PROMO_ERROR_CODES:
+                return candidate.lower()
+    return candidates[0] if candidates else None
+
+
+def _safe_action_url(value: Any) -> str | None:
+    """Validate a provider-supplied ``action_url`` as a plain ``https://`` URL.
+
+    Rejects non-https schemes, whitespace, terminal control/format characters
+    (C0/C1/bidi), and ``userinfo@`` netlocs before the URL can reach a terminal.
+    """
+    if not isinstance(value, str) or not value:
+        return None
+    for char in value:
+        if char.isspace() or unicodedata.category(char) in ("Cc", "Cf"):
+            return None
+    try:
+        parts = urllib.parse.urlsplit(value)
+    except ValueError:
+        return None
+    if parts.scheme != "https" or not parts.netloc or "@" in parts.netloc:
+        return None
+    return value
+
+
+def _extract_action_url(payload: Any, *, error: Any = None) -> str | None:
+    """Extract and validate an optional ``action_url`` from an error payload."""
+    if isinstance(error, Mapping):
+        resolved = _safe_action_url(error.get("action_url"))
+        if resolved is not None:
+            return resolved
+    if not isinstance(payload, Mapping):
+        return None
+    nested_error = payload.get("error")
+    if isinstance(nested_error, Mapping):
+        resolved = _safe_action_url(nested_error.get("action_url"))
+        if resolved is not None:
+            return resolved
+    response_obj = payload.get("response")
+    if isinstance(response_obj, Mapping):
+        resp_error = response_obj.get("error")
+        if isinstance(resp_error, Mapping):
+            resolved = _safe_action_url(resp_error.get("action_url"))
+            if resolved is not None:
+                return resolved
+        resolved = _safe_action_url(response_obj.get("action_url"))
+        if resolved is not None:
+            return resolved
+    return _safe_action_url(payload.get("action_url"))
 
 
 def _attributed_relay_message(message: str, error: Mapping[str, Any]) -> str:
@@ -965,7 +1169,105 @@ def _openrouter_no_route(status: int | None, message: str) -> bool:
     return any(marker in lowered for marker in _OPENROUTER_NO_ROUTE_MARKERS)
 
 
-def _compat_stream_error(chunk: Mapping[str, Any]) -> ProviderError:
+# A code-less error from the upstream HTTP/2 body reader, not the generic
+# “Stream error” heading (which can also carry a provider's refusal).
+_H2_BODY_READ_STREAM_ERROR = "Stream error: h2 protocol error: error reading a body from connection"
+
+
+def _has_explicit_error_disposition(fields: Mapping[str, Any]) -> bool:
+    # OpenRouter's Chat Completions SSE schema also carries the normalized
+    # error type and original provider code in metadata. A status-less
+    # classification must not override either, wherever the gateway put it.
+    metadata = fields.get("metadata")
+    return any(key in fields for key in ("code", "status", "type", "error_type")) or (
+        isinstance(metadata, Mapping)
+        and any(key in metadata for key in ("error_type", "provider_code"))
+    )
+
+
+def _is_simple_h2_body_read_frame(chunk: Mapping[str, Any], data: str) -> bool:
+    # Only the synthetic simple frame qualifies without an authoritative code.
+    # An extra field may carry a disposition hidden by message rendering (for
+    # example metadata.raw). Leave unknown shapes on the ordinary error path;
+    # coded relay failures have their own classifier in failover.
+    if chunk.keys() != {"error", "id", "object", "created", "model", "choices"}:
+        return False
+    error, choices = chunk["error"], chunk["choices"]
+    if not isinstance(error, Mapping) or error != {"message": _H2_BODY_READ_STREAM_ERROR}:
+        return False
+    response_id, model, created = chunk["id"], chunk["model"], chunk["created"]
+    if not (
+        chunk["object"] == "chat.completion.chunk"
+        and isinstance(response_id, str)
+        and response_id.strip()
+        and isinstance(model, str)
+        and model.strip()
+        and type(created) is int
+        and created >= 0
+        and isinstance(choices, list)
+        and len(choices) == 1
+    ):
+        return False
+    choice = choices[0]
+    # JSON booleans and floats compare equal to Python integers. They aren't
+    # valid index framing and must not qualify by equality alone.
+    if not (
+        isinstance(choice, Mapping)
+        and type(choice.get("index")) is int
+        and choice == {"index": 0, "delta": {}, "finish_reason": "error"}
+    ):
+        return False
+
+    # The normal JSON decoder is last-wins. Recheck only a recovery candidate
+    # so a duplicate key cannot erase a verdict, without changing other SSE
+    # handling (including coded relays).
+    def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("duplicate SSE object key")
+        return fields
+
+    try:
+        json.loads(data, object_pairs_hook=unique_object)
+    except ValueError:
+        return False
+    return True
+
+
+def _has_competing_stream_choice(chunk: Mapping[str, Any]) -> bool:
+    choices = chunk.get("choices")
+    if not isinstance(choices, list):
+        return False
+    for choice in choices:
+        if not isinstance(choice, Mapping):
+            continue
+        # `error` only marks the SSE terminator. Any other explicit finish
+        # (e.g. content_filter), or dedicated refusal payload, is independent
+        # evidence. Check all choices before the error short-circuits parsing.
+        if (
+            _has_explicit_error_disposition(choice)
+            or isinstance(choice.get("error"), (Mapping, str))
+            or any(
+                choice.get(key) not in (None, "", "error")
+                for key in ("finish_reason", "native_finish_reason")
+            )
+        ):
+            return True
+        for key in ("delta", "message"):
+            content = choice.get(key)
+            if isinstance(content, Mapping) and content.get("refusal"):
+                return True
+    return False
+
+
+def _compat_stream_error(
+    chunk: Mapping[str, Any],
+    *,
+    prior_disposition: bool = False,
+    wire_data: str | None = None,
+    provider: str = "",
+    url: str | httpx.URL | None = None,
+) -> ProviderError:
     """An in-band mid-stream failure on an OpenAI-compatible stream.
 
     Once a gateway has committed HTTP 200 it can no longer signal an upstream
@@ -1018,16 +1320,40 @@ def _compat_stream_error(chunk: Mapping[str, Any]) -> ProviderError:
         relayed_upstream = _relayed_upstream_failure(status, error)
     else:
         message = _first_text(error)
+    is_radient = _is_radient_request(provider, url)
+    resolved_provider = provider or ("radient" if is_radient else "")
+    error_code = _extract_error_code(chunk, prefer_radient_promo=is_radient)
+    action_url = _extract_action_url(chunk) if is_radient else None
+    promo_code = (
+        extract_radient_promo_code(
+            status, message, error_code=error_code, provider=resolved_provider
+        )
+        if is_radient
+        else None
+    )
+    if promo_code and not message:
+        message = promo_code
     if not message:
         message = error_type or "provider ended the stream with an error"
     elif error_type and error_type not in message:
         message = f"{error_type}: {message}"
-    return ProviderError(
+    if promo_code and action_url and action_url not in message:
+        message = f"{message} ({action_url})"
+    failure = ProviderError(
         status,
         _capped(message),
         retryable=(relayed_upstream or status is None or status == 429 or status >= 500),
         auth_error=status in (401, 403),
+        provider=resolved_provider,
+        error_code=promo_code or error_code,
+        action_url=action_url,
     )
+    failure.in_band_h2_body_read_failure = (
+        not prior_disposition
+        and wire_data is not None
+        and _is_simple_h2_body_read_frame(chunk, wire_data)
+    )
+    return failure
 
 
 #: Ceiling on any advertised wait. A ``Retry-After`` is provider-supplied and
@@ -1123,7 +1449,27 @@ def _retry_delay_from_payload(payload: Any) -> int | None:
     return None
 
 
-def raise_for_status(response: httpx.Response) -> None:
+#: Event ``type`` a non-first-party Messages transport synthesises to hand the
+#: shared event loop a usage receipt it read from its own framing (see
+#: ``AnthropicClient._stream_once``). Anthropic never sends it.
+USAGE_FILL_EVENT = "lop.usage_fill"
+
+
+def _encode_json_body(body: Any) -> bytes:
+    """JSON bytes exactly as ``httpx`` 0.28 encodes ``json=`` (its ``encode_json``).
+
+    Kept identical so moving the Anthropic client from ``json=`` to explicit
+    ``content=`` bytes (needed for request signing) changed nothing on the wire.
+    The byte-for-byte claim holds for httpx 0.28 only: 0.27's ``encode_json``
+    used plain ``json.dumps`` (spaces, ``ensure_ascii=True``), so under the
+    ``httpx>=0.27`` floor the JSON is equivalent but the bytes may differ.
+    """
+    return json.dumps(body, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode(
+        "utf-8"
+    )
+
+
+def raise_for_status(response: httpx.Response, *, provider: str = "") -> None:
     """Map HTTP errors onto ProviderError with failover-relevant flags.
 
     The body is parsed ONCE and handed to both extractors: the message and the
@@ -1156,12 +1502,36 @@ def raise_for_status(response: httpx.Response) -> None:
     # bad-request 404 stays a request defect.
     if _openrouter_no_route(status, message):
         retryable = True
+    req_url = _response_request_url(response)
+    is_radient = _is_radient_request(provider, req_url)
+    resolved_provider = provider or ("radient" if is_radient else "")
+    error_code = _extract_error_code(payload, prefer_radient_promo=is_radient)
+    action_url = _extract_action_url(payload) if is_radient else None
+    promo_code = (
+        extract_radient_promo_code(
+            status, message, error_code=error_code, provider=resolved_provider
+        )
+        if is_radient
+        else None
+    )
+    if promo_code and not message:
+        message = promo_code
+    if promo_code and action_url and action_url not in message:
+        message = _capped(f"{message} ({action_url})")
+    if promo_code in RADIENT_PROMO_BILLING_CODES:
+        # Radient promo 403/400 codes are billing/policy notices on a valid
+        # credential: never flag them as rejected auth or retryable blips.
+        auth_error = False
+        retryable = False
     error = ProviderError(
         status,
         message,
         retryable=retryable,
         retry_after_ms=_parse_retry_after(response, payload),
         auth_error=auth_error,
+        provider=resolved_provider,
+        error_code=promo_code or error_code,
+        action_url=action_url,
     )
     # Verdict match on the error's own FIELDS, uncapped (PR #4212, S-7 / S-12):
     # an upstream echoing the input ahead of its verdict must not push the
@@ -1319,7 +1689,11 @@ def _sampling_params(request: ChatRequest, *, top_p_key: str = "top_p") -> dict[
     top_p 0.8 — so a family may legitimately seed one and omit the other, and
     an all-or-nothing pair would be unable to express that.
     """
-    if not request.model.supports_sampling_params:
+    if not request.model.supports_sampling_params or is_gemini_4_or_later(request.model.model_id):
+        # Defense-in-depth for Gemini 4+: Google's Gemini 4 Neon/Hydrogen guides
+        # fix or reject sampling knobs; guarding here ensures even synthetic
+        # ModelSpecs or manual ChatRequest overrides never leak temperature/top_p
+        # onto Gemini 4+ across native, Vertex, OpenRouter, Radient, or compat wires.
         return {}
     params: dict[str, float] = {}
     temperature = (
@@ -1899,6 +2273,65 @@ def _estimated_prompt_tokens(request: ChatRequest) -> tuple[int, int]:
     return int(visible * _estimate_slope(request.model)) + native, visible + native
 
 
+def _inline_ui_hint_tokens(request: ChatRequest) -> int:
+    # Only serializers that send the hint count it, wherever they place it (a
+    # tail row, or the Anthropic thinking HEAD row). It contributes to this
+    # request's admission, but is not part of the stored conversation measure.
+    hint = request.inline_ui_hint
+    return (len(hint) + 3) // 4 if hint is not None else 0
+
+
+def thinking_binds_prefix(model: ModelSpec) -> bool:
+    """Whether a request for ``model`` turns thinking on (signed blocks follow).
+
+    The SAME rule as :func:`_reasoning_effort` (which decides whether
+    ``body["thinking"]`` is written), stated on the model so a caller that has
+    no request yet (the session's inline-UI head latch) asks the identical
+    question the body builder will.
+    """
+    level = model.reasoning_effort
+    return bool(level) and level in model.reasoning_efforts
+
+
+def inline_ui_hint_binds_head(model: ModelSpec) -> bool:
+    """Whether the inline-UI hint must ride a FIXED head row for ``model``.
+
+    True on the Anthropic Messages body (first party and Bedrock invoke) with
+    thinking on: there :meth:`AnthropicClient._build_body` pins the hint at
+    ``messages[0]``, and every signed thinking block is bound to all content
+    before it, so the head row is part of each signature's prefix. The session
+    therefore latches the hint per conversation for these models
+    (``Session._inline_ui_head_hint``). Bedrock Converse never encodes the hint
+    (``bedrock/converse.py``), so a latched hint reaching it is inert.
+    """
+    from local_operator.providers.registry import (
+        get_provider_definition,
+        is_anthropic_messages_wire,
+    )
+
+    definition = get_provider_definition(model.provider)
+    wire = definition.wire if definition is not None else None
+    return is_anthropic_messages_wire(wire) and thinking_binds_prefix(model)
+
+
+def carries_signed_thinking(messages: Sequence[Any]) -> bool:
+    """Whether ``messages`` hold an assistant turn with stored Anthropic thinking.
+
+    Such a turn is replayed with its signed blocks, each bound to everything
+    before it, so the head of the conversation is frozen while it is present.
+    Conservative on purpose: a payload the replay gate would refuse (another
+    model or credential) still counts, which only keeps the latch longer.
+    ``_anthropic_native_payload`` writes a payload only when thinking streamed.
+    """
+    for message in messages:
+        if getattr(message, "role", None) != "assistant":
+            continue
+        payload = (getattr(message, "provider_payload", None) or {}).get("native_replay")
+        if isinstance(payload, dict) and payload.get("protocol") == _ANTHROPIC_NATIVE_PROTOCOL:
+            return True
+    return False
+
+
 def _reasoning_effort(request: ChatRequest) -> str | None:
     """The effort level to send, or ``None`` when the key must not appear.
 
@@ -2095,7 +2528,10 @@ def audio_format_refusal(model: ModelSpec, mime: str) -> str | None:
     accepts audio, but not this capture" without re-deriving the capability
     sentence.
     """
-    from local_operator.providers.registry import get_provider_definition
+    from local_operator.providers.registry import (
+        get_provider_definition,
+        is_anthropic_messages_wire,
+    )
 
     definition = get_provider_definition(model.provider)
     wire = definition.wire if definition is not None else ""
@@ -2107,7 +2543,7 @@ def audio_format_refusal(model: ModelSpec, mime: str) -> str | None:
             "wav, mp3, aiff, aac, ogg, flac, mpeg, m4a, l16, opus, alaw, "
             "mulaw and webm"
         )
-    if wire == "anthropic":
+    if is_anthropic_messages_wire(wire):
         return "the Anthropic messages API cannot carry audio input"
     if wire == "mock":
         # NOT a refusal, deliberately: the mock wire renders no request at all,
@@ -2178,10 +2614,48 @@ def _log_once(message: str, *args: object) -> None:
     logger.warning(message, *args)
 
 
-_GOOGLE_CONTINUATION = (
+_HARNESS_CONTINUATION = (
     "[harness continuation — not an operator message]\n"
     "Continue the pending turn from the existing conversation and tool results."
 )
+
+
+def _continuation_tokens() -> int:
+    return estimate_messages_tokens([Message.user(_HARNESS_CONTINUATION)])
+
+
+def _claude_rejects_assistant_prefill(model_id: str) -> bool:
+    """Claude 4.6+ rejects a final assistant turn; keep legacy prefill intact.
+
+    See Claude's prompting best practices, “Migrating away from prefilled
+    responses”. Callers must first project hosted ids to their Claude ids.
+    """
+    from local_operator.model.registry import _anthropic_family
+
+    slug = model_id.partition(":")[0].replace(".", "-")
+    if not slug.startswith("claude-"):
+        return False
+    family = _anthropic_family(slug)
+    return family is not None and family[1] >= (4, 6)
+
+
+_OPENROUTER_CHAT_ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
+
+# Multi-upstream aggregators where endpoint/credential provenance identifies the
+# aggregator account rather than the upstream host that minted opaque
+# ``reasoning_details`` signatures. Replay MUST fail closed whenever upstream
+# attribution is missing, rejected, or not guaranteed by the wire route.
+_MULTI_UPSTREAM_AGGREGATOR_PROVIDERS = frozenset({"openrouter", "radient", "radient-key"})
+
+_CLAUDE_RELAY_ENDPOINTS = {
+    "openrouter": _OPENROUTER_CHAT_ENDPOINT,
+    "radient": f"{DEFAULT_RADIENT_API_BASE_URL}/chat/completions",
+    "radient-key": f"{DEFAULT_RADIENT_API_BASE_URL}/chat/completions",
+}
+
+
+def _anthropic_continuation_row() -> dict[str, Any]:
+    return {"role": "user", "content": [{"type": "text", "text": _HARNESS_CONTINUATION}]}
 
 
 def _google_user_boundary(turns: list[dict[str, Any]], *, native: bool = False) -> int:
@@ -2200,11 +2674,11 @@ def _google_user_boundary(turns: list[dict[str, Any]], *, native: bool = False) 
         return 0
     turn: dict[str, Any] = {"role": "user"}
     if native:
-        turn["parts"] = [{"text": _GOOGLE_CONTINUATION}]
+        turn["parts"] = [{"text": _HARNESS_CONTINUATION}]
     else:
-        turn["content"] = _GOOGLE_CONTINUATION
+        turn["content"] = _HARNESS_CONTINUATION
     turns.append(turn)
-    return estimate_messages_tokens([Message.user(_GOOGLE_CONTINUATION)])
+    return _continuation_tokens()
 
 
 def _without_unrenderable_tool_calls(messages: Sequence[Message]) -> Sequence[Message]:
@@ -2707,6 +3181,112 @@ def _tool_content_openai(message: Message) -> str | list[dict[str, Any]]:
     return parts
 
 
+# JSON Schema keywords whose values are subschemas (single, map-of-schemas, or
+# array-of-schemas). Separating schema-position recursion from literal-value key
+# sorting ensures ``required`` deduplication NEVER mutates literal JSON data
+# under ``enum``, ``const``, ``default``, ``examples``, or vendor extensions.
+_SCHEMA_MAP_KEYS = frozenset(
+    {
+        "properties",
+        "patternProperties",
+        "$defs",
+        "definitions",
+        "dependentSchemas",
+        "dependencies",
+    }
+)
+_SCHEMA_OBJECT_KEYS = frozenset(
+    {
+        "additionalProperties",
+        "additionalItems",
+        "contains",
+        "not",
+        "if",
+        "then",
+        "else",
+        "propertyNames",
+        "unevaluatedProperties",
+        "unevaluatedItems",
+        "contentSchema",
+    }
+)
+_SCHEMA_ARRAY_KEYS = frozenset({"allOf", "anyOf", "oneOf", "prefixItems"})
+
+
+def _sort_json_keys(value: Any) -> Any:
+    """Recursively sort dict keys by ``str(key)`` without modifying any values or lists."""
+    if isinstance(value, Mapping):
+        return {k: _sort_json_keys(v) for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))}
+    if isinstance(value, list):
+        return [_sort_json_keys(item) for item in value]
+    return value
+
+
+def _canonicalize_tool_schema(value: Any) -> Any:
+    """Canonicalize a tool JSON Schema for byte-stable prompt-cache prefixes.
+
+    WHY: Gemini's implicit prefix cache hashes serialized request bytes, and
+    tool declarations sit ahead of ``systemInstruction`` and ``contents`` in
+    the prompt prefix. Non-deterministic dict key ordering (e.g. from dynamic
+    MCP schemas or reconstructed Pydantic models) or duplicate ``required``
+    entries breaks the entire prompt cache from token 0.
+
+    CONSTRAINTS:
+    - Recursively returns new dicts with keys sorted deterministically by
+      ``str(key)`` so wire JSON is byte-stable across turns and processes.
+    - Preserves list order everywhere (never reorders ``enum``, ``anyOf``,
+      ``oneOf``, ``allOf``, ``propertyOrdering``, or tool arrays).
+    - Deduplicates string entries in schema-level ``"required"`` lists
+      preserving first-seen order (mirroring Antigravity's
+      ``jsonschema.DedupeRequired``), while NEVER mutating literal JSON values
+      under ``enum``, ``const``, ``default``, ``examples``, or unknown/vendor
+      extension keywords.
+    """
+    if not isinstance(value, Mapping):
+        return _sort_json_keys(value)
+    out: dict[Any, Any] = {}
+    for k, v in sorted(value.items(), key=lambda kv: str(kv[0])):
+        if k == "required" and isinstance(v, list) and all(isinstance(x, str) for x in v):
+            out[k] = list(dict.fromkeys(v))
+        elif k in _SCHEMA_MAP_KEYS and isinstance(v, Mapping):
+            out[k] = {
+                sub_k: (
+                    _canonicalize_tool_schema(sub_v)
+                    if isinstance(sub_v, Mapping)
+                    else _sort_json_keys(sub_v)
+                )
+                for sub_k, sub_v in sorted(v.items(), key=lambda kv: str(kv[0]))
+            }
+        elif k in _SCHEMA_OBJECT_KEYS and isinstance(v, Mapping):
+            out[k] = _canonicalize_tool_schema(v)
+        elif k == "items":
+            if isinstance(v, Mapping):
+                out[k] = _canonicalize_tool_schema(v)
+            elif isinstance(v, list):
+                out[k] = [
+                    (
+                        _canonicalize_tool_schema(item)
+                        if isinstance(item, Mapping)
+                        else _sort_json_keys(item)
+                    )
+                    for item in v
+                ]
+            else:
+                out[k] = _sort_json_keys(v)
+        elif k in _SCHEMA_ARRAY_KEYS and isinstance(v, list):
+            out[k] = [
+                (
+                    _canonicalize_tool_schema(item)
+                    if isinstance(item, Mapping)
+                    else _sort_json_keys(item)
+                )
+                for item in v
+            ]
+        else:
+            out[k] = _sort_json_keys(v)
+    return out
+
+
 def _tools_to_openai(tools: Sequence[AgentTool]) -> list[dict[str, Any]]:
     return [
         {
@@ -2714,7 +3294,9 @@ def _tools_to_openai(tools: Sequence[AgentTool]) -> list[dict[str, Any]]:
             "function": {
                 "name": tool.name,
                 "description": tool.description,
-                "parameters": tool.parameters or {"type": "object", "properties": {}},
+                "parameters": _canonicalize_tool_schema(
+                    tool.parameters or {"type": "object", "properties": {}}
+                ),
             },
         }
         for tool in tools
@@ -2836,6 +3418,21 @@ def _stream_timeout(total: float) -> httpx.Timeout:
     return httpx.Timeout(total, connect=30.0, read=total, write=120.0)
 
 
+#: Persistent connection-pool limits for streaming LLM HTTP clients.
+#:
+#: ``httpx.DEFAULT_LIMITS`` expires idle keep-alive sockets after 5.0 s, tearing
+#: down TCP+TLS connections to Google GFE and OpenRouter on nearly every tool
+#: call (>5 s) and forcing fresh handshakes on every turn step. Holding idle
+#: sockets for 300.0 s keeps connections warm across ordinary tool steps and
+#: aligns with the 240 s Gemini 4+ in-turn keepalive cadence. HTTP/2 remains
+#: disabled (no ``h2`` dependency and Radient HTTP/2 body-read caveats).
+STREAM_HTTP_LIMITS = httpx.Limits(
+    max_connections=100,
+    max_keepalive_connections=20,
+    keepalive_expiry=300.0,
+)
+
+
 _OPENAI_RESPONSE_ERROR_STATUS = {
     "invalid_api_key": 401,
     "authentication_error": 401,
@@ -2846,22 +3443,77 @@ _OPENAI_RESPONSE_ERROR_STATUS = {
 }
 
 
-def _openai_response_error(payload: Mapping[str, Any]) -> ProviderError:
+def _openai_response_error(
+    payload: Mapping[str, Any],
+    *,
+    provider: str = "",
+    url: str | httpx.URL | None = None,
+) -> ProviderError:
     """Failed/top-level Responses terminal event -> shared ProviderError."""
     response_obj = payload.get("response") or {}
-    error = payload.get("error") or (
+    raw_error = payload.get("error") or (
         response_obj.get("error") if isinstance(response_obj, Mapping) else None
     )
-    if not isinstance(error, Mapping):
-        error = {"message": str(error or payload)}
-    code = str(error.get("code") or error.get("type") or "")
-    message = _first_text(error.get("message")) or code or "OpenAI Responses request failed"
+    is_radient = _is_radient_request(provider, url)
+    resolved_provider = provider or ("radient" if is_radient else "")
+    if isinstance(raw_error, Mapping):
+        error: Mapping[str, Any] = raw_error
+        # Read code/type from the resolved inner error object FIRST so the
+        # outer SSE event discriminator (``response.failed`` / ``error``) can
+        # never shadow the actual error code.
+        code = _extract_error_code_from_mapping(error, prefer_radient_promo=is_radient) or ""
+    else:
+        # Never dump ``str(payload)`` when ``raw_error`` is absent: a payload
+        # with no error message may carry an unvalidated ``action_url``.
+        error_text = _first_text(raw_error) if isinstance(raw_error, str) else ""
+        error = {"message": error_text} if error_text else {}
+        code = (
+            _extract_error_code_from_mapping(
+                payload,
+                prefer_radient_promo=is_radient,
+                skip_types=_RESPONSES_EVENT_DISCRIMINATORS,
+            )
+            or ""
+        )
+    action_url = _extract_action_url(payload, error=error) if is_radient else None
+    raw_message = _first_text(error.get("message"), error.get("detail"), error.get("msg"))
     status = _OPENAI_RESPONSE_ERROR_STATUS.get(code)
+    promo_code = (
+        extract_radient_promo_code(
+            status,
+            raw_message or code,
+            error_code=code or None,
+            provider=resolved_provider,
+        )
+        if is_radient
+        else None
+    )
+    if promo_code:
+        message = raw_message or promo_code
+        if action_url and action_url not in message:
+            message = _capped(f"{message} ({action_url})")
+        else:
+            message = _capped(message)
+        is_billing = promo_code in RADIENT_PROMO_BILLING_CODES
+        return ProviderError(
+            status,
+            message,
+            retryable=not is_billing,
+            auth_error=False,
+            provider=resolved_provider,
+            error_code=promo_code,
+            action_url=action_url,
+        )
+    message = raw_message or code or "OpenAI Responses request failed"
+    rendered_message = f"{code}: {message}" if code and code not in message else message
     return ProviderError(
         status,
-        f"{code}: {message}" if code and code not in message else message,
+        _capped(rendered_message),
         retryable=status is None or status == 429 or status >= 500,
         auth_error=status in (401, 403),
+        provider=resolved_provider,
+        error_code=code or None,
+        action_url=action_url,
     )
 
 
@@ -2912,6 +3564,80 @@ def _last_block(messages: list[dict[str, Any]]) -> dict[str, Any] | None:
     return None
 
 
+#: Minimum character count of a split initial-user preamble before placing a
+#: render-only cache breakpoint on it (~1,024 tokens at ~3.5 chars/token,
+#: clearing Anthropic and Bedrock's 1,024-token cache minimum cleanly).
+_REUSABLE_PREFIX_MIN_CHARS = 3600
+
+
+def _split_reusable_prefix(text: str) -> tuple[str, str] | None:
+    """Split a long initial user prompt at a rule, or failing that, a section heading.
+
+    Batch, eval, and team-brief prompts frequently share a large static
+    preamble (rubric, context, schema) followed by ``\\n---\\n`` and a small
+    per-task suffix. Splitting strictly at render time lets Anthropic/Bedrock
+    place a cache breakpoint at the end of the shared preamble without ever
+    mutating the stored :class:`Message`.
+
+    Tracks CommonMark fenced code blocks (backticks and tildes, matching fence
+    character and length >= 3) so a ``---`` inside a code block is never
+    matched. The delimiter stays in ``prefix`` and exact bytes are preserved
+    (``prefix + suffix == text``).
+    """
+    if len(text) <= _REUSABLE_PREFIX_MIN_CHARS:
+        return None
+    fence_char: str | None = None
+    fence_len = 0
+    split_at: int | None = None
+    heading_split_at: int | None = None
+    offset = 0
+    # Split strictly on '\n' (not str.splitlines(), which splits on Unicode
+    # line separators) so exact '\n---\n' boundaries are matched unambiguously.
+    lines = text.split("\n")
+    last_index = len(lines) - 1
+    for index, line in enumerate(lines):
+        next_offset = offset + len(line) + (1 if index < last_index else 0)
+        line_no_cr = line[:-1] if line.endswith("\r") else line
+        stripped = line_no_cr.lstrip(" ")
+        fence_indent_ok = len(line_no_cr) - len(stripped) <= 3
+        if fence_char is not None:
+            if fence_indent_ok and stripped.startswith(fence_char * fence_len):
+                after_fence = stripped.lstrip(fence_char)
+                if after_fence.strip(" \t") == "":
+                    fence_char = None
+                    fence_len = 0
+        else:
+            if fence_indent_ok and stripped.startswith(("```", "~~~")):
+                ch = stripped[0]
+                run = len(stripped) - len(stripped.lstrip(ch))
+                # CommonMark: a backtick fence info string cannot contain backticks.
+                if ch == "~" or "`" not in stripped[run:]:
+                    fence_char = ch
+                    fence_len = run
+            elif line == "---" and index > 0 and index < last_index:
+                # Exact '\n---\n': index > 0 guarantees the preceding '\n' and
+                # index < last_index guarantees the trailing '\n' in next_offset.
+                split_at = next_offset
+            elif (
+                offset >= _REUSABLE_PREFIX_MIN_CHARS
+                and line.startswith(("# ", "## "))
+                and index > 0
+                and lines[index - 1].rstrip("\r") == ""
+            ):
+                # Keep the heading with its task; '#' guarantees a nonblank suffix.
+                heading_split_at = offset
+        offset = next_offset
+    if split_at is None or split_at < _REUSABLE_PREFIX_MIN_CHARS:
+        split_at = heading_split_at
+    if split_at is None:
+        return None
+    prefix = text[:split_at]
+    suffix = text[split_at:]
+    if not prefix.strip() or not suffix.strip():
+        return None
+    return prefix, suffix
+
+
 def _targets_cover(targets: list[dict[str, Any]], block: dict[str, Any]) -> bool:
     """Whether ``block`` is already in ``targets`` -- by IDENTITY, not equality.
 
@@ -2927,10 +3653,10 @@ def _targets_cover(targets: list[dict[str, Any]], block: dict[str, Any]) -> bool
     return any(existing is block for existing in targets)
 
 
-def _settled_cache_target(
+def _settled_cache_target_with_index(
     messages: list[dict[str, Any]], image_part_types: tuple[str, ...]
-) -> dict[str, Any] | None:
-    """The content block whose cached prefix ends BEFORE the newest frame.
+) -> tuple[int, dict[str, Any]] | None:
+    """Return ``(message_index, content_block)`` whose prefix ends BEFORE the newest frame.
 
     Frame-heavy sessions cross the wire budget and start re-rendering old
     screenshots -- the fit walk keeps the newest frame at full size and
@@ -2964,6 +3690,12 @@ def _settled_cache_target(
     The frame scan descends into a part's nested ``content``; see
     :func:`_part_holds_frame` for the Anthropic ``tool_result`` shape that
     makes a top-level-only scan find nothing on a screenshot session.
+
+    Returning the message index alongside the block lets callers tell whether
+    an image is already deep in history behind newer text turns: when
+    ``prev_user`` sits strictly AFTER the settled boundary, callers keep BOTH
+    markers so a tail miss does not collapse hundreds of thousands of tokens
+    back to an old screenshot.
     """
     image_indices = [
         i
@@ -2973,18 +3705,251 @@ def _settled_cache_target(
     ]
     if not image_indices:
         return None
-    candidates: list[dict[str, Any]] = []
+    candidates: list[int] = []
     if image_indices[-1] > 0:
-        candidates.append(messages[image_indices[-1] - 1])
+        candidates.append(image_indices[-1] - 1)
     if len(image_indices) >= 2:
-        candidates.append(messages[image_indices[-2]])
-    for message in candidates:
+        candidates.append(image_indices[-2])
+    for idx in candidates:
+        message = messages[idx]
         content = message.get("content")
         if isinstance(content, str) and content:
             message["content"] = content = [{"type": "text", "text": content}]
         if isinstance(content, list) and content and isinstance(content[-1], dict):
-            return content[-1]
+            return idx, content[-1]
     return None
+
+
+def _settled_cache_target(
+    messages: list[dict[str, Any]], image_part_types: tuple[str, ...]
+) -> dict[str, Any] | None:
+    """The content block whose cached prefix ends BEFORE the newest frame."""
+    found = _settled_cache_target_with_index(messages, image_part_types)
+    return found[1] if found is not None else None
+
+
+def _recorded_served_provider(item: Mapping[str, Any]) -> str | None:
+    """Return a validated persisted upstream display name, or ``None``.
+
+    Re-applies ``_served_provider_name`` verbatim so missing, empty,
+    whitespace-only, or control-character strings never authorize replay or
+    upstream route pinning.
+    """
+    raw = item.get("served_provider")
+    if isinstance(raw, str) and _served_provider_name(raw) == raw:
+        return raw
+    return None
+
+
+def _effective_single_upstream(
+    provider_obj: Mapping[str, Any],
+    *,
+    provider_avoid: Sequence[str] = (),
+) -> str | None:
+    """Return the single OpenRouter upstream guaranteed by ``provider_obj``, or ``None``.
+
+    WHY: On OpenRouter, opaque ``reasoning_details`` blocks (such as Gemini 3/4
+    ``thought_signature`` ciphertext) are bound to the upstream that minted them
+    (e.g. ``Google AI Studio`` vs ``Google Vertex``). Sending an origin-bound
+    block onto a route that excludes its origin OR can fall back to another
+    upstream causes HTTP 400s or silent cache breaks.
+
+    CONSTRAINTS (fail-closed):
+    - ``only`` is OpenRouter's hard allowlist: after excluding hosts present in
+      wire ``provider_obj["ignore"]``, if exactly one upstream remains,
+      OpenRouter cannot route or fall back outside it.
+    - When ``only`` allows multiple hosts (or is absent), a single upstream is
+      guaranteed only when ``allow_fallbacks is False`` AND wire ``order``
+      (filtered to allowed non-ignored hosts) names exactly one upstream.
+    - Any candidate present in ``provider_avoid`` returns ``None``; unsent
+      ``provider_avoid`` entries never narrow a multi-host ``only`` down to one.
+    """
+    wire_ignore = {p for p in (provider_obj.get("ignore") or ()) if isinstance(p, str) and p}
+    avoid_set = {p for p in provider_avoid if isinstance(p, str) and p}
+
+    only = provider_obj.get("only")
+    order = provider_obj.get("order")
+    no_fallbacks = provider_obj.get("allow_fallbacks") is False
+
+    candidate: str | None = None
+    if isinstance(only, (list, tuple)) and only:
+        unique_allowed = list(
+            dict.fromkeys(p for p in only if isinstance(p, str) and p and p not in wire_ignore)
+        )
+        if len(unique_allowed) == 1:
+            candidate = unique_allowed[0]
+        elif len(unique_allowed) > 1 and no_fallbacks and isinstance(order, (list, tuple)):
+            allowed_set = set(unique_allowed)
+            effective_order = list(
+                dict.fromkeys(p for p in order if isinstance(p, str) and p and p in allowed_set)
+            )
+            if len(effective_order) == 1:
+                candidate = effective_order[0]
+    elif no_fallbacks and isinstance(order, (list, tuple)):
+        effective_order = list(
+            dict.fromkeys(p for p in order if isinstance(p, str) and p and p not in wire_ignore)
+        )
+        if len(effective_order) == 1:
+            candidate = effective_order[0]
+
+    if candidate is None or candidate in avoid_set:
+        return None
+    return candidate
+
+
+def _openrouter_session_id(key: str) -> str:
+    """Bound a cache-lineage key to OpenRouter's 256-character ``session_id`` limit.
+
+    OpenRouter activates sticky provider routing on the VERY FIRST successful
+    request when ``session_id`` is set (max 256 chars), even before a cache hit
+    is observed. Keys within the limit pass verbatim; longer keys retain a
+    223-char prefix plus ``:`` and a 32-char SHA-256 hex digest (256 chars
+    exact, collision-resistant).
+    """
+    if len(key) <= 256:
+        return key
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:32]
+    return f"{key[:223]}:{digest}"
+
+
+def _find_matching_reasoning_detail_block(
+    accumulated: list[dict[str, Any]],
+    block_type: str,
+    block_index: Any,
+    block_id: Any,
+) -> dict[str, Any] | None:
+    """Find the open ``reasoning.text`` / ``reasoning.summary`` block a delta belongs to."""
+    if block_id is not None:
+        for existing in reversed(accumulated):
+            if existing.get("type") != block_type or existing.get("index") != block_index:
+                continue
+            existing_id = existing.get("id")
+            if existing_id == block_id or existing_id is None:
+                return existing
+        return None
+    if accumulated:
+        last = accumulated[-1]
+        if last.get("type") == block_type and last.get("index") == block_index:
+            return last
+    for existing in reversed(accumulated):
+        if (
+            existing.get("type") == block_type
+            and existing.get("index") == block_index
+            and existing.get("id") is None
+        ):
+            return existing
+    return None
+
+
+def _accumulate_reasoning_details(
+    accumulated: list[dict[str, Any]],
+    incoming: Any,
+    *,
+    envelope: _StreamOutputEnvelope,
+) -> list[str]:
+    """Merge OpenRouter/compatible ``delta.reasoning_details`` blocks in place.
+
+    WHY: OpenRouter returns Gemini 3/4 ``thought_signature`` inside
+    ``choices[].delta.reasoning_details`` (``format: "google-gemini-v1"``,
+    types ``reasoning.encrypted``, ``reasoning.text``, ``reasoning.summary``).
+    Dropping ``reasoning_details`` breaks Gemini's prefix cache on every
+    continuation and triggers HTTP 400 on Gemini 3+ tool calling over OpenRouter.
+
+    CONSTRAINTS:
+    - Ignores non-list / non-dict elements defensively.
+    - Charges ``envelope.charge(...)`` on the full compact JSON representation
+      of each incoming block BEFORE copying or retaining it, so all text,
+      ciphertext, metadata (``id``, ``type``, ``format``, ``index``), nested or
+      unknown properties, and per-block structural overhead remain bounded.
+    - Deep-copies items so all fields (including unknown extra keys) survive
+      verbatim without aliasing parsed SSE dicts.
+    - Never concatenates opaque ``reasoning.encrypted`` ciphertext ``data``
+      across blocks; skips exact duplicates, fills an empty placeholder matching
+      non-None ``id``/``index``, and otherwise appends a new ordered block.
+    - Returns newly arrived readable ``text``/``summary`` fragments so the
+      caller can surface ``StreamReasoningDelta`` only when the same chunk did
+      not already emit ``delta.reasoning`` or ``delta.reasoning_content``.
+    """
+    if not isinstance(incoming, list):
+        return []
+    readable_deltas: list[str] = []
+    for raw_item in incoming:
+        if not isinstance(raw_item, Mapping):
+            continue
+        encoded_item = json.dumps(raw_item, separators=(",", ":"), ensure_ascii=False, default=str)
+        envelope.charge(encoded_item)
+        item = copy.deepcopy(dict(raw_item))
+        block_type = item.get("type")
+        if block_type in ("reasoning.text", "reasoning.summary"):
+            text_key = "text" if block_type == "reasoning.text" else "summary"
+            incoming_text = item.get(text_key)
+            if isinstance(incoming_text, str) and incoming_text:
+                readable_deltas.append(incoming_text)
+            existing = _find_matching_reasoning_detail_block(
+                accumulated, block_type, item.get("index"), item.get("id")
+            )
+            if existing is None:
+                accumulated.append(item)
+            else:
+                if isinstance(incoming_text, str):
+                    prev_text = existing.get(text_key)
+                    existing[text_key] = (
+                        prev_text if isinstance(prev_text, str) else ""
+                    ) + incoming_text
+                sig = item.get("signature")
+                if isinstance(sig, str) and sig:
+                    existing["signature"] = sig
+                for meta_key in ("id", "format"):
+                    if existing.get(meta_key) is None and item.get(meta_key) is not None:
+                        existing[meta_key] = item[meta_key]
+                for extra_key, extra_val in item.items():
+                    if extra_key in ("type", "index", "id", "format", text_key, "signature"):
+                        continue
+                    if existing.get(extra_key) is None and extra_val is not None:
+                        existing[extra_key] = extra_val
+        elif block_type == "reasoning.encrypted":
+            block_index = item.get("index")
+            block_id = item.get("id")
+            incoming_data = item.get("data")
+            matched_existing = False
+            for existing in accumulated:
+                if (
+                    existing.get("type") == "reasoning.encrypted"
+                    and existing.get("index") == block_index
+                    and existing.get("id") == block_id
+                    and existing.get("data") == incoming_data
+                ):
+                    for extra_key, extra_val in item.items():
+                        if extra_key in ("type", "index", "id", "data"):
+                            continue
+                        if existing.get(extra_key) is None and extra_val is not None:
+                            existing[extra_key] = extra_val
+                    matched_existing = True
+                    break
+            if matched_existing:
+                continue
+            if block_id is not None or block_index is not None:
+                for existing in reversed(accumulated):
+                    if (
+                        existing.get("type") == "reasoning.encrypted"
+                        and existing.get("index") == block_index
+                        and existing.get("id") == block_id
+                        and not existing.get("data")
+                        and bool(incoming_data)
+                    ):
+                        existing["data"] = incoming_data
+                        for extra_key, extra_val in item.items():
+                            if extra_key in ("type", "index", "id", "data"):
+                                continue
+                            if existing.get(extra_key) is None and extra_val is not None:
+                                existing[extra_key] = extra_val
+                        matched_existing = True
+                        break
+            if not matched_existing:
+                accumulated.append(item)
+        else:
+            accumulated.append(item)
+    return readable_deltas
 
 
 class OpenAICompatClient:
@@ -2999,6 +3964,33 @@ class OpenAICompatClient:
     this client is configured for it and the ``ModelSpec`` advertises support;
     compatibility providers and explicit opt-outs keep chat/completions.
     """
+
+    # Anthropic-backed pools reached through OpenAI-compatible gateways
+    # (Radient, OpenRouter) enforce Anthropic's 4-breakpoint limit per request.
+    MAX_CACHE_BREAKPOINTS = 4
+
+    #: Whether this wire's request bodies must grow APPEND-ONLY: each body the
+    #: Session sends has to extend the previous one byte for byte. That is the
+    #: Session's own persisted-prefix protocol (``append_only_state``, opted into
+    #: by every production system-block provider in ``session_factory``), and a
+    #: wire that honours it — Muse, whose shipped stability tests assert the
+    #: byte prefix — cannot carry a per-turn suffix. The suffix is fine where an
+    #: uncached tail is tolerated: it costs those tokens once per request. On a
+    #: prefix-stable wire it is worse than that: on the next request the suffix
+    #: sits MID-conversation (transcript, then suffix, then the new turn), so the
+    #: earlier body is no longer a prefix and every request pays to re-send from
+    #: the divergence. Wires that declare this therefore pin the inline discovery
+    #: hint at the HEAD of ``input``, where it is byte-identical on every request
+    #: and rides the cached prefix.
+    #:
+    #: Trade-off (review round 13, m1): the hint is present or absent per input
+    #: surface and re-resolved on every request, so a surface switch costs ONE
+    #: cold request whose prefix shares nothing with the previous one. That is
+    #: still strictly better than the tail placement, which costs a divergence on
+    #: every turn for as long as the hint is on. Ordering caveat (n2): a future
+    #: subclass that also takes the developer-instructions path inserts the hint
+    #: ahead of the standing instructions, since both are developer messages.
+    inline_ui_hint_rides_head = False
 
     def __init__(
         self,
@@ -3044,7 +4036,10 @@ class OpenAICompatClient:
         self._openai_api = openai_api
         self._extra_headers = dict(extra_headers or {})
         self._owns_client = http_client is None
-        self._http = http_client or httpx.AsyncClient(timeout=_stream_timeout(timeout))
+        self._http = http_client or httpx.AsyncClient(
+            timeout=_stream_timeout(timeout),
+            limits=STREAM_HTTP_LIMITS,
+        )
 
     async def aclose(self) -> None:
         if self._owns_client:
@@ -3230,7 +4225,9 @@ class OpenAICompatClient:
 
         return _correlation_headers(request.prompt_cache_key, new_correlation_id())
 
-    def _build_body(self, request: ChatRequest, *, scope: str | None = None) -> dict[str, Any]:
+    def _build_body(
+        self, request: ChatRequest, *, scope: str | None = None, wire_endpoint: str | None = None
+    ) -> dict[str, Any]:
         endpoint = f"{self._base_url}/chat/completions"
         direct_deepseek = request.model.provider == "deepseek"
         # ONE budget for the whole request: the provider ceilings are per
@@ -3246,6 +4243,123 @@ class OpenAICompatClient:
         chat_document_budget = document_budget_for_request(chat_document_form, request)
         messages = self._system_messages(request)
         wire_messages = request.wire_messages()
+        renderable_messages = _without_unrenderable_tool_calls(wire_messages)
+
+        # Resolve the effective OpenRouter ``provider`` routing block BEFORE
+        # replaying messages so upstream-bound ``reasoning_details`` (e.g.
+        # Gemini 3/4 thought signatures) are only attached when the wire route
+        # guarantees the matching upstream and cannot fall back elsewhere.
+        #
+        # Builds ONE top-level `provider` key from two independent sources —
+        # the user's configured routing preferences and the session's cache
+        # affinity pin. The `prompt_cache_key` stamp below writes a SIBLING key
+        # on this same dict, and the two must coexist rather than clobber: the
+        # cache key asks for sticky routing while a `provider` object expresses
+        # routing preferences that may override it, so a body can carry both
+        # and OpenRouter reconciles them. An empty dict is never assigned —
+        # no preference and no pin means NO `provider` key at all, which is
+        # OpenRouter's own sticky routing left untouched.
+        #
+        # DEEPCOPY, not `dict(...)`: the preferences object nests (`max_price`
+        # is a mapping), and a shallow copy shared that nested dict, so a
+        # caller mutating its own `max_price` after construction reached later
+        # request bodies. Same bug class the constructor fixed at
+        # `_openrouter_provider_preferences` (review round 1, m1); the copy
+        # also keeps the `order` list we may append below from being a live
+        # alias of the caller's configuration.
+        user_prefs = self._openrouter_provider_preferences or {}
+        provider_obj: dict[str, Any] = copy.deepcopy(dict(user_prefs)) if user_prefs else {}
+        user_has_routing = bool(user_prefs.keys() & {"order", "only", "ignore", "sort"})
+        user_has_fallbacks = "allow_fallbacks" in user_prefs
+        if (
+            (request.provider_affinity or request.provider_avoid)
+            # OPENROUTER ONLY, and this gate is load-bearing rather than
+            # cosmetic (review round 1, blocker-1). The pin rides on the
+            # ChatRequest so a retry keeps it, but that is also what the
+            # failover driver CLONES for a fallback to another model
+            # (`ChatRequest.with_model`, which also re-derives the generation
+            # bound for the new spec), and the clone keeps the
+            # affinity fields while swapping in a direct-DeepSeek/Z.AI spec.
+            # Without this check an OpenRouter host name is stamped onto a
+            # direct provider's body as `provider.order`, which is a field
+            # that provider never defined. Matching `_affinity_enabled`
+            # exactly — deliberately NOT radient, whose routing was never
+            # measured here — so the two gates cannot drift into disagreeing.
+            and request.model.provider == "openrouter"
+            and request.model.supports_prompt_cache
+            # USER CONFIGURATION WINS, and this is defence in depth: the
+            # session-level gate already refuses to pin when any of these keys
+            # is configured. An explicit `order`/`only`/`ignore`/`sort` is a
+            # routing opinion the user typed, and silently prepending a host to
+            # it — or fighting a `sort` — would make their setting mean
+            # something other than what the settings page says it means.
+            and not user_has_routing
+        ):
+            # The served DISPLAY NAME verbatim (see `StreamEndEvent.served_
+            # provider`). OpenRouter accepts it as an `order` entry and
+            # silently ignores an entry it does not recognize, so a stale or
+            # renamed host degrades to default routing rather than erroring.
+            if request.provider_affinity:
+                provider_obj["order"] = [request.provider_affinity]
+            # Verified live that the two compose: with `order` naming one host
+            # and `ignore` another, the ordered host serves every call and the
+            # ignored one is never attempted. Sorted for a byte-stable body.
+            if request.provider_avoid:
+                provider_obj["ignore"] = sorted(request.provider_avoid)
+
+        # When replaying upstream-bound ``reasoning_details`` on OpenRouter with
+        # no user routing or fallback policy configured, constrain the route to
+        # the matching single upstream (``order`` + ``allow_fallbacks: False``)
+        # so OpenRouter cannot silently fall back to a different upstream while
+        # carrying the first upstream's opaque signature. Never alters
+        # ``provider_obj`` when no eligible upstream-bound ``reasoning_details``
+        # exist or when the user configured any routing/fallback preference.
+        if (
+            request.model.provider == "openrouter"
+            and not user_has_routing
+            and not user_has_fallbacks
+        ):
+            eligible_providers: list[str] = []
+            for message in renderable_messages:
+                if message.role != "assistant" or _is_empty_assistant(message):
+                    continue
+                native = replay_items(message, request.model, endpoint, "openai-chat", scope)
+                if not native:
+                    continue
+                for item in native:
+                    details = item.get("reasoning_details")
+                    recorded_provider = _recorded_served_provider(item)
+                    if (
+                        isinstance(details, list)
+                        and details
+                        and all(isinstance(block, dict) for block in details)
+                        and recorded_provider is not None
+                    ):
+                        eligible_providers.append(recorded_provider)
+            if eligible_providers:
+                avoid_set = {p for p in request.provider_avoid if isinstance(p, str) and p}
+                pin_target: str | None = None
+                if (
+                    isinstance(request.provider_affinity, str)
+                    and request.provider_affinity
+                    and request.provider_affinity not in avoid_set
+                    and request.provider_affinity in eligible_providers
+                ):
+                    pin_target = request.provider_affinity
+                elif not request.provider_affinity:
+                    latest_recorded = eligible_providers[-1]
+                    if latest_recorded not in avoid_set:
+                        pin_target = latest_recorded
+                if pin_target is not None:
+                    provider_obj["order"] = [pin_target]
+                    provider_obj["allow_fallbacks"] = False
+                    if avoid_set:
+                        provider_obj["ignore"] = sorted(avoid_set)
+
+        effective_single_upstream = _effective_single_upstream(
+            provider_obj, provider_avoid=request.provider_avoid
+        )
+
         # DeepSeek's thinking mode refuses the shape this builds when the echo is
         # missing (see ``ModelSpec.requires_reasoning_echo`` for what is measured
         # and what its counter-shapes are), so the fill is applied here, at the
@@ -3256,9 +4370,15 @@ class OpenAICompatClient:
         # prefix, captured as rendered (one entry per message on this wire).
         epoch_ids = _frozen_prefix_ids(request)
         epoch_entry: dict[str, Any] | None = None
-        for message in _without_unrenderable_tool_calls(wire_messages):
+        ephemeral_indices: set[int] = set()
+        for message in renderable_messages:
             entry = self._replay_chat_message(
-                message, request.model, endpoint, scope, chat_document_budget
+                message,
+                request.model,
+                endpoint,
+                scope,
+                chat_document_budget,
+                effective_single_upstream=effective_single_upstream,
             )
             # DeepSeek tool requests replay ALL prior native reasoning, even a
             # reasoning-only turn. Validate provenance before retaining it: a
@@ -3273,15 +4393,26 @@ class OpenAICompatClient:
             if request.model.requires_reasoning_echo and _echo_reasoning_content(entry):
                 echo_turns += 1
             messages.append(entry)
+            if getattr(message, "_ephemeral", False):
+                ephemeral_indices.add(len(messages) - 1)
             if message.id in epoch_ids:
                 epoch_entry = entry
-        # Aggregator identity alone is not the model family: Google keeps its
-        # final-user requirement through OpenRouter's OpenAI-compatible wire.
+        # Aggregator identity alone is not the model family: Gemini keeps its
+        # final-user requirement across OpenRouter, Radient, and custom gateways.
         google_boundary_tokens = 0
-        if request.model.provider == "google" or (
-            request.model.provider == "openrouter" and request.model.model_id.startswith("google/")
+        if request.model.provider in ("google", "google-vertex") or is_gemini_model(
+            request.model.model_id
         ):
             google_boundary_tokens = _google_user_boundary(messages)
+        # These chat relays forward the explicitly selected Claude family. A
+        # Chat Completions tool row already translates to a user tool_result.
+        relay_continuation = (
+            (wire_endpoint or endpoint) == _CLAUDE_RELAY_ENDPOINTS.get(request.model.provider)
+            and request.model.model_id.startswith("anthropic/")
+            and _claude_rejects_assistant_prefill(request.model.model_id.split("/", 1)[1])
+            and bool(messages)
+            and messages[-1]["role"] == "assistant"
+        )
         # Admission is finalized AFTER the render, so the placeholders the body
         # just added are counted as the input they are -- the model reads the
         # echo and the provider bills it. ``_effective_max_tokens`` below reads
@@ -3293,17 +4424,24 @@ class OpenAICompatClient:
             "openai-chat",
             scope,
             _estimate_slope(request.model),
-            extra_native_tokens=(
-                echo_turns * reasoning_echo_placeholder_tokens() + google_boundary_tokens
-            ),
+            extra_native_tokens=echo_turns * reasoning_echo_placeholder_tokens()
+            + google_boundary_tokens
+            + (_continuation_tokens() if relay_continuation else 0),
         )
         if direct_deepseek:
             messages = _deepseek_tool_images(messages)
-        elif request.model.supports_prompt_cache and not (
-            request.model.provider == "openai"
-            and endpoint == "https://api.openai.com/v1/chat/completions"
+        elif request.cache_markers == "auto" and self._compat_uses_explicit_cache_control(
+            request, endpoint=endpoint
         ):
-            self._message_cache_markers(messages, frozen_entry=epoch_entry)
+            self._message_cache_markers(
+                messages,
+                frozen_entry=epoch_entry,
+                ephemeral_indices=ephemeral_indices,
+            )
+        if relay_continuation:
+            messages.append({"role": "user", "content": _HARNESS_CONTINUATION})
+        # No generic discovery suffix: changing a row can rewrite the cached
+        # prefix or a tool pair, and compatible chat templates vary by model.
         body: dict[str, Any] = {
             "model": request.model.model_id,
             "stream": True,
@@ -3326,9 +4464,23 @@ class OpenAICompatClient:
                     body["tools"] = _tools_to_openai(request.tools)
             else:
                 body["tools"] = _tools_to_openai(request.tools)
-                body["tool_choice"] = {"auto": "auto", "none": "none", "required": "required"}.get(
-                    request.tool_choice, "auto"
-                )
+                # For Gemini models over OpenAI-compatible gateways (OpenRouter,
+                # Radient, custom), translating ``tool_choice="none"`` to Gemini's
+                # ``mode="NONE"`` strips Position #2 (``tools``) from prompt
+                # tokenization and invalidates 100% of ``systemInstruction`` +
+                # ``contents`` on warm-prefix forks (``complete_aside``,
+                # ``_complete_warm_fork``, ``advise_compaction``,
+                # ``_cache_keepalive_ping``). Those callers deliberately send the
+                # turn's tool schema to read the cached prefix, ignore
+                # ``StreamToolCallDelta`` in Python, and retry once with
+                # ``tools=[]`` on a bare tool call. Non-Gemini models keep literal
+                # ``"none"`` byte-identical.
+                none_choice = "auto" if is_gemini_model(request.model.model_id) else "none"
+                body["tool_choice"] = {
+                    "auto": "auto",
+                    "none": none_choice,
+                    "required": "required",
+                }.get(request.tool_choice, "auto")
         max_tokens = _effective_max_tokens(request)
         if max_tokens and max_tokens > 0:
             body["max_tokens"] = max_tokens
@@ -3367,73 +4519,25 @@ class OpenAICompatClient:
             # endpoint where the provider's disk cache is cold. DeepSeek's cache
             # requires a FULL prefix-unit match from token 0
             # (https://api-docs.deepseek.com/guides/kv_cache/), which the
-            # harness's append-only history already satisfies. OpenRouter falls
-            # back to the OpenAI-style `prompt_cache_key` request field as the
-            # sticky key when no `session_id` is set, and this is the same wire
-            # field the Responses path already sends. We intentionally do NOT
-            # send `session_id`: unknown top-level fields on strict
-            # OpenAI-compatible endpoints could 400, and `prompt_cache_key`
-            # alone is the safe minimum that OpenRouter honours. Forks
+            # harness's append-only history already satisfies. Forks
             # intentionally inherit the parent's key (`cache_lineage_id`) so a
             # fork replays into the parent's warm prefix.
             body["prompt_cache_key"] = request.prompt_cache_key
-        # Builds ONE top-level `provider` key from two independent sources —
-        # the user's configured routing preferences and the session's cache
-        # affinity pin. The `prompt_cache_key` stamp above writes a SIBLING key
-        # on this same dict, and the two must coexist rather than clobber: the
-        # cache key asks for sticky routing while a `provider` object expresses
-        # routing preferences that may override it, so a body can carry both
-        # and OpenRouter reconciles them. An empty dict is never assigned —
-        # no preference and no pin means NO `provider` key at all, which is
-        # OpenRouter's own sticky routing left untouched.
-        #
-        # DEEPCOPY, not `dict(...)`: the preferences object nests (`max_price`
-        # is a mapping), and a shallow copy shared that nested dict, so a
-        # caller mutating its own `max_price` after construction reached later
-        # request bodies. Same bug class the constructor fixed at
-        # `_openrouter_provider_preferences` (review round 1, m1); the copy
-        # also keeps the `order` list we may append below from being a live
-        # alias of the caller's configuration.
-        provider_obj: dict[str, Any] = (
-            copy.deepcopy(dict(self._openrouter_provider_preferences))
-            if self._openrouter_provider_preferences
-            else {}
-        )
-        if (
-            (request.provider_affinity or request.provider_avoid)
-            # OPENROUTER ONLY, and this gate is load-bearing rather than
-            # cosmetic (review round 1, blocker-1). The pin rides on the
-            # ChatRequest so a retry keeps it, but that is also what the
-            # failover driver CLONES for a fallback to another model
-            # (`ChatRequest.with_model`, which also re-derives the generation
-            # bound for the new spec), and the clone keeps the
-            # affinity fields while swapping in a direct-DeepSeek/Z.AI spec.
-            # Without this check an OpenRouter host name is stamped onto a
-            # direct provider's body as `provider.order`, which is a field
-            # that provider never defined. Matching `_affinity_enabled`
-            # exactly — deliberately NOT radient, whose routing was never
-            # measured here — so the two gates cannot drift into disagreeing.
-            and request.model.provider == "openrouter"
-            and request.model.supports_prompt_cache
-            # USER CONFIGURATION WINS, and this is defence in depth: the
-            # session-level gate already refuses to pin when any of these keys
-            # is configured. An explicit `order`/`only`/`ignore`/`sort` is a
-            # routing opinion the user typed, and silently prepending a host to
-            # it — or fighting a `sort` — would make their setting mean
-            # something other than what the settings page says it means.
-            and not provider_obj.keys() & {"order", "only", "ignore", "sort"}
-        ):
-            # The served DISPLAY NAME verbatim (see `StreamEndEvent.served_
-            # provider`). OpenRouter accepts it as an `order` entry and
-            # silently ignores an entry it does not recognize, so a stale or
-            # renamed host degrades to default routing rather than erroring.
-            if request.provider_affinity:
-                provider_obj["order"] = [request.provider_affinity]
-            # Verified live that the two compose: with `order` naming one host
-            # and `ignore` another, the ordered host serves every call and the
-            # ignored one is never attempted. Sorted for a byte-stable body.
-            if request.provider_avoid:
-                provider_obj["ignore"] = sorted(request.provider_avoid)
+            if (
+                request.model.provider == "openrouter"
+                and (wire_endpoint or endpoint) == _OPENROUTER_CHAT_ENDPOINT
+            ):
+                # OpenRouter activates sticky provider routing on the VERY FIRST
+                # successful request when ``session_id`` (max 256 chars) is set,
+                # even before any cache hit is observed. Without ``session_id``,
+                # sticky routing waits until after a cache hit — which hurts
+                # Gemini implicit caching where turn 1 warms the cache with
+                # ``cached_tokens == 0``. Strictly gated on BOTH the OpenRouter
+                # provider and the resolved official OpenRouter endpoint so
+                # unknown top-level keys are never sent to Radient, OpenAI,
+                # DeepSeek, Ollama, or custom OpenAI-compatible gateways
+                # (including ``provider="openrouter"`` with a custom ``base_url``).
+                body["session_id"] = _openrouter_session_id(request.prompt_cache_key)
         if provider_obj:
             body["provider"] = provider_obj
         if self._base_url == "https://api.openai.com/v1" and body.get("prompt_cache_key"):
@@ -3442,6 +4546,45 @@ class OpenAICompatClient:
             set_wire_hint(request, "openai:chat", 300_000, "bounded-heuristic")
         return body
 
+    def _compat_uses_explicit_cache_control(
+        self, request: ChatRequest, *, endpoint: str | None = None
+    ) -> bool:
+        """Whether this OpenAI-compatible request should emit Anthropic-style ``cache_control``.
+
+        Exemptions:
+        - Models with ``supports_prompt_cache=False``.
+        - Direct DeepSeek: caches persisted prefixes automatically; moving
+          ephemeral markers rewrites old prefixes.
+        - Direct public OpenAI Chat Completions: caches implicitly;
+          ``cache_control`` is not a Chat API field.
+        - Known Gemini models across ALL OpenAI-compatible wires (OpenRouter,
+          Radient, custom gateways): Gemini 2.5/3/4 use automatic, free
+          implicit caching (0 write fee, 0 storage fee, up to 90%–95% read
+          discount). Emitting Anthropic-style ``cache_control`` markers on
+          OpenRouter/Radient triggers billed explicit cache writes (5m fixed
+          storage charge), is unsupported on Gemini 4, and emitting multiple
+          breakpoints triggers OpenRouter's live double-billing bug (2x
+          ``prompt_tokens``). Gemini also collapses system prompts into one
+          immutable ``systemInstruction``, so block splitting cannot preserve
+          an uncached dynamic tail. Note: ``prompt_cache_key``, OpenRouter
+          ``session_id``, and sticky routing (``provider.order`` /
+          ``provider.ignore``) stay active; opaque auto-routers
+          (``openrouter/auto``, ``radient/auto``) where ``is_gemini_model`` is
+          False keep existing ``cache_control`` behavior.
+        """
+        if not request.model.supports_prompt_cache:
+            return False
+        if request.model.provider == "deepseek":
+            return False
+        if is_gemini_model(request.model.model_id):
+            return False
+        is_direct_openai = request.model.provider == "openai" and (
+            endpoint == "https://api.openai.com/v1/chat/completions"
+            if endpoint is not None
+            else self._base_url == "https://api.openai.com/v1"
+        )
+        return not is_direct_openai
+
     @staticmethod
     def _replay_chat_message(
         message: Message,
@@ -3449,6 +4592,8 @@ class OpenAICompatClient:
         endpoint: str,
         scope: str | None,
         document_budget_: DocumentBudget | None = None,
+        *,
+        effective_single_upstream: str | None = None,
     ) -> dict[str, Any]:
         entry = _message_to_openai(
             message,
@@ -3467,34 +4612,60 @@ class OpenAICompatClient:
                 for key in ("reasoning_content", "reasoning"):
                     if isinstance(item.get(key), str):
                         entry[key] = item[key]
+                details = item.get("reasoning_details")
+                if (
+                    isinstance(details, list)
+                    and details
+                    and all(isinstance(block, dict) for block in details)
+                ):
+                    # Multi-upstream aggregators (OpenRouter, Radient): the
+                    # endpoint/credential fingerprint identifies the aggregator
+                    # account, NOT which upstream minted opaque signatures.
+                    # Fail closed whenever upstream attribution is missing,
+                    # rejected, or does not match the single guaranteed wire
+                    # upstream. Direct single-upstream compatible servers remain
+                    # governed by ``replay_items``'s protocol/provider/model/
+                    # endpoint/credential/visible-fingerprint checks.
+                    recorded_provider = _recorded_served_provider(item)
+                    if model.provider in _MULTI_UPSTREAM_AGGREGATOR_PROVIDERS:
+                        if (
+                            recorded_provider is not None
+                            and effective_single_upstream == recorded_provider
+                        ):
+                            entry["reasoning_details"] = copy.deepcopy(details)
+                    elif (
+                        recorded_provider is None
+                        or effective_single_upstream is None
+                        or effective_single_upstream == recorded_provider
+                    ):
+                        entry["reasoning_details"] = copy.deepcopy(details)
         return entry
 
     def _system_messages(self, request: ChatRequest) -> list[dict[str, Any]]:
         """System blocks → messages; stable blocks carry ``cache_control``.
 
-        Mirrors the Anthropic client's all-but-last-two breakpoint policy so
-        OpenRouter BYOK / OpenAI-compatible pools that honor ephemeral markers
-        get the same warm prefix. Providers that ignore the field are
-        unaffected; gated on ``supports_prompt_cache``.
+        Mirrors ``AnthropicClient``'s ``cache_markers`` policy so gateways
+        (Radient, OpenRouter BYOK) routing to Anthropic do not pay 1.25x
+        cache-write on one-shot auxiliary prompts:
+        - ``"none"``: no ``cache_control`` markers anywhere.
+        - ``"system"``: mark only the final system block (caches the static
+          head without touching unique user messages, matching
+          ``AnthropicClient._build_body`` even for 1-block judge prompts).
+        - ``"auto"``: all-but-last-two stable blocks, capped at
+          ``MAX_CACHE_BREAKPOINTS``.
         """
         blocks = request.system_blocks
         out: list[dict[str, Any]] = []
-        stable_cutoff = max(len(blocks) - 2, 0)
+        can_mark = request.cache_markers != "none" and self._compat_uses_explicit_cache_control(
+            request
+        )
+        stable_cutoff = min(self.MAX_CACHE_BREAKPOINTS, max(len(blocks) - 2, 0))
         for i, block in enumerate(blocks):
-            # DeepSeek caches complete persisted prefixes automatically. Explicit
-            # ephemeral markers are undocumented there and moving them each turn
-            # rewrites old prefixes, defeating the very cache they try to help.
-            if (
-                request.model.supports_prompt_cache
-                and request.model.provider != "deepseek"
-                # Direct OpenAI caches implicitly; Anthropic's marker dialect is
-                # supported by some gateways but is not a Chat API field.
-                and not (
-                    request.model.provider == "openai"
-                    and self._base_url == "https://api.openai.com/v1"
-                )
-                and i < stable_cutoff
-            ):
+            should_mark = can_mark and (
+                (request.cache_markers == "system" and i == len(blocks) - 1)
+                or (request.cache_markers == "auto" and i < stable_cutoff)
+            )
+            if should_mark:
                 out.append(
                     {
                         "role": "system",
@@ -3512,56 +4683,107 @@ class OpenAICompatClient:
         messages: list[dict[str, Any]],
         *,
         frozen_entry: dict[str, Any] | None = None,
+        ephemeral_indices: Collection[int] | None = None,
     ) -> None:
-        """Mark the final message and the settled boundary for caching.
+        """Mark the final persistent message and the settled/rolling boundary for caching.
 
         Same economics as the Anthropic client: system-only markers stop the
         warm prefix before the conversation. OpenAI-compatible pools that
-        honor ``cache_control`` on content parts (OpenRouter BYOK) then keep
-        the previous request's prefix warm; providers that ignore the field
-        are unaffected. Only applied when the model reports prompt caching.
+        honor ``cache_control`` on content parts (Radient, OpenRouter BYOK)
+        then keep the previous request's prefix warm; providers that ignore the
+        field are unaffected. Only applied when the model reports prompt
+        caching and ``request.cache_markers == "auto"``.
+
+        Tail placement skips trailing transient frames (``ephemeral_indices``,
+        such as ``PendingTurn``'s ephemeral body frame) whenever a persistent
+        conversation message exists before them, so the tail cache entry
+        survives after the turn settles and the frame disappears.
 
         The second marker sits at the settled boundary -- the last message
         before the newest frame -- rather than on an earlier user turn: an
         older turn's block is stable but sits hundreds of content blocks deep
         once frames start re-rendering, where the provider's backward lookback
-        can no longer find it (see ``_settled_cache_target`` for the measured
-        cost). With no usable frame in the history the previous user turn is
-        marked instead, the historical layout for text-only sessions.
+        can no longer find it (see ``_settled_cache_target_with_index``). When
+        an image sits deep in history and ``prev_user`` is strictly AFTER the
+        settled message, BOTH ``settled`` and ``prev_user`` are marked (within
+        ``MAX_CACHE_BREAKPOINTS = 4`` by trimming trailing system markers) so a
+        tail miss does not collapse 200k tokens back to an old screenshot.
 
         ``frozen_entry`` is the rendered message ending a Radient Saver prefix
         (contract §4). When present its last block takes the second marker in
         place of the heuristic, exactly as on the Anthropic wire.
         """
+        ephemeral = ephemeral_indices if ephemeral_indices is not None else frozenset()
         targets: list[dict[str, Any]] = []
-        if messages:
-            last = messages[-1]
-            content = last.get("content")
+        # Walk backward past trailing ephemeral frames so the tail cache entry
+        # lands on the last persistent conversation message.
+        tail_msg: dict[str, Any] | None = None
+        for idx in range(len(messages) - 1, -1, -1):
+            if idx not in ephemeral and messages[idx].get("role") != "system":
+                tail_msg = messages[idx]
+                break
+        if tail_msg is None and messages:
+            tail_msg = messages[-1]
+        if tail_msg is not None:
+            content = tail_msg.get("content")
             if isinstance(content, str):
-                last["content"] = [{"type": "text", "text": content}]
-                content = last["content"]
+                tail_msg["content"] = [{"type": "text", "text": content}]
+                content = tail_msg["content"]
             if isinstance(content, list) and content:
                 targets.append(content[-1])
-        settled = _settled_cache_target(messages, ("image_url",))
+
+        settled_pair = _settled_cache_target_with_index(messages, ("image_url",))
         frozen_block = _last_block([frozen_entry]) if frozen_entry is not None else None
+        # Filter ephemeral frames out of prev_user candidates so a transient
+        # frame neither receives a rolling marker nor displaces the prior user
+        # turn that keeps the pre-turn cache warm.
+        user_indices = [
+            i for i, m in enumerate(messages) if m.get("role") == "user" and i not in ephemeral
+        ]
+        prev_user_idx = user_indices[-2] if len(user_indices) >= 2 else None
+
+        def _append_prev_user() -> None:
+            if prev_user_idx is None:
+                return
+            prev = messages[prev_user_idx]
+            content = prev.get("content")
+            if isinstance(content, str):
+                prev["content"] = [{"type": "text", "text": content}]
+                content = prev["content"]
+            if isinstance(content, list) and content:
+                prev_block = content[-1]
+                if not _targets_cover(targets, prev_block):
+                    targets.append(prev_block)
+
         if frozen_block is not None:
             if not _targets_cover(targets, frozen_block):
                 targets.append(frozen_block)
-        elif settled is not None:
-            if not _targets_cover(targets, settled):
-                targets.append(settled)
+        elif settled_pair is not None:
+            settled_idx, settled_block = settled_pair
+            if not _targets_cover(targets, settled_block):
+                targets.append(settled_block)
+            if prev_user_idx is not None and prev_user_idx > settled_idx:
+                _append_prev_user()
         else:
-            user_indices = [i for i, m in enumerate(messages) if m.get("role") == "user"]
-            if len(user_indices) >= 2:
-                prev = messages[user_indices[-2]]
-                content = prev.get("content")
-                if isinstance(content, str):
-                    prev["content"] = [{"type": "text", "text": content}]
-                    content = prev["content"]
-                if isinstance(content, list) and content:
-                    prev_block = content[-1]
-                    if not _targets_cover(targets, prev_block):
-                        targets.append(prev_block)
+            _append_prev_user()
+
+        if not targets:
+            return
+        # Enforce MAX_CACHE_BREAKPOINTS across system + message markers so
+        # Anthropic-backed OpenAI-compat pools never reject >4 cache_control
+        # blocks; drop trailing (lowest-value) system markers first.
+        system_marker_blocks = [
+            part
+            for msg in messages
+            if msg.get("role") == "system" and isinstance(msg.get("content"), list)
+            for part in msg["content"]
+            if isinstance(part, dict)
+            and "cache_control" in part
+            and not _targets_cover(targets, part)
+        ]
+        budget = max(0, self.MAX_CACHE_BREAKPOINTS - len(targets))
+        for block in system_marker_blocks[budget:]:
+            block.pop("cache_control", None)
         for block in targets:
             if isinstance(block, dict):
                 block["cache_control"] = {"type": "ephemeral"}
@@ -3596,23 +4818,89 @@ class OpenAICompatClient:
         self, request: ChatRequest, oauth_access: "OAuthAccess | None"
     ) -> bool:
         """Whether an ordinary OpenAI API key should use public Responses."""
+        endpoint = f"{self._base_url}/responses"
         return (
             not self._codex_responses_mode(oauth_access)
             and self._openai_api == "responses"
-            and request.model.supports_responses_api
+            and (
+                request.model.supports_responses_api
+                # Discovery can omit the capability for newer GPT-6 models.
+                # Keep this exception strictly on the built-in public OpenAI
+                # route; automatic caching there does not require changing
+                # cache-key eligibility or auto-routing custom/loopback bases.
+                or (
+                    endpoint == "https://api.openai.com/v1/responses"
+                    and self._uses_developer_instructions(request.model, endpoint)
+                )
+            )
         )
+
+    def _uses_developer_instructions(self, model: ModelSpec, endpoint: str) -> bool:
+        is_openai_dev_model = model.provider == "openai" and openai_developer_instructions_model(
+            model.model_id
+        )
+        is_openrouter_openai_dev_model = (
+            model.provider == "openrouter"
+            and model.model_id.lower().startswith("openai/")
+            and openai_developer_instructions_model(model.model_id[len("openai/") :])
+        )
+        if endpoint == "https://api.openai.com/v1/responses":
+            return is_openai_dev_model
+        # Codex's standard HTTP client also moved its base instructions into
+        # input (openai/codex#51156). Restrict that contract to the built-in
+        # subscription route, not a compatible client with a custom base.
+        if endpoint == CODEX_RESPONSES_URL:
+            return (
+                self._base_url == "https://api.openai.com/v1"
+                and model.provider in {"openai", "openai-device"}
+                and openai_developer_instructions_model(model.model_id)
+            )
+        # OpenRouter forwards OpenAI Responses requests upstream to OpenAI,
+        # where GPT-6.2+ places top-level `instructions` after the last
+        # eligible cache breakpoint (billing the system prompt uncached every
+        # turn).
+        if endpoint == "https://openrouter.ai/api/v1/responses":
+            return is_openrouter_openai_dev_model
+        # Loopback `/responses` proxies (local wire-metering or evaluation
+        # relays forwarding to OpenAI/OpenRouter) preserve the Responses schema
+        # and need the same developer-role prefix placement so prefix caching
+        # stays warm. Fail closed on malformed URLs and reject userinfo,
+        # queries, fragments, or invalid ports so this stays as strict as the
+        # exact-match routes above.
+        try:
+            parsed = urllib.parse.urlsplit(endpoint)
+            port = parsed.port
+        except ValueError:
+            return False
+        if (
+            parsed.scheme in {"http", "https"}
+            and parsed.username is None
+            and parsed.password is None
+            and "@" not in parsed.netloc
+            and (port is None or 1 <= port <= 65535)
+            and not parsed.query
+            and not parsed.fragment
+            and "?" not in endpoint
+            and "#" not in endpoint
+            and parsed.hostname in {"127.0.0.1", "localhost", "::1"}
+            and parsed.path.rstrip("/").endswith("/responses")
+        ):
+            return is_openai_dev_model or is_openrouter_openai_dev_model
+        return False
 
     def _build_responses_body(
         self, request: ChatRequest, *, endpoint: str | None = None, scope: str | None = None
     ) -> dict[str, Any]:
-        """Public Responses body using native input items and flat tools."""
+        """Responses body using native input items and flat tools."""
         affinity_request = request
+        actual_endpoint = endpoint or f"{self._base_url}/responses"
         request = bind_native_context(
             request,
-            endpoint or f"{self._base_url}/responses",
+            actual_endpoint,
             "openai-responses",
             scope,
             _estimate_slope(request.model),
+            extra_native_tokens=_inline_ui_hint_tokens(request),
         )
         wire_messages = request.wire_messages()
         body: dict[str, Any] = {
@@ -3621,18 +4909,42 @@ class OpenAICompatClient:
             "input": _messages_to_openai_responses(
                 wire_messages,
                 request.model,
-                endpoint or f"{self._base_url}/responses",
+                actual_endpoint,
                 scope,
                 request=request,
             ),
         }
         if request.system_blocks:
-            # Preserve the established legacy layout. Current Codex also has
-            # Lite developer input items, but that changes reasoning context
-            # and showed no benefit in our probes (docs/OPENAI_CACHING.md).
-            # Public breakpoint/TTL support is a different contract: current
-            # OAuth probes reject explicit markers even with the Lite header.
-            body["instructions"] = "\n\n".join(request.system_blocks)
+            instructions = "\n\n".join(request.system_blocks)
+            # GPT-6.2+ places top-level instructions after the last eligible
+            # cache breakpoint. Keep the exact reusable text first in input
+            # without changing history, retention or breakpoint placement.
+            if self._uses_developer_instructions(request.model, actual_endpoint):
+                body["input"].insert(
+                    0,
+                    {
+                        "type": "message",
+                        "role": "developer",
+                        "content": [{"type": "input_text", "text": instructions}],
+                    },
+                )
+            else:
+                body["instructions"] = instructions
+        if request.inline_ui_hint is not None:
+            # A real user item would move the Responses turn boundary, discard
+            # encrypted tool-round reasoning and reposition top-level instructions.
+            hint_item = {
+                "type": "message",
+                "role": "developer",
+                "content": [{"type": "input_text", "text": request.inline_ui_hint}],
+            }
+            if self.inline_ui_hint_rides_head:
+                # Prefix-stable wire: a tail item would break the append-only body
+                # contract this wire declares (see the class attribute), so pin it
+                # before the transcript where it stays byte-identical.
+                body["input"].insert(0, hint_item)
+            else:
+                body["input"].append(hint_item)
         if request.tools:
             body["tools"] = _tools_to_openai_responses(request.tools)
             body["tool_choice"] = {"auto": "auto", "none": "none", "required": "required"}.get(
@@ -3661,13 +4973,11 @@ class OpenAICompatClient:
             # The public API's default respects the organization's data policy;
             # forcing 24h can override ZDR's in-memory default or be unsupported
             # on older/unknown models. Leave custom gateways' contract untouched.
-            actual_endpoint = endpoint or f"{self._base_url}/responses"
             if not (
                 request.model.provider == "openai"
                 and actual_endpoint == "https://api.openai.com/v1/responses"
             ):
                 body["prompt_cache_retention"] = "24h"
-        actual_endpoint = endpoint or f"{self._base_url}/responses"
         if actual_endpoint == "https://api.openai.com/v1/responses" and body.get(
             "prompt_cache_key"
         ):
@@ -3757,9 +5067,11 @@ class OpenAICompatClient:
         url = f"{self._request_base_url(oauth_access)}/chat/completions"
         scope = credential_scope(api_key, oauth_access)
         reasoning_parts: dict[str, list[str]] = {}
+        reasoning_details: list[dict[str, Any]] = []
         replay_text: list[str] = []
         replay_calls: dict[int, dict[str, Any]] = {}
         finish_reason: str | None = None
+        prior_disposition = False
         usage: Usage | None = None
         provider_payload: dict[str, Any] | None = None
         # Refusal prose arrives in its own delta slot (``delta.refusal``), not
@@ -3807,7 +5119,7 @@ class OpenAICompatClient:
         headers = self._headers(api_key, oauth_access)
         headers.update(self._grok_conv_headers(request, url))
         headers.update(self._radient_correlation_headers(request, url))
-        body = self._build_body(request, scope=scope)
+        body = self._build_body(request, scope=scope, wire_endpoint=url)
         # The body as POSTED, so a refusal's JSON path is walked over exactly
         # what the provider indexed (see ``stream_with_rejected_image_retry``).
         sent["body"] = body
@@ -3827,7 +5139,7 @@ class OpenAICompatClient:
             ) as response:
                 if response.status_code >= 400:
                     await response.aread()
-                    raise_for_status(response)
+                    raise_for_status(response, provider=request.model.provider)
                 payloads = (
                     _iter_deepseek_sse_events(response)
                     if direct_deepseek
@@ -3858,7 +5170,17 @@ class OpenAICompatClient:
                         # 200, so this chunk is the only channel the failure has.
                         # Raise it NAMED; swallowing it left turns dying as
                         # wordless interruptions (see _compat_stream_error).
-                        raise _compat_stream_error(chunk)
+                        raise _compat_stream_error(
+                            chunk,
+                            prior_disposition=prior_disposition,
+                            wire_data=data,
+                            provider=request.model.provider,
+                            url=url,
+                        )
+                    if not prior_disposition:
+                        # A refusal/finish can arrive in a separate SSE frame.
+                        # Retain it for the narrow H2 recovery decision only.
+                        prior_disposition = _has_competing_stream_choice(chunk)
                     if not started:
                         # First decoded chunk: the request is on the wire and the
                         # provider is generating. Announce the boundary HERE rather
@@ -3965,11 +5287,13 @@ class OpenAICompatClient:
                                     "DeepSeek returned completion data after its finish reason",
                                     retryable=True,
                                 )
+                    emitted_chunk_reasoning = False
                     for reasoning_key in ("reasoning_content", "reasoning"):
                         fragment = delta.get(reasoning_key)
                         if isinstance(fragment, str) and fragment:
                             envelope.charge(fragment)
                             reasoning_parts.setdefault(reasoning_key, []).append(fragment)
+                            emitted_chunk_reasoning = True
                             # SURFACED as well as collected. The reasoning is kept
                             # for replay whether or not anyone listens, but a
                             # caller that sees no ``text_delta`` has no way to tell
@@ -3981,6 +5305,17 @@ class OpenAICompatClient:
                             # consumer that ignores it renders exactly the turn it
                             # rendered before.
                             yield StreamReasoningDelta(delta=fragment)
+                    raw_details = delta.get("reasoning_details")
+                    if raw_details is not None:
+                        detail_deltas = _accumulate_reasoning_details(
+                            reasoning_details, raw_details, envelope=envelope
+                        )
+                        # Avoid double UI rendering when the same chunk already
+                        # surfaced readable reasoning via ``delta.reasoning`` /
+                        # ``delta.reasoning_content``.
+                        if not emitted_chunk_reasoning:
+                            for detail_text in detail_deltas:
+                                yield StreamReasoningDelta(delta=detail_text)
                     text = delta.get("content")
                     if text:
                         # The envelope bounds what the WIRE sent, so it is charged
@@ -4129,7 +5464,7 @@ class OpenAICompatClient:
             # an ELIGIBILITY, not a causal claim: the stream ended without the
             # provider saying why, and retryability is unknown from the wire.
             retryable_interruption = True
-        if reasoning_parts:
+        if reasoning_parts or reasoning_details:
             calls = []
             valid = True
             for saved in replay_calls.values():
@@ -4140,13 +5475,20 @@ class OpenAICompatClient:
                     break
                 calls.append({"id": saved["id"], "name": saved["name"], "args": arguments})
             if valid:
+                replay_item: dict[str, Any] = {
+                    key: "".join(parts) for key, parts in reasoning_parts.items()
+                }
+                if reasoning_details:
+                    replay_item["reasoning_details"] = reasoning_details
+                    if served_provider:
+                        replay_item["served_provider"] = served_provider
                 provider_payload = {
                     **(provider_payload or {}),
                     **native_payload(
                         request.model,
                         url,
                         "openai-chat",
-                        [{key: "".join(parts) for key, parts in reasoning_parts.items()}],
+                        [replay_item],
                         "".join(replay_text),
                         calls,
                         scope,
@@ -4214,6 +5556,7 @@ class OpenAICompatClient:
         tool_call_count = 0
         terminal_stop: str | None = None
         terminal_error: str | None = None
+        announced_id: str | None = None
         #: The model the upstream says actually answered (``response.model``), read
         #: off frames this loop already parses. Same contract as the chat wire's
         #: capture: the last carrier wins and a refused value leaves the previous
@@ -4335,10 +5678,11 @@ class OpenAICompatClient:
                 await response.aread()
                 self._observe_responses_headers(response.headers)
                 self._observe_responses_error(response)
-                raise_for_status(response)
+                raise_for_status(response, provider=request.model.provider)
             if turn_state is not None and turn_generation is not None:
                 turn_state.receive(turn_generation, response.headers.get("x-codex-turn-state"))
             self._observe_responses_headers(response.headers)
+            record_inline_ui_wire_receipt(1 if request.inline_ui_hint is not None else None)
             async for data in _iter_sse_lines(response):
                 if data == "[DONE]":
                     break
@@ -4354,18 +5698,19 @@ class OpenAICompatClient:
                     # response.completed and must reach the observer above;
                     # late output deltas must not mutate pending calls.
                     if event_type in ("response.failed", "error"):
-                        raise _openai_response_error(payload)
+                        raise _openai_response_error(
+                            payload, provider=request.model.provider, url=url
+                        )
                     continue
                 if event_type == "response.created":
-                    # The Responses API names the turn as soon as it opens it.
-                    # Capture the boundary HERE, not at ``response.completed``:
-                    # a supervisor keying no-replay proof on completion would
-                    # learn the turn was accepted only after it had already
-                    # produced its whole answer, which defeats the purpose.
-                    yield StreamStartEvent(
-                        response_id=_stream_id((payload.get("response") or {}).get("id"))
-                    )
-                    created_model = _served_model_slug((payload.get("response") or {}).get("model"))
+                    created = payload.get("response") or {}
+                    # Output and terminal IDs are not acceptance proof. If a
+                    # gateway delays the native opener, keep it in wire order.
+                    if announced_id is None:
+                        announced_id = _stream_id(created.get("id"))
+                        if announced_id is not None:
+                            yield _native_stream_start(request, announced_id)
+                    created_model = _served_model_slug(created.get("model"))
                     if created_model:
                         served_model = created_model
                 # Reasoning remains invisible here, but plaintext deltas still
@@ -4638,7 +5983,7 @@ class OpenAICompatClient:
                                 retryable=False,
                             )
                 elif event_type in ("response.failed", "error"):
-                    raise _openai_response_error(payload)
+                    raise _openai_response_error(payload, provider=request.model.provider, url=url)
 
         if terminal_stop is None:
             raise ProviderError(
@@ -4787,6 +6132,39 @@ _DIAGNOSTICS_REFUSAL = re.compile(
 )
 
 
+def _refuses_thinking_level(response: httpx.Response) -> bool:
+    """Whether an already-read Gemini error is the thinking-level refusal.
+
+    Matched on status 400 plus Google's own phrase, measured live on Vertex
+    2026-11-19: ``Thinking level is unsupported: THINKING_LEVEL_MINIMAL``. Not
+    on status alone — an ordinary 400 (a bad tool schema, an invalid enum like
+    ``bogus``, which Google words differently) is a request defect that must
+    surface unchanged rather than be silently retried.
+    """
+    if response.status_code != 400:
+        return False
+    try:
+        text = response.text
+    except Exception:  # noqa: BLE001 — an unreadable body is not this refusal
+        return False
+    return "thinking level is unsupported" in text.lower()
+
+
+#: ``(route, model_id, level)`` thinking levels Google has refused in THIS
+#: process (400 ``Thinking level is unsupported``). Without it the shed in
+#: ``GoogleClient._open_content_stream`` healed one request only: the session's
+#: ``reasoning_effort`` keeps the refused rung, so every later turn repaid a
+#: 400 round trip and re-logged the warning. Remembering the refusal lets
+#: ``_build_body`` omit the level up front -- the same request the retry sends
+#: -- so the warning is logged once per (route, model, level). In-process only
+#: on purpose: a refusal is evidence about the ladder source being stale, and a
+#: restart (typically after the catalogue is refreshed) should re-try it.
+_REFUSED_THINKING_LEVELS: set[tuple[str, str, str]] = set()
+#: Leak ceiling for :data:`_REFUSED_THINKING_LEVELS`; clearing costs at most
+#: one extra 400 per entry.
+_REFUSED_THINKING_LEVELS_MAX = 256
+
+
 async def _refuses_diagnostics(response: httpx.Response) -> bool:
     """Whether an error response is the API rejecting the ``diagnostics`` key.
 
@@ -4903,6 +6281,45 @@ def _anthropic_cache_marker_ttl_ms(body: dict[str, Any]) -> int:
 #:   Anthropic keeps that calibration across user turns; unlike Responses,
 #:   its thinking replay has no latest-user-turn invalidation boundary.
 _ANTHROPIC_NATIVE_PROTOCOL = "anthropic-messages"
+_CONTINUATION_AFTER = "continuation_after_v1"
+_CONTINUATION_PREFIX = "continuation_prefix_sha256_v1"
+
+
+class _AnthropicWirePrefix:
+    """Digest of rendered content, advancing once across verified checkpoints."""
+
+    def __init__(self, system: Sequence[dict[str, Any]]) -> None:
+        self._digest = hashlib.sha256()
+        self._offset = 0
+        self._add("system", system)
+
+    def _add(self, role: str, blocks: Sequence[dict[str, Any]]) -> None:
+        # Cache annotations belong to the renderer, not the signed content.
+        # Do not strip keys inside tool arguments or other nested content.
+        content = [{k: v for k, v in block.items() if k != "cache_control"} for block in blocks]
+        self._digest.update(
+            json.dumps([role, content], sort_keys=True, separators=(",", ":")).encode("ascii")
+        )
+
+    def through(self, rows: Sequence[dict[str, Any]], stop: int) -> str:
+        for index in range(self._offset, stop):
+            row = rows[index]
+            self._add(row["role"], row["content"])
+        self._offset = stop
+        return self._digest.hexdigest()
+
+
+class _AnthropicRenderedMessages(NamedTuple):
+    rows: list[dict[str, Any]]
+    continuation_ids: list[str]
+    # (wire row offset, source message position, saved digest)
+    checkpoints: list[tuple[int, int, str]]
+    last_assistant_id: str | None
+    epoch_block: dict[str, Any] | None
+    static_prefix_block: dict[str, Any] | None
+    ephemeral_indices: set[int]
+    native: dict[str, list[dict[str, Any]]]
+    prefix_mismatch: bool
 
 
 def _anthropic_native_payload(
@@ -4912,6 +6329,8 @@ def _anthropic_native_payload(
     tool_json: dict[int, list[str]],
     text: str,
     scope: str | None,
+    continuation_ids: Sequence[str] = (),
+    continuation_body: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """The ``native_replay`` payload for one streamed response, or ``None``.
 
@@ -4946,7 +6365,18 @@ def _anthropic_native_payload(
             items.append({"type": "tool_use", "id": block["id"], "name": block["name"]})
         else:
             items.append(block)
-    return native_payload(model, endpoint, _ANTHROPIC_NATIVE_PROTOCOL, items, text, calls, scope)
+    payload = native_payload(model, endpoint, _ANTHROPIC_NATIVE_PROTOCOL, items, text, calls, scope)
+    if continuation_ids and continuation_body is not None:
+        # Anchor IDs locate synthetic rows; the provider signs the contents
+        # (including any reconstructed rows), not those IDs. No prompt bytes
+        # or transport-only user text need to be persisted in the payload.
+        rows = continuation_body["messages"]
+        replay = payload["native_replay"]
+        replay[_CONTINUATION_AFTER] = list(continuation_ids)
+        replay[_CONTINUATION_PREFIX] = _AnthropicWirePrefix(
+            continuation_body.get("system", [])
+        ).through(rows, len(rows))
+    return payload
 
 
 def _anthropic_native_blocks(
@@ -4973,6 +6403,72 @@ def _anthropic_native_blocks(
         else:
             rendered.append(item)
     return rendered
+
+
+_ANTHROPIC_TOOL_ID = re.compile(r"[a-zA-Z0-9_-]+")
+
+
+def _alias_anthropic_tool_ids(
+    messages: list[dict[str, Any]], foreign_calls: dict[int, list[dict[str, Any]]]
+) -> None:
+    """Replace foreign IDs on rebuilt blocks, never in the native or stored history."""
+    if not foreign_calls:
+        return
+
+    # An alias cannot shadow any existing wire ID, even one in a later signed
+    # block or a dangling result. Reserve those before assigning in wire order.
+    id_fields = {"tool_use": "id", "tool_result": "tool_use_id"}
+    reserved = {
+        call_id
+        for row in messages
+        for block in row["content"]
+        if (field := id_fields.get(block.get("type", "")))
+        and isinstance(call_id := block.get(field), str)
+        and _ANTHROPIC_TOOL_ID.fullmatch(call_id)
+    }
+    next_suffix: dict[str, int] = {}
+    aliases: dict[str, str] = {}
+    # Messages joins consecutive assistant rows into a single tool-use batch.
+    # Start a fresh pairing map at each such batch, not one per request or row.
+    for role, batch in groupby(enumerate(messages), key=lambda entry: entry[1]["role"]):
+        if role != "assistant":
+            _, first = next(batch)
+            for block in first["content"]:
+                if block["type"] == "tool_result" and block["tool_use_id"] in aliases:
+                    block["tool_use_id"] = aliases[block["tool_use_id"]]
+            # The renderer puts tool results together in the first user row.
+            # Later user rows start with other content, not a tool response.
+            aliases.clear()
+            continue
+
+        rows = list(batch)
+        calls = [call for index, _ in rows for call in foreign_calls.get(index, [])]
+        if not calls:
+            continue
+        counts = Counter(
+            block["id"]
+            for _, row in rows
+            for block in row["content"]
+            if block.get("type") == "tool_use" and isinstance(block.get("id"), str)
+        )
+        for call in calls:
+            original = call["id"]
+            # Reuse across batches is fine. This batch's duplicates are
+            # ambiguous, so leave their references intact rather than guess.
+            if counts[original] != 1:
+                continue
+            digest = hashlib.sha256(original.encode("utf-8", "surrogatepass")).hexdigest()
+            base = "toolu_lop_" + digest[:32]
+            suffix = next_suffix.get(base, 1)
+            alias = base if suffix == 1 else f"{base}_{suffix}"
+            while alias in reserved:
+                suffix += 1
+                alias = f"{base}_{suffix}"
+            # Don't depend on position or tail length: ordinary appends leave
+            # the provider's cached (and possibly signed) prefix IDs intact.
+            next_suffix[base] = suffix + 1
+            reserved.add(alias)
+            call["id"] = aliases[original] = alias
 
 
 class AnthropicClient:
@@ -5003,7 +6499,10 @@ class AnthropicClient:
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._owns_client = http_client is None
-        self._http = http_client or httpx.AsyncClient(timeout=_stream_timeout(timeout))
+        self._http = http_client or httpx.AsyncClient(
+            timeout=_stream_timeout(timeout),
+            limits=STREAM_HTTP_LIMITS,
+        )
         # Context size (tokens) from which requests carry the 1h TTL; 0 keeps
         # every request on the default 5m. Defaults OFF at the constructor so a
         # bare ``AnthropicClient()`` (tests, scripts) sends the exact body it
@@ -5235,27 +6734,58 @@ class AnthropicClient:
             subagent_min_context_tokens=self._subagent_cache_ttl_1h_min_context_tokens,
             context_size=size,
             after_long_call=request.cache_after_long_call,
+            automation=request.cache_automation,
+            after_long_gap=request.cache_after_long_gap,
         )
 
     @classmethod
     def _system_blocks(
-        cls, blocks: Sequence[str], *, ttl: str | None = None
+        cls,
+        blocks: Sequence[str],
+        *,
+        ttl: str | None = None,
+        frozen: bool = False,
+        stable_head: int = 0,
     ) -> list[dict[str, Any]]:
         """System blocks → Anthropic ``system`` array with cache breakpoints.
 
-        The harness sends [instructions, tool inventory, skills, env/date];
-        the trailing blocks are VOLATILE (skills change per turn, env/date
-        changes per day) and must stay breakpoint-free so the prompt-cache
-        prefix covers only the stable head. Generic for any block count:
-        every block except the last two gets an ephemeral breakpoint, CAPPED
-        at ``MAX_CACHE_BREAKPOINTS`` — Anthropic rejects requests carrying
-        more than 4 ``cache_control`` markers, so surplus stable blocks keep
-        the cache prefix intact without adding markers.
+        When ``frozen=True`` (explicitly signalled by ``Session`` when its
+        prefix epoch freezes every system block including ``env``, ``<skills/>``
+        and any ``OutputContract``), emit marker-free entries for
+        ``blocks[:-1]`` and ONE ``cache_control`` marker on ``rendered[-1]``.
+        That caches ``tools + system[0..N]`` in a single breakpoint instead of
+        spending 2-3 slots on the head and leaving trailing frozen blocks
+        uncached across turns/sessions.
+
+        When ``frozen=False`` (standalone callers whose trailing blocks may
+        change per call), preserve the existing policy: every block except the
+        last two gets an ephemeral breakpoint, CAPPED at
+        ``MAX_CACHE_BREAKPOINTS`` (Anthropic rejects >4 markers).
+
+        ``stable_head`` (frozen only) counts the leading blocks that are
+        identical across sessions — the OAuth identity block, persona and tool
+        inventory, ending right before the env block (date, cwd). When it ends
+        strictly before ``rendered[-1]`` a SECOND marker goes on
+        ``rendered[stable_head - 1]``. WHY: the tail marker alone caches a
+        prefix that includes the env block, so a new session or subagent in
+        another cwd or on another day could never read the tools+persona bytes
+        another session just wrote; with the head marker it reads them. The
+        tail marker is kept: it still caches the whole frozen system for this
+        session's later turns. The head marker is the first system marker
+        ``_message_cache_breakpoints`` sheds when the 4-marker cap binds.
 
         ``ttl`` is the request-wide TTL from ``_cache_ttl_for``; every marker
         placed here carries it, because a 1h marker may not follow a 5m one.
         """
         rendered: list[dict[str, Any]] = []
+        if frozen:
+            for block in blocks:
+                rendered.append({"type": "text", "text": block})
+            if 0 < stable_head < len(rendered):
+                rendered[stable_head - 1]["cache_control"] = cls._cache_control(ttl)
+            if rendered:
+                rendered[-1]["cache_control"] = cls._cache_control(ttl)
+            return rendered
         stable_count = min(cls.MAX_CACHE_BREAKPOINTS, max(0, len(blocks) - 2))
         for index, block in enumerate(blocks):
             entry: dict[str, Any] = {"type": "text", "text": block}
@@ -5265,13 +6795,22 @@ class AnthropicClient:
         return rendered
 
     @staticmethod
-    def _message_blocks(
+    def _render_message_blocks(
         message: Message,
         document_form_: DocumentForm | None = None,
         document_budget_: DocumentBudget | None = None,
         document_text_cap_: int | None = None,
-    ) -> list[dict[str, Any]]:
+        *,
+        split_reusable_prefix: bool = False,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
         """Render one message's content blocks for the Anthropic wire.
+
+        When ``split_reusable_prefix=True``, the first ordinary
+        :class:`TextContent` block that matches :func:`_split_reusable_prefix`
+        is replaced IN PLACE by two rendered text blocks ``[prefix, suffix]``
+        and the ``prefix`` dict is returned as the cache-breakpoint target.
+        The stored :class:`Message` is never mutated, and non-text / document
+        fallback blocks are never split.
 
         An empty or whitespace-only text block is DROPPED, never shipped:
         Anthropic refuses the whole request with "messages: text content
@@ -5290,10 +6829,19 @@ class AnthropicClient:
         like an empty one and carries nothing a model can read.
         """
         blocks: list[dict[str, Any]] = []
+        static_prefix_block: dict[str, Any] | None = None
         for block in message.content:
             if isinstance(block, TextContent):
                 if not block.text.strip():
                     continue
+                if split_reusable_prefix and static_prefix_block is None:
+                    split = _split_reusable_prefix(block.text)
+                    if split is not None:
+                        prefix, suffix = split
+                        static_prefix_block = {"type": "text", "text": prefix}
+                        blocks.append(static_prefix_block)
+                        blocks.append({"type": "text", "text": suffix})
+                        continue
                 blocks.append({"type": "text", "text": block.text})
             elif isinstance(block, ImageContent):
                 blocks.append(
@@ -5335,6 +6883,19 @@ class AnthropicClient:
                     "The Anthropic messages API cannot carry audio input; "
                     "route the recording through speech-to-text instead."
                 )
+        return blocks, static_prefix_block
+
+    @staticmethod
+    def _message_blocks(
+        message: Message,
+        document_form_: DocumentForm | None = None,
+        document_budget_: DocumentBudget | None = None,
+        document_text_cap_: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Render one message's content blocks for the Anthropic wire."""
+        blocks, _ = AnthropicClient._render_message_blocks(
+            message, document_form_, document_budget_, document_text_cap_
+        )
         return blocks
 
     @staticmethod
@@ -5364,6 +6925,9 @@ class AnthropicClient:
         *,
         ttl: str | None = None,
         frozen_block: dict[str, Any] | None = None,
+        static_prefix_block: dict[str, Any] | None = None,
+        ephemeral_indices: Collection[int] | None = None,
+        system_head_marker: int | None = None,
     ) -> None:
         """Place cache_control on the conversation, not just the system head.
 
@@ -5371,18 +6935,30 @@ class AnthropicClient:
         markers stop the cached prefix before the first message, so the
         growing conversation (every tool result, every assistant turn) is
         re-processed at full price on every request. Mark the last content
-        block of the final message and the settled boundary -- the message
-        immediately before the newest frame -- so the second breakpoint's
-        block survives the frame re-renders that long screenshot sessions
-        perform (see ``_settled_cache_target`` for the measured cost of the
-        older placement). With no usable frame in the history the previous
-        user turn is marked instead, the historical layout for text-only
-        sessions.
+        block of the final persistent message (skipping trailing ephemeral
+        frames such as ``PendingTurn``'s body frame so the cache entry
+        survives once the frame disappears) and the settled boundary -- the
+        message immediately before the newest frame -- so the second
+        breakpoint's block survives the frame re-renders that long screenshot
+        sessions perform (see ``_settled_cache_target_with_index`` for the
+        measured cost of the older placement). When an image sits deep in
+        history and ``prev_user`` is strictly AFTER the settled message, BOTH
+        ``settled`` and ``prev_user`` are marked so a tail miss does not
+        collapse 200k tokens back to an old screenshot. With no usable frame
+        in the history the previous persistent user turn is marked instead,
+        the historical layout for text-only sessions.
 
-        Budget: MAX_CACHE_BREAKPOINTS total. System markers are counted
-        first; when the sum would exceed the cap the LOWEST-value system
-        breakpoint (the last stable block) is dropped in favour of the
-        message markers, which cover far more tokens.
+        Centralized budget (``MAX_CACHE_BREAKPOINTS`` = 4 across ``system`` +
+        ``messages``, deduplicated by object identity):
+          1. Persistent rolling tail (``tail_msg["content"][-1]``)
+          2. Settled / Saver ``frozen_block``
+          3. ``static_prefix_block`` (render-only split of a reusable preamble
+             on the first persistent user message)
+          4. System breakpoints (preserving at least one system marker when
+             present — notably the single frozen ``system[-1]`` marker — while
+             dropping surplus trailing legacy system markers first)
+          5. ``prev_user`` fallback (omitted if adding it would exceed 4 or
+             force evicting the last remaining system marker)
 
         ``ttl`` must be the SAME value the system markers were rendered with:
         Anthropic rejects a 1h marker that follows a 5m one, and the message
@@ -5394,35 +6970,98 @@ class AnthropicClient:
         epochs are byte-stable until the chain advances, so a marker there is a
         cache entry the next turn reads in full. System markers and the budget
         are unchanged.
+
+        ``system_head_marker`` is the index of the cross-session head marker
+        ``_system_blocks`` placed before the env block (frozen epochs only).
+        It is the LOWEST-priority marker in the request and is dropped before
+        any other system or message marker when the cap binds: within one
+        session the tail marker already covers the whole frozen system, so
+        losing the head costs only cross-session reuse on that one request,
+        whereas losing the tail or a message marker re-bills this session's
+        own prefix.
         """
         system = body.get("system") or []
         system_markers = [i for i, entry in enumerate(system) if "cache_control" in entry]
+        if system_head_marker is not None and system_head_marker in system_markers:
+            # Keep-priority order: the head marker moves to the end so the
+            # budget trim below sheds it first; the rest keep their
+            # historical earliest-first priority. Rebuilt rather than
+            # mutated in place: ``test_no_session_deletion`` flags any
+            # ``.remove(x)`` on a non-literal receiver as a possible disk
+            # removal, and an in-memory index list must not need an exemption.
+            system_markers = [i for i in system_markers if i != system_head_marker] + [
+                system_head_marker
+            ]
+        ephemeral = ephemeral_indices if ephemeral_indices is not None else frozenset()
         message_targets: list[dict[str, Any]] = []
-        if messages:
-            last = messages[-1]
-            if isinstance(last.get("content"), list) and last["content"]:
-                message_targets.append(last["content"][-1])
-        settled = _settled_cache_target(messages, ("image",))
+        # 1. Persistent rolling tail: skip trailing ephemeral frames so the
+        #    cache entry survives once the frame disappears.
+        tail_msg: dict[str, Any] | None = None
+        for idx in range(len(messages) - 1, -1, -1):
+            if idx not in ephemeral:
+                tail_msg = messages[idx]
+                break
+        if tail_msg is None and messages:
+            tail_msg = messages[-1]
+        if tail_msg is not None:
+            if isinstance(tail_msg.get("content"), list) and tail_msg["content"]:
+                tail_block = tail_msg["content"][-1]
+                if isinstance(tail_block, dict):
+                    message_targets.append(tail_block)
+
+        settled_pair = _settled_cache_target_with_index(messages, ("image",))
+        user_indices = [
+            i for i, m in enumerate(messages) if m.get("role") == "user" and i not in ephemeral
+        ]
+        prev_user_idx = user_indices[-2] if len(user_indices) >= 2 else None
+        prev_user_block: dict[str, Any] | None = None
+        if prev_user_idx is not None:
+            prev_user = messages[prev_user_idx]
+            if isinstance(prev_user.get("content"), list) and prev_user["content"]:
+                candidate = prev_user["content"][-1]
+                if isinstance(candidate, dict):
+                    prev_user_block = candidate
+
+        # 2. Settled / Saver frozen_block.
+        allow_prev_user = False
         if frozen_block is not None:
             if not _targets_cover(message_targets, frozen_block):
                 message_targets.append(frozen_block)
-        elif settled is not None:
-            if not _targets_cover(message_targets, settled):
-                message_targets.append(settled)
+        elif settled_pair is not None:
+            settled_idx, settled_block = settled_pair
+            if not _targets_cover(message_targets, settled_block):
+                message_targets.append(settled_block)
+            if prev_user_idx is not None and prev_user_idx > settled_idx:
+                allow_prev_user = True
         else:
-            # Second-to-last USER turn keeps the previous request's prefix warm.
-            user_indices = [i for i, m in enumerate(messages) if m.get("role") == "user"]
-            if len(user_indices) >= 2:
-                prev_user = messages[user_indices[-2]]
-                if isinstance(prev_user.get("content"), list) and prev_user["content"]:
-                    block = prev_user["content"][-1]
-                    if not _targets_cover(message_targets, block):
-                        message_targets.append(block)
+            # Second-to-last persistent USER turn keeps the previous request's prefix warm.
+            allow_prev_user = True
+
+        # 3. Render-only static prefix block on the first persistent user turn.
+        if static_prefix_block is not None:
+            if not _targets_cover(message_targets, static_prefix_block):
+                message_targets.append(static_prefix_block)
+
+        # 5. prev_user fallback — lower priority than the last remaining system
+        #    marker (priority 4), so omit it if adding it would exceed the cap
+        #    or force dropping the sole remaining system breakpoint.
+        min_system_markers = 1 if system_markers else 0
+        if (
+            allow_prev_user
+            and prev_user_block is not None
+            and not _targets_cover(message_targets, prev_user_block)
+            and len(message_targets) + 1 + min_system_markers <= self.MAX_CACHE_BREAKPOINTS
+        ):
+            message_targets.append(prev_user_block)
+
+        if len(message_targets) > self.MAX_CACHE_BREAKPOINTS:
+            message_targets = message_targets[: self.MAX_CACHE_BREAKPOINTS]
         if not message_targets:
             return
-        budget = self.MAX_CACHE_BREAKPOINTS - len(message_targets)
-        # Drop the lowest-value system breakpoints (the last stable blocks)
-        # until system + message markers fit the cap.
+        budget = max(0, self.MAX_CACHE_BREAKPOINTS - len(message_targets))
+        # Drop the lowest-value system breakpoints (the cross-session head
+        # marker first, then the last stable blocks) until system + message
+        # markers fit the cap.
         for index in system_markers[budget:]:
             system[index].pop("cache_control", None)
         for block in message_targets:
@@ -5434,14 +7073,21 @@ class AnthropicClient:
     ) -> str | None:
         return "anthropic:messages" if self._base_url == ANTHROPIC_API_URL else None
 
-    def _build_body(
+    def _rejects_assistant_prefill(self, model: ModelSpec) -> bool:
+        return (
+            self._base_url == ANTHROPIC_API_URL
+            and model.provider in ("anthropic", "anthropic-key")
+            and _claude_rejects_assistant_prefill(model.model_id)
+        )
+
+    def _render_message_rows(
         self,
         request: ChatRequest,
+        scope: str | None,
         *,
-        oauth: bool = False,
-        account: str = "",
-        scope: str | None = None,
-    ) -> dict[str, Any]:
+        can_continue: bool,
+        unsafe_from: int | None = None,
+    ) -> _AnthropicRenderedMessages:
         # Request-time document policy for THIS wire (contract amendment 6).
         # The row is the Anthropic document-input form; a model reached through
         # this client on another provider id gets no row and therefore the
@@ -5451,26 +7097,73 @@ class AnthropicClient:
             "anthropic-messages",
             supports_images=request.model.supports_images,
             context_window=request.model.context_window,
+            model_id=request.model.model_id,
         )
         doc_budget = document_budget_for_request(doc_form, request)
         doc_text_cap = document_text_cap(request.model.context_window)
         messages: list[dict[str, Any]] = []
         wire_messages = request.wire_messages()
+        foreign_calls: dict[int, list[dict[str, Any]]] = {}
         # Radient Saver (contract §4): the rendered block that ENDS the frozen
         # prefix. The rendered list is not 1:1 with the request (tool rows merge
         # into one user message, empty turns drop), so the block is captured as
         # it is rendered rather than located by index afterwards.
         epoch_ids = _frozen_prefix_ids(request)
         epoch_block: dict[str, Any] | None = None
-        for message in _without_unrenderable_tool_calls(wire_messages):
+        ephemeral_indices: set[int] = set()
+        seen_first_persistent_user = False
+        static_prefix_block: dict[str, Any] | None = None
+        continuation_ids: list[str] = []
+        checkpoints: list[tuple[int, int, str]] = []
+        last_assistant_id: str | None = None
+        rendered_native: dict[str, list[dict[str, Any]]] = {}
+        prefix_mismatch = False
+        for position, message in enumerate(_without_unrenderable_tool_calls(wire_messages)):
             # Anthropic 400s on an assistant message whose content array is
             # empty, which is exactly what an errored/aborted model turn
             # replays as. Same drop as the OpenAI paths; see
             # `_is_empty_assistant`.
             if _is_empty_assistant(message):
                 continue
+            # Identify the FIRST original persistent user message BEFORE
+            # tool-result/user coalescing so a leading or merged tool_result
+            # never shifts or masks the initial user prompt's static preamble.
+            is_first_persistent_user = (
+                not seen_first_persistent_user
+                and message.role == "user"
+                and not getattr(message, "_ephemeral", False)
+            )
+            if is_first_persistent_user:
+                seen_first_persistent_user = True
             native = _anthropic_native_blocks(message, request.model, self._base_url, scope)
             if native is not None:
+                replay = (message.provider_payload or {}).get("native_replay", {})
+                if _CONTINUATION_AFTER in replay or _CONTINUATION_PREFIX in replay:
+                    expected = replay.get(_CONTINUATION_AFTER)
+                    digest = replay.get(_CONTINUATION_PREFIX)
+                    if (
+                        not can_continue
+                        or not isinstance(digest, str)
+                        or (unsafe_from is not None and position >= unsafe_from)
+                    ):
+                        native = None
+                    elif expected == continuation_ids and continuation_ids:
+                        checkpoints.append((len(messages), position, digest))
+                    elif last_assistant_id and expected == [*continuation_ids, last_assistant_id]:
+                        # Reconstruct provisionally; only the rendered prefix
+                        # after result grouping/ID aliasing can validate it.
+                        ephemeral_indices.add(len(messages))
+                        messages.append(_anthropic_continuation_row())
+                        continuation_ids.append(last_assistant_id)
+                        checkpoints.append((len(messages), position, digest))
+                    else:
+                        native = None
+                elif continuation_ids:
+                    # A legacy block was not generated with these extra rows.
+                    native = None
+                prefix_mismatch |= native is None
+            if native is not None:
+                rendered_native[message.id] = native
                 # The model's own content array, thinking first and in its
                 # original order. Per-block copies because the cache-breakpoint
                 # pass below writes ``cache_control`` into rendered blocks IN
@@ -5479,15 +7172,16 @@ class AnthropicClient:
                 messages.append({"role": "assistant", "content": [dict(b) for b in native]})
             elif message.role == "assistant" and message.tool_calls:
                 content = self._message_blocks(message, doc_form, doc_budget, doc_text_cap)
-                content.extend(
-                    {
+                for call in message.tool_calls:
+                    block = {
                         "type": "tool_use",
                         "id": call.id,
                         "name": call.name,
                         "input": _replayable_tool_arguments(call),
                     }
-                    for call in message.tool_calls
-                )
+                    content.append(block)
+                    if call.id and not _ANTHROPIC_TOOL_ID.fullmatch(call.id):
+                        foreign_calls.setdefault(len(messages), []).append(block)
                 messages.append({"role": "assistant", "content": content})
             elif message.role == "tool":
                 # Anthropic groups tool results under one user message.
@@ -5510,7 +7204,16 @@ class AnthropicClient:
                 else:
                     messages.append({"role": "user", "content": content})
             else:
-                blocks = self._message_blocks(message, doc_form, doc_budget, doc_text_cap)
+                if is_first_persistent_user and request.cache_markers == "auto":
+                    blocks, static_prefix_block = self._render_message_blocks(
+                        message,
+                        doc_form,
+                        doc_budget,
+                        doc_text_cap,
+                        split_reusable_prefix=True,
+                    )
+                else:
+                    blocks = self._message_blocks(message, doc_form, doc_budget, doc_text_cap)
                 if not blocks:
                     # Every block was blank, so there is no content left to
                     # send — but the message still OCCUPIES A ROLE, and that is
@@ -5528,8 +7231,79 @@ class AnthropicClient:
                     # where skipping is the right answer.
                     blocks = [{"type": "text", "text": EMPTY_USER_TEXT}]
                 messages.append({"role": message.role, "content": blocks})
+                if getattr(message, "_ephemeral", False):
+                    ephemeral_indices.add(len(messages) - 1)
             if message.id in epoch_ids:
                 epoch_block = _last_block(messages)
+            last_assistant_id = message.id if message.role == "assistant" else None
+
+        _alias_anthropic_tool_ids(messages, foreign_calls)
+        return _AnthropicRenderedMessages(
+            messages,
+            continuation_ids,
+            checkpoints,
+            last_assistant_id,
+            epoch_block,
+            static_prefix_block,
+            ephemeral_indices,
+            rendered_native,
+            prefix_mismatch,
+        )
+
+    def _build_body(
+        self,
+        request: ChatRequest,
+        *,
+        oauth: bool = False,
+        account: str = "",
+        scope: str | None = None,
+        continuation_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        blocks = list(request.system_blocks)
+        if oauth:
+            # The API requires the Claude Code identity first. It is constant
+            # and therefore also the first section of the signed/cache head.
+            blocks.insert(0, self.CLAUDE_CODE_IDENTITY)
+        system = [{"type": "text", "text": block} for block in blocks]
+        hint_row = (
+            {"role": "user", "content": [{"type": "text", "text": request.inline_ui_hint}]}
+            if request.inline_ui_hint is not None
+            else None
+        )
+        hint_at_head = hint_row is not None and thinking_binds_prefix(request.model)
+        can_continue = self._rejects_assistant_prefill(request.model)
+        rendered = self._render_message_rows(request, scope, can_continue=can_continue)
+        if rendered.checkpoints:
+            # Verify only after native blocks, grouped results and aliased IDs
+            # are final. A rejected block or its marker changes later prefixes,
+            # so rebuild once from the first failure, keeping visible tool pairs.
+            rows = (
+                [hint_row, *rendered.rows]
+                if hint_at_head and hint_row is not None
+                else rendered.rows
+            )
+            prefix = _AnthropicWirePrefix(system)
+            for offset, position, expected in rendered.checkpoints:
+                if prefix.through(rows, offset + int(hint_at_head)) != expected:
+                    rendered = self._render_message_rows(
+                        request, scope, can_continue=can_continue, unsafe_from=position
+                    )
+                    break
+        messages = rendered.rows
+        # Inspect the final rendered role, not the saved tail: blank assistants
+        # and invalid tool pairs may already be gone. Valid results are user
+        # rows on this wire; a tail discovery hint is already a user row too.
+        tail_anchor = (
+            rendered.last_assistant_id
+            if rendered.last_assistant_id is not None
+            and (hint_row is None or hint_at_head)
+            and can_continue
+            else None
+        )
+        if tail_anchor is not None:
+            rendered.continuation_ids.append(tail_anchor)
+        if continuation_ids is not None:
+            continuation_ids.extend(rendered.continuation_ids)
 
         # Bind after credentials/replay gates are known, before output sizing.
         # The tracker includes only the appended native suffix over its already
@@ -5541,6 +7315,17 @@ class AnthropicClient:
             _ANTHROPIC_NATIVE_PROTOCOL,
             scope,
             _estimate_slope(request.model),
+            extra_native_tokens=_inline_ui_hint_tokens(request)
+            + (
+                len(rendered.continuation_ids) * _continuation_tokens()
+                if rendered.continuation_ids
+                else 0
+            ),
+            selected_native=(
+                [rendered.native.get(message.id) for message in request.messages]
+                if rendered.prefix_mismatch
+                else None
+            ),
         )
         body: dict[str, Any] = {
             "model": request.model.model_id,
@@ -5548,20 +7333,12 @@ class AnthropicClient:
             "messages": messages,
             "max_tokens": _effective_max_tokens(request),
         }
-        # The identity block is PREPENDED, not appended, because Anthropic checks
-        # the first block specifically. It is a constant, so it makes ideal
-        # cache-prefix material and keeps the prefix byte-stable across turns —
-        # and because it is added on every OAuth request, the breakpoint policy
-        # below sees the same block count each time rather than shifting.
-        blocks = list(request.system_blocks)
-        if oauth:
-            blocks.insert(0, self.CLAUDE_CODE_IDENTITY)
         # Rendered marker-free first: the TTL every marker will carry is
         # decided once messages, tools and system text are ALL in the body, so
         # the byte-estimate fallback sees everything the provider will count.
         # See ``_cache_ttl_for`` for why one value applies to every marker.
-        if blocks:
-            body["system"] = [{"type": "text", "text": block} for block in blocks]
+        if system:
+            body["system"] = system
         if request.tools:
             body["tools"] = [
                 {
@@ -5572,17 +7349,84 @@ class AnthropicClient:
                 for tool in request.tools
             ]
         ttl = self._cache_ttl_for(request, body, oauth=oauth, account=account)
-        if blocks:
-            body["system"] = self._system_blocks(blocks, ttl=ttl)
-        # System-only breakpoints stop the cached prefix before the first
-        # message: the entire growing conversation would be re-processed at
-        # full price on every request. Mark the last content block of the
-        # final message and the settled boundary (the message before the
-        # newest frame; the previous user turn when there is none) so the
-        # second breakpoint's block survives frame re-renders, within
-        # MAX_CACHE_BREAKPOINTS by dropping the lowest-value system
-        # breakpoint.
-        self._message_cache_breakpoints(messages, body, ttl=ttl, frozen_block=epoch_block)
+        if request.cache_markers != "auto":
+            # One-shot auxiliary calls (see ``ChatRequest.cache_markers``):
+            # "none" leaves the marker-free render above as it is; "system"
+            # caches only the static head (e.g. the guardrail judge's fixed
+            # prompt, re-sent within the TTL), never the unique user turn.
+            system_rows = body.get("system")
+            if request.cache_markers == "system" and isinstance(system_rows, list) and system_rows:
+                system_rows[-1]["cache_control"] = self._cache_control(ttl)
+        else:
+            # The OAuth identity block is a constant prepended to EVERY OAuth
+            # request, so it belongs to the session-agnostic head too.
+            stable_head = request.system_stable_head_blocks
+            if stable_head and oauth:
+                stable_head += 1
+            head_marker = (
+                stable_head - 1
+                if request.system_blocks_frozen and 0 < stable_head < len(blocks)
+                else None
+            )
+            if blocks:
+                body["system"] = self._system_blocks(
+                    blocks,
+                    ttl=ttl,
+                    frozen=request.system_blocks_frozen,
+                    stable_head=stable_head,
+                )
+            # System-only breakpoints stop the cached prefix before the first
+            # message: the entire growing conversation would be re-processed at
+            # full price on every request. Mark the last content block of the
+            # final message and the settled boundary (the message before the
+            # newest frame; the previous user turn when there is none) so the
+            # second breakpoint's block survives frame re-renders, within
+            # MAX_CACHE_BREAKPOINTS by dropping the lowest-value system
+            # breakpoint.
+            self._message_cache_breakpoints(
+                messages,
+                body,
+                ttl=ttl,
+                frozen_block=rendered.epoch_block,
+                static_prefix_block=rendered.static_prefix_block,
+                ephemeral_indices=rendered.ephemeral_indices,
+                system_head_marker=head_marker,
+            )
+        if tail_anchor is not None:
+            # New suffix, after all cache breakpoints: the existing prefix is
+            # still the one to warm, not this transport-only context.
+            messages.append(_anthropic_continuation_row())
+        # The discovery hint is request-only: it is never stored, so the next
+        # request's history cannot contain it where this one put it. WHERE it
+        # rides therefore decides whether earlier turns stay byte-stable.
+        if hint_row is not None:
+            if hint_at_head:
+                # Thinking is on (same rule as ``_reasoning_effort``, which
+                # writes ``body["thinking"]`` below), so signed thinking blocks
+                # get replayed. Sonnet/Opus/Haiku 5.5 bind each block to ALL
+                # content before it: a tail hint sits right before the block the
+                # model produces next, then vanishes from the following request
+                # ("Content that preceded this block when it was created is
+                # missing", HTTP 400, every 2nd tool call since v0.113.0). Pin it
+                # at the HEAD instead, so every replayed block sees the prefix it
+                # was created with. Consecutive user rows are accepted (the API
+                # joins them into one turn); cache markers were placed on block
+                # dicts above, so prepending moves none.
+                # CONSTRAINT: the head row must NEVER change within a
+                # conversation. Adding, dropping or editing it shifts the prefix
+                # of every signed block already in history: a signature
+                # rejection (400) AND a miss of the whole message-level cache,
+                # since the row sits before every message breakpoint. This
+                # builder cannot enforce that alone (the hint is decided per
+                # request), so the session latches it per conversation and
+                # sends the same bytes on every Anthropic thinking request,
+                # asides included (``Session._inline_ui_head_hint``).
+                messages.insert(0, hint_row)
+            else:
+                # No thinking, so there is no signature to break. Keep the
+                # suffix past every cache point, so the cached prefix and the
+                # user/tool-result row before it stay byte-identical.
+                messages.append(hint_row)
         if request.tools:
             # Safe default: unmapped values fall back to auto (PR-22).
             #
@@ -5623,10 +7467,12 @@ class AnthropicClient:
             #
             # The no-tools callers (naming, compaction summary, server operator)
             # send ``tools=[]`` and never reach this branch, so they carry no
-            # ``tool_choice`` key at all, exactly as before. The OpenAI and
-            # Gemini builders keep a literal ``none``: neither documents a
-            # cache penalty for it, and Gemini's mode MUST stay ``NONE`` because
-            # its default with tools present is to allow calls.
+            # ``tool_choice`` key at all, exactly as before. Gemini wires
+            # (native ``GoogleClient`` and Gemini models on
+            # ``OpenAICompatClient``) apply the same ``none`` -> ``auto``/``AUTO``
+            # mapping because Gemini ``mode="NONE"`` strips Position #2
+            # (``tools``) from prompt tokenization and invalidates the cached
+            # prefix; non-Gemini OpenAI-compatible wires keep a literal ``none``.
             body["tool_choice"] = {
                 "auto": {"type": "auto"},
                 "none": {"type": "auto"},
@@ -5697,9 +7543,61 @@ class AnthropicClient:
                 set_wire_hint(request, "anthropic:messages", lifetime, "explicit-wire")
         return body
 
+    # -- Transport hooks -------------------------------------------------
+    #
+    # The methods below are the HTTP seams a Messages-shaped transport
+    # that is not ``api.anthropic.com`` needs to override (Amazon Bedrock's
+    # ``InvokeModelWithResponseStream`` is the one today, see
+    # ``providers/bedrock/client.py``). Everything else — body building,
+    # cache breakpoints, thinking replay, the event loop and its usage
+    # accounting — is shared, so a Bedrock turn carries the same tuned body as
+    # a first-party one. The first-party implementations are byte-for-byte what
+    # ``_stream_once`` did inline before the extraction (pinned by
+    # ``tests/unit/providers/bedrock/test_client.py`` T4 regression cells).
+
+    async def _messages_request(
+        self,
+        body: dict[str, Any],
+        headers: dict[str, str],
+        api_key: str | None,
+        *,
+        evidence_binding: Any = None,
+    ) -> tuple[str, bytes, dict[str, str]]:
+        """``(url, exact body bytes, headers)`` for one Messages POST.
+
+        Async because a signing transport may have to resolve credentials
+        (network) and must sign the EXACT bytes that go on the wire — which is
+        why this returns encoded bytes rather than letting httpx serialise
+        ``json=``. Called once per send, so the diagnostics retry below
+        re-encodes (and a signer re-signs) after the body changed.
+        """
+        del api_key  # first party authenticates through ``headers`` already
+        return f"{self._base_url}/v1/messages", _encode_json_body(body), headers
+
+    def _iter_events(self, response: httpx.Response) -> AsyncIterator[Any]:
+        """Decoded Anthropic stream events, in order (first party: SSE ``data:``)."""
+
+        async def _gen() -> AsyncIterator[Any]:
+            async for data in _iter_sse_lines(response):
+                try:
+                    yield json.loads(data)
+                except json.JSONDecodeError:
+                    continue
+
+        return _gen()
+
+    def _raise_for_status(self, response: httpx.Response) -> None:
+        """Map an HTTP error response (already read) onto ``ProviderError``."""
+        raise_for_status(response, provider="anthropic")
+
     @contextlib.asynccontextmanager
     async def _open_messages_stream(
-        self, url: str, body: dict[str, Any], headers: dict[str, str]
+        self,
+        body: dict[str, Any],
+        headers: dict[str, str],
+        api_key: str | None = None,
+        *,
+        evidence_binding: Any = None,
     ) -> AsyncIterator[httpx.Response]:
         """Open the Messages stream, shedding a refused ``diagnostics`` key once.
 
@@ -5710,7 +7608,15 @@ class AnthropicClient:
         identical request is sent again. Nothing has been streamed yet, so the
         retry is invisible to the turn; every other status passes through.
         """
-        async with self._http.stream("POST", url, json=body, headers=headers) as response:
+        evidence_kwargs = (
+            {"evidence_binding": evidence_binding} if evidence_binding is not None else {}
+        )
+        url, content, sent_headers = await self._messages_request(
+            body, headers, api_key, **evidence_kwargs
+        )
+        async with self._http.stream(
+            "POST", url, content=content, headers=sent_headers
+        ) as response:
             if not ("diagnostics" in body and await _refuses_diagnostics(response)):
                 yield response
                 return
@@ -5720,7 +7626,12 @@ class AnthropicClient:
             "anthropic: cache diagnostics refused by the API (HTTP 400); "
             "disabled for this process"
         )
-        async with self._http.stream("POST", url, json=body, headers=headers) as response:
+        url, content, sent_headers = await self._messages_request(
+            body, headers, api_key, **evidence_kwargs
+        )
+        async with self._http.stream(
+            "POST", url, content=content, headers=sent_headers
+        ) as response:
             yield response
 
     async def stream(
@@ -5744,8 +7655,15 @@ class AnthropicClient:
         oauth_access: "OAuthAccess | None",
         sent: dict[str, Any],
     ) -> AsyncIterator[StreamEvent]:
-        url = f"{self._base_url}/v1/messages"
-        stop_reason = "stop"
+        # The companion may replace raw evidence, so it cannot use the legacy
+        # EOF-as-stop behavior. Leave existing primary Anthropic turns alone.
+        strict_completion = (
+            request.model.provider == "bedrock"
+            and request._evidence_binding is not None
+            and request._evidence_binding.expected is not None
+        )
+        stop_reason = "incomplete" if strict_completion else "stop"
+        terminal = False
         # Stamped at construction, before the request goes out: the ``Usage`` is
         # filled in as the stream arrives, and a call's time-of-use window is a
         # property of the call (seconds of skew across a stream boundary cannot
@@ -5761,7 +7679,14 @@ class AnthropicClient:
         # the scope is the opaque identity both the capture below and the
         # replay gate in ``_build_body`` compare.
         scope = credential_scope(api_key, oauth_access)
-        body = self._build_body(request, oauth=oauth, account=overage_account, scope=scope)
+        continuation_ids: list[str] = []
+        body = self._build_body(
+            request,
+            oauth=oauth,
+            account=overage_account,
+            scope=scope,
+            continuation_ids=continuation_ids,
+        )
         # As posted, for the per-image refusal retry (see the OpenAI client).
         sent["body"] = body
         # The response's content array, by block index, for native replay (see
@@ -5771,6 +7696,7 @@ class AnthropicClient:
         native_blocks: dict[int, dict[str, Any]] = {}
         tool_json: dict[int, list[str]] = {}
         visible_text: list[str] = []
+        announced_id: str | None = None
         #: The model the API says served this turn (``message.model`` on
         #: ``message_start``). Captured for the per-call ledger record because the
         #: request names the ROUTE the harness asked for, never the checkpoint
@@ -5778,7 +7704,6 @@ class AnthropicClient:
         served_model: str | None = None
 
         async with self._open_messages_stream(
-            url,
             body,
             self._headers(
                 api_key,
@@ -5795,6 +7720,12 @@ class AnthropicClient:
                     else None
                 ),
             ),
+            api_key,
+            **(
+                {"evidence_binding": request._evidence_binding}
+                if request._evidence_binding is not None and request.model.provider == "bedrock"
+                else {}
+            ),
         ) as response:
             if overage_account:
                 # Before the status check: a 429 carries the same headers, and
@@ -5807,39 +7738,52 @@ class AnthropicClient:
                 observe_unified_headers(overage_account, response.headers)
             if response.status_code >= 400:
                 await response.aread()
-                raise_for_status(response)
-            async for data in _iter_sse_lines(response):
-                try:
-                    event = json.loads(data)
-                except json.JSONDecodeError:
-                    continue
+                self._raise_for_status(response)
+            record_inline_ui_wire_receipt(1 if request.inline_ui_hint is not None else None)
+            async for event in self._iter_events(response):
                 event_type = event.get("type")
+                if event_type == USAGE_FILL_EVENT:
+                    # Synthesised by a transport, never sent by Anthropic: the
+                    # receipt a wrapper carries OUTSIDE the Messages events
+                    # (Bedrock's ``amazon-bedrock-invocationMetrics`` on the
+                    # last chunk). It fills ONLY counters the Messages events
+                    # did not report, so a stream that did report keeps its
+                    # own numbers and cost never silently under-reports when
+                    # one did not.
+                    fill = event.get("usage") or {}
+                    if not input_reported and _reported_token_count(fill, "input_tokens"):
+                        input_reported = True
+                        usage.input_tokens = int(fill["input_tokens"])
+                        usage.cache_read_tokens = int(fill.get("cache_read_input_tokens") or 0)
+                        usage.cache_write_tokens = int(fill.get("cache_creation_input_tokens") or 0)
+                        usage.context_tokens = (
+                            usage.input_tokens + usage.cache_read_tokens + usage.cache_write_tokens
+                        ) or None
+                    if not output_reported and _reported_token_count(fill, "output_tokens"):
+                        output_reported = True
+                        usage.output_tokens = int(fill["output_tokens"])
+                    continue
                 if event_type == "message_start":
-                    # Anthropic names the turn on its own ``message_start``,
-                    # which is the moment it began generating for this request.
-                    # The id was previously read past for usage alone, leaving
-                    # an Anthropic-pinned run with NO native turn identity on
-                    # any event — and therefore no way for an external runtime
-                    # to commit no-replay proof.
-                    # ``diagnostics`` rides the same frame (streaming puts it
-                    # on ``message_start``, nowhere else). Read only when THIS
-                    # request opted in — the retry below may have dropped the
-                    # key — so an undiagnosed call reports ``None``, never a
-                    # fabricated "baseline".
-                    miss_type, missed_tokens = (
-                        _anthropic_cache_diagnosis(
-                            event.get("message") or {},
-                            previous_id=request.cache_diagnostics_previous_id,
-                        )
-                        if "diagnostics" in body
-                        else (None, 0)
-                    )
-                    yield StreamStartEvent(
-                        response_id=_stream_id((event.get("message") or {}).get("id")),
-                        cache_miss_type=miss_type,
-                        cache_missed_tokens=missed_tokens,
-                    )
-                    start_model = _served_model_slug((event.get("message") or {}).get("model"))
+                    message = event.get("message") or {}
+                    if announced_id is None:
+                        announced_id = _stream_id(message.get("id"))
+                        if announced_id is not None:
+                            # Only this opener can name the turn and carry cache
+                            # diagnostics for a request that opted in.
+                            miss_type, missed_tokens = (
+                                _anthropic_cache_diagnosis(
+                                    message, previous_id=request.cache_diagnostics_previous_id
+                                )
+                                if "diagnostics" in body
+                                else (None, 0)
+                            )
+                            yield _native_stream_start(
+                                request,
+                                announced_id,
+                                cache_miss_type=miss_type,
+                                cache_missed_tokens=missed_tokens,
+                            )
+                    start_model = _served_model_slug(message.get("model"))
                     if start_model:
                         served_model = start_model
                     raw_usage = (event.get("message") or {}).get("usage") or {}
@@ -5921,8 +7865,16 @@ class AnthropicClient:
                     if "output_tokens" in raw_usage:
                         output_reported = _reported_token_count(raw_usage, "output_tokens")
                         usage.output_tokens = int(raw_usage["output_tokens"])
+                elif event_type == "message_stop":
+                    terminal = stop_reason != "incomplete"
                 elif event_type == "error":
                     raise _anthropic_stream_error(event.get("error") or {})
+
+        if strict_completion and not (terminal and input_reported and output_reported):
+            # Never emit the provisional Usage: a missing counter is not zero,
+            # and downstream would otherwise price it in analytics and receipts.
+            yield StreamEndEvent(stop_reason="incomplete", served_model=served_model)
+            return
 
         mapped = {
             "end_turn": "stop",
@@ -5956,6 +7908,8 @@ class AnthropicClient:
                 tool_json,
                 "".join(visible_text),
                 scope,
+                continuation_ids,
+                body,
             ),
         )
 
@@ -5965,27 +7919,501 @@ class AnthropicClient:
 # ---------------------------------------------------------------------------
 
 GOOGLE_API_URL = "https://generativelanguage.googleapis.com"
+VERTEX_API_URL = "https://aiplatform.googleapis.com"
+
+#: Official Vertex AI HTTPS hosts: global ``aiplatform.googleapis.com``,
+#: multi-region ``aiplatform.(us|eu).rep.googleapis.com`` (and optional
+#: ``(us|eu)-aiplatform.googleapis.com``), and GCP regional endpoints
+#: ``<region>-aiplatform.googleapis.com`` (e.g. ``us-central1``,
+#: ``europe-west4``, ``northamerica-northeast1``). Arbitrary prefixes and
+#: dot-subdomains fail closed.
+_VERTEX_OFFICIAL_HOST_RE = re.compile(
+    r"^(?:"
+    r"aiplatform\.googleapis\.com"
+    r"|aiplatform\.(?:us|eu)\.rep\.googleapis\.com"
+    r"|(?:us|eu|[a-z]{2,16}-[a-z]{1,16}\d{1,2})-aiplatform\.googleapis\.com"
+    r")$"
+)
+
+
+def _is_official_google_base_url(base_url: str) -> bool:
+    """Whether ``base_url`` is Google's official AI Studio HTTPS origin."""
+    if base_url == GOOGLE_API_URL:
+        return True
+    try:
+        parsed = urllib.parse.urlsplit(base_url)
+        port = parsed.port
+    except ValueError:
+        return False
+    if (
+        parsed.scheme != "https"
+        or "@" in (parsed.netloc or "")
+        or parsed.username is not None
+        or parsed.password is not None
+        or port not in (None, 443)
+        or parsed.path not in ("", "/")
+        or parsed.query
+        or parsed.fragment
+    ):
+        return False
+    return (parsed.hostname or "").casefold() == "generativelanguage.googleapis.com"
+
+
+def _is_official_vertex_base_url(base_url: str) -> bool:
+    """Whether ``base_url`` is an official Vertex AI HTTPS origin."""
+    if base_url == VERTEX_API_URL:
+        return True
+    try:
+        parsed = urllib.parse.urlsplit(base_url)
+        port = parsed.port
+    except ValueError:
+        return False
+    if (
+        parsed.scheme != "https"
+        or "@" in (parsed.netloc or "")
+        or parsed.username is not None
+        or parsed.password is not None
+        or port not in (None, 443)
+        or parsed.path not in ("", "/")
+        or parsed.query
+        or parsed.fragment
+    ):
+        return False
+    host = (parsed.hostname or "").casefold()
+    return _VERTEX_OFFICIAL_HOST_RE.fullmatch(host) is not None
+
+
+# ``@`` closes the major too: Vertex model ids carry a version suffix
+# (``gemini-4@001``, ``gemini-4-neon@default``), and without it a bare major
+# followed by ``@`` failed the gate and silently lost the Gemini 3+ wire rules.
+def _is_gemini_3_or_later(model_id: str) -> bool:
+    """Whether ``model_id`` is a Gemini generation 3 or later model.
+
+    Delegates to :func:`local_operator.model.ids.is_gemini_3_or_later` so
+    native Google/Vertex replay rules and compatible-wire Gemini rules share
+    one canonical parser (handling vendor/resource prefixes, router ``:variant``
+    tags, and Vertex ``@version`` pins).
+    """
+    return is_gemini_3_or_later(model_id)
+
+
+# ---------------------------------------------------------------------------
+# Google/Vertex prompt-cache miss telemetry (silent: analytics + logs only)
+# ---------------------------------------------------------------------------
+#
+# WHY: Anthropic's ``diagnostics`` object names the prefix section that broke a
+# cache (``_anthropic_cache_diagnosis``); Gemini's ``generateContent`` returns
+# no such thing, only ``usageMetadata`` (``promptTokenCount``,
+# ``cachedContentTokenCount``) at the end of the stream. Without a local
+# comparison every Google row left ``calls.cache_miss_type`` blank, so a ledger
+# reader could not tell an idle/routing eviction (nothing we can fix) from a
+# prefix mutation (something we can). This classifier answers that locally.
+#
+# CONSTRAINTS: purely in-memory and local. Nothing here adds a network call or
+# touches the body sent to Google; the digests are taken from the body AFTER it
+# is built. The result reaches ``StreamEndEvent.cache_miss_type`` and from there
+# only ``analytics.db`` and the log file -- it is never rendered anywhere.
+#
+# SCOPING mirrors Anthropic's chain: only requests ``SessionStreamFn`` opted in
+# (``ChatRequest.cache_diagnostics``, conversation turns) are classified, and
+# the chain is that stream fn's own ``cache_diagnostics_chain`` token, so a fork
+# (which shares its parent's ``prompt_cache_key``) or an aside never compares
+# against another conversation. The wire client is rebuilt per attempt, so the
+# state cannot live on ``GoogleClient``; it lives here, keyed by chain plus
+# route, model and credential scope (any change of those is a new cache, hence
+# ``baseline``), and bounded so it never grows with process lifetime.
+
+#: Most chains kept. One entry per (conversation, route, model, credential); a
+#: process hosts a handful of live conversations, so 128 keeps every live one
+#: while bounding a long-running daemon. Evicting a live chain only costs one
+#: ``baseline`` row, never a turn.
+_GOOGLE_PREFIX_SNAPSHOTS_MAX = 128
+
+#: The implicit-caching minimum below which a zero cache read is expected, not
+#: an eviction. 4096 is the LARGEST documented Gemini minimum (Pro tiers;
+#: Flash tiers document less), chosen so a sub-minimum prompt is never blamed on
+#: eviction; a smaller-minimum model merely under-reports a few evictions.
+_GOOGLE_IMPLICIT_CACHE_MIN_TOKENS = 4096
+
+#: Largest identical-prefix shortfall that is still a HEALTHY read, inclusive.
+#:
+#: Evidence (PR #4340 QA Q-O1, and the operator's read-only analytics.db,
+#: ``provider='google-vertex'`` rows through 2026-11-20): when the whole
+#: previous prompt is a byte-identical prefix, Vertex reads back either
+#: ``prev_prompt + 1`` (a full hit) or a little LESS than ``prev_prompt``, and
+#: that shortfall was never above 2049 -- 713, 1503, 1779, and exactly 2049 on
+#: 4 of the operator's 25 adjacent pairs and on every non-baseline row of
+#: QA's live ``lop exec`` runs. The recurring exact 2049 is the fingerprint of
+#: implicit caching committing whole blocks and leaving the final partial
+#: block of the previous prompt unread; no larger shortfall appeared without
+#: an idle gap or prefix change. Such a turn is not a break, so it gets the
+#: non-break label ``unchanged_block_tail`` with its honest
+#: ``cache_missed_tokens`` (a distinct label, rather than plain ``unchanged``,
+#: so a ledger query can still measure what the block tail costs and notice if
+#: Google's granularity ever moves). Inclusive, because 2049 itself is the
+#: observed healthy maximum; anything larger is ``partial_eviction``.
+_GOOGLE_CACHE_BLOCK_TAIL_TOKENS = 2049
+
+#: Vertex AI models whose documented implicit-cache minimum is 6,144 tokens
+#: (Vertex AI ``context-cache-overview.md``). Includes their ``-cyber``
+#: variants so sub-6144 zero-cache turns on Vertex are not misclassified as
+#: ``evicted_or_rerouted``.
+_VERTEX_6144_IMPLICIT_CACHE_MODELS = frozenset(
+    {
+        "gemini-3-flash-preview",
+        "gemini-3.0-flash-preview",
+        "gemini-3.1-pro-preview",
+        "gemini-3.7-flash",
+        "gemini-3.8-flash",
+    }
+)
+
+#: Documented trailing recompute window for Gemini 4+ implicit caching (Google
+#: AI Studio ``caching.md``: up to 2,050 trailing tokens recomputed at full
+#: rate even on an identical prefix).
+_GOOGLE_CACHE_BLOCK_TAIL_TOKENS_V4 = 2050
+
+
+def _google_implicit_cache_min_tokens(model_id: str, *, vertex: bool) -> int:
+    """Implicit-caching token minimum below which a zero cache read is expected."""
+    if vertex:
+        bare = _strip_gemini_segment(model_id)
+        if (
+            bare in _VERTEX_6144_IMPLICIT_CACHE_MODELS
+            or bare.removesuffix("-cyber") in _VERTEX_6144_IMPLICIT_CACHE_MODELS
+            or bare.replace("-cyber", "") in _VERTEX_6144_IMPLICIT_CACHE_MODELS
+        ):
+            return 6144
+    ver = gemini_model_version(model_id)
+    if ver is not None and ver < (3, 0):
+        return 2048
+    return _GOOGLE_IMPLICIT_CACHE_MIN_TOKENS
+
+
+def _google_cache_block_tail_tokens(model_id: str) -> int:
+    """Healthy identical-prefix trailing recompute bound, inclusive."""
+    if is_gemini_4_or_later(model_id):
+        return _GOOGLE_CACHE_BLOCK_TAIL_TOKENS_V4
+    return _GOOGLE_CACHE_BLOCK_TAIL_TOKENS
+
+
+def _google_route_key(url: str) -> str:
+    """Credential-free route identity for Google/Vertex cache chains.
+
+    Strips query parameters, fragments, userinfo, and the ``:streamGenerateContent``
+    method suffix so the chain key captures host + Vertex project + location +
+    model path (a location or project switch starts a fresh ``baseline`` instead
+    of falsely reporting ``evicted_or_rerouted``) without ever retaining tokens.
+    """
+    parts = urllib.parse.urlsplit(url)
+    host = parts.hostname or ""
+    if ":" in host:
+        host = f"[{host}]"
+    netloc = f"{host}:{parts.port}" if parts.port is not None else host
+    path = parts.path.split(":", 1)[0]
+    return f"{parts.scheme}://{netloc}{path}"
+
+
+#: Google ``cache_miss_type`` values that are NOT a prefix break. Shared by
+#: ``SessionStreamFn._log_cache_break`` and any ledger analysis so the new
+#: healthy-tail label can never be counted (or logged) as a break.
+GOOGLE_CACHE_DIAGNOSIS_NO_BREAK = frozenset({"baseline", "unchanged", "unchanged_block_tail"})
+
+
+class _GooglePrefixSnapshot(NamedTuple):
+    # Raw 32-byte SHA-256 digests in Google's documented prefix serialization
+    # order: thinkingConfig -> responseMimeType -> tools -> toolConfig ->
+    # systemInstruction -> contents. Keeping raw 32-byte digests instead of
+    # 64-char hex strings halves per-chain memory.
+    thinking_config_hash: bytes
+    response_format_hash: bytes
+    tools_hash: bytes
+    tool_config_hash: bytes
+    system_hash: bytes
+    contents_hashes: tuple[bytes, ...]
+    prompt_tokens: int = 0
+    model_id: str = ""
+    vertex: bool = False
+
+
+_GOOGLE_PREFIX_SNAPSHOTS: OrderedDict[tuple[str, ...], _GooglePrefixSnapshot] = OrderedDict()
+
+
+def _google_digest(value: Any) -> bytes:
+    # Preserve wire dict insertion order (``sort_keys=False``) so any
+    # producer-side JSON key-order drift in ``systemInstruction``, ``tools``,
+    # or ``contents`` is caught as the wire-byte break Google's tokenizer sees
+    # (tool schemas are canonicalized on emit).
+    encoded = json.dumps(
+        value, sort_keys=False, separators=(",", ":"), ensure_ascii=False, default=str
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).digest()
+
+
+def _google_prefix_snapshot(
+    body: Mapping[str, Any],
+    *,
+    has_inline_ui_suffix: bool = False,
+    has_continuation_suffix: bool = False,
+    model_id: str = "",
+    vertex: bool = False,
+) -> _GooglePrefixSnapshot:
+    contents = body.get("contents") or []
+    # This classifier attributes changes to the durable history. Both
+    # synthetic tail rows move after new messages without rewriting any durable
+    # prefix bytes: ``_google_user_boundary`` appends ``_HARNESS_CONTINUATION``
+    # first and ``_build_body_with_meta`` appends ``inline_ui_hint`` last, so
+    # stripping ``inline_ui_hint`` first and ``_HARNESS_CONTINUATION`` second
+    # removes the exact transient suffix(es) in reverse order. Do not alter the
+    # actual POST or the provider's token receipts.
+    if has_inline_ui_suffix:
+        contents = contents[:-1]
+    if has_continuation_suffix:
+        contents = contents[:-1]
+    generation_config = body.get("generationConfig")
+    gen_cfg = generation_config if isinstance(generation_config, Mapping) else {}
+    thinking_config = gen_cfg.get("thinkingConfig")
+    response_mime = gen_cfg.get("responseMimeType")
+    response_schema = gen_cfg.get("responseSchema")
+    response_json_schema = gen_cfg.get("responseJsonSchema")
+    response_format: Any = (
+        None
+        if response_mime is None and response_schema is None and response_json_schema is None
+        else {
+            "responseMimeType": response_mime,
+            "responseSchema": response_schema,
+            "responseJsonSchema": response_json_schema,
+        }
+    )
+    return _GooglePrefixSnapshot(
+        thinking_config_hash=_google_digest(thinking_config),
+        response_format_hash=_google_digest(response_format),
+        tools_hash=_google_digest(body.get("tools")),
+        tool_config_hash=_google_digest(body.get("toolConfig")),
+        system_hash=_google_digest(body.get("systemInstruction")),
+        contents_hashes=tuple(_google_digest(item) for item in contents),
+        model_id=model_id,
+        vertex=vertex,
+    )
+
+
+def _google_cache_diagnosis(
+    previous: _GooglePrefixSnapshot | None,
+    current: _GooglePrefixSnapshot,
+    cached_tokens: int,
+    *,
+    model_id: str | None = None,
+    vertex: bool | None = None,
+) -> tuple[str, int]:
+    """``(cache_miss_type, cache_missed_tokens)`` for one Google request.
+
+    Checks sections in Google's documented Gemini prefix serialization order
+    so the reported divergence is the TRUE earliest byte change in the prompt:
+    1. ``thinkingConfig`` (``thinking_config_changed``)
+    2. structured-output mode ``responseMimeType`` (``response_format_changed``)
+    3. ``tools`` (``tools_changed``) — serialized BEFORE ``systemInstruction``
+    4. ``toolConfig`` (``tool_config_changed``)
+    5. ``systemInstruction`` (``system_changed``)
+    6. ``contents`` (``messages_changed``)
+
+    ``cache_missed_tokens`` is the previously-cacheable prompt that was not
+    read back: ``previous.prompt_tokens - cached_tokens`` (never negative), or
+    0 when nothing was lost (``baseline``, ``unchanged``).
+    """
+    if previous is None:
+        return "baseline", 0
+    shortfall = max(0, previous.prompt_tokens - max(0, cached_tokens))
+    if current.thinking_config_hash != previous.thinking_config_hash:
+        return "thinking_config_changed", shortfall
+    if current.response_format_hash != previous.response_format_hash:
+        return "response_format_changed", shortfall
+    if current.tools_hash != previous.tools_hash:
+        return "tools_changed", shortfall
+    if current.tool_config_hash != previous.tool_config_hash:
+        return "tool_config_changed", shortfall
+    if current.system_hash != previous.system_hash:
+        return "system_changed", shortfall
+    prev_contents = previous.contents_hashes
+    if len(current.contents_hashes) < len(prev_contents) or any(
+        a != b for a, b in zip(current.contents_hashes, prev_contents)
+    ):
+        return "messages_changed", shortfall
+    resolved_model_id = current.model_id if model_id is None else model_id
+    resolved_vertex = current.vertex if vertex is None else vertex
+    min_tokens = _google_implicit_cache_min_tokens(resolved_model_id, vertex=resolved_vertex)
+    tail_tokens = _google_cache_block_tail_tokens(resolved_model_id)
+    # The durable prompt is a matching prefix. Shortfall still comes from
+    # the provider's exact wire token counts, including any transient tail.
+    if cached_tokens <= 0:
+        if previous.prompt_tokens >= min_tokens:
+            return "evicted_or_rerouted", previous.prompt_tokens
+        return "unchanged", 0
+    if shortfall > tail_tokens:
+        return "partial_eviction", shortfall
+    if shortfall > 0:
+        return "unchanged_block_tail", shortfall
+    return "unchanged", 0
+
+
+def _google_chain_key(
+    request: ChatRequest, base_url: str, vertex: bool, scope: str
+) -> tuple[str, ...] | None:
+    chain = request.cache_diagnostics_chain
+    if not request.cache_diagnostics or request.purpose != "turn" or not chain:
+        return None
+    return (chain, base_url, "vertex" if vertex else "ai-studio", request.model.model_id, scope)
+
+
+def _google_record_prefix(
+    key: tuple[str, ...],
+    snapshot: _GooglePrefixSnapshot,
+    *,
+    prompt_tokens: int,
+    cached_tokens: int,
+) -> tuple[str, int]:
+    """Classify against the chain's last snapshot, then store this one.
+
+    Called only once ``usageMetadata`` reported ``prompt_tokens > 0``: a 4xx/5xx
+    raises before it and an aborted or usage-less stream never reaches it, so a
+    failed attempt never becomes the baseline the next call is compared with.
+    """
+    miss = _google_cache_diagnosis(_GOOGLE_PREFIX_SNAPSHOTS.get(key), snapshot, cached_tokens)
+    # A routing/model/account switch starts a fresh chain, including when the
+    # user later switches BACK: an old route's snapshot is no longer adjacent.
+    for old_key in tuple(_GOOGLE_PREFIX_SNAPSHOTS):
+        if old_key[0] == key[0] and old_key != key:
+            del _GOOGLE_PREFIX_SNAPSHOTS[old_key]
+    _GOOGLE_PREFIX_SNAPSHOTS[key] = snapshot._replace(prompt_tokens=prompt_tokens)
+    _GOOGLE_PREFIX_SNAPSHOTS.move_to_end(key)
+    while len(_GOOGLE_PREFIX_SNAPSHOTS) > _GOOGLE_PREFIX_SNAPSHOTS_MAX:
+        _GOOGLE_PREFIX_SNAPSHOTS.popitem(last=False)
+    return miss
+
+
+def forget_google_cache_chain(chain: str) -> None:
+    """Drop every snapshot of one comparison chain (its stream fn closed).
+
+    The LRU bound alone would keep a closed conversation's snapshots until 128
+    newer chains pushed them out; a closed ``SessionStreamFn`` can never send
+    on that chain again, so its entries are dead weight. Best-effort: teardown
+    must never fail on telemetry.
+    """
+    try:
+        for key in tuple(_GOOGLE_PREFIX_SNAPSHOTS):
+            if key[0] == chain:
+                _GOOGLE_PREFIX_SNAPSHOTS.pop(key, None)
+    except Exception:  # noqa: BLE001 — telemetry teardown, never fatal
+        logger.debug("google cache chain eviction failed", exc_info=True)
 
 
 class GoogleClient:
-    """Minimal Gemini client: ``streamGenerateContent?alt=sse``."""
+    """Minimal Gemini client: ``streamGenerateContent?alt=sse``.
+
+    Serves both Google AI Studio (``vertex=False``) and Google Cloud Vertex AI
+    (``vertex=True``), because both endpoints accept the same Gemini request
+    body and SSE chunk schema while differing in URL layout and authentication
+    headers.
+    """
 
     def __init__(
         self,
         base_url: str = GOOGLE_API_URL,
         *,
+        vertex: bool = False,
         http_client: httpx.AsyncClient | None = None,
         timeout: float = 600.0,
     ) -> None:
         self._base_url = base_url.rstrip("/")
+        self._vertex = vertex
         self._owns_client = http_client is None
-        self._http = http_client or httpx.AsyncClient(timeout=_stream_timeout(timeout))
+        self._http = http_client or httpx.AsyncClient(
+            timeout=_stream_timeout(timeout),
+            limits=STREAM_HTTP_LIMITS,
+        )
 
     async def aclose(self) -> None:
         if self._owns_client:
             await self._http.aclose()
 
-    def _build_body(self, request: ChatRequest, *, scope: str | None = None) -> dict[str, Any]:
+    def _vertex_effective_route(
+        self, oauth_access: "OAuthAccess | None"
+    ) -> tuple[str, str, str, str] | None:
+        """Resolve the validated official Vertex route tuple for cache affinity.
+
+        Returns ``(effective_host, auth_kind, project_id, location)`` or
+        ``None`` (fail closed) when the origin is non-official or OAuth
+        project/location routing inputs are missing or invalid. Matches the
+        exact precedence and host synthesis of :meth:`_vertex_endpoint_and_headers`.
+        """
+        from local_operator.model.defaults import vertex_location
+        from local_operator.providers.oauth.vertex import LOCATION_RE, PROJECT_ID_RE
+
+        if oauth_access is not None and oauth_access.kind == "oauth":
+            raw = oauth_access.raw or {}
+            project_id = (
+                str(raw.get("project_id") or "").strip()
+                or (os.environ.get("GOOGLE_CLOUD_PROJECT") or "").strip()
+                or (os.environ.get("VERTEX_PROJECT") or "").strip()
+            )
+            if not project_id or not PROJECT_ID_RE.fullmatch(project_id) or ".." in project_id:
+                return None
+            location = vertex_location(str(raw.get("location") or ""))
+            if not LOCATION_RE.fullmatch(location):
+                return None
+            effective_host = self._base_url
+            if self._base_url == VERTEX_API_URL:
+                if location in {"us", "eu"}:
+                    effective_host = f"https://aiplatform.{location}.rep.googleapis.com"
+                elif location != "global":
+                    effective_host = f"https://{location}-aiplatform.googleapis.com"
+            if not _is_official_vertex_base_url(effective_host):
+                return None
+            return (effective_host, "oauth", project_id, location)
+        if not _is_official_vertex_base_url(self._base_url):
+            return None
+        return (self._base_url, "api_key", "", "")
+
+    def account_cache_endpoint_mode(
+        self, request: ChatRequest, oauth_access: "OAuthAccess | None" = None
+    ) -> str | None:
+        """Selection-time cache affinity mode for official Google / Vertex routes.
+
+        Fails closed (``None``) for models before Gemini 2.5 (no implicit
+        caching), for any custom/third-party base URL, and for Vertex OAuth
+        credentials whose project or location cannot be validated. Vertex modes
+        bind to a credential-free 16-hex digest of ``(effective_host, auth_kind,
+        project_id, location)`` so project/region/host/auth changes never reuse
+        an unrelated cache receipt.
+        """
+        if not is_gemini_2_5_or_later(request.model.model_id):
+            return None
+        if self._is_vertex(request):
+            route = self._vertex_effective_route(oauth_access)
+            if route is None:
+                return None
+            route_hash = hashlib.sha256(
+                json.dumps(route, separators=(",", ":")).encode()
+            ).hexdigest()[:16]
+            return f"google-vertex:content:{route_hash}"
+        return "google:content" if _is_official_google_base_url(self._base_url) else None
+
+    def _build_body(
+        self,
+        request: ChatRequest,
+        *,
+        scope: str | None = None,
+        oauth_access: "OAuthAccess | None" = None,
+    ) -> dict[str, Any]:
+        body, _ = self._build_body_with_meta(request, scope=scope, oauth_access=oauth_access)
+        return body
+
+    def _build_body_with_meta(
+        self,
+        request: ChatRequest,
+        *,
+        scope: str | None = None,
+        oauth_access: "OAuthAccess | None" = None,
+    ) -> tuple[dict[str, Any], bool]:
         # Request-time document policy: Gemini's row is the only one this wire
         # may use, and its limits are checked per block (contract amendment 6).
         doc_form = document_form(
@@ -6056,11 +8484,13 @@ class GoogleClient:
                     for call in message.tool_calls
                 ]
                 rendered_call_ids.update((call.id, call.id) for call in message.tool_calls)
-                if request.model.model_id.startswith("gemini-3"):
+                if _is_gemini_3_or_later(request.model.model_id):
                     # Imported/model-switched history has no valid signature.
                     # Google's documented migration marker avoids a 400 while
                     # making no claim to preserve another model's reasoning.
                     # Real same-route signatures take the native path above.
+                    # Gemini 4 enforces the same strict validation as 3 (the
+                    # Neon guide), so the gate is "3 or later", not "3".
                     call_parts[0]["thoughtSignature"] = "skip_thought_signature_validator"
                 parts.extend(call_parts)
             if message.role == "tool":
@@ -6068,8 +8498,10 @@ class GoogleClient:
                     "name": message.tool_name or "",
                     "response": {"content": self._tool_response_content(message)},
                 }
-                # Gemini 3 supports images inside functionResponse. Older
-                # models accept image parts alongside it in the user content.
+                # Gemini 3 and later (Gemini 4's Neon guide documents the same
+                # multimodal ``functionResponse.parts``) take images inside
+                # functionResponse. Older models accept image parts alongside
+                # it in the user content.
                 # Both paths preserve actual image bytes; prose saying an
                 # image existed leaves screenshot-driven loops blind.
                 images = [
@@ -6078,7 +8510,7 @@ class GoogleClient:
                     if isinstance(block, ImageContent)
                 ]
                 result_parts: list[dict[str, Any]] = [{"functionResponse": response_part}]
-                if images and request.model.model_id.startswith("gemini-3"):
+                if images and _is_gemini_3_or_later(request.model.model_id):
                     response_part["parts"] = images
                 else:
                     result_parts.extend(images)
@@ -6104,14 +8536,17 @@ class GoogleClient:
                 contents.append({"role": role, "parts": parts or [{"text": EMPTY_USER_TEXT}]})
 
         boundary_tokens = _google_user_boundary(contents, native=True)
+        has_continuation_suffix = boundary_tokens > 0
         request = bind_native_context(
             request,
             self._base_url,
             "google-content",
             scope,
             _estimate_slope(request.model),
-            extra_native_tokens=boundary_tokens,
+            extra_native_tokens=boundary_tokens + _inline_ui_hint_tokens(request),
         )
+        if request.inline_ui_hint is not None:
+            contents.append({"role": "user", "parts": [{"text": request.inline_ui_hint}]})
         body: dict[str, Any] = {"contents": contents}
         if request.system_blocks:
             # Gemini's dedicated system slot (not folded into a user turn).
@@ -6123,46 +8558,92 @@ class GoogleClient:
         if max_tokens and max_tokens > 0:
             generation_config["maxOutputTokens"] = max_tokens
         generation_config.update(_sampling_params(request, top_p_key="topP"))
-        # No effort key here, deliberately: Gemini's named thinking tiers belong
-        # to the Interactions API, while this client speaks `generateContent`,
-        # where the shipped 2.5-series models take a token budget instead. No
-        # Gemini model is given an effort ladder for that reason
-        # (``model.effort``), so `_reasoning_effort` would return None anyway —
-        # the note is here because its absence is a decision, not an oversight.
+        # Gemini 3+ takes a NAMED thinking tier on `generateContent` itself:
+        # ``generationConfig.thinkingConfig.thinkingLevel``. Probed live on Vertex
+        # 2026-11-19: gemini-4-neon answers 200 for low/medium/high/xhigh and 400
+        # "Thinking level is unsupported" for minimal; gemini-3.8-flash answers
+        # 200 for low/medium/high and 400 for minimal/xhigh. So the value is the
+        # ladder word verbatim, and it is sent ONLY when `_reasoning_effort`
+        # finds the chosen level on this model's ladder (``model.effort`` /
+        # the models.dev projection). Unset sends no ``thinkingConfig`` at all,
+        # so the model's own default depth applies — never a guessed tier. A
+        # stale ladder that offers a rung the model refuses is healed in
+        # ``stream`` (one retry without the key), not here.
+        thinking_level = _reasoning_effort(request)
+        if (
+            thinking_level is not None
+            and (
+                self._thinking_route(request),
+                request.model.model_id,
+                thinking_level,
+            )
+            not in _REFUSED_THINKING_LEVELS
+        ):
+            generation_config["thinkingConfig"] = {"thinkingLevel": thinking_level}
         if request.stop_sequences:
             generation_config["stopSequences"] = list(request.stop_sequences)
         body["generationConfig"] = generation_config
         if request.tools:
+            # Vertex AI's ``parameters`` is the strict OpenAPI-subset ``Schema``
+            # message, and it 400s on the JSON-Schema keywords our tool schemas
+            # use (``Unknown name "exclusiveMinimum"`` / ``"$defs"`` / ``"$ref"``),
+            # which failed EVERY tool-carrying Vertex turn. Vertex's
+            # ``parametersJsonSchema`` takes standard JSON Schema verbatim — live
+            # probe 2026-11-19: 200 with correct functionCall args for a schema
+            # holding all three keywords — so Vertex gets that key on every
+            # endpoint (project/location OAuth+SA and the API-key publisher
+            # path share this body). AI Studio (``google`` hosting) keeps
+            # ``parameters``, byte-identical to before: it is a working path,
+            # and nothing here has verified the swap against it.
+            schema_key = "parametersJsonSchema" if self._is_vertex(request) else "parameters"
             body["tools"] = [
                 {
                     "function_declarations": [
                         {
                             "name": tool.name,
                             "description": tool.description,
-                            "parameters": tool.parameters or {"type": "object", "properties": {}},
+                            schema_key: _canonicalize_tool_schema(
+                                tool.parameters or {"type": "object", "properties": {}}
+                            ),
                         }
                         for tool in request.tools
                     ]
                 }
             ]
             # Gemini has no per-request tool_choice field; it takes the mode
-            # under toolConfig.functionCallingConfig instead. It defaults to
-            # AUTO, so before an aside started sending the live tool schema this
-            # branch was never reached with tools present and the mode never
-            # mattered. Now that complete_aside sends tools with
-            # tool_choice="none" (to stay on the working turn's cache prefix),
-            # the mode MUST be pinned or the aside could newly call a tool — the
-            # opposite of the "reads the turn, calls nothing" contract. Map the
-            # cross-provider tool_choice onto Gemini's mode; unknown values fall
-            # back to AUTO, matching the other builders' safe default.
+            # under toolConfig.functionCallingConfig instead. ``none`` is
+            # DELIBERATELY sent as ``AUTO`` when ``request.tools`` is non-empty,
+            # mirroring ``AnthropicClient._build_body``.
+            #
+            # Every caller sending non-empty ``tools`` + ``tool_choice="none"``
+            # (``complete_aside``, ``_complete_warm_fork``, ``advise_compaction``,
+            # ``_cache_keepalive_ping``) sends the turn's tool schema ONLY to
+            # read the cached prefix, ignores ``StreamToolCallDelta`` in Python,
+            # and (``complete_aside`` / ``_complete_warm_fork``) retries once
+            # with ``tools=[]`` if the model emits a bare tool call. Sending
+            # ``mode="NONE"`` caused Gemini 4 to omit Position #2 (``tools``)
+            # from prompt tokenization and invalidate 100% of
+            # ``systemInstruction`` + ``contents`` (measured live on Vertex
+            # ``gemini-4-neon``: 21/21 = 0% cache read on first forks, ~14-16k
+            # token drop in ``promptTokenCount``). Callers with empty
+            # ``request.tools`` never enter this branch and omit both ``tools``
+            # and ``toolConfig``.
             body["toolConfig"] = {
                 "functionCallingConfig": {
-                    "mode": {"auto": "AUTO", "none": "NONE", "required": "ANY"}.get(
+                    "mode": {"auto": "AUTO", "none": "AUTO", "required": "ANY"}.get(
                         request.tool_choice, "AUTO"
                     )
                 }
             }
-        return body
+        mode = self.account_cache_endpoint_mode(request, oauth_access)
+        if mode is not None:
+            # Google implicit caching carries no wire-guaranteed TTL; use a
+            # bounded-heuristic lease (60m cap for Gemini 4+ durable SSD cache,
+            # 5m for Gemini 2.5/3) so multi-account OAuth routing preserves
+            # per-account/per-project cache stickiness.
+            ttl_ms = 3_600_000 if is_gemini_4_or_later(request.model.model_id) else 300_000
+            set_wire_hint(request, mode, ttl_ms, "bounded-heuristic")
+        return body, has_continuation_suffix
 
     @staticmethod
     def _tool_response_content(message: Message) -> str:
@@ -6194,18 +8675,179 @@ class GoogleClient:
             return "[tool returned image content]"
         return EMPTY_TOOL_RESULT_TEXT
 
+    def _is_vertex(self, request: ChatRequest) -> bool:
+        """Whether ``request`` goes to Vertex AI rather than AI Studio.
+
+        The ONE spelling of the rule ``stream`` routes on, so the body builder
+        (which picks the tool-schema key) and the URL choice cannot disagree.
+        """
+        return self._vertex or request.model.provider == "google-vertex"
+
+    def _thinking_route(self, request: ChatRequest) -> str:
+        """The key a thinking-level refusal is remembered under.
+
+        Vertex and AI Studio are separate backends that may disagree about one
+        model's ladder, so a refusal on one must not strip the level on the other.
+        """
+        return "google-vertex" if self._is_vertex(request) else "google"
+
+    @contextlib.asynccontextmanager
+    async def _open_content_stream(
+        self,
+        request: ChatRequest,
+        url: str,
+        body: dict[str, Any],
+        headers: dict[str, str],
+    ) -> AsyncIterator[tuple[httpx.Response, dict[str, Any]]]:
+        """Open the SSE stream, shedding a REFUSED ``thinkingConfig`` once.
+
+        Yields ``(response, effective_body)`` where ``effective_body`` is the
+        exact request body Google accepted (``body`` on first-attempt success,
+        or ``retry_body`` after stripping a refused ``thinkingConfig``) so
+        local cache-prefix telemetry hashes what Google actually cached.
+
+        The ladder that decides which thinking levels we offer comes from a
+        live third-party catalogue (models.dev) or an offline family rule, and
+        either can be wrong for a model released or changed after it was
+        written. A wrong rung must cost the user one turn's worth of depth, not
+        the turn: when Google answers 400 ``Thinking level is unsupported`` and
+        this body carried a ``thinkingConfig``, the identical request is sent
+        again without it (the model's own default depth) and a warning names
+        the model and level so the stale ladder is visible. Nothing has been
+        streamed yet, so the retry is invisible to the turn. Same shape as the
+        Anthropic client's ``diagnostics`` shed (``_open_messages_stream``).
+        Every other error passes through unchanged.
+        """
+        async with self._http.stream("POST", url, json=body, headers=headers) as response:
+            if response.status_code < 400:
+                yield response, body
+                return
+            await response.aread()
+            if not (
+                "thinkingConfig" in body.get("generationConfig", {})
+                and _refuses_thinking_level(response)
+            ):
+                raise_for_status(response, provider=request.model.provider)
+        generation_config = dict(body["generationConfig"])
+        refused = generation_config.pop("thinkingConfig")
+        refused_level = refused.get("thinkingLevel") if isinstance(refused, Mapping) else None
+        if isinstance(refused_level, str):
+            if len(_REFUSED_THINKING_LEVELS) >= _REFUSED_THINKING_LEVELS_MAX:
+                _REFUSED_THINKING_LEVELS.clear()
+            _REFUSED_THINKING_LEVELS.add(
+                (self._thinking_route(request), request.model.model_id, refused_level)
+            )
+        logger.warning(
+            "google: %s refused thinking level %r (HTTP 400 'Thinking level is "
+            "unsupported'); retrying once at the model's default depth",
+            request.model.model_id,
+            refused.get("thinkingLevel") if isinstance(refused, Mapping) else refused,
+        )
+        retry_body = {**body, "generationConfig": generation_config}
+        async with self._http.stream("POST", url, json=retry_body, headers=headers) as response:
+            if response.status_code >= 400:
+                await response.aread()
+                raise_for_status(response, provider=request.model.provider)
+            yield response, retry_body
+
+    def _vertex_endpoint_and_headers(
+        self,
+        model_id: str,
+        api_key: str | None,
+        oauth_access: "OAuthAccess | None",
+        *,
+        streaming: bool = True,
+    ) -> tuple[str, dict[str, str]]:
+        """Resolve Vertex AI's content URL and auth headers for this credential.
+
+        OAuth and service-account credentials call the project/location path
+        with a Bearer token; API keys (express mode or service-account-bound)
+        call the publisher endpoint with ``x-goog-api-key``.
+        """
+        # Every path segment is percent-encoded and project/location are
+        # validated: they come from stored credentials and env vars, and a
+        # value like ``attacker.com/x#`` in ``location`` would otherwise be
+        # spliced into the regional HOST and send the bearer token elsewhere.
+        from local_operator.model.defaults import vertex_location
+        from local_operator.providers.oauth.vertex import LOCATION_RE, PROJECT_ID_RE
+
+        quoted_model = urllib.parse.quote(model_id, safe="")
+        # The advisory one-shot call must follow the same validated OAuth
+        # project/location and host rules as the normal streaming client.
+        method = "streamGenerateContent?alt=sse" if streaming else "generateContent"
+        headers = {"Content-Type": "application/json"}
+        if oauth_access is not None and oauth_access.kind == "oauth":
+            raw = oauth_access.raw or {}
+            project_id = (
+                str(raw.get("project_id") or "").strip()
+                or (os.environ.get("GOOGLE_CLOUD_PROJECT") or "").strip()
+                or (os.environ.get("VERTEX_PROJECT") or "").strip()
+            )
+            if not project_id:
+                raise ProviderError(
+                    400,
+                    "Google Vertex AI OAuth/service-account credentials require a GCP project ID. "
+                    "Set GOOGLE_CLOUD_PROJECT (or VERTEX_PROJECT) or re-run "
+                    "`/login google-vertex`.",
+                    retryable=False,
+                )
+            location = vertex_location(str(raw.get("location") or ""))
+            if not PROJECT_ID_RE.fullmatch(project_id) or ".." in project_id:
+                raise ProviderError(
+                    400,
+                    f"Invalid Google Vertex AI project ID {project_id[:80]!r}.",
+                    retryable=False,
+                )
+            if not LOCATION_RE.fullmatch(location):
+                raise ProviderError(
+                    400,
+                    f"Invalid Google Vertex AI location {location[:80]!r} "
+                    "(expected 'global' or a region such as 'us-central1').",
+                    retryable=False,
+                )
+            # Only synthesize the regional host when the client is on Vertex's
+            # default global host; preserve an explicit custom base URL override
+            # (gateway, proxy, or test fixture).
+            host = self._base_url
+            if self._base_url == VERTEX_API_URL:
+                if location in {"us", "eu"}:
+                    # Multi-region jurisdictions use Google's .rep. endpoints,
+                    # not the host pattern for ordinary regions.
+                    host = f"https://aiplatform.{location}.rep.googleapis.com"
+                elif location != "global":
+                    host = f"https://{location}-aiplatform.googleapis.com"
+            url = (
+                f"{host}/v1/projects/{urllib.parse.quote(project_id, safe='')}"
+                f"/locations/{urllib.parse.quote(location, safe='')}"
+                f"/publishers/google/models/{quoted_model}:{method}"
+            )
+            headers["Authorization"] = f"Bearer {oauth_access.access_token}"
+            headers["x-goog-user-project"] = project_id
+            return url, headers
+
+        url = f"{self._base_url}/v1/publishers/google/models/{quoted_model}" f":{method}"
+        if api_key:
+            headers["x-goog-api-key"] = api_key
+        return url, headers
+
     async def stream(
         self,
         request: ChatRequest,
         api_key: str | None,
         oauth_access: "OAuthAccess | None" = None,
     ) -> AsyncIterator[StreamEvent]:
-        url = (
-            f"{self._base_url}/v1beta/models/{request.model.model_id}:streamGenerateContent?alt=sse"
-        )
-        headers = {"Content-Type": "application/json"}
-        if api_key:
-            headers["x-goog-api-key"] = api_key
+        if self._is_vertex(request):
+            url, headers = self._vertex_endpoint_and_headers(
+                request.model.model_id, api_key, oauth_access
+            )
+        else:
+            url = (
+                f"{self._base_url}/v1beta/models/{request.model.model_id}"
+                ":streamGenerateContent?alt=sse"
+            )
+            headers = {"Content-Type": "application/json"}
+            if api_key:
+                headers["x-goog-api-key"] = api_key
         scope = credential_scope(api_key, oauth_access)
         usage: Usage | None = None
         stop_reason = "stop"
@@ -6240,12 +8882,34 @@ class GoogleClient:
         #: carrier wins and ``None`` means it was never named.
         served_model: str | None = None
 
-        async with self._http.stream(
-            "POST", url, json=self._build_body(request, scope=scope), headers=headers
-        ) as response:
-            if response.status_code >= 400:
-                await response.aread()
-                raise_for_status(response)
+        body, has_continuation_suffix = self._build_body_with_meta(
+            request, scope=scope, oauth_access=oauth_access
+        )
+        is_vertex = self._is_vertex(request)
+        cache_key = _google_chain_key(request, _google_route_key(url), is_vertex, scope)
+        prefix: _GooglePrefixSnapshot | None = None
+        prompt_tokens = 0
+        async with self._open_content_stream(request, url, body, headers) as (
+            response,
+            effective_body,
+        ):
+            if cache_key is not None:
+                # Snapshot the ACCEPTED request body (post any refused-thinking
+                # retry) so a retried turn 1 does not trigger a false
+                # ``thinking_config_changed`` on turn 2. Silent telemetry must
+                # never fail a turn: a hashing bug only loses this call's
+                # diagnosis.
+                try:
+                    prefix = _google_prefix_snapshot(
+                        effective_body,
+                        has_inline_ui_suffix=request.inline_ui_hint is not None,
+                        has_continuation_suffix=has_continuation_suffix,
+                        model_id=request.model.model_id,
+                        vertex=is_vertex,
+                    )
+                except Exception:  # noqa: BLE001 — telemetry is best-effort
+                    logger.debug("google cache snapshot failed", exc_info=True)
+            record_inline_ui_wire_receipt(1 if request.inline_ui_hint is not None else None)
             started = False
             async for data in _iter_sse_lines(response):
                 try:
@@ -6345,7 +9009,10 @@ class GoogleClient:
                     )
                     usage._token_counts_reported = _reported_token_count(
                         raw_usage, "promptTokenCount"
-                    ) and _reported_token_count(raw_usage, "candidatesTokenCount")
+                    ) and (
+                        _reported_token_count(raw_usage, "candidatesTokenCount")
+                        or _reported_token_count(raw_usage, "thoughtsTokenCount")
+                    )
 
         if usage is not None:
             yield StreamUsageEvent(usage=usage)
@@ -6359,11 +9026,38 @@ class GoogleClient:
             )
         elif stop_reason == "error":
             error = f"model call failed ({defect_marker or 'unknown finishReason'})"
+        cache_miss_type: str | None = None
+        cache_missed_tokens = 0
+        if (
+            cache_key is not None
+            and prefix is not None
+            and usage is not None
+            and prompt_tokens > 0
+            and error is None
+            and (visible_text or replay_calls)
+        ):
+            # Commit only after a successful, non-empty stream. GeneratorExit,
+            # transport failures and provider-error finishes leave the last
+            # usable baseline intact, even when a partial usage chunk arrived.
+            try:
+                cache_miss_type, cache_missed_tokens = _google_record_prefix(
+                    cache_key,
+                    prefix,
+                    prompt_tokens=prompt_tokens,
+                    cached_tokens=usage.cache_read_tokens,
+                )
+            except Exception:  # noqa: BLE001 — telemetry is best-effort
+                # Same contract as the snapshot step: the completed stream
+                # still ends normally, just without a diagnosis.
+                cache_miss_type, cache_missed_tokens = None, 0
+                logger.debug("google cache diagnosis failed", exc_info=True)
         yield StreamEndEvent(
             stop_reason=stop_reason,
             usage=usage,
             error=error,
             served_model=served_model,
+            cache_miss_type=cache_miss_type,
+            cache_missed_tokens=cache_missed_tokens,
             provider_payload=(
                 native_payload(
                     request.model,
@@ -6459,7 +9153,23 @@ class MockClient:
         # fresh runaway and a follow-up after Esc looped identically (round 2,
         # U6/N2). A real provider decides per request; the mock's closest
         # analogue is the newest instruction.
-        last_user = next((m for m in reversed(messages) if m.role == "user"), None)
+        #
+        # ``_ephemeral`` messages are request-local tails, never the user's
+        # words: the voice session appends its spoken-summary note as the LAST
+        # message of a dictated turn. Reading that tail as the newest message
+        # hid every marker in the dictated text, so the turn answered at once
+        # and a steer landed on a finished turn (QA round 2, Q1). Both the
+        # marker text and the "newest message" test skip them; a real provider
+        # reads the note as an instruction, not as the user's request.
+        newest = next((m for m in reversed(messages) if not getattr(m, "_ephemeral", False)), None)
+        last_user = next(
+            (
+                m
+                for m in reversed(messages)
+                if m.role == "user" and not getattr(m, "_ephemeral", False)
+            ),
+            None,
+        )
         # ``[hang]``: a request that NEVER returns. The one shape that leaves a
         # runtime busy with nothing this process can read as a step — the
         # parent's own provider request is not a term of
@@ -6472,12 +9182,7 @@ class MockClient:
         # end without it. Scoped to the NEWEST user instruction, like
         # ``[bash:N]`` and for its reason: a marker that stayed in the
         # transcript would hang every later request of the session.
-        hangs = (
-            last_user is not None
-            and messages
-            and messages[-1] is last_user
-            and "[hang]" in last_user.text
-        )
+        hangs = last_user is not None and newest is last_user and "[hang]" in last_user.text
         if hangs:
             # Park forever: the consumer sees a request in flight and nothing
             # else, which is the marker's whole contract. Cancellation at
@@ -6486,13 +9191,13 @@ class MockClient:
             await asyncio.Event().wait()
             return
         wants_tool = last_user is not None and "[tool]" in last_user.text
-        # ``[bash:N]`` fires ONCE per prompt: only when the newest message is
-        # the user's. After the tool result comes back the newest message is
-        # the tool row, and the mock answers with text so the turn completes
-        # instead of sleeping again forever.
+        # ``[bash:N]`` fires ONCE per prompt: only when the newest real message
+        # is the user's. After the tool result comes back the newest real
+        # message is the tool row, and the mock answers with text so the turn
+        # completes instead of sleeping again forever.
         sleep_for = (
             _mock_bash_sleep(last_user.text)
-            if last_user is not None and messages and messages[-1] is last_user
+            if last_user is not None and newest is last_user
             else None
         )
         if sleep_for is not None:
@@ -6521,7 +9226,7 @@ class MockClient:
         # production path. Scoped to the newest USER message for the same reason
         # as ``[bash:N]``: the marker remains in history, and after the tool
         # result the newest message is the tool row, so the follow-up completes.
-        askable = last_user is not None and bool(messages) and messages[-1] is last_user
+        askable = last_user is not None and newest is last_user
         ask_kind = _mock_ask_kind(last_user.text) if askable and last_user is not None else None
         if ask_kind is not None:
             question: dict[str, Any] = (
@@ -6626,9 +9331,27 @@ def client_for_spec(
                 anthropic_subagent_cache_ttl_1h_min_context_tokens
             ),
         )
+    if wire == "bedrock":
+        # BEFORE the openai-compat fallthrough below, which would otherwise
+        # build a client aimed at localhost:11434 for a provider with no
+        # base_url. Imported here so botocore-adjacent code stays off the hot
+        # import path of every other provider (botocore itself is imported
+        # only when a Bedrock request is signed or decoded).
+        from local_operator.providers.bedrock.models import client_for_bedrock_spec
+
+        return client_for_bedrock_spec(
+            spec,
+            http_client=http_client,
+            cache_ttl_1h_min_context_tokens=anthropic_cache_ttl_1h_min_context_tokens,
+            subagent_cache_ttl_1h_min_context_tokens=(
+                anthropic_subagent_cache_ttl_1h_min_context_tokens
+            ),
+        )
     if wire == "google":
-        base = spec.base_url or GOOGLE_API_URL
-        return GoogleClient(base_url=base, http_client=http_client)
+        is_vertex = spec.provider == "google-vertex"
+        default_base = VERTEX_API_URL if is_vertex else GOOGLE_API_URL
+        base = spec.base_url or (definition.base_url if definition else None) or default_base
+        return GoogleClient(base_url=base, vertex=is_vertex, http_client=http_client)
     base = (
         spec.base_url
         or (definition.base_url if definition else None)

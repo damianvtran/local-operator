@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import time
 from typing import Any
 
 import pytest
@@ -1048,13 +1049,21 @@ async def test_owner_local_stop_announces_to_viewers_before_teardown(
     sockets, which is why it is written inline rather than scheduled.
     """
     from local_operator.mobile.attach_client import AttachClient
+    from local_operator.session.runtime import registry
     from local_operator.session.runtime.server import RuntimeServer
-    from tests.unit.session.runtime.test_server import FakeHandle, _wait_record
+    from tests.unit.session.runtime.test_server import FakeHandle
 
     session = FakeSession()
     app = OperatorApp(lambda: _factory(session))
     async with app.run_test(size=(100, 30)) as pilot:
         await _booted(app, pilot, session)
+        # Close any registrant OperatorApp already started during boot so it
+        # neither leaks a thread/fd nor leaves a second live record in the
+        # registry that the viewer could accidentally dial instead of `server`.
+        prior = app._mobile_registrant
+        if prior is not None:
+            prior.close()
+            app._mobile_registrant = None
         # `.start()`, not `start_in_process()`: those are the two branches of
         # `announce_stop`, split on `_on_runtime_loop()`, and the TUI hosts its
         # registrant in a THREAD. The in-process branch is a path production
@@ -1062,41 +1071,63 @@ async def test_owner_local_stop_announces_to_viewers_before_teardown(
         server = RuntimeServer(FakeHandle(), kind="tui")
         server.start()
         app._mobile_registrant = server
-        # A REAL attached viewer, so the frame travels the real socket the
-        # teardown is about to close — the ordering under test.
-        record = await _wait_record()
-        client = AttachClient(
-            on_projection=lambda _p: None,
-            on_disconnected=lambda _r: None,
-        )
-        await client.connect(record, record.session_id)
-        for _ in range(6):
-            await pilot.pause()
-        # Spy the WRITE, not the viewer's disconnect: the frame reaching the
-        # transport BEFORE the teardown is the property under test and it is
-        # deterministic, whereas the EOF that follows crosses a real socket
-        # from a real thread and would make this a timing race. Delivery on
-        # this path is covered by the real-socket evidence on the PR.
-        original_write = RuntimeServer._write_now
-        wrote: list[dict[str, object]] = []
+        client: AttachClient | None = None
+        try:
+            # A REAL attached viewer, so the frame travels the real socket the
+            # teardown is about to close — the ordering under test. Match THIS
+            # server's own session_id rather than taking `registry.scan()[0]`.
+            rec_deadline = time.monotonic() + 5.0
+            record: SessionRecord | None = None
+            while time.monotonic() < rec_deadline:
+                for cand, state in registry.scan():
+                    if state == "live" and cand.session_id == server._record.session_id:
+                        record = cand
+                        break
+                if record is not None:
+                    break
+                await asyncio.sleep(0.05)
+            assert record is not None, "runtime never published its own live record"
+            client = AttachClient(
+                on_projection=lambda _p: None,
+                on_disconnected=lambda _r: None,
+            )
+            await client.connect(record, record.session_id)
+            # Wait for the background RuntimeServer thread to finish registering
+            # the viewer before firing /stop; a fixed count of zero-delay pilot
+            # pauses races the cross-thread socket handshake under loaded CI shards.
+            attach_deadline = time.monotonic() + 3.0
+            while server.attach_clients() < 1 and time.monotonic() < attach_deadline:
+                await pilot.pause()
+                await asyncio.sleep(0.02)
+            assert server.attach_clients() >= 1, "attached viewer did not register on RuntimeServer"
+            # Spy the WRITE, not the viewer's disconnect: the frame reaching the
+            # transport BEFORE the teardown is the property under test and it is
+            # deterministic, whereas the EOF that follows crosses a real socket
+            # from a real thread and would make this a timing race. Delivery on
+            # this path is covered by the real-socket evidence on the PR.
+            original_write = RuntimeServer._write_now
+            wrote: list[dict[str, object]] = []
 
-        def _spy(self: RuntimeServer, frame: dict[str, object]) -> None:
-            wrote.append(frame)
-            original_write(self, frame)
+            def _spy(self: RuntimeServer, frame: dict[str, object]) -> None:
+                wrote.append(frame)
+                original_write(self, frame)
 
-        monkeypatch.setattr(RuntimeServer, "_write_now", _spy)
-        app._run_slash_command("/stop")
-        for _ in range(200):
-            await pilot.pause()
-            await asyncio.sleep(0.02)
-            if wrote:
-                break
-        # Exactly one announcement, naming the stop, on the production path.
-        assert [f["op"] for f in wrote] == ["stopping"]
-        client.close()
-        # The registrant is torn down by the same path; announcing first is
-        # the whole point, so the frame must already be out by now.
-        assert app._mobile_registrant is None
+            monkeypatch.setattr(RuntimeServer, "_write_now", _spy)
+            app._run_slash_command("/stop")
+            for _ in range(200):
+                await pilot.pause()
+                await asyncio.sleep(0.02)
+                if wrote and app._mobile_registrant is None:
+                    break
+            # Exactly one announcement, naming the stop, on the production path.
+            assert [f["op"] for f in wrote] == ["stopping"]
+            # The registrant is torn down by the same path; announcing first is
+            # the whole point, so the frame must already be out by now.
+            assert app._mobile_registrant is None
+        finally:
+            if client is not None:
+                client.close()
+            server.close()
 
 
 @pytest.mark.asyncio

@@ -41,6 +41,16 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     # The annotation is all that is needed — ``from __future__ import
     # annotations`` above makes every annotation in this file a string, and a
     # Protocol member's type is never evaluated at runtime.
+    # The owning observation/shutdown surface (``subscribe_requests`` /
+    # ``shutdown_owned_work``), which the runtime implements and a viewer
+    # genuinely cannot — so it lives on its own ``OwningSessionProtocol``
+    # extension, NOT on the shared ``SessionProtocol`` (review round 1, R1:
+    # widening the shared protocol forced every conformer — including the
+    # shared/base FakeSessions the viewer and TUI suites rely on — to grow
+    # stubs it should never have needed). Both signatures name these types, and
+    # importing them at runtime here would pull the session package into the
+    # protocol module for no reader's gain.
+    from local_operator.harness.request_admission import RequestAdmission
     from local_operator.session.frontend_state import (
         FrontendSessionState,
         FrontendStateStore,
@@ -53,16 +63,6 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     # too: the judge's own record is what ``GoalRecordProtocol.goal_judge_state``
     # hands the driver beside the wire shape.
     from local_operator.session.goal import GoalHistoryEntry, GoalJudgeState
-
-    # The owning observation/shutdown surface (``subscribe_requests`` /
-    # ``shutdown_owned_work``), which the runtime implements and a viewer
-    # genuinely cannot — so it lives on its own ``OwningSessionProtocol``
-    # extension, NOT on the shared ``SessionProtocol`` (review round 1, R1:
-    # widening the shared protocol forced every conformer — including the
-    # shared/base FakeSessions the viewer and TUI suites rely on — to grow
-    # stubs it should never have needed). Both signatures name these types, and
-    # importing them at runtime here would pull the session package into the
-    # protocol module for no reader's gain.
     from local_operator.session.request_observation import (
         OwnedShutdownResult,
         RequestObserver,
@@ -523,6 +523,54 @@ class SessionProtocol(Protocol):
         """
         ...
 
+    # -- the operator→subagent composer family (docs/SUBAGENT_COMPOSER.md §3) --
+    # Declared on the SHARED protocol because the TUI holds EITHER kind of
+    # session (owner ``Session`` in-process, ``AttachedSession`` as a follower)
+    # and drives the child page through one binding (``app._submit_to_child``,
+    # ``_recall_child_steer``, ``_pause_child``, ``_set_child_model``). Both
+    # implement every member with the same signature; the owner runs them on
+    # ``SubagentComms`` directly, the viewer forwards them over the socket.
+
+    async def child_input(
+        self,
+        job_id: str,
+        message: Message,
+        *,
+        delivery: str | None = None,
+        resume: bool = False,
+        model: str | None = None,
+    ) -> dict[str, Any]:
+        """Send an operator composer row to ONE subagent (op ``child_input``).
+
+        Answers the contract ack ``{detail, job_id, outcome, resumed_from?}``;
+        ``job_id`` is canonical AFTER the call (a resume answers the new id).
+        A settled child without ``resume`` raises ``ChildInputRefused``.
+        """
+        ...
+
+    async def child_set_model(
+        self,
+        job_id: str,
+        *,
+        provider: str | None = None,
+        model_id: str | None = None,
+        effort: str | None = None,
+    ) -> dict[str, Any]:
+        """``/model`` or ``/effort`` on ONE subagent, as the operator."""
+        ...
+
+    async def child_recall(self, job_id: str, command_id: str) -> bool:
+        """Esc on a queued operator steer to a child: True when it was recalled."""
+        ...
+
+    async def child_pause(self, job_id: str, *, reason: str = "") -> dict[str, Any]:
+        """The composer's Stop on a live child — a resumable pause, never a cancel."""
+        ...
+
+    async def child_status(self, job_id: str) -> dict[str, Any]:
+        """The composer's on-demand snapshot (§3.5): liveness, model, effort rungs."""
+        ...
+
     def abort(self, reason: str = "interrupted") -> None:
         """Abort the running turn; the engine emits an aborted agent_end."""
         ...
@@ -643,6 +691,17 @@ class OwningSessionProtocol(SessionProtocol, Protocol):
     rather than via whole-protocol traversal.
     """
 
+    def install_request_admission(self, policy: RequestAdmission) -> Callable[[], None]:
+        """Install one synchronous policy for future requests in the owning tree.
+
+        Descendants (including already-created forks) and isolated helpers
+        share it. Refusal occurs before account selection and transport; it is
+        not a provider failure. Requests admitted before install/uninstall are
+        not affected, and admitted lifecycle callbacks still run on close.
+        A second install raises until the idempotent uninstaller is called.
+        """
+        ...
+
     def subscribe_requests(self, handler: RequestObserver) -> Callable[[], None]:
         """Observe the ORIGINAL OWNING ROOT TREE's request-final records.
 
@@ -762,7 +821,7 @@ class ViewerSessionProtocol(SessionProtocol, Protocol):
     paint path.
 
     It is deliberately not used for dispatch, and the reason is measured rather
-    than stylistic. This protocol carries 158 public members and a POSITIVE
+    than stylistic. This protocol carries 165 public members and a POSITIVE
     ``isinstance`` walks every one of them; measured on an arm64 host, CPython
     3.12.13, min-of-seven over 2,000 iterations:
 
@@ -864,7 +923,14 @@ class ViewerSessionProtocol(SessionProtocol, Protocol):
     the same ``bridge.remote`` binding as ``ask_respond``, whether the answer
     just sent carried operator proof, and only the facade sends it), 158 once
     the same route needed ``bridge_decide_signature_free`` — whether a Team
-    Bridge card's decision would be signed, i.e. a Touch ID sheet), so
+    Bridge card's decision would be signed, i.e. a Touch ID sheet, 159 once a
+    terminal viewer needed ``rehome_to_auth_default`` to request a guarded
+    automatic model switch on its owner, 165 once the subagent composer landed
+    (the SUBAGENT_COMPOSER contract): five members both kinds of session
+    implement — ``child_input``, ``child_set_model``, ``child_recall``,
+    ``child_pause``, ``child_status`` — plus the facade-only
+    ``admit_child_input`` the desktop child-reader route admits a wire body
+    through), so
     recompute it
     rather
     than adjusting it by the size of your own change.
@@ -925,6 +991,10 @@ class ViewerSessionProtocol(SessionProtocol, Protocol):
     ``tests/unit/session/test_viewer_protocol.py``, which fails when a new
     undeclared duck-typed member appears.
     """
+
+    async def rehome_to_auth_default(self, expected: str, provider: str) -> None:
+        """Ask the local owner to re-home only if the session is still stranded."""
+        ...
 
     # --- what kind of viewer this is --------------------------------------
     @property
@@ -1605,6 +1675,32 @@ class ViewerSessionProtocol(SessionProtocol, Protocol):
         ``bridge_ack`` is the Team Bridge capability marker
         (team-bridge-egress.md: "bridge_ack"); callers pass it only when True,
         and absence is the fail-closed "not acknowledged".
+        """
+        ...
+
+    async def admit_child_input(
+        self,
+        job_id: str,
+        text: str,
+        *,
+        command_id: str,
+        images: list[dict[str, str]],
+        audio: list[dict[str, str]] | None = None,
+        files: list[dict[str, Any]] | None = None,
+        input_mode: str | None = None,
+        input_path: str | None = None,
+        delivery: str | None = None,
+        resume: bool = False,
+        model: str | None = None,
+        inline_ui: bool = False,
+    ) -> dict[str, Any]:
+        """The WIRE-shaped twin of ``child_input`` — ``admit_prompt``'s shape.
+
+        Facade-only, like :meth:`admit_prompt`: the desktop route
+        (``POST …/children/{id}/messages``) hands its ``Prompt`` body's dicts
+        over verbatim and the owner decodes them; an in-process owner has no
+        wire to admit from. Declared so a rename is a type error on the route
+        rather than a silently missing capability (docs/SUBAGENT_COMPOSER.md §3.6).
         """
         ...
 

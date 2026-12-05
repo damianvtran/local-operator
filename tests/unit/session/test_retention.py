@@ -273,6 +273,10 @@ def test_sidecar_list_names_every_bookkeeping_file_the_harness_writes() -> None:
     start counting as activity again."""
     from local_operator import resume
     from local_operator.asks import store
+    from local_operator.guard.session_scope import (
+        GUARD_SEALED_FILENAME,
+        WORK_SCOPE_FILENAME,
+    )
     from local_operator.session import compression, temporary
     from local_operator.session.auto_tag import AUTO_TAG_FILENAME
     from local_operator.session.creation import CREATED_AT_NAME
@@ -335,6 +339,12 @@ def test_sidecar_list_names_every_bookkeeping_file_the_harness_writes() -> None:
         # The temporary-chat mark: bookkeeping about retention, written with the
         # directory mtime restored, never activity or content.
         temporary.MARK_NAME,
+        # Radient Guard C4 work-only host-local bookkeeping markers: irreversible
+        # private veto, one-way read-only finish seal, and work-scope binding.
+        # Never user content or activity.
+        temporary._GUARD_PRIVATE_MARK_NAME,
+        GUARD_SEALED_FILENAME,
+        WORK_SCOPE_FILENAME,
     }
     assert retention._SIDECAR_NAMES == frozenset(expected)
 

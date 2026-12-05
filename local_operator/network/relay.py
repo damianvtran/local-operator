@@ -57,6 +57,7 @@ five ``peer_*`` local ops a viewer's CLI drives."""
 from __future__ import annotations
 
 import asyncio
+import base64
 import hmac
 import ipaddress
 import json
@@ -81,12 +82,14 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Callable, Iterator, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence, cast
 
 from local_operator import supervisors
+from local_operator.atomic_files import atomic_write_text
 from local_operator.network import addresses
 from local_operator.network import dial as session_dial
-from local_operator.network import projection, redial, store, wire
+from local_operator.network import nat64, projection, redial, store, uplink, wire
+from local_operator.network import wstransport as ws
 from local_operator.network.audit import CAUSES, AuditEvent, AuditLog
 from local_operator.network.authorizer import Authorizer, NetworkState
 from local_operator.network.create_keys import CreateKeyIndex
@@ -96,14 +99,21 @@ from local_operator.network.credentials.sync import sync_checks
 from local_operator.network.handshake import (
     HANDSHAKE_TIMEOUT_S,
     MAX_DECLARED_ENDPOINTS,
+    REASON_LISTENER_UNPROVEN,
+    REASON_MAC,
+    REASON_PEER_IDENTITY,
     REASON_SELF,
+    REASON_SIGNATURE,
     Credential,
+    DialerExpectation,
     Handshake,
     ListenerPolicy,
+    MembershipEnded,
     pair_abort_frame,
     pair_offer_frame,
     pair_result_frame,
     pair_timeout_seconds,
+    prime_dummy_public_key,
     sas_matches,
     set_pair_keepalive,
 )
@@ -129,6 +139,7 @@ from local_operator.network.invite import (
 from local_operator.network.invite import mint as mint_invite
 from local_operator.network.invite import release
 from local_operator.network.types import (
+    CAPABILITIES,
     CAPABILITY_WORDS,
     GRANTABLE_CAPABILITIES,
     NET_PAIR_OPS,
@@ -407,10 +418,10 @@ class PreauthLimiter:
     handshake thread ends, whether it became a link or not, so an established link
     (and every outbound dial, which never passes the accept loop) is never charged.
 
-    Thread-safe: ``admit`` runs on the accept thread, ``release`` on each handshake
-    thread. Both maps are bounded — ``_inflight`` holds only sources with a live
-    pre-auth connection (at most the global cap of them; an entry is dropped at
-    zero) and ``_buckets`` is an LRU of ``map_max`` sources.
+    Thread-safe: ``admit`` runs on the carrier's accept thread, ``release`` on each
+    handshake thread. ``_inflight`` holds only sources with a live pre-auth unit
+    (including each carrier's reservation before it tries the global permit);
+    an entry is dropped at zero. ``_buckets`` is an LRU of ``map_max`` sources.
     """
 
     def __init__(
@@ -508,7 +519,8 @@ CATALOG_CACHE_S = 2.0
 #: frame on the reference fixture.
 FRAME_MEMO_ENTRIES = 8
 
-#: The audit log has one writer, and it is this process. The heartbeat reuses the
+#: The audit log's long-lived writer is this process (other writers append under
+#: ``audit.jsonl.lock``; see ``network/audit.py``). The heartbeat reuses the
 #: session runtime's interval so a reader needs ONE freshness rule for every record
 #: in the tree rather than one per namespace.
 HEARTBEAT_S = float(HEARTBEAT_INTERVAL_S)
@@ -779,6 +791,7 @@ SLICE_PEER_OPS: frozenset[str] = frozenset(
         "net_sync",
         "net_file_get",
         "net_session_files",
+        "net_mentioned_file",
         "net_broker",
         "net_session_lifecycle",
         "net_session_receipt",
@@ -1043,6 +1056,94 @@ class NetworkSettings:
 #: on a couple of endpoints, not to wait out an unreachable fleet.
 LISTING_PROBE_BUDGET_S = 12.0
 
+#: The frame fields that turn ``net_catalog`` into the paged read
+#: (``RelayServer._catalog_page``). A frame carrying none of them gets the
+#: unpaged answer byte-for-byte, which is what keeps every poller unchanged.
+_CATALOG_PAGE_FIELDS = ("limit", "cursor", "query")
+#: A page's default and ceiling. 100 is the ``sessions`` tool's own ``limit``
+#: ceiling, so one tool call never needs more than one page per peer; the
+#: ceiling also bounds the per-page stamp/serialisation work an asker can buy.
+CATALOG_PAGE_DEFAULT_LIMIT = 100
+CATALOG_PAGE_MAX_LIMIT = 100
+#: Longest cursor or query accepted off the wire (``wire`` owns the number so
+#: the ``sessions`` tool can pre-check a query without importing this module).
+CATALOG_PAGE_MAX_TOKEN = wire.CATALOG_PAGE_MAX_TOKEN
+#: Refusal codes a paged ``net_catalog`` handler raises on the ASKER's input.
+#: The owner answered them, so the viewer reports an answered refusal
+#: (``reachable`` + ``refused``), never an unreachable device (QA Q1, #4592).
+CATALOG_PAGE_REFUSALS = frozenset({"bad_cursor", "bad_frame"})
+
+
+def _catalog_cursor_encode(offset: int, last_id: str) -> str:
+    """The position after a page: how many rows were handed out, and the last id.
+
+    Opaque and NOT signed, for the reason ``session.catalog.encode_cursor``
+    gives: it carries no authority (it is a position in a listing the viewer is
+    already authorised to read), so a forged one can only ask for a page the
+    viewer could ask for anyway. The id is what makes a resume survive rows
+    being added above the position between two pages (``_catalog_cursor_start``).
+    """
+    raw = json.dumps({"v": 1, "o": offset, "id": last_id}, separators=(",", ":"))
+    return base64.urlsafe_b64encode(raw.encode("utf-8")).decode("ascii").rstrip("=")
+
+
+def _link_may_search_content(link: Any) -> bool:
+    """True ONLY when ``link`` positively holds ``view`` right now.
+
+    FAILS CLOSED (delegator condition on R1, #4592): the content search is the
+    one that can reveal transcript text through which rows match, so anything
+    short of a readable capability set that contains ``view`` — no link, a
+    lookup that raises, a value that is not a set of strings — gets the
+    names/ids search. Read per call (``PeerLink.role_capabilities`` re-reads
+    the member row), so a revoke narrows an open link at once.
+    """
+    if link is None:
+        return False
+    try:
+        capabilities = link.role_capabilities()
+    except Exception:  # noqa: BLE001 — unknown authority is no authority
+        return False
+    if not isinstance(capabilities, (set, frozenset)):
+        return False
+    return any(isinstance(item, str) and item == "view" for item in capabilities)
+
+
+def _catalog_cursor_start(token: str, rows: Sequence[Mapping[str, Any]]) -> int:
+    """Where the page after ``token`` starts in ``rows``; refuses a token it did not mint.
+
+    The id wins over the offset: when the row the previous page ended on has
+    moved (a session started, or one was deleted, between pages) the walk
+    resumes right after it, so the common case — new rows arriving at the top
+    — neither repeats nor skips a row. When that row is gone entirely the offset
+    is the best position left. A cursor is a position, not a snapshot: a row
+    that re-ranks ACROSS the position between pages can still be seen twice or
+    not at all, the same promise ``catalogue_page`` makes.
+    """
+    try:
+        padded = token + "=" * (-len(token) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+        offset = payload["o"]
+        last_id = payload["id"]
+        if payload.get("v") != 1 or not isinstance(last_id, str):
+            raise ValueError("version")
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise ValueError("offset")
+    except (ValueError, KeyError, TypeError, UnicodeError) as exc:
+        raise MeshRefusal("bad_cursor", "that cursor is not one this listing minted") from exc
+    if 0 < offset <= len(rows) and str(rows[offset - 1].get("session_id") or "") == last_id:
+        return offset
+    for index, row in enumerate(rows):
+        if str(row.get("session_id") or "") == last_id:
+            # Only a row that moved DOWN (rows arrived above it) is a better
+            # position than the offset. One that moved UP (that session went
+            # live, ranked first) would restart near the top and re-serve the
+            # whole previous page (agent review round 1, R2 on #4592).
+            if index + 1 >= offset:
+                return index + 1
+            break
+    return min(offset, len(rows))
+
+
 #: How long a CLIENT of the control socket should allow for a listing verb: the
 #: relay's own probe budget plus slack, because a client must OUTWAIT the server
 #: it asked rather than inventing its own, shorter deadline — a client that gave
@@ -1075,6 +1176,23 @@ MEMBERSHIP_READ_CLIENT_TIMEOUT_S = 5.0
 #: black hole, where the answer is already known and the cost is what it is. It is
 #: a CAP, not a share: see :func:`probe_candidates`.
 PROBE_CONNECT_TIMEOUT_S = 3.0
+
+#: How long a literal-address connect must have WAITED, unanswered, before the
+#: probe calls it dial silence (``CandidateAttempt.dial_silent``; code review
+#: R3-1, PR #4260). The connect budget is ``min(connect_cap, deadline - now)``
+#: and one deadline is shared by peers probed in turn (``ready``'s 12 s,
+#: ``doctor``'s), so a late peer can be handed milliseconds: a connect that
+#: times out after 2 ms, or is still pending 20 ms into its life when the report
+#: stops waiting, has NOT BEEN ATTEMPTED LONG ENOUGH to say anything about the
+#: peer (reproduced: 192.0.2.1 with 2 ms or 20 ms left read as silent). 1.0 s is
+#: over 6x the slowest healthy connect measured above (~0.15 s transatlantic;
+#: loopback 0.03 s) and equals TCP's initial retransmission timeout (RFC 6298
+#: section 2.1), so a SYN unanswered that long has had its full first chance.
+#: The effective floor is ``min(connect_cap, SILENT_MIN_WAIT_S)``: a caller
+#: whose cap is shorter still gets silence when the connect used its whole cap.
+#: A shorter wait keeps its base diagnostic (``no_answer`` /
+#: ``connect_failed:TimeoutError``) with no silence evidence.
+SILENT_MIN_WAIT_S = 1.0
 
 #: The one reason a member row carries when nothing was even attempted. Its own
 #: spelling because "we could not try" and "we tried and nothing answered" are
@@ -1165,6 +1283,16 @@ class CandidateAttempt:
     connected: bool
     detail: str
     latency_ms: float | None = None
+    #: ATTEMPT EVIDENCE OF SILENCE (security review U3, PR #4260): True only when
+    #: a TCP connect to an IP LITERAL was actually issued and nothing answered —
+    #: the probe's own connect timed out, or the connect was still blocked (no
+    #: SYN-ACK, RST or ICMP error yet) when the collector stopped waiting. A
+    #: ``detail`` cannot carry this: ``no_answer`` is also the closing pass's name
+    #: for a worker that never reached its connect, and ``connect_failed:OSError``
+    #: covers local-stack errors (EADDRNOTAVAIL, EACCES, ENOBUFS) raised before any
+    #: SYN. Only the uplink "<peer> isn't answering" reading consumes it; every
+    #: existing reader keeps reading ``detail``.
+    dial_silent: bool = False
 
 
 @dataclass(frozen=True)
@@ -1206,6 +1334,7 @@ class _AttemptOutcome:
     sock: socket.socket | None
     detail: str
     latency_ms: float
+    dial_silent: bool = False
 
 
 def probe_candidates(
@@ -1254,30 +1383,29 @@ def probe_candidates(
     opened_lock = threading.Lock()
     stop = threading.Event()
     started_at = time.monotonic()
+    #: ONE state per endpoint, guarded by ``opened_lock`` (U3b / R3-1, PR #4260):
+    #: absent = not started; ``("issued", t0)`` = the connect syscall is about to
+    #: run on a socket already built; ``("done", outcome)`` = the worker's
+    #: terminal answer, written under the same lock that queues it. The collector
+    #: reads this once under the lock at the cutoff, so an outcome that completed
+    #: just before the cutoff is never lost to it, and an issued-but-pending
+    #: connect stays ambiguous: it keeps ``no_answer`` and carries no evidence.
+    states: dict[str, tuple[str, Any]] = {}
+    #: R3-1: the wait a timed-out literal dial needs before its silence counts.
+    silent_floor = min(connect_cap, SILENT_MIN_WAIT_S)
 
-    def attempt(endpoint: str) -> None:
-        budget = connect_cap
-        if deadline is not None:
-            budget = min(connect_cap, max(0.0, deadline - time.monotonic()))
-        if budget <= 0:
-            results.put(_AttemptOutcome(endpoint, None, DETAIL_NOT_ATTEMPTED, 0.0))
-            return
-        address, _, port_text = endpoint.rpartition(":")
-        try:
-            port = int(port_text)
-        except ValueError:
-            results.put(_AttemptOutcome(endpoint, None, DETAIL_BAD_ENDPOINT, 0.0))
-            return
-        started = time.monotonic()
-        try:
-            sock = socket.create_connection((address or endpoint, port), timeout=budget)
-        except OSError as exc:
-            results.put(
-                _AttemptOutcome(
-                    endpoint, None, f"{CONNECT_FAILED_PREFIX}{exc.__class__.__name__}", 0.0
-                )
-            )
-            return
+    def finish(outcome: _AttemptOutcome) -> None:
+        with opened_lock:
+            states[outcome.endpoint] = ("done", outcome)
+            results.put(outcome)
+
+    def claim(endpoint: str, sock: Any, started: float) -> None:
+        """Hand a CONNECTED socket to the collector, or close it if we lost.
+
+        One copy for every carrier: a WebSocket connection and a TCP socket are
+        claimed, stamped and (when the race was already won) closed the same way,
+        so a losing leg cannot leak on one carrier only.
+        """
         latency = round((time.monotonic() - started) * 1000, 1)
         with opened_lock:
             if stop.is_set():
@@ -1286,7 +1414,147 @@ def probe_candidates(
                 _close_quietly(sock)
                 return
             opened.append(sock)
-        results.put(_AttemptOutcome(endpoint, sock, DETAIL_OK, latency))
+            outcome = _AttemptOutcome(endpoint, sock, DETAIL_OK, latency)
+            states[endpoint] = ("done", outcome)
+            results.put(outcome)
+
+    def attempt_ws(endpoint: str, budget: float) -> None:
+        """One ``ws://``/``wss://`` candidate: the upgrade IS the connect.
+
+        No ``dial_silent`` evidence here: that gate (U4) exists for a literal TCP
+        connect whose SYN may have gone nowhere, and reporting silence for an
+        upgrade would claim evidence this path never gathers.
+        """
+        started = time.monotonic()
+        try:
+            sock = ws.dial_ws(endpoint, timeout=budget)
+        except ws.WebSocketEndpointError:
+            # A string that CLAIMS the scheme but does not parse (credentials, a
+            # bad port): the endpoint is wrong, not the far side.
+            finish(_AttemptOutcome(endpoint, None, DETAIL_BAD_ENDPOINT, 0.0))
+            return
+        except OSError as exc:
+            finish(
+                _AttemptOutcome(
+                    endpoint, None, f"{CONNECT_FAILED_PREFIX}{exc.__class__.__name__}", 0.0
+                )
+            )
+            return
+        claim(endpoint, sock, started)
+
+    def attempt(endpoint: str) -> None:
+        budget = connect_cap
+        if deadline is not None:
+            budget = min(connect_cap, max(0.0, deadline - time.monotonic()))
+        if budget <= 0:
+            finish(_AttemptOutcome(endpoint, None, DETAIL_NOT_ATTEMPTED, 0.0))
+            return
+        if ws.carries_ws_scheme(endpoint):
+            attempt_ws(endpoint, budget)
+            return
+        address, _, port_text = endpoint.rpartition(":")
+        try:
+            port = int(port_text)
+        except ValueError:
+            finish(_AttemptOutcome(endpoint, None, DETAIL_BAD_ENDPOINT, 0.0))
+            return
+        literal = _is_ip_literal(address)
+        started = time.monotonic()
+        #: U4 (PR #4260): the timeout this connect was GIVEN, and the instant it
+        #: gave up, stamped before any cleanup. See the ``dial_silent`` gate below.
+        assigned = budget
+        ended: float | None = None
+        try:
+            if literal:
+                # Build the socket ourselves for a literal so a creation error
+                # (EMFILE, EAFNOSUPPORT) is a local error raised BEFORE the dial
+                # is marked issued, and ``t0`` is stamped right before the one
+                # syscall that sends a SYN (U3b). A hostname keeps
+                # create_connection: its blocked call may be the resolver.
+                host = address.strip("[]")
+                sock = _new_dial_socket(socket.AF_INET6 if ":" in host else socket.AF_INET)
+                try:
+                    sock.settimeout(budget)
+                    with opened_lock:
+                        started = time.monotonic()
+                        states[endpoint] = ("issued", started)
+                    sock.connect((host, port))
+                except BaseException as exc:
+                    # Stamp first: a slow close must not count as time spent
+                    # waiting for an answer (U4).
+                    ended = time.monotonic()
+                    _close_quietly(sock)
+                    # NAT64 (roaming stage 3): an IPv4 literal refused LOCALLY
+                    # (ENETUNREACH/EHOSTUNREACH/EADDRNOTAVAIL — an IPv6-only
+                    # host) is exactly the case the fallback exists for. A
+                    # timeout never tries it: a silent IPv4 dial on a dual-stack
+                    # host is a quiet peer, not a missing route, and a second
+                    # dial would only double the wait. The fallback shares this
+                    # connect's deadline (``started + budget``), and ``ended`` is
+                    # re-stamped once it returns or raises, so the silence gate
+                    # below sees the whole attempt. On ``None`` the ORIGINAL
+                    # error propagates; "issued" still means the first connect.
+                    if (
+                        isinstance(exc, OSError)
+                        and not isinstance(exc, TimeoutError)
+                        and ":" not in host
+                    ):
+                        dial_deadline = started + budget
+                        try:
+                            rescued = nat64.fallback(
+                                host,
+                                port,
+                                exc,
+                                timeout=max(0.0, dial_deadline - time.monotonic()),
+                                deadline=dial_deadline,
+                            )
+                        finally:
+                            ended = time.monotonic()
+                        if rescued is None:
+                            raise
+                        sock = rescued
+                    else:
+                        raise
+            else:
+                # ``nat64.create_connection``, not ``socket``'s: the ONE dial seam
+                # that retries an IPv4-only name through this network's NAT64 when
+                # this host has no IPv4 route (roaming stage 3). Same first connect,
+                # same exceptions; trust is still the handshake's call on the
+                # winning socket.
+                sock = nat64.create_connection((address or endpoint, port), timeout=budget)
+        except OSError as exc:
+            waited = (ended if ended is not None else time.monotonic()) - started
+            with opened_lock:
+                issued = states.get(endpoint, ("",))[0] == "issued"
+            finish(
+                _AttemptOutcome(
+                    endpoint,
+                    None,
+                    f"{CONNECT_FAILED_PREFIX}{exc.__class__.__name__}",
+                    0.0,
+                    # Silence only for an ISSUED literal connect that hit its OWN
+                    # timeout (every other OSError is a local or remote answer,
+                    # U3) after waiting at least the floor: a timeout on a sliver
+                    # of a shared deadline is "not attempted long enough" (R3-1).
+                    # U4 requires BOTH halves of "waited the floor": the timeout
+                    # the connect was given must itself reach the floor (a short
+                    # timeout that completed proves only a short wait, however
+                    # the clock reads afterwards), and the wait measured up to
+                    # the moment connect gave up — before the close above —
+                    # must reach it too. Either alone can be inflated: elapsed
+                    # by a slow cleanup or a descheduled thread, the assignment
+                    # by a connect that returned early.
+                    dial_silent=(
+                        literal
+                        and issued
+                        and isinstance(exc, TimeoutError)
+                        and assigned >= silent_floor
+                        and waited >= silent_floor
+                    ),
+                )
+            )
+            return
+        claim(endpoint, sock, started)
 
     threads = [
         threading.Thread(target=attempt, args=(endpoint,), name="mesh-probe", daemon=True)
@@ -1294,6 +1562,17 @@ def probe_candidates(
     ]
     for thread in threads:
         thread.start()
+
+    def record(outcome: _AttemptOutcome) -> None:
+        attempts.append(
+            CandidateAttempt(
+                endpoint=outcome.endpoint,
+                connected=outcome.sock is not None,
+                detail=outcome.detail,
+                latency_ms=outcome.latency_ms or None,
+                dial_silent=outcome.dial_silent,
+            )
+        )
 
     attempts: list[CandidateAttempt] = []
     winner_sock: socket.socket | None = None
@@ -1308,20 +1587,40 @@ def probe_candidates(
         except queue.Empty:
             break
         settled += 1
-        attempts.append(
-            CandidateAttempt(
-                endpoint=outcome.endpoint,
-                connected=outcome.sock is not None,
-                detail=outcome.detail,
-                latency_ms=outcome.latency_ms or None,
-            )
-        )
+        record(outcome)
         if outcome.sock is not None and winner_sock is None:
             winner_sock, winner = outcome.sock, outcome.endpoint
             if not wait_all:
                 break
 
-    stop.set()
+    # The cutoff: one read of every endpoint's state, under the lock the workers
+    # write it under. After ``stop`` is set no worker can append a socket, so the
+    # snapshot is the probe's final knowledge (U3b). There is deliberately no
+    # further drain at the cutoff (R4-1, deferred as a MINOR): a worker that has
+    # not written its terminal state by now reads ``no_answer`` with no silence
+    # evidence, which errs toward caution — never a false "isn't answering".
+    reported = {row.endpoint for row in attempts}
+    with opened_lock:
+        stop.set()
+        final = dict(states)
+    late: list[_AttemptOutcome] = []
+    if wait_all or winner_sock is None:
+        # A terminal outcome written before the cutoff but not yet dequeued is
+        # still that endpoint's answer (a completed timeout must not turn into
+        # ``no_answer``). The early-return path (winner, not wait_all) asked for
+        # one answer only and stays as it was.
+        for endpoint in endpoints:
+            state = final.get(endpoint)
+            if endpoint not in reported and state is not None and state[0] == "done":
+                late.append(state[1])
+                reported.add(endpoint)
+    for outcome in late:
+        # Not counted in ``settled``: ``complete`` keeps its meaning — every
+        # answer arrived before the collector stopped waiting — and a late
+        # read only stops a terminal outcome from being renamed ``no_answer``.
+        record(outcome)
+        if outcome.sock is not None and winner_sock is None:
+            winner_sock, winner = outcome.sock, outcome.endpoint
     with opened_lock:
         for sock in opened:
             if sock is not winner_sock:
@@ -1333,14 +1632,19 @@ def probe_candidates(
     # cannot mistake "we stopped waiting" for "this address is fine". WHICH name
     # depends on whether anything was tried at all — a probe handed a deadline that
     # had already passed has not dialled anything and must say so, rather than
-    # report a reachability result it never established.
+    # report a reachability result it never established. An issued connect still
+    # pending here is AMBIGUOUS (U3b): it supports only "no answer during this
+    # check", so it keeps the base ``no_answer`` and never carries ``dial_silent``.
     starved = deadline is not None and deadline <= started_at
-    reported = {row.endpoint for row in attempts}
     for endpoint in endpoints:
         if endpoint not in reported:
+            reported.add(endpoint)
             attempts.append(
                 CandidateAttempt(
-                    endpoint, False, DETAIL_NOT_ATTEMPTED if starved else DETAIL_NO_ANSWER, None
+                    endpoint,
+                    False,
+                    DETAIL_NOT_ATTEMPTED if starved else DETAIL_NO_ANSWER,
+                    None,
                 )
             )
 
@@ -1351,6 +1655,26 @@ def probe_candidates(
         complete=settled == len(threads),
         reason="" if winner_sock is not None else probe_reason(attempts),
     )
+
+
+def _new_dial_socket(family: int) -> socket.socket:
+    """The bare TCP socket a literal-address probe dials on (U3b, PR #4260).
+
+    Its own function so a creation failure is testable as what it is — a local
+    error raised before any dial was issued — without patching the socket type.
+    """
+    return socket.socket(family, socket.SOCK_STREAM)
+
+
+def _is_ip_literal(address: str) -> bool:
+    """Whether ``address`` is an IP literal, so a blocked connect cannot be a lookup."""
+    import ipaddress
+
+    try:
+        ipaddress.ip_address(address.strip("[]"))
+    except ValueError:
+        return False
+    return True
 
 
 def _dial_candidates(member: MemberRecord) -> list[str]:
@@ -1367,7 +1691,13 @@ def _dial_candidates(member: MemberRecord) -> list[str]:
     return candidates
 
 
-def _reaches_own_listener(endpoint: str, own_port: int, listen_address: str = "0.0.0.0") -> bool:
+def _reaches_own_listener(
+    endpoint: str,
+    own_port: int,
+    listen_address: str = "0.0.0.0",
+    *,
+    ws_port: int | None = None,
+) -> bool:
     """Whether dialling ``endpoint`` would connect to THIS relay's own listener.
 
     THE SELF-RACE (2026-11-02, Mac ⇄ lop-remote-node-2). ``probe_candidates`` races
@@ -1392,12 +1722,36 @@ def _reaches_own_listener(endpoint: str, own_port: int, listen_address: str = "0
     ago can be ours after a Wi-Fi rejoin — that is exactly how the 2026-11-02 link
     broke. An unreadable table (``interface_for_address`` → ``None``) filters
     nothing: dropping a candidate on a guess could strand a reachable peer.
+
+    ``ws_port`` IS A SECOND LISTENER, NOT A SECOND OPINION (ENG-4225 L1a). This
+    relay may hold the raw TCP listener on one port and the opt-in WebSocket one on
+    another, and a ``ws://127.0.0.1:<own ws port>`` candidate reaches the second
+    while comparing against the first never matches. The caller passes the port the
+    WS listener ACTUALLY bound (``RelayServer._redial_candidates`` reads it back from
+    the server it started), so each scheme is measured against the listener it would
+    reach: a ws endpoint against the ws port, anything else against ``own_port``.
     """
     host, sep, port = str(endpoint or "").rpartition(":")
     loopback = _is_loopback_endpoint(endpoint)
+    own = int(own_port)
+    if ws.carries_ws_scheme(endpoint):
+        # A WEBSOCKET CANDIDATE IS COMPARED BY ITS host:port (ENG-4225 L1a): the
+        # URL spelling matches nothing in the interface table, so an
+        # un-normalised ``ws://127.0.0.1:9000`` would be dialled even when it
+        # points at this very host — the self-race this function exists to
+        # prevent. An address that does not parse filters nothing (the honest
+        # default), and its own dial reports ``bad_endpoint``.
+        try:
+            parsed = ws.parse_ws_endpoint(endpoint)
+        except ws.WebSocketEndpointError:
+            return False
+        host, sep, port = parsed.host, ":", str(parsed.port)
+        loopback = _is_loopback_endpoint(f"{host}:{port}")
+        if ws_port is not None:
+            own = int(ws_port)
     if not sep or not port.isdigit():
         return loopback and listen_address == "0.0.0.0"
-    if int(port) != own_port:
+    if int(port) != own:
         return False
     host = host.strip("[]").lower()
     if listen_address != "0.0.0.0":
@@ -1413,17 +1767,23 @@ def _reaches_own_listener(endpoint: str, own_port: int, listen_address: str = "0
 
 
 def _dialable_candidates(
-    member: MemberRecord, own_port: int, listen_address: str = "0.0.0.0"
+    member: MemberRecord,
+    own_port: int,
+    listen_address: str = "0.0.0.0",
+    *,
+    ws_port: int | None = None,
 ) -> list[str]:
     """``_dial_candidates`` minus every address that would reach this relay itself.
 
     The redial schedule, session/listing dial and doctor share this filter, so
     "which candidates are us" has one answer even for a poisoned stored hint.
+    ``ws_port`` is this relay's WebSocket listener when it has one; see
+    :func:`_reaches_own_listener`.
     """
     return [
         endpoint
         for endpoint in _dial_candidates(member)
-        if not _reaches_own_listener(endpoint, own_port, listen_address)
+        if not _reaches_own_listener(endpoint, own_port, listen_address, ws_port=ws_port)
     ]
 
 
@@ -1451,13 +1811,26 @@ def _is_loopback_endpoint(endpoint: str) -> bool:
 
 
 def peer_link_state(
-    link: PeerLink | None, reason: str, attempts: Sequence[CandidateAttempt]
+    link: PeerLink | None,
+    reason: str,
+    attempts: Sequence[CandidateAttempt],
+    *,
+    route_reader: Callable[[str], bool | None] | None = None,
 ) -> str:
     """Keep host refusal, address black holes and handshake rejection distinct.
 
     A refused TCP connection proves the host answered but no relay listened;
     a timeout proves neither. A connected socket rejected during handshake is
     a third state that the aggregate reason alone cannot reliably distinguish.
+
+    ``local_offline`` (2026-11-18: a Mac on an IPv6-only network dialling an
+    IPv4-only node2) is the fourth: THIS device has no route to ANY of the
+    peer's own dialled endpoints, so the failure is ours, not the peer's. It
+    wins over ``address_unreachable`` only, and only when a passive lookup of
+    each endpoint PROVES the missing route (``uplink.no_route_for``). Asked per
+    endpoint, never inferred from the public-route reading (review R1): a LAN
+    or loopback peer keeps its route without a default route. No reader, a
+    hostname or an unreadable lookup keeps today's ``address_unreachable``.
     """
     if link is not None:
         return "reachable"
@@ -1481,6 +1854,10 @@ def peer_link_state(
     ):
         return "relay_down"
     if any(attempt.detail != DETAIL_NOT_ATTEMPTED for attempt in attempts):
+        if route_reader is not None and uplink.no_route_for(
+            [attempt.endpoint for attempt in attempts], route_reader
+        ):
+            return "local_offline"
         return "address_unreachable"
     if reason in ("no_endpoint", "not_a_member"):
         return reason
@@ -1572,6 +1949,26 @@ def handshake_not_attempted_reason(winner: str, *, budget: str = "listing") -> s
 #: every human surface that renders a peer's reason (:func:`handshake_refused_reason`
 #: writes it; ``resume.peer_reason_words`` reads it).
 HANDSHAKE_REFUSED = "handshake_refused"
+
+#: How long after ``member rm`` a removed device that dials in and PROVES its stored
+#: key is told "membership ended" instead of silence (G9-B). Seven days is the
+#: security owner's floor for the persisted tombstone; the row itself lives for
+#: ``store.TOMBSTONE_PRUNE_AGE_S`` (90 days), so the window, not the row, is the
+#: bound. After it the device gets the plain silent refusal again.
+#:
+#: The window holds however many rotations happened inside it (security P3 /
+#: review R1-1, closed in the G9-B follow-up): the handshake's step-4 epoch check
+#: (``Handshake.verify_auth``) runs the same tombstone probe before it refuses, so a
+#: device removed and then left behind by a second removal, a ``leave`` or a
+#: ``panic`` still proves its key and is told. Before that it got silence until its
+#: hold ended.
+REMOVAL_NOTICE_WINDOW_S = 7 * 24 * 60 * 60.0
+#: At most one notice per tombstoned key per this many seconds, per relay process;
+#: every other attempt in the window is the plain silent close. The value is the
+#: security owner's "about one per key per few minutes": a stolen key re-dialling
+#: in a loop must not turn the notice into a liveness probe of this device. A
+#: restart forgets the window, which costs at most one extra notice.
+REMOVAL_NOTICE_INTERVAL_S = 300.0
 
 
 def handshake_refused_reason(exc: BaseException) -> str:
@@ -1883,6 +2280,7 @@ def adopt_members(
     *,
     sender_device_id: str = "",
     allow_new: bool = True,
+    supplier_verified: bool,
 ) -> tuple[bool, list[str]]:
     """Take a peer's member rows into this device's record. Returns (changed, added).
 
@@ -1892,7 +2290,14 @@ def adopt_members(
     A joined member may assert its own bounded standing; only an active admin
     may introduce another device. Unknown rows arrive only in receiver-initiated
     pulls (``allow_new``), never in unsolicited change notifications. No new
-    wire field is needed: the link already authenticates the answering peer.
+    wire field is needed: the link authenticates the answering peer, in BOTH
+    directions since the dialer verifies the listener's welcome proof.
+
+    ``supplier_verified`` is that fact, passed in (``PeerLink.peer_verified``) and
+    REQUIRED with no default: an unverified supplier is refused outright, so a
+    future caller holding a link ``_admit_link`` never vetted cannot merge rows on
+    a claimed admin's authority (mesh trust audit G2). ``_admit_link`` already
+    refuses such links; this is the backup at the one function that writes rows.
 
     THE RULES, and each one is a refusal to guess:
 
@@ -1928,6 +2333,8 @@ def adopt_members(
       the normal case, and shrinking the table on the weaker evidence is how a mesh
       loses members that are still members.
     """
+    if not supplier_verified:
+        return False, []
     changed = False
     added: list[str] = []
     sender = record.member(sender_device_id)
@@ -1996,6 +2403,10 @@ def adopt_members(
             adopt, retired = _rotation_retirements(record, incoming, survivor=incoming)
             if not adopt:
                 continue
+            # S15 (#4245 security round 3): an admin may introduce a device, never a
+            # receiver-local grant for it. Before ``_take_over_standing``, so a signed
+            # successor still inherits a grant THIS device made to its predecessor.
+            incoming.capabilities = _without_receiver_local(incoming.capabilities)
             if retired:
                 _retire_superseded_rows(record, retired, survivor=incoming)
                 _take_over_standing(retired[-1], incoming)
@@ -2748,7 +3159,7 @@ def set_member_capabilities(
     refused rather than stored, since a typo stored is an authority nobody decided.
     The CALLER holds the record's write lock and saves; this function only mutates.
     """
-    from local_operator.network.types import CAPABILITIES, SELF_DECIDED_SCOPES
+    from local_operator.network.types import SELF_DECIDED_SCOPES
 
     me = record.self_member()
     is_admin = bool(me and me.active and "admin" in me.capabilities)
@@ -2992,6 +3403,18 @@ def _sanitise_frame_names(rows: list[MemberRecord], *, source: str) -> None:
         row.name = _accepted_name(row.name, "", source=source)
 
 
+#: Capabilities that exist only as THIS device's own decision about a peer (#4245
+#: security round 3, S15): ``workset_import`` lets a peer write working files into
+#: this device's home, and the ruling is "granted on the receiver, never implied by
+#: any role incl. admin". A row learned from a peer's table (a pull or a rotation
+#: frame) therefore never brings it in; only ``set_member_capabilities`` here does.
+_RECEIVER_LOCAL_CAPABILITIES: frozenset[str] = frozenset({"workset_import"})
+
+
+def _without_receiver_local(capabilities: Sequence[str]) -> list[str]:
+    return [name for name in capabilities if name not in _RECEIVER_LOCAL_CAPABILITIES]
+
+
 def _keep_local_authority(record: NetworkRecord, rows: list[MemberRecord]) -> None:
     """Give each incoming row this device already holds its LOCAL role, set and name.
 
@@ -3013,6 +3436,9 @@ def _keep_local_authority(record: NetworkRecord, rows: list[MemberRecord]) -> No
             row.role = local.role
             row.capabilities = list(local.capabilities)
             row.name = local.name or row.name
+        else:
+            # Taken as the frame carries it, minus what only this device may grant.
+            row.capabilities = _without_receiver_local(row.capabilities)
     # LAST, so it also covers the name just copied from a held row that has none.
     _sanitise_frame_names(rows, source="a rotation frame")
 
@@ -3569,7 +3995,13 @@ def _members_inconsistent(
     for row in rows:
         if not row.public_key:
             return "member_without_key"
-        if not set(row.capabilities) <= set(capabilities_for_role("admin")):
+        # Validate against the whole vocabulary, NOT the admin role's set: since
+        # #4245 ``admin`` deliberately omits ``workset_import`` (it is a
+        # receive-side grant each device decides for itself), so checking rows
+        # against the admin set refused every rotation frame from a device that
+        # had granted it — that device then cut itself off at its next rotation
+        # (#4245 agent review round 3, B1).
+        if not set(row.capabilities) <= CAPABILITIES:
             return "member_capability_unknown"
     return ""
 
@@ -5136,8 +5568,14 @@ class PeerLink:
         codec: wire.LinkCrypto,
         settings: NetworkSettings,
         reader: wire.FrameReader | None = None,
+        peer_verified: bool = False,
     ) -> None:
         """``reader`` is the HANDSHAKE's reader, when it still holds bytes.
+
+        ``peer_verified`` is whether THIS side proved the peer's identity in the
+        handshake (``HandshakeResult.peer_verified``). Every build site states it
+        explicitly (listener register, pair listener, dialer) so the value a mesh
+        origin stamp relies on is a reviewed decision per site, never a default.
 
         A link takes over the socket the handshake just finished on, and the
         handshake reader may already own bytes of the first record (see
@@ -5158,6 +5596,16 @@ class PeerLink:
         self.device_id = result.peer_device_id
         self.instance_id = result.peer_instance_id
         self.network_id = result.network_id
+        #: ``PeerLink.peer_verified: bool`` — True iff this link's peer was
+        #: authenticated against its stored key (``HandshakeResult.peer_verified``:
+        #: the listener verified the dialer's auth, or the dialer verified the
+        #: listener's welcome proof and that it is the device it meant to reach),
+        #: as each build site states it (see the constructor). ``_admit_link``
+        #: refuses False; ``adopt_members``, ``_note_peer_endpoints`` and
+        #: ``_broadcast_epoch`` read it as a backup; ``_peer_block`` puts it in the
+        #: block the owner's relay MACs for its runtime (G6), where it caps the
+        #: stamp's ``verified``. The name is a cross-lane interface — do not rename it.
+        self.peer_verified: bool = bool(peer_verified)
         self.epoch = result.epoch
         self.phase: LinkPhase = result.phase
         self.capabilities = frozenset(result.peer_capabilities)
@@ -5181,6 +5629,9 @@ class PeerLink:
         self.peer_addr = ""
         self.opened_at = time.time()
         self.last_frame_at = time.time()
+        #: The reader's monotonic timeout and writer's wall-idle check can race;
+        #: the relay claims their single idle audit row under its links lock.
+        self._idle_audited = False
         #: When the writer last sent a keepalive ``ping``. The cadence is measured from
         #: the LATER of this and ``last_frame_at`` — see ``_write_loop``.
         self.last_ping_sent_at = 0.0
@@ -5534,7 +5985,28 @@ class PeerLink:
 
     def _write_loop(self) -> None:
         try:
+            last_wall, last_mono = time.time(), time.monotonic()
             while not self._closed.is_set():
+                now, mono = time.time(), time.monotonic()
+                gap_s = (now - last_wall) - (mono - last_mono)
+                last_wall, last_mono = now, mono
+                if gap_s > self.settings.keepalive_s:
+                    # macOS monotonic time excludes clamshell sleep. Explain that
+                    # gap without publishing absolute clock values, once across
+                    # all writers waking on this host. A large forward wall-clock
+                    # adjustment has the same signature, not proof of suspend.
+                    self.server.audit_host_resume(gap_s=gap_s, clock_offset=now - mono)
+                if (
+                    not self._flushing.is_set()
+                    and now - self.last_frame_at > self.settings.link_idle_s
+                ):
+                    # The reader's monotonic deadline did not spend the sleeping
+                    # minutes. Expire the wall-stale link BEFORE draining new work
+                    # on its first wake tick. An existing close still owns its
+                    # bounded control-frame flush; do not turn it into a timeout.
+                    self.server.audit_idle(self)
+                    self.close("timeout")
+                    return
                 sent = self._drain()
                 if self._flushing.is_set() and self._reliable.empty() and not self._droppable:
                     # BOTH QUEUES EMPTY AND DRAINED BY THIS THREAD: everything a
@@ -5721,6 +6193,59 @@ class ServerPolicy(ListenerPolicy):
         if member is None or not member.active:
             return None
         return member.public_key or None
+
+    def removed_member_public_key(self, network_id: str, device_id: str) -> str | None:
+        """A tombstone's stored key while it may still be told it was removed (G9-B).
+
+        The tombstone IS the member row ``remove_member`` kept: ``removed_at``,
+        ``lifecycle="expired"`` and the public key, no secret. It is notice-eligible
+        for :data:`REMOVAL_NOTICE_WINDOW_S` after the removal; past that the device
+        falls back to the plain silent refusal. A device that LEFT (``removed_by`` is
+        itself) already knows, so it is never eligible. Only ever used to check a
+        signature; it authorises nothing.
+        """
+        if not self._record or network_id != self._record.network_id:
+            return None
+        # A listener that knows it was itself removed has no standing to tell
+        # anyone else they were (review R1-4): the dialer verifies the signer only
+        # against ITS OWN record, which may not yet show this device removed, so the
+        # check has to live here. Falling through to ``None`` keeps the probe on the
+        # same one-verify path (the discarded key stands in), so this is silence.
+        # Do not use ``member``/``self_member`` here: their first-match lookup
+        # skips later rows. Every claim scans every row/alias and revocation id,
+        # then evaluates the same eligibility checks, including on a dummy miss.
+        # This is a work-shape invariant, not a constant-time Python guarantee.
+        member = MemberRecord(device_id="", removed_at=0.0)
+        me = MemberRecord(device_id="", removed_at=0.0)
+        found = self_found = False
+        for row in self._record.members:
+            matches = row.device_id == device_id
+            self_matches = row.device_id == self._record.self_device_id
+            for previous_id in row.previous_ids:
+                matches |= previous_id == device_id
+                self_matches |= previous_id == self._record.self_device_id
+            if matches & (not found):
+                member = row
+            if self_matches & (not self_found):
+                me = row
+            found |= matches
+            self_found |= self_matches
+        revoked = False
+        for removed_id in self._record.removed_ids:
+            revoked |= removed_id == device_id
+        public_key = member.public_key
+        eligible = (
+            found
+            & self_found
+            & (me.removed_at is None)
+            & (me.lifecycle != "expired")
+            & (member.removed_at is not None)
+            & (member.removed_by != device_id)
+            & revoked
+            & bool(public_key)
+            & (time.time() - float(member.removed_at or 0.0) <= REMOVAL_NOTICE_WINDOW_S)
+        )
+        return public_key if eligible else None
 
     def invite_credential(self, network_id: str, invite_id: str) -> Credential | None:
         """The invite's MAC key, or ``None`` when the token may not be redeemed.
@@ -6141,9 +6666,41 @@ class RelayServer:
         #: (``network.redial``). Fed by link admission and close; read by
         #: ``_redial_loop`` and ``peer_status``.
         self.redial = redial.RedialTracker()
-        #: Collapses repeats of one identical handshake refusal into one audit row
-        #: per window (``redial.RefusalCoalescer``); 5.3 MB of audit was mostly these.
+        # The passive per-endpoint route lookup (``network.uplink``). An attribute
+        # so a test can inject a scripted reader; a relay built without
+        # ``__init__`` has none, so no ``local_offline`` and no recovery kick.
+        self._route_reader: Callable[[str], bool | None] | None = uplink.endpoint_has_route
+        #: Collapses identical handshake refusals and redial failures per window
+        #: (``redial.RefusalCoalescer``); 5.3 MB of audit was mostly these repeats.
         self._refusal_rows = redial.RefusalCoalescer()
+        #: (network_id, device_id) -> monotonic time of the last "membership ended"
+        #: notice sent to that tombstoned key (``_send_removal_notice``). Process
+        #: memory, ids only, pruned past :data:`REMOVAL_NOTICE_INTERVAL_S`.
+        self._removal_notices: dict[tuple[str, str], float] = {}
+        self._removal_notices_lock = threading.Lock()
+        # Claim failure telemetry once even when different peer readers deliver
+        # notices concurrently. Never hold this lock across audit/disk I/O.
+        self._unrecorded_removals: set[str] = set()
+        self._unrecorded_removals_lock = threading.Lock()
+        #: device_id -> {"build", "endpoint", "at"} for every member whose LISTENER
+        #: answered this device's dial without a welcome proof (``listener_unproven``).
+        #: STICKY ON PURPOSE, separate from ``redial``: the tracker's ``last_cause`` is
+        #: overwritten by every later ``connect_failed``, so the one actionable fact
+        #: ("that device runs a build too old to prove itself; update it") would flap
+        #: away under the reconnect loop. Cleared when an OUTBOUND link to that device
+        #: is admitted, or an INBOUND one whose MAC-covered caps carry
+        #: ``listener-proof-v1`` (``_admit_link``; review m1 / UX U1). In memory only:
+        #: re-learnt on the first dial after a restart. Read by ``peers()`` as
+        #: ``listener_proof``.
+        self._unproven_listeners: dict[str, dict[str, Any]] = {}
+        #: device_id -> {endpoint, ...} answered by a party that could NOT prove it is
+        #: that member, on UNAUTHENTICATED evidence (a challenge naming another device,
+        #: or a signature that does not verify). IN MEMORY, NEVER THE ROW (review M1,
+        #: security S-2): one bare frame from anyone at that address costs 64 random
+        #: bytes, so it may reorder this device's dials but never durably delete a
+        #: member's address. ``_ensure_link_with_reason`` dials these only after the
+        #: member's other addresses fail; a verified link at the address clears it.
+        self._suspect_endpoints: dict[str, set[str]] = {}
         self.links: dict[str, PeerLink] = {}
         self._links_lock = threading.RLock()
         #: How many inviter ceremonies are PARKED on this relay right now (from the
@@ -6152,8 +6709,15 @@ class RelayServer:
         #: accepted pair socket, so the check-and-increment must be one step.
         self._pair_parked = 0
         self._pair_parked_lock = threading.Lock()
+        #: A clock discontinuity belongs to the host, not each of its links.
+        #: Compared under _links_lock; absolute clock offsets are never audited.
+        self._resume_clock_offset: float | None = None
         self._listener: socket.socket | None = None
         self._control: socket.socket | None = None
+        #: The OPT-IN loopback WebSocket listener (ENG-4225 L1a, ``serve_ws``).
+        #: ``None`` until a caller asks for it, so an ordinary relay accepts on
+        #: exactly the raw-TCP surface it always did.
+        self._ws_server: ws.WebSocketAcceptServer | None = None
         self._control_key = wire.b64u(os.urandom(32))
         self._control_port = 0
         self._stop = threading.Event()
@@ -6266,6 +6830,8 @@ class RelayServer:
             "net_session_create_lookup": self._op_session_create_lookup,
             "net_session_engage": self._op_session_engage,
             "net_session_stop": self._op_session_stop,
+            # The idle-only stop: the owner's atomic idle latch, never the ladder.
+            "net_session_stop_idle": self._op_session_stop_idle,
             # The stored-journal read beside them: same session plane, same
             # ownership rule, and the ONE op here that neither starts nor stops
             # anything on this device (see the handler).
@@ -6381,6 +6947,52 @@ class RelayServer:
         self.settings = replace(self.settings, port=int(port))
         return str(host), int(port)
 
+    def serve_ws(self, *, host: str = "127.0.0.1", port: int = 0) -> tuple[str, int]:
+        """Accept inbound peer links over WebSocket on a LOOPBACK port.
+
+        WHY THIS EXISTS (ENG-4225 Slice 1, L1a). A pool member's pod publishes no
+        inbound address, so a peer can only reach it through the run-scoped tunnel
+        connector in front of it. That connector forwards HTTP/WS upgrades to
+        this device's loopback; this listener is where they land, and each
+        accepted WebSocket is handed to :meth:`_admit_inbound` — the SAME
+        admission and handshake path the raw-TCP accept loop uses, so framing,
+        crypto and the membership rules are untouched by the carrier.
+
+        ONE SHOT, LIKE ``start``. Calling it twice would publish two loopback
+        surfaces under one relay, and only the second would ever be stopped; the
+        honest answer to a second call is a refusal.
+
+        ``host`` must be loopback: an unauthenticated-until-handshake listener on
+        a public interface would be an inbound surface the operator never asked
+        for, and the deployment this exists for never needs one. That rule is
+        enforced by :class:`wstransport.WebSocketAcceptServer`, beside the
+        ``LOOPBACK_HOSTS`` it is about, so it holds for any caller of the server
+        and is not restated here.
+
+        NO CONFIG KEY AND NO CLI FLAG, deliberately: L1a is the transport layer,
+        and a user-visible switch would be a promise about a mode that does not
+        exist until the run image ships it (Slice 1 S1b).
+        """
+        if self._ws_server is not None:
+            raise RuntimeError(
+                "serve_ws() may only be called once per relay; this one is already "
+                f"listening on {self._ws_server.address[0]}:{self._ws_server.address[1]}"
+            )
+        server = ws.WebSocketAcceptServer(
+            lambda sock, addr: self._admit_inbound(sock, addr),
+            # THE SAME NUMBER THE TCP LISTENER HONOURS. ``_admit_inbound`` refuses
+            # past ``max_handshakes``, but only once a connection exists; the WS
+            # listener holds that many connections pre-upgrade so the carrier cannot
+            # buy more threads than the raw one is allowed to (see
+            # ``wstransport.WebSocketAcceptServer``).
+            max_connections=self.settings.max_handshakes,
+            host=host,
+            port=port,
+        )
+        server.start()
+        self._ws_server = server
+        return server.address
+
     def bind_control(self) -> tuple[str, int]:
         control = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         control.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -6425,6 +7037,10 @@ class RelayServer:
         # BEFORE the accept loop starts: a peer that handshakes in the first
         # millisecond must find this device's endpoints already on the self row.
         self.sync_self_endpoints()
+        # And the tombstone probe's stand-in key, for the same reason: minted here,
+        # once, so no inbound probe ever pays for a keygen (the timing equalisation
+        # in ``Handshake._probe_tombstone``) and no CLI import pays for it either.
+        prime_dummy_public_key()
         for target, name in (
             (self._accept_loop, "mesh-accept"),
             (self._control_loop, "mesh-control"),
@@ -6788,6 +7404,15 @@ class RelayServer:
             link.close("we-closed")
         store.unpublish_peer_record(os.getpid(), self.root)
         self.audit.flush()
+        # THE WEBSOCKET LISTENER GOES LAST (ENG-4225 L1a), after the goodbyes: the
+        # library's shutdown closes the connections it opened and JOINS their
+        # handler threads, and a handler outlives its connection only until the
+        # link it was handed to closes. Stopping it beside the raw listeners above
+        # would cut the bye settle AND leave those handlers waiting on a shutdown
+        # that cannot finish.
+        ws_server = self._ws_server
+        if ws_server is not None:
+            ws_server.stop()
 
     def _wake_accept_loop(self, sock: socket.socket) -> None:
         """Wake a thread parked in ``accept()`` so it can observe ``_stop``.
@@ -6959,8 +7584,17 @@ class RelayServer:
                 # writing it back would resurrect it (``save`` creates the file).
                 continue
 
-    def _note_peer_endpoints(self, network_id: str, device_id: str, endpoints: list[str]) -> None:
+    def _note_peer_endpoints(
+        self, network_id: str, device_id: str, endpoints: list[str], *, verified: bool
+    ) -> None:
         """Record where a peer says it can be reached, on its member row.
+
+        ``verified`` is whether the handshake that carried ``endpoints`` authenticated
+        the peer against its stored key. False writes NOTHING: a durable endpoint is
+        a redirect of every future dial, and before the dialer verified the
+        listener's welcome proof an impostor's endpoints landed here on the victim's
+        row (mesh trust audit G4). Both callers now run after verification, so this
+        is the assertion-style guard that keeps a new caller from undoing that.
 
         THE ROW IS THE ONLY PLACE ``_ensure_link`` DIALS, so a declaration that
         never lands here is a peer that is permanently unreachable. A peer that
@@ -6976,7 +7610,7 @@ class RelayServer:
         flight. The read happens inside the lock instead, and a record that cannot be
         reloaded is still not this connection's problem.
         """
-        if not endpoints or not device_id:
+        if not verified or not endpoints or not device_id:
             return
         try:
             with store.mutate(network_id, self.root) as record:
@@ -7235,7 +7869,11 @@ class RelayServer:
         # stamps hiding it.
         with store.mutate(link.network_id, self.root) as record:
             changed, added = adopt_members(
-                record, rows, sender_device_id=link.device_id, allow_new=allow_new
+                record,
+                rows,
+                sender_device_id=link.device_id,
+                allow_new=allow_new,
+                supplier_verified=bool(getattr(link, "peer_verified", False)),
             )
             link.member_pull_added = list(added)
             if not changed:
@@ -7461,17 +8099,37 @@ class RelayServer:
         which ``_note_peer_endpoints`` records — healing the row on both sides.
         """
         for record in store.list_networks(self.root):
-            if record.trust != "active":
+            if record.trust != "active" or _self_removed(record):
                 continue
             for member in record.active_members():
                 if member.device_id == record.self_device_id:
                     continue
                 if self._redial_candidates(member):
                     self.redial.seed(member.device_id)
+        # Peers whose last failed redial had NO route to any of their own
+        # endpoints. Watched for a route to appear; see ``_kick_routed_peers``.
+        unroutable: set[str] = set()
         while not self._stop.wait(REDIAL_TICK_S):
+            # ADVISORY, NEVER A PAUSE (security U1, review R1): the baseline
+            # backoff below runs for every peer whatever the route reading says,
+            # so a wrong reading can delay nobody and starve nobody. The reading
+            # only ADDS a retry: a peer proven unroutable is redialled the
+            # moment a route to ITS endpoints appears (U2), instead of waiting
+            # out a backoff grown while there was no route to it at all.
+            if unroutable:
+                self._kick_routed_peers(unroutable)
             for device_id in self.redial.due():
                 if self._stop.is_set():
                     return
+                if self._named_only_where_self_removed(device_id):
+                    # THIS DEVICE WAS REMOVED from every network naming the peer
+                    # (#4394 review R2-4): a verified notice tombstoned our own row,
+                    # and nothing a dial can bring back changes that — re-admission is
+                    # a fresh invite. Stop scheduling it rather than re-dial a
+                    # member that will only refuse (or re-send the notice) every
+                    # backoff for the whole notice window.
+                    self.redial.forget(device_id)
+                    continue
                 if self._link_for(device_id) is not None:
                     # Admission already owns the connected transition under
                     # _links_lock. This lookup is only a scheduling hint: the link
@@ -7483,7 +8141,7 @@ class RelayServer:
                     # loopback on our own port) and will come back by dialling us.
                     # Counted as a failed redial WITHOUT a dial, so the grace window
                     # still escalates to ``down`` on schedule.
-                    self.redial.failed(device_id, cause="waiting_for_peer")
+                    self._note_redial_failure(device_id, cause="waiting_for_peer")
                     continue
                 try:
                     link, reason = self._ensure_link_with_reason(
@@ -7492,13 +8150,101 @@ class RelayServer:
                 except Exception as exc:  # noqa: BLE001 — the loop must survive any dial
                     link, reason = None, f"error:{type(exc).__name__}"
                 if link is None:
-                    self.redial.failed(device_id, cause=reason or "unreachable")
+                    self._note_redial_failure(device_id, cause=reason or "unreachable")
+                    if self._peer_route(device_id) is False:
+                        unroutable.add(device_id)
 
-    def _members_named(self, device_id: str) -> list[MemberRecord]:
-        """Every active member row for ``device_id``, across this device's networks."""
-        rows: list[MemberRecord] = []
+    def _note_redial_failure(self, device_id: str, *, cause: str) -> None:
+        """Audit the tracker's actual retry decision, without one row per retry.
+
+        Keep this beside the scheduler's existing cause, not handshake refusal
+        handling: a capped retry can repeat all night, and no peer authenticated
+        merely because this device attempted its stored address. The actor is
+        this device; ``device`` and ``code`` are the intended peer and typed cause.
+        """
+        self.redial.failed(device_id, cause=cause)
+        status = self.redial.snapshot(device_id)
+        if "next_retry_at" not in status:
+            # A concurrent admission already cleared this loss; there is no
+            # scheduled failure left to describe or next deadline to invent.
+            return
+        admitted, repeats = self._refusal_rows.admit(("redial_failed", device_id, cause))
+        if not admitted:
+            return
+        detail: dict[str, Any] = {
+            "device": device_id,
+            "code": cause,
+            "attempt": status["attempts"],
+            "next_retry_at": status["next_retry_at"],
+        }
+        if repeats:
+            detail["repeats"] = repeats
+        self.audit.record(
+            AuditEvent(
+                event="redial_failed",
+                actor=self.identity.device_id,
+                subject=device_id,
+                detail=detail,
+            )
+        )
+
+    def _peer_route(self, device_id: str) -> bool | None:
+        """Whether this device has a route to any of ``device_id``'s dial candidates.
+
+        ``None`` (no claim) without a reader, without candidates, or for any
+        hostname/unreadable lookup — see ``uplink.endpoints_route``.
+        """
+        reader = getattr(self, "_route_reader", None)
+        if reader is None:
+            return None
+        endpoints = [
+            endpoint
+            for member in self._members_named(device_id)
+            for endpoint in self._redial_candidates(member)
+        ]
+        return uplink.endpoints_route(endpoints, reader)
+
+    def _kick_routed_peers(self, unroutable: set[str]) -> None:
+        """Kick each watched peer whose own endpoints have a route again (U2).
+
+        CONFIRMED RECOVERY ONLY: ``True`` from a fresh per-endpoint lookup. An
+        ``unknown`` answer is not recovery — it kicks nothing and the peer stays
+        watched; its baseline retry still runs regardless. A peer that linked
+        up meanwhile (a surface dial, or it dialled us) needs no kick. The
+        lookup sends nothing (``network.uplink``), so doing it once per tick
+        for the few unroutable peers costs syscalls, not traffic.
+        """
+        for device_id in list(unroutable):
+            if self._link_for(device_id) is not None:
+                unroutable.discard(device_id)
+                continue
+            if self._peer_route(device_id) is True:
+                unroutable.discard(device_id)
+                self.redial.kick(device_id)
+
+    def _named_only_where_self_removed(self, device_id: str) -> bool:
+        """Whether every trusted network listing ``device_id`` active has removed US."""
+        named = False
         for record in store.list_networks(self.root):
             if record.trust != "active":
+                continue
+            member = record.member(device_id)
+            if member is None or not member.active:
+                continue
+            if not _self_removed(record):
+                return False
+            named = True
+        return named
+
+    def _members_named(self, device_id: str) -> list[MemberRecord]:
+        """Every active member row for ``device_id``, across this device's networks.
+
+        A network whose own self row is tombstoned names nobody this device may
+        dial (#4394 review R2-4; see ``_named_only_where_self_removed``).
+        """
+        rows: list[MemberRecord] = []
+        for record in store.list_networks(self.root):
+            if record.trust != "active" or _self_removed(record):
                 continue
             member = record.member(device_id)
             if member is not None and member.active:
@@ -7524,7 +8270,12 @@ class RelayServer:
             host, port = listener.getsockname()[:2]
         else:
             host, port = self.settings.listen_address, int(self.settings.port or 0)
-        return _dialable_candidates(member, int(port), str(host))
+        # THE WS LISTENER IS A SECOND PORT, read from the server that BOUND it: with
+        # ``serve_ws(port=0)`` the kernel chose the number, and a filter comparing
+        # against a configured zero would filter nothing at all.
+        ws_server = getattr(self, "_ws_server", None)
+        ws_port = int(ws_server.address[1]) if ws_server is not None else None
+        return _dialable_candidates(member, int(port), str(host), ws_port=ws_port)
 
     @staticmethod
     def _member_push_enabled(link: PeerLink) -> bool:
@@ -7688,67 +8439,87 @@ class RelayServer:
                 if self._stop.is_set():
                     return
                 continue
-            if self._close_if_stopped(sock):
+            if not self._admit_inbound(sock, addr):
                 return
-            if not self._admission.is_set():
-                # A committed handoff has closed new admission: this arrival is
-                # refused with no protocol, exactly as a post-stop arrival is.
-                # Existing links are untouched — this is admission, not shutdown.
-                _close_quietly(sock)
-                continue
-            if len(self.links) >= self.settings.max_links:
-                sock.close()
-                continue
-            # THE PRE-AUTH BOUND, checked HERE because this is the last moment
-            # before the thread exists. ``max_links`` above counts LINKS, and a
-            # connection that has authenticated nothing has none, so a silent
-            # connection used to buy a thread and a descriptor for the whole
-            # handshake budget (see ``DEFAULT_MAX_HANDSHAKES``). Past the cap the
-            # socket is closed with no reply, exactly as a refused handshake is: an
-            # error frame here would be a probe oracle for a stranger who never
-            # authenticated.
-            #
-            # THE PER-SOURCE BOUND COMES FIRST (roaming stage 4): before it, one
-            # address holding all ``max_handshakes`` slots with silent connections
-            # starved every member's inbound dial from elsewhere. Charged to the
-            # source's IP (or IPv6 /64) and refused the same silent way; the audit
-            # row is throttled exactly as the global cap's is. Loopback is not
-            # exempt. Pre-auth only: nothing here touches an established link.
-            source = preauth_source_key(addr)
-            refusal = self._preauth.admit(source)
-            if refusal:
-                # Closed before the audit write, so a refused flood never holds a
-                # descriptor while the accept thread waits on the audit lock.
-                _close_quietly(sock)
-                self._note_preauth_refusal(addr, refusal)
-                continue
-            if not self._handshake_slots.acquire(blocking=False):
-                # REFUNDED: the global cap, not this source, refused it (R1-M1).
-                self._preauth.release(source, refund=True)
-                self._note_handshake_cap(addr)
-                sock.close()
-                continue
+
+    def _admit_inbound(self, sock: Any, addr: Any) -> bool:
+        """Gate one arrival and start its handshake thread. False means stop accepting.
+
+        ONE ADMISSION POLICY, TWO CARRIERS (ENG-4225 L1a). The raw-TCP accept loop
+        and the loopback WebSocket listener both hand their arrivals here, so a
+        WebSocket connection meets exactly the same stop check, admission flag,
+        link cap and pre-auth handshake cap — a second copy of this gate beside
+        the WS listener would be a policy that drifts.
+
+        THIS GATE IS POST-ACCEPT, WHICH IS WHY THE WS CARRIER ALSO HAS ONE OF ITS
+        OWN. By the time a socket is here the carrier has already spent a thread on
+        it — for TCP the accept loop's, and for WebSocket the library's per-connection
+        handler thread plus its read buffer — so a stranger with no key could buy
+        threads faster than this function refuses them. ``WebSocketAcceptServer``
+        therefore holds its own pre-upgrade cap (HTTP 503 in ``process_request``,
+        sized by ``serve_ws`` from ``max_handshakes``) and passes only the connections
+        under it on to here. This gate remains the authority on MEMBERSHIP and on how
+        many handshakes run at once; that one is the authority on how many
+        connections the listener holds at all.
+        """
+        if self._close_if_stopped(sock):
+            return False
+        if not self._admission.is_set():
+            # A committed handoff has closed new admission: this arrival is
+            # refused with no protocol, exactly as a post-stop arrival is.
+            # Existing links are untouched — this is admission, not shutdown.
+            _close_quietly(sock)
+            return True
+        if len(self.links) >= self.settings.max_links:
+            _close_quietly(sock)
+            return True
+        # THE PRE-AUTH BOUND, checked HERE because this is the last moment
+        # before the thread exists. ``max_links`` above counts LINKS, and a
+        # connection that has authenticated nothing has none, so a silent
+        # connection used to buy a thread and a descriptor for the whole
+        # handshake budget (see ``DEFAULT_MAX_HANDSHAKES``). Past the cap the
+        # socket is closed with no reply, exactly as a refused handshake is: an
+        # error frame here would be a probe oracle for a stranger who never
+        # authenticated.
+        #
+        # Reserve the source first so one address cannot take the entire global
+        # pool. Both carriers use the same source accounting; established links
+        # have already left the pre-auth phase and do not hold either slot.
+        source = preauth_source_key(addr)
+        refusal = self._preauth.admit(source)
+        if refusal:
+            # Close before auditing: the audit lock must not hold a dead socket open.
+            _close_quietly(sock)
+            self._note_preauth_refusal(addr, refusal)
+            return True
+        if not self._handshake_slots.acquire(blocking=False):
+            # The global cap, not this source, refused the attempt (R1-M1).
+            self._preauth.release(source, refund=True)
+            self._note_handshake_cap(addr)
+            _close_quietly(sock)
+            return True
+        with self._handshakes_lock:
+            self._handshakes_active += 1
+        try:
+            thread = threading.Thread(
+                target=self._handshake_inbound,
+                args=(sock, addr),
+                name="mesh-handshake",
+                daemon=True,
+            )
+            thread.start()
+        except BaseException:
+            # A thread that never started must not leave its slot or its
+            # active-handshake count held: either would stall a handoff that
+            # waits on reload_blocker() becoming empty. Release the source first,
+            # for the same reason as in _handshake_inbound.
+            self._preauth.release(source)
             with self._handshakes_lock:
-                self._handshakes_active += 1
-            try:
-                thread = threading.Thread(
-                    target=self._handshake_inbound,
-                    args=(sock, addr),
-                    name="mesh-handshake",
-                    daemon=True,
-                )
-                thread.start()
-            except BaseException:
-                # A thread that never started must not leave its slot or its
-                # active-handshake count held: either would stall a handoff that
-                # waits on reload_blocker() becoming empty. Per-source FIRST, for
-                # the same reason as in ``_handshake_inbound``.
-                self._preauth.release(source)
-                with self._handshakes_lock:
-                    self._handshakes_active -= 1
-                self._handshake_slots.release()
-                _close_quietly(sock)
-                raise
+                self._handshakes_active -= 1
+            self._handshake_slots.release()
+            _close_quietly(sock)
+            raise
+        return True
 
     def _note_handshake_cap(self, addr: Any) -> None:
         """Name a pre-auth cap drop in the LOCAL audit record, once per window.
@@ -7844,23 +8615,25 @@ class RelayServer:
             # The per-source unit is released on the same bracket as the global
             # slot, so it ends when the PRE-AUTH phase ends: an admitted link
             # lives on in its own threads and is no longer charged to its source.
-            # Re-derived from ``addr`` (a pure function, so the same key the accept
-            # loop charged) rather than passed in, keeping this method's
-            # ``(sock, addr)`` signature that test doubles wrap.
+            # Re-derived from ``addr`` (a pure function, so the same key admission
+            # charged) rather than passed in, keeping this method's ``(sock, addr)``
+            # signature that test doubles wrap.
             #
             # ORDER MATTERS: per-source BEFORE the global permit (PR #4290
             # S60334-1). Released the other way round, the accept loop can win the
             # freed permit for a new connection while this source's reservation is
             # still counted, so reservations held could briefly exceed permits held
             # and a source at its cap be refused for a slot it no longer occupies.
-            # Releasing it first keeps "reservations <= permits held" at every
-            # instant, on this path and the accept loop's rollback alike.
+            # This path and the thread-start rollback both release the source
+            # before making the global permit available again.
             self._preauth.release(preauth_source_key(addr))
             with self._handshakes_lock:
                 self._handshakes_active -= 1
             self._handshake_slots.release()
 
-    def _await_first_byte(self, sock: socket.socket, addr: Any, deadline: float) -> bool:
+    def _await_first_byte(
+        self, sock: socket.socket | ws.WebSocketPeerSocket, addr: Any, deadline: float
+    ) -> bool:
         """Wait for the hello's first byte inside the handshake budget; peek, not read.
 
         ``True`` means a byte is buffered and the handshake may proceed. The wait is
@@ -7882,10 +8655,14 @@ class RelayServer:
         if configured <= 0:
             # Disabled by configuration: the handshake budget alone applies.
             return True
-        timeout = min(configured, max(0.0, deadline - time.monotonic()))
+        now = time.monotonic()
         try:
-            sock.settimeout(max(timeout, 0.001))
-            first = sock.recv(1, socket.MSG_PEEK)
+            if isinstance(sock, ws.WebSocketPeerSocket):
+                first = sock.peek_first_byte(min(now + configured, deadline))
+            else:
+                timeout = min(configured, max(0.0, deadline - now))
+                sock.settimeout(max(timeout, 0.001))
+                first = sock.recv(1, socket.MSG_PEEK)
         except TimeoutError:
             _close_quietly(sock)
             self._note_preauth_refusal(addr, "first_byte_timeout", stage="first_byte")
@@ -7938,10 +8715,10 @@ class RelayServer:
         deadline = wire.deadline_in(self.settings.handshake_timeout_s)
         # THE FIRST-BYTE DEADLINE (``DEFAULT_FIRST_BYTE_TIMEOUT_S``): a connection
         # that has sent nothing within it is closed before it can hold its slot
-        # for the whole handshake budget. A PEEK, so the hello's first byte stays
-        # in the kernel buffer for ``wire.FrameReader`` to read as before. A real
-        # dialer's first byte lands within milliseconds (see the constant), so the
-        # budget it shares costs a slow-but-real peer nothing measurable.
+        # for the whole handshake budget. A peek leaves the hello in the carrier's
+        # buffer for ``wire.FrameReader`` to read unchanged. A real dialer's first
+        # byte lands within milliseconds (see the constant), so the shared budget
+        # costs a slow-but-real peer nothing measurable.
         if not self._await_first_byte(sock, addr, deadline):
             return
         mode = "member"
@@ -7959,7 +8736,7 @@ class RelayServer:
         #: accept loop.
         handshake: Handshake | None = None
         try:
-            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            ws.tune_tcp(sock)
             reader = wire.FrameReader(sock)
             # Peek at the hello only far enough to learn which network and mode it
             # claims (a policy object cannot exist before that); every field is then
@@ -8038,6 +8815,14 @@ class RelayServer:
                     handshake.credential = invite_credential_for(
                         joined, joined_secrets.secret, invite_id
                     )
+            if handshake.mode == "member":
+                # A ROTATED LISTENER CARRIES ITS HOP (G1D-1): a dialer still holding
+                # our pre-rotation row verifies this statement against that row's key
+                # before its auth, then our proof under the new key. Public data (it
+                # rides on every copy of the table), so it is safe to show pre-auth.
+                handshake.self_rotation = _own_rotation_statement(
+                    self.store_view.network(network_id), self.identity.device_id
+                )
             handshake.send_challenge(sock, policy)
             stage = "auth"
             handshake.verify_auth(reader, deadline, policy)
@@ -8063,19 +8848,41 @@ class RelayServer:
             stage = "establish"
             result = handshake.establish()
         except MeshRefusal as refusal:
-            self._audit_handshake_refusal(
-                refusal,
-                network_id,
-                peer_addr,
-                mode,
-                # ``handshake`` is created INSIDE this ``try`` (it is the first
-                # thing that can refuse), so a refusal raised by its own
-                # construction has nothing to read: the row then says so rather
-                # than this handler failing the accept loop.
-                declared_device=handshake.peer_device_id if handshake is not None else "",
-                verified=handshake.auth_verified if handshake is not None else False,
-            )
-            _close_quietly(sock)
+            # THE SOCKET IS ANSWERED AND CLOSED BEFORE THE AUDIT ROW IS WRITTEN (G9-B
+            # follow-up, the unknown-vs-known id timing oracle, #4394 QA O1). The
+            # measured gap was not in the handshake: ``handshake_refused`` is a
+            # DURABLE event (written through and fsynced), and the refusal coalescer
+            # (``_refusal_rows``) writes one only for a (code, claimed id, host, ...)
+            # tuple it has not seen in its window. Writing it before the close put
+            # that fsync — ~1.6 ms on an EBS-backed Linux dev host, ~2.5 ms in #4394's QA rig —
+            # inside the time a dialer observes, so a never-seen id read slower than
+            # a repeated one. Closing first removes every audit cost from the
+            # same-connection observation window in this handler, with no sleep, no
+            # jitter and no floor; the row, its text and its durability are unchanged,
+            # only its timing relative to the FIN. The notice (a proven tombstone's
+            # only reply) still goes out before the close, decided as before.
+            try:
+                if handshake is not None and handshake.removal_proven:
+                    self._send_removal_notice(sock, handshake, network_id)
+            except Exception as exc:  # noqa: BLE001 — a notice is only best-effort
+                logger.warning(
+                    "relay: removal notice failed network=%s exception=%s",
+                    network_id[:80],
+                    type(exc).__name__[:64],
+                )
+            finally:
+                # Exceptions raised inside this handler bypass its sibling excepts.
+                # A failed courtesy notice must not skip socket cleanup or telemetry.
+                _close_quietly(sock)
+                self._audit_handshake_refusal(
+                    refusal,
+                    network_id,
+                    peer_addr,
+                    mode,
+                    # Construction itself may refuse before ``handshake`` exists.
+                    declared_device=handshake.peer_device_id if handshake is not None else "",
+                    verified=handshake.auth_verified if handshake is not None else False,
+                )
             return
         except (wire.LinkCryptoError, ConnectionError, OSError, TimeoutError) as exc:
             # A CONNECTION THAT DIED BETWEEN ITS HELLO AND ITS WELCOME LEAVES A ROW
@@ -8222,6 +9029,12 @@ class RelayServer:
             "bad_mac": "auth_failed",
             "protocol_mismatch": "protocol_mismatch",
             "invite_device_mismatch": "wrong_device",
+            # The dialer's refusals of a listener (``Handshake.verify_welcome``): no
+            # proof reads as an old build; answering as the wrong device is the
+            # wrong-device family the join path already had.
+            "listener_unproven": "protocol_mismatch",
+            "peer_identity_mismatch": "wrong_device",
+            "invite_wrong_inviter": "wrong_device",
             "invite_invalid": "policy",
             "self_link": "policy",
         }.get(refusal.code, "policy")
@@ -8337,6 +9150,16 @@ class RelayServer:
         answer every other refusal on this transport gives — an open port that
         explains itself is an oracle — and the record of why is this device's own.
         """
+        # NO UNVERIFIED LINK ENTERS THE TABLE (mesh trust audit G1-G4). Checked before
+        # the lock and the duplicate fence: a link whose peer never proved its
+        # identity must not displace a real one, reach ``redial.connected``, run the
+        # link-up hooks, or become visible to any consumer (the member pull, epoch
+        # broadcast, forwards, credential lending). One structural gate here instead
+        # of one per consumer. The handshake normally refuses first; this is the
+        # gate a new dial path cannot forget.
+        if not getattr(link, "peer_verified", False):
+            _close_quietly(link.sock)
+            return "unverified_link"
         displaced: PeerLink | None = None
         with self._links_lock:
             refusal = self._refusal_reason(link.network_id)
@@ -8393,6 +9216,23 @@ class RelayServer:
         if refusal:
             _close_quietly(link.sock)
         else:
+            if outbound or "listener-proof-v1" in getattr(link, "capabilities", ()):
+                # The peer has now proved itself AS A LISTENER (outbound: we verified
+                # its welcome proof), or is a build whose listener always signs its
+                # welcome (inbound, the cap inside the MAC-covered transcript this
+                # side just verified). Either way the sticky "cannot prove its
+                # identity" fact is no longer true; clearing it on the inbound case is
+                # what lets the warning go once the member updates and dials in first
+                # (review m1, UX U1, S-3, Q-1). An inbound link from an OLD member
+                # carries no cap and says nothing about its listener half (T22).
+                unproven = getattr(self, "_unproven_listeners", None)
+                if unproven is not None:
+                    unproven.pop(link.device_id, None)
+            if outbound:
+                # A verified link at this address: it reaches the member after all.
+                suspects = getattr(self, "_suspect_endpoints", {}).get(link.device_id)
+                if suspects is not None:
+                    suspects.discard(str(getattr(link, "peer_addr", "") or ""))
             if displaced is not None:
                 # Outside the lock: ``close`` waits on the writer's flush and then
                 # runs ``link_closed``, which finds the new link and so records no
@@ -8453,6 +9293,9 @@ class RelayServer:
             codec=handshake.codec(),
             settings=self.settings,
             reader=reader,
+            # The listener verified the dialer's auth MAC (``verify_auth``): its id is
+            # PROVEN, and that fact is what a mesh origin stamp may later vouch for.
+            peer_verified=result.peer_verified,
         )
         link.peer_addr = peer_addr
         # A REFUSAL HERE IS A HINT, NOT THE DECISION (see :meth:`_refusal_reason`): it
@@ -8518,7 +9361,10 @@ class RelayServer:
         # and re-read inside the record's lock, which is what makes that tolerance
         # safe to hand them rather than this method's own copy of the record.
         self._note_peer_endpoints(
-            result.network_id, result.peer_device_id, handshake.peer_endpoints
+            result.network_id,
+            result.peer_device_id,
+            handshake.peer_endpoints,
+            verified=bool(getattr(result, "peer_verified", False)),
         )
         self._note_observed_endpoint(
             result.network_id, result.peer_device_id, peer_addr, handshake.peer_endpoints
@@ -8676,7 +9522,28 @@ class RelayServer:
             )
         )
 
+    def audit_host_resume(self, *, gap_s: float, clock_offset: float) -> None:
+        """One gap-only row per host discontinuity, not one per sleeping link."""
+        with self._links_lock:
+            previous: float | None = getattr(self, "_resume_clock_offset", None)
+            if previous is not None and abs(clock_offset - previous) <= self.settings.keepalive_s:
+                return
+            self._resume_clock_offset = clock_offset
+            self.audit.record(
+                AuditEvent(
+                    event="host_resumed",
+                    actor=self.identity.device_id,
+                    detail={"gap_s": round(gap_s, 3)},
+                )
+            )
+
     def audit_idle(self, link: PeerLink) -> None:
+        # Both deadline owners can notice one dead link at once. Claim the audit
+        # fact before either closes it, rather than recording two incidents.
+        with self._links_lock:
+            if getattr(link, "_idle_audited", False):
+                return
+            link._idle_audited = True
         self.audit.record(
             AuditEvent(
                 event="link_idle",
@@ -8861,11 +9728,11 @@ class RelayServer:
         # pair before this was fixed, and caught by the e2e test rather than by
         # review).
         if result is None:
-            reply: dict[str, Any] = {"op": "ack", "req": req, "detail": ""}
+            reply = wire.peer_ack(req, "")
         elif result.get("op") in ("ack", "error"):
             reply = result
         else:
-            reply = {"op": "ack", "req": req, "detail": result}
+            reply = wire.peer_ack(req, result)
         # EVERY REPLY LEAVES THROUGH ONE WRAP (agent review round 1, R1-2), the empty
         # ack above included. A reply carrying SECRET material — the broker's `copy`
         # value, the epoch-rotation answers, the reconcile catch-up — is an ack with
@@ -9427,7 +10294,25 @@ class RelayServer:
         second must not become a scan storm. The rows carry no transcript content:
         an id, a name, a cwd, a model label and liveness, which is what a listing
         needs and nothing more.
+
+        ``session_id`` (``wire.REMOTE_CATALOG_SESSION_ID_V1``) narrows the answer
+        to that one session's row; see ``_one_session_catalog``.
+
+        WITHOUT ``session_id``, A FRAME WITH NONE OF ``limit``/``cursor``/``query`` IS
+        ANSWERED EXACTLY AS BEFORE: the sidebar and desktop pollers adopt this answer as membership
+        every second, and they rely on its shape and on the stored half's
+        ``CATALOG_SCAN_LIMIT`` cap (one bounded hydrate per poll). Only a frame
+        that names one of them takes the paged read (``_catalog_page``), which a
+        viewer sends only to an owner advertising ``REMOTE_CATALOG_PAGE_V1``.
         """
+        if "session_id" in frame:
+            # BEFORE any other branch, and its own field: a paged listing
+            # (``limit``/``cursor``/``query``, PR #4592) is a different question,
+            # and folding the id into that vocabulary would make either merge
+            # order change what an existing pager receives.
+            return self._one_session_catalog(link, frame.get("session_id"))
+        if any(key in frame for key in _CATALOG_PAGE_FIELDS):
+            return self._catalog_page(link, frame)
         return {
             "complete": True,
             "device": {
@@ -9438,7 +10323,168 @@ class RelayServer:
             "sessions": self._rows_for_viewer(link),
         }
 
-    def _rows_for_viewer(self, link: PeerLink) -> list[dict[str, Any]]:
+    def _one_session_catalog(self, link: PeerLink, raw_session_id: Any) -> dict[str, Any]:
+        """``net_catalog`` for ONE session: its row or none, same answer shape.
+
+        WHY: a viewer's ``peer_session_facts`` (``_ctl_peer_facts``) asks about
+        one session before every remote pilot bind, and answering it from the
+        full listing made the question cost the whole mesh — 232 rows took
+        11.56 s of the 12 s listing budget (2026-11-25), and one overrun made a
+        LIVE session read as unowned. The owner's own scan is cheap (233 rows in
+        0.47 s cold, 0.03 s warm, measured on the owner), so the rows are still
+        built by ``_rows_for_viewer`` — the SAME builder and the same per-viewer
+        attention stamping — and filtered: the one row is byte-identical to its
+        row in the full listing, so a viewer cannot tell which question it asked
+        from the row alone.
+
+        CONSTRAINT: a stored row beyond ``load_catalog``'s recency bound
+        (``CATALOG_SCAN_LIMIT``) is absent from the full listing and so absent
+        here too — the same reach ``_row_for`` has always had. Live rows are
+        never bounded, so a running session is always answerable.
+
+        THE AUTHORISER ANSWERS FIRST. A frame carrying ``session_id`` is
+        scope-checked like every session op (``authorizer`` ``_session_scope``):
+        an id this device does not own is refused ``not_authorised`` — and
+        audited as ``authorisation_refused`` — before this handler runs, which
+        the viewer's ``_peer_catalog_rows_for`` reads as no rows, i.e. the same
+        ``owned: False`` the full listing gave (traced on two real relays,
+        2026-11-25). So this handler only ever sees owned ids; the validation
+        below is defence in depth: an opaque storage component (no path syntax,
+        bounded length), else ``bad_frame`` like any malformed peer frame.
+        ``session_id`` is echoed so a reply can never be mistaken for an
+        unfiltered listing.
+        """
+        try:
+            session_id = store.safe_component(raw_session_id)
+        except MeshRefusal as exc:
+            raise MeshRefusal(
+                "bad_frame", "net_catalog session_id must be one bounded session id"
+            ) from exc
+        return {
+            "complete": True,
+            "device": {
+                "device_id": self.identity.device_id,
+                "name": self._own_label(),
+            },
+            "generated_at": time.time(),
+            "session_id": session_id,
+            "sessions": [
+                row for row in self._rows_for_viewer(link) if row.get("session_id") == session_id
+            ],
+        }
+
+    def _catalog_page(self, link: PeerLink, frame: dict[str, Any]) -> dict[str, Any]:
+        """One page (or one search) of the viewer's rows, plus where the next starts.
+
+        WHY IT EXISTS: the unpaged answer stops at ~``CATALOG_SCAN_LIMIT`` stored
+        rows (a node with 417 session dirs listed 223: its live rows plus 200
+        stored), and a viewer had no way to reach the rest. So this read builds the
+        viewer's list WITHOUT that cap and hands it out ``limit`` rows at a time.
+
+        THE ROWS ARE THE UNPAGED ANSWER'S ROWS, NOTHING MORE (read-role
+        invariant): every row comes from ``local_session_rows`` and is stamped by
+        ``_rows_for_viewer``'s own stamp, so a paged or searched row has exactly
+        the keys and viewer-specific fields the unpaged row has. A ``query`` is
+        the local search (``session_search.search_store``, the matcher
+        ``sessions list query=`` uses) run against THIS device's store; only the
+        matched ids are used, to select and order rows the viewer already gets —
+        no snippet, digest or body-match flag leaves this device.
+
+        Inputs are bounded here, on the owner, because the frame comes off the
+        wire: a malformed one is refused with a sentence, never a crash.
+        """
+        limit = frame.get("limit", CATALOG_PAGE_DEFAULT_LIMIT)
+        if (
+            isinstance(limit, bool)
+            or not isinstance(limit, int)
+            or not 1 <= limit <= CATALOG_PAGE_MAX_LIMIT
+        ):
+            raise MeshRefusal(
+                "bad_frame", f"limit must be a whole number from 1 to {CATALOG_PAGE_MAX_LIMIT}"
+            )
+        cursor = frame.get("cursor")
+        if cursor is not None and (
+            not isinstance(cursor, str) or len(cursor) > CATALOG_PAGE_MAX_TOKEN
+        ):
+            raise MeshRefusal("bad_cursor", "that cursor is not one this listing minted")
+        query = frame.get("query")
+        if query is not None and (
+            not isinstance(query, str) or len(query) > CATALOG_PAGE_MAX_TOKEN
+        ):
+            raise MeshRefusal(
+                "bad_frame", f"query must be text of at most {CATALOG_PAGE_MAX_TOKEN} characters"
+            )
+        rows = self.local_session_rows(uncapped=True)
+        search: str | None = None
+        if query is not None and query.strip():
+            from local_operator.session.session_search import search_rows, search_store
+
+            # THE CONTENT SEARCH NEEDS THE CAPABILITY THAT READS CONTENT (agent
+            # review round 1, R1 on #4592). ``net_catalog`` needs only ``list``,
+            # but ``search_store`` also matches transcript digests, so a
+            # list-only member could test what a body contains, one prefix at a
+            # time, from which rows come back. Without ``view`` (what
+            # ``net_session_peek`` requires, ``types.OP_CAPABILITY``) the same
+            # matcher runs over what the row already shows: its name and id.
+            content = _link_may_search_content(link)
+            search = "content" if content else "names"
+            try:
+                if content:
+                    matches = search_store(self.root, query)
+                else:
+                    from local_operator.resume import SessionRow
+
+                    matches = search_rows(
+                        [
+                            SessionRow(
+                                str(row.get("session_id") or ""),
+                                0.0,
+                                str(row.get("conversation_name") or ""),
+                            )
+                            for row in rows
+                        ],
+                        query,
+                    )
+            except Exception:  # noqa: BLE001 — a listing is not an error path
+                matches = []
+            by_id = {str(row.get("session_id") or ""): row for row in rows}
+            ordered: list[dict[str, Any]] = []
+            for match in matches:
+                row = by_id.pop(str(match.row.id), None)
+                if row is not None:
+                    ordered.append(row)
+            rows = ordered
+        start = 0
+        if cursor:
+            start = _catalog_cursor_start(cursor, rows)
+        page = rows[start : start + limit]
+        end = start + len(page)
+        next_cursor = (
+            _catalog_cursor_encode(end, str(page[-1].get("session_id") or ""))
+            if page and end < len(rows)
+            else None
+        )
+        return {
+            "complete": True,
+            "device": {
+                "device_id": self.identity.device_id,
+                "name": self._own_label(),
+            },
+            "generated_at": time.time(),
+            # Stamped AFTER slicing: the stamp decides per row, so a page's rows
+            # get exactly the fields they would have in the whole list, and a
+            # page costs one stamp pass over ``limit`` rows rather than all.
+            "sessions": self._rows_for_viewer(link, rows=page),
+            "next_cursor": next_cursor,
+            "total": len(rows),
+            # Which search ran (``None`` for a plain page): peer-block metadata,
+            # not a row field, so the asker can say a search was names-only.
+            "search": search,
+        }
+
+    def _rows_for_viewer(
+        self, link: PeerLink, *, rows: list[dict[str, Any]] | None = None
+    ) -> list[dict[str, Any]]:
         """The catalogue rows as THIS link's viewer may see them.
 
         ``local_session_rows`` stays viewer-blind (the federated listing, the
@@ -9449,8 +10495,12 @@ class RelayServer:
         older viewer gets the exact rows it always did), and the per-row origin
         match on ``link.device_id`` happens inside the stamp — so one member can
         never read another member's completions by asking.
+
+        ``rows`` is a page ``_catalog_page`` already cut from
+        ``local_session_rows``; omitted, the whole capped list is read.
         """
-        rows = self.local_session_rows()
+        if rows is None:
+            rows = self.local_session_rows()
         if wire.REMOTE_ATTENTION_V1 in link.capabilities:
             from local_operator.network.operator_binding import is_operator_link
             from local_operator.notifications.remote_attention import (
@@ -9470,8 +10520,35 @@ class RelayServer:
             )
         return rows
 
-    def local_session_rows(self) -> list[dict[str, Any]]:
+    def _queued_ask_pending(self, session_id: str) -> bool:
+        """Check a live record's QUEUED claim against the owner's durable fold.
+
+        A heartbeat can outlive the ask deadline (or a settle written before the
+        runtime republishes). Only a complete owner journal that folds to known,
+        settled asks clears the claim in this read. Never use viewer-filtered notices:
+        some viewers get no notices even while the queue is genuinely open.
+        """
+        from local_operator.asks import store as ask_store
+
+        try:
+            events = ask_store.read_complete_events(ask_store.session_dir(self.root, session_id))
+            if events is None:
+                return True
+            records = ask_store.fold(events, ask_store.now_ms(), session_id=session_id)
+            return not records or any(
+                ask_store.is_outstanding(row.get("status")) for row in records
+            )
+        except Exception:  # noqa: BLE001 — an unknown read cannot disprove the live claim
+            logger.debug("catalogue: queued ask state unreadable for %s", session_id, exc_info=True)
+            return True
+
+    def local_session_rows(self, *, uncapped: bool = False) -> list[dict[str, Any]]:
         """This device's rows: every LIVE session, then every stored one.
+
+        The stored half is capped at the catalogue's own per-poll bound
+        (``CATALOG_SCAN_LIMIT``) for every existing caller; ``uncapped=True`` is
+        the paged read's whole store (``_catalog_page``).
+
 
         A COLD SESSION IS STILL A ROW, and that is not a listing convenience: a
         session that is idle on a peer must still list as remote (mobility §1.2 —
@@ -9500,6 +10577,11 @@ class RelayServer:
                 continue
             seen.add(record.session_id)
             stamp = read_stamp(self.root, record.session_id)
+            pending = record.pending if state == "live" else None
+            pending_queued = pending == "ask" and record.pending_queued
+            if pending_queued and not self._queued_ask_pending(record.session_id):
+                pending = None
+                pending_queued = False
             rows.append(
                 {
                     "session_id": record.session_id,
@@ -9511,14 +10593,10 @@ class RelayServer:
                     "subagents_running": record.subagents_running,
                     "subagents_queued": record.subagents_queued,
                     "busy": record.busy,
-                    "pending": record.pending if state == "live" else None,
+                    "pending": pending,
                     # Only when TRUE: an older viewer ignores the key, and its
                     # absence means "a gate" (every older owner's meaning).
-                    **(
-                        {"pending_queued": True}
-                        if state == "live" and record.pending and record.pending_queued
-                        else {}
-                    ),
+                    **({"pending_queued": True} if pending_queued else {}),
                     "detached": record.detached,
                     # THE RECORD'S EPOCH, NOT ITS ``started`` BOOL (operator
                     # report). ``record.started`` is "has run at
@@ -9547,7 +10625,7 @@ class RelayServer:
                     # catalogue order) runs on, never a minted epoch.
                     "last_user_at": (
                         last_user_at(self.root / "sessions" / record.session_id)
-                        if record.busy or state == "wedged" or record.pending
+                        if record.busy or state == "wedged" or pending
                         else None
                     ),
                     "pid": record.pid,
@@ -9574,7 +10652,7 @@ class RelayServer:
                     **self._row_avatar(record.session_id),
                 }
             )
-        for row in self._stored_rows():
+        for row in self._stored_rows(uncapped=uncapped):
             session_id = str(row.get("session_id") or "")
             if session_id in seen:
                 continue
@@ -9713,6 +10791,9 @@ class RelayServer:
                     "archived": None,
                     "binding": self._row_binding(entry.name),
                     **self._row_avatar(entry.name),
+                    # A mesh-created session is the commonest cold boot (the
+                    # first ``--send`` engages it), so this half asks too.
+                    **self._boot_row_state(entry.name),
                 }
             )
         return rows
@@ -9745,7 +10826,7 @@ class RelayServer:
 
         return stored_session_title(self.root / "sessions" / session_id)
 
-    def _stored_rows(self) -> list[dict[str, Any]]:
+    def _stored_rows(self, *, uncapped: bool = False) -> list[dict[str, Any]]:
         """Sessions with a directory and no live record — the idle half.
 
         Read through `session.catalog.load_catalog`, the same ranking the sidebar
@@ -9758,12 +10839,14 @@ class RelayServer:
         answer, and a device whose `sessions/` is unreadable is a device whose
         live sessions a viewer can still reach.
         """
-        from local_operator.session.catalog import load_catalog
+        from local_operator.session.catalog import CATALOG_SCAN_LIMIT, load_catalog
         from local_operator.session.placement import local_placement, read_stamp
 
         rows: list[dict[str, Any]] = []
         try:
-            entries = load_catalog(self.root)
+            # ``sys.maxsize`` for "uncapped": ``load_catalog`` slices its ranking
+            # with the limit, so this hydrates every stored row, in rank order.
+            entries = load_catalog(self.root, sys.maxsize if uncapped else CATALOG_SCAN_LIMIT)
         except Exception:  # noqa: BLE001 — a listing is not an error path
             return rows
         for entry in entries:
@@ -9823,9 +10906,75 @@ class RelayServer:
                     "archived": None,
                     "binding": self._row_binding(session_id),
                     **self._row_avatar(session_id),
+                    # Additive, and only while a runtime is being built.
+                    **self._boot_row_state(session_id),
                 }
             )
         return rows
+
+    def _boot_row_state(self, session_id: str) -> dict[str, Any]:
+        """``boot_state``/``boot_age_s`` for a cold row whose runtime is being built, else ``{}``.
+
+        WHY (PR #4572 QA Q6). After ``lop network sessions --send`` reported
+        "<session> is still starting on <peer>; message NOT queued", the sender's
+        listing showed that session ``stored``, pid 0, "not running" — identical
+        to one stopped on purpose — so the sender could not tell "an engage was
+        accepted and a runtime is booting" from "stopped" or "wedged".
+
+        THE SIGNAL ALREADY EXISTS, so no heartbeat is added: a process holding
+        the session's transcript lease (``.execution-lease``), alive AND
+        identity-verified by its birth token, with no run record published yet.
+        That is exactly what ``launch.engage_runtime``'s loop reads as "someone is
+        constructing a runtime but has not published yet", through the same probe
+        (``launch._lease_holder``), so the listing and the engage cannot disagree
+        about whether a boot is under way. A recycled pid fails the identity test
+        and the row carries no boot claim.
+
+        THE AGE COMES FROM ``launch.lease_claimed_at`` (the claim's acquisition
+        time; why that is the claim file's mtime is documented there). The relay
+        asks launch rather than statting the claim itself because it may not
+        import ``session_lease`` beyond ``lease_holder``
+        (``test_the_relay_never_becomes_a_session_owner``).
+
+        THE BUDGET IS THE SENDER'S (``types.REMOTE_COLD_BOOT_BUDGET_S``, read at
+        call time so a test can move it): past it the claim is ``not_responding``,
+        the same moment the sender stopped waiting for it.
+
+        ADDITIVE KEYS, ``state`` STAYS ``stored`` — and that is the mixed-version
+        contract, not timidity. A viewer on an older build that met an unknown
+        ``state`` would send it to ``live_state_from_flags`` (``peer_rows.
+        _live_state``), which reads this row's ``busy=False, detached=True`` as
+        ``idle`` — a resident runtime — in every older sidebar and sessions tool.
+        Keeping the token means every existing branch on it (``published``,
+        ``types.row_needs_claim``, the sidebar's Running filing, the stored-last
+        dedupe sort) keeps treating a booting session as COLD by construction:
+        there is still nothing to dial and no gate to answer. Only readers that
+        know ``boot_state`` say more (``resume.session_row_state_words``).
+        ``boot_age_s`` is its own key rather than the row's ``age_s``, which
+        readers treat as peer staleness and read 0 as unknown.
+
+        Only called for rows the LIVE half did not list, i.e. no live/wedged
+        record: a published runtime holds its lease for its whole life and keeps
+        its registry state. Best effort: any probe failure is no claim (``{}``).
+        A lease held briefly by a non-runtime writer (the browser-resource
+        cleanup) can read ``starting`` for that instant.
+        """
+        from local_operator.network import types as net_types
+        from local_operator.session.runtime.launch import lease_claimed_at
+
+        try:
+            claimed = lease_claimed_at(self.root, session_id)
+        except Exception:  # noqa: BLE001 — a listing is not an error path
+            return {}
+        if claimed is None:
+            return {}
+        age = max(0.0, time.time() - claimed)
+        state = (
+            net_types.ROW_STATE_STARTING
+            if age < net_types.REMOTE_COLD_BOOT_BUDGET_S
+            else net_types.ROW_STATE_NOT_RESPONDING
+        )
+        return {"boot_state": state, "boot_age_s": round(age, 3)}
 
     def _op_member_list(self, link: PeerLink, frame: dict[str, Any]) -> dict[str, Any] | None:
         record = self.store_view.network(link.network_id)
@@ -10282,17 +11431,21 @@ class RelayServer:
         except Exception:  # noqa: BLE001 — a trust change must never fail on this
             logger.debug("mesh relay: dropping renewed logins failed", exc_info=True)
 
-    def _op_identity_rotate(self, link: PeerLink, frame: dict[str, Any]) -> dict[str, Any]:
-        record = self.store_view.network(link.network_id)
-        if record is None:
-            raise MeshRefusal("not_a_member", "this device is not in that network")
-        statement = frame.get("statement")
-        if not isinstance(statement, dict):
-            raise MeshRefusal("bad_rotation_statement", "no rotation statement was carried")
+    def _apply_rotation_statement(
+        self, network_id: str, statement: dict[str, Any]
+    ) -> DeviceRotationOutcome:
+        """Apply one verified-on-arrival rotation statement and audit it if it moved a row.
+
+        ONE implementation for the two routes a hop arrives by: the queued
+        ``net_identity_rotate`` frame (``_op_identity_rotate``) and a dial answered by
+        the rotated device itself (``dial``, mesh-listener-auth G1D-1). Both must
+        verify ``sig_old`` against the stored row and write the same row, or the
+        two routes would disagree about one member. Raises ``MeshRefusal``.
+        """
         # The member row is rewritten in place: read and write inside the lock, so
         # a membership pull that admitted somebody in the same second is not
         # reverted by this one-row edit.
-        with store.mutate(link.network_id, self.root) as record:
+        with store.mutate(network_id, self.root) as record:
             rotation = apply_device_rotation(record, statement, root=self.root)
         # THE AUDIT LINE IS CONDITIONAL ON WHAT WAS APPLIED, not on the frame having
         # arrived. A duplicate delivery (the table overtook the queue) rewrites nothing
@@ -10319,6 +11472,16 @@ class RelayServer:
                     },
                 )
             )
+        return rotation
+
+    def _op_identity_rotate(self, link: PeerLink, frame: dict[str, Any]) -> dict[str, Any]:
+        record = self.store_view.network(link.network_id)
+        if record is None:
+            raise MeshRefusal("not_a_member", "this device is not in that network")
+        statement = frame.get("statement")
+        if not isinstance(statement, dict):
+            raise MeshRefusal("bad_rotation_statement", "no rotation statement was carried")
+        rotation = self._apply_rotation_statement(link.network_id, statement)
         return {
             "op": "ack",
             "req": frame.get("req"),
@@ -10346,13 +11509,28 @@ class RelayServer:
     # ordering rule against stream pushes on the same link.
 
     def _peer_block(self, link: PeerLink) -> dict[str, Any]:
-        """The dialing peer's identity, for a refusal that has to name it (§4.4)."""
+        """The dialing peer's identity, for a refusal that has to name it (§4.4).
+
+        Also the identity BLOCK of the relay→runtime proof (mesh-origin-stamp G6):
+        ``network_id``, ``link_id`` and ``peer_verified`` are LINK facts this relay
+        holds, and ``dial.dial_owner`` MACs this block (``origin.canonical_block``)
+        under ``K_relay``, so the runtime can stamp a remote row with the device it
+        came from and believe it only when the proof checks. ``peer_verified`` is
+        the per-link handshake fact, never a constant: a relay that has not proved
+        its peer can only produce an unverified stamp.
+        """
         name = ""
         record = self.store_view.network(link.network_id)
         if record is not None:
             member = record.member(link.device_id)
             name = member.name if member is not None else ""
-        return {"device_id": link.device_id, "name": name}
+        return {
+            "device_id": link.device_id,
+            "name": name,
+            "network_id": str(link.network_id or ""),
+            "link_id": str(link.link_id or ""),
+            "peer_verified": bool(getattr(link, "peer_verified", False)),
+        }
 
     def _session_record(self, session_id: str) -> Any:
         """The live discovery record for one of THIS device's sessions, or None.
@@ -10612,6 +11790,18 @@ class RelayServer:
         if stale:
             raise MeshRefusal("definition_stale", stale)
 
+        from local_operator.skills.manifest import (
+            SkillTransferStatus,
+            parse_skill_manifest,
+            skill_transfer_receipt,
+        )
+
+        skill_manifest = parse_skill_manifest(frame.get("skill_manifest"))
+        if "skill_manifest" in frame and skill_manifest is None:
+            raise MeshRefusal(
+                "protocol_error", "the create frame carried an invalid skill manifest"
+            )
+
         wanted_model = _model_choice(frame.get("model"))
         credential_refusal = _model_credential_refusal(
             self.root, frame.get("model"), identity.birth
@@ -10753,20 +11943,43 @@ class RelayServer:
         # field. It is written BEFORE the engage below, because that is the runtime
         # whose construction reads it.
         #
-        # ONLY A NAMED, ATTACHABLE IDENTITY WRITES ONE. An unnamed create writes no
-        # file at all, which is what keeps today's create byte-for-byte identical; and
-        # an agent row that is not attachable (a legacy conversational row: see
+        # Only an attachable identity or an explicit skill pin writes one. An
+        # agent row that is not attachable (a legacy conversational row: see
         # ``definitions.resolve_create_identity``) is NOT written, because a name the
         # runtime cannot resolve would be reported as a failed restore. That half is
         # reported in the reply instead — silence about it is the one thing the
         # requirement rules out.
         attachment_agent = identity.agent_name if identity.instructions_attachable else ""
+        # Only a fresh create without an offer opts into local routing. A failed
+        # readback cannot tell us whether an offered pin actually landed.
+        skill_status: SkillTransferStatus = (
+            "local_routing" if skill_manifest is None else "unconfirmed"
+        )
         if attachment_agent or identity.team_name:
-            from local_operator.resume import write_session_attachment
+            from local_operator.resume import bind_session_attachment
 
-            write_session_attachment(
-                session_dir, team=identity.team_name, agent=attachment_agent, goal=""
+            if not bind_session_attachment(
+                session_dir, team=identity.team_name, agent=attachment_agent, root=self.root
+            ):
+                raise MeshRefusal(
+                    "session_create_failed", "the selected session attachment could not be saved"
+                )
+        if skill_manifest is not None:
+            from local_operator.resume import (
+                read_session_attachment,
+                record_session_skill_manifest,
             )
+
+            # AFTER the identity bind, never folded into it: ``bind_session_attachment``
+            # is main's fail-closed, root-aware CREATE contract (team authorization,
+            # readback of agent/team), and this pin rides on top of whatever it
+            # stored. The writer preserves the bound team/agent/goal.
+            record_session_skill_manifest(session_dir, skill_manifest, pinned=True)
+            # The general attachment writer is best effort. Do not attest to a
+            # pin just because it was offered in the frame: confirm it on disk.
+            stored = read_session_attachment(session_dir)
+            if stored and stored.skill_manifest_pinned and stored.skill_manifest == skill_manifest:
+                skill_status = "pinned"
         if name:
             # THROUGH ``resume.write_session_title``, never a hand-rolled
             # ``title.json`` of our own. This write used to build the payload
@@ -10824,6 +12037,7 @@ class RelayServer:
         # from its own registries — a claim about a store that does not hold this
         # session (the desktop route already makes that argument for its local half).
         identity_blocks: dict[str, Any] = {
+            "skill_selection": skill_transfer_receipt(skill_status),
             "agent": (
                 {
                     "name": identity.agent_name,
@@ -10935,7 +12149,7 @@ class RelayServer:
         prompt_detail = ""
         waited: dict[str, float] = {}
         if prompt:
-            outcome = self._prompt_on(session_id, prompt, frame.get("images"), due=due)
+            outcome = self._prompt_on(session_id, prompt, frame.get("images"), due=due, link=link)
             admitted = bool(outcome["admitted"])
             prompt_state = str(outcome["state"])
             prompt_detail = str(outcome["detail"])
@@ -11843,14 +13057,14 @@ class RelayServer:
         THE REFRESH IS SCHEDULED ON THE PAGE LOOP because ``start_refresh`` is
         loop-resident by construction (it creates a task on the RUNNING loop),
         and this handler runs on the LINK'S READER thread. SINGLE-FLIGHT MEANS
-        PER LOOP HERE: ``transcript_index`` joins an in-flight task only when it
-        was recorded for the same loop — a request from another loop starts a
-        FRESH task and replaces the map's entry. Every stored-page read in this
-        process shares the one page loop, so concurrent frame reads join one
-        scan; a refresh already running on ANOTHER loop (the desktop bridge's,
-        another process) is duplicated, not joined — safe (the same journal, an
-        idempotent cache write), and exactly why this side schedules its own
-        rather than assuming anyone else's scan is in flight. The submit is
+        ACROSS LOOPS AND PROCESSES. Every stored-page read shares the one page
+        loop; a refresh this relay already runs on another of its loops (the
+        source-availability join) is joined through a proxy task
+        (``start_refresh``'s cross-loop join). The desktop bridge's refresh of
+        the same journal runs in ANOTHER PROCESS (``lop serve``), which no task
+        can join: there ``refresh_index``'s per-session build lock makes the
+        later builder wait for the first one's publication and take its
+        exact-signature hit, so the two opens cost one scan. The submit is
         taken under ``_page_loop_lock`` for the same reason
         ``_stored_page_read``'s is: a ``stop`` landing between choosing the loop
         and submitting must hand this read either the live loop or a fresh one,
@@ -11889,14 +13103,14 @@ class RelayServer:
     async def _schedule_frame_index_refresh(self, session_id: str) -> None:
         """Create the index refresh task, on the page loop.
 
-        THE LOOP IS THE JOIN CONDITION, not just the executor: ``start_refresh``
-        joins a task only for the loop it was recorded under, and every
-        stored-page read here shares this one — so concurrent frame reads join
-        ONE scan. (A refresh already running on another loop is not joined; see
-        :meth:`_stored_frame_index` for the scope and why the duplicate is
-        safe.) A coroutine rather than a direct call because ``start_refresh``
-        reads ``asyncio.get_running_loop()`` — it must run where a loop is
-        running, which is the page loop and only the page loop on this side.
+        Every stored-page read here shares this loop, so concurrent frame reads
+        join ONE task; a refresh another of this process's live loops already
+        runs is joined through ``start_refresh``'s cross-loop proxy, and the
+        desktop bridge's build in ``lop serve`` (another process) through
+        ``refresh_index``'s build lock (see :meth:`_stored_frame_index`). A
+        coroutine rather than a direct call because ``start_refresh`` reads
+        ``asyncio.get_running_loop()`` — it must run where a loop is running,
+        which is the page loop and only the page loop on this side.
         """
         from local_operator.session import transcript_index as index_module
 
@@ -12075,6 +13289,76 @@ class RelayServer:
             "wakes_dormant": outcome.wakes_dormant,
             "detail": outcome.line,
         }
+
+    def _op_session_stop_idle(self, link: PeerLink, frame: dict[str, Any]) -> dict[str, Any]:
+        """End one of THIS device's sessions only if its runtime latches itself idle.
+
+        WHY A SECOND OP BESIDE ``_op_session_stop``. That op is the human's kill
+        switch: its ladder SIGTERMs, and SIGKILLs, a socket-silent target, and its
+        ``immediate`` mode pushes past a turn in flight. An agent tool that
+        promises "idle-only, no signal" cannot borrow it. This op runs exactly one
+        ladder: ``control.stop_session(graceful_only=True)``, whose only rung is the
+        runtime socket's ``stop_if_idle`` — the owner's own atomic idle latch, taken
+        inside the runtime, so a turn, subagent or ask that starts between a
+        caller's read and this stop is refused rather than cut. Every non-ack shape
+        (busy, wake, an old runtime that answers ``unknown op``, a silent socket)
+        comes back ``refused`` with no signal sent; see ``control.stop_session``.
+
+        CONSTRAINTS. Authority is the existing ``stop`` capability (``types.
+        OP_CAPABILITY``) and the session-scope rule, both enforced by the
+        authoriser before this runs; nothing here widens either. The frame may
+        carry no escalation: a ``force`` or a ``mode`` other than ``graceful`` is a
+        forged or confused request and is REFUSED, never quietly downgraded, so a
+        caller can never believe it asked for more than it got. Not running is an
+        outcome (the legacy op's shape), not an error. The answer echoes
+        ``intent: stop_if_idle`` so the requester can prove which op answered.
+        """
+        from local_operator.session.runtime import control
+
+        session_id = str(frame.get("session_id") or "")
+        mode = str(frame.get("mode") or "graceful")
+        if frame.get("force") or mode != "graceful":
+            raise MeshRefusal(
+                "stop_idle_force_refused",
+                "an idle-only stop carries no force or escalation mode, so nothing was "
+                "stopped; the owner's full stop is the operator's, on that device",
+            )
+        record = self._session_record(session_id)
+        if record is None:
+            return {
+                "intent": "stop_if_idle",
+                "rung": "none",
+                "outcome": "not_running",
+                "pid": 0,
+                "session_id": session_id,
+                "detail": f"{session_id} is not running on {self._own_label()}.",
+            }
+        outcome = asyncio.run(
+            control.stop_session(
+                record,
+                force=False,
+                graceful_only=True,
+                _root=self.root,
+                _command="mesh net_session_stop_idle",
+            )
+        )
+        answer: dict[str, Any] = {
+            "intent": "stop_if_idle",
+            "rung": outcome.method,
+            "outcome": _STOP_OUTCOME_WORD.get(outcome.method, _STOP_OUTCOME_DEFAULT),
+            "method": outcome.method,
+            "pid": outcome.pid,
+            "session_id": session_id,
+            "name": outcome.name,
+            "wakes_dormant": outcome.wakes_dormant,
+            "monitors_dormant": outcome.monitors_dormant,
+            "detail": outcome.line,
+        }
+        if outcome.reason:
+            # The owner's closed token for WHY it refused (busy / wake / old_owner /
+            # unanswered), carried unchanged so the requester can pick its copy.
+            answer["reason"] = outcome.reason
+        return answer
 
     def _op_session_lifecycle(self, link: PeerLink, frame: dict[str, Any]) -> dict[str, Any]:
         """Archive/restore/delete on a peer — REFUSED BY NAME in this build.
@@ -12484,7 +13768,13 @@ class RelayServer:
         return {"applied": True, "detail": ""}
 
     def _prompt_on(
-        self, session_id: str, text: str, images: Any, *, due: float | None = None
+        self,
+        session_id: str,
+        text: str,
+        images: Any,
+        *,
+        due: float | None = None,
+        link: "PeerLink | None" = None,
     ) -> dict[str, Any]:
         """Admit the first prompt of a freshly created session, and say what became of it.
 
@@ -12543,7 +13833,11 @@ class RelayServer:
         if due is None:
             due = time.monotonic() + create_op_deadline_s(self.settings.op_wait_s)
         try:
-            dial = self._dial_owned(session_id, capabilities=("prompt",))
+            # ``link`` (the creating member's) rides along so the first prompt of a
+            # remotely created session carries the same peer block, and therefore
+            # the same verifiable mesh origin, as every later relayed prompt; a
+            # linkless dial sends no block and can only stamp unverified (M-6).
+            dial = self._dial_owned(session_id, capabilities=("prompt",), link=link)
         except session_dial.OwnerUnreachable as exc:
             return {"admitted": False, "state": "refused", "detail": str(exc)}
         # After the dial, so connecting to the runtime is paid out of the budget
@@ -12751,6 +14045,16 @@ class RelayServer:
         if not isinstance(inner, dict):
             raise MeshRefusal("protocol_error", "a stream frame must carry the frame it forwards")
         inner_op = str(inner.get("op") or "")
+        from local_operator.network.origin import RELAY_ATTEST_OP
+
+        if inner_op == RELAY_ATTEST_OP:
+            # THE PROOF IS THE OWNER RELAY'S, NEVER A VIEWER'S (M-9). ``relay_attest``
+            # is what THIS relay sends as the first frame of its own dial, and the
+            # runtime already refuses one in any later position; dropping it here as
+            # well means a viewer cannot even put one on the owner's socket.
+            raise MeshRefusal(
+                "not_authorised", "relay_attest is sent by the owner's relay, not a viewer"
+            )
         from local_operator.network.types import INNER_OP_CAPABILITY
 
         required = INNER_OP_CAPABILITY.get(inner_op)
@@ -12981,6 +14285,18 @@ class RelayServer:
             member = record.member(device_id)
             if member is None or not member.active:
                 continue
+            # THE ROW'S CURRENT ID, NOT THE CALLER'S (security S-6). ``member()``
+            # also matches ``previous_ids``, so a caller still holding the id a
+            # proven rotation retired (a stream's recorded ``peer``, a move or an
+            # attention record) lands on the rotated row. The listener can only
+            # prove the key that row now stores, so dialling — and keying suspect
+            # marks — by the retired id would refuse the real device and mark its
+            # real address suspect, where main kept reaching it through that id.
+            current_id = member.device_id
+            if current_id != device_id:
+                live = self._link_for(current_id, network_id=record.network_id)
+                if live is not None:
+                    return live, "", attempts
             # Our own listener answers a self-addressed candidate before any real
             # peer can (the self-race, ``_reaches_own_listener``), so those are
             # dropped before the race rather than lost to it.
@@ -12988,29 +14304,46 @@ class RelayServer:
             if not candidates:
                 reason = "no_endpoint"
                 continue
-            probe = probe_candidates(candidates, deadline=deadline, connect_cap=cap)
-            attempts.extend(probe.attempts)
-            if probe.sock is None:
-                reason = probe.reason
-                continue
-            remaining = None if deadline is None else deadline - time.monotonic()
-            if remaining is not None and remaining <= 0:
-                # The address answered and the budget ran out before the
-                # handshake: "unreachable" would be a claim about the peer when
-                # the truth is a claim about our clock.
-                _close_quietly(probe.sock)
-                return None, handshake_not_attempted_reason(probe.winner), attempts
-            link, dial_reason = self.dial(
-                record.network_id,
-                host=probe.winner,
-                epoch=record.epoch,
-                timeout_s=remaining,
-                connected=probe.sock,
-                expected_device=device_id,
-            )
-            if link is not None:
-                return link, "", attempts
-            reason = dial_reason or probe.reason
+            # SUSPECT ADDRESSES GO LAST, NEVER AWAY (review M1, security S-2): an
+            # address where an unproven party answered is dialled only after the
+            # member's other addresses failed in this same attempt, so a stale or
+            # hijacked address cannot win the first-connect race forever, and a
+            # member whose only address is suspect is still dialled.
+            # ``getattr``: stand-in servers built without ``__init__`` (as the probe
+            # tests build them) have no suspects, which is the honest default.
+            suspects = getattr(self, "_suspect_endpoints", {}).get(current_id, set())
+            tiers = [
+                tier
+                for tier in (
+                    [c for c in candidates if c not in suspects],
+                    [c for c in candidates if c in suspects],
+                )
+                if tier
+            ]
+            for tier in tiers:
+                probe = probe_candidates(tier, deadline=deadline, connect_cap=cap)
+                attempts.extend(probe.attempts)
+                if probe.sock is None:
+                    reason = probe.reason
+                    continue
+                remaining = None if deadline is None else deadline - time.monotonic()
+                if remaining is not None and remaining <= 0:
+                    # The address answered and the budget ran out before the
+                    # handshake: "unreachable" would be a claim about the peer when
+                    # the truth is a claim about our clock.
+                    _close_quietly(probe.sock)
+                    return None, handshake_not_attempted_reason(probe.winner), attempts
+                link, dial_reason = self.dial(
+                    record.network_id,
+                    host=probe.winner,
+                    epoch=record.epoch,
+                    timeout_s=remaining,
+                    connected=probe.sock,
+                    expected_device=current_id,
+                )
+                if link is not None:
+                    return link, "", attempts
+                reason = dial_reason or probe.reason
         return None, reason, attempts
 
     def _open_viewer_stream(self, frame: dict[str, Any]) -> tuple[dict[str, Any], _Stream | None]:
@@ -13888,6 +15221,9 @@ class RelayServer:
                 codec=codec,
                 settings=self.settings,
                 reader=reader,
+                # The pair listener ran ``verify_auth`` and the SAS ceremony proved the joiner,
+                # so the handshake's own proved fact carries over (mesh-origin-stamp §2 r3).
+                peer_verified=result.peer_verified,
             )
             link.peer_addr = peer_addr
             # NOT A FIRST CONTACT FOR THE SLICES: see ``PeerLink.link_up_hooks``.
@@ -14115,7 +15451,7 @@ class RelayServer:
 
     def _broadcast_epoch(
         self, record: NetworkRecord, state: SecretState, *, reason: str, removed: list[str]
-    ) -> None:
+    ) -> set[str]:
         """Send ``net_epoch`` to every live link, and QUEUE it for the offline ones.
 
         The frame is built PER RECIPIENT by :func:`epoch_frame`, which withholds the
@@ -14134,6 +15470,13 @@ class RelayServer:
         for link in list(self.links.values()):
             if link.network_id != record.network_id:
                 continue
+            # NEVER A SECRET TO AN UNVERIFIED LINK (G3): ``epoch_frame`` carries the
+            # rotated secret for any active id, so a link whose peer did not prove
+            # its identity gets nothing and the real member's copy is QUEUED below.
+            # ``_admit_link`` already keeps such links out of the table; this is the
+            # backup at the one place the secret is sent.
+            if not getattr(link, "peer_verified", False):
+                continue
             if link.send(
                 epoch_frame(record, state, reason=reason, target_device_id=link.device_id)
             ):
@@ -14142,6 +15485,10 @@ class RelayServer:
             if member.device_id in delivered or member.device_id == record.self_device_id:
                 continue
             self._queue_epoch_for(member.device_id, record, state, reason=reason)
+        # The devices a live, verified link ACCEPTED the frame for. ``member rm`` reads
+        # it (G9): a removed device in this set was told over its link, and its client
+        # drops every borrowed grant on that news; one outside it never learns.
+        return delivered
 
     def _queue_epoch_for(
         self, device_id: str, record: NetworkRecord, state: SecretState, *, reason: str
@@ -14256,8 +15603,27 @@ class RelayServer:
         budget = self.settings.handshake_timeout_s if timeout_s is None else float(timeout_s)
         record = store.load(network_id, self.root)
         state = store.require_secrets(network_id, self.root)
+        if mode != "join":
+            expected_device = _current_member_id(record, expected_device)
+        # THE CARRIER IS TYPED AS THE SOCKET IT STANDS IN FOR. A ``host:port``
+        # candidate yields a ``socket.socket``; a ``ws://``/``wss://`` one yields a
+        # ``wstransport.WebSocketPeerSocket``. Everything below — ``FrameReader``,
+        # ``Handshake``, ``PeerLink`` — only uses the socket API, and the adapter
+        # implements exactly that (which is why no framing or crypto changed), so
+        # one cast on the adapter's result states the contract once instead of
+        # widening four call signatures nothing else needs widened.
         if connected is not None:
             sock = connected
+        elif ws.carries_ws_scheme(host):
+            # A WebSocket carrier dials itself: there is no ``host:port`` to hand
+            # to a TCP connect, and the upgrade is the connect. Trust is still the
+            # handshake's call below.
+            try:
+                sock = cast(socket.socket, ws.dial_ws(host, timeout=budget))
+            except ws.WebSocketEndpointError:
+                return None, "bad_endpoint"
+            except OSError as exc:
+                return None, f"connect_failed:{exc.__class__.__name__}"
         else:
             address, _, port_text = host.rpartition(":")
             try:
@@ -14265,7 +15631,10 @@ class RelayServer:
             except ValueError:
                 return None, "bad_endpoint"
             try:
-                sock = socket.create_connection((address or host, port), timeout=budget)
+                # The shared NAT64-aware seam (see ``probe_candidates``): a synthesised
+                # address only carries the bytes; the handshake below still decides
+                # whether the device on the other end is the member we meant.
+                sock = nat64.create_connection((address or host, port), timeout=budget)
             except OSError as exc:
                 return None, f"connect_failed:{exc.__class__.__name__}"
         deadline = wire.deadline_in(budget)
@@ -14274,7 +15643,7 @@ class RelayServer:
         #: refuse, so the one case with nothing to ask must not be an ``UnboundLocal``.
         handshake: Handshake | None = None
         try:
-            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            ws.tune_tcp(sock)
             handshake = Handshake.new(
                 role="dialer",
                 identity=self.identity,
@@ -14308,8 +15677,23 @@ class RelayServer:
             handshake.send_hello(sock)
             reader = wire.FrameReader(sock)
             handshake.read_challenge(reader, deadline)
+            # WHO THIS DIAL MEANT TO REACH, from this device's own record. The
+            # listener's welcome proof is verified against the STORED key of that
+            # member's ACTIVE row (never a key from the frame), and the peer must be
+            # ``expected_device`` — an empty one refuses, because a dial that cannot
+            # say whom it meant cannot tell an impostor from the member (G1). Every
+            # production caller passes it. Join (unused here: the CLI owns joins)
+            # treats ``expected_device`` as the token's inviter id.
+            expect = DialerExpectation(
+                device_id=expected_device,
+                public_key_for=None if mode == "join" else _active_key_reader(record),
+            )
+            # A challenge naming another device is refused BEFORE our auth, so an
+            # honest listener at a stale address never completes and never evicts
+            # its real link from us (see ``Handshake.refuse_unexpected_peer``).
+            handshake.refuse_unexpected_peer(expect)
             handshake.send_auth(sock, credential)
-            handshake.read_welcome(reader, deadline)
+            handshake.read_welcome(reader, deadline, expect)
             # ``read_welcome`` takes the phase off that very frame — the ONE place
             # it is decided (``Handshake.read_welcome``) — so re-reading it here
             # would be a second rule for one fact.
@@ -14322,6 +15706,21 @@ class RelayServer:
                 # connection it was told nothing about.
                 _close_quietly(sock)
                 return None, "pair_phase_requires_the_ceremony"
+            if handshake.peer_rotation:
+                # THE TARGET ROTATED WHILE THIS DEVICE WAS AWAY (G1D-1), and has now
+                # proved it: ``sig_old`` verified against our stored row before our
+                # auth left, and the welcome proof under the new key. The hop is
+                # applied BEFORE admission, through the same code the queued
+                # ``net_identity_rotate`` frame uses, so the link is admitted under a
+                # member id this device's record already knows. A refusal here
+                # (``MeshRefusal``) closes the socket below and demotes nothing.
+                # WRITTEN EVEN IF ``_admit_link`` THEN REFUSES (review m2-2): by
+                # this point the rotation is fully proven (old-key statement plus the
+                # new key's welcome proof), and the row it writes is byte-for-byte
+                # what the queued ``net_identity_rotate`` would write. A network-level
+                # refusal of the LINK (relay stopping, network refused) says nothing
+                # against the rotation, so keeping it spares the next dial the hop.
+                self._apply_rotation_statement(record.network_id, handshake.peer_rotation)
             link = PeerLink(
                 server=self,
                 sock=sock,
@@ -14329,17 +15728,37 @@ class RelayServer:
                 codec=handshake.codec(),
                 settings=self.settings,
                 reader=reader,
+                # G1: the dialer verified the listener's welcome proof against its stored
+                # key and that it is the device it meant to reach (``verify_welcome``), so
+                # the handshake's own proved fact carries over (mesh-origin-stamp §2 r3).
+                peer_verified=result.peer_verified,
             )
             link.peer_addr = host
             refusal = self._admit_link(link, outbound=True)
             if refusal:
                 return None, refusal
+            # Dial-only devices never reach the listener's audit site. Record
+            # this admitted handshake too, without altering either side's proof
+            # or refusal handling (including listener-auth verification).
+            self.audit.record(
+                AuditEvent(
+                    event="link_opened",
+                    actor=result.peer_device_id,
+                    subject=result.network_id,
+                    network_id=result.network_id,
+                    epoch=result.epoch,
+                    detail={"role": "dialer", "epoch": result.epoch, "phase": result.phase},
+                )
+            )
             # The listener's endpoints arrive in its ``welcome``; they are how this
             # device will re-open the link without being told the address again.
             # ``record`` was read before this handshake and is only an id source now:
             # a round trip has happened since, so the write re-reads inside the lock.
             self._note_peer_endpoints(
-                record.network_id, result.peer_device_id, handshake.peer_endpoints
+                record.network_id,
+                result.peer_device_id,
+                handshake.peer_endpoints,
+                verified=link.peer_verified,
             )
             # CONTACT RE-EVALUATES MEMBERSHIP (§8.4). A link is the one moment both
             # ends are known to be up, and the member table is a distributed fact
@@ -14348,6 +15767,13 @@ class RelayServer:
             self._pull_members(link)
             self._clear_refusal_mark(record.network_id)
             return link, "ok"
+        except MembershipEnded as ended:
+            # A CURRENT member (by this device's own record) proved, on this very
+            # handshake, that this device was removed (G9-B). Reduce authority here
+            # and now instead of reading the refusal as an owner that is asleep.
+            _close_quietly(sock)
+            self._apply_verified_removal(network_id, ended)
+            return None, ended.code
         except MeshRefusal as refusal:
             _close_quietly(sock)
             self._audit_handshake_refusal(
@@ -14362,6 +15788,13 @@ class RelayServer:
                 # never mistaken for the peer's proof of anything.
                 expected_device=expected_device,
             )
+            self._note_listener_refusal(
+                refusal.code,
+                network_id,
+                host,
+                expected_device=expected_device,
+                build=dict(handshake.peer_build) if handshake is not None else {},
+            )
             return None, refusal.code
         except (wire.LinkCryptoError, OSError, TimeoutError) as exc:
             _close_quietly(sock)
@@ -14369,6 +15802,103 @@ class RelayServer:
                 record.network_id, host, mode, expected_device=expected_device
             )
             return None, handshake_refused_reason(exc)
+
+    def _note_listener_refusal(
+        self,
+        code: str,
+        network_id: str,
+        host: str,
+        *,
+        expected_device: str,
+        build: dict[str, Any],
+    ) -> bool:
+        """What a refused LISTENER teaches this dialer. Returns whether E was removed.
+
+        ``listener_unproven`` (no proof: an old build or an impostor) is remembered
+        in ``_unproven_listeners`` so ``peers``/``doctor`` can name it; it is NOT a
+        reason to touch the member row, because it is the expected answer of a
+        legitimate not-yet-updated member and demoting its address would strand it
+        once it updates. It is NOT recorded while a verified link that proves the
+        member's listener is live (review m1 / security S-3): a doctor probe of a
+        stale address must not contradict the link the operator is using.
+
+        WHAT MAY DELETE AN ADDRESS (review M1, security S-2). Only ``bad_mac``: it is
+        reachable only after a signature that verified under M's STORED key, so the
+        answering party provably holds M's key and not this network's secret. A
+        challenge naming another device and a ``bad_signature`` are UNAUTHENTICATED
+        (a bare frame, or 64 random bytes), so they only mark E suspect in memory
+        (``_suspect_endpoints``): this device tries M's other addresses first and
+        still falls back to E. And even ``bad_mac`` never removes M's LAST address,
+        nor its ``observed_endpoint`` (written only by verified inbound links), so no
+        answer at one address can leave a member undialable from here.
+        """
+        if not expected_device:
+            return False
+        if code == REASON_LISTENER_UNPROVEN:
+            if not self._listener_proven_by_live_link(expected_device):
+                self._unproven_listeners[expected_device] = {
+                    "build": _build_version_only(build),
+                    "endpoint": host,
+                    "at": time.time(),
+                }
+            return False
+        if code in (REASON_PEER_IDENTITY, REASON_SIGNATURE):
+            self._mark_suspect(expected_device, host)
+            return False
+        if code != REASON_MAC:
+            return False
+        demoted = False
+        try:
+            with store.mutate(network_id, self.root) as record:
+                member = record.member(expected_device)
+                if (
+                    member is not None
+                    and host in member.endpoints
+                    and len(member.endpoints) > 1
+                    and host != (member.observed_endpoint or "")
+                ):
+                    member.endpoints = [e for e in member.endpoints if e != host]
+                    store.save(record, self.root)
+                    demoted = True
+        except FileNotFoundError:
+            return False
+        if not demoted:
+            # The last address (or the observed one) stays; it is still tried last.
+            self._mark_suspect(expected_device, host)
+            return False
+        self.audit.record(
+            AuditEvent(
+                event="endpoint_demoted",
+                actor="self",
+                subject=expected_device,
+                outcome="ok",
+                network_id=network_id,
+                cause="auth_failed",
+                detail={"endpoint": host, "code": code},
+            )
+        )
+        return True
+
+    def _mark_suspect(self, device_id: str, endpoint: str) -> None:
+        """Remember ``endpoint`` as unproven for ``device_id``: memory only, never the row."""
+        if not hasattr(self, "_suspect_endpoints"):
+            self._suspect_endpoints = {}
+        self._suspect_endpoints.setdefault(device_id, set()).add(endpoint)
+
+    def _listener_proven_by_live_link(self, device_id: str) -> bool:
+        """Whether a live link already proves ``device_id``'s listener can verify.
+
+        An OUTBOUND link means this device verified that listener's welcome proof;
+        an inbound one whose MAC-covered transcript advertises ``listener-proof-v1``
+        comes from a build whose listener signs its welcome. Either one outranks an
+        "unproven" answer from some address (review m1, UX U1, security S-3, Q-1).
+        """
+        link = self._link_for(device_id)
+        if link is None:
+            return False
+        return bool(getattr(link, "outbound", False)) or "listener-proof-v1" in getattr(
+            link, "capabilities", ()
+        )
 
     def _clear_refusal_mark(self, network_id: str) -> None:
         """A COMPLETED handshake clears a ``refused_by_peers`` mark.
@@ -14392,6 +15922,158 @@ class RelayServer:
                 store.save(record, self.root)
         except FileNotFoundError:
             return
+
+    def _send_removal_notice(
+        self, sock: socket.socket, handshake: Handshake, network_id: str
+    ) -> bool:
+        """Answer a PROVEN removed member with the fixed notice, at most once per window.
+
+        Reached only when ``handshake.removal_proven`` (the dialer signed this
+        transcript with its tombstoned row's exact key, inside the notice window).
+        Everything else, including a second attempt by the same key inside
+        :data:`REMOVAL_NOTICE_INTERVAL_S`, gets the plain silent close the caller
+        does next — nothing on the socket — so a stolen key cannot use the notice
+        to poll whether this device is up. This device never DIALS a tombstoned
+        member (``_ensure_link_with_reason`` skips inactive rows): the notice exists
+        only as an answer. Best-effort: a dead socket costs the notice, nothing else.
+        """
+        key = (network_id, handshake.peer_device_id)
+        moment = time.monotonic()
+        lock = getattr(self, "_removal_notices_lock", None)
+        if lock is None:  # a relay built without ``__init__`` (test doubles)
+            return False
+        with lock:
+            notices = self._removal_notices
+            for stale in [
+                k for k, at in notices.items() if moment - at >= REMOVAL_NOTICE_INTERVAL_S
+            ]:
+                del notices[stale]
+            if key in notices:
+                return False
+            notices[key] = moment
+        try:
+            epoch = ServerPolicy(self, network_id).current_epoch
+            return handshake.send_removal_notice(sock, epoch)
+        except (OSError, ValueError, MeshRefusal):
+            return False
+
+    def _apply_verified_removal(self, network_id: str, ended: MembershipEnded) -> None:
+        """Mark THIS device removed locally and drop every borrowed bearer at once.
+
+        Only ever reduces authority, and only on this device: the self row is
+        tombstoned the way ``remove_member`` tombstones a row (``removed_at``,
+        ``removed_by`` = the member that said so, ``lifecycle="expired"``) and the
+        network is marked ``stale: refused_by_peers`` exactly as a rotation frame
+        naming this device does (``apply_epoch``'s ``removing_us`` branch). The
+        epoch, secrets and member table are left alone: no rejoin, no rotation,
+        nothing deleted. Once the self-tombstone saves, session processes fail
+        closed on their next borrow or held serve
+        (``MeshCredentialClient._self_membership_active``), and
+        the credential client's own membership-loss path runs here too
+        (``invalidate_membership``: persistent network deny, borrowed cache drop,
+        GitHub revoke, held rows retired) so the offline hold ends now rather than at
+        its expiry.
+
+        ONE ``membership_ended`` ROW, ON THE TRANSITION ONLY (review R1-2): after
+        this runs, this device's record still lists the signer as active, so it
+        keeps re-dialling it, and the signer answers again every
+        ``REMOVAL_NOTICE_INTERVAL_S`` for the whole notice window. Every one of
+        those notices verifies; only the first one that flips our self row from
+        active to removed is audited. The drop itself re-runs each time, which is
+        harmless (it only ever reduces authority). A crash between the record save
+        and the audit write loses that one row; the removal itself is persisted.
+
+        FAIL SAFE ON A RECORD ERROR (review R1-3, security S3): a verified notice is
+        reason enough to drop borrowed bearers even when the self-tombstone cannot
+        be saved — without it the lazy ``_self_membership_active`` gate never fires
+        either — so any write failure is logged and the drop still runs. The
+        transition row waits for a save that succeeds (the next notice retries);
+        meanwhile the drop is audited as ``recorded: false`` (#4394 review R2-2), so
+        a record that NEVER saves — a corrupt file, a read-only disk — still leaves
+        audit evidence of the attempted credential drop, not only a WARNING line.
+        ONE audit ATTEMPT per network per relay process (a failing audit sink can
+        still lose that row): a record that keeps failing keeps this device
+        re-dialling (its self row still reads active), and a row per notice — one
+        every ``REMOVAL_NOTICE_INTERVAL_S`` for the whole window — is the R1-2 flood
+        again. The 300 s ``_refusal_rows`` window is no help there: it equals the
+        notice interval, so it would admit every one.
+        """
+        moment = time.time()
+        transitioned = False
+        recorded = False
+        epoch = 0
+        try:
+            with store.mutate(network_id, self.root) as record:
+                me = record.self_member()
+                was_active = me is not None and me.active
+                if me is not None and me.active:
+                    me.removed_at = moment
+                    me.removed_by = ended.signer
+                    me.lifecycle = "expired"
+                if record.self_device_id and record.self_device_id not in record.removed_ids:
+                    record.removed_ids.append(record.self_device_id)
+                record.stale = "refused_by_peers"
+                store.save(record, self.root)
+                epoch = record.epoch
+                transitioned = was_active
+                recorded = True
+        except Exception as exc:  # noqa: BLE001 — the credential drop below must still run
+            transitioned = False
+            logger.warning(
+                "relay: could not record a verified removal network=%s exception=%s",
+                network_id[:80],
+                type(exc).__name__[:64],
+            )
+        dropped = False
+        try:
+            from local_operator.network.credentials.client import MeshCredentialClient
+
+            client = MeshCredentialClient.for_this_device(self.root, network_id)
+            if client is not None:
+                client.invalidate_membership()
+                dropped = True
+        except Exception as exc:  # noqa: BLE001 — the record write above already fails closed
+            logger.warning(
+                "relay: credential drop after a verified removal failed network=%s exception=%s",
+                network_id[:80],
+                type(exc).__name__[:64],
+            )
+        if not recorded:
+            with self._unrecorded_removals_lock:
+                should_audit = network_id not in self._unrecorded_removals
+                self._unrecorded_removals.add(network_id)
+            if should_audit:
+                self.audit.record(
+                    AuditEvent(
+                        event="membership_ended",
+                        actor=ended.signer,
+                        subject=network_id,
+                        outcome="refused",
+                        network_id=network_id,
+                        epoch=epoch,
+                        cause="not_a_member",
+                        detail={
+                            "notice_epoch": ended.epoch,
+                            "credentials_dropped": dropped,
+                            "recorded": False,
+                        },
+                    )
+                )
+            return
+        if not transitioned:
+            return
+        self.audit.record(
+            AuditEvent(
+                event="membership_ended",
+                actor=ended.signer,
+                subject=network_id,
+                outcome="refused",
+                network_id=network_id,
+                epoch=epoch,
+                cause="not_a_member",
+                detail={"notice_epoch": ended.epoch, "credentials_dropped": dropped},
+            )
+        )
 
     def _note_refused_handshake(
         self, network_id: str, host: str, mode: str, *, expected_device: str = ""
@@ -14703,11 +16385,12 @@ class RelayServer:
             ),
             "stream_send": self._ctl_stream_send,
             "stream_close": self._ctl_stream_close,
-            "peer_session_rows": lambda _frame: self.federated_rows(),
+            "peer_session_rows": self._ctl_peer_session_rows,
             "peer_session_facts": self._ctl_peer_facts,
             "peer_session_create": self._ctl_peer_create,
             "peer_session_engage": self._ctl_peer_engage,
             "peer_session_stop": self._ctl_peer_stop,
+            "peer_session_stop_idle": self._ctl_peer_stop_idle,
             "peer_session_history": self._ctl_peer_history,
         }
 
@@ -14873,11 +16556,31 @@ class RelayServer:
                     },
                 )
             )
-        self._broadcast_epoch(record, state, reason="member_removed", removed=outcome.removed)
+        told = self._broadcast_epoch(
+            record, state, reason="member_removed", removed=outcome.removed
+        )
         self._rehandshake_network(record.network_id, reason="epoch_stale")
+        from local_operator.network.credentials import owner as owner_mod
+        from local_operator.network.credentials.lends import removal_lends
+
+        # Read BEFORE the off-thread revoke below starts, while the lender still
+        # holds the token: an App lend counts as "revocation requested" only if
+        # that DELETE will actually be attempted (review R1-1; ``lends.py``).
+        network_id = record.network_id
+        lends = removal_lends(
+            self.root,
+            network_id,
+            device_id,
+            told=device_id in told,
+            revoke_tracked=lambda key, holder: owner_mod.lent_token_tracked(
+                self, network_id, key, holder
+            ),
+            audit=self.audit,
+        )
         # The owner half of "membership loss ends a held GitHub token" (#3947 M2).
         self._revoke_lent_on_removal(record.network_id, [device_id])
         return {
+            **lends,
             "network_id": record.network_id,
             "removed": device_id,
             "epoch": outcome.epoch,
@@ -16086,8 +17789,8 @@ class RelayServer:
             }
         # SKILLS TRAVEL BEFORE THE CREATE, so a brief that names ``skill://x`` resolves
         # on the session's FIRST turn rather than after the next cadence tick (up to
-        # a minute later). Unconditional — unlike definitions, nothing in the frame
-        # names which skills a session will read — and BOUNDED
+        # a minute later). The selection pin below is metadata, not a change to
+        # which bodies this existing unconditional push mirrors. It remains BOUNDED
         # (``skillsync.CREATE_PUSH_BUDGET_S``): a large first sync continues in the
         # background and the receipt says so, so it can never stall the create.
         # Best-effort: a peer that is unreachable or predates skill sync answers the
@@ -16138,6 +17841,15 @@ class RelayServer:
                 fields[key] = value
         if expect:
             fields["expect"] = expect
+        # Local tool/CLI attribution names the source session on THIS device;
+        # only its exact selection (no ID, paths or bodies) crosses the link.
+        from local_operator.network.approvals import filing_session
+        from local_operator.resume import read_session_attachment
+
+        if source_session := filing_session(frame.get("source_session")):
+            attachment = read_session_attachment(self.root / "sessions" / source_session)
+            if attachment is not None and attachment.skill_manifest is not None:
+                fields["skill_manifest"] = attachment.skill_manifest
         # THE CREATE KEY (``network/create_keys.py``): minted here unless the caller
         # brought one (a retry of a create whose reply was lost brings the key it
         # was told), so the owner can answer a replay with the session it already
@@ -16162,7 +17874,17 @@ class RelayServer:
                 # half); ``message`` is the wire frame's name for it, not the exception's.
                 raise MeshRefusal(refusal.code, f"{refusal.sentence} ({push_reason})") from None
             raise
-        extra: dict[str, Any] = {}
+        from local_operator.skills.manifest import (
+            skill_transfer_receipt,
+            skill_transfer_status,
+        )
+
+        # Only a fresh owner acknowledgement can report a routing decision.
+        # Older owners may omit it; lookup or replay only confirms existence.
+        reported = skill_transfer_status(detail.get("skill_selection"))
+        if reported is None or detail.get("create_unconfirmed") or detail.get("replayed"):
+            reported = "unconfirmed"
+        extra: dict[str, Any] = {"skill_selection": skill_transfer_receipt(reported)}
         if instructions_notice:
             extra["custom_instructions_notice"] = instructions_notice
         if reconciliation:
@@ -16196,6 +17918,83 @@ class RelayServer:
             # default budget.
             timeout=forced_stop_deadline_s() if mode == "immediate" else None,
         )
+
+    def _ctl_peer_stop_idle(self, frame: dict[str, Any]) -> dict[str, Any]:
+        """Ask a peer for its idle-only stop — and only if its link negotiated one.
+
+        THE ORDER IS THE GUARANTEE. The link is resolved FIRST and its negotiated
+        capabilities read before any frame is built: a peer that did not advertise
+        ``wire.SESSION_STOP_IDLE_V1`` is refused here with nothing sent
+        (``stop_idle_unsupported``), because the only stop such an owner knows is
+        the signalling ladder. No link is ``peer_unreachable`` — not asked.
+
+        NEVER A FALLBACK. Whatever happens after the frame leaves — a refusal, a
+        lost reply, a timeout, an exception — this never sends ``net_session_stop``
+        and never retries: a second request could stop a session that has since
+        become busy, and the legacy op could signal it. A reply that never came
+        back is ``stop_idle_unconfirmed`` (the owner may or may not have acted),
+        distinct from "never asked", so the caller says so honestly. An owner that
+        answers ``unknown_op`` despite advertising (a build race across a
+        re-dial) is ``stop_idle_not_served``: the frame left, the op did not run.
+
+        The hop uses the default budget (``engage_hop_bound_s``), well above the
+        owner's own ``control.DEFAULT_TIMEOUT_S`` wait for the idle exit; there is
+        no forced mode to outlast, unlike ``_ctl_peer_stop``.
+        """
+        if frame.get("force") or str(frame.get("mode") or "graceful") != "graceful":
+            raise MeshRefusal(
+                "stop_idle_force_refused",
+                "an idle-only stop carries no force or escalation mode, so nothing was sent",
+            )
+        peer = str(frame.get("peer") or "")
+        session_id = str(frame.get("session_id") or "")
+        link = self._ensure_link(self._resolve_peer(peer))
+        if link is None:
+            raise MeshRefusal(
+                "peer_unreachable",
+                f"{self._peer_label(peer)} cannot be reached from this device right now, "
+                "so it was not asked and nothing was stopped",
+            )
+        if wire.SESSION_STOP_IDLE_V1 not in link.capabilities:
+            raise MeshRefusal(
+                "stop_idle_unsupported",
+                f"{self._peer_label(peer)} runs a build without the idle-only stop, so "
+                "nothing was sent and nothing was stopped",
+            )
+        # SENT ON THE LINK THAT WAS CHECKED. ``_local_peer_call`` resolves the link
+        # again, and a re-dial between the two resolutions could hand it one that
+        # never negotiated the feature (agent review round 1 R1), so the frame is
+        # built here and goes out on ``link`` itself — the same frame shape and
+        # hop budget ``_local_peer_call`` uses, with one ``request`` and no retry.
+        reply = link.request(
+            {
+                "op": "net_session_stop_idle",
+                "req": self._next_relay_req(),
+                "locality": "remote",
+                "session_id": session_id,
+            },
+            timeout=engage_hop_bound_s(self.settings.op_wait_s),
+        )
+        if reply is None:
+            raise MeshRefusal(
+                "stop_idle_unconfirmed",
+                f"{self._peer_label(peer)} stopped answering after the idle-only stop was "
+                "sent, so whether it acted is unknown; nothing was retried",
+            )
+        if reply.get("op") == "error":
+            code = str(reply.get("code") or "peer_refused")
+            if code == "unknown_op":
+                # SENT, BUT NOT SERVED — its own code, never ``stop_idle_unsupported``:
+                # that one promises nothing left this device, and here the frame did
+                # (agent review round 1 R2). The owner ran nothing, so nothing stopped.
+                raise MeshRefusal(
+                    "stop_idle_not_served",
+                    f"{self._peer_label(peer)} did not run the idle-only stop it was "
+                    "sent, so nothing was stopped",
+                )
+            raise MeshRefusal(code, str(reply.get("message") or "that device refused"))
+        detail = reply.get("detail")
+        return detail if isinstance(detail, dict) else {"value": detail}
 
     def _ctl_peer_history(self, frame: dict[str, Any]) -> dict[str, Any]:
         """Fetch one page of a peer's STORED journal, for this device's own viewer.
@@ -16349,14 +18148,23 @@ class RelayServer:
         """
         peer = str(frame.get("peer") or "")
         session_id = str(frame.get("session_id") or "")
+        resolved = ""
         try:
             # The resolver takes an id OR a name, like every other entry point a
             # person drives; an unresolvable target is not an error here because
             # this op's answer is ``owned: false`` either way.
-            peer = self._resolve_peer(peer) if peer else ""
+            resolved = peer = self._resolve_peer(peer) if peer else ""
         except MeshRefusal:
             pass
-        _peers, sessions = self._fan_out_catalog()
+        if resolved:
+            # A NAMED OWNER IS ASKED ALONE. The full fan-out below dials every
+            # member and lists every row to answer about ONE session; on a
+            # 232-row mesh it took 11.56 s of its 12 s budget, and one overrun
+            # made a live session "unowned" — the 2026-11-25 live-slash failure.
+            sessions = self._peer_catalog_rows_for(peer, session_id)
+        else:
+            # No (resolvable) peer: today's mesh-wide search, unchanged.
+            _peers, sessions = self._fan_out_catalog()
         row = next(
             (
                 item
@@ -16375,6 +18183,80 @@ class RelayServer:
             "pid": pid or None,
             "record": row,
         }
+
+    def _peer_catalog_rows_for(self, device_id: str, session_id: str) -> list[dict[str, Any]]:
+        """``device_id``'s catalogue rows for ``session_id`` alone (0 or 1).
+
+        The targeted half of ``_ctl_peer_facts``: one membership, one link, one
+        ``net_catalog``, under the same ``LISTING_PROBE_BUDGET_S`` the fan-out
+        uses — so it can only be faster, never slower, than the answer it
+        replaces. The rows are stamped ``locality``/``peer`` with the SAME peer
+        block shape ``_fan_out_catalog`` builds, because ``_ctl_peer_facts``
+        returns the row verbatim as ``record`` and its readers expect that shape.
+
+        CAPABILITY-GATED: ``session_id`` rides only on a link advertising
+        ``wire.REMOTE_CATALOG_SESSION_ID_V1``. An older owner gets today's exact
+        frame and answers with all its rows; the filter below runs in BOTH cases,
+        so an owner that ignored the field can never put another session's row
+        into this answer. Any failure (no shared network, unreachable, no reply,
+        a refusal — including the owner's ``not_authorised`` for an id it does
+        not hold) is no rows — ``owned: False``, exactly what the fan-out said
+        for an unreachable owner or an absent row. ``_fan_out_catalog`` is deliberately left
+        untouched (PR #4592 pages it).
+        """
+        if not session_id:
+            # Nothing can match an empty id; never put a frame the owner would
+            # refuse as ``bad_frame`` on the wire for an answer already known.
+            return []
+        deadline = time.monotonic() + LISTING_PROBE_BUDGET_S
+        for record in store.list_networks(self.root):
+            member = next(
+                (m for m in record.active_members() if m.device_id == device_id),
+                None,
+            )
+            if member is None or member.device_id == self.identity.device_id:
+                continue
+            # The first shared network only, as the fan-out does: the rows are
+            # the device's, not the network's.
+            link, unreachable_reason = self._ensure_link_with_reason(
+                device_id, probe_timeout_s=LISTING_PROBE_BUDGET_S
+            )
+            block = {
+                "device_id": member.device_id,
+                "name": member.name,
+                "network_id": record.network_id,
+                "reachable": link is not None,
+                "age_s": 0.0,
+                "endpoints": list(member.endpoints),
+                "reason": unreachable_reason,
+            }
+            if link is None:
+                return []
+            request: dict[str, Any] = {
+                "op": "net_catalog",
+                "req": self._next_relay_req(),
+                "locality": "remote",
+            }
+            if wire.REMOTE_CATALOG_SESSION_ID_V1 in link.capabilities:
+                request["session_id"] = session_id
+            reply = link.request(
+                request,
+                timeout=max(0.5, min(self.settings.op_wait_s, deadline - time.monotonic())),
+            )
+            if reply is None or reply.get("op") != "ack":
+                return []
+            raw_detail = reply.get("detail")
+            detail: dict[str, Any] = raw_detail if isinstance(raw_detail, dict) else {}
+            rows: list[dict[str, Any]] = []
+            for row in detail.get("sessions") or ():
+                if not isinstance(row, dict) or row.get("session_id") != session_id:
+                    continue
+                item = dict(row)
+                item["locality"] = "remote"
+                item["peer"] = block
+                rows.append(item)
+            return rows
+        return []
 
     def _ctl_stream_send(self, frame: dict[str, Any]) -> dict[str, Any]:
         """The multiplexed form: one frame on one opened stream (§2.5).
@@ -16401,8 +18283,20 @@ class RelayServer:
         self._close_stream(stream_id, cause="viewer-requested")
         return {"stream": stream_id, "closed": existed}
 
-    def _fan_out_catalog(self) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
+    def _fan_out_catalog(
+        self, page: Mapping[str, Any] | None = None, only_device: str = ""
+    ) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
         """Ask every peer for its rows, once. Returns ``(peers, sessions)``.
+
+        ``page`` (the paged read's ``limit``/``cursor``/``query``) rides the
+        ``net_catalog`` frame ONLY to an owner advertising
+        ``REMOTE_CATALOG_PAGE_V1``; its ``next_cursor``/``total`` land on that
+        peer's block. An older owner would ignore the fields and answer its
+        capped list, so it is not sent them: with a ``cursor`` or ``query`` it
+        contributes NO rows (a capped list is not the page or the search that was
+        asked for), with only a ``limit`` its unpaged rows stand; either way its
+        block says ``paging: "unsupported"`` so no surface calls it complete.
+        ``only_device`` asks just that member (a cursor is one device's position).
 
         A LIVE read rather than the transport's cached fan-out (§9.4): that cache,
         its TTL and its delta op belong to the transport slice, and a second
@@ -16431,6 +18325,8 @@ class RelayServer:
         for record in store.list_networks(self.root):
             for member in record.active_members():
                 if member.device_id == self.identity.device_id:
+                    continue
+                if only_device and member.device_id != only_device:
                     continue
                 if peers.get(member.device_id, {}).get("reachable"):
                     # THE SAME DEVICE, ASKED ONCE. Every later shared network would
@@ -16466,14 +18362,34 @@ class RelayServer:
                 if link is None:
                     peers.setdefault(member.device_id, block)
                     continue
+                ask: dict[str, Any] = {
+                    "op": "net_catalog",
+                    "req": self._next_relay_req(),
+                    "locality": "remote",
+                }
+                pages = bool(page) and wire.REMOTE_CATALOG_PAGE_V1 in link.capabilities
+                if pages and page is not None:
+                    ask.update(page)
                 reply = link.request(
-                    {"op": "net_catalog", "req": self._next_relay_req(), "locality": "remote"},
+                    ask,
                     timeout=max(0.5, min(self.settings.op_wait_s, deadline - time.monotonic())),
                 )
                 if reply is None:
                     block["reachable"] = False
                     block["reason"] = "asked, and it did not answer"
                     peers.setdefault(member.device_id, block)
+                    continue
+                if (
+                    reply.get("op") != "ack"
+                    and pages
+                    and reply.get("code") in CATALOG_PAGE_REFUSALS
+                ):
+                    # THE OWNER ANSWERED, refusing the asker's cursor/limit/query
+                    # (QA round 1, Q1 on #4592): ``reachable: false`` would be a
+                    # false fact about a device that just replied.
+                    block["refused"] = str(reply.get("message") or "the page was refused")[:200]
+                    block["refused_code"] = str(reply.get("code"))
+                    peers[member.device_id] = block
                     continue
                 if reply.get("op") != "ack":
                     # THE PEER'S OWN SENTENCE, not a shrug. A refusal frame carries a
@@ -16489,6 +18405,21 @@ class RelayServer:
                 peers[member.device_id] = block
                 raw_detail = reply.get("detail")
                 detail: dict[str, Any] = raw_detail if isinstance(raw_detail, dict) else {}
+                if page and not pages:
+                    block["paging"] = "unsupported"
+                    if page.get("cursor") is not None or page.get("query") is not None:
+                        continue
+                elif pages:
+                    block["paging"] = "paged"
+                    next_cursor = detail.get("next_cursor")
+                    block["next_cursor"] = next_cursor if isinstance(next_cursor, str) else None
+                    total = detail.get("total")
+                    block["total"] = (
+                        total if isinstance(total, int) and not isinstance(total, bool) else None
+                    )
+                    search = detail.get("search")
+                    if search in ("names", "content"):
+                        block["search"] = search
                 for row in detail.get("sessions") or ():
                     if not isinstance(row, dict):
                         continue
@@ -16497,6 +18428,42 @@ class RelayServer:
                     item["peer"] = block
                     sessions.append(item)
         return peers, sessions
+
+    def _ctl_peer_session_rows(self, frame: dict[str, Any]) -> dict[str, Any]:
+        """``peer_session_rows``: the federated listing, or a PAGED read of peers.
+
+        A frame with no ``limit``/``cursor``/``query`` is the federated listing
+        exactly as before. With any of them it is the paged read: only OTHER
+        devices' rows (this device's own listing is ``lop sessions``, which
+        pages and searches its store already), each peer asked with the same
+        fields, and ``peer`` narrowing the ask to that one device — required
+        with a ``cursor``, because a cursor is a position in ONE owner's list.
+        """
+        page = {key: frame[key] for key in _CATALOG_PAGE_FIELDS if frame.get(key) is not None}
+        if not page:
+            return self.federated_rows()
+        peer = str(frame.get("peer") or "")
+        if "cursor" in page and not peer:
+            raise MeshRefusal(
+                "peer_required", "a cursor is one device's position: name that device"
+            )
+        only_device = self._resolve_peer(peer) if peer else ""
+        reports = self.refresh_membership()
+        peers, sessions = self._fan_out_catalog(page, only_device)
+        return {
+            "ok": True,
+            # The client's proof that THIS relay paged: an older relay ignores
+            # the fields and answers the federated listing without this key,
+            # which the CLI must not present as a page or a search result.
+            "paged": True,
+            "sessions": sessions,
+            "peers": peers,
+            "membership": {
+                network_id: report.to_json() for network_id, report in sorted(reports.items())
+            },
+            "device_id": self.identity.device_id,
+            "device_name": self._own_label(),
+        }
 
     def federated_rows(self) -> dict[str, Any]:
         """The federated listing: this device's rows plus every peer's (R6, §9).
@@ -16681,6 +18648,9 @@ class RelayServer:
         """
         peers: list[dict[str, Any]] = []
         deadline = time.monotonic() + LISTING_PROBE_BUDGET_S
+        # Per-endpoint passive route lookups (no traffic) are what let a row say
+        # ``local_offline`` instead of blaming the peer.
+        route_reader = getattr(self, "_route_reader", None)
         for record in store.list_networks(self.root):
             for member in record.active_members():
                 if member.device_id == record.self_device_id:
@@ -16707,7 +18677,7 @@ class RelayServer:
                     if tracker is not None and link is None
                     else {"state": redial.CONNECTED, "attempts": 0}
                 )
-                state = peer_link_state(link, reason, attempts)
+                state = peer_link_state(link, reason, attempts, route_reader=route_reader)
                 peers.append(
                     {
                         "device_id": member.device_id,
@@ -16761,9 +18731,48 @@ class RelayServer:
                         # unchanged.
                         "build": dict(link.peer_build) if link is not None else {},
                         "capabilities": sorted(link.capabilities) if link is not None else [],
+                        # WHETHER THIS PEER CAN PROVE ITSELF AS A LISTENER — present on
+                        # every row, like ``build``. Driven by the sticky
+                        # ``_unproven_listeners`` fact, never by ``redial.last_error``,
+                        # so the reconnect loop cannot flap it away.
+                        "listener_proof": self._listener_proof_row(member.device_id, link),
                     }
                 )
         return peers
+
+    def _listener_proof_row(self, device_id: str, link: PeerLink | None) -> dict[str, Any]:
+        """``{"state", "build", "build_source", "at"}`` for one ``peers()`` row.
+
+        ``unproven``: this device's dial was answered with no welcome proof and no
+        outbound link has been admitted since. The build is what the CHALLENGE
+        reported (``build_source: "challenge"``, a claim) unless a live INBOUND link
+        from that member exists, whose hello build the listener side verified
+        (``"hello"``). ``verified``: a live link to it carries ``listener-proof-v1``
+        (inside the MAC-covered transcript) or this device dialled it successfully.
+        ``unknown`` otherwise. Only ``version`` is rendered, never ``source_ref``.
+        """
+        # A LIVE PROOF WINS over the sticky record (review m1, UX U1, S-3, Q-1): the
+        # record says what one dial saw; this link is what the operator is using now.
+        if link is not None and (
+            getattr(link, "outbound", False)
+            or "listener-proof-v1" in getattr(link, "capabilities", ())
+        ):
+            return {"state": "verified", "build": {}, "build_source": "", "at": None}
+        unproven = getattr(self, "_unproven_listeners", {}).get(device_id)
+        if unproven is not None:
+            build = dict(unproven.get("build") or {})
+            source = "challenge"
+            if link is not None and not getattr(link, "outbound", False):
+                hello_build = _build_version_only(getattr(link, "peer_build", {}))
+                if hello_build:
+                    build, source = hello_build, "hello"
+            return {
+                "state": "unproven",
+                "build": build,
+                "build_source": source,
+                "at": unproven.get("at"),
+            }
+        return {"state": "unknown", "build": {}, "build_source": "", "at": None}
 
     def status(self, *, refresh: bool = False) -> dict[str, Any]:
         """Install state, health, links, log paths — what ``lop network status`` prints.
@@ -16909,6 +18918,9 @@ class RelayServer:
                 if peer and member.device_id != peer:
                     continue
                 findings.extend(self._probe_member(record, member, deadline=deadline))
+                proof = self._listener_proof_finding(member)
+                if proof is not None:
+                    findings.append(proof)
         return {
             "checks": findings,
             "identity_dir": str(identity),
@@ -17017,6 +19029,9 @@ class RelayServer:
                         "ok": False,
                         "latency_ms": attempt.latency_ms,
                         "detail": attempt.detail,
+                        # Present only when True, so every other row's shape is
+                        # exactly today's (U3; read by uplink._answered_by_silence).
+                        **({"dial_silent": True} if attempt.dial_silent else {}),
                     }
                 )
         # SCOPE FIRST, THEN INFORMATIONAL (F9; design round 1, D3): the same
@@ -17078,6 +19093,45 @@ class RelayServer:
             )
         return rows
 
+    def _listener_proof_finding(self, member: MemberRecord) -> dict[str, Any] | None:
+        """The named doctor warning for a member whose listener cannot prove itself.
+
+        Read from the sticky ``_unproven_listeners`` fact (this doctor run's own dial
+        refreshes it), so it says the same thing ``lop network peers`` does. Severity
+        ``warn``: named, non-gating — the handshake row already reports the dial.
+        The remedies name both routes: the mesh roll from here, and ``lop update`` on
+        the member itself for one that can never connect to this device (the roll
+        rides the member's own inbound link, which such a member never opens).
+        """
+        from local_operator.resume import (
+            UNNAMED_DEVICE,
+            listener_unproven_remedies,
+            listener_unproven_sentence,
+        )
+
+        if member.device_id not in self._unproven_listeners:
+            return None
+        proof = self._listener_proof_row(member.device_id, self._link_for(member.device_id))
+        if proof.get("state") != "unproven":
+            # A live verified link outranks the record (review m1): no warning.
+            return None
+        label = member.name or UNNAMED_DEVICE
+        return {
+            "check": "listener_proof",
+            "code": REASON_LISTENER_UNPROVEN,
+            "device_id": member.device_id,
+            "device_name": member.name,
+            "ok": False,
+            "severity": "warn",
+            "listener_proof": proof,
+            # ``detail`` IS A CODE on every doctor row (``doctor_detail_words`` maps
+            # it), so the sentence rides in ``message`` (UX U8), and stops before the
+            # remedy, which the bullets below carry once (UX U5).
+            "detail": REASON_LISTENER_UNPROVEN,
+            "message": listener_unproven_sentence(label, proof, with_remedy=False),
+            "remedies": list(listener_unproven_remedies(label, device_id=member.device_id)),
+        }
+
     def _handshake_row(
         self, member: MemberRecord, endpoint: str, *, ok: bool, detail: str, **extra: Any
     ) -> dict[str, Any]:
@@ -17114,8 +19168,24 @@ class RelayServer:
             return self._handshake_row(member, endpoint, ok=False, detail=refusal.code)
         latency_ms = round((time.monotonic() - started) * 1000, 1)
         if link is None:
+            # Whether this dial's refusal took the address off the row (only a
+            # ``bad_mac`` demotion can), read back rather than inferred from the code,
+            # so the doctor line says "removed" only when it is true (UX U6).
+            extra: dict[str, Any] = {}
+            if endpoint in member.endpoints:
+                try:
+                    after = store.load(record.network_id, self.root).member(member.device_id)
+                except FileNotFoundError:
+                    after = None
+                if after is not None and endpoint not in after.endpoints:
+                    extra = {"endpoint_removed": True, "device_name": member.name}
             return self._handshake_row(
-                member, endpoint, ok=False, detail=reason or "unreachable", latency_ms=latency_ms
+                member,
+                endpoint,
+                ok=False,
+                detail=reason or "unreachable",
+                latency_ms=latency_ms,
+                **extra,
             )
         skew = None
         if link.epoch != record.epoch:
@@ -17156,6 +19226,7 @@ def _owning_document(op: str) -> str:
         "net_forward": "mesh-session-mobility.md",
         "net_sync": "mesh-session-mobility.md (R22)",
         "net_file_get": "mesh-file-transfer.md (S1)",
+        "net_mentioned_file": "mesh-account-binding.md (§5, P3 serving)",
         "net_session_files": "remote-files-parity.md (§2)",
         "net_broker": "mesh-credentials.md",
         "net_session_lifecycle": "mesh-session-mobility.md",
@@ -17433,6 +19504,77 @@ def _audit_pair_grant(
             detail=detail,
         )
     )
+
+
+def _own_rotation_statement(record: NetworkRecord | None, device_id: str) -> dict[str, Any]:
+    """This device's last rotation statement for ``record``, or ``{}``.
+
+    Read from the self row's ``rotation_proof`` and offered only when it names THIS
+    identity as the successor: a statement for an older hop (the row rotated again,
+    or the identity on disk is not the row's) would only make a dialer refuse.
+    """
+    if record is None:
+        return {}
+    member = record.member(device_id)
+    proof = member.rotation_proof if member is not None else None
+    if not isinstance(proof, dict) or proof.get("new_device_id") != device_id:
+        return {}
+    return dict(proof)
+
+
+def _active_key_reader(record: NetworkRecord) -> Callable[[str], str | None]:
+    """The dialer's key lookup: the ACTIVE member row's stored key, or ``None``.
+
+    The same rule the listener's policy applies (``active_member_public_key``): a
+    tombstoned or absent device has no key to verify against, so it is refused
+    ``not_a_member`` before any signature is checked.
+    """
+
+    def public_key_for(device_id: str) -> str | None:
+        member = record.member(device_id)
+        if member is None or not member.active:
+            return None
+        return member.public_key or None
+
+    return public_key_for
+
+
+def _self_removed(record: NetworkRecord) -> bool:
+    """Whether ``record`` holds THIS device's own row and that row is tombstoned.
+
+    A missing self row is not "removed": records built before the self row was
+    written (and test fixtures) must keep their old redial behaviour.
+    """
+    me = record.self_member()
+    return me is not None and not me.active
+
+
+def _current_member_id(record: NetworkRecord, device_id: str) -> str:
+    """The id a dial must expect for ``device_id``: the row's current one (S-6).
+
+    A caller may hold an id that a PROVEN rotation has since retired into the
+    row's ``previous_ids`` (only a verified ``rotation_proof`` or a hop puts it
+    there). The listener can prove only the key the row now stores, so expecting
+    the retired id would refuse the real device ``peer_identity_mismatch``, mark
+    its address suspect and write a misleading ``wrong_device`` audit line (QA
+    Q2-1). Resolving here, against the record ``dial`` has just re-read, covers
+    every caller, including a doctor/readiness pass that iterated a snapshot
+    taken before a concurrent hop. An exact row match wins, so a stale table that
+    still carries the old row is never redirected; an unknown id is returned
+    unchanged and refused as before.
+    """
+    if not device_id or any(row.device_id == device_id for row in record.members):
+        return device_id
+    member = record.member(device_id)
+    return member.device_id if member is not None else device_id
+
+
+def _build_version_only(build: Any) -> dict[str, Any]:
+    """A peer's build stamp reduced to its ``version`` — never ``source_ref`` paths."""
+    if not isinstance(build, dict):
+        return {}
+    version = str(build.get("version") or "")
+    return {"version": version} if version else {}
 
 
 def _net_summary(record: NetworkRecord | None) -> dict[str, Any]:
@@ -17970,21 +20112,15 @@ def mark_deliberate_stop(reason: str, root: Path | None = None) -> None:
     whatever the status), it only loses the guarantee for a non-systemd signal.
     """
     path = deliberate_stop_marker_path(root)
-    tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp.write_text(
-            json.dumps({"reason": str(reason), "at": time.time(), "by_pid": os.getpid()}),
-            encoding="utf-8",
+        # The writer removes its own staging file on failure, so none is left
+        # behind in run/ (review n1).
+        atomic_write_text(
+            path, json.dumps({"reason": str(reason), "at": time.time(), "by_pid": os.getpid()})
         )
-        os.replace(tmp, path)
     except OSError:
         logger.debug("relay: could not write the stop marker %s", path, exc_info=True)
-        # Never leave this writer's own staging file behind in run/ (review n1).
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
 
 
 def clear_deliberate_stop(root: Path | None = None) -> None:

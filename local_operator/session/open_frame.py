@@ -41,6 +41,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Final, Iterable, Mapping, Sequence
 
 from local_operator.harness.rows import is_harness_chrome, is_harness_injection
+from local_operator.session.row_clip import clip_row, wire_size
 from local_operator.session.transcript_index import RunRecord, TranscriptIndex
 
 if TYPE_CHECKING:
@@ -508,7 +509,7 @@ class StripMemo:
       must not mutate it at all before ``_frame_answer``).
     """
 
-    __slots__ = ("supplements", "diff_bindings", "_seen")
+    __slots__ = ("supplements", "diff_bindings", "_seen", "_wire_sizes")
 
     def __init__(self, *, supplements: bool = False, diff_bindings: str | None = None) -> None:
         self.supplements = supplements
@@ -516,6 +517,10 @@ class StripMemo:
         # fixed per memo for the same reason as ``supplements``.
         self.diff_bindings = diff_bindings
         self._seen: dict[int, tuple[Mapping[str, Any], dict[str, Any] | None]] = {}
+        # Memoized UTF-8 wire sizes keyed by stripped row ``id(entry)`` (with
+        # identity guard), eliminating repeated ``json.dumps`` serialization
+        # between ``served_bytes`` and ``build_frame`` on the same request.
+        self._wire_sizes: dict[int, tuple[Mapping[str, Any], int]] = {}
 
     def __call__(self, row: Mapping[str, Any]) -> dict[str, Any] | None:
         hit = self._seen.get(id(row))
@@ -524,6 +529,15 @@ class StripMemo:
         stripped = strip_entry(row, supplements=self.supplements, diff_bindings=self.diff_bindings)
         self._seen[id(row)] = (row, stripped)
         return stripped
+
+    def wire_size(self, entry: Mapping[str, Any]) -> int:
+        """Memoized :func:`row_clip.wire_size` for an unmutated stripped row."""
+        hit = self._wire_sizes.get(id(entry))
+        if hit is not None and hit[0] is entry:
+            return hit[1]
+        size = wire_size(entry)
+        self._wire_sizes[id(entry)] = (entry, size)
+        return size
 
 
 def _stripper(
@@ -752,15 +766,19 @@ def align_page(
     return order[paintable[base][0] :], False
 
 
-def served_bytes(entries: Sequence[Mapping[str, Any]]) -> int:
+def served_bytes(entries: Sequence[Mapping[str, Any]], *, memo: StripMemo | None = None) -> int:
     """The bytes a page costs on the wire, measured the way the wire measures.
 
     Compact separators and no ``sort_keys`` — the same ``json.dumps`` shape the
     route serialises with — so a cap stated in bytes cannot be defeated by the
     encoder's whitespace. One row at a time so a pathological row cannot make
-    the accounting itself the cost.
+    the accounting itself the cost. When ``memo`` is supplied, per-row sizes
+    are cached so ``build_frame`` reuses the exact measurement without calling
+    ``json.dumps`` a second time on the same rows.
     """
-    return sum(len(json.dumps(entry, separators=(",", ":"))) for entry in entries)
+    if memo is not None:
+        return sum(memo.wire_size(entry) for entry in entries)
+    return sum(wire_size(entry) for entry in entries)
 
 
 def _run_start_ordinal(runs: Sequence[RunRecord], seq: int) -> int:
@@ -884,8 +902,12 @@ def build_frame(
     supplements: bool = False,
     memo: StripMemo | None = None,
     diff_bindings: str | None = None,
+    session_id: str | None = None,
 ) -> FrameResult:
     """Strip, cap and publish one page from rows already read, newest last.
+
+    ``session_id`` binds the ``truncated.ref`` of a clipped row (see below and
+    ``session.row_clip``); without it a clipped row still clips, with no ref.
 
     The caps apply to the SERVED page — the bytes that cross the IPC hop — and
     ``head_cut`` is set by the caller when it asked for the extension and could
@@ -911,8 +933,29 @@ def build_frame(
     # exceeds the cap by itself is still served, because a page with no rows is
     # not a smaller page, it is a blank transcript, and today's reader serves
     # that row too.
-    painted = [stripped for stripped in (strip(raw) for raw in ordered) if stripped is not None]
-    sizes = [len(json.dumps(entry, separators=(",", ":"))) for entry in painted]
+    pairs = [(raw, stripped) for raw in ordered if (stripped := strip(raw)) is not None]
+    painted = [stripped for _, stripped in pairs]
+    size_of = memo.wire_size if memo is not None else wire_size
+    sizes = [size_of(entry) for entry in painted]
+    # A ROW OVER THE WHOLE PAGE BUDGET IS PROJECTED, NOT DROPPED. Such a row can
+    # only ever be admitted alone (the newest-row and anchor exceptions above),
+    # and admitted whole it made the opening snapshot larger than the
+    # renderer's 8 MiB per-record cap — measured: one 12.58 MB tool row gave a
+    # 12.59 MB snapshot the UI refused, so the conversation could not open.
+    # Clipped to the same 1.5 MiB budget it keeps its position and id, and its
+    # ``truncated`` marker names the ref that fetches the rest.
+    for pos, size in enumerate(sizes):
+        if size > OPEN_FRAME_MAX_BYTES:
+            painted[pos] = dict(
+                clip_row(
+                    painted[pos],
+                    full=pairs[pos][0],
+                    session_id=session_id,
+                    reason="open_frame_cap",
+                    budget=OPEN_FRAME_MAX_BYTES,
+                )
+            )
+            sizes[pos] = size_of(painted[pos])
     anchor_index = None
     if anchor_id is not None:
         anchor_index = next(

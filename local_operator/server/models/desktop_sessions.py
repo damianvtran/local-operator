@@ -65,11 +65,25 @@ class TemporaryInfo(BaseModel):
     hold: TemporaryHold | None
 
 
+class WorkspaceRestReceipt(BaseModel):
+    """Positive-only cold observation, not part of normal row/status merging."""
+
+    model_config = ConfigDict(extra="forbid")
+    version: Literal[1]
+    epoch: str
+    revision: str
+
+
 class SessionRow(BaseModel):
     model_config = ConfigDict(extra="allow")
     id: str
     name: str
     mtime: float
+    # Omitted on legacy/default reads and whenever the targeted check cannot
+    # prove rest. An absent receipt in the current response vetoes cleanup.
+    workspace_rest: WorkspaceRestReceipt | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     #: The session's most recent assistant reply, condensed for a list row, or
     #: ``""`` when it has none yet.
     #:
@@ -713,6 +727,26 @@ class TranscriptEntryEnvelope(BaseModel):
 HistoryTsSource = Literal["entry", "unstated", "served"]
 
 
+class RowTruncation(BaseModel):
+    """The marker on a clipped history row (``session.row_clip.clip_row``)."""
+
+    #: Byte length of the FULL row: what ``GET .../history/rows/{ref}``
+    #: reassembles to (compact JSON of the desktop wire row, UTF-8).
+    bytes_total: int = Field(ge=0)
+    #: UTF-8 byte length (same unit as ``bytes_total``) of the row as served,
+    #: compact JSON, without this marker. Budgets are measured on the wire.
+    shown_bytes: int = Field(ge=0)
+    #: Opaque and bound to this session; ``None`` when no ref could be minted
+    #: (a peer's row clipped by its owner, which this device cannot fetch).
+    ref: str | None
+    #: Which bound clipped it: the open frame's page budget or the bare
+    #: ``/history`` page's.
+    reason: Literal["open_frame_cap", "history_cap"]
+    #: True when the payload was WITHHELD rather than cut: a non-message row
+    #: (the frontend checkpoint) is not meaningful half-present.
+    omitted: bool | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
 class HistoryEntry(BaseModel):
     """A desktop history row: the envelope's four keys plus its stamp's provenance.
 
@@ -748,6 +782,25 @@ class HistoryEntry(BaseModel):
     # reader with a verified page/index view. None must not add strict DTO keys
     # to legacy responses (the same exclude_if policy as open-frame facts).
     journal_seq: int | None = Field(default=None, ge=0, exclude_if=lambda value: value is None)
+    #: PRESENT ONLY ON A CLIPPED ROW (``session.row_clip``; ``docs/DESKTOP_API.md``
+    #: §"Clipped rows"): the row was larger than its read's per-row budget, so
+    #: its content is a projection and the full row is one ref fetch away. Absent
+    #: on every row that fits, so an unclipped page keeps today's bytes.
+    truncated: RowTruncation | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class HistoryRowRange(BaseModel):
+    """``GET /v1/desktop/sessions/{id}/history/rows/{ref}``: one byte range of a full row."""
+
+    bytes_total: int = Field(ge=0)
+    offset: int = Field(ge=0)
+    #: The limit APPLIED — the request's, clamped to ``ROW_RANGE_MAX_BYTES``.
+    limit: int = Field(ge=1)
+    length: int = Field(ge=0)
+    eof: bool
+    #: Standard base64 of the range's bytes; a range may split a UTF-8
+    #: character, so decode after concatenating, never per range.
+    data: str
 
 
 class RunFacts(BaseModel):
@@ -797,6 +850,113 @@ class RunFacts(BaseModel):
     #: ignores both.
     cross_session_action_count: int | None = None
     cross_session_worked_seconds: float | None = None
+
+
+class CollapsedSegmentMedia(BaseModel):
+    """Attachment-backed picture media ref hydrated for a collapsed segment's FoldMedia strip.
+
+    Base64 data URLs are never stored in SQLite or emitted here — legacy inline
+    base64 media rows stay pinned verbatim in ``HistoryPage.entries``.
+    """
+
+    id: str
+    attachment: str | None = None
+    mime_type: str
+    kind: str | None = None
+    width: int | None = None
+    height: int | None = None
+    size_bytes: int | None = None
+    duration_s: float | None = None
+    name: str | None = None
+    source_url: str | None = None
+
+
+class CollapsedSegmentActionBucket(BaseModel):
+    """Language-neutral tool-op histogram for client-side i18n foldSummary/foldCountSegments."""
+
+    name: str
+    op: str | None = None
+    count: int
+
+
+class CollapsedSegmentQuietGroup(BaseModel):
+    """Structured quiet-group summary matching desktop ``QuietGroup`` (without rowIds)."""
+
+    key: str
+    family: Literal["peer", "wake", "monitor", "job", "mixed"]
+    count: int
+    first_ts: float | None = None
+    last_ts: float | None = None
+    senders: list[dict[str, Any]] = Field(default_factory=list)
+    actions: int
+    failed: int
+    open: bool
+    reply_requested: int | None = None
+    steered: int | None = None
+
+
+class CollapsedSegment(BaseModel):
+    """One collapsed work/quiet segment within a condensed history page.
+
+    ``first_id`` is the first PAINTING record key (TurnSummary anchorRecordId),
+    while ``[span_start_id..span_end_id]`` is the inclusive raw journal span
+    (including any leading empty tool-call-only assistant row so lazy expand
+    restores ``argsByCall`` without an extra lookup).
+    """
+
+    id: str
+    run_key: str
+    segment_key: str
+    first_id: str
+    span_start_id: str
+    span_end_id: str
+    first_seq: int | None = None
+    last_seq: int | None = None
+    first_ts: float
+    last_ts: float
+    row_count: int
+    paintable_count: int
+    saw_work: bool
+    is_step: bool
+    closes_quietly: bool = False
+    quiet_close_id: str | None = None
+    after_answer: bool = False
+    completed: bool = False
+    has_narration_rows: bool = False
+    all_cross_session: bool = False
+    label_kind: dict[str, str] | None = None
+    action_count: int
+    failed_count: int
+    worked_seconds: float | None = None
+    partial: bool = False
+    complete: bool = True
+    cross_session_action_count: int = 0
+    cross_session_worked_seconds: float | None = None
+    action_buckets: list[CollapsedSegmentActionBucket] = Field(default_factory=list)
+    intents: list[str] = Field(default_factory=list)
+    group: CollapsedSegmentQuietGroup | None = None
+    internal: dict[str, Any] | None = None
+    media: list[CollapsedSegmentMedia] = Field(default_factory=list)
+    media_count: int = 0
+    stamp_ts: float | None = None
+    carries_turn_head: bool = False
+    has_internal_origin: bool = False
+    exits_receipt_context: bool = False
+    receipt_sender: str | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class HistorySpanPage(BaseModel):
+    """One bounded forward chunk of raw rows for ``GET .../history/span`` lazy bar expand."""
+
+    entries: list[HistoryEntry]
+    has_more_in_span: bool
+    next_after_id: str | None = None
+    remaining_rows: int = 0
+    journal_generation: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    journal_order_state: Literal["ready", "building", "unsupported", "unavailable"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    inline_ui: dict[str, Any] | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class HistoryPage(BaseModel):
@@ -856,6 +1016,9 @@ class HistoryPage(BaseModel):
     journal_missing_ids: list[str] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    # Absent for legacy viewers, never a condition of serving a prose page.
+    inline_ui: dict[str, Any] | None = Field(default=None, exclude_if=lambda value: value is None)
+
     entries: list[HistoryEntry]
     has_more: bool
     cursor_missing: bool
@@ -896,6 +1059,16 @@ class HistoryPage(BaseModel):
     #: row — an anchored page reports True as soon as a cap dropped rows from it,
     #: because a jump window never claims its oldest run is whole.
     head_cut: bool | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: Condensed transcript loading fields — ABSENT unless the request carried
+    #: ``condensed=1`` so ``condensed=0`` legacy responses stay byte-identical.
+    condensed: bool | None = Field(default=None, exclude_if=lambda value: value is None)
+    condensed_state: Literal["indexed", "streaming", "unsupported"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    collapsed_segments: list[CollapsedSegment] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    next_before_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 #: How a child's transcript read ended, when the absence of rows needs naming.

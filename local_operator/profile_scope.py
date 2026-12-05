@@ -699,6 +699,17 @@ def durable_write_refusal(intent: "DurableWriteIntent", reason: str = "no_seam")
     article = "an" if intent.kind == "agent" else "a"
     if intent.operation == "hub_pull":
         return hub_pull_refusal(reason)
+    if intent.operator_only:
+        # Model-facing: never tell an unattended agent to retry the same
+        # provider change in a less privileged-looking conversation scope.
+        if reason == "declined":
+            return "The operator declined the routing change; nothing was saved. Do not retry it."
+        if reason in {"no_seam", "unavailable"}:
+            return (
+                "Couldn't ask the operator (no approval surface attached); nothing was saved. "
+                "Ask on an attached surface."
+            )
+        return "The approval channel failed before the operator could answer; nothing was saved."
     if reason == "declined":
         return (
             f"the user declined to save this {intent.kind} for every conversation, so "
@@ -1311,11 +1322,24 @@ class ScopedTeamRegistry:
             return row
         return self.global_registry.get_team(team_id, recovery_wait=recovery_wait)
 
-    def get_team_by_name(self, name: str, *, recovery_wait: float | None = None) -> Any | None:
+    def get_team_by_name(
+        self, name: str, *, recovery_wait: float | None = None, require_loaded: bool = False
+    ) -> Any | None:
         row = self.session_registry.get_team_by_name(name, recovery_wait=recovery_wait)
         if row is not None:
-            return row
-        return self.global_registry.get_team_by_name(name, recovery_wait=recovery_wait)
+            if not require_loaded:
+                return row
+            # An unloaded local shadow is unavailable, not permission to fall
+            # back to a same-name account team with different authority.
+            loaded = self.session_registry.get_team_by_name(
+                name, recovery_wait=recovery_wait, require_loaded=True
+            )
+            return loaded if loaded is not None and loaded.id == row.id else None
+        if not require_loaded:
+            return self.global_registry.get_team_by_name(name, recovery_wait=recovery_wait)
+        return self.global_registry.get_team_by_name(
+            name, recovery_wait=recovery_wait, require_loaded=True
+        )
 
     # -- writes: the SCOPE IS THE CALLER'S, never a default in here -----------
     def create_team(self, fields: Any, *, scope: Scope) -> Any:
@@ -2012,6 +2036,8 @@ def _agent_edit_fields(row: Any, *, name: str | None = None) -> Any:
         security_prompt=row.security_prompt,
         hosting=row.hosting,
         model=row.model,
+        suggested_model=row.suggested_model,
+        suggested_effort=row.suggested_effort,
         description=row.description,
         tags=list(row.tags or []),
         categories=list(row.categories or []),

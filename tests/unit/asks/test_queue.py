@@ -759,6 +759,21 @@ def test_reconcile_writes_only_the_timeout_row_for_a_deadline(tmp_path: Path):
     assert written == [store.timeout_row_id(ask_id)]
     assert session.batches[0][0].custom_type == "ask_timeout"
     assert session.batches[0][0].attribution == "system"
+    assert "tool_call_id" not in session.batches[0][0].details
+
+
+def test_timeout_row_includes_tool_call_id_when_non_empty(tmp_path: Path):
+    session = FakeSession()
+    queue = _queue(tmp_path, session, now=BASE)
+    ask_id = queue.enqueue(_questions(text="Deploy now?"), 120, tool_call_id="tc-ask-42")[
+        "details"
+    ]["ask_id"]
+    queue._now = lambda: BASE + 200_000
+    written = _run(queue.reconcile())
+    assert written == [store.timeout_row_id(ask_id)]
+    details = session.batches[0][0].details
+    assert details["tool_call_id"] == "tc-ask-42"
+    assert details["questions"][0]["question"] == "Deploy now?"
 
 
 def test_a_declined_ask_writes_the_response_row(tmp_path: Path):
@@ -2209,3 +2224,112 @@ def test_question_shape_carries_a_command_only_when_present_and_never_on_a_bridg
         assert "command" not in row and "command_target" not in row, bad
     # An unknown target on a hand-built row reads as the default, "agent".
     assert _question_shape({**base, "command_target": "peer"})["command_target"] == "agent"
+
+
+def test_reconcile_after_respond_skips_redundant_disk_reads_and_folds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stat-validated ``asks.jsonl`` cache skips redundant reads/folds on reconcile."""
+    session = FakeSession()
+    queue = _queue(tmp_path, session, now=BASE)
+    ask_id = queue.enqueue(_questions(), 120)["details"]["ask_id"]
+    assert queue.respond(ask_id, {"q0": ["yes"]}, by="desktop")["ok"] is True
+
+    read_calls = 0
+    fold_calls = 0
+    real_read = store.read_events
+    real_fold = store.fold
+
+    def spy_read(*args: Any, **kwargs: Any) -> Any:
+        nonlocal read_calls
+        read_calls += 1
+        return real_read(*args, **kwargs)
+
+    def spy_fold(*args: Any, **kwargs: Any) -> Any:
+        nonlocal fold_calls
+        fold_calls += 1
+        return real_fold(*args, **kwargs)
+
+    monkeypatch.setattr(store, "read_events", spy_read)
+    monkeypatch.setattr(store, "fold", spy_fold)
+
+    # ``respond`` already ran ``_refresh()``, populating the stat+fold cache.
+    # Reconciling immediately after must hit the cache with 0 disk reads; the
+    # fold only runs once after ``deliver_ask_messages`` adds the durable row
+    # to ``present_row_ids``.
+    delivered = _run(queue.reconcile())
+    assert delivered == [store.response_row_id(ask_id)]
+    assert read_calls == 0, f"expected 0 redundant asks.jsonl disk reads, got {read_calls}"
+    # Exactly 1 fold (for the post-delivery _refresh after transcript.has_entry flipped).
+    assert fold_calls == 1, f"expected 1 fold after delivery state changed, got {fold_calls}"
+
+    # A second idempotent reconcile with no file or transcript changes hits both caches.
+    assert _run(queue.reconcile()) == []
+    assert read_calls == 0
+    assert fold_calls == 1
+
+
+def test_external_edit_and_deadline_crossing_invalidate_ask_queue_cache(tmp_path: Path) -> None:
+    """Mutation negative controls: external append AND clock deadline crossing invalidate."""
+    session = FakeSession()
+    now_holder = [BASE]
+    queue = AskQueue(session, config_dir=tmp_path, session_id="s1", clock=lambda: now_holder[0])
+    ask_id = queue.enqueue(_questions(), 120)["details"]["ask_id"]
+    rec_open = queue.find(ask_id)
+    assert rec_open is not None and rec_open["status"] == store.STATUS_OPEN
+
+    # 1. Clock advances across ``expires_at`` with zero file edits -> fold invalidates.
+    now_holder[0] = BASE + 120_000
+    rec_timed_out = queue.find(ask_id)
+    assert rec_timed_out is not None and rec_timed_out["status"] == store.STATUS_TIMED_OUT
+
+    # 2. Clock advances across ``window_end`` -> fold invalidates to expired.
+    now_holder[0] = BASE + 120_000 + store.LATE_WINDOW_S * 1000 + 1
+    rec_expired = queue.find(ask_id)
+    assert rec_expired is not None and rec_expired["status"] == store.STATUS_EXPIRED
+
+    # 3. External writer appends a new ask directly to asks.jsonl -> stat changes -> reloads!
+    now_holder[0] = BASE + 10_000
+    external = {
+        "v": store.EVENT_SCHEMA,
+        "kind": store.EVENT_QUEUED,
+        "ask_id": "a-ext-1",
+        "at": BASE + 10_000,
+        "expires_at": BASE + 130_000,
+        "timeout_s": 120,
+        "urgent": False,
+        "questions": _questions(),
+    }
+    assert store.append_event(queue.session_dir, external) is True
+    found = queue.find("a-ext-1")
+    assert found is not None and found["status"] == store.STATUS_OPEN
+
+
+def test_relay_derivation_still_sees_origin_updates_while_local_log_is_cached(
+    tmp_path: Path,
+) -> None:
+    """Origin updates remain live even when the watcher's own ``asks.jsonl`` is stat-cached."""
+    origin_session = FakeSession()
+    watcher_session = FakeSession()
+    origin_queue = AskQueue(
+        origin_session, config_dir=tmp_path, session_id="origin", clock=lambda: BASE
+    )
+    watcher_queue = AskQueue(
+        watcher_session, config_dir=tmp_path, session_id="watcher", clock=lambda: BASE
+    )
+    origin_id = origin_queue.enqueue(_questions(), 120)["details"]["ask_id"]
+    relayed = watcher_queue.enqueue_relay(f"origin/{origin_id}")
+    assert relayed["ok"] is True, relayed
+    relay_id = str(relayed["details"]["ask_id"])
+
+    # Warm watcher's local cache.
+    before = watcher_queue.find(relay_id)
+    assert before is not None and before["status"] == store.STATUS_OPEN
+
+    # Answer on the ORIGIN session only — watcher's asks.jsonl is completely untouched!
+    assert origin_queue.respond(origin_id, {"q0": ["yes"]}, by="desktop")["ok"] is True
+
+    # Watcher MUST immediately see the origin's answer via fresh relay derivation.
+    after = watcher_queue.find(relay_id)
+    assert after is not None and after["status"] == store.STATUS_ANSWERED
+    assert after.get("answers") == {"q0": ["yes"]}

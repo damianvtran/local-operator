@@ -168,12 +168,18 @@ async def test_the_card_never_overflows_its_box_at_any_height() -> None:
     the card actually clipped its footer (8-11) sat below its floor, so it
     passed throughout — a guard whose range excluded the failure it named.
     """
-    for height in (6, 8, 10, 11, 12, 14, 16, 18, 20, 24, 30, 40, 60):
-        app = _real_app()
-        async with app.run_test(size=(100, height)) as pilot:
-            await pilot.pause()
-            targets = _targets(*[CODE_ANSWER for _ in range(20)])
-            screen = await _open(app, targets, pilot)
+    heights = (6, 8, 10, 11, 12, 14, 16, 18, 20, 24, 30, 40, 60)
+    app = _real_app()
+    targets = _targets(*[CODE_ANSWER for _ in range(20)])
+    async with app.run_test(size=(100, heights[0])) as pilot:
+        await pilot.pause()
+        screen = await _open(app, targets, pilot)
+        for height in heights:
+            if app.size.height != height:
+                await pilot.resize_terminal(100, height)
+                await pilot.pause()
+                await pilot.pause()
+            assert app.size.height == height
             card = screen.query_one(".copy-picker")
             lines = screen.render_lines_for_test()
             # A hidden card is the correct answer below the chrome floor, and
@@ -187,19 +193,8 @@ async def test_the_card_never_overflows_its_box_at_any_height() -> None:
 
 @pytest.mark.asyncio
 async def test_the_footer_is_painted_or_the_card_is_not_drawn_at_all() -> None:
-    """Asserted against the PAINTED frame, across both axes.
-
-    `render_lines_for_test` cannot see this: it builds strings, and a row too
-    wide for the pane wraps in the compositor. At 36 columns the helper
-    reported the footer while the frame had pushed it off the card, so a test
-    reading the helper could not catch it.
-
-    The contract is two-sided — either the footer is on screen, or the card
-    drew nothing. A half-card with no way out advertised is the defect; an
-    absent card on a terminal that cannot hold one is a degraded frame, and
-    Esc still leaves it.
-    """
-    for width, height in (
+    """Asserted against the PAINTED frame, across both axes."""
+    sizes = (
         (100, 8),
         (100, 10),
         (100, 11),
@@ -211,11 +206,17 @@ async def test_the_footer_is_painted_or_the_card_is_not_drawn_at_all() -> None:
         (40, 24),
         (60, 24),
         (80, 14),
-    ):
-        app = _real_app()
-        async with app.run_test(size=(width, height)) as pilot:
-            await pilot.pause()
-            screen = await _open(app, _targets(CODE_ANSWER), pilot)
+    )
+    app = _real_app()
+    async with app.run_test(size=sizes[0]) as pilot:
+        await pilot.pause()
+        screen = await _open(app, _targets(CODE_ANSWER), pilot)
+        for width, height in sizes:
+            if (app.size.width, app.size.height) != (width, height):
+                await pilot.resize_terminal(width, height)
+                await pilot.pause()
+                await pilot.pause()
+            assert (app.size.width, app.size.height) == (width, height)
             frame = _painted(app)
             card = screen.query_one(".copy-picker")
             if card.display:
@@ -255,26 +256,19 @@ async def test_the_footer_is_always_the_last_drawn_row() -> None:
     fits = "↑↓ move · enter copy · esc quit"
     overflows = "↑↓ move · shift+↑↓ preview · enter copy · esc quit"
     long_answer = "\n".join(f"line {index}" for index in range(200))
+    heights = (14, 20, 30, 50)
     seen = set()
-    for height in (14, 20, 30, 50):
-        for body in (CODE_ANSWER, long_answer):
-            app = _real_app()
-            async with app.run_test(size=(100, height)) as pilot:
-                await pilot.pause()
-                screen = await _open(app, _targets(body), pilot)
-                # Whether the hint belongs is the pane's question, not the
-                # fixture's: a short answer overflows a 14-row card's preview
-                # too, and asserting otherwise would pin the fixture rather
-                # than the rule.
-                #
-                # Read off the PAINTED FRAME — whether the pane drew a `… N
-                # more lines` marker — and not from the predicate under test.
-                # Round 1 (MAJOR-1) found this test deriving `expected` from
-                # the very expression the footer used, so it asserted the
-                # implementation against itself and passed for ANY predicate,
-                # including the one that was wrong. The marker is the user's
-                # evidence that the preview overflows, so it is the right
-                # thing for the footer to be checked against.
+    for body in (CODE_ANSWER, long_answer):
+        app = _real_app()
+        async with app.run_test(size=(100, heights[0])) as pilot:
+            await pilot.pause()
+            screen = await _open(app, _targets(body), pilot)
+            for height in heights:
+                if app.size.height != height:
+                    await pilot.resize_terminal(100, height)
+                    await pilot.pause()
+                    await pilot.pause()
+                assert app.size.height == height
                 lines = screen.render_lines_for_test()
                 scrollable = any("more lines" in line for line in lines)
                 expected = overflows if scrollable else fits
@@ -565,11 +559,17 @@ async def test_the_overflow_marker_agrees_with_the_header_at_every_width() -> No
     the contradiction was visible in one pane."""
     body = "\n".join(f"line {index} of an answer long enough to wrap here" for index in range(79))
     checked = 0
-    for width in (60, 70, 100):
-        app = _real_app()
-        async with app.run_test(size=(width, 30)) as pilot:
-            await pilot.pause()
-            screen = await _open(app, _targets(body), pilot)
+    widths = (60, 70, 100)
+    app = _real_app()
+    async with app.run_test(size=(widths[0], 30)) as pilot:
+        await pilot.pause()
+        screen = await _open(app, _targets(body), pilot)
+        for width in widths:
+            if app.size.width != width:
+                await pilot.resize_terminal(width, 30)
+                await pilot.pause()
+                await pilot.pause()
+            assert app.size.width == width
             lines = screen.render_lines_for_test()
             header = next(line for line in lines if line.startswith("Preview · "))
             total = int(header.split("·")[1].strip().split()[0])

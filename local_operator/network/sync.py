@@ -60,6 +60,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
+from local_operator.atomic_files import atomic_write_text
 from local_operator.session.approval_policy import OVERRIDE_FILENAME
 from local_operator.session.runtime.artefact_names import SIGNAL_REFUSALS_NAME
 
@@ -109,6 +110,11 @@ NETWORK_DIRNAME = "network"
 REPLICA_DIRNAME = "replicas"
 REPLICA_CURSOR_NAME = "sync.json"
 STAGING_DIRNAME = "staging"
+#: Where a REFUSED replica recovery is moved (mesh-origin-stamp, security review
+#: S-1). Outside ``sessions/`` for the reason ``staging_dir`` is: nothing that
+#: lists, resumes or sweeps sessions looks here, so a copy whose origin stamps
+#: could not be lowered never appears as a conversation, yet nothing is deleted.
+QUARANTINE_DIRNAME = "quarantine"
 
 #: ``attachments/<ref>.bin`` — the store-relative spelling blobs travel under, so
 #: the two sides cannot disagree about where a blob lives.
@@ -378,9 +384,29 @@ ATTACHMENT_SIDECAR_SUFFIX = ".json"
 #: ``tests/unit/network/test_sync_copy_set.py``, which also proves that every
 #: entry the retention module calls bookkeeping is on one list or the other.
 EXCLUDED_ENTRIES: dict[str, str] = {
+    # Authority is local routing policy, not portable session content. Even a
+    # same-id replica must not inherit permission to interrupt on another host.
+    "notification-authority.json": "operator notification grant applies only on the issuing device",
     ".file-provenance": "owner-local witnesses; replicas/imports cannot issue proofs",
     ".file-provenance.initialized.json": "origin-local incarnation; never copied/rebuilt",
+    # THE P3 SEALED SNAPSHOTS (``network/mentioned_file_read``): a byte copy of a
+    # transcript-named file that may live OUTSIDE the scratchpad. Its only
+    # authorised reader is ``net_mentioned_file``, which re-checks the P1 account
+    # binding and P2 proof and writes an audit row before every byte. As a
+    # content tree it would be served by ``net_sync`` (``view`` only, no P1, no
+    # audit) and pushed to replicas, so it never travels; a deleting move deletes
+    # it with the source, and the destination re-establishes on its next stat.
+    "mentioned-file-versions": (
+        "owner-local sealed snapshots; bytes only through the P1/P2/audited op"
+    ),
     "profile-backups": "origin-local before-images; never portable approval or action authority",
+    # THE TEAM BRIDGE EXCERPT MEMO (``team_bridge.card_projection.EXCERPT_MEMO_NAME``):
+    # digests pointing into THIS device's display-body store, kept only so a restart
+    # inside the provider's cache TTL re-renders the same card bytes. Another device
+    # has neither the rows nor the warm cache, so a copy would protect nothing.
+    "bridge-excerpt-memo.json": (
+        "device-local cache-stability digests into this device's display-body store"
+    ),
     # THE INBOX'S TWO TRANSPORT LOCKS (``session/runtime/inbox``): empty
     # coordination files whose only meaning is "a writer/reader on THIS device is
     # inside the spool transaction". Copying one would carry a lock with no
@@ -460,6 +486,7 @@ EXCLUDED_ENTRIES: dict[str, str] = {
     # NEW owner. Copying it would leave the moved session stamped as this
     # device's.
     "mesh.json": "the ownership stamp, rewritten by whoever adopts the copy",
+    "local-team-binding.json": "local authority journal, never inherited from a peer",
     # Describes a replica, means nothing inside a session.
     REPLICA_CURSOR_NAME: "the replica cursor, which is about this device's copy",
     # The DESKTOP sidebar's destination layout (``server.sidebar_layout``): which
@@ -527,6 +554,7 @@ EXCLUDED_ENTRIES: dict[str, str] = {
     # and that unlink can leave one behind, and ``mobility``'s recovery removes it
     # rather than treating it as content.
     "ready.json": "the move's own boot marker, not session content",
+    ".skill-pin-original": "an adopter's rollback copy of the verified attachment, never content",
     # An UPDATE WINDOW's marker (``session/runtime/inbox.UPDATE_WINDOW_NAME``): a live
     # process's note to its successor that it is moving to a new build. On the
     # destination it would tell an unrelated runtime that an update it never ran was
@@ -602,6 +630,22 @@ EXCLUDED_ENTRIES: dict[str, str] = {
     # that used the approvals feature refused with `unlisted_content` and told
     # the user to delete the record (round-4 review, blocker).
     OVERRIDE_FILENAME: "the conversation's own approval choice; a copy must start without it",
+    # Radient Guard C4 work-only per-session files (``guard/session_scope.py``,
+    # ``session/temporary.py``): strictly host-bound. Moving or copying a
+    # session to another device must never carry this host's work-scope binding,
+    # durable read-only seal, or host-only private marker (a copied session
+    # already has transcript history so it cannot be bound fresh on destination).
+    ".guard-private": (
+        "host-local Radient Guard irreversible private veto; never copied onto another device"
+    ),
+    ".guard-sealed": (
+        "host-local Radient Guard one-way seal for a finished work session; "
+        "never copied onto another device"
+    ),
+    ".guard-work-scope.json": (
+        "host-local Radient Guard work-session binding tied to this install's key and policy_gen; "
+        "never copied onto another device"
+    ),
     # OPERATING-SYSTEM FOLDER METADATA (``OS_METADATA_NAMES`` below). Finder writes
     # ``.DS_Store`` into every folder a user opens, so before this entry a deleting move
     # of any Mac session someone had browsed refused with ``unlisted_content`` and told
@@ -739,9 +783,7 @@ def write_replica_cursor(root: Path, session_id: str, payload: dict[str, Any]) -
     directory = replica_dir(root, session_id)
     directory.mkdir(parents=True, exist_ok=True)
     target = directory / REPLICA_CURSOR_NAME
-    tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
-    os.replace(tmp, target)
+    atomic_write_text(target, json.dumps(payload, indent=2, sort_keys=True), hidden=True)
     return target
 
 
@@ -1269,6 +1311,7 @@ def _member_stamps(
     attachments_dir: Path,
     *,
     whole_transcript: bool = False,
+    staged_original_attachment: Path | None = None,
 ) -> dict[str, _MemberStamp]:
     """ONE pass over the copy set: every member's digest, size and stat.
 
@@ -1292,7 +1335,13 @@ def _member_stamps(
     directory = Path(directory)
     stamps: dict[str, _MemberStamp] = {}
     for name in list(COPY_SET_NAMES) + family_entries(directory):
-        path = directory / name
+        # Rollback recovery must prove the original bytes under the original wire
+        # name without first replacing a staged file. No other member is substituted.
+        path = (
+            staged_original_attachment
+            if name == "attachment.json" and staged_original_attachment is not None
+            else directory / name
+        )
         try:
             if name == TRANSCRIPT_NAME:
                 raw = path.read_bytes()
@@ -1565,7 +1614,13 @@ def plan_id(
     )
 
 
-def copy_content_digest(directory: Path, session_id: str, attachments_dir: Path) -> str:
+def copy_content_digest(
+    directory: Path,
+    session_id: str,
+    attachments_dir: Path,
+    *,
+    staged_original_attachment: Path | None = None,
+) -> str:
     """``_content_digest`` for a MOVE: whole transcript, names an adopter writes skipped.
 
     What a move compares across devices: the source's own directory against the copy the
@@ -1575,12 +1630,16 @@ def copy_content_digest(directory: Path, session_id: str, attachments_dir: Path)
     taken whole because a move carries every byte of it (``_safe_region``'s cut is for a
     live source, and cutting it here is what deleted a torn tail in review round 2).
     """
-    return _content_digest(
-        directory,
+    return _content_digest_from(
+        _member_stamps(
+            directory,
+            session_id,
+            attachments_dir,
+            whole_transcript=True,
+            staged_original_attachment=staged_original_attachment,
+        ),
         session_id,
-        attachments_dir,
         skip=ADOPTED_LOCALLY,
-        whole_transcript=True,
     )
 
 
@@ -2027,6 +2086,22 @@ def _cached_served_bytes(root: Path, session_id: str, plan: str, name: str) -> i
     return stamp.served_bytes if stamp is not None else None
 
 
+def read_open_span(handle: Any, *, offset: int, limit: int, size: int) -> tuple[bytes, int, bool]:
+    """``(span, size, eof)`` of ``[offset, offset + limit)`` from an ALREADY-OPENED file.
+
+    THE ONE SHARED FRAMING PRIMITIVE (mesh-lane ruling, 2026-11-18, for the session
+    move's working-set transfer in ``workset_move``). Deliberately over an open handle
+    and a caller-measured ``size``, never a path: a caller must have authorised and
+    opened the exact file it serves (``O_NOFOLLOW``, regular, contained) before any
+    byte is read, so there is no public "serve this path" helper to misuse.
+    ``_served_span`` uses it for its regular-member branch with the size it always
+    measured (``stat`` before ``open``), so ``net_sync`` serves byte-identical spans.
+    """
+    handle.seek(offset)
+    span = handle.read(limit)
+    return span, size, offset + len(span) >= size
+
+
 def _served_span(
     path: Path,
     name: str,
@@ -2050,9 +2125,7 @@ def _served_span(
     if name != TRANSCRIPT_NAME or whole_transcript:
         size = path.stat().st_size
         with path.open("rb") as handle:
-            handle.seek(offset)
-            span = handle.read(limit)
-        return span, size, offset + len(span) >= size
+            return read_open_span(handle, offset=offset, limit=limit, size=size)
     if served_len is not None:
         # The safe region is a PREFIX of the file, so the region's bytes in
         # ``[offset, offset + limit)`` are the file's — read at the offset, not by
@@ -3878,6 +3951,52 @@ def _verify_replica_against_cursor(root: Path, session_id: str, source: Path) ->
             )
 
 
+def _quarantine_refused_recovery(
+    root: Path, target: Path, new_id: str, created: tuple[int, int] | None
+) -> bool:
+    """Move a refused recovery's partial copy out of ``sessions/`` (S-1).
+
+    Before the origin-stamp work a refused copy was simply left un-promoted under
+    ``sessions/<new_id>`` (deliberately: this layer never deletes). That copy is
+    now a hazard, not just clutter: if the copy or the downgrade stopped partway,
+    it can hold stamps that still read ``verified: true``, and anything that lists
+    sessions would offer it as a conversation. A rename keeps the no-delete rule
+    and takes it out of every session reader's view in one step.
+
+    ``target`` was created by this call (``promote_replica`` refuses an existing
+    one before claiming), so only this call's own bytes move. Best-effort: a
+    rename that fails is logged and the original refusal still propagates.
+
+    CALLED WHILE THE COPY IS STILL CLAIMED (review R2-2), and it carries its
+    ``.session.pid`` out with it. Returns True once nothing is left at ``target``
+    (moved, or never there), having dropped that claim at the landing; False when
+    the rename failed, with the claim KEPT, so the copy left under ``sessions/``
+    still reads as owned to listings and sweeps for as long as this process lives.
+    """
+    # Routed through the session-cleanup module (tests/unit/session/
+    # test_no_session_deletion.py): this is a rename OUT of ``sessions/``, and
+    # every such call lives behind cleanup.py's guards. The guard proves the tree
+    # is the one this call created (``created`` is its st_dev/st_ino, recorded
+    # right after the claim) and that the claim still names this pid. It renames
+    # it to network/quarantine/<new_id> without replacing anything, deletes
+    # nothing, and drops the claim only at the landing.
+    from local_operator.session.cleanup import quarantine_claimed_session_dir
+
+    landing = quarantine_claimed_session_dir(
+        target,
+        config_dir=Path(root),
+        created=created,
+        reason=f"refused recovery of {new_id}",
+        actor="sync.promote_replica",
+    )
+    if landing is None:
+        logger.error("sync: a refused recovery of %s could not be moved out of sessions/", new_id)
+        return False
+    if landing != target:
+        logger.warning("sync: the refused recovery of %s was moved to %s", new_id, landing)
+    return True
+
+
 def promote_replica(root: Path, session_id: str, *, new_id: str = "") -> dict[str, Any]:
     """Turn a replica into a LOCAL session under a freshly minted id.
 
@@ -3935,8 +4054,13 @@ def promote_replica(root: Path, session_id: str, *, new_id: str = "") -> dict[st
 
     claim_session(target)
     copied: list[str] = []
+    # The created directory's identity, so a refused copy can be quarantined by
+    # proof of "this call made it" (inode), not by its name alone.
+    created: tuple[int, int] | None = None
     try:
         target.mkdir(parents=True, exist_ok=True)
+        made = os.lstat(target)
+        created = (made.st_dev, made.st_ino)
         # The replica is peer-authored too. Validate its links as one graph against
         # the NEW session root before copying files or publishing shared attachments.
         carried_links = [{"name": name, "link": link} for name, link in tree_link_entries(source)]
@@ -4040,8 +4164,31 @@ def promote_replica(root: Path, session_id: str, *, new_id: str = "") -> dict[st
         except BaseException:
             _unlink_at(target, staged_boundary.name, target_scope)
             raise
-    except (OSError, SyncRefused) as exc:
-        release_session(target)
+        # IMPORTED STAMPS ARE EVIDENCE ONLY (mesh-origin-stamp M-4, R2-1): every
+        # mesh origin stamp in the recovered copy is lowered to ``verified: false``
+        # whoever minted it, while the new id is still claimed and before anything
+        # can run it. ANY failure, here or in the copy above, refuses the recovery
+        # (the handler below), which moves the copy out of ``sessions/`` rather
+        # than leave one whose stamps may still read verified.
+        from local_operator.network.origin import downgrade_stamps
+
+        downgrade_stamps(target)
+        from local_operator.network.move_team import require_replica_reauthorization
+
+        require_replica_reauthorization(target)
+    except Exception as exc:  # noqa: BLE001 — every failure here is a refusal, not a crash
+        # ``Exception``, not ``(OSError, SyncRefused)`` (security review S-1): the
+        # replica is peer-authored, so the downgrade can fail in ways no file API
+        # predicts (``ImportStampsRefused`` for a compressed journal, a row crafted
+        # to break the parser). The old handler let those escape, skipping the
+        # claim release and leaving the copy in place with its stamps verified.
+        #
+        # MOVE FIRST, THEN RELEASE (review R2-2): releasing first left an
+        # UNCLAIMED copy under ``sessions/`` (whose stamps may still read
+        # verified) for listings and sweeps to pick up, briefly, or for good if
+        # the move then failed. The quarantine drops the claim at the landing; a
+        # failed move keeps it, and the refusal below still propagates.
+        _quarantine_refused_recovery(Path(root), target, new_id, created)
         if isinstance(exc, SyncRefused):
             raise
         raise SyncRefused(

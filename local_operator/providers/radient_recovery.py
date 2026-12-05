@@ -719,8 +719,19 @@ def usage_limit_recovery_applies(rendered_error: str, provider: str | None) -> b
     ``radient-key`` login flavour (which stores under ``radient``) is covered,
     while an unknown or unrelated provider is not.
     """
-    from local_operator.providers.failover import is_rendered_out_of_credits_error
+    from local_operator.providers.failover import (
+        is_radient_promo_error,
+        is_rendered_billing_error,
+        is_rendered_out_of_credits_error,
+    )
 
+    if is_rendered_billing_error(rendered_error) or is_radient_promo_error(rendered_error):
+        # Radient promotional-credit refusals (``promo_verification_required``,
+        # ``promo_funded_account_required``, ``promo_spend_limit_reached``, etc.)
+        # already carry the server's authoritative billing/verification message
+        # and action URL. Probing ``/v1/me`` to append generic 402 out-of-credits
+        # or email-verification prose would contradict or duplicate them.
+        return False
     if not is_rendered_out_of_credits_error(rendered_error):
         return False
     try:

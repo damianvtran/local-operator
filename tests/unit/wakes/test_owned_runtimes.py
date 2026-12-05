@@ -319,6 +319,52 @@ def test_a_stop_sweeps_an_earlier_invocations_runtime_and_spares_the_unmarked(
                 child.wait(timeout=5)
 
 
+def test_a_build_restart_stop_leaves_owned_runtimes_running(tmp_path: Path, monkeypatch) -> None:
+    """An upgrade's ``kickstart -k`` must not sweep the runtimes the supervisor owns.
+
+    Incident 2026-11-20: every ``lop-update`` SIGTERMed 3-12 wake-owned runtimes
+    through this stop handler, and one mid-turn runtime then held the operator's
+    prompt for ~7 minutes behind a subagent. The restart is recognised by the same
+    fact the restart acts on — this supervisor's generation is not ``current`` —
+    so the stand-in for a stale generation is the probe returning a path. Fails on
+    the pre-fix tree: the marked runtime exits -SIGTERM.
+    """
+    from local_operator import update
+
+    monkeypatch.delenv(owned_runtimes.OWNER_ENV, raising=False)
+    monkeypatch.delenv("LOP_WAKE_SUPERVISOR_ACTIVE", raising=False)
+    monkeypatch.setattr(
+        update,
+        "stale_generation_of_process",
+        lambda pid: tmp_path / "generations" / "20261120T171250Z-0.108.5",
+    )
+    root = tmp_path / "root"
+    root.mkdir()
+    owned = _spawn_stand_in(root, "s3upgrade01", owner="token-from-an-earlier-invocation")
+    try:
+        _await_probe([owned])
+        _stop_a_real_serve(root, monkeypatch, [owned])
+        assert _exited(owned, timeout=2.0) is None, "a build restart swept an owned runtime"
+    finally:
+        if owned.poll() is None:
+            owned.kill()
+            owned.wait(timeout=5)
+
+
+def test_a_restart_probe_that_fails_still_sweeps(monkeypatch) -> None:
+    """The uncertain direction keeps the sweep: a probe fault is not a restart."""
+    from local_operator import update
+    from local_operator.wakes import supervisor
+
+    def boom(pid: int) -> None:
+        raise OSError("ps unavailable")
+
+    monkeypatch.setattr(update, "stale_generation_of_process", boom)
+    assert supervisor._stop_is_build_restart() is False
+    monkeypatch.setattr(update, "stale_generation_of_process", lambda pid: None)
+    assert supervisor._stop_is_build_restart() is False
+
+
 # ---------------------------------------------------------------------------
 # #3028 review r4 MAJOR-2: the marker must not travel past the runtimes the
 # supervisor forks itself. TWO HOPS through the real env builder
@@ -327,11 +373,14 @@ def test_a_stop_sweeps_an_earlier_invocations_runtime_and_spares_the_unmarked(
 # ---------------------------------------------------------------------------
 
 #: Every marker variable, spelled out so this cell runs unchanged on the
-#: pre-r4 tree (which has no ``MARKER_ENVS``) and fails there for the real reason.
+#: pre-r4 tree (which has no ``MARKER_ENVS``) and fails there for the real
+#: reason. The started flag is looked up by name: it is introduced together
+#: with the stamp it pins, so there is no earlier tree to stay runnable on.
 _MARKERS = (
     owned_runtimes.OWNER_ENV,
     "LOP_WAKE_SUPERVISOR_PID",
     "LOP_WAKE_SUPERVISOR_ACTIVE",
+    owned_runtimes.SUPERVISOR_STARTED_ENV,
 )
 
 #: Runs inside hop 1 (a real separate process, so ``os.getpid()`` differs from
@@ -455,7 +504,13 @@ def test_a_wake_runtimes_grandchild_is_never_swept_by_a_later_stop(
             f"marker={hop_two_env.get(owned_runtimes.OWNER_ENV)!r}"
         )
         assert owned_runtimes.OWNER_ENV not in hop_two_env
+        # The started flag IS stamped into hop 1 by design (the boot reads it
+        # once, ``harness.wake.take_supervisor_started``), so it is the one
+        # marker hop 1 may carry; it must still stop there like the others.
+        assert owned_runtimes.SUPERVISOR_STARTED_ENV not in hop_two_env
         for name in _MARKERS[1:]:
+            if name == owned_runtimes.SUPERVISOR_STARTED_ENV:
+                continue
             assert name not in hop_one_env, f"{name} must not be passed on"
     finally:
         for child in children:
@@ -470,13 +525,23 @@ def test_only_the_supervisor_process_itself_stamps(monkeypatch) -> None:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv(owned_runtimes.OWNER_ENV, "tok")
     monkeypatch.setenv(owned_runtimes.SUPERVISOR_PID_ENV, str(os.getpid() + 1))
-    child = {owned_runtimes.OWNER_ENV: "tok", owned_runtimes.SUPERVISOR_PID_ENV: "1"}
+    child = {
+        owned_runtimes.OWNER_ENV: "tok",
+        owned_runtimes.SUPERVISOR_PID_ENV: "1",
+        # An inherited claim: a non-supervisor must drop it too, or the child
+        # boots believing a supervisor already pulled its wakes forward and
+        # skips the boot it actually needs.
+        owned_runtimes.SUPERVISOR_STARTED_ENV: "1",
+    }
     owned_runtimes.stamp_child_env(child)
     assert child == {}
 
     monkeypatch.setenv(owned_runtimes.SUPERVISOR_PID_ENV, str(os.getpid()))
     owned_runtimes.stamp_child_env(child)
-    assert child == {owned_runtimes.OWNER_ENV: "tok"}
+    assert child == {
+        owned_runtimes.OWNER_ENV: "tok",
+        owned_runtimes.SUPERVISOR_STARTED_ENV: "1",
+    }
 
 
 # ---------------------------------------------------------------------------

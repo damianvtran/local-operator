@@ -50,6 +50,15 @@ def test_shipped_wire_namespaces_exist() -> None:
     # audit chain, and so a disposition cannot silently drop a shipped wave.
     assert catalogues.locales() == ("en", "es", "fr", "hi", "ru", "ur", "vi", "zh-CN")
     assert {name for name in catalogues.namespaces("en") if name.startswith("wire.")} == {
+        # A settled ask's state phrase ("Answered, delivering"), painted by the
+        # terminal, the phone projection and the desktop bridge: the ID and the
+        # ask's own few words are composed around it in code, so the phrase
+        # cannot be translated client-side. Carried by the seven translated
+        # locales; each needs its own passed ledger row before it may ship.
+        "wire.ask_receipts",
+        # Agent badges are now fully audited in every supported locale; pin
+        # this single admitted namespace without admitting future wire slices.
+        "wire.agent_badges",
         "wire.errors",
         "wire.errors.agents",
         "wire.errors.auth",
@@ -65,6 +74,18 @@ def test_shipped_wire_namespaces_exist() -> None:
         # the frame still inherits that one English sentence mid-sentence.
         "wire.errors.hosting",
         "wire.errors.media",
+        # Amazon Bedrock connect/credential refusals (`providers/bedrock/errors.py`),
+        # rendered verbatim by the desktop's provider-connect surface.
+        "wire.errors.bedrock",
+        # The Bedrock sign-in flow's progress/prompt copy (`providers/bedrock/login.py`,
+        # `sso_login.py`) shown by `lop login bedrock`, the TUI and desktop connect.
+        "wire.login.bedrock",
+        # Connect-provider copy finished in-process: API-key check verdicts and
+        # the router suggestion's display name (desktop fr census, 2026-11).
+        "wire.providers.connect",
+        # A refused-for-good OAuth sign-in (Google Cloud session control): the
+        # failover notice and the `lop login-status` state words. DEFERRED.
+        "wire.providers.reauth",
         # Agent profile pictures: the refusals `PUT /v1/agents/{id}/avatar` returns
         # (unsupported_type, too_large, too_many_pixels, undecodable, not_found,
         # imaging_unavailable, empty_body), rendered by the desktop and phone
@@ -98,6 +119,10 @@ def test_shipped_wire_namespaces_exist() -> None:
         "wire.settings",
         "wire.settings.keymap",
         "wire.settings.hub_defaults",
+        # The transcript layout switch (`display.transcript_display`) is its own
+        # child for the same reason: its six keys never move wire.settings'
+        # audited source hash.
+        "wire.settings.transcript_display",
         # The org Agent Hub section (Radient Team only) is its own child so its
         # copy never moves the audited wire.settings locale hashes.
         "wire.settings.hub_org",
@@ -114,6 +139,15 @@ def test_shipped_wire_namespaces_exist() -> None:
         # The OpenRouter host-speed settings row (English-only, own namespace so
         # the audited wire.settings hash is untouched).
         "wire.host_speed",
+        # The per-runtime memory guard's settings rows and the sessions tool's
+        # force-stop copy (runtime memory-runaway incident, 2026-11-24): own
+        # namespace so the audited wire.settings and wire.sessions hashes stay put;
+        # carried by the seven locales, each needing its own passed ledger row.
+        "wire.runtime_memory",
+        # The sessions tool's idle-only REMOTE stop receipts and approval prompt:
+        # own namespace so the audited wire.sessions hash stays put; carried by the
+        # seven locales, each needing its own passed ledger row.
+        "wire.sessions_remote_stop",
         # Radient Saver's settings row and fail-open notices (own namespace so the
         # audited wire.settings hash is untouched).
         "wire.radient_saver",
@@ -151,11 +185,19 @@ def test_shipped_wire_namespaces_exist() -> None:
         # Its own namespace so no audited catalogue's hash moves; the
         # translation wave lands its seven locales in a follow-up.
         "wire.tool_rows.bridge",
+        # Team Integrations consent asks (RFC §8.2 C4): the host-filed approval
+        # card for publish/mint/rotate/hook/install. Its own namespace.
+        "wire.team_integrations",
         # The Team Bridge egress latch (S-38, PR #3796): the latched approval
         # card's caution, the missing-Allow-all line, the full-request label,
         # the suspended-grant notice and the refused `approvals auto` receipt.
         # Its own namespace so no audited catalogue's hash moves.
         "wire.bridge_taint",
+        # A chief of staff's community post approval card (RFC v2.4 §5.9,
+        # `community/agent_ops.py`): raised by the runtime, painted on every
+        # surface. Its own namespace so no audited catalogue's hash moves;
+        # English-only (coverage allowance) while the community ships dark.
+        "wire.community",
         # The reply guard's skipped double send (#3377 follow-up, design D1/D2):
         # a dedicated verb and expanded sentence as a CHILD of the bridge rows,
         # so the 85 audited `wire.tool_rows.bridge` bytes and their ledger
@@ -184,6 +226,17 @@ def test_shipped_wire_namespaces_exist() -> None:
         # Its own namespace so no audited catalogue's hash moves; its seven
         # locales ride the same PR with their own ledger rows.
         "wire.github",
+        # Effective-team provenance reasons are an approved populated child,
+        # not a stub or a prefix-wide exemption from the exact inventory.
+        "wire.teams.effective",
+        # Per-session voice mode: its route refusals, spoken phrases and its
+        # settings section. Its own namespace so no audited catalogue's hash
+        # moves; all seven locales carry it, each with its own audit ledger rows.
+        "wire.voice",
+        # Opt-in VPN keep-alive settings section and rows. Its own namespace so
+        # no audited catalogue's hash moves; all seven locales carry it with
+        # independent audit ledger receipts.
+        "wire.vpn",
     }
     for namespace in _PENDING_EXTRACTION:
         assert catalogues.load_catalogue("en", namespace) == {}
@@ -200,6 +253,7 @@ def test_shipped_wire_namespaces_exist() -> None:
     # below still reject undeclared additions, removals and emptied namespaces.
     assert catalogues.load_catalogue("en", "wire.settings.hub_defaults") != {}
     assert catalogues.load_catalogue("en", "wire.settings.account_policy") != {}
+    assert catalogues.load_catalogue("en", "wire.teams.effective") != {}
     assert catalogues.load_catalogue("en", "wire.slash") != {}
     assert catalogues.load_catalogue("en", "wire.slash.library") != {}
     assert catalogues.load_catalogue("en", "wire.errors.notifications") != {}
@@ -219,7 +273,12 @@ def test_shipped_wire_namespaces_exist() -> None:
 
 @pytest.mark.parametrize(
     "target_namespace",
-    ["wire.errors.files", "wire.errors.sdk_spec", "wire.settings.account_policy"],
+    [
+        "wire.errors.files",
+        "wire.errors.sdk_spec",
+        "wire.settings.account_policy",
+        "wire.teams.effective",
+    ],
 )
 @pytest.mark.parametrize("mutation", ["unexpected-namespace", "missing-declared", "empty-declared"])
 def test_exact_wire_namespace_contract_rejects_mutations(
@@ -389,3 +448,174 @@ def test_the_bundle_identity_covers_the_eager_set(
     )
     # Identical file bytes, different split: the identity must still differ.
     assert eager["content_sha256"] != deferred["content_sha256"]
+
+
+def test_load_catalogue_caches_hits_and_defends_against_caller_mutation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Repeated ``load_catalogue`` reads hit the cache and return isolated copies."""
+    root = tmp_path / "catalogues"
+    (root / "en").mkdir(parents=True)
+    (root / "en" / "demo.json").write_text(json.dumps({"demo.hello": "Hello"}), encoding="utf-8")
+    monkeypatch.setattr(catalogues, "_CATALOGUES", root)
+    catalogues.clear_catalogue_cache()
+
+    loads_count = 0
+    real_loads = json.loads
+
+    def counting_loads(raw: str) -> object:
+        nonlocal loads_count
+        loads_count += 1
+        return real_loads(raw)
+
+    monkeypatch.setattr(catalogues.json, "loads", counting_loads)
+
+    first = catalogues.load_catalogue("en", "demo")
+    second = catalogues.load_catalogue("en", "demo")
+    assert first == {"demo.hello": "Hello"}
+    assert second == {"demo.hello": "Hello"}
+    assert loads_count == 1
+
+    # Mutating the returned dict must not corrupt the cached entry.
+    first["demo.hello"] = "Mutated"
+    assert catalogues.load_catalogue("en", "demo") == {"demo.hello": "Hello"}
+    assert loads_count == 1
+
+    # Explicit cache clear forces a fresh parse.
+    catalogues.clear_catalogue_cache()
+    assert catalogues.load_catalogue("en", "demo") == {"demo.hello": "Hello"}
+    assert loads_count == 2
+
+
+def test_load_catalogue_invalidates_on_root_override_and_file_edit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Root overrides, in-place edits, and deletions never serve stale data."""
+    root_a = tmp_path / "a"
+    root_b = tmp_path / "b"
+    (root_a / "en").mkdir(parents=True)
+    (root_b / "en").mkdir(parents=True)
+    file_a = root_a / "en" / "demo.json"
+    file_b = root_b / "en" / "demo.json"
+    file_a.write_text(json.dumps({"demo.k": "from-a"}), encoding="utf-8")
+    file_b.write_text(json.dumps({"demo.k": "from-b"}), encoding="utf-8")
+
+    monkeypatch.setattr(catalogues, "_CATALOGUES", root_a)
+    assert catalogues.load_catalogue("en", "demo") == {"demo.k": "from-a"}
+
+    # Switching _CATALOGUES immediately serves the new root.
+    monkeypatch.setattr(catalogues, "_CATALOGUES", root_b)
+    assert catalogues.load_catalogue("en", "demo") == {"demo.k": "from-b"}
+
+    # Editing the file in place (same size, bumped mtime; and different size) invalidates.
+    file_b.write_text(json.dumps({"demo.k": "from-b-v2"}), encoding="utf-8")
+    assert catalogues.load_catalogue("en", "demo") == {"demo.k": "from-b-v2"}
+
+    # Same-length rewrite with distinct mtime_ns also invalidates.
+    prev_st = file_b.stat()
+    file_b.write_text(json.dumps({"demo.k": "from-b-v3"}), encoding="utf-8")
+    import os
+
+    os.utime(file_b, ns=(prev_st.st_atime_ns, prev_st.st_mtime_ns + 1_000_000))
+    assert catalogues.load_catalogue("en", "demo") == {"demo.k": "from-b-v3"}
+
+    # Deleting a previously cached file raises CatalogueNotFound immediately.
+    file_b.unlink()
+    with pytest.raises(catalogues.CatalogueNotFound):
+        catalogues.load_catalogue("en", "demo")
+
+
+def test_load_catalogue_never_serves_stale_data_across_symlink_swaps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Symlink retargets, deletions, root escapes, and root-symlink swaps stay coherent."""
+    import os
+
+    if not hasattr(os, "symlink"):
+        pytest.skip("platform lacks os.symlink")
+
+    # (a) Symlinked catalogue file: retarget, unlink, and root escape.
+    root = tmp_path / "sym-file-root"
+    en_dir = root / "en"
+    en_dir.mkdir(parents=True)
+    v1 = en_dir / "v1.json"
+    v2 = en_dir / "v2.json"
+    outside = tmp_path / "outside.json"
+    v1.write_text(json.dumps({"demo.k": "from-v1"}), encoding="utf-8")
+    v2.write_text(json.dumps({"demo.k": "from-v2"}), encoding="utf-8")
+    outside.write_text(json.dumps({"demo.k": "escaped"}), encoding="utf-8")
+
+    demo = en_dir / "demo.json"
+    demo.symlink_to(v1)
+    monkeypatch.setattr(catalogues, "_CATALOGUES", root)
+    catalogues.clear_catalogue_cache()
+
+    assert catalogues.load_catalogue("en", "demo") == {"demo.k": "from-v1"}
+    # Retarget demo.json -> v2.json must immediately reflect v2.
+    demo.unlink()
+    demo.symlink_to(v2)
+    assert catalogues.load_catalogue("en", "demo") == {"demo.k": "from-v2"}
+
+    # Unlinking demo.json must immediately raise CatalogueNotFound.
+    demo.unlink()
+    with pytest.raises(catalogues.CatalogueNotFound):
+        catalogues.load_catalogue("en", "demo")
+
+    # Repointing demo.json outside root must be refused (containment check runs fresh).
+    demo.symlink_to(outside)
+    with pytest.raises(catalogues.CatalogueNotFound):
+        catalogues.load_catalogue("en", "demo")
+
+    # (b) Cached regular file later replaced by symlink (in-root and out-of-root).
+    demo.unlink()
+    demo.write_text(json.dumps({"demo.k": "regular"}), encoding="utf-8")
+    assert catalogues.load_catalogue("en", "demo") == {"demo.k": "regular"}
+    demo.unlink()
+    demo.symlink_to(v2)
+    assert catalogues.load_catalogue("en", "demo") == {"demo.k": "from-v2"}
+    demo.unlink()
+    demo.symlink_to(outside)
+    with pytest.raises(catalogues.CatalogueNotFound):
+        catalogues.load_catalogue("en", "demo")
+
+    # (c) Symlinked locale directory swapped and redirected outside root.
+    locale_root = tmp_path / "sym-locale-root"
+    (locale_root / "en_v1").mkdir(parents=True)
+    (locale_root / "en_v2").mkdir(parents=True)
+    outside_locale = tmp_path / "outside_en"
+    outside_locale.mkdir()
+    (locale_root / "en_v1" / "demo.json").write_text(
+        json.dumps({"demo.k": "loc-v1"}), encoding="utf-8"
+    )
+    (locale_root / "en_v2" / "demo.json").write_text(
+        json.dumps({"demo.k": "loc-v2"}), encoding="utf-8"
+    )
+    (outside_locale / "demo.json").write_text(
+        json.dumps({"demo.k": "loc-escaped"}), encoding="utf-8"
+    )
+    en_link = locale_root / "en"
+    en_link.symlink_to(locale_root / "en_v1")
+    monkeypatch.setattr(catalogues, "_CATALOGUES", locale_root)
+    assert catalogues.load_catalogue("en", "demo") == {"demo.k": "loc-v1"}
+    en_link.unlink()
+    en_link.symlink_to(locale_root / "en_v2")
+    assert catalogues.load_catalogue("en", "demo") == {"demo.k": "loc-v2"}
+    en_link.unlink()
+    en_link.symlink_to(outside_locale)
+    with pytest.raises(catalogues.CatalogueNotFound):
+        catalogues.load_catalogue("en", "demo")
+
+    # (d) Symlinked root current -> rel1 swapped to current -> rel2.
+    rel1 = tmp_path / "rel1"
+    rel2 = tmp_path / "rel2"
+    (rel1 / "en").mkdir(parents=True)
+    (rel2 / "en").mkdir(parents=True)
+    (rel1 / "en" / "demo.json").write_text(json.dumps({"demo.k": "rel1"}), encoding="utf-8")
+    (rel2 / "en" / "demo.json").write_text(json.dumps({"demo.k": "rel2"}), encoding="utf-8")
+    current = tmp_path / "current"
+    current.symlink_to(rel1)
+    monkeypatch.setattr(catalogues, "_CATALOGUES", current)
+    assert catalogues.load_catalogue("en", "demo") == {"demo.k": "rel1"}
+    current.unlink()
+    current.symlink_to(rel2)
+    assert catalogues.load_catalogue("en", "demo") == {"demo.k": "rel2"}

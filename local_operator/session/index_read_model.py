@@ -40,11 +40,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from local_operator import procstate
+from local_operator.atomic_files import atomic_write_text, unique_temp
 from local_operator.session import transcript_index as ti
+from local_operator.session.condensed_projection import CondensedRunSummary
 
 #: Bumped whenever the companion's tables/semantics change. An older companion
 #: is then *unsupported* (fallback), never misread.
-SCHEMA = 3
+#: 4: adds ``byte_start, byte_end`` on ``nodes``, ``condensed_runs`` table,
+#:    and ``tail_facts`` byte-range pointers in ``meta``.
+SCHEMA = 4
 PROJECTION = 1
 
 #: How long a relay link thread may wait for one bounded projection. The page
@@ -60,6 +65,31 @@ _RETAIN_PREVIOUS = 2
 #: Orphan session directories are only reclaimed when nothing in them is newer
 #: than this, so a session's first publication is never swept mid-write.
 _ORPHAN_GRACE_S = 3600.0
+
+#: A writer's temp file, in both shapes a killed writer can have left:
+#: the per-write names :func:`local_operator.atomic_files.unique_temp` builds now
+#: (``<token>.sqlite.<pid>.<thread>.<hex>.tmp`` for the companion build,
+#: ``<token>.naming.json.<pid>.<thread>.<hex>.tmp`` for the sidecar), and the
+#: pid-only names earlier builds used (``<token>.<pid>.tmp``,
+#: ``<token>.naming.<pid>.naming.tmp``) -- plus SQLite's ``-journal`` sibling of
+#: any. The pid is the WRITER's, which is the only identity a leaked temp carries.
+_WRITER_TEMP = re.compile(
+    r"^[^.]+(?:\.naming)?\.(?:(?:sqlite|json)\.)?(?P<pid>\d+)(?:\.\d+\.[0-9a-f]{8})?"
+    r"(?:\.naming)?\.tmp(?:-journal)?$"
+)
+
+#: Other sessions' read-model directories visited per :func:`collect` call. The
+#: start rotates (:data:`_TEMP_SWEEP_CURSOR`), so every directory is reached
+#: within ``ceil(dirs / this)`` publishes while one call stays a few dozen
+#: ``scandir`` entries — the leak this reclaims was ~961 files over the store,
+#: and none of it is urgent enough to put on a publish's critical path at once.
+_TEMP_SWEEP_DIRS = 16
+_TEMP_SWEEP_CURSOR = 0
+
+#: Slack on the pid-reuse comparison: macOS reports a start to the whole second
+#: (``lstart``), so a writer that created its temp in the second it started can
+#: read as "started after the file" by up to that rounding.
+_PID_REUSE_SLACK_S = 2.0
 
 logger = logging.getLogger(__name__)
 # Per-process bounded background work only; no full index retained after completion.
@@ -179,6 +209,48 @@ class FrameFacts:
     #: surface that reads ``runs`` never takes that path, and a fabricated summary
     #: would be a statement about a scan this read never performed.
     summary: FrameSummary | None = None
+
+
+@dataclass(frozen=True)
+class TailFacts:
+    """Witnessed byte-range pointers for cold-open metadata resolution."""
+
+    frontend_checkpoint: tuple[int, int] | None
+    spend: tuple[int, int] | None
+    usage: tuple[int, int] | None
+    selection_ranges: tuple[tuple[int, int], ...]
+    selection_complete: bool
+    last_shrink_offset: int | None
+    covered_end: int
+    covered_last_id: str
+    source: tuple[int, int, float]
+    is_prefix: bool
+    covered_rows: int = 0
+    frontend_checkpoint_seq: int | None = None
+    spend_seq: int | None = None
+
+
+@dataclass(frozen=True)
+class CondensedWindowSelection:
+    """Bounded companion selection for one condensed history page."""
+
+    runs: list[CondensedRunSummary]
+    #: Byte ranges keyed by journal ordinal ``seq`` -> ``(id, byte_start, byte_end)``.
+    node_ranges: dict[int, tuple[str, int, int]]
+    #: Ordinals to force-expand when ``around_id`` lands inside a collapsed span.
+    pre_expand_span_ids: tuple[str, ...]
+    target_seq: int | None
+    cursor_seq: int | None
+    has_more: bool
+    has_newer: bool
+    journal_generation: str
+    source: tuple[int, int, float]
+    is_prefix: bool
+    covered_end: int
+    covered_rows: int
+    covered_last_id: str
+    total_runs: int
+    selected_positions: tuple[int, ...]
 
 
 def _token_for(values: dict[str, Any]) -> str:
@@ -348,6 +420,59 @@ def failed(root: str | Path, sid: str, source: tuple[int, int, float] | None) ->
     return _FAILED.get((str(root), sid)) == source
 
 
+def _extends(pub: Publication, live: tuple[int, int, float] | None) -> bool:
+    """Whether the live journal is THIS publication's journal plus appended rows.
+
+    THE APPEND-PREFIX RULE (ADR ``docs/design/transcript-index-off-process.md``,
+    step 2). A journal is append-only between compactions, and a compaction
+    swaps the file in with ``os.replace`` -- a NEW inode. So a journal on the
+    same inode that has only grown still holds, byte for byte, the rows this
+    publication was derived from, and every fact the companion states about
+    THOSE rows (their ordinal, their containing run's first row, its opening
+    user) is still true: an append can add rows and runs after them, never
+    renumber or regroup them.
+
+    "Only grown" is checked with the same proof the refresh ladder uses before
+    it increments (``refresh_index``'s ``_verify_tail``): the LAST row the scan
+    covered must still end exactly at the recorded offset and still carry the
+    recorded id. That is all it proves. An in-place rewrite that moves or
+    replaces that last covered row fails it and the caller takes base's refresh
+    path; a same-length rewrite of an EARLIER covered row is not detected here
+    (QA round 1, Q2) -- nor by base's incremental refresh, which trusts the
+    same check. No writer rewrites journal bytes in place (compaction swaps
+    the inode via ``os.replace``), so the rule assumes append-only.
+    Cost: one bounded backward read of a single row (``_TAIL_VERIFY_LIMIT``), on
+    the caller's worker hop.
+    """
+    sig = pub.signature
+    if live is None or live[0] != sig[0] or live[1] <= sig[1]:
+        return False
+    scan = pub.header.get("scan")
+    end = scan.get("offset") if isinstance(scan, dict) else None
+    if type(end) is not int or end != sig[1]:
+        return False
+    last_id = pub.header["sig"].get("last_id")
+    return ti._verify_tail(ti._journal_path(pub.root, pub.sid), end, str(last_id or ""))
+
+
+def _prefix_current(pub: Publication) -> bool:
+    """``_current`` for a publication served under the append-prefix rule.
+
+    The head document must still be the one resolved (no publish landed
+    mid-read), and the journal must still be the same inode, longer than the
+    publication's coverage. Its exact size/mtime are expected to move: that is
+    a live session writing, which this rule exists to tolerate.
+    """
+    try:
+        if _identity(ti.index_path(pub.root, pub.sid).stat()) != pub.identity:
+            return False
+        st = ti._journal_path(pub.root, pub.sid).stat()
+    except OSError:
+        return False
+    sig = pub.signature
+    return st.st_ino == sig[0] and st.st_size > sig[1]
+
+
 def remember_failure(root: str | Path, sid: str, source: tuple[int, int, float] | None) -> None:
     """Remember ONE failed source per session, bounded across sessions."""
     if source is None:
@@ -393,7 +518,7 @@ def publish(root: str | Path, sid: str, index: ti.TranscriptIndex) -> str | None
     if path.is_file():
         return token  # already published for this exact derivation
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_suffix(f".{os.getpid()}.tmp")
+    temp = unique_temp(path)
     meta = {
         "schema": SCHEMA,
         "projection": PROJECTION,
@@ -402,6 +527,8 @@ def publish(root: str | Path, sid: str, index: ti.TranscriptIndex) -> str | None
         "checkpoint_count": len(index.checkpoints),
         "run_count": len(index.runs),
         "last_run": len(index.runs) - 1,
+        "condensed_run_count": len(index.condensed_runs),
+        "tail_facts": index.tail_facts,
         "coverage_complete": True,
     }
     try:
@@ -413,14 +540,22 @@ def publish(root: str | Path, sid: str, index: ti.TranscriptIndex) -> str | None
                 PRAGMA journal_mode=DELETE;
                 CREATE TABLE meta(payload TEXT NOT NULL);
                 -- ONE table where the projection used to keep two: the id->ordinal
-                -- map and the role/injected witness answer the same question about
-                -- the same row, and shared every id.
+                -- map, byte range and role/injected witness answer every question
+                -- about one row without a second index over every id.
                 CREATE TABLE nodes(id TEXT PRIMARY KEY, seq INTEGER NOT NULL,
-                                   role TEXT, injected INTEGER);
+                                   role TEXT, injected INTEGER,
+                                   byte_start INTEGER NOT NULL,
+                                   byte_end INTEGER NOT NULL);
                 CREATE INDEX nodes_seq ON nodes(seq);
                 CREATE TABLE runs(position INTEGER PRIMARY KEY, first_seq INTEGER, last_seq INTEGER,
                                   payload BLOB NOT NULL);
                 CREATE INDEX runs_first ON runs(first_seq);
+                CREATE TABLE condensed_runs(position INTEGER PRIMARY KEY,
+                                            first_seq INTEGER NOT NULL,
+                                            last_seq INTEGER NOT NULL,
+                                            payload BLOB NOT NULL);
+                CREATE INDEX condensed_runs_first ON condensed_runs(first_seq);
+                CREATE INDEX condensed_runs_last ON condensed_runs(last_seq);
                 CREATE TABLE checkpoints(position INTEGER PRIMARY KEY, id TEXT, seq INTEGER,
                                          payload BLOB NOT NULL);
                 CREATE INDEX checkpoints_id ON checkpoints(id, position);
@@ -433,11 +568,19 @@ def publish(root: str | Path, sid: str, index: ti.TranscriptIndex) -> str | None
                 for m in index.messages
                 if m.role in ("user", "assistant")
             }
+            ranges = index.journal_ranges
             db.executemany(
-                "INSERT INTO nodes VALUES (?,?,?,?)",
+                "INSERT INTO nodes VALUES (?,?,?,?,?,?)",
                 (
-                    (row_id, seq, *(roles.get(row_id) or (None, None)))
+                    (
+                        row_id,
+                        seq,
+                        *(roles.get(row_id) or (None, None)),
+                        ranges[row_id][0],
+                        ranges[row_id][1],
+                    )
                     for row_id, seq in index.journal_rows.items()
+                    if row_id in ranges
                 ),
             )
             db.executemany(
@@ -445,6 +588,13 @@ def publish(root: str | Path, sid: str, index: ti.TranscriptIndex) -> str | None
                 (
                     (n, r.first_seq, r.last_seq, _packed(r.to_payload()))
                     for n, r in enumerate(index.runs)
+                ),
+            )
+            db.executemany(
+                "INSERT INTO condensed_runs VALUES (?,?,?,?)",
+                (
+                    (n, cr.first_seq, cr.last_seq, _packed(cr.to_payload()))
+                    for n, cr in enumerate(index.condensed_runs)
                 ),
             )
             db.executemany(
@@ -470,6 +620,11 @@ def publish(root: str | Path, sid: str, index: ti.TranscriptIndex) -> str | None
         _fsync_directory(path.parent)
     finally:
         temp.unlink(missing_ok=True)
+        # SQLite's rollback journal is a SIBLING (``<temp>-journal``) that the
+        # connection deletes only on a clean commit/close; a build that raised
+        # mid-transaction on some platforms, or whose temp was replaced away,
+        # left it behind with nothing else ever naming it.
+        Path(f"{temp}-journal").unlink(missing_ok=True)
     return token
 
 
@@ -604,19 +759,14 @@ def write_naming(root: str | Path, sid: str, token: str | None, naming: dict[str
     if not isinstance(token, str) or not isinstance(naming, dict):
         return False
     path = _path(Path(root), sid, token).with_suffix(".naming.json")
-    temp = path.with_suffix(f".{os.getpid()}.naming.tmp")
     payload = {
         "schema": SCHEMA,
         "publication_id": token,
         "prompt_version": naming.get("prompt_version"),
         "items": naming.get("items") if isinstance(naming.get("items"), dict) else {},
     }
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temp.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
-        temp.replace(path)
-    finally:
-        temp.unlink(missing_ok=True)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(path, json.dumps(payload, separators=(",", ":")))
     return True
 
 
@@ -684,6 +834,7 @@ def _read(
     select: Callable[[sqlite3.Connection, Publication, dict[str, Any]], Any],
     *,
     with_publication: bool = False,
+    prefix_ok: bool = False,
 ) -> Result:
     """One read-only handle per attempt; bounded retry on publication motion.
 
@@ -691,13 +842,27 @@ def _read(
     read ACTUALLY resolved. A caller must never pair facts from one publication
     with a ``built_at`` read from another: a flip between two header reads is
     exactly the incoherence the retry exists to prevent.
+
+    ``prefix_ok`` also accepts a ``stale`` publication whose journal has only
+    GROWN (:func:`_extends`). The selector then receives a publication whose
+    signature is OLDER than the caller's page source, and it alone decides
+    whether what it was asked for is answerable from the covered prefix; every
+    selector that does not opt in keeps the exact-signature contract.
     """
     for _ in range(2):
         probe = header(root, sid)
-        if probe.state != "ready":
+        current = _current
+        if (
+            prefix_ok
+            and probe.state == "stale"
+            and isinstance(probe.value, Publication)
+            and _extends(probe.value, _journal_signature(Path(root), sid))
+        ):
+            current = _prefix_current
+        elif probe.state != "ready":
             return probe
         pub = probe.value
-        if not _current(pub):
+        if not current(pub):
             continue
         try:
             with closing(
@@ -706,10 +871,10 @@ def _read(
                 db.execute("PRAGMA trusted_schema=OFF")
                 db.execute("PRAGMA query_only=ON")
                 value = select(db, pub, _meta(db, pub))
-            if _current(pub):
+            if current(pub):
                 return Result("ready", (pub, value) if with_publication else value)
         except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, IndexError) as exc:
-            if not _current(pub):
+            if not current(pub):
                 continue
             return Result("corrupt", reason=str(exc))
     return Result("stale")
@@ -734,19 +899,164 @@ def _summary(db: sqlite3.Connection, pub: Publication, meta: dict[str, Any]) -> 
     return FrameSummary(scan, [_run(last[1])] if last else [], pub.signature)
 
 
-def summary(root: str | Path, sid: str, source: tuple[int, int, float] | None) -> Result:
-    """The tail summary, only for a page read from THIS publication's source."""
+def summary(
+    root: str | Path,
+    sid: str,
+    source: tuple[int, int, float] | None,
+    *,
+    prefix_ok: bool = False,
+) -> Result:
+    """The tail summary, only for a page read from THIS publication's source.
+
+    ``prefix_ok`` also answers for a journal grown by run-neutral rows only
+    (:func:`_prefix_tail`), with the row count advanced to the grown journal's.
+    """
 
     def select(db: sqlite3.Connection, pub: Publication, meta: dict[str, Any]) -> FrameSummary:
-        if source is None or source != pub.signature:
-            raise ValueError("page/source mismatch")
-        return _summary(db, pub, meta)
+        found = _summary(db, pub, meta)
+        tail = _tail_ordinals(db, pub, meta, source, prefix_ok)
+        if tail is not None:
+            assert source is not None
+            return FrameSummary(_grown_scan(found.scan, list(tail), source), found.runs, source)
+        return found
 
-    return _read(root, sid, select)
+    return _read(root, sid, select, prefix_ok=prefix_ok)
+
+
+#: The most appended bytes a prefix read will classify itself (see
+#: :func:`_prefix_tail`). WHY 2 MiB: it is ``ti._MAX_KEPT_LINE_BYTES``, the
+#: largest row the scan itself keeps parsed, and it holds ~10 of the anchor
+#: journal's largest bookkeeping rows (``frontend_state_checkpoint_v1``, ~195 KB
+#: each, ADR "The anchor journal, measured"). The one published-vs-live gap the
+#: ADR measured on the anchor was a 2 KB delta. Past the cap the read falls to
+#: base's path -- correct, only slower -- so the cap bounds cost, never truth.
+_PREFIX_TAIL_MAX_BYTES = 2 << 20
+
+#: The resident classifier's row kinds that ``_Derivation`` provably ignores for
+#: every companion-served answer (tail summary, run facts, journal order):
+#: ``_track_run`` returns before touching a run and ``consume`` records nothing
+#: for them. ``start`` is deliberately ABSENT -- it is ignored by the run
+#: partition but read by ``emit`` to unsettle the tail run (M1 / Q1).
+_ANSWER_NEUTRAL_KINDS = frozenset({"other"})
+
+
+def _prefix_tail(pub: Publication, source: tuple[int, int, float]) -> list[str]:
+    """The ids of the rows appended after ``pub``'s coverage, in journal order.
+
+    THE TAIL IS READ DIRECTLY, AND ONLY ANSWERED WHEN IT CANNOT MOVE A FACT. The
+    page was read from ``source`` (the grown journal), so its rows may include
+    some the companion never derived. Those rows are classified here, from the
+    same bytes the page came from (``[coverage end, source size)``), BY THE
+    RESIDENT CLASSIFIER ITSELF (``ti._classify``), and the read is answered only
+    when every one of them is a ``custom`` row that classifier calls a kind in
+    :data:`_ANSWER_NEUTRAL_KINDS`. Such a row changes exactly one derived fact:
+    it takes the next journal ordinal, ``scan.rows + i``. That is the common
+    live-session append (spend, frontend state checkpoints, naming).
+
+    WHY THE CLASSIFIER AND NOT A LIST OF ROW TYPES (review round 1, M1 / QA
+    Q1): the first version accepted every ``custom`` row but
+    ``completion_attention``, and so accepted ``attention_started`` -- a
+    ``start`` row, which ``_Derivation.emit`` reads (``last_start_ordinal``) to
+    UNSETTLE a resolved tail run. A settled last run plus one appended start was
+    served ``settled: true`` where the resident scan says ``open``. Asking the
+    resident classifier closes the rule by construction: whatever kind it would
+    give a row is the kind judged here, so a custom type it later learns to
+    treat as a start, marker or message is refused without touching this file.
+    The one remaining assumption -- ``_Derivation`` ignores ``other`` -- is
+    pinned by ``test_an_other_row_is_answer_neutral_to_the_derivation``.
+
+    Anything else -- a start, a message, a tool row, a completion marker, a
+    compaction, a non-``custom`` row of any type, a torn or blank line, an id
+    the prefix already holds, more than :data:`_PREFIX_TAIL_MAX_BYTES` -- raises
+    ``ValueError``, which every caller already maps to base's fallback
+    (``building`` plus the existing correction, or the refresh wait). Nothing
+    here may turn into ``ready`` what the resident derivation would answer
+    differently.
+    """
+    start, end = pub.signature[1], source[1]
+    if end <= start or end - start > _PREFIX_TAIL_MAX_BYTES:
+        raise ValueError("appended tail beyond the prefix read bound")
+    with ti._journal_path(pub.root, pub.sid).open("rb") as handle:
+        if os.fstat(handle.fileno()).st_ino != pub.signature[0]:
+            raise ValueError("journal replaced under the prefix read")
+        handle.seek(start)
+        data = handle.read(end - start)
+    if len(data) != end - start or not data.endswith(b"\n"):
+        raise ValueError("torn appended tail")
+    ids: list[str] = []
+    offset = start
+    for line in data[:-1].split(b"\n"):
+        # Parsed here only to refuse what the classifier would quietly call
+        # ``other`` (a line that is not JSON, not an object, or has no id): such
+        # a row is no proof of an append-only bookkeeping write.
+        entry = json.loads(line)
+        if (
+            not isinstance(entry, dict)
+            or entry.get("type") != "custom"
+            or not isinstance(entry.get("id"), str)
+            or not entry["id"]
+        ):
+            raise ValueError("appended row may move a derived fact")
+        # The full line is always handed over: the whole tail is capped at
+        # ``_MAX_KEPT_LINE_BYTES``, so the scan never drops this row's body
+        # either and classifies it from the same bytes.
+        row = ti._classify(0, offset, offset + len(line) + 1, line[: ti._ROW_HEAD_BYTES], line)
+        offset = row.end
+        if row.kind not in _ANSWER_NEUTRAL_KINDS or row.id != entry["id"]:
+            raise ValueError("appended row may move a derived fact")
+        ids.append(entry["id"])
+    if len(set(ids)) != len(ids):
+        raise ValueError("duplicate identity in the appended tail")
+    return ids
+
+
+def _grown_scan(scan: ti.ScanState, tail: list[str], source: Any) -> ti.ScanState:
+    """The summary's scan advanced over ``tail``: its row count and byte offset.
+
+    ``rows`` is the one scan field the frame reads from a summary
+    (``open_frame.tail_head_reachable``: the tail run head's distance from the
+    journal's end), and each appended row is one more ordinal. The resume
+    window belongs to the incremental refresh, never to the frame, and is
+    carried unchanged.
+
+    NOT A RESUME POINT (review round 1, n1): ``window_offset``/``window_rows``
+    here are the PUBLICATION's, not the grown journal's. They happen to stay
+    right today because :func:`_prefix_tail` admits no ``start`` row (the only
+    neutral-looking kind that moves ``_Derivation.window``), but nothing may
+    seed an incremental refresh from a ``FrameSummary`` scan.
+    """
+    return ti.ScanState(
+        rows=scan.rows + len(tail),
+        offset=source[1],
+        window_offset=scan.window_offset,
+        window_rows=scan.window_rows,
+    )
+
+
+def _prefix_source(
+    pub: Publication, source: tuple[int, int, float] | None, prefix_ok: bool
+) -> bool:
+    """Validate a page source against ``pub``; ``True`` when it is a PREFIX read.
+
+    Exact match is base's contract. Otherwise the page must come from the same
+    inode grown past the coverage, and the caller must have opted in -- ``_read``
+    only hands a selector an older publication when the LIVE journal extends it.
+    """
+    if source is None:
+        raise ValueError("page/source mismatch")
+    if source == pub.signature:
+        return False
+    if prefix_ok and source[0] == pub.signature[0] and source[1] > pub.signature[1]:
+        return True
+    raise ValueError("page/source mismatch")
 
 
 def _projected_rows(
-    db: sqlite3.Connection, ids: list[str], collected_ids: list[str]
+    db: sqlite3.Connection,
+    ids: list[str],
+    collected_ids: list[str],
+    *,
+    tail: dict[str, int] | None = None,
 ) -> dict[str, int]:
     """The ordinals this publication proves for ``ids``, bounded by input size.
 
@@ -761,9 +1071,57 @@ def _projected_rows(
         chunk = ids[start : start + 128]
         slots = ",".join("?" for _ in chunk)
         rows.update(db.execute(f"SELECT id,seq FROM nodes WHERE id IN ({slots})", chunk))
+    if tail:
+        # A prefix read's appended rows (:func:`_tail_ordinals`, already checked
+        # never to repeat a covered id).
+        wanted = set(ids)
+        rows.update({id_: seq for id_, seq in tail.items() if id_ in wanted})
     if any(id_ not in rows for id_ in collected_ids):
         raise ValueError("page identity missing from projection")
     return rows
+
+
+def _order_selection(
+    db: sqlite3.Connection, meta: dict[str, Any], rows: dict[str, int]
+) -> FrameSelection:
+    """The bounded records the journal-order rules read for ``rows``' identities.
+
+    Shared by :func:`order_facts` (one page's facts) and :func:`order_selection`
+    (the after-paint correction), so the two can never disagree about which
+    run contains a row or who opened it. ``rows`` gains the openers' ordinals.
+    """
+    records: dict[int, ti.RunRecord] = {}
+    # The CONTAINING run of every identity, which is what the opener rule
+    # reads: real run membership at an exact ordinal, never a last-user guess.
+    for seq in list(rows.values()):
+        row = db.execute(
+            "SELECT position,payload FROM runs WHERE first_seq<=? "
+            "ORDER BY first_seq DESC,position DESC LIMIT 1",
+            (seq,),
+        ).fetchone()
+        if row is not None:
+            records[row[0]] = _run(row[1])
+    # An opener's own coordinate has to be IN this projection before the pair
+    # can be proved, so it is added and its containing run resolved in the
+    # same pass — the order the frame path uses, for the same reason.
+    for run in list(records.values()):
+        if run.opening_user_id:
+            row = db.execute("SELECT seq FROM nodes WHERE id=?", (run.opening_user_id,)).fetchone()
+            if row:
+                rows[run.opening_user_id] = row[0]
+    messages: dict[int, ti.MessageDoc] = {}
+    for seq in set(rows.values()):
+        row = db.execute("SELECT id,role,injected FROM nodes WHERE seq=?", (seq,)).fetchone()
+        if row and row[1] is not None:
+            messages[seq] = ti.MessageDoc(row[0], 0.0, row[1], "", bool(row[2]), seq)
+    selection = FrameSelection(
+        [],
+        [records[n] for n in sorted(records)],
+        [messages[n] for n in sorted(messages)],
+        rows,
+        meta["journal_generation"],
+    )
+    return selection
 
 
 def order_facts(
@@ -773,6 +1131,7 @@ def order_facts(
     collected_ids: list[str],
     order_ids: list[str],
     source: tuple[int, int, float] | None,
+    prefix_ok: bool = False,
 ) -> Result:
     """The journal-order half of the projection, for a read that serves no runs.
 
@@ -792,6 +1151,10 @@ def order_facts(
     with 0 ordinals in 8.7 ms, while this projection's sibling read of the SAME
     store answered ``ready`` with 9 ordinals in 5.3 ms.
 
+    ``prefix_ok`` (large journals only, decided by the caller) also answers for
+    a journal that has grown by run-neutral rows since this publication
+    (:func:`_extends`, :func:`_prefix_tail`); any other append is refused whole.
+
     THE RULES ARE NOT RESTATED HERE. ``ti.journal_order_opener`` decides which
     opening user a coordinate may carry and ``apply_order`` narrows the answer to
     what the caller actually serves — the same two helpers the resident join and
@@ -799,43 +1162,10 @@ def order_facts(
     """
 
     def select(db: sqlite3.Connection, pub: Publication, meta: dict[str, Any]) -> FrameFacts:
-        if source is None or source != pub.signature:
-            raise ValueError("page/source mismatch")
+        tail = _tail_ordinals(db, pub, meta, source, prefix_ok)
         ids = list(dict.fromkeys(collected_ids + order_ids))
-        rows = _projected_rows(db, ids, collected_ids)
-        records: dict[int, ti.RunRecord] = {}
-        # The CONTAINING run of every identity, which is what the opener rule
-        # reads: real run membership at an exact ordinal, never a last-user guess.
-        for seq in list(rows.values()):
-            row = db.execute(
-                "SELECT position,payload FROM runs WHERE first_seq<=? "
-                "ORDER BY first_seq DESC,position DESC LIMIT 1",
-                (seq,),
-            ).fetchone()
-            if row is not None:
-                records[row[0]] = _run(row[1])
-        # An opener's own coordinate has to be IN this projection before the pair
-        # can be proved, so it is added and its containing run resolved in the
-        # same pass — the order the frame path uses, for the same reason.
-        for run in list(records.values()):
-            if run.opening_user_id:
-                row = db.execute(
-                    "SELECT seq FROM nodes WHERE id=?", (run.opening_user_id,)
-                ).fetchone()
-                if row:
-                    rows[run.opening_user_id] = row[0]
-        messages: dict[int, ti.MessageDoc] = {}
-        for seq in set(rows.values()):
-            row = db.execute("SELECT id,role,injected FROM nodes WHERE seq=?", (seq,)).fetchone()
-            if row and row[1] is not None:
-                messages[seq] = ti.MessageDoc(row[0], 0.0, row[1], "", bool(row[2]), seq)
-        selection = FrameSelection(
-            [],
-            [records[n] for n in sorted(records)],
-            [messages[n] for n in sorted(messages)],
-            rows,
-            meta["journal_generation"],
-        )
+        rows = _projected_rows(db, ids, collected_ids, tail=tail)
+        selection = _order_selection(db, meta, rows)
         openers: dict[str, tuple[str, int]] = {}
         for id_ in ids:
             if id_ in rows:
@@ -852,7 +1182,68 @@ def order_facts(
             pub.signature,
         )
 
-    return _read(root, sid, select)
+    return _read(root, sid, select, prefix_ok=prefix_ok)
+
+
+def order_selection(
+    root: str | Path,
+    sid: str,
+    *,
+    order_ids: list[str],
+    source: tuple[int, int, float] | None,
+    prefix_ok: bool = False,
+) -> Result:
+    """The journal-order records for an after-paint correction, from the companion.
+
+    WHY (ADR ``docs/design/transcript-index-off-process.md`` step 2). A first
+    frame whose companion read missed the paint deadline answers ``building``,
+    and the bridge's ``_order_correction`` then publishes the coordinates. Base
+    did that from a RESIDENT index -- a whole-index hydration on serve's GIL,
+    ~1.1 s for the 808 MB anchor, measured on every such open of a large journal
+    under load because the 120 ms frame budget is spent before the companion
+    read can start. This answers the same question from the same projection the
+    page reads use: a :class:`FrameSelection` duck-types the ``journal_rows`` /
+    ``runs`` / ``messages`` / ``journal_generation`` surface
+    ``ti.journal_order_correction_batches`` reads, so the published events are
+    built by the one existing helper. Ids absent from the selection are simply
+    not in ``journal_rows``, which the caller treats as unknown, exactly as it
+    treats an id the resident index lacks.
+    """
+
+    def select(db: sqlite3.Connection, pub: Publication, meta: dict[str, Any]) -> FrameSelection:
+        tail = _tail_ordinals(db, pub, meta, source, prefix_ok)
+        ids = list(dict.fromkeys(order_ids))
+        return _order_selection(db, meta, _projected_rows(db, ids, [], tail=tail))
+
+    return _read(root, sid, select, prefix_ok=prefix_ok)
+
+
+def _tail_ordinals(
+    db: sqlite3.Connection,
+    pub: Publication,
+    meta: dict[str, Any],
+    source: tuple[int, int, float] | None,
+    prefix_ok: bool,
+) -> dict[str, int] | None:
+    """``None`` for an exact read; the appended rows' ordinals for a prefix read.
+
+    An appended row must not repeat an id the prefix holds: which occurrence the
+    derivation keeps is not a question this read may answer, so the whole read
+    is refused (one bounded ``IN`` query per 128 appended ids).
+    """
+    if not _prefix_source(pub, source, prefix_ok):
+        return None
+    assert source is not None
+    scan = ti.ScanState.from_payload(meta["scan"])
+    if scan is None:
+        raise ValueError("invalid scan metadata")
+    appended = _prefix_tail(pub, source)
+    for start in range(0, len(appended), 128):
+        chunk = appended[start : start + 128]
+        slots = ",".join("?" for _ in chunk)
+        if db.execute(f"SELECT 1 FROM nodes WHERE id IN ({slots}) LIMIT 1", chunk).fetchone():
+            raise ValueError("appended identity repeats a covered row")
+    return {id_: scan.rows + i for i, id_ in enumerate(appended)}
 
 
 def frame_facts(
@@ -863,20 +1254,25 @@ def frame_facts(
     reaches_eof: bool,
     order_ids: list[str],
     source: tuple[int, int, float] | None,
+    prefix_ok: bool = False,
 ) -> Result:
     """Materialize bounded records in this worker; reuse authoritative helpers.
 
     SQL selects the containing run, its predecessor and the next boundary, not
     new run semantics. No connection/accessor escapes to the rendering loop.
     Missing page identities reject the join; absent requested IDs remain explicit.
+
+    ``prefix_ok``: as :func:`order_facts`. The appended rows are run-neutral by
+    :func:`_prefix_tail`'s rule, so the run selection below is the one the
+    resident derivation of the grown journal would make; only their ordinals
+    and the tail summary's row count are added.
     """
     from local_operator.session import open_frame as frame
 
     def select(db: sqlite3.Connection, pub: Publication, meta: dict[str, Any]) -> FrameFacts:
-        if source is None or source != pub.signature:
-            raise ValueError("page/source mismatch")
+        tail_rows = _tail_ordinals(db, pub, meta, source, prefix_ok)
         ids = list(dict.fromkeys(collected_ids + order_ids))
-        rows = _projected_rows(db, ids, collected_ids)
+        rows = _projected_rows(db, ids, collected_ids, tail=tail_rows)
         checkpoints: list[ti.Checkpoint] = []
         # Chunk by input identities, not history. Checkpoint duplicate IDs follow
         # the canonical dict's LAST-position policy without truncating manifests.
@@ -895,6 +1291,9 @@ def frame_facts(
                     raise ValueError("invalid checkpoint projection")
                 checkpoints.append(checkpoint)
         tail = _summary(db, pub, meta)
+        if tail_rows is not None:
+            assert source is not None
+            tail = FrameSummary(_grown_scan(tail.scan, list(tail_rows), source), tail.runs, source)
         records: dict[int, ti.RunRecord] = {}
 
         def take(query: str, args: tuple[Any, ...]) -> list[int]:
@@ -993,7 +1392,310 @@ def frame_facts(
             tail,
         )
 
-    return _read(root, sid, select)
+    return _read(root, sid, select, prefix_ok=prefix_ok)
+
+
+def _condensed_run(payload: Any) -> CondensedRunSummary:
+    parsed = CondensedRunSummary.from_payload(_unpacked(payload))
+    if parsed is None:
+        raise ValueError("invalid condensed run projection")
+    return parsed
+
+
+def byte_range(
+    root: str | Path,
+    sid: str,
+    entry_id: str,
+    source: tuple[int, int, float] | None = None,
+    *,
+    prefix_ok: bool = False,
+) -> Result:
+    """O(1) witnessed ``(byte_start, byte_end)`` lookup for one journal row id.
+
+    Used by ``page_cache.py`` to supply verified ``cursor_offset_hint`` for
+    ``before_id`` / ``around_id`` cursor seeks across Desktop, Mobile, Mesh,
+    Subagent Viewer and TUI, and by ``condensed_reader.py`` for ``/history/span``.
+    """
+    if not entry_id:
+        return Result("missing")
+
+    def select(
+        db: sqlite3.Connection, pub: Publication, _meta: dict[str, Any]
+    ) -> tuple[int, int] | None:
+        if source is not None:
+            _prefix_source(pub, source, prefix_ok)
+        row = db.execute(
+            "SELECT byte_start, byte_end FROM nodes WHERE id=?", (entry_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        start, end = int(row[0]), int(row[1])
+        if not (0 <= start < end <= pub.signature[1]):
+            raise ValueError("node byte range outside covered journal")
+        return (start, end)
+
+    result = _read(root, sid, select, prefix_ok=prefix_ok)
+    if result.state == "ready" and result.value is None:
+        return Result("missing")
+    return result
+
+
+def cold_tail_facts(
+    root: str | Path,
+    sid: str,
+    source: tuple[int, int, float] | None = None,
+    *,
+    prefix_ok: bool = False,
+) -> Result:
+    """O(1) witnessed byte-range pointers for cold-open metadata resolution.
+
+    Returns exact byte ranges (or proven ``None`` absence across ``[0, covered_end)``)
+    for ``frontend_state_checkpoint_v1``, ``session_spend.v1``, newest post-shrink
+    ``usage``, and ``selected_model`` rows. When ``is_prefix`` is True, the caller
+    must also inspect only the appended suffix ``[covered_end, live_size)``.
+    """
+
+    def select(db: sqlite3.Connection, pub: Publication, meta: dict[str, Any]) -> TailFacts:
+        is_prefix = False
+        if source is not None:
+            is_prefix = _prefix_source(pub, source, prefix_ok)
+        else:
+            live = _journal_signature(pub.root, pub.sid)
+            if live is not None and live != pub.signature:
+                is_prefix = True
+        validated = ti._valid_tail_facts(meta.get("tail_facts"), pub.signature[1])
+        if validated is None:
+            raise ValueError("invalid tail_facts metadata")
+
+        def _pair(val: Any) -> tuple[int, int] | None:
+            if val is None:
+                return None
+            return (int(val[0]), int(val[1]))
+
+        scan = ti.ScanState.from_payload(meta.get("scan"))
+        covered_rows = scan.rows if scan is not None else 0
+        return TailFacts(
+            frontend_checkpoint=_pair(validated["frontend_checkpoint"]),
+            spend=_pair(validated["spend"]),
+            usage=_pair(validated["usage"]),
+            selection_ranges=tuple((int(r[0]), int(r[1])) for r in validated["selection_ranges"]),
+            selection_complete=bool(validated["selection_complete"]),
+            last_shrink_offset=validated["last_shrink_offset"],
+            covered_end=pub.signature[1],
+            covered_last_id=str(pub.header["sig"].get("last_id") or ""),
+            source=pub.signature,
+            is_prefix=is_prefix,
+            covered_rows=covered_rows,
+            frontend_checkpoint_seq=validated.get("frontend_checkpoint_seq"),
+            spend_seq=validated.get("spend_seq"),
+        )
+
+    return _read(root, sid, select, prefix_ok=prefix_ok)
+
+
+def condensed_window(
+    root: str | Path,
+    sid: str,
+    *,
+    before_id: str | None = None,
+    around_id: str | None = None,
+    limit_turns: int = 12,
+    display_mode: str = "by-turn",
+    source: tuple[int, int, float] | None = None,
+    prefix_ok: bool = False,
+) -> Result:
+    """Select ``limit_turns`` condensed runs and their visible/media row byte ranges in O(limit).
+
+    Never reads the journal itself; returns the exact ``(id, byte_start, byte_end)``
+    coordinates for every row the caller must ``pread`` so the caller touches only
+    the visible rows and media-bearing attachment refs.
+    """
+    limit_clamped = max(1, min(int(limit_turns), 50))
+
+    def select(
+        db: sqlite3.Connection, pub: Publication, meta: dict[str, Any]
+    ) -> CondensedWindowSelection | None:
+        is_prefix = False
+        if source is not None:
+            is_prefix = _prefix_source(pub, source, prefix_ok)
+        else:
+            live = _journal_signature(pub.root, pub.sid)
+            if live is not None and live != pub.signature:
+                is_prefix = True
+        scan = ti.ScanState.from_payload(meta["scan"])
+        if scan is None:
+            raise ValueError("invalid scan metadata")
+        total_runs = int(meta.get("condensed_run_count", 0))
+        covered_end = pub.signature[1]
+        covered_last_id = str(pub.header["sig"].get("last_id") or "")
+        generation = str(meta["journal_generation"])
+
+        if total_runs == 0:
+            if before_id is not None or around_id is not None:
+                return None
+            return CondensedWindowSelection(
+                runs=[],
+                node_ranges={},
+                pre_expand_span_ids=(),
+                target_seq=None,
+                cursor_seq=None,
+                has_more=False,
+                has_newer=False,
+                journal_generation=generation,
+                source=pub.signature,
+                is_prefix=is_prefix,
+                covered_end=covered_end,
+                covered_rows=scan.rows,
+                covered_last_id=covered_last_id,
+                total_runs=0,
+                selected_positions=(),
+            )
+
+        target_seq: int | None = None
+        cursor_seq: int | None = None
+        rows_fetched: list[tuple[int, Any]] = []
+
+        if around_id is not None:
+            hit = db.execute("SELECT seq FROM nodes WHERE id=?", (around_id,)).fetchone()
+            if hit is None:
+                return None
+            target_seq = int(hit[0])
+            center_row = db.execute(
+                "SELECT position FROM condensed_runs WHERE first_seq<=? "
+                "ORDER BY first_seq DESC, position DESC LIMIT 1",
+                (target_seq,),
+            ).fetchone()
+            center_pos = int(center_row[0]) if center_row is not None else 0
+            half = max(0, (limit_clamped - 1) // 2)
+            start_pos = max(0, center_pos - half)
+            end_pos = min(total_runs - 1, start_pos + limit_clamped - 1)
+            start_pos = max(0, end_pos - limit_clamped + 1)
+            rows_fetched = list(
+                db.execute(
+                    "SELECT position, payload FROM condensed_runs "
+                    "WHERE position BETWEEN ? AND ? ORDER BY position ASC",
+                    (start_pos, end_pos),
+                ).fetchall()
+            )
+        elif before_id is not None:
+            hit = db.execute("SELECT seq FROM nodes WHERE id=?", (before_id,)).fetchone()
+            if hit is None:
+                return None
+            cursor_seq = int(hit[0])
+            desc = list(
+                db.execute(
+                    "SELECT position, payload FROM condensed_runs "
+                    "WHERE first_seq<? ORDER BY position DESC LIMIT ?",
+                    (cursor_seq, limit_clamped),
+                ).fetchall()
+            )
+            desc.reverse()
+            rows_fetched = desc
+        else:
+            desc = list(
+                db.execute(
+                    "SELECT position, payload FROM condensed_runs "
+                    "ORDER BY position DESC LIMIT ?",
+                    (limit_clamped,),
+                ).fetchall()
+            )
+            desc.reverse()
+            rows_fetched = desc
+
+        positions: list[int] = []
+        runs: list[CondensedRunSummary] = []
+        for pos, blob in rows_fetched:
+            positions.append(int(pos))
+            runs.append(_condensed_run(blob))
+
+        node_ranges: dict[int, tuple[str, int, int]] = {}
+        needed_seqs: set[int] = set()
+        pre_expand_span_ids: list[str] = []
+
+        def _fetch_seq_range(seq_lo: int, seq_hi: int) -> None:
+            for nid, nseq, bstart, bend in db.execute(
+                "SELECT id, seq, byte_start, byte_end FROM nodes "
+                "WHERE seq BETWEEN ? AND ? ORDER BY seq ASC",
+                (seq_lo, seq_hi),
+            ):
+                s_i, e_i = int(bstart), int(bend)
+                if not (0 <= s_i < e_i <= covered_end):
+                    raise ValueError("node byte range outside covered journal")
+                node_ranges[int(nseq)] = (str(nid), s_i, e_i)
+
+        for run in runs:
+            hi_seq = (
+                cursor_seq - 1
+                if (cursor_seq is not None and run.first_seq < cursor_seq <= run.last_seq)
+                else run.last_seq
+            )
+            if not run.settled:
+                # Honor ``cursor_seq`` even on an unsettled run: ``before_id`` is
+                # strictly exclusive, so rows ``>= cursor_seq`` must never be
+                # loaded or emitted when paging backward inside an unsettled run.
+                _fetch_seq_range(run.first_seq, hi_seq)
+                continue
+            if cursor_seq is not None and run.first_seq < cursor_seq <= run.last_seq:
+                # Mid-run cursor: fetch the prefix `< cursor_seq` so caller can re-project cleanly.
+                _fetch_seq_range(run.first_seq, hi_seq)
+                continue
+            needed_seqs.update(run.visible_seqs_by_turn)
+            if display_mode == "by-response":
+                needed_seqs.update(run.narration_seqs)
+            segs = (
+                run.segments_by_response
+                if (display_mode == "by-response" and run.segments_by_response is not None)
+                else run.segments_by_turn
+            )
+            for seg in segs:
+                needed_seqs.update(seg.media_seqs)
+                if (
+                    target_seq is not None
+                    and seg.first_seq is not None
+                    and seg.last_seq is not None
+                    and seg.first_seq <= target_seq <= seg.last_seq
+                ):
+                    pre_expand_span_ids.append(seg.id)
+                    _fetch_seq_range(seg.first_seq, seg.last_seq)
+
+        # Fetch remaining discrete visible/media seqs in bounded chunks
+        missing_seqs = sorted(s for s in needed_seqs if s not in node_ranges)
+        for idx in range(0, len(missing_seqs), 128):
+            chunk = missing_seqs[idx : idx + 128]
+            slots = ",".join("?" for _ in chunk)
+            for nid, nseq, bstart, bend in db.execute(
+                f"SELECT id, seq, byte_start, byte_end FROM nodes WHERE seq IN ({slots})",
+                chunk,
+            ):
+                s_i, e_i = int(bstart), int(bend)
+                if not (0 <= s_i < e_i <= covered_end):
+                    raise ValueError("node byte range outside covered journal")
+                node_ranges[int(nseq)] = (str(nid), s_i, e_i)
+
+        has_more = bool(positions and positions[0] > 0)
+        has_newer = bool(positions and positions[-1] < total_runs - 1)
+        return CondensedWindowSelection(
+            runs=runs,
+            node_ranges=node_ranges,
+            pre_expand_span_ids=tuple(pre_expand_span_ids),
+            target_seq=target_seq,
+            cursor_seq=cursor_seq,
+            has_more=has_more,
+            has_newer=has_newer,
+            journal_generation=generation,
+            source=pub.signature,
+            is_prefix=is_prefix,
+            covered_end=covered_end,
+            covered_rows=scan.rows,
+            covered_last_id=covered_last_id,
+            total_runs=total_runs,
+            selected_positions=tuple(positions),
+        )
+
+    result = _read(root, sid, select, prefix_ok=prefix_ok)
+    if result.state == "ready" and result.value is None:
+        return Result("missing")
+    return result
 
 
 def schedule_materialize(root: str | Path, sid: str, index: ti.TranscriptIndex) -> None:
@@ -1057,7 +1759,8 @@ def collect(root: str | Path, sid: str, token: str | None) -> None:
     re-reads the head and retries (see :func:`_read`).
 
     Session directories whose canonical index is gone (a deleted session) are
-    swept by :func:`_sweep_orphans` from the same call.
+    swept by :func:`_sweep_orphans` from the same call, and temp files a KILLED
+    writer left behind by :func:`_sweep_dead_writer_temps`.
     """
     directory = _directory(Path(root))
     current = token if isinstance(token, str) else None
@@ -1083,6 +1786,7 @@ def collect(root: str | Path, sid: str, token: str | None) -> None:
         except OSError:
             pass
     _sweep_orphans(root, directory, sid)
+    _sweep_dead_writer_temps(directory, sid)
 
 
 def _sweep_orphans(root: str | Path, directory: Path, sid: str, limit: int = 64) -> None:
@@ -1108,6 +1812,83 @@ def _sweep_orphans(root: str | Path, directory: Path, sid: str, limit: int = 64)
             # a session-deletion surface wherever it appears — an empty directory of
             # a few hundred bytes is not worth an allow-list exception on that
             # guard, and the next publication for that session reuses the path.
+        except OSError:
+            continue
+
+
+def _sweep_dead_writer_temps(directory: Path, sid: str, limit: int = _TEMP_SWEEP_DIRS) -> None:
+    """Unlink temp FILES whose writer is provably gone, bounded per call.
+
+    WHY. :func:`publish` and :func:`write_naming` build into a pid-led temp and
+    remove it in a ``finally`` — which never runs when the process is KILLED
+    (an update restart, a resource guard, SIGKILL). Nothing else ever names those
+    files: :func:`collect` only ranks ``.sqlite``/``.json`` and :func:`_sweep_orphans`
+    only visits deleted sessions, so on the operator's store ~961 of them
+    (~1.46 GiB, many SQLite ``-journal`` siblings) accumulated. They are harness
+    state under the config dir, which the operator's guardrail refuses to let an
+    agent hand-delete, so the runtime must reclaim them itself.
+
+    INVARIANT — a temp is removed only when ALL hold:
+
+    - its name matches :data:`_WRITER_TEMP` (never a ``.sqlite``/``.json``
+      companion or sidecar, never anything else in the directory);
+    - its pid is not THIS process's (our own build may be mid-write);
+    - its mtime is older than :data:`_ORPHAN_GRACE_S` (a slow build by a live
+      peer is still writing it);
+    - the pid is DEAD (:func:`procstate.pid_liveness` is ``False``), or it is held
+      by a process that started after the file was last written — the writer
+      had to start before writing, so that holder is a stranger on a reused pid.
+
+    Any doubt (liveness ``None``, an unreadable start) KEEPS the file: the cost of
+    a wrong keep is disk until the next sweep; the cost of a wrong delete is a
+    live peer's build failing at its ``replace``. FILES ONLY: like
+    :func:`_sweep_orphans` this never removes a directory (see the guard in
+    tests/unit/session/test_no_session_deletion.py).
+    """
+    global _TEMP_SWEEP_CURSOR
+    cutoff = time.time() - _ORPHAN_GRACE_S
+    me = os.getpid()
+    try:
+        others = sorted(
+            entry.name
+            for entry in os.scandir(directory)
+            if entry.name != sid and entry.is_dir(follow_symlinks=False)
+        )
+    except OSError:
+        return
+    picked: list[str] = [sid]
+    if others:
+        start = _TEMP_SWEEP_CURSOR % len(others)
+        picked += (others[start:] + others[:start])[:limit]
+        _TEMP_SWEEP_CURSOR = start + min(limit, len(others))
+    candidates: list[tuple[Path, int, float]] = []
+    for name in picked:
+        try:
+            with os.scandir(directory / name) as entries:
+                for entry in entries:
+                    match = _WRITER_TEMP.match(entry.name)
+                    if match is None or not entry.is_file(follow_symlinks=False):
+                        continue
+                    pid = int(match.group("pid"))
+                    mtime = entry.stat(follow_symlinks=False).st_mtime
+                    if pid != me and mtime < cutoff:
+                        candidates.append((Path(entry.path), pid, mtime))
+        except OSError:
+            continue
+    if not candidates:
+        return
+    liveness = {pid: procstate.pid_liveness(pid) for pid in {pid for _, pid, _ in candidates}}
+    started = procstate.start_epochs(pid for pid, alive in liveness.items() if alive)
+    for path, pid, mtime in candidates:
+        alive = liveness.get(pid)
+        if alive is None:
+            continue  # unprovable: keep
+        if alive:
+            began = started.get(pid)
+            if began is None or began <= mtime + _PID_REUSE_SLACK_S:
+                continue  # the writer itself (or unknowable): keep
+        try:
+            path.unlink(missing_ok=True)
         except OSError:
             continue
 

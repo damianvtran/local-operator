@@ -24,22 +24,28 @@ import inspect
 import json
 import logging
 import math
+import os
 import re
 import threading
 import time
+import urllib.parse
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
+from contextlib import AsyncExitStack
 from contextvars import ContextVar
+from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 
 from pydantic import BaseModel, SecretStr
 
+from local_operator.harness.request_admission import RequestAdmission
 from local_operator.harness.types import (
     AbortSignal,
     ChatRequest,
     ModelSpec,
+    StreamEndEvent,
     StreamEvent,
     StreamStartEvent,
     Usage,
@@ -53,10 +59,20 @@ from local_operator.model.catalogue import (
     note_unavailable,
 )
 from local_operator.model.defaults import DEFAULT_MODEL_NAMES as _DEFAULT_MODEL_NAMES
+from local_operator.model.defaults import (
+    RouteDefaultModel,
+    default_model_for,
+    suggested_model_for,
+)
 from local_operator.model.effort import (
     default_effort,
     resolve_effort_in,
     supported_efforts,
+)
+from local_operator.model.ids import (
+    is_gemini_3_or_later,
+    is_gemini_4_or_later,
+    is_gemini_model,
 )
 from local_operator.model.ids import normalised_id as _normalised_id
 from local_operator.model.registry import (
@@ -64,6 +80,8 @@ from local_operator.model.registry import (
     _hosting_qualified_bare_id,
     anthropic_default_model_info,
     anthropic_family_model_info,
+    bedrock_family_model_info,
+    bedrock_supports_1h_cache,
     get_model_info,
     meta_muse_family_model_info,
     unknown_model_info,
@@ -79,6 +97,11 @@ from local_operator.session.request_observation import (
 
 logger = logging.getLogger("local_operator.model.configure")
 
+#: Quota-latch token of the one-shot "sign in again" notice
+#: (``SessionStreamFn._announce_sign_in_required``); discarded when the route
+#: returns to the primary so a later expiry in the same session re-announces.
+SIGN_IN_REQUIRED_TOKEN = "auth:sign-in-required"
+
 if TYPE_CHECKING:
     # Import-time cost only for type checkers: the listing clients pull in the
     # whole requests/provider surface, and this module is on the CLI startup
@@ -89,7 +112,7 @@ if TYPE_CHECKING:
     from local_operator.clients.radient import RadientListModelsResponse
     from local_operator.env import EnvConfig
     from local_operator.model.discovery import DiscoveredModel
-    from local_operator.providers.auth_store import AuthStore
+    from local_operator.providers.auth_store import AuthStore, OAuthAccess
     from local_operator.providers.clients import WireClient
     from local_operator.providers.usage import UsageReport
     from local_operator.providers.usage_cache import UsageCacheStore
@@ -140,6 +163,10 @@ UNKNOWN_MAX_OUTPUT = 8_192
 #: 160k compaction threshold on a model with 1M of room.
 _FAMILY_MODEL_RESOLVERS: dict[str, Callable[[str], ModelInfo | None]] = {
     "anthropic": anthropic_family_model_info,
+    # Bedrock ids are Anthropic ids behind a profile prefix and a version
+    # suffix (``us.anthropic.claude-haiku-5-5``); the resolver strips both,
+    # asks the Anthropic family, and re-prices for the prefix.
+    "bedrock": bedrock_family_model_info,
     # Muse ids reach here when discovery surfaces a tier this build's
     # registry has not been taught (a new Spark point release, Wonder
     # Full). Limits are inherited, prices are not — see the resolver.
@@ -361,23 +388,12 @@ _REJECT_SAMPLING = _SamplingPolicy(None, None, rejects=True)
 
 _SAMPLING_POLICY: tuple[tuple[re.Pattern[str], _SamplingPolicy], ...] = (
     # -- Google ------------------------------------------------------------
-    # Gemini 3+: the reported bug. "For all Gemini 3 models, we strongly
-    # recommend keeping the temperature parameter at its default value of 1.0
-    # ... Changing the temperature (setting it below 1.0) may lead to
-    # unexpected behavior, such as looping or degraded performance, particularly
-    # in complex mathematical or reasoning tasks." — and, in the migration
-    # checklist, "we recommend removing this parameter"
-    # (https://ai.google.dev/gemini-api/docs/gemini-3). 3.6+ goes further and
-    # ignores custom values outright. Omitting satisfies every one of those
-    # readings at once, including the cell we could not resolve (whether
-    # 3.1-pro honours or ignores the value).
-    (re.compile(r"gemini-(?:[3-9]|\d{2,3})(?:[.-]\d+)?(?!\d)"), _OMIT_SAMPLING),
-    # Gemini <=2.5 genuinely HONOURS the pair, so dropping it would trade a
-    # working feature for nothing — the "worse bug" the note below warns about.
-    # Seeded rather than omitted because these are the documented per-model
-    # defaults the API's own getModel reports (temperature 1.0, topP 0.95), and
-    # keeping the keys present preserves a real, tunable knob.
-    (re.compile(r"gemini"), _SamplingPolicy(1.0, 0.95)),
+    # Resolved ahead of this table via the canonical anchored helpers in
+    # ``local_operator.model.ids`` (``is_gemini_4_or_later``,
+    # ``is_gemini_3_or_later``, ``is_gemini_model``) so vendor/resource
+    # prefixes, ``:variant`` suffixes, and ``@version`` pins classify cleanly
+    # while non-Gemini lookalikes such as ``custom/xgemini-4`` are never
+    # caught by unanchored ``pattern.search``.
     # -- Anthropic ---------------------------------------------------------
     # "Models released after Claude Opus 4.6 do not support setting
     # temperature. A value of 1.0 will be accepted for backwards compatibility,
@@ -857,6 +873,7 @@ def build_model_spec(hosting: str, model_name: str, info: ModelInfo | None = Non
     because both serve ids that legitimately begin with their own name
     (``openrouter/auto``; ``ollama/hf.co/...``).
     """
+    auth_route_default = isinstance(model_name, RouteDefaultModel)
     bare_name = _hosting_qualified_bare_id(hosting, model_name)
     if bare_name is not None:
         model_name = bare_name
@@ -991,6 +1008,16 @@ def build_model_spec(hosting: str, model_name: str, info: ModelInfo | None = Non
     # stops offering `none`/`low` on the OpenRouter route, because the router
     # says those rungs 400 there. A rung we cannot send is not a rung.
     listing_levels = _listing_effort(canonical, model_name)
+    if listing_levels is None:
+        # Google's listings state no thinking ladder, and a registry-complete
+        # Gemini row never reaches discovery (so the memo above stays cold for
+        # it). models.dev's projection is the live second source: it is what
+        # lets a model released after this build offer its real ladder
+        # (``gemini-4-neon``'s ``xhigh``) instead of the table's conservative
+        # family rung set. Same precedence as a listing ladder — it outranks
+        # the table — and gated to the providers whose client sends the level
+        # (``prices.CATALOGUE_EFFORT_PROVIDERS``).
+        listing_levels = _catalogue_effort(canonical, model_name)
     # The native endpoint documents none/low/high/max, high by default. Scope
     # this to the route: aggregators own their own effort gate (and defaults).
     # Both the ladder and the echo rule come from ``model.configure``'s own
@@ -1012,7 +1039,11 @@ def build_model_spec(hosting: str, model_name: str, info: ModelInfo | None = Non
     # aggregator's and why this route seeds a default where every other
     # aggregator id must not.
     router_levels = aggregator_router_effort_ladder(canonical, model_name)
-    fallback_levels = router_levels or direct_levels or supported_efforts(model_name)
+    # ``canonical`` gates hosting-restricted table arms: the Gemini 3+ arm's
+    # ``thinkingLevel`` key was verified on google/google-vertex only, so a
+    # reseller route serving the same id keeps its previous (empty) ladder
+    # unless its own listing states one (``EffortSupport.hostings``).
+    fallback_levels = router_levels or direct_levels or supported_efforts(model_name, canonical)
     # Whether requests to this model must echo reasoning back on every
     # assistant turn. Keyed on the MODEL FAMILY, on every route, and NOT on
     # ``direct_deepseek`` -- that flag also decides the effort ladder, and the
@@ -1142,7 +1173,7 @@ def build_model_spec(hosting: str, model_name: str, info: ModelInfo | None = Non
         # membership guard is for a listing that NARROWS below the table's
         # default; seed nothing rather than clamping to a neighbouring rung no
         # source stated.
-        table_default = "high" if direct_deepseek else default_effort(model_name)
+        table_default = "high" if direct_deepseek else default_effort(model_name, canonical)
         if canonical == "deepseek" and info is not None and info.reasoning_default_effort:
             table_default = info.reasoning_default_effort
         reasoning_effort = table_default if table_default in effort_levels else None
@@ -1189,7 +1220,26 @@ def build_model_spec(hosting: str, model_name: str, info: ModelInfo | None = Non
     policy: _SamplingPolicy
     if canonical in _USER_SUPPLIED_MODEL_PROVIDERS:
         policy = _OMIT_SAMPLING
-
+    elif is_gemini_4_or_later(model_name):
+        # Gemini 4+: Google's Gemini 4 Neon/Hydrogen guides specify that
+        # temperature/top_p/top_k are fixed/ignored or rejected with HTTP 400
+        # when out of range and instruct callers to remove them. REJECT (not
+        # OMIT) so even an explicit stored agent or request override is
+        # suppressed instead of leaking onto the wire and breaking cache
+        # prefixes or 400ing. Resolved via the canonical anchored recognizer in
+        # ``model.ids`` so lookalikes like ``custom/xgemini-4`` are never caught.
+        policy = _REJECT_SAMPLING
+    elif is_gemini_3_or_later(model_name):
+        # Gemini 3+: "For all Gemini 3 models, we strongly recommend keeping
+        # the temperature parameter at its default value of 1.0 ... we recommend
+        # removing this parameter" (https://ai.google.dev/gemini-api/docs/gemini-3).
+        # 3.6+ ignores custom values outright; omitting lets the default apply
+        # while explicit overrides still ride on top.
+        policy = _OMIT_SAMPLING
+    elif is_gemini_model(model_name):
+        # Gemini <=2.5 genuinely honours temperature/top_p; seeded with Google's
+        # documented per-model defaults (1.0 / 0.95) to preserve a tunable knob.
+        policy = _SamplingPolicy(1.0, 0.95)
     else:
         for pattern, matched_policy in _SAMPLING_POLICY:
             if pattern.search(lowered):
@@ -1266,7 +1316,9 @@ def build_model_spec(hosting: str, model_name: str, info: ModelInfo | None = Non
 
     return ModelSpec(
         provider=canonical,
-        model_id=model_name,
+        model_id=str(model_name),
+        auth_route_default=auth_route_default,
+        bedrock_metadata=getattr(info, "bedrock_metadata", None),
         context_window=context_window,
         default_context_window=getattr(info, "default_context_window", None),
         max_context_window=getattr(info, "max_context_window", None),
@@ -1282,7 +1334,7 @@ def build_model_spec(hosting: str, model_name: str, info: ModelInfo | None = Non
         supports_prompt_cache=supports_cache,
         supports_responses_api=supports_responses_api,
         requires_reasoning_echo=requires_reasoning_echo,
-        base_url=definition.base_url if definition else None,
+        base_url=_resolve_env_base_url(canonical) or (definition.base_url if definition else None),
         reasoning=reasoning,
         supports_sampling_params=supports_sampling_params,
         temperature=sampling_temperature,
@@ -1352,6 +1404,48 @@ def model_unknown_refusal(provider: str, model_id: str) -> ModelSelectionRefused
     return ModelSelectionRefused("model_unknown", f"'{model_id}' is not a model {provider} serves.")
 
 
+def require_offered_model(provider: str, model_id: str, *, root: Path | None = None) -> None:
+    """Local catalogue check shared by exact routing and read-only mesh readiness."""
+    from local_operator.model.discovery import offered_model_ids
+    from local_operator.providers.registry import (
+        get_provider_definition,
+        is_decision_only,
+        is_media_only,
+        is_speech_only,
+        speech_wire_noun,
+    )
+
+    if get_provider_definition(provider) is None:
+        raise ModelSelectionRefused("provider_unknown", f"'{provider}' is not a known provider.")
+    if is_decision_only(provider):
+        raise ModelSelectionRefused(
+            "provider_decision_only",
+            (
+                f"'{provider}' serves decision-model calls, not chat completions, "
+                "so no session can run on it."
+            ),
+        )
+    if is_speech_only(provider):
+        raise ModelSelectionRefused(
+            "provider_speech_only",
+            (
+                f"'{provider}' serves {speech_wire_noun(provider)}, not chat completions, "
+                "so no session can run on it."
+            ),
+        )
+    if is_media_only(provider):
+        raise ModelSelectionRefused(
+            "provider_media_only",
+            (
+                f"'{provider}' serves generative media (images and video), not chat "
+                "completions, so no session can run on it."
+            ),
+        )
+    served = offered_model_ids(provider) if root is None else offered_model_ids(provider, root=root)
+    if served is not None and model_id not in served:
+        raise model_unknown_refusal(provider, model_id)
+
+
 def validate_model_selection(
     provider: str,
     model_id: str,
@@ -1392,44 +1486,7 @@ def validate_model_selection(
     run it OFF the event loop (the catalogue read and, for an unregistered
     model, the metadata resolution are blocking).
     """
-    from local_operator.model.discovery import offered_model_ids
-    from local_operator.providers.registry import (
-        get_provider_definition,
-        is_decision_only,
-        is_media_only,
-        is_speech_only,
-        speech_wire_noun,
-    )
-
-    if get_provider_definition(provider) is None:
-        raise ModelSelectionRefused("provider_unknown", f"'{provider}' is not a known provider.")
-    if is_decision_only(provider):
-        raise ModelSelectionRefused(
-            "provider_decision_only",
-            (
-                f"'{provider}' serves decision-model calls, not chat completions, "
-                "so no session can run on it."
-            ),
-        )
-    if is_speech_only(provider):
-        raise ModelSelectionRefused(
-            "provider_speech_only",
-            (
-                f"'{provider}' serves {speech_wire_noun(provider)}, not chat completions, "
-                "so no session can run on it."
-            ),
-        )
-    if is_media_only(provider):
-        raise ModelSelectionRefused(
-            "provider_media_only",
-            (
-                f"'{provider}' serves generative media (images and video), not chat "
-                "completions, so no session can run on it."
-            ),
-        )
-    served = offered_model_ids(provider)
-    if served is not None and model_id not in served:
-        raise model_unknown_refusal(provider, model_id)
+    require_offered_model(provider, model_id)
     if usable is not None and not usable(provider):
         raise ModelSelectionRefused(
             "provider_unusable",
@@ -2027,10 +2084,8 @@ def _oauth_listing_token(
 
         storage = credential_provider_id(provider)
         store = (
-            shared_auth_store(
-                db_path=base / "auth.db" if base is not None else None, config_dir=base
-            )
-            if provider == "meta-muse"
+            shared_auth_store(db_path=base / "auth.db", config_dir=base)
+            if base is not None
             else shared_auth_store()
         )
         rows = store.list_credentials(provider=storage)
@@ -2041,6 +2096,20 @@ def _oauth_listing_token(
             else:
                 token = str(row.data.get("access") or "")
             if token:
+                if storage == "google-vertex" and row.credential_type == "oauth":
+                    # Vertex AI's publisher catalogue needs the GCP project id in
+                    # ``x-goog-user-project``; ``account_id`` stores the email.
+                    project_id = (
+                        row.data.get("project_id")
+                        or row.data.get("org_id")
+                        or os.environ.get("GOOGLE_CLOUD_PROJECT")
+                        or os.environ.get("VERTEX_PROJECT")
+                    )
+                    return (
+                        token,
+                        True,
+                        (str(project_id).strip() if project_id else None),
+                    )
                 account_id = (
                     row.data.get("account_id")
                     or row.data.get("org_id")
@@ -2196,6 +2265,18 @@ def info_from_discovered_model(
             # number — it under-states an Anthropic 5m write by 20%, which is
             # why a quoted write price above takes precedence.
             info.cache_writes_price = info.input_price
+    if row.long_context_threshold > 0 and (
+        row.long_context_input_price > 0 or row.long_context_output_price > 0
+    ):
+        info.long_context_threshold = row.long_context_threshold
+        if row.long_context_input_price > 0:
+            info.long_context_input_price = row.long_context_input_price
+        if row.long_context_output_price > 0:
+            info.long_context_output_price = row.long_context_output_price
+        if row.long_context_cache_read_price > 0:
+            info.long_context_cache_reads_price = row.long_context_cache_read_price
+        if row.long_context_cache_write_price > 0:
+            info.long_context_cache_writes_price = row.long_context_cache_write_price
     if row.supports_images is not None:
         # The provider's own statement, including a ``false``: ``DiscoveredModel``
         # spells "the listing did not say" as ``None``, so the only thing an
@@ -2236,6 +2317,7 @@ def info_from_discovered_model(
         "cache_write_price": "cache_writes_price",
         "supports_prompt_cache": "supports_prompt_cache",
     }
+    info.bedrock_metadata = row.bedrock_metadata
     for field in row.authoritative_fields:
         if field in native_fields:
             setattr(info, native_fields[field], getattr(row, field))
@@ -2328,6 +2410,22 @@ def _fill_from_row(info: ModelInfo, row: "DiscoveredModel") -> ModelInfo:
                 # an Anthropic 5m write by 20% (1.25x base), which is why a quoted
                 # write price above wins and this is only the floor.
                 info.cache_writes_price = info.input_price
+    if (
+        not info.long_context_threshold
+        and row.long_context_threshold > 0
+        and (row.long_context_input_price > 0 or row.long_context_output_price > 0)
+    ):
+        info.long_context_threshold = row.long_context_threshold
+        if row.long_context_input_price > 0:
+            info.long_context_input_price = row.long_context_input_price
+        if row.long_context_output_price > 0:
+            info.long_context_output_price = row.long_context_output_price
+        if row.long_context_cache_read_price > 0:
+            info.long_context_cache_reads_price = row.long_context_cache_read_price
+        if row.long_context_cache_write_price > 0:
+            info.long_context_cache_writes_price = row.long_context_cache_write_price
+    if (not info.name or info.name == info.id) and row.name:
+        info.name = row.name
     if not _has_real_window(info) and row.context_window > 0:
         # A missing window is not cosmetic and not merely a rendering gap: the
         # compaction threshold is derived from it, so an unknown window disables
@@ -2508,6 +2606,11 @@ def _registry_fallback(provider: str, model_id: str) -> ModelInfo:
         return family
 
     template = _UNKNOWN_MODEL_TEMPLATES.get(provider)
+    if provider == "bedrock":
+        from local_operator.providers.bedrock.models import capabilities_for
+
+        if capabilities_for(model_id).protocol == "anthropic":
+            template = anthropic_default_model_info
     if template is not None:
         return template.model_copy(deep=True, update={"id": model_id, "name": model_id})
     if info is not None:
@@ -2987,20 +3090,17 @@ def resolve_model_info_paint(provider: str, model_id: str) -> tuple[ModelInfo, b
     """
     bucket = int(time.time() // DEFAULT_TTL_S)
     info = _paint_memo.get((provider, model_id, bucket))
-    # SHALLOW copies, and the isolation they give is exactly what a deep copy
-    # gave: every ``ModelInfo`` field is a scalar (float/int/str/bool/None --
-    # ``test_paint_resolution_isolates_the_memo_with_a_shallow_copy`` pins that),
-    # so a caller assigning a field on its copy still cannot reach the memo or
-    # the registry row, and there is no nested container to share. What the
-    # deep copy cost was pydantic's ``__deepcopy__`` walk on every call, and
-    # this is called once per usage COMPONENT on every roster tick: at 16
-    # children the parent's 50 ms coalescer priced ~113 components per tick,
-    # and the deep copies were ~0.2 s of every second of that loop's CPU
-    # (``scripts/bench_subagent_fanout.py --profile``), paid on the same
-    # thread that runs every child's turn.
+    hit = info is not None
     if info is None:
-        return _registry_fallback(provider, model_id).model_copy(), False
-    return info.model_copy(), True
+        info = _registry_fallback(provider, model_id)
+    # Keep pydantic's whole-model deep walk off the roster tick: scalar-only
+    # providers still take exactly the shallow-copy path. Bedrock carries nested
+    # discovery/profile facts, however, and sharing those would let one caller
+    # corrupt the memo's capability decisions. Copy only that payload, without
+    # normalising unknown models into invented Claude capabilities.
+    if info.bedrock_metadata is not None:
+        return info.model_copy(update={"bedrock_metadata": deepcopy(info.bedrock_metadata)}), hit
+    return info.model_copy(), hit
 
 
 #: The effort ladder the PROVIDER'S OWN listing stated for a model, keyed the
@@ -3058,6 +3158,74 @@ def _listing_effort(provider: str, model_id: str) -> tuple[str, ...] | None:
     try:
         bucket = int(time.time() // DEFAULT_TTL_S)
         return _effort_memo.get((provider, model_id, bucket))
+    except Exception:  # noqa: BLE001 — a display dial is never worth a failed start
+        return None
+
+
+#: ``(provider, model_id, document identity) -> ladder or None`` for
+#: :func:`_catalogue_effort`. Separate from :data:`_effort_memo` because it must
+#: remember a MISS too (``None`` there reads as "never looked"), or every repaint
+#: of a model models.dev does not list would re-walk the projection.
+#:
+#: Keyed on the DOCUMENT (``prices.models_dev_document_identity``), not on a TTL
+#: bucket: an earlier revision memoised ``None`` for the whole 24 h bucket even
+#: when the ``None`` meant "no usable document yet" -- exactly the state right
+#: after a capture bump -- so a long-lived desktop/TUI process pinned the
+#: offline table ladder for the day while the picker already showed ``xhigh``.
+#: Only an answer read from a usable document is memoised now.
+_catalogue_effort_memo: dict[
+    tuple[str, str, tuple[str, int, int, int] | None], tuple[str, ...] | None
+] = {}
+
+
+def _catalogue_effort(provider: str, model_id: str) -> tuple[str, ...] | None:
+    """models.dev's ladder for ``provider/model_id``, memoised per document.
+
+    Total and non-raising like :func:`_listing_effort`, and DISK ONLY
+    (``prices.catalogue_effort_ladder`` never fetches): ``build_model_spec``
+    runs on paint paths. A provider outside ``CATALOGUE_EFFORT_PROVIDERS``
+    returns ``None`` before any read, so no other provider's spec changes. An
+    absent, unreadable or wrong-capture document returns ``None`` WITHOUT being
+    remembered, so the first spec built after the document lands is live.
+    """
+    try:
+        from local_operator.model.prices import (
+            CATALOGUE_EFFORT_PROVIDERS,
+            catalogue_effort_ladder,
+            models_dev_document_identity,
+            models_dev_providers,
+        )
+
+        if provider not in CATALOGUE_EFFORT_PROVIDERS:
+            return None
+        # Identity BEFORE content: if the document is replaced between the two
+        # reads, the memo holds a newer ladder under the older key, which the
+        # next identity change retires -- never an older ladder that outlives
+        # its document.
+        identity = models_dev_document_identity()
+        key = (provider, model_id, identity)
+        if identity is not None and key in _catalogue_effort_memo:
+            return _catalogue_effort_memo[key]
+        # Itself memoised on the same identity (a stat per call), so this costs
+        # a parse only when the document changed.
+        providers = models_dev_providers()
+        if providers is None or identity is None:
+            # No usable document (absent, unreadable, or a stale capture
+            # awaiting its off-loop repair): a transient miss, not an answer
+            # about the model, so it is NOT memoised -- the first spec built
+            # after the document lands gets the live ladder.
+            return (
+                catalogue_effort_ladder(provider, model_id, models_dev=providers)
+                if providers is not None
+                else None
+            )
+        ladder = catalogue_effort_ladder(provider, model_id, models_dev=providers)
+        if len(_catalogue_effort_memo) >= _EFFORT_MEMO_MAX:
+            # Same leak ceiling as the listing memo; a dropped entry costs one
+            # projection walk on the next spec build.
+            _catalogue_effort_memo.clear()
+        _catalogue_effort_memo[key] = ladder
+        return ladder
     except Exception:  # noqa: BLE001 — a display dial is never worth a failed start
         return None
 
@@ -3259,7 +3427,7 @@ def configure_model(
     if definition.local_setup and not model_name:
         raise ValueError(f"Model is required for {canonical} hosting")
     if not model_name:
-        model_name = DEFAULT_MODEL_NAMES.get(canonical, "")
+        model_name = default_model_for(canonical, config_dir=config_dir) or ""
 
     # Best-effort static key for legacy consumers; the store-first reader tries
     # the provider-class row, then the environment (the legacy plaintext file is
@@ -3356,6 +3524,11 @@ def configure_model(
         if clamped is not None and clamped != spec.reasoning_effort:
             spec = spec.model_copy(update={"reasoning_effort": clamped})
     # Radient base URL is env-overridable (legacy EnvConfig behaviour).
+    # Anthropic / OpenAI SDK base-URL env overrides (ANTHROPIC_BASE_URL /
+    # OPENAI_BASE_URL) are already resolved inside build_model_spec() via
+    # credential_provider_id(canonical) so direct calls, configure_model(),
+    # auth_route_spec(), and login flavours (anthropic-key, openai-api-key,
+    # openai-device) all stay consistent.
     if canonical == "radient" and env_config is not None:
         base_url = env_config.radient_api_base_url
         if base_url:
@@ -3401,6 +3574,59 @@ def configure_model(
     )
 
 
+def _resolve_env_base_url(canonical: str) -> str | None:
+    """Resolve validated ``ANTHROPIC_BASE_URL`` / ``OPENAI_BASE_URL`` override.
+
+    Keyed through :func:`credential_provider_id` so login flavours
+    (``anthropic-key``, ``openai-api-key``, ``openai-device``) honour the same
+    SDK base-URL overrides as canonical ``anthropic`` / ``openai`` and match
+    :func:`local_operator.evaluation.guest_worker._provider_base_url_env`.
+    """
+    from local_operator.providers.registry import credential_provider_id
+
+    cred_provider = credential_provider_id(canonical)
+    if cred_provider == "anthropic":
+        return _validated_http_base_url(os.environ.get("ANTHROPIC_BASE_URL"))
+    if cred_provider == "openai":
+        return _validated_http_base_url(os.environ.get("OPENAI_BASE_URL"))
+    return None
+
+
+def _validated_http_base_url(raw: str | None) -> str | None:
+    """Return a stripped ``http(s)`` base URL without trailing slash, or ``None``.
+
+    Used for ``ANTHROPIC_BASE_URL`` / ``OPENAI_BASE_URL`` SDK overrides so
+    malformed, unroutable, or non-HTTP(S) env values (missing host, invalid
+    port, userinfo, query, or fragment) are ignored rather than corrupting
+    default :class:`ModelSpec` endpoints.
+    """
+    if not raw:
+        return None
+    stripped = raw.strip()
+    if not stripped or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in stripped):
+        return None
+    if "?" in stripped or "#" in stripped:
+        return None
+    try:
+        parsed = urllib.parse.urlsplit(stripped)
+        port = parsed.port
+    except ValueError:
+        return None
+    if parsed.scheme.lower() not in {"http", "https"}:
+        return None
+    if not parsed.hostname:
+        return None
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        return None
+    if parsed.netloc.endswith(":"):
+        return None
+    if port is not None and not (1 <= port <= 65535):
+        return None
+    if parsed.query or parsed.fragment:
+        return None
+    return stripped.rstrip("/")
+
+
 OPENAI_USE_MAX_CONTEXT_WINDOW = True
 
 
@@ -3411,6 +3637,36 @@ def _openai_use_max_context_window(settings: Mapping[str, Any] | None) -> bool:
     if isinstance(openai, Mapping) and openai.get("use_max_context_window") is False:
         return False
     return OPENAI_USE_MAX_CONTEXT_WINDOW
+
+
+def auth_route_spec(spec: ModelSpec, access: OAuthAccess | None) -> ModelSpec:
+    """Finalize an omitted ID against the credential used on this attempt."""
+    if not spec.auth_route_default or access is None:
+        return spec
+    location = str((access.raw or {}).get("location") or "")
+    suggestion = suggested_model_for(
+        spec.provider, oauth=access.kind == "oauth", vertex_locations=(location,)
+    )
+    if suggestion is None or suggestion.id == spec.model_id:
+        return spec
+    # The curated rows describe the model actually served; don't carry Neon's
+    # limits to Express Flash. Keep the user's sampling/effort intent.
+    resolved = build_model_spec(
+        spec.provider, suggestion.id, get_model_info(spec.provider, suggestion.id)
+    )
+    effort = spec.reasoning_effort
+    if effort is not None:
+        effort = resolve_effort_in(
+            resolved.reasoning_efforts, resolved.reasoning_default_effort, effort
+        )
+    return resolved.model_copy(
+        update={
+            "auth_route_default": True,
+            "temperature": spec.temperature,
+            "top_p": spec.top_p,
+            "reasoning_effort": effort if effort is not None else resolved.reasoning_effort,
+        }
+    )
 
 
 def context_spec_for_access(
@@ -3879,6 +4135,16 @@ class SessionStreamFn:
 
     USAGE_CHECK_TTL_S = 60.0
 
+    #: Where this call's context first departed from the last accepted prefix, or
+    #: "" (see ``_note_cache_prefix``). Declared on the CLASS as well as set in
+    #: ``__init__`` because ``_record_usage`` must answer for a stream fn built
+    #: without ``__init__`` (the recording cells construct one that way), and a
+    #: missing attribute there would break a turn over a diagnostic.
+    _cache_first_divergence: str = ""
+    #: True when THIS call's snapshot could not be taken. The accepted or absent
+    #: start decides whether the older baseline survives (``_note_cache_start``).
+    _cache_prefix_failed: bool = False
+
     # -- cache affinity retirement ------------------------------------------
     #: Consecutive warm turns with no prefix reuse before a host is retired.
     #: TWO, not one: a single miss is ordinary (a host restarts, an entry is
@@ -3995,6 +4261,7 @@ class SessionStreamFn:
         *,
         wrap_client: Callable[[Any], Any] | None = None,
         http_client: Any | None = None,
+        use_auto_effort: bool = True,
         _transport: _SessionTransport | None = None,
         _child_request_counter: _ChildModelRequestCounter | None = None,
         _counts_as_child_request: bool = False,
@@ -4006,6 +4273,9 @@ class SessionStreamFn:
 
         self._auth_store = auth_store
         self._settings = settings
+        # Store the startup intent separately from live/reloaded settings: a
+        # classifier must not silently replace an explicit SDK effort choice.
+        self._use_auto_effort = use_auto_effort
         # Bound by Session after construction; keeping these on the stream lets
         # every turn read the latest CLI/resolver state without rebuilding
         # clients. Only the parent's spawn value lives here: the session choice
@@ -4030,6 +4300,21 @@ class SessionStreamFn:
         # edited instruction file rewrote the prefix (PR #2984 QA Q1). A
         # transcript FORK ignores the rows it copied and starts at ``None``.
         self._cache_diagnostics_previous_id: str | None = None
+        #: The last ACCEPTED request's section digests for this chain, and the
+        #: one in flight. Only a diagnosed ``message_start`` commits a pending
+        #: snapshot (see ``_cache_first_divergence``): a failed attempt never
+        #: becomes the baseline the next turn is compared with, exactly as the
+        #: provider's own ``previous_message_id`` chain does not advance on one.
+        self._cache_prefix_last: Any = None
+        self._cache_prefix_pending: Any = None
+        #: Where this call's context first departed from the accepted prefix:
+        #: ``system[0]``, ``tools``, ``messages[42]:user_team_bridge_message``,
+        #: or "" when there is nothing to report (no comparison, or the prefix
+        #: is intact). Rides the ``[prompt cache break]`` line only.
+        self._cache_first_divergence = ""
+        # A wire client is rebuilt per attempt; a local stream identity keeps
+        # Google comparisons per conversation (not per inherited routing key).
+        self._cache_diagnostics_chain = uuid.uuid4().hex
         # The credential that served the response ``_cache_diagnostics_previous_id``
         # names. Anthropic keeps diagnostics fingerprints per account, so after
         # a mid-session switch to another credential the old id cannot be found
@@ -4046,6 +4331,18 @@ class SessionStreamFn:
         # the constant). Instance state, so a fork starts clean: a child's
         # workload says nothing about its parent's.
         self._had_long_call = False
+        # Automation TTL state (``anthropic_cache_ttl.AUTOMATION_LONG_GAP_1H_THRESHOLD_S``).
+        # ``_automation`` is set by the entry point that KNOWS the run is
+        # non-interactive (``mark_automation``: ``lop exec`` and the SDK), never
+        # inferred here, because this stream cannot tell an exec run from a
+        # viewer-less interactive runtime. ``_last_turn_started`` is the
+        # monotonic start of the previous turn request, and ``_had_long_gap``
+        # latches once two of them were far enough apart for a 5m prefix to
+        # have expired in between. Instance state like ``_had_long_call``: a
+        # fork starts clean, and the policy ignores it for subagents anyway.
+        self._automation = False
+        self._last_turn_started: float | None = None
+        self._had_long_gap = False
         # -- Opt-in request observation (local_operator.session.request_observation).
         #
         # ``_observation_root`` is a reference to the ROOT stream of this fork
@@ -4064,6 +4361,7 @@ class SessionStreamFn:
         # by the subagent fork site, ``None`` for root-owned requests.
         self._observation_root: SessionStreamFn | None = None
         self._request_observers: RequestSubscriberHolder | None = None
+        self._request_admission: RequestAdmission | None = None
         self._request_job_id: str | None = None
         self._request_actor_role: str | None = None
         # The identity this session's PROVIDER CACHE is keyed under, which is
@@ -4086,9 +4384,17 @@ class SessionStreamFn:
         # it, so physical reservation lives on a transport proxy UNDER the
         # client (team_bridge.model_boundary._ChargingAsyncTransport).
         self._wrap_client = wrap_client
-        self._transport = _transport or _SessionTransport(
-            http_client or httpx.AsyncClient(timeout=httpx.Timeout(600.0, connect=30.0))
-        )
+        if _transport is not None:
+            self._transport = _transport
+        else:
+            if http_client is None:
+                from local_operator.providers.clients import STREAM_HTTP_LIMITS
+
+                http_client = httpx.AsyncClient(
+                    timeout=httpx.Timeout(600.0, connect=30.0),
+                    limits=STREAM_HTTP_LIMITS,
+                )
+            self._transport = _SessionTransport(http_client)
         self._http = self._transport.http
         self._closed = False
         # Forked child streams share this scalar counter with their root session.
@@ -4894,6 +5200,23 @@ class SessionStreamFn:
             root._request_observers = holder
         return holder.subscribe(handler)
 
+    def install_request_admission(self, policy: RequestAdmission) -> Callable[[], None]:
+        # Use the same root reference as observation so preforked children see
+        # a late install and a subtree cannot replace the tree's spend authority.
+        root = getattr(self, "_observation_root", None) or self
+        if getattr(root, "_request_admission", None) is not None:
+            raise RuntimeError("request admission is already installed on this session tree")
+        root._request_admission = policy
+        active = True
+
+        def uninstall() -> None:
+            nonlocal active
+            if active:
+                root._request_admission = None
+                active = False
+
+        return uninstall
+
     def bind_request_actor(self, *, job_id: str | None, actor_role: str | None) -> None:
         """Attach the child Session's existing job/role identity to this stream.
 
@@ -5397,6 +5720,73 @@ class SessionStreamFn:
             or not request.messages
         )
 
+    def saver_may_reduce(self, model: ModelSpec) -> bool:
+        """Whether a main turn on ``model`` is, or may be, sent Saver-reduced.
+
+        For the cache keep-alive (``compaction/keepalive.py``), whose ping is
+        ``purpose="cache_keepalive"`` and so always bypasses the splice: while
+        this is true the ping's unreduced prefix is not the one the next turn
+        sends. Local only, never a network read: frozen epochs on the chain
+        are proof, and otherwise the resolver is asked with the best-case
+        availability exactly as :meth:`_saver_splice` asks it before its read.
+        A relaunched runtime has no chain yet, so the second half is what
+        detects a Saver session there. Over-reporting (signed out, no credit)
+        only withholds a ping.
+        """
+        chain = self._saver_chain
+        if chain is not None and getattr(chain, "frozen_ids", None):
+            return True
+        if model.provider in {"radient", "radient-key"}:
+            return False
+        from local_operator.saver.gate import (
+            Availability,
+            configured_mode,
+            resolve_saver,
+        )
+
+        if configured_mode(self._settings) == "off":
+            return False
+        session_choice, agent_pin, parent_value = self._saver_choices()
+        return resolve_saver(
+            self._settings,
+            Availability(True, True),
+            session_choice=session_choice,
+            agent_pin=agent_pin,
+            parent_value=parent_value,
+        ).on
+
+    def mark_automation(self) -> None:
+        """Mark this conversation as a non-interactive run for the cache-TTL policy.
+
+        Called by ``exec_session.run_session`` and the SDK's session builder,
+        the two entry points that know nobody idles between this run's calls.
+        One-way: an automation run never becomes interactive in-process.
+        """
+        self._automation = True
+
+    def _observe_turn_gap(self, request: ChatRequest) -> bool:
+        """Record a turn request's start; whether a long start-to-start gap was ever seen.
+
+        START to START because the 5m entry is refreshed when a request starts:
+        a gap past five minutes is an expiry whether it went into a long
+        stream or a long tool. Measured here, before dispatch, so the request
+        that ends a long gap is already sent at the main-thread TTL; it pays
+        the one rewrite either way, and its fresh write then survives the next
+        gap. Turn requests only: isolated errands and auxiliary purposes do not
+        refresh this conversation's prefix.
+        """
+        if request.purpose != "turn" or request.isolated:
+            return self._had_long_gap
+        from local_operator.providers.anthropic_cache_ttl import (
+            AUTOMATION_LONG_GAP_1H_THRESHOLD_S,
+        )
+
+        now = time.monotonic()
+        previous, self._last_turn_started = self._last_turn_started, now
+        if previous is not None and now - previous >= AUTOMATION_LONG_GAP_1H_THRESHOLD_S:
+            self._had_long_gap = True
+        return self._had_long_gap
+
     def bind_saver_session(self, session: Any) -> None:
         """Read the owning session's live choice without sharing stream state.
 
@@ -5646,6 +6036,54 @@ class SessionStreamFn:
     async def _on_route_change(self, target: Any, reason: str) -> None:
         effort = f" ({target.effort} effort)" if target.effort else ""
         await self._notice(f"{reason} — falling back to {target.selector}{effort}")
+        # On EVERY route change, not only when ``reason`` reads ``auth``: the
+        # reason names the walk's highest-ranked error, and quota outranks auth,
+        # so a dead primary followed by a hop answering 429 settles as "quota"
+        # and would hide the one remedy. The announce checks the store's own
+        # dead-grant verdict itself and dedupes on its latch token, so a live
+        # primary stays silent and a multi-hop walk still speaks once.
+        await self._announce_sign_in_required()
+
+    async def _announce_sign_in_required(self) -> None:
+        """Tell the user ONCE, in their language, that the primary needs a sign-in.
+
+        The fallback line above only says ``provider failure: auth``. When the
+        primary's every stored login is a grant its IdP refused for good (a dead
+        refresh token, or Google Cloud session control forcing a Vertex sign-in
+        to expire), that is not a failure the user can wait out, and the turn
+        silently serving from another model is exactly what made the expired
+        Vertex sign-in look like a quota problem. So the exact next step is
+        named here, from the store's persisted verdict (no refresh is sent).
+
+        Deduped through the quota latch on its own ``auth:`` token, so a sticky
+        fallback does not repeat it every message; the route returning to the
+        primary (``_on_route_settle``) discards the token, so a real recurrence
+        later in the same session announces again. Never fails the turn: a
+        notice is advisory.
+        """
+        primary = self._primary_selector
+        if not primary:
+            return
+        provider = primary.split("/", 1)[0]
+        try:
+            from local_operator.i18n.resolve import resolve_language
+            from local_operator.providers.failover import (
+                dead_grant_reason,
+                sign_in_required_text,
+            )
+
+            dead, cause = await asyncio.to_thread(dead_grant_reason, self._auth_store, provider)
+            if not dead:
+                return
+            # The CONFIGURED language, not ``text.active_locale``: only the TUI
+            # moves the process locale live, and this also runs in `serve` and
+            # `lop exec` (see ``messages.render_resolved``).
+            # ``display=True``: this is the copy a person reads, so the two
+            # commands are kept whole in an RTL (Urdu) paragraph.
+            text = sign_in_required_text(provider, cause, locale=resolve_language(), display=True)
+            await self._announce_quota_change(primary, SIGN_IN_REQUIRED_TOKEN, text)
+        except Exception as exc:  # noqa: BLE001 - a notice must never fail the turn
+            logger.debug("sign-in notice failed (%s)", type(exc).__name__)
 
     async def _on_route_settle(self, target: Any, reason: str) -> None:
         """Forward the effective-route edge (fallback pinned / primary back)."""
@@ -5657,6 +6095,16 @@ class SessionStreamFn:
             # "back to" — the failure edge's "falling back to" and this pair
             # off the same preposition (design D1).
             await self._notice(f"back to {self._primary_selector}", "info")
+            # Re-arm the sign-in notice. Its latch token is otherwise cleared
+            # only by a healthy usage reading, and providers without a usage
+            # fetcher (google-vertex) never produce one, so the NEXT expiry in
+            # this same long-lived session (Workspace session control repeats
+            # every 1-24 h) would fall back with no "sign in again" at all.
+            # The primary serving again is the proof the sign-in was repaired.
+            primary = self._primary_selector
+            announced = self._last_quota_state.get(primary) if primary else None
+            if announced is not None:
+                announced.discard(SIGN_IN_REQUIRED_TOKEN)
         if self._route_handler is None:
             return
         result = self._route_handler(target, reason)
@@ -5778,6 +6226,7 @@ class SessionStreamFn:
                         oauth_creds=a.raw,
                     ),
                     usage_memo,
+                    credential_id=access.credential_id,
                 )
             except Exception:
                 saw_unknown = True
@@ -5965,6 +6414,8 @@ class SessionStreamFn:
         account_identity: str,
         fetch: "Callable[[], Awaitable[UsageReport | None]]",
         usage_memo: "dict[str, UsageReport | None] | None" = None,
+        *,
+        credential_id: int | None = None,
     ) -> "UsageReport | None":
         """Route one preflight usage probe through the shared cross-process cache.
 
@@ -6003,9 +6454,17 @@ class SessionStreamFn:
         a re-probe of an endpoint that failed milliseconds ago is precisely the burst
         that earns a 429. Freshness is unaffected: the memo lives only for this
         boundary walk and is discarded with it.
+
+        ``credential_id`` names the OAuth row being probed. When given, the cached
+        report is tagged with ``account_identity`` (the same email / account id /
+        ``cred:<id>`` label the panel enumerates accounts by) and the row's
+        ``credential_ref``, so the desktop panel can place this reading on that
+        account's card. The API-key route passes none: its identity is a secret
+        digest, not a label any card shows.
         """
         from local_operator.providers.usage_cache import (
             account_preflight_key,
+            credential_ref_for_row,
             leased_account_usage,
         )
 
@@ -6017,7 +6476,19 @@ class SessionStreamFn:
         # included: ``openai-device`` and ``openai`` are one pool).
         if usage_memo is not None and key in usage_memo:
             return usage_memo[key]
-        report = await leased_account_usage(store, key, storage, fetch)
+        identity: str | None = None
+        credential_ref: str | None = None
+        if credential_id:
+            identity = account_identity
+            try:
+                row = self._auth_store.get_credential(credential_id)
+            except Exception:  # noqa: BLE001 -- a tag is a label; the probe still runs
+                row = None
+            if row is not None:
+                credential_ref = credential_ref_for_row(row)
+        report = await leased_account_usage(
+            store, key, storage, fetch, identity=identity, credential_ref=credential_ref
+        )
         if usage_memo is not None:
             usage_memo[key] = report
         return report
@@ -6302,6 +6773,7 @@ class SessionStreamFn:
                     account_id=a.account_id,
                 ),
                 usage_memo,
+                credential_id=access.credential_id,
             )
             if report is None:
                 return
@@ -7085,6 +7557,7 @@ class SessionStreamFn:
                         account_id=c.get("account_id"),
                     ),
                     usage_memo,
+                    credential_id=row.id,
                 )
             except Exception:
                 # The serial form let an exception here propagate to
@@ -7233,33 +7706,68 @@ class SessionStreamFn:
         return health, shared_remaining, tier_binding, access
 
     async def __call__(
-        self, request: ChatRequest, signal: AbortSignal | None
+        self,
+        request: ChatRequest,
+        signal: AbortSignal | None,
+        *,
+        on_admitted: Callable[[], None] | None = None,
     ) -> AsyncIterator[StreamEvent]:
+        root = getattr(self, "_observation_root", None) or self
+        policy = getattr(root, "_request_admission", None)
+        admission: tuple[str, AsyncExitStack] | None = None
+        if policy is not None:
+            # An evidence companion pre-assigns its id and durably records it
+            # before dispatch; admission must reuse it rather than mint a second
+            # id, or the spend gate, the ledger row and that receipt disagree.
+            request_id = request._auxiliary_request_id or uuid.uuid4().hex
+            finish = policy(request_id)
+            exit_stack = AsyncExitStack()
+            if finish is not None:
+                exit_stack.callback(finish)
+            admission = request_id, exit_stack
+
         # A quota/preflight pick must stay coherent until THIS request finishes,
         # without granting an unsuccessful pick a durable cache lease. Store-
         # owned identity cleanup also works when an old generator is closed
         # after a newer boundary replaced it; no ContextVar spans a yield.
-        begin = getattr(self._auth_store, "begin_account_request", None)
-        end = getattr(self._auth_store, "end_account_request", None)
-        boundary = (
-            begin(self._session_id, request) if callable(begin) and not request.isolated else None
-        )
-        stream = self._stream_account_request(request, signal, boundary)
         try:
-            async for event in stream:
-                yield event
-        finally:
+            # Session's dispatch evidence must not commit on refusal, but it
+            # still precedes provider preparation even on the no-policy path.
+            if on_admitted is not None:
+                on_admitted()
+            begin = getattr(self._auth_store, "begin_account_request", None)
+            end = getattr(self._auth_store, "end_account_request", None)
+            boundary = (
+                begin(self._session_id, request)
+                if callable(begin) and not request.isolated
+                else None
+            )
+            # Requests without a policy keep the original stream call contract.
+            stream = (
+                self._stream_account_request(request, signal, boundary)
+                if admission is None
+                else self._stream_account_request(request, signal, boundary, admission=admission)
+            )
             try:
-                await stream.aclose()
+                async for event in stream:
+                    yield event
             finally:
-                if boundary is not None and callable(end):
-                    end(self._session_id, boundary)
+                try:
+                    await stream.aclose()
+                finally:
+                    if boundary is not None and callable(end):
+                        end(self._session_id, boundary)
+        finally:
+            if admission is not None:
+                await admission[1].aclose()
 
     async def _stream_account_request(
         self,
         request: ChatRequest,
         signal: AbortSignal | None,
         boundary: object | None = None,
+        *,
+        admission: tuple[str, AsyncExitStack] | None = None,
     ) -> AsyncGenerator[StreamEvent, None]:
         # A session's old hint describes its preceding request, not this one.
         # Only the counted boundary held by this conversation can reconcile it
@@ -7326,6 +7834,8 @@ class SessionStreamFn:
                     delegated=bool(getattr(self, "_parent_session_id", None)),
                 ),
                 "cache_after_long_call": self._had_long_call,
+                "cache_automation": self._automation,
+                "cache_after_long_gap": self._observe_turn_gap(request),
                 "preparation_ms": request.preparation_ms
                 + (time.perf_counter() - preparation_started) * 1000,
             }
@@ -7353,7 +7863,7 @@ class SessionStreamFn:
             # the conversation's owner, and an errand's request is built
             # without one — the client's byte estimate of its tiny body
             # decides, so it never goes out at the 1h write rate.
-            async for event in self._record_stream(
+            async for event in self._account_recording(
                 request,
                 stream_with_failover(
                     request,
@@ -7363,6 +7873,8 @@ class SessionStreamFn:
                     signal=signal,
                     session_id=self._session_id,
                 ),
+                admission,
+                signal=signal,
             ):
                 yield event
             return
@@ -7372,7 +7884,8 @@ class SessionStreamFn:
         # model is sub-millisecond / zero tokens — an extra "small LLM" call
         # would erase the saving on the short prompts most likely to go low.
         if (
-            self._message_boundary_pending
+            self._use_auto_effort
+            and self._message_boundary_pending
             and request.purpose == "turn"
             and request.effort_override is None
         ):
@@ -7482,8 +7995,10 @@ class SessionStreamFn:
                 update={
                     "cache_diagnostics": True,
                     "cache_diagnostics_previous_id": self._cache_diagnostics_previous_id,
+                    "cache_diagnostics_chain": self._cache_diagnostics_chain,
                 }
             )
+            self._note_cache_prefix(request)
         if request.purpose == "turn" and not request.same_route_retry:
             await self.preflight_usage(request.model)
         current_credential_id = (
@@ -7515,7 +8030,7 @@ class SessionStreamFn:
         # served on the same credential, and the note is an in-process read that
         # reports nothing when the account has not changed.
         self._note_serving_binding(request.model)
-        async for event in self._record_stream(
+        async for event in self._account_recording(
             request,
             stream_with_failover(
                 request,
@@ -7526,6 +8041,7 @@ class SessionStreamFn:
                 session_id=self._session_id,
                 route_state=self._route_state,
             ),
+            admission,
         ):
             usage = getattr(event, "usage", None)
             if tracks_context and usage is not None:
@@ -7553,6 +8069,15 @@ class SessionStreamFn:
                 self._cache_diagnostics_credential_id = self._auth_store.session_credential_id(
                     request.model.provider, self._session_id
                 )
+            if request.cache_diagnostics and isinstance(event, StreamStartEvent):
+                self._note_cache_start(event)
+            elif request.cache_diagnostics and isinstance(event, StreamEndEvent):
+                # Google diagnoses on the END: its start carries no id and no
+                # comparison (providers/clients.py), and the local prefix
+                # verdict is only known once usageMetadata has arrived. A
+                # diagnosed end is therefore this provider's acceptance
+                # signal, exactly as a diagnosed start is Anthropic's.
+                self._note_cache_end(event)
             if (
                 request.cache_diagnostics
                 and usage is not None
@@ -7578,9 +8103,37 @@ class SessionStreamFn:
         """
         return self._descendant_request_counter.count > 0
 
+    def _account_recording(
+        self,
+        request: ChatRequest,
+        stream: AsyncIterator[StreamEvent],
+        admission: tuple[str, AsyncExitStack] | None,
+        *,
+        signal: AbortSignal | None = None,
+    ) -> AsyncGenerator[StreamEvent, None]:
+        # ``signal`` lets the recorder classify an aborted evidence companion
+        # as "aborted" (matching its durable receipt) on either path.
+        if admission is None:
+            return self._record_stream(request, stream, signal=signal)
+        request_id, exit_stack = admission
+        recorder = self._record_stream(request, stream, request_id=request_id, signal=signal)
+        # If the consumer closes at a yield, settle the existing observation
+        # before the cleanup callback checks for a missing final. Also close
+        # the upstream iterator on this owned path rather than relying on GC.
+        close = getattr(stream, "aclose", None)
+        if close is not None:
+            exit_stack.push_async_callback(close)
+        exit_stack.push_async_callback(recorder.aclose)
+        return recorder
+
     async def _record_stream(
-        self, request: ChatRequest, stream: AsyncIterator[StreamEvent]
-    ) -> AsyncIterator[StreamEvent]:
+        self,
+        request: ChatRequest,
+        stream: AsyncIterator[StreamEvent],
+        *,
+        request_id: str | None = None,
+        signal: AbortSignal | None = None,
+    ) -> AsyncGenerator[StreamEvent, None]:
         """Forward a provider stream unchanged, then record its usage analytics.
 
         Why the recording lives HERE, wrapping the one place every provider
@@ -7611,7 +8164,10 @@ class SessionStreamFn:
         sent.
         """
         started_at = time.monotonic()
-        request_id = uuid.uuid4().hex
+        # An admitted request's id is the spend gate's; otherwise an evidence
+        # companion's pre-assigned id keeps its durable receipt and this
+        # ledger row on the same request.
+        request_id = request_id or request._auxiliary_request_id or uuid.uuid4().hex
         # Resolved ONCE here, at request start (see
         # ``_request_observation_target``): the ordinary path pays two
         # attribute reads and a ``None`` check per REQUEST, never per delta.
@@ -7778,6 +8334,11 @@ class SessionStreamFn:
                 if event_type == "start":
                     cache_miss_type = getattr(event, "cache_miss_type", None) or ""
                     cache_missed_tokens = int(getattr(event, "cache_missed_tokens", 0) or 0)
+                elif event_type == "end" and not cache_miss_type:
+                    # Gemini reports its cache read only at stream end. Keep a
+                    # start-frame diagnosis (Anthropic's contract) authoritative.
+                    cache_miss_type = getattr(event, "cache_miss_type", None) or ""
+                    cache_missed_tokens = int(getattr(event, "cache_missed_tokens", 0) or 0)
                 stop_reason = getattr(event, "stop_reason", None)
                 if stop_reason is not None:
                     outcome = str(stop_reason)
@@ -7879,6 +8440,14 @@ class SessionStreamFn:
             outcome = type(exc).__name__
             raise
         finally:
+            if (
+                request._evidence_binding is not None
+                and request._evidence_binding.expected is not None
+                and (outcome == "CancelledError" or (signal is not None and signal.aborted))
+            ):
+                # The companion's durable receipt calls both cancellation
+                # paths aborted; keep the observer and ledger on that outcome.
+                ok, outcome = False, "aborted"
             if counted_child_request:
                 # Stop representing provider work before the separate analytics
                 # handoff; that bookkeeping must not widen the in-flight window.
@@ -7976,6 +8545,7 @@ class SessionStreamFn:
                 output_deltas=output_deltas,
                 cache_miss_type=cache_miss_type,
                 cache_missed_tokens=cache_missed_tokens,
+                cache_first_divergence=self._cache_first_divergence,
                 served_model=served_model,
                 message_count=message_count,
                 prompt_hash=prompt_hash,
@@ -8014,6 +8584,7 @@ class SessionStreamFn:
         output_deltas: int = 0,
         cache_miss_type: str = "",
         cache_missed_tokens: int = 0,
+        cache_first_divergence: str = "",
         usage_estimated: bool = False,
         served_model: str = "",
         message_count: int = 0,
@@ -8032,7 +8603,13 @@ class SessionStreamFn:
         as ``estimated`` and ``usage_reported`` stays False, so no reader can
         mistake it for a provider receipt.
         """
-        self._log_cache_break(usage, cache_miss_type, cache_missed_tokens)
+        self._log_cache_break(
+            usage,
+            cache_miss_type,
+            cache_missed_tokens,
+            provider=request.model.provider,
+            first_divergence=cache_first_divergence,
+        )
         try:
             import time as _time
 
@@ -8184,7 +8761,108 @@ class SessionStreamFn:
         except Exception:  # noqa: BLE001 — recording is best-effort
             logger.debug("analytics: usage record failed", exc_info=True)
 
-    def _log_cache_break(self, usage: Usage, miss_type: str, missed_tokens: int) -> None:
+    def _note_cache_start(self, event: Any) -> None:
+        """Commit the in-flight prefix snapshot when a start means ACCEPTANCE.
+
+        THE CONDITION IS THE DIAGNOSIS, NOT ``response_id``. Google's stream
+        carries no native response id (see ``StreamStartEvent``), so an earlier
+        cut that gated this on one left every Google chain uncommitted: each
+        break then read ``first_divergence=-`` because there was never a
+        baseline (QA round 2 reproduced it against a warm Google cache).
+
+        ``cache_miss_type is None`` means the request was not diagnosed at all —
+        a helper turn, the latch off, or a fallback served without the key — and
+        then nothing is committed: the provider stored no fingerprint for it, so
+        it cannot be the previous request the next turn is compared against.
+        """
+        if getattr(event, "cache_miss_type", None) is None:
+            return
+        self._commit_cache_prefix()
+
+    def _commit_cache_prefix(self) -> None:
+        """Settle the in-flight snapshot against an ACCEPTED request."""
+        if self._cache_prefix_failed:
+            # This request WAS accepted, and its own snapshot is missing: the
+            # baseline it would have replaced now describes a non-adjacent
+            # request. Drop it so the next comparison answers "-" (no
+            # comparison), which is the only true statement left.
+            self._cache_prefix_last = None
+            self._cache_prefix_failed = False
+        elif self._cache_prefix_pending is not None:
+            self._cache_prefix_last = self._cache_prefix_pending
+        self._cache_prefix_pending = None
+
+    def _note_cache_end(self, event: Any) -> None:
+        """Commit the prefix baseline from a DIAGNOSED end (Google's shape).
+
+        Google's ``StreamStartEvent`` carries neither a response id nor a
+        diagnosis — the local prefix verdict is computed from ``usageMetadata``
+        and rides the END event, which the client emits only after a successful
+        non-empty stream. Gating the commit on the start alone left every
+        Google chain uncommitted (QA round 3), the same failure the ``response_id``
+        gate caused on Anthropic-shaped providers in round 2.
+        """
+        if getattr(event, "cache_miss_type", None) is None:
+            return
+        self._commit_cache_prefix()
+
+    def _note_cache_prefix(self, request: ChatRequest) -> None:
+        """Compare THIS request's context with the last one the provider ACCEPTED.
+
+        WHY IT IS LOCAL. Anthropic names the SECTION that broke a cached prefix
+        (``system_changed``, ``messages_changed``) and charges for the rewrite,
+        but never says which block or which message moved. One label therefore
+        covers causes with nothing in common — a working directory that flipped,
+        a bridge card whose excerpt changed, a tools list that re-rendered — and
+        the fleet has already paid for two incidents that had to be diagnosed by
+        hand from transcripts. This answers the missing half at the one place
+        that holds both requests: the stream function, per chain.
+
+        COST AND SCOPE. The digests cover the whole context, so this runs only
+        for a conversation turn that carries ``cache_diagnostics`` — the same
+        gate as the provider-side comparison it explains. A helper call, an
+        aside or a retry never pays it.
+
+        BEST EFFORT, by contract: a snapshot that raises costs the diagnostic,
+        never the turn. Nothing here reads a message's text into the label (see
+        :func:`local_operator.analytics.message_kind`), and the snapshot itself
+        lives only in this object's memory.
+        """
+        self._cache_first_divergence = ""
+        self._cache_prefix_pending = None
+        self._cache_prefix_failed = False
+        if not getattr(request, "cache_diagnostics", False):
+            return
+        try:
+            from local_operator.analytics import (
+                first_prefix_divergence,
+                prefix_sections,
+            )
+
+            current = prefix_sections(request)
+            self._cache_first_divergence = first_prefix_divergence(self._cache_prefix_last, current)
+        except Exception:  # noqa: BLE001 — a diagnostic must never break a turn
+            logger.debug("cache prefix snapshot failed", exc_info=True)
+            # WHETHER THE OLD BASELINE SURVIVES DEPENDS ON THE ACCEPT (see
+            # ``_note_cache_start``): this request's own snapshot is lost, but
+            # the provider has not yet said whether it took the request. If it
+            # never does, the previous accepted request is still the previous
+            # one and the old baseline is the truth (review round 2, R2-3); if
+            # it does, that baseline describes a request that is no longer
+            # adjacent, so it is dropped there.
+            self._cache_prefix_failed = True
+            return
+        self._cache_prefix_pending = current
+
+    def _log_cache_break(
+        self,
+        usage: Usage,
+        miss_type: str,
+        missed_tokens: int,
+        *,
+        provider: str = "",
+        first_divergence: str = "",
+    ) -> None:
         """One ``[prompt cache break]`` INFO line for a costly diagnosed break.
 
         Called once per call from ``_record_usage``, so the line is emitted at
@@ -8195,10 +8873,13 @@ class SessionStreamFn:
         is the API's documented "rare, low impact" case and would be noise.
         The thresholds mirror the benchmark's break classifier (>= 20k written
         and >= half the context), so log counts and ledger analysis agree.
+        Google has no write counter: its local prefix comparison supplies the
+        loss, bounded by this call's uncached input (which includes cache reads).
         """
         try:
             from local_operator.providers.clients import (
                 ANTHROPIC_CACHE_DIAGNOSIS_NO_BREAK,
+                GOOGLE_CACHE_DIAGNOSIS_NO_BREAK,
             )
 
             if (
@@ -8207,18 +8888,46 @@ class SessionStreamFn:
                 or miss_type in ("previous_message_not_found", "unavailable")
             ):
                 return
+            if provider in ("google", "google-vertex"):
+                if miss_type in GOOGLE_CACHE_DIAGNOSIS_NO_BREAK:
+                    # Includes ``unchanged_block_tail``: a healthy read short
+                    # by Google's block granularity is never a break.
+                    return
+                # Google includes cache reads in input and reports no writes.
+                # A large NEW suffix is not a lost cache prefix: require both
+                # locally diagnosed loss and actual uncached input to qualify.
+                if not (miss_type.endswith("_changed") or miss_type == "evicted_or_rerouted"):
+                    return
+                context = int(usage.input_tokens)
+                uncached = max(0, context - int(usage.cache_read_tokens))
+                lost = min(uncached, max(0, missed_tokens))
+                if lost < 20_000 or lost * 2 < context:
+                    return
+                logger.info(
+                    "[prompt cache break] session=%s type=%s missed_tokens=%d "
+                    "uncached=%d context=%d first_divergence=%s",
+                    self._session_id or "-",
+                    miss_type,
+                    int(missed_tokens),
+                    uncached,
+                    context,
+                    first_divergence or "-",
+                )
+                return
+            # Retain Anthropic's write-based threshold and log format verbatim.
             written = int(usage.cache_write_tokens)
             context = int(usage.input_tokens) + int(usage.cache_read_tokens) + written
             if written < 20_000 or written * 2 < context:
                 return
             logger.info(
                 "[prompt cache break] session=%s type=%s missed_tokens=%d "
-                "cache_write=%d context=%d",
+                "cache_write=%d context=%d first_divergence=%s",
                 self._session_id or "-",
                 miss_type,
                 int(missed_tokens),
                 written,
                 context,
+                first_divergence or "-",
             )
         except Exception:  # noqa: BLE001 — telemetry must never break a turn
             logger.debug("cache-break log failed", exc_info=True)
@@ -8227,6 +8936,11 @@ class SessionStreamFn:
         if self._closed:
             return
         self._closed = True
+        # This stream fn's Google comparison chain can never be used again;
+        # evict it now instead of leaving it to the module-level LRU bound.
+        from local_operator.providers.clients import forget_google_cache_chain
+
+        forget_google_cache_chain(self._cache_diagnostics_chain)
         self._transport.owners -= 1
         if self._transport.owners == 0:
             await self._http.aclose()
@@ -8255,6 +8969,7 @@ def create_stream_fn(
     cache_lineage_id: str | None = None,
     wrap_client: Callable[[Any], Any] | None = None,
     http_client: Any | None = None,
+    use_auto_effort: bool = True,
 ) -> SessionStreamFn:
     """Build the ``LoopConfig.stream_fn`` for a session.
 
@@ -8298,6 +9013,7 @@ def create_stream_fn(
         cache_lineage_id,
         wrap_client=wrap_client,
         http_client=http_client,
+        use_auto_effort=use_auto_effort,
     )
 
 
@@ -8384,17 +9100,23 @@ def _cache_tokens_are_inside_input(provider: str) -> bool:
     edit here. An unknown provider is treated as OpenAI-shaped because that is
     what every OpenAI-compatible endpoint in the registry is.
     """
-    from local_operator.providers.registry import get_provider_definition
+    from local_operator.providers.registry import (
+        get_provider_definition,
+        is_anthropic_messages_wire,
+    )
 
     definition = get_provider_definition(provider)
-    return not (definition is not None and definition.wire == "anthropic")
+    # Bedrock's legacy grouping includes native Converse deliberately: BOTH
+    # Converse and Anthropic InvokeModel report disjoint cache buckets. This
+    # accounting predicate is not authority to select a model's request schema.
+    return not (definition is not None and is_anthropic_messages_wire(definition.wire))
 
 
 # OpenAI's published >272k tier is model-specific, not a generic property of
 # OpenAI-compatible wire formats. Restrict inference to documented exact IDs and
 # dated snapshots; future and aggregator models must not inherit these prices.
 _OPENAI_LONG_CONTEXT_MODELS = re.compile(
-    r"^(?:gpt-6-astra|gpt-6\.1-sol|gpt-6\.1-terra|gpt-6-luna|gpt-6-sol|"
+    r"^(?:gpt-6\.2-sol|gpt-6-astra|gpt-6\.1-sol|gpt-6\.1-terra|gpt-6-luna|gpt-6-sol|"
     r"gpt-5\.6-sol|gpt-5\.6-terra|gpt-5\.6-luna|gpt-5\.5|gpt-5\.5-pro|"
     r"gpt-5\.4|gpt-5\.4-pro)(?:-\d{4}-\d{2}-\d{2})?$"
 )
@@ -8404,7 +9126,7 @@ _OPENAI_LONG_CONTEXT_MODELS = re.compile(
 # twice Standard for these families, including their long-context rates. Other
 # tiers cannot inherit this rule: some have a different premium or no quote.
 _OPENAI_FAST_DOUBLE_MODELS = re.compile(
-    r"^(?:gpt-6-astra|gpt-6\.1-sol|gpt-6\.1-terra|gpt-6-luna|gpt-6-sol|"
+    r"^(?:gpt-6\.2-sol|gpt-6-astra|gpt-6\.1-sol|gpt-6\.1-terra|gpt-6-luna|gpt-6-sol|"
     r"gpt-5\.6-sol|gpt-5\.6-terra|gpt-5\.6-luna)(?:-\d{4}-\d{2}-\d{2})?$"
 )
 # These two older Fast rows have only a short-context quote and one is 2.5x,
@@ -8488,13 +9210,15 @@ def cost_for_usage(
         # but this receipt has no OpenAI TTL provenance. Neither is safe.
         # Unstamped legacy/gateway receipts keep their pre-existing behavior.
         raise ValueError("OpenAI cache write TTL is unknown")
-    plain = _usage_field(usage, "input_tokens")
+    raw_input = _usage_field(usage, "input_tokens")
+    plain = raw_input
     if _cache_tokens_are_inside_input(provider):
         # Subtract, floored at zero: the buckets must stay disjoint, and a
         # provider that reports more cached tokens than prompt tokens is
         # malformed rather than a reason to hand back a negative bill.
         plain = max(0, plain - read - written)
     output = float(_usage_field(usage, "output_tokens"))
+    effective_info = model_info
     if (
         provider == "openai"
         and long_context
@@ -8506,20 +9230,63 @@ def cost_for_usage(
         read *= 2
         written *= 2
         output *= 1.5
-    price_moment = tariff.moment_for(model_info, usage, moment)
-    cost = calculate_cost(model_info, plain, output, read, written, moment=price_moment)
+    elif (
+        model_info.long_context_threshold
+        and (
+            # The tier threshold is measured against the FULL prompt. Where
+            # cached tokens are reported inside ``input_tokens`` (Google,
+            # Vertex, OpenAI-style receipts) the raw input already is the full
+            # prompt; Anthropic reports cache reads/writes as disjoint buckets,
+            # so a mostly-cached 210k prompt would show only ~10k input and
+            # silently miss the >200k tier if we compared raw input alone.
+            raw_input
+            if _cache_tokens_are_inside_input(provider)
+            else raw_input + read + written
+        )
+        > model_info.long_context_threshold
+        and (model_info.long_context_input_price or model_info.long_context_output_price)
+    ):
+        # Tiered long-context pricing (e.g. Google/Vertex/Anthropic >200k
+        # prompt tokens): once crossed the entire request bills at the
+        # long-context tier rates (input, output including thinking tokens,
+        # and cached content reads/writes).
+        lc_input = model_info.long_context_input_price or model_info.input_price
+        lc_output = model_info.long_context_output_price or model_info.output_price
+        lc_cache_read = model_info.long_context_cache_reads_price
+        if lc_cache_read is None:
+            lc_cache_read = model_info.cache_reads_price
+        lc_cache_write = model_info.long_context_cache_writes_price
+        if lc_cache_write is None:
+            lc_cache_write = model_info.cache_writes_price
+        effective_info = model_info.model_copy(
+            update={
+                "input_price": lc_input,
+                "output_price": lc_output,
+                "cache_reads_price": lc_cache_read,
+                "cache_writes_price": lc_cache_write,
+            }
+        )
+    price_moment = tariff.moment_for(effective_info, usage, moment)
+    cost = calculate_cost(effective_info, plain, output, read, written, moment=price_moment)
     cost *= fast_multiplier
-    if provider == "anthropic":
+    if provider == "anthropic" or (
+        provider == "bedrock" and bedrock_supports_1h_cache(model_info.id)
+    ):
+        # Bedrock carries the same Messages receipt (``cache_creation`` split)
+        # and bills the 1h write at the same 2x base (AWS Price List,
+        # 2026-11-18: e.g. Opus 5.5 regional 8.80 = 2 x 4.40).
         # Anthropic's receipt identifies the 1h subset; its documented price is
         # 2x base, not the catalog's ordinary 5m write rate. A malformed subset
         # cannot create more billed tokens than the total write count. Other
         # providers and unknown duration remain on their existing quoted rate.
         one_hour = min(written, _usage_field(usage, "cache_write_1h_tokens"))
-        write_rate = model_info.cache_writes_price or model_info.input_price
+        # Use the tier actually billed above: on a >200k request the 1h write
+        # surcharge is 2x the long-context input rate, not the base rate.
+        write_rate = effective_info.cache_writes_price or effective_info.input_price
         cost += (
             one_hour
-            * (2 * model_info.input_price - write_rate)
-            * tariff.scale_for(model_info, price_moment)
+            * (2 * effective_info.input_price - write_rate)
+            * tariff.scale_for(effective_info, price_moment)
             / 1_000_000.0
         )
     return cost

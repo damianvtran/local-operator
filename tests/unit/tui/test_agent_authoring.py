@@ -7,6 +7,92 @@ import pytest
 from local_operator.tui.agent_authoring import AgentDraft, build_agent_plan, parse_tools
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["prose", "mixed", "session-shadow", "stale"])
+async def test_user_editor_can_only_attest_current_global_prose(tmp_path, monkeypatch, case):
+    import json
+
+    from textual.widgets import TextArea
+
+    from local_operator.agents import AgentEditFields, AgentRegistry
+    from local_operator.profile_scope import scope_agent_registry
+    from local_operator.teams import TeamEditFields, TeamRegistry
+    from local_operator.tui.app import OperatorApp
+    from tests.unit.network.test_move_parity import _session_with_stored_attachment
+    from tests.unit.tui.conftest import await_booted
+    from tests.unit.tui.test_app_pilot import FakeSession, _factory
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    agents = AgentRegistry(tmp_path)
+    lead = agents.create_agent(
+        AgentEditFields.model_validate({"name": "author-lead", "tags": ["role", "tools:read"]})
+    )
+    original = "An original TUI briefing."
+    agents.set_agent_system_prompt(lead.id, original)
+    team = TeamRegistry(tmp_path).create_team(TeamEditFields(name="author-team", manager=lead.name))
+    owner, _ = _session_with_stored_attachment(tmp_path, scoped_profiles=True)
+    try:
+        owner.attach_team(team)
+    finally:
+        await owner.dispose()
+
+    editor = FakeSession()
+    scoped = scope_agent_registry(agents, tmp_path / "sessions" / "abcdef123456")
+    if case == "session-shadow":
+        scoped.session_registry.save_agent(lead)
+        scoped.session_registry.set_agent_system_prompt(lead.id, original)
+    editor.agent_registry = scoped
+    app = OperatorApp(lambda: _factory(editor))
+    updated = "The operator's updated TUI briefing."
+    async with app.run_test(size=(120, 32)) as pilot:
+        await await_booted(app, pilot)
+        app._open_agent_form(lead.name)
+        await pilot.pause()
+        page = app._agent_form
+        assert page is not None
+        page.query_one("#agent-instructions", TextArea).load_text(updated)
+        page.controls["description"].value = "Updated routing text."
+        if case == "mixed":
+            page.controls["tools"].value = "grep"
+        elif case == "stale":
+            agents.set_agent_system_prompt(lead.id, "Concurrent unapproved edits.")
+        await pilot.press("ctrl+s")
+        await pilot.pause()
+        if case == "stale":
+            assert app._agent_form is page  # Existing inline CAS refusal kept the draft open.
+        else:
+            assert app._agent_form is None
+
+    receipts = list((tmp_path / "profile-transactions").glob("tui-prose-*.json"))
+    if case == "prose":
+        (path,) = receipts
+        receipt = json.loads(path.read_bytes())
+        assert receipt["state"] == "complete"
+        assert receipt["binding"] == {"actor": "tui", "kind": "agent-prose", "id": lead.id}
+        assert agents.get_agent(lead.id).categories == lead.categories
+        assert agents.get_agent_system_prompt(lead.id) == updated
+    else:
+        assert not receipts
+        if case == "session-shadow":
+            assert agents.get_agent_system_prompt(lead.id) == original
+            assert scoped.session_registry.get_agent_system_prompt(lead.id) == updated
+
+    resumed, stream = _session_with_stored_attachment(
+        tmp_path, team=team.name, scoped_profiles=True
+    )
+    try:
+        if case in {"prose", "session-shadow"}:
+            assert resumed.active_team_name == team.name, resumed.attachment_restore_notice
+            await resumed.prompt("Continue the existing attachment after editing.")
+            assert (updated if case == "prose" else original) in stream.requests[
+                0
+            ].model_dump_json()
+        else:
+            assert not resumed.active_team_name and resumed.attachment_restore_notice
+    finally:
+        await resumed.dispose()
+
+
 def test_create_role():
     plan = build_agent_plan(None, AgentDraft(name="author", instructions="Be clear."), ())
     assert not plan.error_code

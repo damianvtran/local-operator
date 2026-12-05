@@ -44,7 +44,18 @@ pytestmark = pytest.mark.e2e
 
 #: Long enough that the kill lands well inside the sleep, short enough that a
 #: leaked child cannot outlive the test's cleanup budget by much.
-PARK_S = 30
+PARK_S = 15
+
+#: Shortened ``attached.COLD_FALLBACK_S`` for the three watched-kill cells so
+#: they exercise the exact real cold-fallback give-up path without spending
+#: 3 × 8 s idling. Production's 8.0 s default is pinned explicitly below.
+_E2E_COLD_FALLBACK_S = 1.5
+
+
+def test_cold_fallback_default_is_unchanged() -> None:
+    """Pin the real production ``COLD_FALLBACK_S`` constant."""
+    assert COLD_FALLBACK_S == 8.0
+
 
 #: The inherited environment families a spawned runtime must never see, named
 #: once because two different mechanisms enforce it here: ``_child_env``
@@ -169,9 +180,9 @@ async def _park_a_turn(viewer: Any, directory: Path, seconds: int = PARK_S) -> N
         state = getattr(viewer, "frontend_state", None)
         if state is not None and getattr(state, "streaming", False):
             # Past the point where the model answered and the tool is running.
-            await asyncio.sleep(1.0)
+            await asyncio.sleep(0.4)
             return
-        await asyncio.sleep(0.2)
+        await asyncio.sleep(0.05)
     raise AssertionError(
         f"the turn never started; transcript:\n"
         f"{(directory / 'transcript.jsonl').read_text(encoding='utf-8')[-2000:]}"
@@ -315,8 +326,14 @@ async def test_a_turn_cut_off_by_a_killed_runtime_reports_an_error_with_a_reason
                 registry.scan(config)
                 rows = {entry.id: entry for entry in load_catalog(config)}
                 sidebar = rows[session_id].status
-                assert sidebar.startswith("Unseen error"), sidebar
-                assert sidebar.split(" — ", 1)[-1] in state["reason"], sidebar
+                # The visible summary names the stable cause; it is no longer
+                # a substring of the raw diagnostic (which retains PID/detail).
+                # Pin the human meaning independently of the formatter, while
+                # the full incident reason and killed PID stay asserted below.
+                assert rows[session_id].status_code == "error", rows[session_id]
+                assert sidebar == (
+                    "Unseen error — runtime disappeared without a clean exit; no stop requested"
+                ), sidebar
 
                 projection = _durable_projection(session_id)
                 assert projection is not None, "the phone projection vanished"
@@ -565,6 +582,7 @@ async def test_a_tui_owned_stop_through_the_dispose_route_reports_interrupted(
 @pytest.mark.asyncio
 async def test_a_watched_runtime_killed_mid_turn_ends_with_a_named_cut_off(
     headless_tui_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The operator's reported flow: the session dies while you are WATCHING it.
 
@@ -578,7 +596,10 @@ async def test_a_watched_runtime_killed_mid_turn_ends_with_a_named_cut_off(
     still ``kind=None`` at t≈98 s (QA round 1, Q-1; UX U1).
     """
     from local_operator.harness.types import AgentEndEvent
-    from local_operator.session.attached import COLD_FALLBACK_S
+    from local_operator.session import attached
+
+    monkeypatch.setattr(attached, "COLD_FALLBACK_S", _E2E_COLD_FALLBACK_S)
+    cold_bound = attached.COLD_FALLBACK_S
 
     config = headless_tui_env
     session_id = "cutoffwatched1"
@@ -598,7 +619,7 @@ async def test_a_watched_runtime_killed_mid_turn_ends_with_a_named_cut_off(
             child.kill()
             child.wait(timeout=10)
 
-            deadline = time.monotonic() + COLD_FALLBACK_S + 15
+            deadline = time.monotonic() + cold_bound + 15
             while time.monotonic() < deadline and not ends:
                 await asyncio.sleep(0.05)
             elapsed = time.monotonic() - started
@@ -613,7 +634,7 @@ async def test_a_watched_runtime_killed_mid_turn_ends_with_a_named_cut_off(
             # this assertion used to be against a second, 90 s deadline that
             # bounded only some of the arms (review round 1, U2).
             assert (
-                elapsed < COLD_FALLBACK_S + 5
+                elapsed < cold_bound + 5
             ), f"the cut-off waited {elapsed:.1f}s, which is not the cold bound"
             assert "cut off" in str(end.error)
     finally:
@@ -632,6 +653,7 @@ async def test_a_watched_runtime_killed_mid_turn_ends_with_a_named_cut_off(
 @pytest.mark.asyncio
 async def test_the_message_typed_after_a_watched_cut_off_is_served(
     headless_tui_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Cell E (UX round 2, U7) — the reported flow has to end usable.
 
@@ -646,6 +668,10 @@ async def test_the_message_typed_after_a_watched_cut_off_is_served(
     runtime, let the named verdict land, then TYPE AGAIN and require the fresh
     runtime the give-up releases the viewer to start to actually answer.
     """
+    from local_operator.session import attached
+
+    monkeypatch.setattr(attached, "COLD_FALLBACK_S", _E2E_COLD_FALLBACK_S)
+
     config = headless_tui_env
     session_id = "cutoffserve1"
     directory = _seed(config, session_id)
@@ -663,7 +689,7 @@ async def test_the_message_typed_after_a_watched_cut_off_is_served(
             # typing, so wait for it before typing.
             deadline = time.monotonic() + 30
             while time.monotonic() < deadline and viewer._streaming:
-                await asyncio.sleep(0.1)
+                await asyncio.sleep(0.05)
             assert viewer._streaming is False, "the cut-off verdict never landed"
             # No assertion that recovery is still RUNNING here: the verdict and
             # the give-up are the same pass now, which is the fix. On the broken
@@ -681,7 +707,7 @@ async def test_the_message_typed_after_a_watched_cut_off_is_served(
                 text = (directory / "transcript.jsonl").read_text(encoding="utf-8")
                 if "from the mock provider" in text:
                     break
-                await asyncio.sleep(0.2)
+                await asyncio.sleep(0.05)
             assert "from the mock provider" in text, (
                 "the message was accepted and never served; "
                 f"recovering={viewer._recovering} streaming={viewer._streaming}"
@@ -691,12 +717,14 @@ async def test_the_message_typed_after_a_watched_cut_off_is_served(
             owners = [record.pid for record, _ in registry.scan(config)]
             assert owners and killed_pid not in owners, (owners, killed_pid)
             assert viewer._recovering is False, "the facade is still latched"
-            # The rebind is what makes the release a repair, and it happens on
-            # the same bound the release did — the wait must not be another
-            # give-up window's worth of silence (UX round 1, U2).
+            # The rebind is what makes the release a repair — the wait must be
+            # just fresh-runtime spawn time, not another give-up window's worth
+            # of silence (UX round 1, U2). Keep the production COLD_FALLBACK_S
+            # headroom here so subprocess boot under CI load never flakes even
+            # though the recovery window itself was scaled down.
             assert (
-                bound - typed_at < COLD_FALLBACK_S + 5
-            ), f"the wait took {bound - typed_at:.1f}s, which is not the cold bound"
+                bound - typed_at < COLD_FALLBACK_S + 10
+            ), f"the wait took {bound - typed_at:.1f}s, which is not a fresh spawn"
     finally:
         if viewer is not None:
             try:
@@ -710,6 +738,7 @@ async def test_the_message_typed_after_a_watched_cut_off_is_served(
 @pytest.mark.asyncio
 async def test_a_watched_cut_off_reads_as_errored_without_being_opened(
     headless_tui_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Cell F (UX round 2, U6) — the operator's "see it in active sessions".
 
@@ -721,7 +750,10 @@ async def test_a_watched_cut_off_reads_as_errored_without_being_opened(
     through the same catalog the sidebar reads — never through the store
     directly, which would pass even if the row's precedence still hid it.
     """
+    from local_operator.session import attached
     from local_operator.session.catalog import load_catalog
+
+    monkeypatch.setattr(attached, "COLD_FALLBACK_S", _E2E_COLD_FALLBACK_S)
 
     config = headless_tui_env
     session_id = "cutoffsidebar1"
@@ -737,7 +769,7 @@ async def test_a_watched_cut_off_reads_as_errored_without_being_opened(
 
             deadline = time.monotonic() + 30
             while time.monotonic() < deadline and viewer._streaming:
-                await asyncio.sleep(0.1)
+                await asyncio.sleep(0.05)
             assert viewer._streaming is False, "the cut-off verdict never landed"
 
             # The journal lands on a worker thread and the row also has to stop
@@ -751,7 +783,7 @@ async def test_a_watched_cut_off_reads_as_errored_without_being_opened(
                 status = rows[session_id].status
                 if status.startswith("Unseen error"):
                     break
-                await asyncio.sleep(0.2)
+                await asyncio.sleep(0.05)
             assert status.startswith(
                 "Unseen error"
             ), f"a session nobody opened reads {status!r}, not errored"

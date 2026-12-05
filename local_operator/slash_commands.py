@@ -17,11 +17,13 @@ from typing import Any, Mapping, Sequence, TypedDict
 
 from local_operator.i18n import catalogues
 from local_operator.i18n.keys import (
+    tui_guard,
     tui_import,
     tui_review,
     tui_schedule,
     tui_sound,
     tui_tags,
+    tui_transcript_display,
     tui_viewer,
     wire_memory,
     wire_radient_saver,
@@ -67,6 +69,16 @@ from local_operator.tui.librarian_control import VERBS as LIBRARIAN_VERBS
 #: So the footer gets the command and the roomier surfaces get the pair: the
 #: bare-`/model` notice names `/settings` in `_persist_hint_notice`, which wraps
 #: instead of truncating, and the `/help` row is reachable at any width.
+#:
+#: AND THEN THE FOOTER STOPPED PRINTING IT (the footer localization slice). The
+#: TUI picker footer now renders the audited ``tui.model_persistence.persist`` key
+#: at paint time, so switching language does not leave one English sentence
+#: behind; this constant stays BYTE-IDENTICAL because the legacy CLI, `/help` and
+#: the switch receipts still print exactly these bytes, and
+#: ``model_picker.PERSIST_HINT_PREFIX`` still recognises a string that carries
+#: them. The sizing arithmetic above therefore outlived its tightest site rather
+#: than being re-derived: it is the history of WHY this string is this short, and
+#: shortening it further would change bytes those consumers already print.
 PERSIST_HINT = "/model default saves this for new sessions"
 
 #: The one flag ``/session`` takes: copy the current session ID instead of
@@ -1284,6 +1296,14 @@ SLASH_COMMANDS: list[SlashCommand] = [
     # is set; that test asserts the withheld set, so an entry arriving in it
     # without a decision still fails there.
     SlashCommand("links", **_desc(wire_slash.links())),
+    # The ask list's typed door (ask-id work, design §5.2). `/ask` alone is
+    # f4's OPEN half; `/ask a-745e` (or `745e`) lands the cursor on that ask.
+    # No `desktop_destination`: the desktop renders its own ask panel with real
+    # clickable rows, so a command proxied over THIS terminal's list would add
+    # nothing — `/links`' reason in the other direction. `ArgumentShape.WORD`
+    # because the trailing token is one id, not prose: the composer must not
+    # spend a paid turn on `/ask a-745e` typed at a desktop.
+    SlashCommand("ask", **_desc(wire_slash.ask()), argument_shape=ArgumentShape.WORD),
     # Replaces the transcript; a row describing the old one would not survive.
     SlashCommand(
         "new",
@@ -1722,6 +1742,40 @@ SLASH_COMMANDS: list[SlashCommand] = [
         prefixes_text=True,
         argument_shape=ArgumentShape.ANY,
         desktop_destination="appearance",
+    ),
+    # Beside `/language` and `/theme` because it is the third command whose
+    # whole business is the app's own presentation, and a layout is a standing
+    # preference like a theme: a switch persists AND applies live, with no
+    # restart. The COMMAND is the discoverable half of the
+    # `display.transcript_display` setting; the /settings row (appearance) is
+    # the other, and both write the same config key through
+    # `settings_io.write_setting` — one truth.
+    SlashCommand(
+        "transcript",
+        # Names both modes, because the words are the value space: nothing else
+        # on the command row could teach a user that "by response" exists.
+        #
+        # Its copy lives in the TUI-only `tui.transcript_display` namespace, NOT
+        # in the audited `wire.slash` catalogue: a new key there would void every
+        # translated locale's audited ledger hash for all sixty-odd command
+        # descriptions, which is the `/sound`, `/tag`, `/library` and
+        # `/notifications` precedent stated in `tests/unit/i18n/test_wire_slash.py`.
+        **_desc(tui_transcript_display.slash()),
+        # OPTIONAL: a bare `/transcript` reports the mode in force — the
+        # settings-row label for it plus the two accepted tokens — and the
+        # space opens them as the choice list, current row marked.
+        arguments=ArgumentMode.OPTIONAL,
+        # Trailing text is a mode token, a value this command owns — the
+        # desktop's `inline` list, the second half of the union the field
+        # docstring describes.
+        prefixes_text=True,
+        argument_shape=ArgumentShape.ANY,
+        # NOT offered on the desktop: the setting is TUI-only (operator
+        # decision, 2026-11-22), and this row's copy lives in
+        # `tui.transcript_display` while the desktop/phone bundles are typed
+        # and built from `wire.*` alone — a published row would hand those
+        # surfaces a code they cannot resolve, the defect
+        # `tests/unit/i18n/test_slash_description_locale.py` pins.
     ),
     # The listing is the receipt.
     SlashCommand(
@@ -2246,6 +2300,17 @@ SLASH_COMMANDS: list[SlashCommand] = [
     # Keep the default no-argument picker behavior: the optional setup grammar
     # is parsed after submission, not offered as provider picker completions.
     SlashCommand("mobile", **_desc(wire_slash.mobile())),
+    # Radient Guard (RFC v0.9 slice L2b + C4 work-only): opens the Guard
+    # screen or runs ``/guard work ...`` subcommands (work, work start, work
+    # finish, work private, work pause/resume/toggle/report). ``ANY`` ensures
+    # trailing ``/guard work ...`` controls are owned by ``/guard`` rather than
+    # forwarded as paid model prose.
+    SlashCommand(
+        "guard",
+        **_desc(tui_guard.slash_description()),
+        arguments=ArgumentMode.OPTIONAL,
+        argument_shape=ArgumentShape.ANY,
+    ),
     # THE SECOND "this machine's connectivity" command, and the reason it sits
     # beside `/mobile`. One grouped command with a declared vocabulary rather
     # than a word per verb: a mesh has several verbs that are variations of one

@@ -54,13 +54,17 @@ def test_packaged_catalog_is_small_and_descriptions_are_prompt_sized() -> None:
         "console",
         "credentials",
         "delivery",
+        "design",
         "extensions",
         "failover",
+        "google-vertex",
+        "guard",
         "guardrails",
         "harness-import",
         "highlights",
         "i18n",
         "image-generation",
+        "inline-ui",
         "mcp",
         "memory",
         "mobile",
@@ -79,9 +83,11 @@ def test_packaged_catalog_is_small_and_descriptions_are_prompt_sized() -> None:
         "sound-generation",
         "system-tools",
         "team-bridge",
+        "team-bridge-integrations",
         "teams",
         "tunnel",
         "video-generation",
+        "vpn",
     ]
     assert all(guide.resource_type == "guide" for guide in guides)
     assert all(40 <= len(guide.description) <= 180 for guide in guides)
@@ -146,6 +152,7 @@ def test_guide_listing_never_contains_guide_body() -> None:
         ("what are the highlights under my answer and how do I turn them off", "highlights"),
         ("create a Radient personal tunnel with OpenCode routes and billing", "tunnel"),
         ("why is my usage blank", "qwencloud"),
+        ("my google vertex sign-in keeps expiring", "google-vertex"),
         (
             "turn on the smart agent hints and check which vendor served the call",
             "classification",
@@ -192,6 +199,15 @@ def test_guide_listing_never_contains_guide_body() -> None:
         ("add three clips to my video editor timeline", "app-files"),
         ("build an image-editor document with two layers", "app-files"),
         ("hand-write the slide deck's office XML", "app-files"),
+        ("my AWS VPN Client keeps disconnecting on SAML SSO timeout", "vpn"),
+        (
+            "avoid vibe-coded UI with card overload and long scrolls using progressive disclosure",
+            "design",
+        ),
+        (
+            "UI/UX design review craft for clear layout rhythm and direct product copy",
+            "design",
+        ),
     ],
 )
 async def test_each_guide_routes_from_representative_task(
@@ -255,6 +271,52 @@ async def test_ordinary_file_and_project_turns_do_not_route_to_app_files(
     selected = await index.select(query)
 
     assert "app-files" not in {g.name for g in selected}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "query",
+    [
+        "update the project status to active",
+        "show my projects and their milestones",
+        "write a json file with these settings",
+        "summarise this spreadsheet into a table",
+        "fix this python unit test failure",
+    ],
+)
+async def test_non_ui_tasks_do_not_route_to_design(tmp_path: Path, query: str) -> None:
+    """The negative control for the design guide routing rows.
+
+    Ordinary project-management, data, JSON, and backend test tasks must not
+    spend a listing slot on the UI/UX design guide.
+    """
+    guides = discover_guides()
+    index = SkillIndex(cast(Any, guides), LocalEmbedder(), cache_dir=tmp_path / "cache")
+    await index.build()
+
+    selected = await index.select(query)
+
+    assert "design" not in {g.name for g in selected}
+
+
+def test_design_guide_routes_to_skills_and_stays_brand_agnostic() -> None:
+    """`guide://design` carries product-agnostic craft and links to design skills/roles."""
+    resolver = make_guide_resolver({guide.name: guide for guide in discover_guides()})
+    body = resolver("guide://design")
+    assert body is not None
+    for expected in (
+        "skill://frontend-design",
+        "skill://design-qa",
+        'task(agent="designer")',
+        "guide://browser",
+        "progressive disclosure",
+        "squint test",
+        "Verb + Noun",
+    ):
+        assert expected in body, expected
+    # Product-agnostic judgment, never Vercel-only brand lockups or CSS APIs.
+    for forbidden in ("vbg-", "Geist Sans", "vercel-brand.css"):
+        assert forbidden not in body, forbidden
 
 
 def test_guardrails_guide_rule_example_is_loadable(tmp_path: Path) -> None:
@@ -558,6 +620,55 @@ def test_documented_cli_shapes_parse(argv: list[str]) -> None:
     build_cli_parser().parse_args(argv)
 
 
+def test_every_mcp_add_example_in_the_mcp_guide_parses_as_written() -> None:
+    """Agents run guide://mcp's ``mcp add`` examples verbatim, so each must parse.
+
+    ``--arg -y`` exited 2 (``argument --arg: expected one argument``): argparse
+    reads a value that starts with ``-`` as an option, so nothing was saved.
+    ``--arg=-y`` is the spelling that works (PR #4349 agent review round 1, M1).
+    Read from the shipped GUIDE rather than restated here, so a new example
+    with the same trap fails this test instead of an agent's run.
+    """
+    import shlex
+
+    import local_operator.guides as guides_package
+    from local_operator.cli import build_cli_parser
+
+    text = (Path(guides_package.__file__).parent / "mcp" / "GUIDE.md").read_text(encoding="utf-8")
+    commands: list[list[str]] = []
+    for block in re.findall(r"```bash\n(.*?)```", text, re.S):
+        for line in block.replace("\\\n", " ").splitlines():
+            if line.strip().startswith("local-operator mcp add"):
+                commands.append(shlex.split(line, comments=True)[1:])
+    assert len(commands) >= 4, commands  # filesystem, example, linear, tavily
+    for argv in commands:
+        try:
+            build_cli_parser().parse_args(argv)
+        except SystemExit as exc:  # argparse's refusal, which hides the argv
+            raise AssertionError(f"guide://mcp example does not parse: {argv}") from exc
+
+
+def test_the_mcp_guide_names_every_variable_a_stdio_child_receives() -> None:
+    """guide://mcp's allowlist sentence is what a user reads to learn why a key
+    exported in their shell never reaches a server, so it must match the code
+    that builds the child env: ``get_default_environment() | CHILD_QUIET_ENV |
+    cfg.env`` (``mcp/manager.py``). It used to omit the quiet-output defaults,
+    so ``TERM`` read as inherited when the child gets ``dumb`` (PR #4349 agent
+    review round 1, N1). The SDK's list is per-platform; this pins the one the
+    test runs on, and the quiet set everywhere.
+    """
+    from mcp.client.stdio import DEFAULT_INHERITED_ENV_VARS
+
+    import local_operator.guides as guides_package
+    from local_operator.mcp.manager import CHILD_QUIET_ENV
+
+    text = (Path(guides_package.__file__).parent / "mcp" / "GUIDE.md").read_text(encoding="utf-8")
+    missing = [name for name in DEFAULT_INHERITED_ENV_VARS if f"`{name}`" not in text]
+    missing += [f"{k}={v}" for k, v in CHILD_QUIET_ENV.items() if f"`{k}={v}`" not in text]
+    assert missing == [], missing
+    assert "CHILD_QUIET_ENV" in text
+
+
 @pytest.mark.asyncio
 async def test_custom_instructions_task_routes_to_the_configuration_guide(
     tmp_path: Path,
@@ -716,23 +827,36 @@ def test_the_mesh_front_doors_are_in_the_sessions_and_peer_messaging_guides() ->
     assert "the same readers and budgets as a local peek" in flat
     assert "stored sessions are readable" in flat
     assert "`query`/`regex`/`digest` stay local" not in flat
-    # THE REMOTE STOP IS A REFUSAL, NOT AN ESCALATION. This cell used to require
-    # the sentence naming `lop network sessions --stop <id> --force`; the tool
-    # answers `stop` with a `peer` target by refusing outright — no idle-only,
-    # no-signal remote stop exists on the wire — so the guide now states the
-    # refusal and names the remedy (the operator, on that device). The `--force`
-    # line is an ABSENCE on purpose: an escalation named here again is exactly the
-    # drift this test exists to catch, and the tool has no such path to agree
-    # with.
-    assert "`stop` is ALWAYS REFUSED for a `peer` target" in flat
-    assert "nothing is sent and the operator stops it on that device" in flat
-    assert "--force" not in flat
-    # ...and the LOCAL front door states the same authority limit: it ends an idle
-    # session, never signals, and has no force option of its own — the escalation
-    # stays the operator's, in the CLI (`test_graceful_only_stop.py` proves the
-    # tool half of that sentence).
+    # THE REMOTE STOP IS IDLE-ONLY AND NEGOTIATED, NEVER AN ESCALATION. It was a
+    # flat refusal until the wire grew `session-stop-idle-v1` (PR #4606): a peer
+    # advertising it runs the OWNER's idle latch, so a working session is refused
+    # and no signal is ever sent; an older relay or peer is refused with nothing
+    # sent; and `force` never crosses the mesh — the operator force-stops on that
+    # device. Each of the three halves is pinned, because dropping any one of them
+    # reads as "remote stop can cut work" or "remote stop silently no-ops". The
+    # `--force` line below is an ABSENCE on purpose: a remote escalation named
+    # here again is exactly the drift this test exists to catch, and the tool
+    # has no such path to agree with.
+    assert "`stop` with `peer` is the OWNER's idle-only stop" in flat
+    assert "a working or wake-due session is refused and no signal is ever sent" in flat
+    assert "the peer's build must offer the idle-only stop (`session-stop-idle-v1`)" in flat
+    assert "an older relay or peer is refused with nothing sent" in flat
+    assert "`force` is never sent to a peer (refused, nothing sent)" in flat
+    assert "the operator force-stops it on that device" in flat
+    # The old flat refusal must not linger beside the new contract.
+    assert "ALWAYS REFUSED for a `peer` target" not in flat
+    # The REMOTE escalation stays absent: no mesh `--force` spelling may return.
+    assert not re.search(r"network sessions[^.]*--force", flat)
+    # ...and the LOCAL front door: an idle-only stop by default, plus ONE
+    # operator-safety escalation (`force=true`, the runtime memory-runaway
+    # incident of 2026-11-24, where an idle-only refusal left a runaway with no
+    # way forward). The guide must say when it is legitimate and that it cuts
+    # work, so it never reads as a tidy-up option (`test_graceful_only_stop.py`
+    # proves the default half; `test_sessions_tool.py` the forced half).
     assert "`stop` ends an IDLE local session" in flat
-    assert "There is no force option" in flat
+    assert "There is no force option" not in flat
+    assert "`force=true` is the one escalation, for operator safety only" in flat
+    assert "it cuts the work in flight" in flat
     # Mesh-node managers, refused a pinned tier, ran review as parallel
     # sessions; the remote section must say review lanes are `task` subagents
     # and name the tier fix (2026-11-14).
@@ -1056,11 +1180,13 @@ def test_configuration_guide_names_the_real_instructions_file() -> None:
 
 def test_system_prompt_demands_a_guide_read_before_acting() -> None:
     # A soft "may appear" was not enough to make the protocol fire on a real
-    # configuration question; the rule has to be imperative.
+    # configuration question; the rule stays imperative for harness conventions
+    # while not stalling urgent direct work on unneeded guides.
     text = render_template("system.md", {})
 
     assert "guide://<name>" in text
-    assert "MUST" in text
+    assert "Read a relevant `guide://<name>`" in text
+    assert "Use the authoritative guide, not code search." in text
 
 
 def test_the_guide_resolver_never_raises_on_an_unreadable_body(tmp_path: Path) -> None:
@@ -1182,11 +1308,15 @@ def test_credentials_guide_keeps_local_first_and_names_vault_only_for_teammates(
     assert "when you do not know, do not pitch it" in prose
     assert "goes in Radient Vault" not in prose
     assert "https://console.radienthq.com/dashboard/vaults" in prose
-    # Reading is conditional on the gated verb; creating stays the user's.
-    assert "You cannot create Vault items" in prose
-    # Ungated guide: the gated verb is not named to sessions without access.
-    assert "Vault reads are only possible when your tools offer them" in prose
+    # Reading and blind sharing are conditional on the gated verbs; never raw values.
+    assert (
+        "Vault reads and blind shares of existing credentials are only possible "
+        "when your tools offer them" in prose
+    )
+    assert "never via a raw value" in prose
+    # Ungated guide: gated verbs are not named to sessions without access.
     assert "vault_resolve" not in prose
+    assert "vault_share" not in prose
     assert "Team Bridge message" in prose
     assert "shared or committed file" in prose
     # Concise by requirement: a few lines, not a second guide.
@@ -1245,12 +1375,18 @@ def test_org_hub_guide_is_gated_on_the_radient_team_predicate(tmp_path) -> None:
     guides = discover_guides()
     gated = {g.name: g.requires for g in guides if g.requires}
     assert gated == {
+        # Radient Guard (RFC v0.9 L2b): Team membership AND an org-raised Guard
+        # prompt on this computer; the same gate builds the `guard` tool.
+        "guard": "radient-guard",
         "org-hub": "radient-team",
         "radient-vault": "radient-vault",
         # The bridge guide advertises a Radient-organization feature, so it
         # rides the same predicate: a solo or signed-out session must have no
         # trace of it (operator constraint, Team Bridge discoverability).
         "team-bridge": "radient-team",
+        # Team Integrations provisioning is an organization admin feature on the
+        # Team plan (RFC §8.3, S-90): same predicate as the bridge guide.
+        "team-bridge-integrations": "radient-team",
     }
     for name in gated:
         assert name not in {g.name for g in guides_available(guides, tmp_path)}
@@ -1353,7 +1489,7 @@ def test_radient_vault_guide_is_gated_concise_and_keeps_local_first(monkeypatch,
     assert "stays the default" in prose
     assert "lop vault connect" in prose
     assert "session credential" in prose and "never shown to you" in prose
-    assert "cannot create or upload" in prose
+    assert "vault_share" in prose and "never pass a raw `value`" in prose
     assert len(body.splitlines()) <= 40
 
 

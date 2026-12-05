@@ -432,6 +432,26 @@ def _run_accept_once(server: relay.RelayServer, addr: Any) -> tuple[socket.socke
     return ours, theirs
 
 
+def test_one_idle_socketpair_closes_and_returns_both_reservations(
+    unstarted_relay: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Exercise accept through the real first-byte wait on one idle descriptor,
+    # without a bound listener or any unrelated background relay loops.
+    server, order = unstarted_relay
+    monkeypatch.setattr(relay.threading, "Thread", _InlineThread)
+    monkeypatch.setattr(server, "_first_byte_timeout_s", 0.02)
+    synthetic_addr = ("203.0.113.5", 4000)
+    ours, theirs = _run_accept_once(server, synthetic_addr)
+    with ours, theirs:
+        assert ours.fileno() == -1
+        theirs.settimeout(1.0)
+        assert theirs.recv(1) == b""
+    assert order == ["source", "global"]
+    assert server._preauth.inflight(synthetic_addr[0]) == 0  # noqa: SLF001
+    rows = _refusals(server, "first_byte_timeout")
+    assert len(rows) == 1 and rows[0]["detail"]["stage"] == "first_byte"
+
+
 def test_the_source_reservation_is_released_before_the_global_permit_on_a_normal_exit(
     unstarted_relay: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -51,6 +51,7 @@ import json
 import logging
 import os
 import stat
+import sys
 import threading
 import time
 from collections.abc import Mapping
@@ -59,6 +60,7 @@ from typing import TYPE_CHECKING, Any, Literal, NamedTuple, NotRequired, TypedDi
 
 if TYPE_CHECKING:
     from local_operator.network.relay import PeerLink, RelayServer
+    from local_operator.skills.manifest import SkillTransferReceipt
 
 logger = logging.getLogger(__name__)
 
@@ -278,6 +280,27 @@ AUDIT_WORKSET_PREFLIGHT = "session.workset.preflight"
 #: One destination-side probe served for a peer (security S1/S9, round 1): the
 #: destination acted on the network at a peer's request, so it keeps a row.
 AUDIT_WORKSET_PROBE = "session.workset.probe"
+#: The owner accepted a working-set consent (security ruling for the v0.111.0
+#: non-interactive offload fix): WHICH surface consented, to WHICH scope digest, and
+#: whether the files will travel — written after the P3 gate, before the journal and
+#: before any byte is staged, so the record exists even for a move that later fails.
+AUDIT_WORKSET_CONSENT = "session.workset.consent"
+
+#: The surfaces a working-set consent may name (``_consent_frame``'s ``surface``).
+#: A CLOSED SET because the value crosses the wire and lands in the audit log: a
+#: peer can only ever put one of these tokens there, never free text. It is
+#: ATTRIBUTION, not authority: CLAIMED by the requesting surface and not verified
+#: (any same-uid process, or a relayed hop, can claim any of them), so nothing
+#: branches on it except the audit row, and the row is never proof of who consented.
+CONSENT_SURFACES: frozenset[str] = frozenset(
+    {
+        "cli-prompt",  # the y/N prompt after the carrying preflight was shown
+        "cli-yes",  # `--yes`: the carrying preflight this same invocation computed
+        "cli-digest",  # `--confirm-working-set <digest>` (also the TUI's card)
+        "cli-without",  # `--without-working-set`
+        "desktop",  # the desktop app's move card (``confirmedDigest`` / its "leave")
+    }
+)
 
 # ---------------------------------------------------------------------------
 # The ``session_move`` contract (frozen at P0; slices V and DB build against it)
@@ -399,6 +422,11 @@ MOVE_REFUSAL_CODES: frozenset[str] = frozenset(
         # This device's relay predates the gate (``WORKSET_MOVE_CAPABILITY``), so a
         # dry run or a consent sent to it would run as a real, ungated move.
         "relay_restart_required",
+        # The transfer half (PR B): the destination lacks room for the artifacts (or a
+        # primary clone), or a working-set phase failed mid-transfer. Both roll the
+        # move back with nothing committed (``changed: False``).
+        "insufficient_space",
+        "working_set_transfer_failed",
     }
 )
 
@@ -518,7 +546,7 @@ class MoveQueueBlock(TypedDict, total=False):
 
 
 class MoveCarryBlock(TypedDict, total=False):
-    """What a finished move knows about the session's scheduled state.
+    """What a finished move knows about the session's carried state.
 
     Assembled by BOTH ends and merged by the source, because each half is knowable
     only where it is produced:
@@ -582,11 +610,15 @@ class MoveCarryBlock(TypedDict, total=False):
     #: there. Additive inside an already-optional block, so a move that carried
     #: nothing new parses exactly as before.
     cwd: dict[str, str]
-    #: Present only when the source could NOT refresh the session's team/agent
-    #: definitions and the operator's custom instructions on the destination before
-    #: the move (``_push_move_definitions``): names what may be stale there. The
-    #: move itself still completed — a brief refresh never gates a move.
+    #: Non-fatal notice about the standing instructions on the destination.
+    #: RETAINED FOR PARSE COMPATIBILITY ONLY: no build of this side produces it any
+    #: more, because nothing may be applied on the destination before the invite
+    #: completes (review round 4, R4-2) and independent reconciliation owns those
+    #: writes. An older source still sends it on the carry, so the key must keep
+    #: parsing and keep reaching the receipt's printed lines.
     definitions_notice: str
+    #: The destination's pin acknowledgement, or explicit receiver-local routing.
+    skill_selection: SkillTransferReceipt
 
 
 class SessionMoveResult(TypedDict):
@@ -764,9 +796,19 @@ class _Progress:
         self._lock = threading.Lock()
         self._phases: dict[str, list[MovePhaseStamp]] = {}
         self._events: dict[str, threading.Event] = {}
-        self._refusals: dict[str, tuple[str, str, str]] = {}
+        #: The attempt token per session (see ``begin_attempt``). 0 = no attempt
+        #: has been started here. A refusal carries the token of the invite it
+        #: answers, so it can only end the wait it belongs to.
+        self._attempts: dict[str, int] = {}
+        self._refusals: dict[str, tuple[str, str, str, int | None]] = {}
+        #: Completions, ATTRIBUTED to the attempt whose invite they answer (R5-1).
+        #: A tokenless completion is kept apart, never folded into a tokenized one.
+        self._done_attempt: dict[str, int] = {}
+        self._done_untagged: set[str] = set()
         self._carry: dict[str, dict[str, Any]] = {}
         self._arrival_active: dict[str, bool] = {}
+        self._workset: dict[str, tuple[dict[str, Any], str]] = {}
+        self._workset_sent: dict[str, str] = {}
 
     def note(self, session_id: str, phase: SessionMovePhase) -> None:
         """Record a phase AND signal its marker.
@@ -802,7 +844,55 @@ class _Progress:
             event = self._events.setdefault(self._event_key(session_id, marker), threading.Event())
         event.set()
 
-    def note_refusal(self, session_id: str, *, code: str, message: str, from_device: str) -> None:
+    def signal_done(self, session_id: str, attempt: int | None) -> None:
+        """Signal this move's completion, ATTRIBUTED to the attempt it answers.
+
+        WHY (review r5 R5-1). Clearing the previous completion at ``begin_attempt``
+        forgets a PAST answer; it does not identify the next one, so a ``done`` that
+        crossed a retry late could still end the wait of an attempt that never
+        produced it. The destination echoes the invite's token on the completion
+        frame, so the signal now carries its own attribution. A frame from a peer
+        too old to echo one is recorded as UNTAGGED: it is a real completion of
+        *some* attempt, and it is never credited to a tokenized wait, which then
+        falls through to the durable tombstone.
+        """
+        with self._lock:
+            if attempt is None:
+                self._done_untagged.add(session_id)
+            else:
+                self._done_attempt[session_id] = attempt
+            event = self._events.setdefault(self._event_key(session_id, "done"), threading.Event())
+        event.set()
+
+    def wait_done(self, session_id: str, attempt: int | None, timeout: float) -> bool:
+        """Whether ``attempt`` has completed here, waiting up to ``timeout``.
+
+        Polls rather than waiting on the level-triggered event: that event is set by
+        ANY completion, including one this attempt must not inherit, so waiting on it
+        would return instantly and spin. ``attempt=None`` (a caller holding no token)
+        keeps the pre-token reading: any completion at all counts.
+        """
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            with self._lock:
+                if attempt is None:
+                    done = session_id in self._done_untagged or session_id in self._done_attempt
+                else:
+                    done = self._done_attempt.get(session_id) == attempt
+            remaining = deadline - time.monotonic()
+            if done or remaining <= 0:
+                return done
+            time.sleep(min(remaining, 0.02))
+
+    def note_refusal(
+        self,
+        session_id: str,
+        *,
+        code: str,
+        message: str,
+        from_device: str,
+        attempt: int | None = None,
+    ) -> None:
         """Record the DESTINATION's refusal of a move THIS device invited.
 
         The offload's inviter watches its own durable progress and never asks the
@@ -817,20 +907,44 @@ class _Progress:
         of this move cannot shorten it.
         """
         with self._lock:
-            self._refusals[session_id] = (code, message, from_device)
+            # THE TOKEN IS WHAT MAKES THIS RECORD PER-ATTEMPT, so an ABSENT one is
+            # stored as absent and never stamped with the attempt in progress
+            # (review r5 R5-1). A sentence that cannot name the attempt it answered
+            # is that attempt's answer only, and crediting it to whichever attempt
+            # happens to be running is how an old refusal ended a newer wait: the
+            # retry then inherited an outcome it never produced.
+            self._refusals[session_id] = (code, message, from_device, attempt)
 
-    def refusal(self, session_id: str, *, from_device: str = "") -> tuple[str, str] | None:
+    def refusal(
+        self, session_id: str, *, from_device: str = "", attempt: int | None = None
+    ) -> tuple[str, str] | None:
         """The recorded refusal for ``session_id``, or ``None``.
 
         ``from_device`` filters by who refused: an empty string takes any device's
         answer (a caller with no invite to match), and a named device ignores a
         refusal recorded by anybody else.
+
+        ``attempt`` filters by WHICH ATTEMPT the sentence answers: the decision
+        about a move is computed per attempt, from the state at that attempt, so a
+        refusal recorded for an earlier attempt must not end this one's wait (see
+        ``begin_attempt``). A caller holding no attempt — a surface asking whether
+        anything refused this session at all — passes nothing and reads the last
+        recorded sentence.
         """
         with self._lock:
             found = self._refusals.get(session_id)
-        if found is None or (from_device and found[2] != from_device):
+        if found is None:
             return None
-        return found[0], found[1]
+        code, message, device, token = found
+        if attempt is not None and token != attempt:
+            # UNCORRELATED (a peer from before the token echoed one, or another
+            # attempt's answer) — so it cannot end a tokenized wait (R5-1). The
+            # wait falls through to the durable tombstone instead of reporting a
+            # sentence about a different attempt.
+            return None
+        if from_device and device != from_device:
+            return None
+        return code, message
 
     def note_carry(self, session_id: str, block: dict[str, Any]) -> None:
         """Record the DESTINATION's scheduled-state block for a move this device invited.
@@ -870,6 +984,37 @@ class _Progress:
         with self._lock:
             return self._arrival_active.get(session_id, False)
 
+    def note_workset(self, session_id: str, outcome: dict[str, Any], *, from_device: str) -> None:
+        """Record the DESTINATION's working-set outcome for a move this device invited.
+
+        Same channel as :meth:`note_carry` (the ``done`` frame): an offload's receipt
+        is built HERE, on the source, and without the destination's answer it could
+        only show this device's pre-invite block — "the files stayed" while they had
+        landed there (#4245). ``from_device`` is the authenticated link peer, so only
+        the invited destination's answer is read back (see :meth:`workset`).
+        """
+        with self._lock:
+            self._workset[session_id] = (dict(outcome), from_device)
+
+    def note_workset_sent(self, session_id: str, *, to_device: str) -> None:
+        """This device COMMITTED a move whose prepare bound a working set to
+        ``to_device``: the files were sent. The offload receipt then says "check on
+        <dest>" when no answer arrives — never the pre-invite "they stay" (#4245)."""
+        with self._lock:
+            self._workset_sent[session_id] = to_device
+
+    def workset_sent(self, session_id: str, *, to_device: str) -> bool:
+        with self._lock:
+            return self._workset_sent.get(session_id) == to_device
+
+    def workset(self, session_id: str, *, from_device: str) -> dict[str, Any] | None:
+        """The outcome ``from_device`` reported for ``session_id``, or ``None``."""
+        with self._lock:
+            found = self._workset.get(session_id)
+        if found is None or found[1] != from_device:
+            return None
+        return dict(found[0])
+
     def forget(self, session_id: str) -> None:
         """Drop EVERYTHING this relay holds in memory for ``session_id``.
 
@@ -885,18 +1030,61 @@ class _Progress:
         ONE move; clearing it here is what scopes it to one.
         """
         with self._lock:
-            self._phases.pop(session_id, None)
-            self._refusals.pop(session_id, None)
-            # A carry block is about ONE move for the same reason the events are:
-            # it describes the supervisor state AFTER one promote, and answering a
-            # later move with it would be a claim about a stale adoption.
-            self._carry.pop(session_id, None)
-            # Same scoping: an earlier move's "was active" must never claim a resume
-            # was requested for this one.
-            self._arrival_active.pop(session_id, None)
-            prefix = self._event_key(session_id, "")
-            for key in [item for item in self._events if item.startswith(prefix)]:
-                del self._events[key]
+            self._forget_locked(session_id)
+
+    def _forget_locked(self, session_id: str) -> None:
+        """``forget``'s body, and the first half of ``begin_attempt``.
+
+        Split out because ``begin_attempt`` must clear and stamp under ONE
+        acquisition of the lock: a refusal recorded between the clear and the
+        token bump would be stamped with the previous attempt's token and so be
+        shadowed for the attempt actually starting.
+        """
+        self._phases.pop(session_id, None)
+        self._refusals.pop(session_id, None)
+        self._done_attempt.pop(session_id, None)
+        self._done_untagged.discard(session_id)
+        # A carry block is about ONE move for the same reason the events are:
+        # it describes the supervisor state AFTER one promote, and answering a
+        # later move with it would be a claim about a stale adoption.
+        self._carry.pop(session_id, None)
+        # Same scoping: an earlier move's "was active" must never claim a resume
+        # was requested for this one.
+        self._arrival_active.pop(session_id, None)
+        self._workset.pop(session_id, None)
+        self._workset_sent.pop(session_id, None)
+        prefix = self._event_key(session_id, "")
+        for key in [item for item in self._events if item.startswith(prefix)]:
+            del self._events[key]
+
+    def begin_attempt(self, session_id: str) -> int:
+        """Start a FRESH attempt at moving ``session_id`` and return its token.
+
+        WHY THIS EXISTS (review round 4, R4-1). The decision about a move is
+        computed PER ATTEMPT, from the state at that attempt: a refusal is that
+        attempt's answer, never a property of the session. Clearing alone was not
+        enough — it forgot the PAST while leaving the fresh attempt unidentified,
+        so a refusal that arrived late (the destination re-probes a busy owner for
+        the whole ``wait_s`` it was given and reports whenever that ends) landed
+        under the new attempt and ended its wait with a sentence about the old
+        one. The token rides the invite, comes back on the ``refused`` frame, and
+        is what :meth:`refusal` matches on, so a remembered refusal can neither
+        outlive the attempt it described nor answer a later one.
+
+        Called ONCE at the start of each move attempt (``_offload`` and the
+        queue's ``_drive_copy``), never per poll: a second call inside one attempt
+        would discard that attempt's own recorded facts mid-flight.
+        """
+        with self._lock:
+            self._forget_locked(session_id)
+            token = self._attempts.get(session_id, 0) + 1
+            self._attempts[session_id] = token
+            return token
+
+    def attempt(self, session_id: str) -> int:
+        """The token of the attempt in progress here (0 = none started)."""
+        with self._lock:
+            return self._attempts.get(session_id, 0)
 
 
 _progress_lock = threading.Lock()
@@ -1223,7 +1411,8 @@ def _audit(server: "RelayServer", event: str, session_id: str, peer: str, **deta
                 event=event,
                 actor=server.identity.device_id,
                 subject=session_id,
-                outcome="ok",
+                # QA Q7: a refusal recorded through here says so in ``outcome``.
+                outcome=str(detail.pop("outcome", "ok")),
                 network_id=detail.pop("network_id", ""),
                 detail={"peer": peer, **detail},
             )
@@ -1600,7 +1789,13 @@ def _unreachable(peer: str | None) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _staging_content_digest(server: "RelayServer", session_id: str, staging: Path) -> str:
+def _staging_content_digest(
+    server: "RelayServer",
+    session_id: str,
+    staging: Path,
+    *,
+    original_attachment: Path | None = None,
+) -> str:
     """The digest of the bytes a copy holds, as the adopting device sees them.
 
     ``sync.copy_content_digest`` over the staging directory and this install's
@@ -1614,12 +1809,69 @@ def _staging_content_digest(server: "RelayServer", session_id: str, staging: Pat
     # ``<dir>/<ref>.bin``, so passing the root silently dropped every attachment from the
     # comparison — a copy whose blobs were all zeroed would have matched. Both ends pass
     # the same directory now, which is what makes the comparison mean what it says.
-    return sync_mod.copy_content_digest(staging, session_id, Path(server.root) / "attachments")
+    return sync_mod.copy_content_digest(
+        staging,
+        session_id,
+        Path(server.root) / "attachments",
+        staged_original_attachment=original_attachment,
+    )
+
+
+_SKILL_PIN_ORIGINAL = ".skill-pin-original"
+_UNSAFE_STAGING_REASON = (
+    "the staged conversation was not adopted: its path must be contained in network/staging "
+    "with no symlink components, and its handoff markers and attachment must be regular files"
+)
+
+
+def _plain_staging_sidecar(path: Path) -> bool:
+    """Whether a staging sidecar is a regular file rather than a link to something else.
+
+    THE SIDECAR NAMES ARE WHAT THE RECOVERY RENAMES OVER AND DELETES (see
+    ``_verify_staging``), so a link there turns a rollback into a write outside the
+    staged copy. Containment of the DIRECTORY — including Windows reparse points —
+    is ``_contained_handoff_path``'s job and is not re-derived here; this answers
+    only the entry's own type, the same question the credentials store's
+    ``_checked_info`` asks of its own files.
+
+    A HARD LINK IS ALLOWED HERE, which is why this is not ``_checked_info`` itself:
+    the pin stores the attachment's original bytes by ``os.link``-ing them to
+    ``_SKILL_PIN_ORIGINAL``, so a pinned sidecar legitimately carries ``st_nlink 2``.
+    ``lstat`` keeps the entry's own mode and attributes, so an alias the kernel would
+    follow (a symlink, a reparse point, or a directory named like a marker) is
+    refused while the sidecar's own inode passes.
+    """
+    info = path.lstat()
+    reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    if getattr(info, "st_file_attributes", 0) & reparse:
+        return False
+    return stat.S_ISREG(info.st_mode)
+
+
+def _staging_for_verification(root: Path, session_id: str, staging: Path) -> Path | None:
+    from local_operator.resume import ATTACHMENT_SIDECAR_NAME
+
+    checked = _contained_handoff_path(
+        root, staging, parent_parts=("network", "staging"), leaf=session_id
+    )
+    if checked is None:
+        return None
+    # The restore touches these sidecars before _promote runs its own check.
+    # Other members of the copy are content, not rollback paths.
+    for name in ("ready.json", _SKILL_PIN_ORIGINAL, ATTACHMENT_SIDECAR_NAME):
+        try:
+            if not _plain_staging_sidecar(checked / name):
+                return None
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return None
+    return checked
 
 
 def _verify_staging(
     server: "RelayServer", session_id: str, staging: Path, ready: dict[str, Any]
-) -> str:
+) -> tuple[str, str] | None:
     """Re-hash a staged copy against what ``ready.json`` recorded, before adopting.
 
     THE LAST CHECK BEFORE THE ONLY ``os.replace`` INTO ``sessions/``. The
@@ -1634,18 +1886,46 @@ def _verify_staging(
     record one, and it is refused rather than trusted: the whole point of the field
     is that the adopting device has a value to check against.
     """
+    checked = _staging_for_verification(Path(server.root), session_id, staging)
+    if checked is None:
+        return "unsafe_staging", _UNSAFE_STAGING_REASON
     expected = str(ready.get("content_digest") or "")
     if not expected:
         return (
+            "digest_mismatch",
             "the copy of that conversation was staged before this build recorded what it "
-            "verified, so it was not adopted; asking again evaluates it from scratch"
+            "verified, so it was not adopted; asking again evaluates it from scratch",
         )
-    if _staging_content_digest(server, session_id, staging) != expected:
+    # An interrupted pin leaves the source's original bytes under the rollback
+    # marker. Hash those bytes under their original name before changing either
+    # file, so a digest refusal leaves the verified-copy evidence untouched.
+    backup = checked / _SKILL_PIN_ORIGINAL
+    original = backup if backup.is_file() else None
+    if (
+        _staging_content_digest(server, session_id, checked, original_attachment=original)
+        != expected
+    ):
         return (
+            "digest_mismatch",
             "the staged copy of that conversation no longer matches the bytes that were "
-            "verified, so it was not adopted and nothing was deleted"
+            "verified, so it was not adopted and nothing was deleted",
         )
-    return ""
+    if original is not None:
+        from local_operator.resume import ATTACHMENT_SIDECAR_NAME
+
+        try:
+            original.replace(checked / ATTACHMENT_SIDECAR_NAME)
+            # rename is a no-op if both names still point at the original inode.
+            original.unlink(missing_ok=True)
+        except OSError:
+            logger.exception("mobility: could not restore staged skill metadata for %s", session_id)
+            from local_operator.i18n.keys import network_skill_transfer
+            from local_operator.i18n.text import tr
+
+            return "digest_mismatch", tr("network.skill_transfer")(
+                network_skill_transfer.receipt_write_failed()
+            )
+    return None
 
 
 def _manifest_digest(plan_id: str, transcript_digest: str) -> str:
@@ -1751,6 +2031,22 @@ def _queued_receipt(
     return cast(SessionMoveResult, result)
 
 
+def _approved_scope(
+    consent: Mapping[str, Any] | None, arrival: Mapping[str, Any] | None, *, recall: bool
+) -> str:
+    """The scope digest the transfer binding must cover (``destination_transfer``).
+
+    On a recall the operator HERE confirmed a digest, so that is the approved
+    manifest; on an invite the confirmation happened on the owner and the arrival
+    block it sent states the digest the gate admitted.
+    """
+    if recall and isinstance(consent, Mapping) and consent.get("confirm"):
+        return str(consent.get("confirm") or "")
+    if isinstance(arrival, Mapping):
+        return str(arrival.get("scope_digest") or "")
+    return ""
+
+
 def _destination_move(
     server: "RelayServer",
     session_id: str,
@@ -1770,6 +2066,7 @@ def _destination_move(
     resume_queued: bool = False,
     drop_session_roles: bool = False,
     working_set: dict[str, Any] | None = None,
+    invite_attempt: int | None = None,
 ) -> tuple[SessionMoveResult | None, SessionMoveRefusal | None, str]:
     """Pull ``session_id`` from its owner and adopt it here. THE destination path.
 
@@ -1801,6 +2098,7 @@ def _destination_move(
     in flight is still refused by the owner before any of this can start (§6.4).
     """
     from local_operator import fork as fork_mod
+    from local_operator.network import move_team
     from local_operator.network import sync as sync_mod
     from local_operator.resume import ORIGIN_FORK, mark_session_origin
     from local_operator.session.placement import (
@@ -1815,6 +2113,16 @@ def _destination_move(
     progress = progress_for(server)
     me = server.identity.device_id
     phases: list[MovePhaseStamp] = []
+    # MAY THE OWNER SEND ITS WORKING FILES HERE (security-lead ruling, #4245)? A
+    # recall (not ``asked``) is this device's own operator asking; an invite needs
+    # ``workset_import`` on THIS device's row for the authenticated owner. Read now
+    # for the prepare's ``import`` flag; ``destination_transfer`` re-reads it.
+    from local_operator.network import workset_move as _ws_move
+
+    link_network_id = str(getattr(getattr(transport, "link", None), "network_id", "") or "")
+    import_authority = _ws_move.import_authority(
+        server.root, owner_device, recall=not asked, network_id=link_network_id
+    )
 
     def note(phase: SessionMovePhase) -> None:
         if phase not in [item["phase"] for item in phases]:
@@ -1897,6 +2205,7 @@ def _destination_move(
                     "mode": "keep" if keep else "move",
                     "resume": bool(pending),
                     "have": {},
+                    move_team.KEY: move_team.CAPABILITY,
                     # THE QUEUE REQUEST rides the prepare, additively: an owner
                     # older than the key ignores it and answers ``busy`` exactly as
                     # before — so ``--queue`` against a pre-queue fleet degrades to
@@ -1923,7 +2232,11 @@ def _destination_move(
                     # it computes for THIS device's authenticated id. Sent on every
                     # prepare — ``confirm: None`` is "nothing confirmed", which is
                     # what an old requester's missing key also reads as.
-                    "working_set": _consent_frame(working_set),
+                    "working_set": {
+                        **_consent_frame(working_set),
+                        # ``False`` → the owner keeps the files (session-only move).
+                        "import": bool(import_authority),
+                    },
                 }
             )
         except Moved as refusal:
@@ -1936,6 +2249,10 @@ def _destination_move(
                     time.sleep(min(MOVE_WAIT_POLL_S, remaining))
                     continue
             code = refusal.code if refusal.code in MOVE_REFUSAL_CODES else "refused"
+            if not asked and code in ("working_set_unconfirmed", "working_set_changed"):
+                # A RECALL's consent card is this refusal when no dry run preceded it:
+                # the operator copies the digest from this block, so it is what they read.
+                _record_recall_scope(transport, session_id, refusal.working_set)
             return (
                 None,
                 _move_refusal(session_id, code, refusal.message, working_set=refusal.working_set),
@@ -1982,6 +2299,11 @@ def _destination_move(
         # The SOURCE's reading of "was it active" (``_arrival_active``), absent from an
         # older owner — which therefore keeps today's cold arrival.
         arrival_active = bool(prepared.get("arrival_active") or False)
+        # PR B: present only when the owner decided the files travel (this device's
+        # prepare said it speaks the transfer protocol AND the user's consent covered
+        # sending them). Absent from an older owner, which keeps PR A's behaviour.
+        raw_offer = prepared.get("workset_transfer")
+        workset_offer = dict(raw_offer) if isinstance(raw_offer, dict) else None
         lease_epoch = str(prepared.get("lease_epoch") or "")
         manifest_raw = prepared.get("manifest")
         manifest: dict[str, Any] = manifest_raw if isinstance(manifest_raw, dict) else {}
@@ -2150,6 +2472,80 @@ def _destination_move(
             "",
         )
 
+    # W1–W5 — THE WORKING SET (design §4, PR B), between the session copy and its
+    # content digest. A failure here is a ROLLBACK exactly like a failed session copy:
+    # nothing has committed anywhere, the owner is told (so its ``prepared`` entry does
+    # not park), both stagings are swept, and the owner still holds the conversation
+    # AND every worktree (it never deletes one). ``workset_digest`` rides ``ready``.
+    workset_digest_value = ""
+    if workset_offer is not None and not keep:
+        from local_operator.network import workset_move
+
+        try:
+            workset_digest_value = workset_move.destination_transfer(
+                server,
+                transport,
+                session_id,
+                lease_epoch=lease_epoch,
+                offer=workset_offer,
+                owner_device=owner_device,
+                authority=import_authority,
+                recheck=lambda: workset_move.import_granted(
+                    server.root, owner_device, network_id=link_network_id
+                ),
+                # The manifest the consent bound: on a recall the digest THIS device's
+                # operator confirmed; on an invite the owner's arrival block's.
+                approved_scope=_approved_scope(working_set, arrival_workset, recall=not asked),
+                self_device=me,
+                # S13: on a recall, the rows this device's own preflight showed.
+                confirmed=(
+                    workset_move.confirmed_rows(
+                        server.root,
+                        session_id,
+                        _approved_scope(working_set, None, recall=True),
+                    )
+                    if not asked
+                    else None
+                ),
+                network_id=link_network_id,
+            )
+        except Exception as failure:  # noqa: BLE001 — every failure is the same rollback
+            if isinstance(failure, workset_move.WorksetTransferRefused):
+                ws_code, ws_cause = failure.code, failure.message
+            else:
+                logger.warning(
+                    "mobility: the working-set transfer of %s failed", session_id, exc_info=True
+                )
+                ws_code = "working_set_transfer_failed"
+                ws_cause = f"the working files could not be transferred ({type(failure).__name__})"
+            _report_destination_rollback(transport, session_id, lease_epoch, ws_code)
+            _roll_back_destination(server, session_id, staging)
+            return (
+                None,
+                _move_refusal(
+                    session_id,
+                    ws_code,
+                    f"{ws_cause}. {owner_name or owner_device} still has the conversation "
+                    "and every working file; nothing was moved.",
+                    phase_reached="prepared",
+                    changed=False,
+                ),
+                "",
+            )
+
+    try:
+        team_identity = move_team.check_arrival(server.root, staging, prepared.get(move_team.KEY))
+    except move_team.TeamIdentityRefused as refusal:
+        # The pull carries evidence, not declarations. Roll back even for
+        # definitions still in flight so the source can prepare a fresh retry.
+        code = refusal.code
+        _report_destination_rollback(transport, session_id, lease_epoch, code)
+        _roll_back_destination(server, session_id, staging)
+        return (
+            None,
+            _move_refusal(session_id, code, str(refusal), phase_reached="prepared"),
+            "",
+        )
     # THE DESTINATION'S OWN CONTENT DIGEST, computed from the bytes it actually
     # holds over the same function the owner uses (``sync.copy_content_digest``),
     # and the value the owner commits on (review round 1, M-2). Computed HERE,
@@ -2179,6 +2575,7 @@ def _destination_move(
                 "source_device": owner_device,
                 "source_session_id": session_id,
                 "moved_at": time.time(),
+                **({move_team.KEY: team_identity} if team_identity is not None else {}),
             },
             # CARRIED AUTO AUTHORITY (§6 defect 2): the flag rode the invite from the
             # device that held the session, and it is stamped HERE because the
@@ -2280,6 +2677,9 @@ def _destination_move(
                     # digest of its own bytes before it deletes anything.
                     "content_digest": content_digest,
                     "plan_id": str(manifest.get("plan_id") or ""),
+                    # The canonical path -> artifact-digests mapping of what THIS
+                    # device verified; the owner commits only if it equals its own.
+                    **({"workset_digest": workset_digest_value} if workset_digest_value else {}),
                 }
             )
         except Moved as refusal:
@@ -2340,17 +2740,19 @@ def _destination_move(
     # are re-hashed against what this device recorded when it verified them, so a
     # copy damaged between the two moments is never presented as a session (M-2's
     # destination half, and the structural form of M-5's "never a partial copy").
-    damaged = _verify_staging(server, target_id, staging, ready)
-    if damaged:
-        # THE STAGING DIRECTORY IS KEPT, deliberately: by now the owner may already
-        # have deleted its copy, so sweeping it would destroy the only one left. The
-        # id is released and the sentence names where the bytes are.
-        clear_handoff_entry(server.root, session_id)
+    verification_refusal = _verify_staging(server, target_id, staging, ready)
+    if verification_refusal is not None:
+        code, damaged = verification_refusal
+        # The owner may have deleted its copy already, so keep the staging bytes.
+        # An unsafe path also keeps the journal: this device cannot account for
+        # its copy and should not release the handoff on that evidence.
+        if code != "unsafe_staging":
+            clear_handoff_entry(server.root, session_id)
         return (
             None,
             _move_refusal(
                 session_id,
-                "digest_mismatch",
+                code,
                 f"{damaged} (the copy is still under {staging}, and this device's "
                 "``lop sessions sync`` cannot replace it)",
                 phase_reached="handing_off",
@@ -2370,20 +2772,22 @@ def _destination_move(
         if not keep:
             settle_promoted_handoff(server.root, session_id)
     if not promote_outcome.ok:
-        clear_handoff_entry(server.root, session_id)
+        # A committed copy blocked on a team revision remains recoverable from
+        # staging. Its journal must keep local runtime creation fenced off.
+        if not promote_outcome.team_refusal:
+            clear_handoff_entry(server.root, session_id)
         return (
             None,
             _move_refusal(
                 session_id,
-                "in_progress",
-                f"{target_id} could not be adopted here because a session with that id "
-                "already exists on this device; nothing was changed",
+                move_team.CODE if promote_outcome.team_refusal else "in_progress",
+                _promote_refusal_detail(target_id, promote_outcome),
                 phase_reached="handing_off",
                 changed=True,
             ),
             "",
         )
-    carry_block = promote_outcome.carry
+    carry_block = _receipt_carry(promote_outcome)
     if session_roles_left:
         # THE NOTICE THE TARGET RECORDS (design §3.5): the count came from the
         # source, the device name is the source's, and the sentence rides the
@@ -2408,6 +2812,12 @@ def _destination_move(
             "session_id": session_id,
             "new_session_id": target_id,
         }
+        if invite_attempt is not None:
+            # WHICH ATTEMPT THIS COMPLETES (review r5 R5-1). The inviter waits per
+            # attempt, and a completion that crossed a retry late must not end the
+            # wait of the attempt that did not produce it. Absent for a peer from
+            # before the token existed, which reads as unattributed over there.
+            done_frame["attempt"] = invite_attempt
         if carry_block is not None:
             # THE §5.3 ``ensure`` OUTCOME RIDES THE COMPLETION FRAME. It is knowable
             # HERE, as part of the promote itself — unlike the engage, which runs
@@ -2415,6 +2825,17 @@ def _destination_move(
             # receipt can report what the destination's supervisor state means for
             # the wakes that just arrived (see ``MoveCarryBlock``).
             done_frame["carry"] = carry_block
+        if workset_digest_value:
+            # THE SOURCE'S OFFLOAD RECEIPT READS THIS (#4245): the transfer verified
+            # against the digest it committed on, so the planned rows are here. Rows
+            # only (path/state/reason) — ``workset_move.destination_outcome``.
+            from local_operator.network import workset_move
+
+            ws_outcome = workset_move.destination_outcome(
+                arrival_workset, workset_move.destination_left(server.root, target_id)
+            )
+            if ws_outcome is not None:
+                done_frame["working_set"] = ws_outcome
         transport.ask(done_frame)
     except Moved:
         logger.debug("mobility: %s did not acknowledge the handoff", session_id)
@@ -2431,6 +2852,21 @@ def _destination_move(
         )
     note("done")
     _audit(server, AUDIT_DONE, session_id, owner_device, new_session_id=target_id)
+    # RESTORE THE WORKING SET — after ``done``, before any engage (design §4 phase 4).
+    # After, because restoring before the commit would leave worktree debris on a
+    # device whose move then rolls back; safe, because the source never deletes the
+    # trees, so a failed restore loses nothing: it reports ``pending_restore`` and the
+    # relay retries on start. Before the engage, so a runtime never opens a cwd that
+    # is still being materialised.
+    if workset_digest_value:
+        from local_operator.network import workset_move
+
+        try:
+            restored_block = workset_move.restore_arrived(server, target_id)
+        except Exception:  # noqa: BLE001 — the session arrived; the files wait
+            logger.warning("mobility: restoring %s's working set failed", target_id, exc_info=True)
+            restored_block = {"state": "pending_restore", "worktrees": [], "left_behind": []}
+        arrival_workset = workset_move.arrival_receipt(arrival_workset, restored_block)
     # §6.3 STEP 17's ``--open``, AS AN OPT-IN FLAG, AND LAST ON PURPOSE. The engage
     # runs after the protocol's own final frame rather than between the commit and
     # it: ``done`` is the SOURCE's completion signal, and a runtime spawn on this
@@ -2574,6 +3010,32 @@ def _arrival_engagement(server: "RelayServer", session_id: str) -> MoveEngagemen
 ARRIVAL_NOTE_MARKER = "move-arrival-note.json"
 
 
+def _dependency_status(
+    server: "RelayServer", session_id: str, lease_epoch: str
+) -> dict[str, Any] | None:
+    """THIS device's read-only dependency status for the arrival note, or ``None``.
+
+    Read from THIS device's restore record and tree (``workset_setup``), never the
+    peer's block, and computed only: nothing runs, links or installs here. ``None``
+    means no working set arrived on this device WITH THIS MOVE: the record is bound
+    to ``lease_epoch``, because an earlier move's record outlives a return that
+    carried no files and must not be presented as this arrival's (S2-R2 on #4378).
+    A failure is NOT "nothing pending" (review R3 on #4378): it becomes
+    ``{"state": "unknown"}`` so the note keeps its do-not-set-up guard and points at
+    ``--status`` instead of omitting the paragraph.
+    """
+    try:
+        from local_operator.network import workset_move, workset_setup
+
+        status = workset_setup.dependency_status(
+            Path(server.root), workset_move.home_of(server), session_id, lease_epoch=lease_epoch
+        )
+    except Exception:  # noqa: BLE001 — advice only; the move has already committed
+        logger.debug("mobility: no dependency status for %s", session_id, exc_info=True)
+        return {"state": "unknown", "rows": [], "not_restored": []}
+    return None if status is None else status.to_json()
+
+
 def _arrival_resume_note(
     server: "RelayServer",
     session_id: str,
@@ -2622,6 +3084,7 @@ def _arrival_resume_note(
             session_id=session_id,
             source=source,
             destination=str(server._own_label()),  # noqa: SLF001
+            dependencies=_dependency_status(server, session_id, lease_epoch),
         )
         written = append_inbox(
             directory,
@@ -2670,12 +3133,26 @@ def _finish_from_tombstone(
     cannot make that comparison for itself — the record is the OWNER's file, so the only
     thing it could read here is the answer somebody else wrote.
     """
+    from local_operator.network import move_team
     from local_operator.network import sync as sync_mod
     from local_operator.session.placement import clear_handoff_entry
 
-    progress = progress_for(server)
     staging = sync_mod.staging_dir(server.root, session_id)
-    ready_path = staging / "ready.json"
+    checked = _staging_for_verification(Path(server.root), session_id, staging)
+    if checked is None:
+        return (
+            None,
+            _move_refusal(
+                session_id,
+                "unsafe_staging",
+                _UNSAFE_STAGING_REASON,
+                phase_reached="handing_off",
+                changed=True,
+            ),
+            "",
+        )
+    progress = progress_for(server)
+    ready_path = checked / "ready.json"
     if not ready_path.is_file():
         return (
             None,
@@ -2695,13 +3172,14 @@ def _finish_from_tombstone(
     # thing that says the bytes were ever verified (M-2). A ``ready.json`` whose
     # digest no longer describes the staged bytes refuses here, keeping the
     # staging directory so the bytes are not lost with the id.
-    damaged = _verify_staging(server, session_id, staging, ready)
-    if damaged:
+    verification_refusal = _verify_staging(server, session_id, staging, ready)
+    if verification_refusal is not None:
+        code, damaged = verification_refusal
         return (
             None,
             _move_refusal(
                 session_id,
-                "digest_mismatch",
+                code,
                 f"{damaged} (the copy is still under {staging})",
                 phase_reached="handing_off",
                 changed=True,
@@ -2741,14 +3219,14 @@ def _finish_from_tombstone(
             None,
             _move_refusal(
                 session_id,
-                "in_progress",
-                f"{session_id} already exists on this device; nothing was changed",
+                move_team.CODE if promote_outcome.team_refusal else "in_progress",
+                _promote_refusal_detail(session_id, promote_outcome),
                 phase_reached="handing_off",
                 changed=True,
             ),
             "",
         )
-    carry_block = promote_outcome.carry
+    carry_block = _receipt_carry(promote_outcome)
     clear_handoff_entry(server.root, session_id)
     progress.note(session_id, "committed")
     _audit(server, AUDIT_DONE, session_id, owner_device, resumed=True)
@@ -2784,17 +3262,75 @@ class _PromoteOutcome(NamedTuple):
     """``_promote``'s answer: whether the copy landed, and its scheduled-state block.
 
     ``ok`` is the bool the callers used to get back wholesale. ``carry`` is
-    ``None`` unless the arriving session carried wakes — the block the move's
-    receipt reports (see :class:`MoveCarryBlock`), which is the half a bool
-    could never carry out of the promote.
+    ``None`` unless the arriving session carried something to report — the block
+    the move's receipt reports (see :class:`MoveCarryBlock`), which is the half a
+    bool could never carry out of the promote. A promote with no wakes (or other
+    adopted state) MUST leave it ``None``: the wake hook exists so sleepers pay
+    nothing for it, and ``test_move_carry_supervisor`` pins that contract.
+
+    ``skill_selection`` is a SEPARATE concern and so a separate field: the
+    destination's pin acknowledgement (or explicit local routing), present on
+    every successful promote. Folding it into ``carry`` here made ``carry``
+    non-``None`` for every promote and broke the exact wake-carry receipt shape.
+    The callers merge it into the RECEIPT's carry block (``MoveCarryBlock``
+    declares ``skill_selection``), which is where the source and the CLI read it.
+
+    ``stamps_refused`` (QA Q-1) marks the one refusal that is NOT about the id
+    already being taken here: the copy's origin stamps could not be lowered to
+    ``verified: false``. The callers word their reply from it, so the operator is
+    not told about a collision that never happened. ``team_refusal`` likewise
+    distinguishes a staged copy held for an unavailable team definition.
     """
 
     ok: bool
     carry: dict[str, Any] | None
+    stamps_refused: bool = False
+    team_refusal: str = ""
+    skill_pin_refused: bool = False
+    skill_selection: SkillTransferReceipt | None = None
 
 
-#: Every refusal ``_promote`` answers with: nothing landed, nothing carried.
+def _receipt_carry(outcome: _PromoteOutcome) -> dict[str, Any] | None:
+    """The receipt's carry block: the promote's wake-carry plus its skill selection.
+
+    ``_promote`` keeps the two apart so its own ``carry`` stays the exact wake-carry
+    contract; the RECEIPT (``MoveCarryBlock``) is where they meet, because the done
+    frame and the returned move result are what the source and the CLI read
+    ``skill_selection`` from.
+    """
+    if outcome.skill_selection is None:
+        return outcome.carry
+    return {**(outcome.carry or {}), "skill_selection": outcome.skill_selection}
+
+
+#: The refusal ``_promote`` answers with when the id is taken or the copy could
+#: not land: nothing landed, nothing carried.
 _PROMOTE_REFUSED = _PromoteOutcome(ok=False, carry=None)
+#: The refusal for an imported copy whose origin stamps could not be lowered.
+_PROMOTE_STAMPS_REFUSED = _PromoteOutcome(ok=False, carry=None, stamps_refused=True)
+
+
+def _promote_refusal_detail(target_id: str, outcome: _PromoteOutcome) -> str:
+    """The reply for a refused promote, naming its real cause (QA Q-1).
+
+    Shared by live and recovered adoption so both name the same refusal.
+    """
+    if outcome.team_refusal:
+        return outcome.team_refusal
+    if outcome.skill_pin_refused:
+        from local_operator.i18n.keys import network_skill_transfer
+        from local_operator.i18n.text import tr
+
+        return tr("network.skill_transfer")(network_skill_transfer.receipt_write_failed())
+    if outcome.stamps_refused:
+        return (
+            f"{target_id} could not be adopted here because its origin stamps could not "
+            "be lowered to unverified; nothing was changed"
+        )
+    return (
+        f"{target_id} could not be adopted here because a session with that id "
+        "already exists on this device; nothing was changed"
+    )
 
 
 def _validated_session_id(value: Any) -> str:
@@ -2817,6 +3353,24 @@ def _validated_session_id(value: Any) -> str:
         ) from None
 
 
+def _is_handoff_directory(path: Path) -> bool:
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        # lstat can follow some reparse tags on Windows. Read the entry's own
+        # attributes first so only ordinary directories can lead to handoff mutations.
+        get_attributes = ctypes.WinDLL("kernel32", use_last_error=True).GetFileAttributesW
+        get_attributes.argtypes = (wintypes.LPCWSTR,)
+        get_attributes.restype = wintypes.DWORD
+        attributes = get_attributes(os.fspath(path))
+        if attributes == 0xFFFFFFFF:  # INVALID_FILE_ATTRIBUTES
+            raise ctypes.WinError(ctypes.get_last_error())
+        if attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            return False
+    return stat.S_ISDIR(path.lstat().st_mode)
+
+
 def _contained_handoff_path(
     root: Path,
     path: Path,
@@ -2828,14 +3382,13 @@ def _contained_handoff_path(
 ) -> Path | None:
     """Resolve one handoff directory only through real directories.
 
-    ``root`` is the operator-selected configuration anchor; everything below it
-    is checked with ``lstat`` so a pre-existing alias cannot redirect rename or
-    recursive deletion. The selected root is resolved once, and an absent final
-    ``sessions`` directory may be created, but no missing staging path is made.
+    Resolve the operator-selected ``root`` once. Check each existing component
+    below it, including the leaf: reject the Windows reparse-point attribute
+    before requiring directory mode with ``lstat``. An absent final ``sessions``
+    directory may be created, but no missing staging path is made.
 
-    These checks fail closed against static traversal and pre-existing links.
-    They are not filesystem-namespace locking against another same-UID process
-    replacing components between the final check and the following syscall.
+    These checks are not filesystem-namespace locking against another same-UID
+    process replacing components between the final check and the following syscall.
     """
     from local_operator.network.store import safe_component
     from local_operator.network.types import MeshRefusal
@@ -2848,8 +3401,7 @@ def _contained_handoff_path(
         lexical = Path(os.path.abspath(root))
         # THE ROOT'S OWN SPELLING IS NOT A TRUST QUESTION (macOS /var -> /private/var,
         # an isolation mktemp root): resolve the anchor once and compare the caller's
-        # spelling against it. Everything BELOW the anchor is still checked by lstat,
-        # so a link there refuses exactly as before.
+        # spelling against it. Check the components below that anchor separately.
         anchor = lexical.resolve(strict=True)
         if not stat.S_ISDIR(anchor.stat().st_mode):
             return None
@@ -2865,10 +3417,10 @@ def _contained_handoff_path(
                     current.mkdir()
                 except FileExistsError:
                     pass
-            if not stat.S_ISDIR(current.lstat().st_mode):
+            if not _is_handoff_directory(current):
                 return None
         try:
-            if not stat.S_ISDIR(candidate.lstat().st_mode):
+            if not _is_handoff_directory(candidate):
                 return None
         except FileNotFoundError:
             if require_leaf:
@@ -2925,6 +3477,14 @@ def _promote(server: "RelayServer", staging: Path, target_id: str) -> _PromoteOu
             target_id,
         )
         return _PROMOTE_REFUSED
+    from local_operator.network import move_team
+
+    # Recovery can reach here without prepare, so also require a binding on
+    # the staged copy itself. Never trust the staging name or a stale check.
+    try:
+        move_team.check_promotion(server.root, source)
+    except move_team.TeamIdentityRefused as refusal:
+        return _PromoteOutcome(ok=False, carry=None, team_refusal=str(refusal))
     if target.is_symlink():
         return _PROMOTE_REFUSED
     if target.exists():
@@ -2983,6 +3543,58 @@ def _promote(server: "RelayServer", staging: Path, target_id: str) -> _PromoteOu
             target,
             target_id,
         )
+    # The copied sidecar was just checked against the source digest. Pin it in
+    # staging, before any other normalization or the single publication rename:
+    # a failed write leaves the original verified bytes available for recovery.
+    from local_operator.resume import (
+        ATTACHMENT_SIDECAR_NAME,
+        read_session_attachment,
+        record_session_skill_manifest,
+    )
+    from local_operator.skills.manifest import skill_transfer_receipt
+
+    attachment = read_session_attachment(source)
+    has_snapshot = attachment is not None and attachment.skill_manifest is not None
+    if (
+        attachment is not None
+        and attachment.skill_manifest is not None
+        and not attachment.skill_manifest_pinned
+    ):
+        try:
+            # The original member participates in the source's digest. Keep
+            # its exact bytes until the stage has atomically become the session.
+            os.link(source / ATTACHMENT_SIDECAR_NAME, source / _SKILL_PIN_ORIGINAL)
+            record_session_skill_manifest(
+                source, attachment.skill_manifest, pinned=True, strict=True
+            )
+        except (OSError, TypeError, ValueError) as exc:
+            logger.warning("mobility: could not pin the skill snapshot of %s: %s", target_id, exc)
+            return _PromoteOutcome(ok=False, carry=None, skill_pin_refused=True)
+    # IMPORTED STAMPS ARE EVIDENCE ONLY (mesh-origin-stamp M-4, R2-1). Every mesh
+    # origin stamp in the copy is lowered to ``verified: false`` BEFORE the one
+    # atomic promote, whoever minted it: a session shed A→D and recalled D→A can
+    # carry rows D wrote claiming ``stamped_by=A``, and nothing at rest proves
+    # otherwise. Done in staging so the live session never appears with a stamp
+    # still "verified"; a failure refuses the adoption rather than land one.
+    #
+    # ``Exception``, not ``OSError`` (security review S-1): the staging copy is
+    # peer-authored, so the walk can fail in ways no file API predicts — a
+    # compressed journal it refuses (``ImportStampsRefused``), or a row crafted to
+    # break the parser. An exception escaping here escapes the relay's frame
+    # handler and drops the control connection, which the caller misreads as
+    # ``relay_unavailable`` (see the remnant note above); a refusal keeps it
+    # replying. Nothing has been replaced yet, so the live store is untouched and
+    # the partly lowered staging copy stays outside ``sessions/`` with the rest
+    # of a refused move.
+    from local_operator.network.origin import downgrade_stamps
+
+    try:
+        downgrade_stamps(source)
+    except Exception as exc:  # noqa: BLE001 — any failure must refuse, see above
+        logger.warning(
+            "mobility: could not lower the imported origin stamps of %s: %s", target_id, exc
+        )
+        return _PROMOTE_STAMPS_REFUSED
     target.parent.mkdir(parents=True, exist_ok=True)
     try:
         os.replace(str(source), str(target))
@@ -3004,6 +3616,7 @@ def _promote(server: "RelayServer", staging: Path, target_id: str) -> _PromoteOu
         # the same answer a store that never archived anything gives, and a promote
         # must never fail because bookkeeping could not be read.
         ready_doc = {}
+    (target / _SKILL_PIN_ORIGINAL).unlink(missing_ok=True)
     ready_path.unlink(missing_ok=True)
     # THE STORE MARKER, which is what makes this directory REMOVABLE later.
     # ``remove_session_dir`` refuses a store that carries no marker, and the marker
@@ -3131,7 +3744,24 @@ def _promote(server: "RelayServer", staging: Path, target_id: str) -> _PromoteOu
     team_block = carry.attachment_resolution(server.root, target)
     if team_block:
         carry_block = {**(carry_block or {}), "team": team_block}
-    return _PromoteOutcome(ok=True, carry=carry_block)
+    # THE WORKING SET'S VERIFIED STAGING FOLLOWS THE SESSION (PR B): renamed into
+    # ``network/workset-in/<id>/`` with its ``pending.json`` here, at the promote, so a
+    # reconcile that adopts a staged copy after a crash carries the files too. The
+    # restore itself runs later (after ``done``); a failure here leaves the staging for
+    # the next promote attempt or the age sweep, never a failed promote.
+    try:
+        from local_operator.network import workset_move
+
+        workset_move.promote_incoming(server.root, target_id)
+    except Exception:  # noqa: BLE001 — the session is promoted; the files wait
+        logger.warning("mobility: could not promote %s's working set", target_id, exc_info=True)
+    # Kept OUT of ``carry_block``: that block is the wake-carry receipt and stays
+    # ``None`` for a promote that adopted nothing (see ``_PromoteOutcome``).
+    return _PromoteOutcome(
+        ok=True,
+        carry=carry_block,
+        skill_selection=skill_transfer_receipt("pinned" if has_snapshot else "local_routing"),
+    )
 
 
 def _roll_back_destination(server: "RelayServer", session_id: str, staging: Path) -> None:
@@ -3175,6 +3805,16 @@ def _roll_back_destination(server: "RelayServer", session_id: str, staging: Path
         shutil.rmtree(safe_staging)
     except OSError:
         logger.debug("mobility: could not sweep %s", staging, exc_info=True)
+    # The working set's partial staging (``<sid>.workset/``) goes with it: a refused
+    # move is done from this side, and its ``.part`` files describe a plan that no
+    # longer exists. Contained by construction (``workset_move.incoming_staging``).
+    from local_operator.network import workset_move
+
+    # ``home``: a primary THIS move cloned for the working set is removed too (security
+    # review #4245 S1c) — only one whose marker names this session and lease.
+    workset_move.discard_incoming(
+        server.root, Path(staging).name, home=workset_move.home_of(server)
+    )
     _audit(server, AUDIT_ROLLED_BACK, session_id, "")
 
 
@@ -3372,6 +4012,7 @@ def settle_promoted_handoff(root: Path, session_id: str) -> bool:
     # layout is how this check would drift away from the thing it is checking.
     if sync_mod.staging_dir(Path(root), session_id).exists():
         return False
+    (target / _SKILL_PIN_ORIGINAL).unlink(missing_ok=True)
     (target / "ready.json").unlink(missing_ok=True)
     clear_handoff_entry(root, session_id)
     logger.info(
@@ -3379,6 +4020,20 @@ def settle_promoted_handoff(root: Path, session_id: str) -> bool:
         session_id,
     )
     return True
+
+
+def _attempt_token(value: Any) -> int | None:
+    """A move attempt's token as it crossed the wire, or ``None`` when absent.
+
+    Absent is a REAL case and not corruption: a peer from before the token
+    existed sends no key at all, and the owner then scopes the refusal no further
+    than the pre-token behaviour did (see ``_Progress.note_refusal``). A present
+    but unusable value is treated the same way rather than as a reason to drop a
+    refusal the peer did produce.
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if value > 0 else None
 
 
 def _source_refused(
@@ -3419,6 +4074,10 @@ def _source_refused(
         code=str(frame.get("code") or "refused"),
         message=str(frame.get("message") or "the other device refused the move"),
         from_device=str(getattr(link, "device_id", "") or ""),
+        # WHICH ATTEMPT REFUSED, read off the invite's own token echoed back (R4-1).
+        # A peer that sends none is stamped against the attempt in progress, which
+        # keeps an older peer working exactly as before.
+        attempt=_attempt_token(frame.get("attempt")),
     )
     return {"result": "recorded", "session_id": session_id}
 
@@ -4107,26 +4766,58 @@ def _session_roles_refusal(
 
 
 def _consent_frame(working_set: Mapping[str, Any] | None) -> dict[str, Any]:
-    """The wire form of the user's consent: ``{version, confirm, without}``.
+    """The wire form of the user's consent: ``{surface, version, confirm, without}``.
 
     ONE SPELLING for every hop (request → relay → invite → prepare → queue record →
     resume invite), so a hop that forwards it cannot drop a field the gate reads.
     ``confirm`` is a scope digest or ``None``; ``without`` is the explicit "leave the
-    working set behind" consent (``--without-working-set``).
+    working set behind" consent (``--without-working-set``). ``surface`` is the
+    consenting surface's token from :data:`CONSENT_SURFACES` (anything else becomes
+    ``""``): CLAIMED by the requester and forwarded as given, never verified, so it
+    attributes the audit row and proves nothing about who consented.
     """
-    from local_operator.network.workset import WORKSET_VERSION
+    from local_operator.network.workset import WORKSET_TRANSFER_VERSION
 
     raw = working_set if isinstance(working_set, Mapping) else {}
     confirm = str(raw.get("confirm") or "").strip()
+    surface = str(raw.get("surface") or "")
     return {
-        "version": WORKSET_VERSION,
+        # WHO CONSENTED, for the owner's audit row only (``AUDIT_WORKSET_CONSENT``).
+        # Additive: an older hop drops it and the audit row says "unattributed"; the
+        # gate never reads it.
+        "surface": surface if surface in CONSENT_SURFACES else "",
+        # THIS BUILD'S working-set protocol, re-stamped at every hop on purpose: the
+        # prepare frame a DESTINATION sends therefore says what the destination
+        # speaks, which is the one fact the owner's carry decision needs
+        # (``_peer_workset_version``). PR A sent ``1`` here.
+        "version": WORKSET_TRANSFER_VERSION,
         "confirm": confirm or None,
         "without": bool(raw.get("without") or False),
     }
 
 
+def _peer_workset_version(raw: Any) -> int:
+    """The working-set protocol version a PEER's frame states (``0`` when absent).
+
+    Read from the RAW frame, before ``_consent_frame`` re-stamps it with this build's
+    own number. ``>= workset.WORKSET_TRANSFER_MIN_VERSION`` means the peer can receive the
+    files (PR B); anything lower keeps PR A's "confirmed, files stay" behaviour.
+    """
+    if not isinstance(raw, Mapping):
+        return 0
+    try:
+        return int(raw.get("version") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def _workset_manifest(
-    server: "RelayServer", session_id: str, *, to_device: str, to_name: str = ""
+    server: "RelayServer",
+    session_id: str,
+    *,
+    to_device: str,
+    to_name: str = "",
+    carries: bool = False,
 ) -> Any:
     """The owner's manifest for ``session_id`` → ``to_device``.
 
@@ -4137,18 +4828,23 @@ def _workset_manifest(
     into a ``working_set_unknown`` refusal naming the step. Logged at WARNING with the
     exception; the explicit escape is ``--without-working-set``.
     """
-    from local_operator.network import workset
+    from dataclasses import replace
+
+    from local_operator.network import workset, workset_move
 
     try:
-        return workset.compute_manifest(
+        manifest = workset.compute_manifest(
             Path(server.root),
             session_id,
             to_device=to_device,
             to_name=to_name or server._member_name(to_device),  # noqa: SLF001
+            home=workset_move.home_of(server),
+            cap=workset.cap_bytes(Path(server.root)),
             cwd_hint=_source_session_cwd(server, session_id),
             from_device=server.identity.device_id,
             from_name=str(server._own_label()),  # noqa: SLF001
         )
+        return replace(manifest, carries_files=bool(carries))
     except workset.WorksetUnknown:
         logger.warning(
             "mobility: the working-set manifest for %s could not be read",
@@ -4164,14 +4860,21 @@ def _workset_manifest(
 
 
 def _workset_block(
-    server: "RelayServer", session_id: str, *, to_device: str, to_name: str = ""
+    server: "RelayServer",
+    session_id: str,
+    *,
+    to_device: str,
+    to_name: str = "",
+    carries: bool = False,
 ) -> dict[str, Any]:
     """The manifest as a wire block for a preflight or a refusal: the §3.4 block, or
     the ``state: "unknown"`` block when it cannot be read (never an empty "all clear")."""
     from local_operator.network import workset
 
     try:
-        manifest = _workset_manifest(server, session_id, to_device=to_device, to_name=to_name)
+        manifest = _workset_manifest(
+            server, session_id, to_device=to_device, to_name=to_name, carries=carries
+        )
     except workset.WorksetUnknown as failure:
         return _workset_unknown_block(server, failure, to_device=to_device, to_name=to_name)
     return manifest.to_dict()
@@ -4245,13 +4948,21 @@ def _workset_refusal(
     render their own localized text from ``code`` + the ``working_set`` numbers.
     """
     totals = block.get("totals") or {}
-    count = len(block.get("worktrees") or [])
+    # QA Q5: the PLANNED count (``totals.worktrees``, what the summary shows), not every
+    # row — a left-behind row is listed but is not one the move has to carry.
+    count = (
+        int(totals.get("worktrees") or 0)
+        if "worktrees" in totals
+        else sum(1 for row in block.get("worktrees") or [] if row.get("state") == "planned")
+    )
+    commits = int(totals.get("unpushed_commits") or 0)
+    dirty = int(totals.get("dirty_files") or 0)
     messages = {
         "working_set_unconfirmed": (
             f"this conversation worked in {count} git "
             f"{'worktree' if count == 1 else 'worktrees'} on this device "
-            f"({int(totals.get('unpushed_commits') or 0)} unpushed commits, "
-            f"{int(totals.get('dirty_files') or 0)} uncommitted files) that the move has "
+            f"({commits} unpushed {'commit' if commits == 1 else 'commits'}, "
+            f"{dirty} uncommitted {'file' if dirty == 1 else 'files'}) that the move has "
             f"to account for before it goes to {to_label}. Nothing was moved. Review them "
             "with `lop sessions move <id> --to <device> --dry-run`, then confirm with "
             "--confirm-working-set <scope_digest> or leave them here with "
@@ -4295,14 +5006,45 @@ def _workset_gate(
     consent: Mapping[str, Any] | None,
     to_name: str = "",
     consent_present: bool = True,
+    transfer: bool = False,
+    stays_reason: str = "kept_as_confirmed",
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     """``(refusal, arrival_block)`` for a ``move`` of ``session_id`` to ``to_device``.
+
+    The two-value form every caller that does not stage the transfer uses; see
+    :func:`_workset_gate_full` for the contract.
+    """
+    refusal, arrival, _manifest = _workset_gate_full(
+        server,
+        session_id,
+        to_device=to_device,
+        consent=consent,
+        to_name=to_name,
+        consent_present=consent_present,
+        transfer=transfer,
+        stays_reason=stays_reason,
+    )
+    return refusal, arrival
+
+
+def _workset_gate_full(
+    server: "RelayServer",
+    session_id: str,
+    *,
+    to_device: str,
+    consent: Mapping[str, Any] | None,
+    to_name: str = "",
+    consent_present: bool = True,
+    transfer: bool = False,
+    stays_reason: str = "kept_as_confirmed",
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, Any]:
+    """``(refusal, arrival_block, manifest_to_transfer)`` for a move to ``to_device``.
 
     THE SERVER-SIDE CONSENT CHECK (design §4 P1/P3). Runs on the OWNER, which is the
     only device that can read the worktrees, with ``to_device`` the AUTHENTICATED
     destination id (the prepare link's peer, or the id an offload resolved) — the
     digest covers it, so consent shown for one device can never authorise another
-    (security lead, 2026-11-18). Both returns ``None`` → an empty working set: the
+    (security lead, 2026-11-18). ``(None, None, None)`` → an empty working set: the
     move proceeds exactly as before and its receipt carries no ``working_set`` key.
 
     PR A HAS NO TRANSFER, and the arrival block says so (``transferred: false``,
@@ -4319,42 +5061,82 @@ def _workset_gate(
     user to confirm again could never succeed — but ``working_set_unsupported``
     naming the device that must be updated. A session with no working files still
     moves, so a chat-only move to an older peer keeps working during a rollout.
+    THE CARRY DECISION (PR B). ``transfer`` says the destination speaks the transfer
+    protocol (its prepare's consent ``version`` >= ``WORKSET_TRANSFER_MIN_VERSION``). The
+    manifest is then computed with ``carries_files: true``, which is a scope-digest
+    input (``workset._artifact_binding``). The consent decides, never the build:
+
+    * consent == the carrying digest → the files are sent (third return = the
+      manifest the caller snapshots and stages);
+    * consent == the NON-carrying digest (the user saw "they stay on this device",
+      e.g. a preflight answered by an older owner path) → the move proceeds WITHOUT
+      sending them, exactly as the user agreed; consent to keep files here never
+      authorises sending them (operator, 2026-11-18);
+    * ``transfer`` false but consent == the carrying digest (an optimistic offload
+      preflight, then an older destination) → a NARROWING, so it proceeds and the
+      arrival block says ``transferred: false`` per worktree.
+
+    The over-cap refusal is live only when the files are actually sent: a cap on bytes
+    that stay here would refuse moves for nothing.
     """
+    from dataclasses import replace
+
     from local_operator.network import workset
 
     given = _consent_frame(consent)
     try:
-        manifest = _workset_manifest(server, session_id, to_device=to_device, to_name=to_name)
+        manifest = _workset_manifest(
+            server, session_id, to_device=to_device, to_name=to_name, carries=transfer
+        )
     except workset.WorksetUnknown as failure:
         unknown = _workset_unknown_block(server, failure, to_device=to_device, to_name=to_name)
         if not consent_present:
-            return _workset_outdated_peer(session_id, unknown, to_device=to_device), None
+            return _workset_outdated_peer(session_id, unknown, to_device=to_device), None, None
         if given["without"]:
             # The explicit escape: the user said "leave whatever is there behind".
             unknown["consent"] = "without"
             unknown["transferred"] = False
-            return None, unknown
+            return None, unknown, None
         label = str(unknown["destination"]["name"] or to_device)
-        return _workset_refusal(session_id, "working_set_unknown", unknown, to_label=label), None
+        refusal = _workset_refusal(session_id, "working_set_unknown", unknown, to_label=label)
+        return refusal, None, None
     if manifest.empty:
-        return None, None
+        return None, None, None
     block = manifest.to_dict()
     label = manifest.to_name or to_device
     if not consent_present:
-        return _workset_outdated_peer(session_id, block, to_device=to_device), None
+        return _workset_outdated_peer(session_id, block, to_device=to_device), None, None
     if given["without"]:
-        arrival = workset.arrival_block(manifest)
+        arrival = workset.arrival_block(
+            replace(manifest, carries_files=False), reason="kept_as_confirmed"
+        )
         arrival["consent"] = "without"
-        return None, arrival
+        return None, arrival, None
     if not given["confirm"]:
-        return _workset_refusal(session_id, "working_set_unconfirmed", block, to_label=label), None
+        refusal = _workset_refusal(session_id, "working_set_unconfirmed", block, to_label=label)
+        return refusal, None, None
     if given["confirm"] != block["scope_digest"]:
-        return _workset_refusal(session_id, "working_set_changed", block, to_label=label), None
+        other = replace(manifest, carries_files=not manifest.carries_files)
+        if given["confirm"] != workset.scope_digest(other):
+            refusal = _workset_refusal(session_id, "working_set_changed", block, to_label=label)
+            return refusal, None, None
+        # Same scope, the other carry answer: honour the narrower one (see above).
+        manifest = replace(manifest, carries_files=False)
+        block = manifest.to_dict()
     if manifest.carries_files and manifest.over_cap:
-        return _workset_refusal(session_id, "working_set_over_cap", block, to_label=label), None
-    arrival = workset.arrival_block(manifest)
+        refusal = _workset_refusal(session_id, "working_set_over_cap", block, to_label=label)
+        return refusal, None, None
+    if manifest.carries_files:
+        # The files travel: the destination rewrites each row from what it restored
+        # (``workset_move.arrival_receipt``); until then nothing has arrived.
+        arrival = dict(block)
+        arrival["consent"] = "confirmed"
+        arrival["transferred"] = False
+        arrival["state"] = "transferring"
+        return None, arrival, manifest
+    arrival = workset.arrival_block(manifest, reason=stays_reason)
     arrival["consent"] = "confirmed"
-    return None, arrival
+    return None, arrival, None
 
 
 def _workset_outdated_peer(
@@ -4403,7 +5185,16 @@ def _source_workset_preflight(
             "message": f"this device does not hold {session_id} any more",
             "session_id": session_id,
         }
-    block = _workset_block(server, session_id, to_device=link.device_id)
+    # The ASKER is the destination of a recall; it states its working-set protocol on
+    # the frame, so the manifest says whether the files would travel to it. An older
+    # asker sends no version and is shown "they stay" (PR A), which is what happens.
+    block = _workset_block(
+        server,
+        session_id,
+        to_device=link.device_id,
+        carries=_peer_workset_version(frame.get("working_set"))
+        >= workset.WORKSET_TRANSFER_MIN_VERSION,
+    )
     _note_team_bridge_use(server, session_id, block)
     _audit(
         server,
@@ -4467,14 +5258,36 @@ def _destination_workset_probe(
             "message": "this device holds that conversation; only its owner may ask",
         }
     if workset_probe.rate_limited(link.device_id):
-        _audit(server, AUDIT_WORKSET_PROBE, session_id, link.device_id, refused="rate_limited")
+        _audit(
+            server,
+            AUDIT_WORKSET_PROBE,
+            session_id,
+            link.device_id,
+            refused="rate_limited",
+            outcome="rate_limited",
+        )
         return {"result": "refused", "code": "rate_limited", "message": "too many probes"}
     try:
         answer = workset_probe.run_probe(Path(server.root), frame)
     except Exception:  # noqa: BLE001 — a probe bug reads as "could not check"
         logger.warning("mobility: the working-set probe failed", exc_info=True)
-        _audit(server, AUDIT_WORKSET_PROBE, session_id, link.device_id, refused="probe_error")
+        _audit(
+            server,
+            AUDIT_WORKSET_PROBE,
+            session_id,
+            link.device_id,
+            refused="probe_error",
+            outcome="error",
+        )
         return {"result": "refused", "code": "refused", "message": "probe failed"}
+    # IMPORT AUTHORITY, STATED BEFORE CONSENT (security-lead ruling, #4245): whether
+    # THIS device's row for the authenticated asker carries ``workset_import``. The
+    # asker's manifest then says the files will NOT be imported when it is absent.
+    from local_operator.network import workset_move
+
+    answer["import_granted"] = workset_move.import_granted(
+        server.root, link.device_id, network_id=str(getattr(link, "network_id", "") or "")
+    )
     _audit(
         server,
         AUDIT_WORKSET_PROBE,
@@ -4493,8 +5306,14 @@ def _probe_destination(
     target_device: str,
     target_name: str,
     here: bool,
+    asked: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Fold the destination's reachability/prerequisite answer into ``block``.
+
+    ``asked`` (QA Q7, #4245): a dict shared by the calls of ONE preflight. The first
+    call stores the destination's answer (or its absence) there and a recompute of the
+    same manifest reuses it, so the destination is asked once per preflight — a
+    refused or rate-limited answer used to be asked again, and audited twice.
 
     ``here`` is the recall: THIS device is the destination, so it probes itself.
     Otherwise the peer is asked over its link. Any failure to get an answer (an older
@@ -4510,11 +5329,19 @@ def _probe_destination(
     frame = workset_probe.probe_request(
         block, session_id=session_id, team_bridge=bool(block.get("team_bridge_used"))
     )
-    if here:
+    network_id = ""
+    if asked is not None and "answer" in asked:
+        answer = asked["answer"]
+        network_id = str(asked.get("network_id") or "")
+    elif here:
         answer: dict[str, Any] | None = workset_probe.run_probe(Path(server.root), frame)
+        # THE RECALL IS ITS OWN IMPORT AUTHORITY (``workset_move.IMPORT_CAPABILITY``):
+        # the operator confirming this manifest is at the device the files land on.
+        answer["import_granted"] = True
     else:
         try:
             link = _link_for_move(server, target_device, target_name)
+            network_id = str(getattr(link, "network_id", "") or "")
             answer = LinkTransport(server, link, session_id).ask(
                 frame, timeout=workset_probe.ASK_TIMEOUT_S
             )
@@ -4530,18 +5357,59 @@ def _probe_destination(
             answer = None
         if answer is not None and answer.get("result") != "probed":
             answer = None
+    if asked is not None and "answer" not in asked:
+        asked["answer"] = dict(answer) if isinstance(answer, dict) else None
+        asked["network_id"] = network_id
+    if isinstance(answer, dict):
+        # ``apply_probe`` reads the answer; a fresh copy keeps the cached one intact.
+        answer = dict(answer)
     # The remedy names the DESTINATION (``share github --with <it>``): the peer on an
     # offload, this device on a recall. Built here, never taken from the answer (S3),
     # and by DEVICE ID, never the peer-chosen name (S10: a name is shell input).
     own = str(server.identity.device_id)
     destination = own if here else target_device
-    return workset_probe.apply_probe(block, answer, device_id=destination)
+    block = workset_probe.apply_probe(block, answer, device_id=destination)
+    probe = block.get("destination_probe")
+    if (
+        not here
+        and isinstance(probe, dict)
+        and probe.get("state") == "answered"
+        # Only a destination that CAN receive files is told it has not been allowed
+        # to; an older one's "files stay" is already its protocol version's answer.
+        and int(probe.get("working_set_version") or 0) >= _workset_min_version()
+        and probe.get("import_granted") is not True
+    ):
+        # THE DESTINATION HAS NOT ALLOWED THIS DEVICE TO SEND IT FILES (security-lead
+        # ruling, #4245): the user is told BEFORE consenting, with the one command
+        # that changes it — run ON THE DESTINATION, naming this device by id. Built
+        # here from ids this device knows, never from the answer.
+        from local_operator.network import workset_move
+
+        block["import"] = {
+            "granted": False,
+            "remedy": workset_move.import_remedy(network_id, own),
+        }
+    return block
+
+
+def _workset_min_version() -> int:
+    from local_operator.network import workset
+
+    return int(workset.WORKSET_TRANSFER_MIN_VERSION)
 
 
 def _ask_workset_preflight(
-    transport: "LinkTransport", session_id: str, owner_device: str, owner_name: str
+    transport: "LinkTransport",
+    session_id: str,
+    owner_device: str,
+    owner_name: str,
+    *,
+    record: bool = True,
 ) -> dict[str, Any]:
     """Ask a REMOTE owner for its manifest; the recall's preflight (design §10).
+
+    ``record`` keeps the answer as the rows this device's operator read (S13); it is
+    ``False`` for ``_recall``'s compatibility probe, whose answer nobody reads.
 
     An owner older than the phase answers ``unknown move phase`` as a bare error
     frame (``wire.refusal_frame`` drops the code), so that sentence is the only
@@ -4553,7 +5421,13 @@ def _ask_workset_preflight(
 
     try:
         answer = transport.ask(
-            {"op": "net_session_move", "phase": "workset_preflight", "session_id": session_id}
+            {
+                "op": "net_session_move",
+                "phase": "workset_preflight",
+                "session_id": session_id,
+                # This device's protocol, so the owner can say whether files travel.
+                "working_set": {"version": workset.WORKSET_TRANSFER_VERSION},
+            }
         )
     except Moved as refusal:
         if "unknown move phase" in str(refusal.message or ""):
@@ -4585,7 +5459,45 @@ def _ask_workset_preflight(
     # blocks untouched, so ``apply_probe``'s own strip is not enough on its own.
     from local_operator.network.workset_probe import scrub_peer_block
 
-    return scrub_peer_block(copy.deepcopy(raw)) if isinstance(raw, dict) else {}
+    block = scrub_peer_block(copy.deepcopy(raw)) if isinstance(raw, dict) else {}
+    # S13 (#4245 security round 3): what the operator here is about to read is the
+    # only evidence of what a recall may write into this home; keep it by digest.
+    if record:
+        _record_recall_scope(transport, session_id, block)
+    return block
+
+
+def _record_recall_scope(
+    transport: "LinkTransport", session_id: str, block: Mapping[str, Any] | None
+) -> None:
+    """Keep an owner's block as the rows THIS device's operator read (S13).
+
+    Called only where the block is the one rendered here: the ``--dry-run``
+    preflight, and the owner's ``working_set_unconfirmed``/``working_set_changed``
+    refusal a recall without (or with a stale) confirmation gets — which is what the
+    operator copies the digest from on the no-dry-run path. Never from ``_recall``'s
+    compatibility probe (#4245 round 4, M1): its answer is not shown to anyone, so
+    recording it let the owner speak for the operator on the confirmed run itself.
+    ``record_confirmable`` also recomputes the digest from the rows, so even a
+    recorded block cannot widen what a digest names.
+    """
+    from local_operator.network import workset_move
+
+    if not isinstance(block, Mapping):
+        return
+    try:
+        workset_move.record_confirmable(
+            Path(transport.server.root),
+            session_id,
+            block,
+            self_device=str(transport.server.identity.device_id),
+        )
+    except AttributeError:
+        # A transport without a relay behind it (a unit double) has no home to keep it.
+        pass
+    except (OSError, ValueError, workset_move.WorksetTransferRefused):
+        # Fail closed later, not here: without the record the recall carries no files.
+        logger.warning("mobility: could not record %s's preflight", session_id, exc_info=True)
 
 
 def _workset_preflight_local(server: "RelayServer", session_id: str, *, to: str) -> dict[str, Any]:
@@ -4617,12 +5529,22 @@ def _workset_preflight_local(server: "RelayServer", session_id: str, *, to: str)
                 f"{session_id} does not live on this device, so it cannot be moved FROM here",
             )
         target_device, target_name = _resolve_typed_peer(server, to)
-        block = _workset_block(server, session_id, to_device=target_device, to_name=target_name)
+        # CARRY FIRST, THEN ASK: the destination's probe answer (below) states the
+        # working-set protocol it speaks; one that cannot receive files gets the
+        # manifest recomputed as "they stay here", so the dialog never promises a
+        # transfer an older destination will not take. Should the destination change
+        # between this preflight and the prepare, the gate's narrowing rule still
+        # moves the session WITHOUT the files and the receipt says so — never the
+        # reverse.
+        block = _workset_block(
+            server, session_id, to_device=target_device, to_name=target_name, carries=True
+        )
         _note_team_bridge_use(server, session_id, block)
     # DESTINATION REACHABILITY, BEFORE THE CONFIRMATION (live Mac -> node2 move,
     # 2026-11-18): the destination answers for its own credentials and toolchains;
     # the flags ride the block the user confirms. Not a digest input (see
     # ``workset_probe``), so a probe that flaps never refuses a confirmed move.
+    asked: dict[str, Any] = {}
     block = _probe_destination(
         server,
         block,
@@ -4630,7 +5552,33 @@ def _workset_preflight_local(server: "RelayServer", session_id: str, *, to: str)
         target_device=target_device,
         target_name=target_name,
         here=to == "local",
+        asked=asked,
     )
+    if to != "local" and block.get("carries_files"):
+        from local_operator.network import workset as _ws_mod
+
+        probe = block.get("destination_probe")
+        spoken = (
+            int((probe or {}).get("working_set_version") or 0) if isinstance(probe, dict) else 0
+        )
+        # No ``workset_import`` grant for this device on the destination: the files
+        # cannot be imported there, so the manifest the user confirms says they stay
+        # (the session-only move stays available, security-lead ruling #4245).
+        granted = isinstance(probe, dict) and probe.get("import_granted") is True
+        if spoken < _ws_mod.WORKSET_TRANSFER_MIN_VERSION or not granted:
+            block = _workset_block(
+                server, session_id, to_device=target_device, to_name=target_name, carries=False
+            )
+            _note_team_bridge_use(server, session_id, block)
+            block = _probe_destination(
+                server,
+                block,
+                session_id,
+                target_device=target_device,
+                target_name=target_name,
+                here=False,
+                asked=asked,
+            )
     # ``unknown`` and ``unsupported`` need a decision too: only --without-working-set
     # proceeds past either, so the surface must show them rather than "nothing here".
     required = bool(block.get("worktrees")) or block.get("state") in ("unsupported", "unknown")
@@ -4877,6 +5825,7 @@ def _source_prepare(
     and, at the promote, into the ``desktop.json`` a session with no marker of its
     own could never otherwise have.
     """
+    from local_operator.network import move_team
     from local_operator.network import sync as sync_mod
     from local_operator.session.placement import (
         HANDOFF_PHASE_PREPARED,
@@ -4894,6 +5843,26 @@ def _source_prepare(
             "message": f"this device does not hold {session_id} any more",
             "session_id": session_id,
         }
+
+    def team_offer() -> dict[str, Any] | None:
+        return move_team.source_offer(
+            server.root,
+            Path(server.root) / "sessions" / session_id,
+            supported=frame.get(move_team.KEY) == move_team.CAPABILITY,
+        )
+
+    def team_refusal(error: move_team.TeamIdentityRefused) -> dict[str, Any]:
+        return {
+            "result": "refused",
+            "code": move_team.CODE,
+            "message": str(error),
+            "session_id": session_id,
+        }
+
+    try:
+        expected_team = team_offer()
+    except move_team.TeamIdentityRefused as error:
+        return team_refusal(error)
     # THE ROLE-DEFINITION GATE (LOH-9 S2). The copy set excludes ``roles/`` for
     # v1, so this is the one place that can stop a deleting move from losing
     # definitions no other device has. It runs for BOTH modes (a ``--keep`` copy
@@ -4997,6 +5966,28 @@ def _source_prepare(
     )
     # An ABSENT key is an older destination, not an unconfirmed move (review R3).
     consent_present = isinstance(frame.get("working_set"), dict)
+    # Does THIS destination receive files? Its own stated protocol, read before the
+    # consent frame above re-stamped it (``_peer_workset_version``).
+    from local_operator.network import workset as _workset_mod
+
+    # ...and whether it ACCEPTS them from this device: a destination without a
+    # ``workset_import`` grant for us says ``import: false`` on its prepare, and the
+    # files then stay here (the narrowing rule in ``_workset_gate``). The destination
+    # enforces this itself (``workset_move.destination_transfer``); reading it here
+    # only keeps an honest owner from offering what will be refused.
+    raw_frame_ws = frame.get("working_set")
+    raw_ws: dict[str, Any] = raw_frame_ws if isinstance(raw_frame_ws, dict) else {}
+    workset_transfer = (
+        _peer_workset_version(frame.get("working_set")) >= _workset_mod.WORKSET_TRANSFER_MIN_VERSION
+        and raw_ws.get("import") is not False
+    )
+    # QA Q3: when the files stay, the receipt says WHY in this build's terms.
+    if _peer_workset_version(frame.get("working_set")) < _workset_mod.WORKSET_TRANSFER_MIN_VERSION:
+        workset_stays_reason = "unsupported_by_peer"
+    elif raw_ws.get("import") is False:
+        workset_stays_reason = "import_not_granted"
+    else:
+        workset_stays_reason = "kept_as_confirmed"
     workset_arrival: dict[str, Any] | None = None
     if not keep:
         refused_ws, workset_arrival = _workset_gate(
@@ -5005,6 +5996,8 @@ def _source_prepare(
             to_device=link.device_id,
             consent=workset_consent,
             consent_present=consent_present,
+            transfer=workset_transfer,
+            stays_reason=workset_stays_reason,
         )
         if refused_ws is not None:
             return refused_ws
@@ -5046,6 +6039,7 @@ def _source_prepare(
             "lease_epoch": new_lease_epoch(),
             "mode": "keep",
             "manifest": manifest,
+            move_team.KEY: expected_team,
             # The destination states what stayed behind, in the receipt it builds
             # (see ``MoveCarryBlock.session_roles``); 0 means none, which is every
             # ordinary move.
@@ -5315,16 +6309,74 @@ def _source_prepare(
     # file) is refused before the journal is written — nothing journaled, nothing
     # deleted, the same honest "ask again" as the busy refusal above. Run even when P1
     # found nothing: a worktree the session entered during the retire's wait counts.
-    refused_ws, workset_arrival = _workset_gate(
+    refused_ws, workset_arrival, workset_manifest = _workset_gate_full(
         server,
         session_id,
         to_device=link.device_id,
         consent=workset_consent,
         consent_present=consent_present,
+        transfer=workset_transfer,
+        stays_reason=workset_stays_reason,
     )
     if refused_ws is not None:
         return refused_ws
+    # The attachment can change before the runtime is retired. Re-read it
+    # with the writer stopped, before committing to a copy plan.
+    try:
+        expected_team = team_offer()
+    except move_team.TeamIdentityRefused as error:
+        return team_refusal(error)
     lease_epoch = new_lease_epoch()
+    if workset_arrival is not None:
+        # THE CONSENT ROW, BEFORE THE TRANSFER STARTS (security ruling, offload
+        # --yes fix): the surface that consented, the digest the gate just matched
+        # and the carry decision it took, bound to this lease epoch. Never raises.
+        _audit(
+            server,
+            AUDIT_WORKSET_CONSENT,
+            session_id,
+            link.device_id,
+            # "unattributed", never "operator": a missing surface (an older hop, a
+            # caller that did not say) proves nothing about who consented.
+            surface=str(workset_consent.get("surface") or "") or "unattributed",
+            consent=str(workset_arrival.get("consent") or ""),
+            digest=str(workset_consent.get("confirm") or ""),
+            carry_decision="carry" if workset_manifest is not None else "stay",
+            lease_epoch=lease_epoch,
+        )
+    # P4 — SNAPSHOT THE CONFIRMED WORKTREES (design §4, PR B). After the retire and the
+    # P3 re-check, before the journal: private refs + new objects only, never HEAD, the
+    # index or a working file. The handoff entry binds the confirmed scope, this epoch,
+    # the destination and the immutable snapshot ids (``workset.transfer_binding``);
+    # every later ``workset_plan``/``workset_fetch`` is authorised against it.
+    workset_bound: dict[str, Any] | None = None
+    workset_offer: dict[str, Any] | None = None
+    if workset_manifest is not None:
+        from local_operator.network import workset_move
+
+        try:
+            workset_bound, workset_offer = workset_move.source_prepare(
+                server,
+                session_id,
+                workset_manifest,
+                lease_epoch=lease_epoch,
+                to_device=link.device_id,
+                cwd=_source_session_cwd(server, session_id),
+            )
+        except Exception as exc:  # noqa: BLE001 — refused before anything is journaled
+            logger.warning(
+                "mobility: could not snapshot %s's working set", session_id, exc_info=True
+            )
+            workset_move.discard_outgoing(server.root, session_id)
+            return {
+                "result": "refused",
+                "code": "working_set_transfer_failed",
+                "message": (
+                    f"this device could not snapshot the working files ({type(exc).__name__}), "
+                    "so nothing was moved and this device still holds the conversation"
+                ),
+                "session_id": session_id,
+            }
     manifest = sync_mod.build_manifest(
         server.root,
         session_id,
@@ -5367,6 +6419,9 @@ def _source_prepare(
             # would roll back a move that is still running.
             "instance_id": str(server.instance_id),
             "at": time.time(),
+            # THE WORKING-SET BINDING (PR B), present only when files travel: the
+            # ``workset_*`` phases and the commit trust the journal this digest names.
+            **({"working_set": workset_bound} if workset_bound else {}),
         },
     )
     progress_for(server).note(session_id, "prepared")
@@ -5381,6 +6436,7 @@ def _source_prepare(
         "session_roles_stash": roles_stash,
         "session_id": session_id,
     }
+    answer[move_team.KEY] = expected_team
     if source_cwd:
         answer["cwd"] = source_cwd
     if workset_arrival is not None:
@@ -5394,6 +6450,10 @@ def _source_prepare(
         # ADDITIVE and absent when false: an older destination ignores it and keeps
         # today's cold arrival.
         answer["arrival_active"] = True
+    if workset_offer is not None:
+        # What the destination needs for W1–W5 (repos, snapshot ids, tips). Sent only to
+        # a destination that said it speaks the transfer protocol.
+        answer["workset_transfer"] = workset_offer
     # THE SESSION'S LINKED PROJECTS TRAVEL WITH IT (2026-11-13: a session moved to
     # lop-remote-node-2 found "no project named secret-guardrails-relax" there — the
     # project store is per-device). Additive: an older destination ignores the key.
@@ -5583,6 +6643,17 @@ def _source_commit(
             "the copy the destination holds does not match the bytes this device "
             "served, so nothing was moved and this device still holds the conversation"
         )
+    elif not _workset_ready_ok(server, session_id, entry, frame):
+        # THE WORKING SET'S OWN DIGEST (PR B): the canonical path -> artifact mapping
+        # the destination verified must equal the one this device journaled for THIS
+        # epoch, exactly as ``content_digest`` is compared for the session's bytes.
+        refusal_code = "digest_mismatch"
+        refusal_cause = "workset_content"
+        refusal_message = (
+            "the working files the destination holds do not match what this device "
+            "staged for this move, so nothing was moved and this device still holds "
+            "the conversation and every working file"
+        )
     else:
         # B-M1, AND IT IS THE POINT OF THE WHOLE COMMIT: ``prepare`` checked the
         # lease, and a process can take it in between — every way the product opens
@@ -5721,12 +6792,40 @@ def _source_commit(
         network_id=link.network_id,
     )
     _note_committed(server, session_id, to_device)
+    if isinstance(entry.get("working_set"), dict):
+        # MARK, NEVER DELETE (design §8.6): the departure journal + ``lop-moved.json``
+        # per transferred worktree. Best effort inside; a recall trusts only this
+        # device's journal, never the marker alone.
+        from local_operator.network import workset_move
+
+        workset_move.mark_departed(server, session_id, to_device)
+        progress_for(server).note_workset_sent(session_id, to_device=to_device)
     return {
         "result": "committed",
         "phase": "committed",
         "lease_epoch": str(entry.get("lease_epoch") or ""),
         "session_id": session_id,
     }
+
+
+def _workset_ready_ok(
+    server: "RelayServer", session_id: str, entry: Mapping[str, Any], frame: Mapping[str, Any]
+) -> bool:
+    """Does ``ready``'s ``workset_digest`` match this move's journal? (see the caller)
+
+    A move whose entry bound no working set matches only an ABSENT digest, so a
+    destination cannot smuggle a claim onto a move that sent nothing; an unreadable
+    journal is a mismatch (fail closed: the source keeps everything).
+    """
+    from local_operator.network import workset_move
+
+    try:
+        return workset_move.ready_digest_matches(
+            server.root, session_id, entry, str(frame.get("workset_digest") or "")
+        )
+    except Exception:  # noqa: BLE001 — cannot prove it, so it does not commit
+        logger.warning("mobility: could not check %s's working-set digest", session_id)
+        return False
 
 
 def _source_rollback(
@@ -5797,6 +6896,10 @@ def _source_rollback(
         cause=str(frame.get("code") or "destination_rolled_back"),
     )
     logger.info("mobility: %s released by %s's rollback", session_id, device_id)
+    # The move's own outgoing artifacts go with it (the snapshot refs stay; harmless).
+    from local_operator.network import workset_move
+
+    workset_move.discard_outgoing(server.root, session_id)
     return {"result": "cleared", "session_id": session_id}
 
 
@@ -5867,9 +6970,27 @@ def _source_done(server: "RelayServer", link: "PeerLink", frame: dict[str, Any])
     carry_block = frame.get("carry")
     if isinstance(carry_block, dict) and carry_block:
         progress_for(server).note_carry(session_id, carry_block)
+    ws_outcome = frame.get("working_set")
+    if isinstance(ws_outcome, dict):
+        # Kept raw here and reduced to closed row states against THIS device's own
+        # rows at the receipt (``workset_move.source_receipt``), never displayed as sent.
+        progress_for(server).note_workset(
+            session_id, copy.deepcopy(ws_outcome), from_device=link.device_id
+        )
     progress_for(server).note(session_id, "done")
-    progress_for(server).signal(session_id, "done")
+    progress_for(server).signal_done(session_id, _attempt_token(frame.get("attempt")))
     _audit(server, AUDIT_DONE, session_id, link.device_id)
+    # The served artifacts are no longer needed once the destination says done AND no
+    # handoff of this id is in flight here (a stale ``done`` must not strand a live
+    # transfer). The departure journal and the snapshot refs are kept (design §8.6).
+    from local_operator.network import workset_move
+    from local_operator.session.placement import handoff_in_flight
+
+    try:
+        if not handoff_in_flight(server.root, session_id):
+            workset_move.discard_outgoing(server.root, session_id)
+    except Exception:  # noqa: BLE001 — housekeeping; sweep_staging ages it out
+        logger.debug("mobility: could not discard %s's served artifacts", session_id)
     return {"result": "done", "session_id": session_id}
 
 
@@ -5933,6 +7054,11 @@ def _destination_invite(
     # LOH-9 S2: the inviter's explicit opt-out from the source's role-definition
     # gate travels to the prepare this destination sends; absent reads False.
     drop_session_roles = bool(frame.get("drop_session_roles") or False)
+    # THE INVITE'S ATTEMPT TOKEN, echoed on the refusal this device may send back
+    # (R4-1): the owner can then tell THIS move's refusal from an earlier attempt's
+    # sentence about the same session. Absent from an older source — no token
+    # travels, and the owner scopes no further than it did before the token existed.
+    invite_attempt = _attempt_token(frame.get("attempt"))
     # The inviter's working-set consent, forwarded verbatim into the prepare: the
     # gate that reads it runs on the OWNER, which is the device that invited us.
     raw_consent = frame.get("working_set")
@@ -5985,6 +7111,7 @@ def _destination_invite(
                 resume_queued=resume_queued,
                 drop_session_roles=drop_session_roles,
                 working_set=invite_consent,
+                invite_attempt=invite_attempt,
             )
         except Exception:  # noqa: BLE001 — the inviter polls durable state, not this
             logger.debug("mobility: invited pull of %s failed", session_id, exc_info=True)
@@ -6035,6 +7162,9 @@ def _destination_invite(
                         "session_id": session_id,
                         "code": str(refusal.get("code") or "refused"),
                         "message": str(refusal.get("message") or "this device refused the move"),
+                        # THE ATTEMPT IT ANSWERS, so the owner's wait ends only if
+                        # that is still the attempt waiting (R4-1).
+                        **({"attempt": invite_attempt} if invite_attempt is not None else {}),
                     },
                     # A NOTIFICATION, NOT AN OP WITH A BUDGET: the owner answers from
                     # memory in microseconds, and the move op's own slow-op deadline
@@ -6400,6 +7530,7 @@ def adopt_staged_if_mine(
                 {"phase": "committed", "at": time.time()},
             ],
             "recovered": True,
+            "carry": {"skill_selection": report["skill_selection"]},
         },
     )
 
@@ -6701,7 +7832,9 @@ def _reconcile_destination(
         # (``sync.EXCLUDED_ENTRIES`` says so) and this is the only moment anything
         # still knows it is ours, so it goes here rather than lingering in a
         # conversation the user will open.
-        (Path(root) / "sessions" / session_id / "ready.json").unlink(missing_ok=True)
+        target = Path(root) / "sessions" / session_id
+        (target / _SKILL_PIN_ORIGINAL).unlink(missing_ok=True)
+        (target / "ready.json").unlink(missing_ok=True)
         clear_handoff_entry(root, session_id)
         return {"session_id": session_id, "action": "rolled_back", "phase": "prepared"}
     if server is None:
@@ -6756,7 +7889,13 @@ def _reconcile_destination(
             "phase": "handing_off",
             "detail": (refusal or {}).get("message", ""),
         }
-    return {"session_id": session_id, "action": "promoted", "phase": "committed"}
+    selection = (result.get("carry") or {}).get("skill_selection")
+    return {
+        "session_id": session_id,
+        "action": "promoted",
+        "phase": "committed",
+        "skill_selection": selection,
+    }
 
 
 def sweep_staging(root: Path, *, max_age_s: float = STAGING_MAX_AGE_S) -> list[str]:
@@ -6781,6 +7920,14 @@ def sweep_staging(root: Path, *, max_age_s: float = STAGING_MAX_AGE_S) -> list[s
             continue
         if (child / "ready.json").is_file():
             continue
+        # Review R5: ``<sid>.workset/`` (the verified working-set artifacts and their
+        # ``pending.json``) is kept exactly as long as its ``<sid>/`` is: a session
+        # copy kept for adoption must not be promoted without its working files.
+        if (
+            child.name.endswith(".workset")
+            and (root_staging / child.name.removesuffix(".workset") / "ready.json").is_file()
+        ):
+            continue
         try:
             if child.stat().st_mtime >= cutoff:
                 continue
@@ -6789,6 +7936,14 @@ def sweep_staging(root: Path, *, max_age_s: float = STAGING_MAX_AGE_S) -> list[s
             logger.debug("mobility: could not sweep %s", child, exc_info=True)
             continue
         swept.append(child.name)
+    # The owner's served working-set artifacts (``workset-out/<sid>/``) by the same age,
+    # skipping any id a handoff is still in flight for. ``<sid>.workset/`` incoming
+    # staging is a child of ``staging/`` and is already covered by the loop above.
+    from local_operator.network import workset_move
+
+    swept.extend(
+        f"workset-out/{name}" for name in workset_move.sweep_outgoing(root, max_age_s=max_age_s)
+    )
     return swept
 
 
@@ -6842,6 +7997,17 @@ def make_handler(
         if phase == "workset_probe":
             # The DESTINATION's half of the preflight; read-only for the same reason.
             return _destination_workset_probe(server, link, frame)
+        if phase in ("workset_plan", "workset_fetch"):
+            # THE WORKING-SET TRANSFER (PR B), before the reconcile: both are reads of
+            # a move THIS relay is serving right now (its own ``prepared`` entry, which
+            # the reconcile skips anyway), and ``workset_fetch`` arrives once per 512 KiB
+            # chunk — a journal recovery pass per chunk would be pure cost. Each is
+            # authorised against the current move's journal inside ``workset_move``.
+            from local_operator.network import workset_move
+
+            if phase == "workset_plan":
+                return workset_move.serve_plan(server, link, frame)
+            return workset_move.serve_fetch(server, link, frame)
         if phase == "cancel_queue":
             # THE QUEUE'S CANCEL, and it runs before the reconcile for the same
             # reason ``refused`` does: it is a durable-RECORD op and must be able
@@ -7087,7 +8253,9 @@ def _recall(
         # owner that does not know the phase is refused ``working_set_unsupported``
         # here, and only the explicit ``--without-working-set`` proceeds against it.
         try:
-            _ask_workset_preflight(transport, session_id, owner_device, owner_name)
+            # ``record=False`` (#4245 round 4, M1): this answer is a version probe
+            # nobody reads, so it must not become "what the operator confirmed".
+            _ask_workset_preflight(transport, session_id, owner_device, owner_name, record=False)
         except Moved as refusal:
             if refusal.code == "working_set_unsupported":
                 return _move_refusal(
@@ -7317,7 +8485,11 @@ def _offload(
     except Moved as refusal:
         return _move_refusal(session_id, "unreachable", refusal.message)
     progress = progress_for(server)
-    progress.forget(session_id)
+    # ONE TOKEN PER ATTEMPT (R4-1): the refusal that ends this wait must be the one
+    # THIS invite produced. The token travels with the invite and comes back on the
+    # refused frame, so a sentence remembered from an earlier try answers nothing
+    # here (``_Progress.begin_attempt``).
+    attempt = progress.begin_attempt(session_id)
     # THE PRE-CHECK SITS BELOW THE BOOKKEEPING, not above it (Aida round 2, finding 3):
     # every other exit from this function has already cleared the session's in-memory
     # phases and refusal, and an early return that skipped that would be the one path
@@ -7327,17 +8499,31 @@ def _offload(
     )
     if blocked is not None:
         return blocked
-    # THE DESTINATION GETS THIS DEVICE'S DEFINITIONS BEFORE IT PULLS, so the moved
-    # session restores against the CURRENT team/agent brief and the operator's custom
-    # instructions rather than whatever mirror the cadence last left there (a team
-    # edited a minute ago, or a node paired since the last tick). It runs before the
-    # invite, and therefore before any commit. NON-FATAL by design: the move's own
-    # contract is the transcript, and refusing a move because a brief could not be
-    # refreshed would strand the session on a device the operator is moving it off.
-    # The failure is not silent — it names the copy that may be stale on the receipt.
-    definitions_notice = _push_move_definitions(
-        server, session_id, target_device, target_name or target_device
-    )
+    # Read the authenticated hello/challenge advert on the very link that will
+    # carry the invite, not pairing or member records: reconnecting (including
+    # after a downgrade) gets a new handshake, so no old yes carries forward.
+    # net_definitions state is admin-gated; reading it here would impose admin
+    # on a move-authorized peer. Neither authorization check is changed.
+    # Silence is not consent: no advert on this link fails closed. Admission
+    # proves "cannot participate" without the advert; the wait proves "not
+    # credited" without the matching echo. Neither stands in for the other.
+    from local_operator.network.wire import SESSION_MOVE_ATTEMPT_V1
+
+    if SESSION_MOVE_ATTEMPT_V1 not in link.capabilities:
+        return _move_refusal(
+            session_id,
+            "peer_cannot_confirm_attempts",
+            f"{target_name or target_device} does not advertise move attempt token support. "
+            "Upgrade that peer to a version that advertises move attempt token support, "
+            "or move the session to a device that advertises support.",
+        )
+    # NOTHING IS APPLIED ON THE DESTINATION BEFORE THIS INVITE (review round 4,
+    # R4-2). The invite is not authority to install anything there — not roles or
+    # teams, and not the standing-instructions singleton either: "the empty
+    # selectors only install instructions today" is an argument about the current
+    # arguments, not about the mechanism, and ``definitions.apply_bundle`` is that
+    # mechanism. Independent reconciliation owns those writes, and arrival checks
+    # the destination's RECORDED authority before the copy is admitted.
     transport = LinkTransport(server, link, session_id)
     # THE CARRY IS READ FROM THIS DEVICE'S OWN STAMP OR ITS SAVED MODE, and it has
     # to be: the source holds the session, so the source is the only device that can
@@ -7391,6 +8577,12 @@ def _offload(
                 "phase": "invite",
                 "session_id": session_id,
                 "keep": keep,
+                # THE ATTEMPT THIS INVITE BELONGS TO (R4-1), echoed back on any
+                # refusal this move produces: without it the owner can only guess
+                # which attempt a sentence answers, and guessing wrong ends a fresh
+                # attempt with an old refusal. The live advert was required at
+                # admission; only the matching echo can confirm this attempt.
+                "attempt": attempt,
                 # THE OWNER'S WAIT TRAVELS WITH THE INVITE: the re-probe happens
                 # where the busy answer is produced (the destination's loop), so
                 # a ``--wait`` that stops at this device is a promise nobody keeps.
@@ -7429,7 +8621,9 @@ def _offload(
         return _move_refusal(session_id, refusal.code or "unreachable", refusal.message)
     new_id = str(accepted.get("new_session_id") or "")
     budget = move_bound_s(wait_s, keep=keep)
-    outcome, refusal = _await_own_progress(server, session_id, budget=budget, invited=target_device)
+    outcome, refusal = _await_own_progress(
+        server, session_id, budget=budget, invited=target_device, attempt=attempt
+    )
     if outcome == "queued":
         # THIS DEVICE (the source) QUEUED IT (design note §5.4): the pull ran, the
         # prepare answered "queued", and the durable intent now lives here. Read
@@ -7483,17 +8677,37 @@ def _offload(
         # arrived on the ``done`` frame — wakes carried plus the supervisor's verified
         # state, including the LOUD fallback when it is not running — and this side adds
         # the monitor half from its own count (``monitors_here``, read before the
-        # commit). Either half may be absent (an older peer sends none; no monitors),
-        # and the key is absent when both are, so an unchanged move parses unchanged.
+        # commit). Older peers may send none; the source names that fallback.
+        from local_operator.skills.manifest import (
+            skill_transfer_receipt,
+            skill_transfer_status,
+        )
+
         carry_block = progress.carry(session_id) or {}
-        if definitions_notice:
-            carry_block["definitions_notice"] = definitions_notice
+        # An older destination completes without this additive field. Move
+        # completion alone confirms neither a pin nor a local routing decision.
+        reported = skill_transfer_status(carry_block.get("skill_selection"))
+        carry_block["skill_selection"] = skill_transfer_receipt(reported or "unconfirmed")
         if monitors_here > 0:
             carry_block.setdefault("monitors", monitors_here)
             carry_block["monitors_notice"] = carry.monitors_notice(monitors_here)
         if carry_block:
             result_doc["carry"] = carry_block
         if offload_workset is not None:
+            ws_answer = progress.workset(session_id, from_device=target_device)
+            if ws_answer is not None or progress.workset_sent(session_id, to_device=target_device):
+                # THE FILES WERE SENT (the prepare bound them and this device
+                # committed): the receipt reports the DESTINATION's answer, or
+                # "outcome unknown — check there", never this device's pre-invite
+                # block, which read as "stayed" (#4245). Whether files travel is
+                # decided at the prepare, after this block was computed.
+                from local_operator.network import workset_move
+
+                offload_workset = workset_move.source_receipt(
+                    offload_workset,
+                    ws_answer,
+                    sent_digest=str(offload_consent.get("confirm") or ""),
+                )
             result_doc["working_set"] = offload_workset
         # WHAT THIS DEVICE ASKED THE DESTINATION TO DO ON ARRIVAL (UI #1978 QA Q-1).
         # The engage is the destination's post-``done`` work and its outcome is never
@@ -7586,10 +8800,13 @@ def _offload(
             changed=bool(reached and reached != "prepared"),
             working_set=refused_workset,
         )
+    deadline_code = (
+        "move_attempt_unconfirmed" if outcome == "move_attempt_unconfirmed" else "deadline_exceeded"
+    )
     if keep:
         return _move_refusal(
             session_id,
-            "deadline_exceeded",
+            deadline_code,
             f"{target_name or target_device} is still copying {session_id}"
             + (f" as {new_id}" if new_id else "")
             + ". Nothing on this device changed, and asking again would make another copy.",
@@ -7598,7 +8815,7 @@ def _offload(
         )
     return _move_refusal(
         session_id,
-        "deadline_exceeded",
+        deadline_code,
         f"{target_name or target_device} did not finish taking {session_id} in time. "
         + (
             "This device has already committed the handoff, so ask again rather than "
@@ -7611,80 +8828,13 @@ def _offload(
     )
 
 
-def _push_move_definitions(
-    server: "RelayServer", session_id: str, target_device: str, target_label: str
-) -> str:
-    """Reconcile the moving session's team/agent (and the operator's instructions)
-    onto the destination; return the receipt's notice, or ``""`` when it landed.
-
-    The names come from the session's own ``attachment.json`` (what ``/team`` and
-    ``/agent`` put on it); ``definitions.push_to_peer`` expands a team to its roster
-    and always carries the operator-instructions singleton, so a session with no
-    attachment still gets the operator's standing rules. Never raises: see the call
-    site for why this cannot fail a move.
-    """
-    from local_operator.network import definitions
-    from local_operator.resume import read_session_attachment
-
-    team = agent = ""
-    try:
-        attachment = read_session_attachment(Path(server.root) / "sessions" / session_id)
-    except Exception:  # noqa: BLE001 — an unreadable sidecar still moves
-        attachment = None
-    if attachment is not None:
-        team, agent = attachment.team, attachment.agent
-    names = {"agents": [agent] if agent else [], "teams": [team] if team else []}
-    try:
-        pushed = definitions.push_to_peer(server, target_device, names=names)
-    except Exception as exc:  # noqa: BLE001 — non-fatal, see the call site
-        logger.warning(
-            "mobility: definitions push before moving %s failed", session_id, exc_info=True
-        )
-        pushed = {"ok": False, "message": str(exc)}
-    report = pushed.get(definitions.OPERATOR_INSTRUCTIONS_KIND)
-    report = report if isinstance(report, dict) else {}
-    outcome = str(report.get("outcome") or "")
-    # A KEPT-OWN-COPY IS ITS OWN SENTENCE, with its remedy (R1-2): the peer chose to
-    # keep its instructions, which is not "could not be refreshed". Informational —
-    # the move still completes.
-    kept_own = str(report.get("notice") or "") if outcome == "conflict" else ""
-    # THE INSTRUCTIONS ARE NAMED ONLY WHEN THEY ARE WHAT FAILED (R1-4). ``ok`` is
-    # False for an agent/team conflict or a transport failure; the instructions
-    # outcome never sets it, so naming them on every failure blamed them for a
-    # team conflict. No report at all (the push never reached the peer) leaves
-    # them unknown, so they stay named then.
-    instructions_stale = not kept_own and outcome not in definitions.INSTRUCTIONS_SETTLED_OUTCOMES
-    parts: list[str] = []
-    if not pushed.get("ok") or instructions_stale:
-        named = [
-            part
-            for part in (f"team {team!r}" if team else "", f"agent {agent!r}" if agent else "")
-            if part
-        ]
-        if instructions_stale:
-            named.append("the custom instructions")
-        if not pushed.get("ok"):
-            reason = str(pushed.get("message") or pushed.get("code") or "no answer")
-        else:
-            reason = str(report.get("reason") or outcome or "no answer")
-        if named:
-            subject = " and ".join(named)
-            parts.append(
-                f"{subject} on {target_label} may be an older copy — "
-                f"{'it' if len(named) == 1 else 'they'} could not be refreshed before the "
-                f"move ({reason})"
-            )
-    if kept_own:
-        parts.append(kept_own)
-    if not parts:
-        return ""
-    notice = "; ".join(parts)
-    logger.warning("mobility: after moving %s to %s: %s", session_id, target_label, notice)
-    return notice
-
-
 def _await_own_progress(
-    server: "RelayServer", session_id: str, *, budget: float, invited: str = ""
+    server: "RelayServer",
+    session_id: str,
+    *,
+    budget: float,
+    invited: str = "",
+    attempt: int | None = None,
 ) -> tuple[str, tuple[str, str] | None]:
     """Wait for this device's own side of an invited move to reach ``done``.
 
@@ -7726,7 +8876,8 @@ def _await_own_progress(
     ``invited`` names the device this move was invited to, so a refusal can only end
     the wait it belongs to. A refusal is consulted ONLY while nothing has committed
     here, because a handoff that committed has an answer a late refusal must not
-    overwrite.
+    overwrite. Before commit, an expired tokenized wait reports its own named
+    refusal, not a purported answer from the invited device.
     """
     deadline = time.monotonic() + max(0.0, budget)
     progress = progress_for(server)
@@ -7740,18 +8891,23 @@ def _await_own_progress(
             # ``_source_prepare`` in this same process before the pull's answer
             # was written, so there is no race to lose.
             return "queued", None
-        if progress.wait_for(session_id, "done", 0.05 if committed_at else 0.2):
+        if progress.wait_done(session_id, attempt, 0.05 if committed_at else 0.2):
             return "done", None
         now = time.monotonic()
         if committed_at is None:
             if _tombstone(server.root, session_id):
                 committed_at = now
             else:
-                refusal = progress.refusal(session_id, from_device=invited)
+                # SCOPED TO THIS ATTEMPT (R4-1): the caller's token, so a refusal
+                # that answered an earlier try cannot end this wait.
+                refusal = progress.refusal(session_id, from_device=invited, attempt=attempt)
                 if refusal is not None:
                     return "none", refusal
                 if now >= deadline:
-                    return "none", None
+                    # The deadline is local evidence, not a refusal from the peer:
+                    # neither an unattributed nor a different attempt's outcome
+                    # can confirm this wait or decide its refusal code.
+                    return ("move_attempt_unconfirmed" if attempt is not None else "none"), None
                 continue
         # Committed, now or earlier: hold the confirmation window, then answer.
         if now >= min(deadline, committed_at + OFFLOAD_CONFIRM_WAIT_S):
@@ -7958,6 +9114,7 @@ def request_move(
     confirm_working_set: str = "",
     without_working_set: bool = False,
     dry_run: bool = False,
+    consent_surface: str = "",
 ) -> SessionMoveResult | SessionMoveRefusal | MoveDryRun:
     """Move (or with ``keep``, copy) ``session_id`` to the device named by ``to``.
 
@@ -8109,7 +9266,12 @@ def request_move(
         drop_session_roles=bool(drop_session_roles),
         # THE USER'S CONSENT, in the one wire spelling every hop forwards.
         working_set=_consent_frame(
-            {"confirm": confirm_working_set, "without": bool(without_working_set)}
+            {
+                "confirm": confirm_working_set,
+                "without": bool(without_working_set),
+                # Attribution for the owner's consent audit row (CONSENT_SURFACES).
+                "surface": consent_surface,
+            }
         ),
         dry_run=bool(dry_run),
     )
@@ -8378,6 +9540,14 @@ def recover_on_start(server: "RelayServer") -> list[dict[str, Any]]:
     except Exception:  # noqa: BLE001 — housekeeping is never worth a dead relay
         logger.debug("mobility: recovery at relay start failed", exc_info=True)
         return []
+    # A working set that arrived but did not finish restoring (``pending_restore``)
+    # is retried here — idempotent per worktree (design §4 phase 4).
+    try:
+        from local_operator.network import workset_move
+
+        workset_move.resume_pending(server)
+    except Exception:  # noqa: BLE001 — same contract as the recovery above
+        logger.debug("mobility: working-set restore retry failed", exc_info=True)
     if swept or any(str(row.get("action")) not in ("in_flight",) for row in report):
         logger.info("mobility: recovery at relay start: swept=%s %s", swept, report)
     return report

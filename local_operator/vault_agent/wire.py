@@ -14,7 +14,9 @@ same fact and no field can bleed into its neighbour:
 
 * ``s(text)``  = ``0x01 ‖ u32be(len) ‖ utf-8 bytes``
 * ``n(int)``   = ``0x02 ‖ u64be(value)``
+* ``b(bool)``  = ``0x03 ‖ (0x00 | 0x01)``
 * ``y(bytes)`` = ``0x04 ‖ u32be(len) ‖ bytes``
+* ``absent``   = ``0x00`` (omitted optional id, e.g. ``item_id`` on ``item.create``)
 
 ENDPOINT BYTES ARE NEVER NORMALISED. The proof binds the endpoint id the request
 supplies, byte for byte; the authority compares it to the grant's exactly. A
@@ -26,9 +28,11 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import re
 import struct
 import unicodedata
+from collections.abc import Sequence
 
 #: Outer domain of the operation commitment (VAULT.md §4.1, "radient-vault-op-v2").
 OP_DOMAIN = "radient-vault-op-v2"
@@ -73,10 +77,78 @@ def n(value: int) -> bytes:
     return b"\x02" + struct.pack(">Q", value)
 
 
-def y(raw: bytes) -> bytes:
+def b(flag: bool) -> bytes:
+    """Tagged boolean field (VAULT.md §4.1: ``0x03 ‖ 0x00|0x01``)."""
+
+    if not isinstance(flag, bool):
+        raise ValueError("b() takes a bool")
+    return b"\x03\x01" if flag else b"\x03\x00"
+
+
+def y(raw: bytes | bytearray | memoryview) -> bytes:
     """Tagged byte-string field."""
 
-    return b"\x04" + struct.pack(">I", len(raw)) + bytes(raw)
+    data = bytes(raw)
+    return b"\x04" + struct.pack(">I", len(data)) + data
+
+
+def value_mac(
+    key: bytes | bytearray | memoryview,
+    value: bytes | bytearray | memoryview,
+    username: bytes | bytearray | memoryview = b"",
+) -> bytes:
+    """ck-v1 ``ValueMAC``: ``HMAC-SHA256(key, u32be(len v) ‖ v ‖ u32be(len u) ‖ u)``.
+
+    Matches ``vault-unseal-authority`` ``protocol.ValueMAC`` byte for byte so the
+    authority can verify the agent's commitment over encrypted/blind-wrapped
+    item values without trusting ``agent-server`` in transit.
+    """
+
+    if len(key) != 32:
+        raise ValueError("value_mac key must be 32 bytes")
+    hmac_key: bytes | bytearray = bytes(key) if isinstance(key, memoryview) else key
+    mac = hmac.new(hmac_key, digestmod=hashlib.sha256)
+    mac.update(struct.pack(">I", len(value)))
+    mac.update(value)
+    mac.update(struct.pack(">I", len(username)))
+    mac.update(username)
+    return mac.digest()
+
+
+def item_create_scalars(
+    ttl: int,
+    kind: str,
+    has_username: bool,
+    name: str,
+    mac: bytes | bytearray | memoryview,
+) -> tuple[bytes, bytes, bytes, bytes, bytes]:
+    """Five canonical ck-v1 scalars for ``item.create`` (``protocol.CreateParams``)."""
+
+    mac_bytes = bytes(mac)
+    if len(mac_bytes) != 32:
+        raise ValueError("value mac must be 32 bytes")
+    return (n(ttl), s(kind), b(has_username), s(name), y(mac_bytes))
+
+
+def item_create_typed_params(
+    ttl: int,
+    kind: str,
+    has_username: bool,
+    name: str,
+    mac: bytes | bytearray | memoryview,
+) -> list[str]:
+    """Route-27 ``typed_params`` for ``item.create``: five unpadded base64url scalars."""
+
+    return [b64url(scalar) for scalar in item_create_scalars(ttl, kind, has_username, name, mac)]
+
+
+def hash_params(scalars: Sequence[bytes]) -> bytes:
+    """SHA-256 over the concatenation of canonical parameter scalars (32 bytes)."""
+
+    h = hashlib.sha256()
+    for scalar in scalars:
+        h.update(scalar)
+    return h.digest()
 
 
 def parse_ledger_version(text: object) -> int:
@@ -140,6 +212,55 @@ def resolve_commitment(
             item_id=item_id,
             authority_challenge_id=authority_challenge_id,
             ledger_version=ledger_version,
+        )
+    ).digest()
+
+
+def item_create_operation_encoding(
+    *,
+    tenant_id: str,
+    vault_id: str,
+    authority_challenge_id: str,
+    ledger_version: int,
+    params_hash: bytes,
+) -> bytes:
+    """The full typed preimage of an ``item.create`` commitment.
+
+    ``item_id`` is absent (``0x00``) because the item id is minted by the server
+    at Seal time after the commitment is verified.
+    """
+
+    if len(params_hash) != 32:
+        raise ValueError("params_hash must be 32 bytes")
+    return (
+        s(OP_DOMAIN)
+        + s("item.create")
+        + s(tenant_id)
+        + s(vault_id)
+        + b"\x00"
+        + s(authority_challenge_id)
+        + n(ledger_version)
+        + y(params_hash)
+    )
+
+
+def item_create_commitment(
+    *,
+    tenant_id: str,
+    vault_id: str,
+    authority_challenge_id: str,
+    ledger_version: int,
+    params_hash: bytes,
+) -> bytes:
+    """SHA-256 of :func:`item_create_operation_encoding` (32 bytes)."""
+
+    return hashlib.sha256(
+        item_create_operation_encoding(
+            tenant_id=tenant_id,
+            vault_id=vault_id,
+            authority_challenge_id=authority_challenge_id,
+            ledger_version=ledger_version,
+            params_hash=params_hash,
         )
     ).digest()
 

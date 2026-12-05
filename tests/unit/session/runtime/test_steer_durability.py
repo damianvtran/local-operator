@@ -493,3 +493,168 @@ async def test_a_rejected_steer_is_not_called_unsaved_while_its_copy_is_spooled(
     finally:
         stream.release.set()
         await _stop_quietly(handle)
+
+
+@pytest.mark.asyncio
+async def test_steer_acks_without_blocking_on_slow_successor_reader_nudge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Plain steers ACK immediately while ``_raise_successor_reader`` blocks on launchctl.
+
+    Verifies:
+    1. ``handle.steer(...)`` returns ``"steering queued"`` before the wake-reader
+       nudge finishes (no 15 s ``launchctl`` stall on the steer ACK path).
+    2. Multiple overlapping steers coalesce onto one single-flight background
+       task with at most one trailing rerun.
+    3. ``handle.dispose()`` cancels an in-flight nudge cleanly.
+    """
+    _, handle, stream, _ = await _live_turn_with_a_queued_steer(tmp_path, "steer-seed-bg")
+    # Wait for the seed steer's background nudge (if any) to settle first.
+    if handle._raise_reader_task is not None:
+        await asyncio.gather(handle._raise_reader_task, return_exceptions=True)
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    calls = 0
+
+    async def slow_raise() -> None:
+        nonlocal calls
+        calls += 1
+        entered.set()
+        await release.wait()
+
+    monkeypatch.setattr(handle, "_raise_successor_reader", slow_raise)
+    try:
+        assert (
+            await asyncio.wait_for(handle.steer("first bg", command_id="steer-bg-1"), timeout=2.0)
+            == "steering queued"
+        )
+        assert not release.is_set(), "steer must ACK before _raise_successor_reader finishes"
+        await asyncio.wait_for(entered.wait(), timeout=2.0)
+        assert calls == 1
+
+        # Two more steers while the first nudge is parked must coalesce into ONE rerun.
+        assert (
+            await asyncio.wait_for(handle.steer("second bg", command_id="steer-bg-2"), timeout=2.0)
+            == "steering queued"
+        )
+        assert (
+            await asyncio.wait_for(handle.steer("third bg", command_id="steer-bg-3"), timeout=2.0)
+            == "steering queued"
+        )
+        task = handle._raise_reader_task
+        assert task is not None and not task.done()
+
+        release.set()
+        await asyncio.wait_for(task, timeout=2.0)
+        assert calls == 2, f"expected 1 initial + 1 coalesced rerun, got {calls}"
+
+        # Disposal cancels a blocked nudge cleanly.
+        entered.clear()
+        release.clear()
+        cancelled = False
+
+        async def blocked_until_cancel() -> None:
+            nonlocal cancelled
+            entered.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                cancelled = True
+                raise
+
+        monkeypatch.setattr(handle, "_raise_successor_reader", blocked_until_cancel)
+        assert (
+            await asyncio.wait_for(handle.steer("fourth bg", command_id="steer-bg-4"), timeout=2.0)
+            == "steering queued"
+        )
+        await asyncio.wait_for(entered.wait(), timeout=2.0)
+        stream.release.set()
+        await _stop_quietly(handle)
+        assert cancelled is True
+        assert handle._raise_reader_task is None
+    finally:
+        release.set()
+        stream.release.set()
+        await _stop_quietly(handle)
+
+
+@pytest.mark.asyncio
+async def test_duplicate_image_steer_short_circuits_before_image_decoding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Duplicate retry of an accepted image steer skips ``_image_blocks_async``.
+
+    Checks BOTH accepted-in-queue AND durably-drained states, plus negative
+    controls proving a recalled steer or a pending (not-yet-accepted) steer
+    never falsely short-circuits.
+    """
+    from local_operator.session.runtime import serving as serving_mod
+
+    _, handle, stream, _ = await _live_turn_with_a_queued_steer(tmp_path, "steer-img-seed")
+    decode_calls = 0
+    real_decode = serving_mod._image_blocks_async
+
+    async def spy_decode(images: Any) -> Any:
+        nonlocal decode_calls
+        decode_calls += 1
+        return await real_decode(images)
+
+    monkeypatch.setattr(serving_mod, "_image_blocks_async", spy_decode)
+    try:
+        # Initial accepted image steer (already-bounded block bypasses decode).
+        assert (
+            await handle.steer(
+                "check screenshot",
+                images=[ImageContent(data="AAAA", mime_type="image/png")],
+                command_id="steer-img-dup-1",
+            )
+            == "steering queued"
+        )
+        assert decode_calls == 0
+
+        # Retry #1 (still live in steering queue) with raw wire-format base64 image:
+        # must return "already admitted" WITHOUT calling _image_blocks_async!
+        wire_img = [{"data_b64": "AAAA", "media_type": "image/png"}]
+        assert (
+            await handle.steer("check screenshot", images=wire_img, command_id="steer-img-dup-1")
+            == "already admitted"
+        )
+        assert decode_calls == 0, "accepted steer retry must skip _image_blocks_async"
+
+        # Drain into durable transcript, then retry #2: still skips _image_blocks_async!
+        await handle._session._drain_steering()  # type: ignore[attr-defined]
+        assert (
+            await handle.steer("check screenshot", images=wire_img, command_id="steer-img-dup-1")
+            == "already admitted"
+        )
+        assert decode_calls == 0, "durable steer retry must skip _image_blocks_async"
+
+        # Negative control 1: a recalled steer is NO LONGER accepted, so re-sending
+        # its command_id proceeds normally (not short-circuited).
+        assert (
+            await handle.steer(
+                "will recall",
+                images=[ImageContent(data="BBBB", mime_type="image/png")],
+                command_id="steer-img-recall",
+            )
+            == "steering queued"
+        )
+        assert await handle.recall_steer("steer-img-recall") == "steering recalled"
+        assert (
+            await handle.steer(
+                "resent after recall",
+                images=[ImageContent(data="BBBB", mime_type="image/png")],
+                command_id="steer-img-recall",
+            )
+            == "steering queued"
+        )
+
+        # Negative control 2: a merely RESERVED (not yet accepted) id does NOT
+        # trigger the early short-circuit before _image_blocks_async.
+        assert handle._command_reservations.reserve("steer-pending-only", kind="steer") is True
+        assert serving_mod._is_already_accepted_steer(handle, "steer-pending-only") is False
+        handle._command_reservations.reject("steer-pending-only")
+    finally:
+        stream.release.set()
+        await _stop_quietly(handle)

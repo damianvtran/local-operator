@@ -1,0 +1,82 @@
+{
+  "schema": 1,
+  "locale": "vi",
+  "namespace": "wire.team_integrations",
+  "history_sha256": "ca2d08a877e8def93e9039d068e1a3e573292bec99a102214e10669f1a90f8ed",
+  "entries": [
+    {
+      "locale": "vi",
+      "namespace": "wire.team_integrations",
+      "source_sha256": "a113b72685ea6475e63a216a53a9e957a47abba045c8c7f02bd81866b79104d5",
+      "context_sha256": "8f9a04256cdec81b4d47d4414632b6585bbe2200c9b8bc0b556cf68db5431648",
+      "target_sha256": "952a9f19dca670450d4b2b65b017744ec83019550a1830cb99e2ea88090d86fa",
+      "translator": {
+        "agent": "coder",
+        "session": "10387053fcae",
+        "model": "anthropic/claude-opus-5-5",
+        "date": "2026-11-19",
+        "provenance": "Translator identity/model supplied in manager brief; final rig report used openai/gpt-6.1-sol fallback, but the brief explicitly identifies these translations as Opus. English row records source author, not a translation."
+      },
+      "auditor": {
+        "agent": "copy-reviewer / independent i18n auditor",
+        "session": "46d4abcf4224",
+        "model": "openai/gpt-6.1-sol",
+        "date": "2026-11-19",
+        "fallback": "Host switched from anthropic/claude-opus-5-5 to openai/gpt-6.1-sol before substantive audit (provider quota failure).",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "independent_from_translator": true,
+        "scope": "All 22 catalogue strings and English sidecar at aa3d38fcafa1fe88eed79088432b46f260dc0930. Catalogue semantics/consent meaning, idiom, glossary, placeholders, static widths and raw RTL controls; not full UI/server approval."
+      },
+      "status": "passed",
+      "note": "Independent catalogue-only pass: 22/22 keys, exact placeholder parity, actual ICU render_message samples preserve all parameter values; no plural/select branches (CLDR N/A), no manual bidi controls. Three labels fit maxCells=24 using rich.cells.cell_len; Urdu publish label is exactly 24 cells. copy_scan.py: 8 files, 164 candidates, 0 findings (scanner filters some placeholder-bearing strings; all 176 values reviewed separately). English, French, Spanish, Simplified Chinese, Russian, Vietnamese, Urdu and Hindi reviewed against glossary and locale guides. Rendered frame, real UI wrapping, pseudo-layout, RTL shaping/mirroring and real-server E2E UNAVAILABLE in authorized LIGHT lane; this pass does not certify them. Separate C1 MAJOR in approval assembly: create_hook card omits destination channels even when supplied in AskCopy; reproduced locally and reported to manager. C1 is not a translation defect and is NOT waived by these passed catalogue receipts. PR must not be represented as copy-clean until corrected."
+    },
+    {
+      "locale": "vi",
+      "namespace": "wire.team_integrations",
+      "source_sha256": "0894db13d92aa807ce0ef634781d4805493c15e9406d8ea6262692ef1ef7ddf3",
+      "target_sha256": "e1619eee00afbad157297f905e5bc803e82c7ae4bae84e342475bb22fc5c22b7",
+      "context_sha256": "5583ad6c01dcaddca4412cf8d14d0626b180b0c31a69c86438de1584d7ae8a53",
+      "translator": {
+        "agent": "minervadev coder (chat:history scope slice; translated the one new key wire.team_integrations.scope.chat_history), session 574296587547; same agent authored the English source",
+        "session": "574296587547",
+        "model": "anthropic/claude-fable-5-1",
+        "fallback": "none observed",
+        "date": "2026-11-30"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt (Vietnamese): ONE new key, wire.team_integrations.scope.chat_history, added to the 22-key namespace at English head fe5f8329a605 (en source sha256 0894db13d92aa807ce0ef634781d4805493c15e9406d8ea6262692ef1ef7ddf3); the 22 previously audited values are byte-identical to the last passed receipt's target and were not retranslated. The new English value changed the namespace source hash, so the prior passed row is stale and vi must not be treated as carrying an audited wire.team_integrations until an independent i18n-auditor appends a passed receipt against this source hash. Plain-words scope explanation for the read-only chat:history permission (read recent messages in its channels; read-only; cannot post). Glossary i18n/glossary.md and i18n/style-guides/vi.md; 'channel' and 'message' terms match the namespace's existing ask.details.channels / scope.chat_write values. No placeholders, no plural/select branches, no manual bidi controls. Consent-surface copy: the 'cannot post' meaning needs independent semantic audit. No rendered, pseudo, RTL-visual or native-speaker audit claimed."
+    },
+    {
+      "locale": "vi",
+      "namespace": "wire.team_integrations",
+      "source_sha256": "0894db13d92aa807ce0ef634781d4805493c15e9406d8ea6262692ef1ef7ddf3",
+      "target_sha256": "e1619eee00afbad157297f905e5bc803e82c7ae4bae84e342475bb22fc5c22b7",
+      "context_sha256": "5583ad6c01dcaddca4412cf8d14d0626b180b0c31a69c86438de1584d7ae8a53",
+      "translator": {
+        "agent": "minervadev coder (chat:history scope slice; translated the one new key wire.team_integrations.scope.chat_history), session 574296587547; same agent authored the English source",
+        "session": "574296587547",
+        "model": "anthropic/claude-fable-5-1",
+        "fallback": "none observed",
+        "date": "2026-11-30"
+      },
+      "auditor": {
+        "agent": "reviewer (acting i18n auditor; roster has no i18n-auditor)",
+        "session": "0d861b73abe5",
+        "model": "anthropic/claude-opus-5-5",
+        "date": "2026-11-30",
+        "result": "passed",
+        "findings": 0,
+        "independent_from_translator": true
+      },
+      "status": "passed",
+      "note": "Independent audit of new key scope.chat_history: accurate, chỉ đọc / không thể đăng keeps consent meaning; 'của nó' matches sibling 'của chính nó'; kênh/đăng match namespace terms. No findings."
+    }
+  ]
+}

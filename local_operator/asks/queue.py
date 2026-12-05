@@ -47,6 +47,7 @@ becoming unconditional.
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import inspect
 import json
@@ -137,6 +138,54 @@ def _lapsed_visible_ms(config_dir: Path) -> int:
     return lapsed_visible_ms(config_dir)
 
 
+def _answer_by(surface: str, mesh_origin: Mapping[str, Any] | None) -> dict[str, Any]:
+    """The ``by`` of an answered/revised event: the surface, plus the mesh origin.
+
+    ``mesh_origin`` is the receiving runtime's stamp (``network/origin.py``) and is
+    ABSENT, never null, when there is none — so every local or legacy row stays
+    byte-identical and a reader that never heard of it never sees the key.
+
+    Built ON ``by_record`` (F2), never beside it: the surface and any app-signature
+    ``proof`` are exactly what ``by_record`` records, and the stamp is only added
+    after. The stamp is the RECEIVING runtime's own connection fact, so it is not
+    part of the content the desktop app signs (``asks/app_attest``) — an attested
+    answer is always a local one, and a stamped answer is always a relayed one,
+    which ``stamp_answer_surface`` never lets an attestation vouch for.
+    """
+    by: dict[str, Any] = dict(by_record(surface))
+    if isinstance(mesh_origin, Mapping):
+        by["mesh_origin"] = dict(mesh_origin)
+    return by
+
+
+_MIN_FOLD_NOW_MS = -(1 << 63)
+_MAX_FOLD_NOW_MS = 1 << 63
+
+
+def _fold_validity_window(records: Sequence[Mapping[str, Any]], now_ms: int) -> tuple[int, int]:
+    """Return ``(low, high)`` where ``low <= now < high`` leaves ``store.fold`` invariant.
+
+    ``store.fold`` compares ``now`` only against each non-relay record's
+    ``expires_at`` (``open`` -> ``timed_out`` at ``now == expires_at``) and
+    ``window_end = expires_at + LATE_WINDOW_S * 1000`` (expiry / owed flags flip
+    at ``now == window_end + 1``).
+    """
+    low = _MIN_FOLD_NOW_MS
+    high = _MAX_FOLD_NOW_MS
+    late_window_ms = store.LATE_WINDOW_S * 1000
+    for record in records:
+        if isinstance(record.get("relay"), Mapping):
+            continue
+        expires_at = int(record.get("expires_at") or 0)
+        for boundary in (expires_at, expires_at + late_window_ms + 1):
+            if boundary <= now_ms:
+                if boundary > low:
+                    low = boundary
+            elif boundary < high:
+                high = boundary
+    return low, high
+
+
 class AskQueue:
     """The session's queued asks: enqueue, answer, withdraw, fold, deliver."""
 
@@ -200,6 +249,19 @@ class AskQueue:
         #: ask, fail-closed, because the guard reads consent per ask, not per
         #: question. Kept beside ``_drafts`` and dropped with it everywhere.
         self._draft_surfaces: dict[str, dict[str, str]] = {}
+        #: The per-cell mesh origin stamps of the same legacy draft, kept and
+        #: dropped beside ``_draft_surfaces`` for the same reason (mesh-origin-
+        #: stamp §2 rule 4): one unstamped cell must not ride a verified one.
+        self._draft_origins: dict[str, dict[str, dict[str, Any] | None]] = {}
+        #: Stat-before-read cache for ``asks.jsonl`` keyed by
+        #: ``(st_dev, st_ino, st_size, st_mtime_ns)`` so back-to-back reads
+        #: during one answer/reconcile cycle skip redundant disk parses and
+        #: local folds while immediately reloading on any external edit.
+        self._events_stat: tuple[int, int, int, int] | None = None
+        self._cached_events: list[dict[str, Any]] | None = None
+        self._fold_cache: (
+            tuple[tuple[int, int, int, int], frozenset[str], int, int, list[dict[str, Any]]] | None
+        ) = None
 
     # -- paths -------------------------------------------------------------
 
@@ -226,7 +288,76 @@ class AskQueue:
         wire's ``delivered`` and every other reader mean CONSUMPTION, and only
         ``reconcile``'s own missing-row planning unions the dedupe locally.
         """
-        return self._present_row_ids(store.read_events(self.session_dir))
+        return self._present_row_ids(self._read_local_events())
+
+    def _read_local_events(self) -> list[dict[str, Any]]:
+        """Read ``asks.jsonl``, reusing the parsed rows while its stat signature holds.
+
+        Stat-before-read: always ``os.stat`` first, check ``(st_dev, st_ino,
+        st_size, st_mtime_ns)``, and on miss read & cache under the pre-read
+        signature so a concurrent external write always resolves toward re-read.
+        Absent or unreadable logs are never cached.
+        """
+        path = store.asks_log_path(self.session_dir)
+        try:
+            st = os.stat(path)
+            sig: tuple[int, int, int, int] = (
+                st.st_dev,
+                st.st_ino,
+                st.st_size,
+                st.st_mtime_ns,
+            )
+        except OSError:
+            self._events_stat = None
+            self._cached_events = None
+            self._fold_cache = None
+            return store.read_events(self.session_dir)
+        if sig == self._events_stat and self._cached_events is not None:
+            return self._cached_events
+        events = store.read_events(self.session_dir)
+        self._events_stat = sig
+        self._cached_events = events
+        self._fold_cache = None
+        return events
+
+    def _fold_local_events(
+        self,
+        events: Sequence[Mapping[str, Any]],
+        present: set[str],
+        now_ms: int,
+    ) -> list[dict[str, Any]]:
+        """Fold local events, reusing the fold while stat, durable rows, and deadline bucket hold.
+
+        ``store.fold`` is a step function of ``now_ms`` across each ask's
+        ``expires_at`` and ``window_end + 1`` instants and never embeds ``now_ms``
+        into record values. Caching over that exact ``[valid_low, valid_high)``
+        window skips redundant folds during one answer -> refresh -> reconcile
+        cycle while re-folding immediately when any deadline crosses, any
+        transcript row lands, or ``asks.jsonl`` changes on disk. Always returns
+        fresh deep copies so callers and relay derivation cannot mutate the cache.
+        """
+        stat_sig = self._events_stat
+        present_key = frozenset(present)
+        cached = self._fold_cache
+        if (
+            stat_sig is not None
+            and cached is not None
+            and cached[0] == stat_sig
+            and cached[1] == present_key
+            and cached[2] <= now_ms < cached[3]
+        ):
+            return copy.deepcopy(cached[4])
+        records = store.fold(events, now_ms, present_ids=present)
+        if stat_sig is not None:
+            valid_low, valid_high = _fold_validity_window(records, now_ms)
+            self._fold_cache = (
+                stat_sig,
+                present_key,
+                valid_low,
+                valid_high,
+                copy.deepcopy(records),
+            )
+        return records
 
     def _present_row_ids(self, events: Sequence[Mapping[str, Any]]) -> set[str]:
         transcript = getattr(self._session, "transcript", None)
@@ -260,9 +391,9 @@ class AskQueue:
         than cached: the origin is a file another process appends to, and a
         cached derivation would report an answer the user has already given.
         """
-        events = store.read_events(self.session_dir)
+        events = self._read_local_events()
         present = self._present_row_ids(events)
-        records = store.fold(events, now_ms, present_ids=present)
+        records = self._fold_local_events(events, present, now_ms)
         self._apply_relay_derivation(records, now_ms)
         return records, present
 
@@ -375,8 +506,14 @@ class AskQueue:
         *,
         tool_call_id: str = "",
         consent: Mapping[str, Any] | None = None,
+        browser_ref: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Validate, cap, append ``queued``, arm the timer; return a receipt.
+
+        ``browser_ref`` is the REDACTED reference to the browser tab the session
+        held when it asked (origin and public tab label only — see
+        ``browser_bridge.resources.HANDOFF_REFS_FIELD``). Written on the
+        ``queued`` row as-is; the fold ignores it, so no surface changes.
 
         ``consent`` is HOST-ONLY (see ``store.EVENT_CONSENT_USED``): the account
         write an affirmative answer to this ask authorises. Keyword-only and never
@@ -454,6 +591,8 @@ class AskQueue:
         }
         if consent is not None:
             record["consent"] = dict(consent)
+        if browser_ref:
+            record["browser_ref"] = {k: str(browser_ref.get(k, "")) for k in ("origin", "surface")}
         event = {"v": store.EVENT_SCHEMA, "kind": store.EVENT_QUEUED, "at": now, **record}
         if not store.append_event(self.session_dir, event):
             return {
@@ -966,6 +1105,7 @@ class AskQueue:
         by: str = "unknown",
         tool_call_id: str = "",
         attachments: Mapping[str, Sequence[ImageContent]] | None = None,
+        mesh_origin: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Append ``answered`` for the whole ask, atomically, and reconcile.
 
@@ -1054,7 +1194,7 @@ class AskQueue:
             "kind": store.EVENT_ANSWERED,
             "ask_id": ask_id,
             "at": now,
-            "by": by_record(by),
+            "by": _answer_by(by, mesh_origin),
             "answers": cleaned,
         }
         if refs:
@@ -1081,6 +1221,7 @@ class AskQueue:
         by: str = "unknown",
         tool_call_id: str = "",
         attachments: Mapping[str, Sequence[ImageContent]] | None = None,
+        mesh_origin: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """SUPERSEDE a recorded answer while it is still UNDELIVERED (design §10).
 
@@ -1155,7 +1296,7 @@ class AskQueue:
             "kind": store.EVENT_REVISED,
             "ask_id": ask_id,
             "at": now,
-            "by": by_record(by),
+            "by": _answer_by(by, mesh_origin),
             "answers": cleaned,
             # The ``at`` of the write this supersedes: the newest revision's when
             # one exists, else the first answer's. Naming it keeps the log a chain
@@ -1429,6 +1570,7 @@ class AskQueue:
         values: Sequence[str],
         *,
         by: str = "unknown",
+        mesh_origin: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """LEGACY INCREMENTAL ANSWER: one question of an ask, settled later.
 
@@ -1472,6 +1614,12 @@ class AskQueue:
             }
         draft[key] = [str(item) for item in (values or ())]
         self._draft_surfaces.setdefault(ask_id, {})[key] = str(by)
+        # Per cell, like the surface: the settled answer's mesh origin is the
+        # first cell's, verified only if EVERY cell came from that same verified
+        # device (the store's revision rule, applied to the legacy draft).
+        self._draft_origins.setdefault(ask_id, {})[key] = (
+            dict(mesh_origin) if mesh_origin is not None else None
+        )
         waiting = [qid for qid in ids if qid not in draft]
         if waiting:
             # Publish the partial so the mirrored card advances to the next
@@ -1480,13 +1628,19 @@ class AskQueue:
             return {"ok": True, "settled": False, "waiting": waiting}
         cells_by = self._draft_surfaces.get(ask_id, {})
         settle_by = weakest_surface(*(cells_by.get(qid, UNVERIFIED) for qid in ids))
-        outcome = self.respond(ask_id, draft, by=settle_by)
+        from local_operator.network.origin import fold_answer_origin
+
+        origins = self._draft_origins.pop(ask_id, {})
+        cell_origins = [origins.get(qid) for qid in ids]
+        settle_origin = fold_answer_origin(cell_origins[0], cell_origins[1:]) if ids else None
+        outcome = self.respond(ask_id, draft, by=settle_by, mesh_origin=settle_origin)
         if not outcome.get("ok"):
             # A refusal at settle time (a lost race against another surface)
             # discards the draft with it: keeping it would let the next tap
             # settle an ask the log has already closed.
             self._drafts.pop(ask_id, None)
             self._draft_surfaces.pop(ask_id, None)
+            self._draft_origins.pop(ask_id, None)
             return outcome
         return {"ok": True, "settled": True, "waiting": []}
 
@@ -1823,6 +1977,7 @@ class AskQueue:
         # under it, and keeping it would advance a card for a closed ask.
         self._drafts.pop(str(ask_id), None)
         self._draft_surfaces.pop(str(ask_id), None)
+        self._draft_origins.pop(str(ask_id), None)
         self._refresh()
         self._kick()
 
@@ -1842,6 +1997,7 @@ class AskQueue:
             if record.get("status") != store.STATUS_OPEN:
                 self._drafts.pop(str(record.get("ask_id")), None)
                 self._draft_surfaces.pop(str(record.get("ask_id")), None)
+                self._draft_origins.pop(str(record.get("ask_id")), None)
 
     def _kick(self) -> None:
         """Ask the session to reconcile soon. Best-effort, no loop required.
@@ -2498,6 +2654,7 @@ class AskQueue:
             dismissed=dismissed,
         )
         waited_s = max(0, now_ms - int(record.get("created_at") or now_ms)) // 1000
+        tool_call_id = str(record.get("tool_call_id") or "").strip()
         details: dict[str, Any] = {
             "ask_id": record["ask_id"],
             "status": store.STATUS_TIMED_OUT,
@@ -2513,6 +2670,11 @@ class AskQueue:
             "questions": [dict(q) for q in (record.get("questions") or ())],
             "text": text,
         }
+        if tool_call_id:
+            # Additive correlation with the originating `ask` tool call,
+            # matching `ask_response` so surfaces can tie timeout rows back to
+            # their call while keeping legacy rows without a tool_call_id intact.
+            details["tool_call_id"] = tool_call_id
         if dismissed:
             details["dismissed"] = True
         return CustomMessage(
@@ -2536,6 +2698,7 @@ class AskQueue:
         *,
         drafts: bool = False,
         lapsed_visible_ms: int = store.DEFAULT_LAPSED_VISIBLE_MS,
+        conversation_only: bool = False,
     ) -> list[dict[str, Any]]:
         """The ``PendingAsk`` rows for a surface, open first, capped.
 
@@ -2554,11 +2717,18 @@ class AskQueue:
         index writer (:meth:`_refresh`) does NOT, so the derived index stays
         data at the 7 d horizon the sweep shares, and its readers apply the
         window themselves (``asks/store._shown_rows``).
+
+        ``conversation_only`` keeps native Team Bridge requests in their
+        dedicated Requests inbox rather than in the pending conversation card.
+        The log and index must still carry them for signed decisions and expiry.
         """
         stamp = now_ms if now_ms is not None else self._now()
         horizon_ms = store.LATE_WINDOW_S * 1000
         rows: list[dict[str, Any]] = []
         for record in self.records(stamp):
+            # Exclude before the cap so hidden requests cannot displace visible asks.
+            if conversation_only and store.is_native_bridge_request(record):
+                continue
             status = record["status"]
             if status == store.STATUS_EXPIRED:
                 continue

@@ -2,10 +2,9 @@
  * "A stop was requested for this session and its turn has not ended yet",
  * shared by every Stop control on the screen.
  *
- * WHY A MODULE-LEVEL STORE. The composer's Stop and the working line's Stop
- * mount in different subtrees but answer the same question, and a second tap on
- * either one used to send a second `{op:"abort"}`. One flag per session means
- * both controls show the pressed state together and the second tap is a no-op.
+ * WHY A MODULE-LEVEL STORE. Stop can move between controls when the composer role
+ * changes. One flag per session keeps Stopping visible across button remounts
+ * and makes a second activation a no-op, not a second `{op:"abort"}`.
  * The turn ending (`alive` false) clears it, and so does a hard bound, because
  * a flag that outlives a lost event would leave Stop dead for good.
  */

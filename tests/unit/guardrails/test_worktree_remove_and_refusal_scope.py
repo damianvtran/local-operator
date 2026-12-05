@@ -172,19 +172,24 @@ def test_clean_sibling_worktree_without_pr_stays_low(home: Path, repo: Path) -> 
 
 
 def test_regenerable_ignored_output_keeps_a_worktree_clean(home: Path, repo: Path) -> None:
-    """The entries that made the operator's real clean worktrees "dirty"."""
+    """Legacy status ignores generated-looking names; exact cleanup needs proof."""
     wt = _add(repo, repo / ".worktrees" / "wt", "wt")
     (wt / ".DS_Store").write_text("finder")
     (wt / "pkg.egg-info").mkdir()
     (wt / "pkg.egg-info" / "PKG-INFO").write_text("meta")
     (wt / ".cache").mkdir()
-    (wt / ".cache" / "x").write_text("c")
+    marker = wt / ".cache" / "x"
+    marker.write_text("local data with no rebuild witness\n")
     (wt / "._f").write_text("appledouble")
     (wt / "scripts").mkdir()
     (wt / "scripts" / "_table-pager-range-22269.bundle.mjs").write_text("bundle")
     assert prov.worktree_state(str(wt)) == "clean"
-    assert _verdict(home, f"git -C {repo} worktree remove {wt}").risk is Risk.LOW
-    # Still dirty: a non-regenerable ignored file, and an untracked file.
+    # Plain `git worktree remove` (no --force) on a clean idle tree sheds
+    # non-sensitive ignored output (caches, egg-info, bundles) without blocking.
+    plain = _verdict(home, f"git -C {repo} worktree remove {wt}")
+    assert plain.risk is Risk.LOW, plain.reasons
+    assert marker.read_text() == "local data with no rebuild witness\n"
+    # Still HIGH: a sensitive ignored file (.env), and an untracked file.
     (wt / ".env").write_text("SECRET=1")
     assert prov.worktree_state(str(wt)) == "dirty"
     assert _verdict(home, f"git -C {repo} worktree remove {wt}").risk is Risk.HIGH
@@ -339,16 +344,13 @@ def test_system_prompt_and_guide_scope_finality_and_keep_import_a_reroute() -> N
     # PR #4141 merged with #4098: one prompt line carries both — the operator's
     # `ask` reply naming the exact path (#4098) beside the re-evaluation and
     # typed-approval exceptions (#4141); test_refusal_reevaluation pins the rest.
+    # The system prompt folds "prescribed narrowing" into the one sentence below
+    # (the budget gate forced the shorter wording); the refusal text keeps the long form.
     assert (
-        "`BLOCKED by guardrail` is final for that effect on those targets, by any "
-        "route: report it. Fresh work of your own is not a reroute."
+        "`BLOCKED by guardrail` is final for that effect on those targets, by any route: "
+        "report it (fresh work or refusal-prescribed narrowing is a new action)."
     ) in prompt
-    assert (
-        "Following the refusal's own prescribed narrowing — resubmitting with a literal "
-        "path you can verify, inside your own scratchpad or worktree — is a new action, "
-        "not a reroute; the guard checks that literal afresh."
-    ) in prompt
-    assert "or their own `ask` reply names the exact path" in prompt
+    assert "`ask` reply naming the exact path" in prompt
     root = Path(prov.__file__).resolve().parents[1]
     guide = " ".join((root / "guides" / "guardrails" / "GUIDE.md").read_text().split())
     _scope_phrases(guide)

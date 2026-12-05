@@ -9,6 +9,66 @@ from __future__ import annotations
 from ..messages import Msg
 
 
+def bridge_deleted() -> Msg:
+    return Msg("relay.transcript.bridge.deleted", {})
+
+
+def bridge_held() -> Msg:
+    return Msg("relay.transcript.bridge.held", {})
+
+
+def bridge_held_transient() -> Msg:
+    return Msg("relay.transcript.bridge.held_transient", {})
+
+
+def bridge_loading() -> Msg:
+    return Msg("relay.transcript.bridge.loading", {})
+
+
+def bridge_more_messages(*, count: int | float) -> Msg:
+    return Msg("relay.transcript.bridge.more_messages", {"count": count})
+
+
+def bridge_not_admitted() -> Msg:
+    return Msg("relay.transcript.bridge.not_admitted", {})
+
+
+def bridge_not_member() -> Msg:
+    return Msg("relay.transcript.bridge.not_member", {})
+
+
+def bridge_offline() -> Msg:
+    return Msg("relay.transcript.bridge.offline", {})
+
+
+def bridge_other_account() -> Msg:
+    return Msg("relay.transcript.bridge.other_account", {})
+
+
+def bridge_pending() -> Msg:
+    return Msg("relay.transcript.bridge.pending", {})
+
+
+def bridge_provenance() -> Msg:
+    return Msg("relay.transcript.bridge.provenance", {})
+
+
+def bridge_refused() -> Msg:
+    return Msg("relay.transcript.bridge.refused", {})
+
+
+def bridge_signed_out() -> Msg:
+    return Msg("relay.transcript.bridge.signed_out", {})
+
+
+def bridge_thread_reply() -> Msg:
+    return Msg("relay.transcript.bridge.thread_reply", {})
+
+
+def bridge_unavailable() -> Msg:
+    return Msg("relay.transcript.bridge.unavailable", {})
+
+
 def composer_queued(*, count: int | float) -> Msg:
     return Msg("relay.transcript.composer.queued", {"count": count})
 
@@ -35,6 +95,14 @@ def fold_shell(*, count: int | float) -> Msg:
 
 def fold_unit(*, kind: str, count: int | float, name: str) -> Msg:
     return Msg("relay.transcript.fold.unit", {"kind": kind, "count": count, "name": name})
+
+
+def jump_latest() -> Msg:
+    return Msg("relay.transcript.jump.latest", {})
+
+
+def jump_latest_short() -> Msg:
+    return Msg("relay.transcript.jump.latest_short", {})
 
 
 def label_ask() -> Msg:
@@ -95,6 +163,58 @@ def older_start() -> Msg:
 
 def session_unread_refused() -> Msg:
     return Msg("relay.transcript.session.unread_refused", {})
+
+
+def tool_group_message_from(*, name: str) -> Msg:
+    return Msg("relay.transcript.tool_group.message_from", {"name": name})
+
+
+def tool_group_past_commands(*, count: int | float) -> Msg:
+    return Msg("relay.transcript.tool_group.past_commands", {"count": count})
+
+
+def tool_group_past_edits(*, count: int | float) -> Msg:
+    return Msg("relay.transcript.tool_group.past_edits", {"count": count})
+
+
+def tool_group_past_files(*, count: int | float) -> Msg:
+    return Msg("relay.transcript.tool_group.past_files", {"count": count})
+
+
+def tool_group_past_searches(*, count: int | float) -> Msg:
+    return Msg("relay.transcript.tool_group.past_searches", {"count": count})
+
+
+def tool_group_past_tasks(*, count: int | float) -> Msg:
+    return Msg("relay.transcript.tool_group.past_tasks", {"count": count})
+
+
+def tool_group_past_web(*, count: int | float) -> Msg:
+    return Msg("relay.transcript.tool_group.past_web", {"count": count})
+
+
+def tool_group_thinking() -> Msg:
+    return Msg("relay.transcript.tool_group.thinking", {})
+
+
+def tool_group_waiting_for_jobs() -> Msg:
+    return Msg("relay.transcript.tool_group.waiting_for_jobs", {})
+
+
+def tool_group_worked_for(*, duration: str) -> Msg:
+    return Msg("relay.transcript.tool_group.worked_for", {"duration": duration})
+
+
+def tool_group_worked_steps(*, count: int | float) -> Msg:
+    return Msg("relay.transcript.tool_group.worked_steps", {"count": count})
+
+
+def tool_group_worked_steps_partial(*, count: int | float) -> Msg:
+    return Msg("relay.transcript.tool_group.worked_steps_partial", {"count": count})
+
+
+def tool_group_working() -> Msg:
+    return Msg("relay.transcript.tool_group.working", {})
 
 
 def turn_actions(*, label: str, count: int | float) -> Msg:

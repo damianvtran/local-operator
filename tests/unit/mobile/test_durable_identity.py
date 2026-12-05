@@ -264,9 +264,9 @@ def test_more_compressed_rows_than_the_cache_holds_are_read_once(config, monkeyp
     materialised: list[str] = []
     real_materialise = compression._materialise
 
-    def counting_materialise(directory: Path, *args: Any) -> Path:
+    def counting_materialise(directory: Path, *args: Any, **kwargs: Any) -> Path:
         materialised.append(directory.name)
-        return real_materialise(directory, *args)
+        return real_materialise(directory, *args, **kwargs)
 
     monkeypatch.setattr(compression, "_materialise", counting_materialise)
     second = [_durable_identity(directory) for directory in directories]
@@ -286,11 +286,18 @@ def test_a_listing_never_reinflates_when_the_cache_cannot_be_made(config, monkey
     ]
     (directories[0] / "desktop.json").write_text(json.dumps({"cwd": "/from/marker"}))
 
-    def no_room(*_args: Any) -> Path:
-        raise compression.ArchiveCacheUnavailable("no room")
+    space_checks: list[str] = []
 
-    monkeypatch.setattr(compression, "_materialise", no_room)
-    identities = [_durable_identity(directory) for directory in directories]
+    def no_space(cache_entry: Path) -> int:
+        space_checks.append(cache_entry.name)
+        return 0
+
+    # Simulate the volume, not the materializer: the resolver must take its
+    # real low-space branch and the listing must still refuse to restore.
+    with monkeypatch.context() as low_disk:
+        low_disk.setattr(compression, "_free_bytes", no_space)
+        identities = [_durable_identity(directory) for directory in directories]
+    assert space_checks == [d.name for d in directories]
     assert [compression.plain_path(d).exists() for d in directories] == [False] * 5
     assert all(compression.archive_path(d) is not None for d in directories)
     # The journal is skipped, the marker is not.
@@ -298,8 +305,6 @@ def test_a_listing_never_reinflates_when_the_cache_cannot_be_made(config, monkey
     assert identities[1] == _DurableIdentity()
 
     # Not memoised: once space frees up the model appears.
-    monkeypatch.undo()
-    monkeypatch.setattr("local_operator.paths.config_dir", lambda: config)
     assert _durable_identity(directories[1]).selector == "openai/gpt-5"
     assert _durable_identity(directories[1]).effort == "high"
 

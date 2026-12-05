@@ -274,17 +274,18 @@ def test_state_root_edits_stay_critical(home: Path, ui: Path, command: str) -> N
 @pytest.mark.parametrize(
     "command",
     [
-        f"cd {UI} && for d in .worktrees/*; do rm -rf $d; done",
         f"cd {WT} && for f in src/*; do g=$f; rm -rf x-$g; done",
         f"cd {WT} && for f in src/*; do cd $f && sed -i '' /x/d *.json; done",
     ],
-    ids=["loop-delete", "derived-delete", "cd-into-loop-var"],
+    ids=["derived-delete", "cd-into-loop-var"],
 )
 def test_glob_loop_variable_stays_opaque_outside_a_whole_word_write(
     home: Path, ui: Path, command: str
 ) -> None:
-    """Pinning is for writes of exactly ``$f``: deletes and derived uses keep HIGH."""
+    """Derived uses and cd-into-loop-var stay opaque (HIGH); clean glob-bound
+    delete loops resolve to their glob targets instead of collapsing opaque."""
     assert _classify(home, command).risk is Risk.HIGH
+    assert _classify(home, f"cd {UI} && for d in .worktrees/*; do rm -rf $d; done").risk is Risk.LOW
 
 
 def test_preview_shows_the_field_command_settling(home: Path, ui: Path) -> None:

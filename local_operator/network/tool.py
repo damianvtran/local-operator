@@ -660,7 +660,9 @@ def _describe_approval(args: dict[str, Any], _cwd: str) -> str:
     return f"{detail}{f' ({target})' if target else ''}"
 
 
-async def _run_cli(argv: list[str], timeout: float) -> tuple[int, str, str]:
+async def _run_cli(
+    argv: list[str], timeout: float, *, source_session: str | None = None
+) -> tuple[int, str, str]:
     """``(returncode, stdout, stderr)`` from one CLI invocation.
 
     The child's stdin is /dev/null on purpose: the CLI's own human step (``join``)
@@ -668,15 +670,20 @@ async def _run_cli(argv: list[str], timeout: float) -> tuple[int, str, str]:
     happens to be. A timed-out child is killed AND reaped — a killed-but-unwaited
     subprocess is how a tool leaves a process behind on the fleet.
     """
+    # A child of a model tool call: never hand it the desktop plane bearer
+    # (#3022 r2 M2 sweep). Only create needs the owning session's attribution.
+    env = _withheld_env()
+    if source_session is not None:
+        from local_operator.secrets.access import SESSION_ID_ENV
+
+        env[SESSION_ID_ENV] = source_session
     process = await asyncio.create_subprocess_exec(
         *_cli_argv(),
         *argv,
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
-        # A child of a model tool call: never hand it the desktop plane bearer
-        # (#3022 r2 M2 sweep). `lop network` reaches the mesh, not the desktop plane.
-        env=_withheld_env(),
+        env=env,
     )
     try:
         out, err = await asyncio.wait_for(process.communicate(), timeout)
@@ -1299,14 +1306,29 @@ def _render(action: str, payload: dict[str, Any], *, show_removed: bool = False)
             # of it (the CLI renders the owner's words verbatim, and a second
             # vocabulary for "did it stop" is the thing that gets out of step).
             sentence = str(payload.get("detail") or payload.get("message") or "").strip()
-            return [sentence] if sentence else [json.dumps(payload, sort_keys=True)]
-        from local_operator.resume import peer_reason_words, session_state_words
+            lines = [sentence] if sentence else [json.dumps(payload, sort_keys=True)]
+            from local_operator.skills.manifest import (
+                skill_transfer_receipt,
+                skill_transfer_status,
+            )
+
+            if sentence and (status := skill_transfer_status(payload.get("skill_selection"))):
+                # The structured payload does not reach the model. A create's
+                # admission sentence alone says nothing about its skill pin.
+                lines.append(skill_transfer_receipt(status)["message"])
+            return lines
+        from local_operator.resume import (
+            english_status_render,
+            peer_reason_words,
+            session_row_state_words,
+        )
 
         lines = [
             "  ".join(
                 part
                 for part in (
-                    f"{session_state_words(str(row.get('state') or '')) or '?':10}",
+                    # The row's boot claim too (PR #4572 QA Q6); English, as a tool result.
+                    f"{session_row_state_words(row, render=english_status_render) or '?':10}",
                     str(row.get("conversation_name") or "").strip() or "(untitled)",
                     str(row.get("session_id") or ""),
                     "on "
@@ -1367,7 +1389,14 @@ def _render(action: str, payload: dict[str, Any], *, show_removed: bool = False)
                 # round 1, code findings 4 and 5). The markers and the scrub boundary stay
                 # exactly where they are; the CLI's field is named so the heuristic cannot
                 # eat the one fact this listing exists to convey.
-                lines.append(f"  {row.get('credential_name')}  {row.get('kind')}  owner: {owner}")
+                # ``label`` before ``kind`` (lend honesty, agent review round 1 M1):
+                # ``kind`` stays the wire type, ``label`` names the serving arm, so an
+                # agent relaying this view says "gh CLI login (full account)" rather
+                # than ``github-app`` — the same choice the CLI listing makes.
+                shown_kind = row.get("label") or row.get("kind")
+                lines.append(f"  {row.get('credential_name')}  {shown_kind}  owner: {owner}")
+                if row.get("source") == readiness_mod.GITHUB_SOURCE_GH:
+                    lines.append(f"      {readiness_mod.GITHUB_BROAD_TOKEN_NOTE}")
         # THE SAME BLOCK THE CLI PRINTS, through the one renderer
         # (``readiness.shareable_lines``): the device-level ledger of what this device
         # could offer — the shareability preflight design §2 added, so an agent asked
@@ -1409,6 +1438,9 @@ def _render(action: str, payload: dict[str, Any], *, show_removed: bool = False)
             withheld = str(row.get("withheld") or "")
             if withheld:
                 line += f" — will not travel: {mcpdefs.shape_likeness(withheld)}"
+            # Same marker as the CLI's `state` for a server this device turned off.
+            if row.get("disabled") and not origin:
+                line += " — disabled: not sent; peers withdraw an unedited mirror of it"
             lines.append(line)
         return lines or ["no user-scope MCP servers on this device"]
     if action == "member_rm":
@@ -1527,6 +1559,9 @@ async def execute_network(
     try:
         if parked:
             code, stdout, stderr = await _start_parked_join(argv)
+        elif params.action == "sessions" and params.create and context is not None:
+            source_session = Path(context.session_dir).name if context.session_dir else ""
+            code, stdout, stderr = await _run_cli(argv, timeout, source_session=source_session)
         else:
             code, stdout, stderr = await _run_cli(argv, timeout)
     except (asyncio.TimeoutError, TimeoutError):

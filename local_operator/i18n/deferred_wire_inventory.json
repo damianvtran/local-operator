@@ -7,11 +7,12 @@
         {
           "path": "local_operator/settings_io.py",
           "symbol": "settings_io._t",
-          "note": "registry label/help copy rendered into plain strings; /v1/settings carries the strings, never a code. Heavy-job section title/description and setting label/help/two choice descriptions add six calls at this same _t render point, not envelope identities."
+          "note": "registry label/help copy rendered into plain strings; /v1/settings carries the strings, never a code. Heavy-job section title/description and setting label/help/two choice descriptions add six calls at this same _t render point, not envelope identities. The mcp.result_normalization row (label/help, three choice labels and descriptions) adds eight more _t calls at this render point, likewise plain strings. The mcp.search_snippet_chars row (label/help) adds two more, likewise plain strings. The mcp.result_text_rendering row (label/help) adds two more, likewise plain strings. The web_search.claude_subscription_search row (label/help) adds two more, likewise plain strings."
         }
       ],
       "references": {
-        "settings_io.py": 872
+        "settings_io.py": 908,
+        "tui/app.py": 1
       }
     },
     "wire.settings.hub_defaults": {
@@ -206,8 +207,11 @@
         }
       ],
       "references": {
-        "remote_compute/cli.py": 51,
-        "remote_compute/config.py": 3
+        "remote_compute/cli.py": 50,
+        "remote_compute/config.py": 3,
+        "remote_compute/messages.py": 23,
+        "remote_compute/tiers.py": 4,
+        "server/routes/desktop_remote_compute.py": 5
       }
     },
     "wire.slash": {
@@ -225,7 +229,7 @@
         }
       ],
       "references": {
-        "slash_commands.py": 54
+        "slash_commands.py": 56
       }
     },
     "wire.slash.library": {
@@ -299,10 +303,30 @@
           "path": "local_operator/settings_io.py",
           "symbol": "settings_io._keymap_copy -> settings_io._t",
           "note": "hotkey row label/help merged into the settings registry as plain strings; /v1/settings carries the strings, never a code"
+        },
+        {
+          "path": "local_operator/keymap.py",
+          "symbol": "keymap._apply_send_copy -> keymap._keymap_t",
+          "note": "send-row label/help resolved into the registry so group_conflict names the other row in-process as a plain string; no code leaves the process"
         }
       ],
       "references": {
-        "settings_io.py": 12
+        "keymap.py": 8,
+        "settings_io.py": 52
+      }
+    },
+    "wire.settings.transcript_display": {
+      "reason": "transcript layout row label/help and its two choice labels/descriptions rendered by settings_io._t as plain strings; the slash command reuses the rendered label as a receipt, never a code",
+      "render_points": [
+        {
+          "path": "local_operator/settings_io.py",
+          "symbol": "settings_io._t",
+          "note": "the `display.transcript_display` row's label/help/choices merged into the settings registry as plain strings; /v1/settings carries the strings, never a code"
+        }
+      ],
+      "references": {
+        "settings_io.py": 8,
+        "tui/app.py": 4
       }
     },
     "wire.language_receipts": {
@@ -386,12 +410,24 @@
       "render_points": [
         {
           "path": "local_operator/session/catalog.py",
-          "symbol": "CatalogEntry._stop_label (render)",
-          "note": "row status label suffix rendered with the memoised label locale and printed verbatim by clients"
+          "symbol": "_terminal_label (render)",
+          "note": "complete messages selected by CatalogEntry.status (terminal rungs via _stop_label/_error_label, and since PR #4334 the live rungs: approval/answer needed, wedged heartbeat, working, unseen completion, attached, ready/exec headless, dormant, complete, recent, waiting) and rendered by _terminal_label with the memoised config-owned label locale; clients receive finished status strings, not wire.session_status envelope identities. Reviewed reference census includes the whole-message selectors at this existing in-process boundary."
+        },
+        {
+          "path": "local_operator/i18n/duration_message.py",
+          "symbol": "format_duration (render callback)",
+          "note": "Shared four-branch duration selection immediately renders each generated key through the caller-owned callback and rejects non-string results. session/catalog.status_duration supplies _terminal_label with the config-owned locale; info/copy.info_duration supplies _duration_info_text with the active Info locale and actual source provenance. Both return finished strings, never envelope identities."
+        },
+        {
+          "path": "local_operator/resume.py",
+          "symbol": "session_row_state_words (render)",
+          "note": "Since PR #4588: a federated row that is stored plus a starting/not_responding boot claim selects booting / booting_not_answering (with format_duration through the same callback) and renders them immediately with the caller's render — tr(\"wire.session_status\") in the active locale for the `lop network sessions` CLI table (network/cli.py), english_status_render (messages.render, locale en) for the model-facing network tool listing (network/tool.py) and sessions tool state line (tools/builtin.py). Returns a finished str that is printed or embedded in tool text; no Msg, code or envelope leaves the function."
         }
       ],
       "references": {
-        "session/catalog.py": 2
+        "i18n/duration_message.py": 5,
+        "resume.py": 2,
+        "session/catalog.py": 28
       }
     },
     "wire.sessions": {
@@ -401,10 +437,29 @@
           "path": "local_operator/tools/builtin.py",
           "symbol": "tools.builtin (_sessions_copy)",
           "note": "sessions tool stop/park receipts, refusals and approval prompts; returned as ToolResult text and approval-prompt strings, never as a key"
+        },
+        {
+          "path": "local_operator/network/cli.py",
+          "symbol": "network.cli (_stop_if_idle_line)",
+          "note": "`lop network sessions --stop-if-idle` human refusal line, the same reason-keyed stop_refused_* sentences the sessions tool shows; printed as finished text to stdout, never as a key (--json keeps the owner's detail)"
         }
       ],
       "references": {
-        "tools/builtin.py": 19
+        "network/cli.py": 2,
+        "tools/builtin.py": 17
+      }
+    },
+    "wire.sessions_remote_stop": {
+      "reason": "sessions tool remote idle-only stop receipts and approval prompt rendered in-process by tools/builtin.py (_sessions_remote_stop_copy) and returned as finished tool text",
+      "render_points": [
+        {
+          "path": "local_operator/tools/builtin.py",
+          "symbol": "tools.builtin (_sessions_remote_stop_copy)",
+          "note": "remote idle-only stop receipts, refusals and its approval prompt; returned as ToolResult text and approval-prompt strings, never as a key"
+        }
+      ],
+      "references": {
+        "tools/builtin.py": 13
       }
     },
     "wire.operator_setup": {
@@ -472,6 +527,169 @@
         "network/credentials/github.py": 29,
         "network/credentials/messages.py": 5,
         "network/readiness.py": 11
+      }
+    },
+    "wire.errors.bedrock": {
+      "reason": "Amazon Bedrock error remedies and connection-check results rendered in-process by providers/bedrock/errors.py and providers/bedrock/check.py (_text = render_resolved), and server/routes/auth.py renders refusal envelopes with machine-category codes; all carry finished text, never a catalogue key",
+      "render_points": [
+        {
+          "path": "local_operator/providers/bedrock/errors.py",
+          "symbol": "_text / _keys (no_credentials_text, *_error builders, classify_credential_error, provider_error_for)",
+          "note": "Bedrock runtime and credential-resolution remedies rendered in-process via render_resolved and raised as ProviderError text, never a key"
+        },
+        {
+          "path": "local_operator/providers/bedrock/check.py",
+          "symbol": "_text / _keys (check_connection)",
+          "note": "connection-check results rendered in-process via render_resolved and returned as KeyCheck text, never a key"
+        },
+        {
+          "path": "local_operator/server/routes/auth.py",
+          "symbol": "_bedrock_refusal / _bedrock_keys",
+          "note": "Msg.envelope renders text in-process and overrides the namespace ID with the desktop machine-category code; clients never resolve a deferred key"
+        }
+      ],
+      "references": {
+        "providers/bedrock/check.py": 2,
+        "providers/bedrock/errors.py": 2,
+        "server/routes/auth.py": 2
+      }
+    },
+    "wire.login.bedrock": {
+      "reason": "Amazon Bedrock login copy rendered in-process through render_resolved by providers/bedrock/login.py, providers/bedrock/sso_login.py, providers/auth_cli.py, server/utils/desktop_auth.py and tui/app.py; callbacks and operation snapshots carry finished text, never a catalogue key",
+      "render_points": [
+        {
+          "path": "local_operator/providers/bedrock/login.py",
+          "symbol": "_t / login_bedrock",
+          "note": "_t delegates to render_resolved before choices, fields, progress and LoginError text reach callbacks"
+        },
+        {
+          "path": "local_operator/providers/bedrock/sso_login.py",
+          "symbol": "_run_once",
+          "note": "render_resolved finishes URL instructions and progress before LoginCallbacks"
+        },
+        {
+          "path": "local_operator/providers/auth_cli.py",
+          "symbol": "_aws_callbacks",
+          "note": "render_resolved finishes terminal prompts and invalid-choice text"
+        },
+        {
+          "path": "local_operator/server/utils/desktop_auth.py",
+          "symbol": "DesktopAuth._run_bedrock_sso",
+          "note": "render_resolved finishes operation messages before snapshots cross the wire"
+        },
+        {
+          "path": "local_operator/tui/app.py",
+          "symbol": "OperatorApp._bedrock_login_callbacks",
+          "note": "render_resolved finishes picker title and field hint before local picker or relay serialization"
+        }
+      ],
+      "references": {
+        "providers/auth_cli.py": 1,
+        "providers/bedrock/login.py": 2,
+        "providers/bedrock/sso_login.py": 1,
+        "server/utils/desktop_auth.py": 1,
+        "tui/app.py": 1
+      }
+    },
+    "wire.providers.reauth": {
+      "reason": "Google sign-in recovery notice and login-status state words rendered in-process: providers/failover.py::sign_in_required_text (render_record) and providers/auth_cli.py::_sign_in_required_state (render_resolved); the session notice and the login-status line carry finished text, never a catalogue key",
+      "render_points": [
+        {
+          "path": "local_operator/providers/failover.py",
+          "symbol": "sign_in_required_text",
+          "note": "render_record finishes the sentence in-process; the English copy becomes ProviderError text and the user-locale copy (display=True) becomes a NoticeEvent text with no code"
+        },
+        {
+          "path": "local_operator/providers/auth_cli.py",
+          "symbol": "_sign_in_required_state",
+          "note": "render_resolved finishes the state word before format_logins composes the plain login-status line"
+        }
+      ],
+      "references": {
+        "providers/auth_cli.py": 1,
+        "providers/failover.py": 3
+      }
+    },
+    "wire.errors.sdk_spec": {
+      "reason": "SDK specification refusals rendered in-process by session/spec.py and sdk.py through spec_refusal_text (active locale) and raised as a one-string SessionSpecError; the exception carries finished text, never a catalogue key",
+      "render_points": [
+        {
+          "path": "local_operator/session/spec.py",
+          "symbol": "spec_refusal_text / SessionSpec.__post_init__",
+          "note": "every keyed refusal is wrapped in spec_refusal_text, which renders the active locale before SessionSpecError(str) is raised; the exception has no code/params attribute"
+        },
+        {
+          "path": "local_operator/sdk.py",
+          "symbol": "open_session / spawn_session / _refuse_attach_extras / _refuse_spawn_extras",
+          "note": "same spec_refusal_text wrapper; the SDK raises finished text in the embedding process and never serialises a catalogue key"
+        }
+      ],
+      "references": {
+        "sdk.py": 16,
+        "session/spec.py": 28
+      }
+    },
+    "wire.team_integrations": {
+      "reason": "Team Integrations consent-card copy rendered in-process by team_bridge/integrations.py::ask_question; the integrations tool files the finished question and option labels as plain strings, never a catalogue key",
+      "render_points": [
+        {
+          "path": "local_operator/team_bridge/integrations.py",
+          "symbol": "ask_question",
+          "note": "tr renders every key before constructing the plain question and option labels/descriptions; integrations_tool._Run.file_ask files those finished strings and retains affirm/decline as text"
+        }
+      ],
+      "references": {
+        "team_bridge/integrations.py": 2
+      }
+    },
+    "wire.runtime_memory": {
+      "reason": "per-runtime memory guard settings rows rendered by settings_io._t, and the sessions tool's force-stop hint and approval prompt rendered in-process as plain strings",
+      "render_points": [
+        {
+          "path": "local_operator/settings_io.py",
+          "symbol": "settings_io._t",
+          "note": "section, row and choice copy rendered as plain strings"
+        },
+        {
+          "path": "local_operator/tools/builtin.py",
+          "symbol": "builtin._runtime_memory_copy",
+          "note": "stop refusal hint and forced-stop approval prompt rendered as plain strings"
+        }
+      ],
+      "references": {
+        "settings_io.py": 10,
+        "tools/builtin.py": 4
+      }
+    },
+    "wire.vpn": {
+      "reason": "VPN keep-alive settings section, row labels, help text, choice descriptions rendered in-process by settings_io._t, VPN inbox alerts rendered in-process by vpn/coordinator.py, and CLI/service validation errors rendered in-process by vpn/cli.py and vpn/install.py as plain strings",
+      "render_points": [
+        {
+          "path": "local_operator/settings_io.py",
+          "symbol": "settings_io._t",
+          "note": "VPN keep-alive section, row, placeholder and choice copy rendered as plain strings"
+        },
+        {
+          "path": "local_operator/vpn/coordinator.py",
+          "symbol": "coordinator._t",
+          "note": "NeedsPerson and pre-expiry inbox alert titles and bodies rendered in-process as plain strings"
+        },
+        {
+          "path": "local_operator/vpn/cli.py",
+          "symbol": "cli._t",
+          "note": "VPN enable flag validation errors rendered in-process as plain strings"
+        },
+        {
+          "path": "local_operator/vpn/install.py",
+          "symbol": "install._t",
+          "note": "launchctl kickstart supervisor errors rendered in-process as plain strings"
+        }
+      ],
+      "references": {
+        "settings_io.py": 17,
+        "vpn/cli.py": 7,
+        "vpn/coordinator.py": 6,
+        "vpn/install.py": 4
       }
     }
   }

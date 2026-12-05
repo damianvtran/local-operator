@@ -8,6 +8,7 @@ in the exec-startup and sdk/spec tests.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from typing import TypedDict
 
@@ -442,17 +443,66 @@ def test_check_errors_are_bounded() -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("schema", [None, RAW_SCHEMA], ids=["format-only", "schema"])
+@pytest.mark.parametrize("fmt", ["json", "yaml", "toml"])
+def test_system_block_scopes_format_to_presentation(fmt, schema) -> None:
+    block = OutputContract(format=fmt, schema=schema).system_block()
+    assert block.startswith(
+        "Final response format (not additional task requirements):\n"
+        "Follow the task’s instructions for gathering evidence and deciding when to stop. "
+        "Once the task is done, use the format below. Do not gather more evidence merely to "
+        "satisfy this format; keep the task’s rules for unknown or unavailable information. "
+        "Do not re-read unchanged evidence to format the answer.\n"
+        f"- Format: {fmt}."
+    )
+
+
 def test_system_block_for_json_without_schema() -> None:
     block = OutputContract(format="json").system_block()
-    assert block.startswith("Output contract: the final response for this session is enforced.")
     assert "- Format: json." in block
-    assert "a fenced ```json block is also accepted" in block
+    # Compact and unfenced: the answer is output tokens and is cache-written
+    # into the next turn, so indentation is pure cost; fences are no longer
+    # advertised because advertising them invited the verbose shape.
+    assert (
+        "exactly one JSON value, compact (no indentation, line breaks or code fence), "
+        "and nothing else"
+    ) in block
+    assert "fenced ```json block is also accepted" not in block
+
+
+def test_json_shape_asks_compact_but_the_decoder_still_takes_fenced_and_pretty() -> None:
+    """The instruction tightened, the decoder deliberately did not: a model that
+    ignores "compact, no fence" pays tokens, never a retry. One spelling feeds the
+    announcement and the retry message (review R-5), so both carry it."""
+    contract = OutputContract(
+        format="json",
+        schema={"type": "object", "properties": {"x": {"type": "integer"}}, "required": ["x"]},
+    )
+    assert "compact (no indentation" in contract.instructions()
+    value = {"x": 1}
+    compact = json.dumps(value, separators=(",", ":"))
+    pretty = json.dumps(value, indent=2)
+    for text in (compact, pretty, f"```json\n{pretty}\n```", f"```\n{compact}\n```"):
+        assert contract.check(text).ok, text
+    # YAML/TOML keep their fence clause: they have no compact form to ask for.
+    assert "a fenced ```yaml block is also accepted" in OutputContract(format="yaml").system_block()
 
 
 def test_system_block_embeds_the_whole_schema() -> None:
     block = OutputContract(format="json", schema=RAW_SCHEMA).system_block()
     assert "- It must validate against this schema (JSON Schema): {" in block
     assert '"required"' in block
+
+
+def test_system_block_schema_is_compact_and_order_preserving() -> None:
+    """The schema rides every request, so it is announced minified — and the
+    caller's key order is kept (no ``sort_keys``), since it can carry meaning."""
+    block = OutputContract(format="json", schema=RAW_SCHEMA).system_block()
+    line = next(line for line in block.splitlines() if "(JSON Schema): " in line)
+    announced = line.split("(JSON Schema): ", 1)[1]
+    assert announced == json.dumps(RAW_SCHEMA, separators=(",", ":"))
+    assert "\n" not in announced and ": " not in announced and ", " not in announced
+    assert json.loads(announced) == RAW_SCHEMA
 
 
 def test_system_block_for_markdown_lists_sections() -> None:
@@ -547,3 +597,57 @@ async def test_the_quiet_end_tool_is_absent_under_an_output_contract(tmp_path) -
         assert "no_reply" in {tool.name for tool in session._tools}, "clearing restores it"
     finally:
         await session.dispose()
+
+
+def test_only_generated_titles_and_pure_nullable_primitives_compact() -> None:
+    from jsonschema import Draft202012Validator
+    from pydantic import Field
+
+    class Parcel(BaseModel):
+        tracking_number: str
+        attempt_count: int | None = None
+        # Explicit, even though it happens to match the default derivation.
+        custom_label: str = Field("x", title="Custom Label")
+        cost: float | None = Field(None, ge=0, description="USD per parcel")
+
+    before = Parcel.model_json_schema()
+    contract = OutputContract("json", Parcel)
+    after = json.loads(contract.system_block().split("JSON Schema): ")[1])
+    props = after["properties"]
+    assert list(props) == list(before["properties"])
+    assert props["attempt_count"] == {"default": None, "type": ["integer", "null"]}
+    assert props["custom_label"]["title"] == "Custom Label"
+    assert props["cost"]["description"] == "USD per parcel"
+    assert props["cost"]["anyOf"] == before["properties"]["cost"]["anyOf"]
+    assert Parcel.model_json_schema() == before
+    a, b = (Draft202012Validator(s) for s in (before, after))
+    for key in props:
+        for value in (None, True, 0, -1, 3.14, "CA", [], {}):
+            obj = {"tracking_number": "abc", key: value}
+            assert a.is_valid(obj) == b.is_valid(obj)
+    assert contract.check('{"tracking_number":"a","cost":-1}').ok is False
+
+
+def test_raw_schema_and_deep_pydantic_ref_targets_stay_byte_stable() -> None:
+    from pydantic import ConfigDict
+
+    class Pointer(BaseModel):
+        model_config = ConfigDict(
+            json_schema_extra={
+                "allOf": [{"$dynamicRef": "#/properties/value/anyOf/0"}],
+                "dependentRequired": {"value": ["name"]},
+            }
+        )
+        name: str
+        value: str | None
+
+    raw = Pointer.model_json_schema()
+    expected = json.dumps(raw, separators=(",", ":"))
+    for schema in (raw, Pointer):
+        assert OutputContract("json", schema).system_block().endswith(expected)
+    # Raw mappings can reference the branch directly (Pydantic itself rejects
+    # a custom non-definition $ref during ordinary model schema generation).
+    raw["allOf"] = [{"$ref": "#/properties/value/anyOf/0"}]
+    assert (
+        OutputContract("json", raw).system_block().endswith(json.dumps(raw, separators=(",", ":")))
+    )

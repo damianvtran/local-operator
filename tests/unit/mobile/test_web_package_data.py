@@ -47,12 +47,28 @@ PYPROJECT = REPO / "pyproject.toml"
 WEB = PACKAGE_DIR / "mobile" / "web"
 WEB_SRC = WEB / "src"
 
+#: The streaming benchmark harness (`src/bench/`, its Vite config). It is a
+#: developer tool tracked in git through a `!src/bench/` negation in
+#: `mobile/web/.gitignore`, and it does NOT ship: an installed tree has no use
+#: for it, and it would only add weight to a wheel held under a size budget.
+#: Kept out by adding NO package-data glob for it (not by an exclude pattern),
+#: which `test_the_streaming_bench_is_not_shipped` pins; the installed tree's
+#: `tsc -b` does not need it (`tsconfig.node.json` lists the config by name and
+#: an absent file in `include` is not an error).
+BENCH_ONLY = ("src/bench/", "vite.bench.config.ts")
+
 #: What the web tree holds but the wheel does not carry, mirroring the ignore
 #: rules in ``mobile/web/.gitignore`` (plus pnpm's in-tree store): build output,
 #: installed dependencies and tsc's cache. The rule this test enforces is "git
 #: would track it, so an installed tree needs it"; anything else reaching this
 #: list means the exclusions here and that file have drifted apart.
-NOT_SHIPPED = ("dist/", "node_modules/", ".pnpm-store/", "*.tsbuildinfo")
+NOT_SHIPPED = (
+    "dist/",
+    "node_modules/",
+    ".pnpm-store/",
+    "*.tsbuildinfo",
+    *BENCH_ONLY,
+)
 
 #: The extensions a bundler consumes as source rather than as data. Everything
 #: else a source names is an asset, and an asset has to ship as package data.
@@ -218,6 +234,10 @@ def _imported_specs() -> list[tuple[str, str]]:
     for path in sorted(WEB_SRC.rglob("*")):
         if not path.is_file():
             continue
+        # The benchmark is not in the installed tree, so nothing there resolves
+        # its imports (see BENCH_ONLY).
+        if path.relative_to(WEB).as_posix().startswith("src/bench/"):
+            continue
         if path.suffix not in SOURCE_SUFFIXES:
             continue
         pattern = CSS_IMPORT_RE if path.suffix == ".css" else IMPORT_RE
@@ -227,6 +247,21 @@ def _imported_specs() -> list[tuple[str, str]]:
             for match in pattern.finditer(text)
         ]
     return found
+
+
+def test_the_streaming_bench_is_not_shipped() -> None:
+    """The bench stays out of the wheel: tracked in git, matched by no
+    package-data glob. A glob added to "fix" the shipping test would put it in."""
+    globs = _package_data_globs()
+    bench = [
+        path.relative_to(PACKAGE_DIR).as_posix()
+        for path in [*(WEB / "src" / "bench").rglob("*"), WEB / "vite.bench.config.ts"]
+        if path.is_file()
+    ]
+    assert bench, "the bench harness is gone; drop BENCH_ONLY and this test"
+    assert not [relative for relative in bench if _shipped(relative, globs)]
+    tracked = _tree_files()
+    assert not [path for path in tracked if "/bench/" in path or "vite.bench" in path]
 
 
 def test_every_file_in_the_web_tree_ships() -> None:
