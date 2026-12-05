@@ -123,11 +123,20 @@ def run_service(
             for req in requirements:
                 if stop:
                     break
+                # Pass same-provider sibling profiles so the coordinator defers
+                # cleanly while another profile holds AWS VPN Client's single
+                # connection-establishment slot instead of colliding on port 35001.
+                peer_profiles = tuple(
+                    other.profile_name
+                    for other in requirements
+                    if other.provider == req.provider and other.profile_name != req.profile_name
+                )
                 rep = coord.ensure(
                     req,
                     auth_timeout_s=auth_timeout_s,
                     native_settle_s=0,
                     defer_while_active_s=float(settings.defer_while_active_s),
+                    peer_profiles=peer_profiles,
                 )
                 coord.check_pre_expiry_warning(req, rep)
                 # Adapter errors carry stable, sanitized diagnoses. Other

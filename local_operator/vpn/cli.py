@@ -479,6 +479,14 @@ def _cmd_ensure(
             auth_timeout_s=float(getattr(args, "auth_timeout", 35.0)),
             defer_while_active_s=defer_s,
             force=bool(getattr(args, "force", False)),
+            # Include all configured same-provider siblings (even when targeting
+            # a single profile) so CLI ensure defers cleanly when a sibling is
+            # establishing a connection.
+            peer_profiles=tuple(
+                other.profile_name
+                for other in requirements
+                if other.provider == req.provider and other.profile_name != req.profile_name
+            ),
         )
         for req in targets
     ]

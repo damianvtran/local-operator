@@ -23,6 +23,7 @@ import { cn } from "../lib/cn";
 import { messageRuntime, useLocaleSnapshot } from "../store";
 import { segmentLabel } from "../lib/condense-copy";
 import {
+	buildThinkingHeader,
 	buildToolGroupHeader,
 	formatCompactDuration,
 } from "../lib/tool-group-header";
@@ -193,41 +194,23 @@ export function CalmReceiptBar({
 	);
 }
 
-export function TurnBar({
-	entry,
-	pid,
-	open,
-	onToggle,
-	activeFallbackElapsedS = null,
-	children,
+/**
+ * The live elapsed clock shared by every bar that says "this is running now":
+ * the grouped `TurnBar` and the pre-first-row `PendingTurnBar`. ONE clock rule
+ * (anchor once, only ever move the start earlier, tick locally each second) so
+ * the two can never disagree about how long the same turn has been working.
+ */
+function useLiveElapsed({
+	trackElapsed,
+	reportedStart,
+	reportedWorkedS,
+	fallbackS,
 }: {
-	entry: Extract<CondenseEntry, { kind: "turn" }>;
-	pid: string;
-	open: boolean;
-	onToggle: () => void;
-	/** Optional live activity age (seconds) from the projection for rejoin seeding. */
-	activeFallbackElapsedS?: number | null;
-	children: ReactNode;
-}) {
-	const { segment } = entry;
-	const { uiLocale } = useLocaleSnapshot();
-	const expanded = open || segment.focusHeld === true;
-
-	// Anchor the live elapsed clock once when this segment first becomes active,
-	// incorporating any already-reported tool duration (or projection age on
-	// rejoin) and never resetting forward between tool calls in the same group.
-	// Head-cut (`partial: true`) segments intentionally withhold elapsed time
-	// because earlier work above the loaded window is unknown.
-	const trackElapsed = segment.active && !segment.facts.partial;
-	const reportedStart = segment.facts.activeStartedAtMs;
-	const reportedWorkedS = segment.facts.rawWorkedS ?? 0;
-	const fallbackS =
-		activeFallbackElapsedS !== null &&
-		Number.isFinite(activeFallbackElapsedS) &&
-		activeFallbackElapsedS > 0
-			? activeFallbackElapsedS
-			: 0;
-
+	trackElapsed: boolean;
+	reportedStart: number | null;
+	reportedWorkedS: number;
+	fallbackS: number;
+}): number {
 	const [clock, setClock] = useState<{ startMs: number; nowMs: number } | null>(null);
 
 	useLayoutEffect(() => {
@@ -274,7 +257,128 @@ export function TurnBar({
 		trackElapsed && clock !== null
 			? Math.floor(Math.max(0, clock.nowMs - clock.startMs) / 1000)
 			: 0;
+
+	return liveElapsedS;
+}
+
+/**
+ * The turn bar BEFORE the turn has any row that can carry it.
+ *
+ * Between submit and the first tool/text row a live turn has nothing in the
+ * transcript to say "the agent is working": the grouped `TurnBar` only exists
+ * once a tool row does. Since the standalone working line left the main
+ * session (#4805) that window read as a dead screen, and putting a second,
+ * differently-styled line back would be the duplicate that PR removed. This is
+ * the SAME bar in its first state instead: the same box (`min-h-11 px-2 py-2`
+ * and the same type), the same `IntentShimmer` sweep and `Thinking` copy the
+ * grouped bar already uses between tool calls (`buildThinkingHeader`), and the
+ * same live clock (`useLiveElapsed`, withheld under the same 10 s threshold).
+ *
+ * It is a `div`, not a button: there is nothing to expand yet, so no chevron
+ * and no hover/press ground. The chevron is the only part that appears when the
+ * real bar takes over - it trails the label and the clock, so nothing that is
+ * already on screen moves at the handoff. The transcript mounts at most one of
+ * the two (`probeNewestTurn`), never both.
+ *
+ * `stilled` (an outage, or a pending approval/ask) is the grouped bar's own
+ * blocked state: the shimmer stops and the clock is hidden, but the bar STAYS
+ * MOUNTED in the same box. Unmounting it pulled 52 px out of the column and put
+ * them back on reconnect, which moved the user's bubble twice and left nothing on
+ * screen to say the turn was still there. The clock keeps counting underneath so
+ * it resumes on the true age rather than restarting.
+ *
+ * The region is a polite live region so `Thinking` is announced once, and the
+ * ticking clock is `aria-hidden`: a once-a-second value inside a live region is
+ * read out every tick. (The grouped bar is a plain button with no live region,
+ * so its clock never had this problem.)
+ */
+export function PendingTurnBar({
+	startedAtMs,
+	stilled = false,
+}: {
+	startedAtMs: number;
+	stilled?: boolean;
+}) {
+	const liveElapsedS = useLiveElapsed({
+		trackElapsed: true,
+		reportedStart: startedAtMs,
+		reportedWorkedS: 0,
+		fallbackS: 0,
+	});
+	const header = buildThinkingHeader();
+	const showElapsed = !stilled && liveElapsedS >= LIVE_ELAPSED_THRESHOLD_S;
+	return (
+		<div
+			role="status"
+			data-pending-turn-bar=""
+			data-pending-turn-stilled={stilled ? "true" : undefined}
+			className="flex min-h-11 w-full items-center gap-1.5 rounded-md px-2 py-2 text-start text-body-sm font-normal select-none"
+		>
+			<IntentShimmer text={header.text} active={!stilled} thinkingGap className="min-w-0" />
+			{showElapsed ? (
+				<span
+					aria-hidden="true"
+					data-tool-group-elapsed=""
+					className="lo-tool-group-elapsed shrink-0 text-meta text-ink-dim tabular-nums"
+				>
+					{formatCompactDuration(liveElapsedS)}
+				</span>
+			) : null}
+		</div>
+	);
+}
+
+export function TurnBar({
+	entry,
+	pid,
+	open,
+	onToggle,
+	activeFallbackElapsedS = null,
+	inheritsPendingClock = false,
+	children,
+}: {
+	entry: Extract<CondenseEntry, { kind: "turn" }>;
+	pid: string;
+	open: boolean;
+	onToggle: () => void;
+	/** Optional live activity age (seconds) from the projection for rejoin seeding. */
+	activeFallbackElapsedS?: number | null;
+	/**
+	 * This bar replaced the `PendingTurnBar` in place and was seeded with its
+	 * clock (`stepPendingClock`). Read once at mount: the clock was already on
+	 * screen, so it must not replay the 180 ms fade-in a first-appearing clock
+	 * gets.
+	 */
+	inheritsPendingClock?: boolean;
+	children: ReactNode;
+}) {
+	const { segment } = entry;
+	const { uiLocale } = useLocaleSnapshot();
+	const expanded = open || segment.focusHeld === true;
+
+	// Anchor the live elapsed clock once when this segment first becomes active,
+	// incorporating any already-reported tool duration (or projection age on
+	// rejoin) and never resetting forward between tool calls in the same group.
+	// Head-cut (`partial: true`) segments intentionally withhold elapsed time
+	// because earlier work above the loaded window is unknown.
+	const trackElapsed = segment.active && !segment.facts.partial;
+	const reportedStart = segment.facts.activeStartedAtMs;
+	const reportedWorkedS = segment.facts.rawWorkedS ?? 0;
+	const fallbackS =
+		activeFallbackElapsedS !== null &&
+		Number.isFinite(activeFallbackElapsedS) &&
+		activeFallbackElapsedS > 0
+			? activeFallbackElapsedS
+			: 0;
+
+	const liveElapsedS = useLiveElapsed({ trackElapsed, reportedStart, reportedWorkedS, fallbackS });
 	const showElapsed = trackElapsed && liveElapsedS >= LIVE_ELAPSED_THRESHOLD_S;
+	// Decided at mount and never revisited: toggling the animation class on a span
+	// that is already visible would restart the fade. Only a clock that arrives
+	// already past the threshold was on screen before this bar existed.
+	const [elapsedAlreadyShown] = useState(
+		() => inheritsPendingClock && fallbackS >= LIVE_ELAPSED_THRESHOLD_S,
+	);
 	const elapsedText = showElapsed ? formatCompactDuration(liveElapsedS) : "";
 
 	const group = segment.facts.group;
@@ -329,7 +433,10 @@ export function TurnBar({
 				{showElapsed ? (
 					<span
 						data-tool-group-elapsed=""
-						className="lo-tool-group-elapsed shrink-0 text-meta text-ink-dim tabular-nums"
+						className={cn(
+							"shrink-0 text-meta text-ink-dim tabular-nums",
+							!elapsedAlreadyShown && "lo-tool-group-elapsed",
+						)}
 					>
 						{elapsedText}
 					</span>
