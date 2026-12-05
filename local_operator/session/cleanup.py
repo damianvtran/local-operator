@@ -1261,7 +1261,7 @@ def remove_session_dir(
     # fallback walk and the module's single ``rmtree`` call site — lives in
     # ``_bounded_rmtree``, shared with the scratchpad-content pass.
     try:
-        _bounded_rmtree(target)
+        _audited_rmtree(target, config_dir or target.parent.parent)
     except BaseException as exc:
         # THE RECEIPT ABOVE ALREADY EXISTS, and a removal that did not happen must
         # not be described by it as one that did. The log is append-only, so the
@@ -1542,6 +1542,9 @@ def hand_off_session_dir(
         return HandOffOutcome(False, "its receipt could not be written")
     quarantine_root = Path(config_dir) / "network" / HANDED_AWAY_DIRNAME
     quarantine = quarantine_root / f"{target.name}.{time.time_ns()}.{os.urandom(4).hex()}"
+    from local_operator.guardrails.removals import observe
+
+    removal = observe(target, state_root=Path(config_dir), session_directory=True)
     try:
         quarantine_root.mkdir(parents=True, exist_ok=True)
         # 0700: the tree it holds is a whole conversation on its way out — same user
@@ -1573,7 +1576,7 @@ def hand_off_session_dir(
         target.parent / CLEANUP_LOG_NAME,
     )
     try:
-        _bounded_rmtree(quarantine)
+        _audited_rmtree(quarantine, Path(config_dir), moved_from=removal)
     except OSError:
         logger.warning(
             "session cleanup: %s was quarantined but could not be deleted; "
@@ -1582,11 +1585,8 @@ def hand_off_session_dir(
             exc_info=True,
         )
     else:
-        # The session has LEFT this store, so its outside sidecars would be exactly
-        # as orphaned here as after a plain removal (see
-        # :func:`_drop_session_sidecars`). Only on success: a quarantined tree that
-        # could not be deleted is still this device's copy, and its cache entry is
-        # still the right answer for a recovery by hand.
+        # A surviving quarantine is still this device's copy; the sidecars
+        # remain useful for recovery until physical removal succeeds.
         _drop_session_sidecars(Path(config_dir), target.name)
     return HandOffOutcome(True, "")
 
@@ -1633,7 +1633,7 @@ def sweep_handed_away(config_dir: Path, *, max_age_s: float = HANDED_AWAY_MAX_AG
         except OSError:
             continue
         try:
-            _bounded_rmtree(child)
+            _audited_rmtree(child, config_dir)
         except OSError:
             logger.debug("session cleanup: could not sweep %s", child, exc_info=True)
             continue
@@ -1973,7 +1973,7 @@ def remove_fresh_session_dir(
         contents.get("entries", "?"),
         sessions_dir / CLEANUP_LOG_NAME,
     )
-    _bounded_rmtree(resolved)
+    _audited_rmtree(resolved, config_dir)
     return True
 
 
@@ -2068,6 +2068,19 @@ def _widen_for_removal(root: Path) -> int:
                     exc_info=True,
                 )
     return widened
+
+
+def _audited_rmtree(target: Path, state_root: Path, *, moved_from: Any = None) -> None:
+    from local_operator.guardrails.removals import audited_removal
+
+    with audited_removal(
+        target,
+        source="session_cleanup",
+        state_root=state_root,
+        session_directory=True,
+        moved_from=moved_from,
+    ):
+        _bounded_rmtree(target)
 
 
 def _bounded_rmtree(target: Path) -> None:
@@ -2256,7 +2269,7 @@ def remove_scratchpad_entry(
         return False
     mode = os.lstat(target).st_mode
     if stat.S_ISDIR(mode):
-        _bounded_rmtree(target)
+        _audited_rmtree(target, config_dir or sessions_dir.parent)
     else:
         os.unlink(target)
     return True

@@ -1147,6 +1147,9 @@ async def _run_in_background(
 
     code = params.code
     timeout = params.timeout
+    from local_operator.guardrails.removals import CURRENT_SETTLEMENT
+
+    removal = CURRENT_SETTLEMENT.get()
 
     async def _runner(job_id: str, job_signal: Any, report_progress: Any) -> str:
         appender = getattr(jobs, "append_output", None)
@@ -1215,7 +1218,13 @@ async def _run_in_background(
                     with contextlib.suppress(BaseException):
                         await task
             _forget_kernel()
-            _retire(kernel)
+            if removal is None:
+                _retire(kernel)
+            else:
+                try:
+                    await _close_kernel(kernel)
+                finally:
+                    removal.finish()
 
     # Filled in once ``register`` returns the id; the runner and the teardown
     # hook both need it to drop their tracking entry.
@@ -1263,6 +1272,8 @@ async def _run_in_background(
     except Exception:  # noqa: BLE001 — no slot for the job: kill, don't leak
         _retire(kernel)
         raise
+    if removal is not None:
+        removal.deferred = True
     job_slot["id"] = job_id
     _BACKGROUND_KERNELS[job_id] = kernel.process
     return _text(

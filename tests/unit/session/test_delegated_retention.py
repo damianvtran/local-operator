@@ -795,6 +795,8 @@ def test_the_scrubbed_env_cannot_reach_the_system_credential_helper(tmp_path: Pa
 
 
 def test_removals_are_logged_with_the_delegated_policy_and_an_actor(root: Path) -> None:
+    from local_operator.guardrails.removals import history
+
     _mk(root, "a")
     _mk(root, "b")
     _pass(root, actor="startup")
@@ -808,6 +810,11 @@ def test_removals_are_logged_with_the_delegated_policy_and_an_actor(root: Path) 
         and r["actor"] == "startup"
         for r in rows
     )
+    for sid in ("a", "b"):
+        removed_path = root / "sessions" / sid
+        assert not removed_path.exists()
+        (receipt,) = history(removed_path, state_root=root)
+        assert receipt["source"] == "session_cleanup" and receipt["acting_session"] is None
 
 
 def test_a_second_pass_removes_nothing(root: Path) -> None:

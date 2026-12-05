@@ -453,7 +453,12 @@ def _build_protected(env: Mapping[str, str], scratchpad: str | None, session_id:
         homes=homes,
         own_session=own_session,
         own_scratchpad=own_pad,
-        ledger_files={os.path.join(s, _LEDGER_DIRNAME, _LEDGER_FILENAME) for s in states},
+        ledger_files={
+            os.path.join(s, _LEDGER_DIRNAME, name + sidecar)
+            for s in states
+            for name in (_LEDGER_FILENAME, "removed.sqlite")
+            for sidecar in _EVIDENCE_SUFFIXES
+        },
         credential_dirs=credential_dirs,
         protected_state_paths=protected_state_paths,
         protected_state_dirs=protected_state_dirs,
@@ -3387,6 +3392,10 @@ def _reached_worktrees(
         return RankedTarget(target, Risk.HIGH, REACH_TOO_WIDE)
     if not roots:
         return None
+    if target.op == "delete" and not (target.credential_derived or target.credential_value):
+        from local_operator.guardrails.removals import reached_worktrees
+
+        reached_worktrees(roots)
     foreign: list[str] = []
     own: list[str] = []
     # Roots only an ANCESTOR's row vouches for: still own (``owned_record``),
@@ -4229,7 +4238,12 @@ def classify_targets(
     blind: Sequence[str] = (),
     globstar: bool = False,
     exact_cleanup: frozenset[str] = frozenset(),
+    python_removals: Sequence[str] = (),
 ) -> Verdict:
+    from local_operator.guardrails.removals import capture_targets
+
+    # Reuse the ranked command's bounded glob cache and physical path operands.
+    capture_targets(targets, python_removals, globstar=globstar)
     prot = _protected(env, scratchpad, session_id) if (targets or touched or created) else None
     evidence_hits: list[RankedTarget] = []
     if prot is not None:
@@ -4433,6 +4447,7 @@ def classify_bash(
         created=resolution.created,
         blind=resolution.blind,
         globstar=resolution.globstar,
+        python_removals=resolution.python_removals,
         # ``or``: a test that stubs the helper with ``lambda *_: False`` means none.
         exact_cleanup=_literal_worktree_remove(command, resolution.targets) or frozenset(),
     )

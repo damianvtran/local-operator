@@ -5958,6 +5958,9 @@ async def execute_bash(
             else max(deadline - loop.time(), 0.0)
         )
         effective_timeout = detached_timeout if detached_timeout is not None else params.timeout
+        from local_operator.guardrails.removals import CURRENT_SETTLEMENT
+
+        removal = CURRENT_SETTLEMENT.get()
 
         async def _detached(job_id: str, job_signal: Any, report_progress: Any) -> str:
             # Owns the process from here: waits with the ORIGINAL timeout
@@ -6092,6 +6095,9 @@ async def execute_bash(
                 # job row settles as cancelled rather than completed/failed.
                 await cleanup(kill=True)
                 raise
+            finally:
+                if removal is not None:
+                    removal.finish()
 
             out, err = await asyncio.to_thread(
                 _decode_and_redact_streams, stdout_chunks, stderr_chunks, context
@@ -6173,6 +6179,8 @@ async def execute_bash(
             for reader in readers:
                 if not reader.done():
                     reader.cancel()
+            if removal is not None:
+                removal.finish()
 
         try:
             bg_job_id = cast(Any, jobs).register(
@@ -6194,6 +6202,8 @@ async def execute_bash(
         except Exception:  # noqa: BLE001 — no manager slot: kill, don't leak
             _kill()
             raise
+        if removal is not None:
+            removal.deferred = True
         # Point the pipe readers at the job BEFORE reporting it, and seed the
         # tail with what the foreground phase already collected, so a peek
         # covers the command's whole life rather than starting from whenever it

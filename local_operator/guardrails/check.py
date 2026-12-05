@@ -331,6 +331,11 @@ class CallContext:
     #: would cost a broker round trip per classified call. ``None``: the
     #: lookups run on this process's own environment, as before.
     forge_auth: Callable[[], Mapping[str, str]] | None = None
+    # Only concrete foreign dirty eval targets enter the existing delete gate.
+    eval_delete_paths: tuple[str, ...] = ()
+    # Private witness for the real tool executor, never part of a guard
+    # result, judge prompt, preview, or transcript.
+    removal_paths: dict[str, bool] | None = field(default=None, repr=False, compare=False)
 
 
 #: How far a refusal reaches, appended to every refusal text. Model-facing
@@ -2213,7 +2218,13 @@ def build_delete_case(verdict: Verdict, ctx: CallContext) -> DeleteCase:
             if t.op in _ASKED_OPS:
                 destroying.add(paths[-1])
     paths = list(dict.fromkeys(paths))
+    # A parent can have a family ledger alias for a child's checkout. A
+    # witnessed foreign dirty Python target may not pass on creation alone.
     operator_only = [p for p in dict.fromkeys(operator_only) if p not in paths]
+    if ctx.eval_delete_paths:
+        foreign = frozenset(ctx.eval_delete_paths)
+        operator_only = list(dict.fromkeys([*operator_only, *ctx.eval_delete_paths]))
+        paths = [p for p in paths if p not in foreign]
     operator = operator_of(ctx)
     if ctx.session_id and paths:
         # One task tree, one owner: an ask the operator answered higher in
@@ -2545,9 +2556,36 @@ async def _dangerous_delete(
     command = args.get("command")
     if not isinstance(command, str) or not command.strip():
         return None
-    verdict = classify_bash(
-        command, cwd=ctx.cwd, env=ctx.env, scratchpad=ctx.scratchpad, session_id=ctx.session_id
-    )
+    from local_operator.guardrails.removals import CANDIDATES
+
+    resolved_removals: dict[str, bool] | None = {} if ctx.removal_paths is not None else None
+    token = CANDIDATES.set(resolved_removals)
+    try:
+        verdict = classify_bash(
+            command, cwd=ctx.cwd, env=ctx.env, scratchpad=ctx.scratchpad, session_id=ctx.session_id
+        )
+    finally:
+        CANDIDATES.reset(token)
+    if ctx.removal_paths is not None and resolved_removals is not None:
+        for path, worktree in resolved_removals.items():
+            # Never use a masked spelling as an identity or persist the raw
+            # value. The shared checkpoint redactor knows the shell secrets.
+            if _safe_text(path) == path:
+                ctx.removal_paths[path] = worktree
+    return await _decide_delete(command, verdict, ctx, settings, judge, rule, forked_judge)
+
+
+async def _decide_delete(
+    command: str,
+    verdict: Verdict,
+    ctx: CallContext,
+    settings: GuardSettings,
+    judge: JudgeCall | None,
+    rule: Rule | None,
+    forked_judge: JudgeCall | None,
+    *,
+    tool_name: str = "bash",
+) -> GuardOutcome | None:
     verdict = escalate_asked_targets(verdict, ctx)
     before_consent = verdict
     verdict = apply_cleanup_consent(verdict, ctx)
@@ -2579,7 +2617,9 @@ async def _dangerous_delete(
             # and the log watches non-LOW ratios), but Guard's decision count
             # must include it, or ``pass`` would be missing from the grid.
             _record_decision(DANGEROUS_DELETE_RULE, "low", "allow")
-        return GuardOutcome(blocked=False, destructive=True, warnings=list(verdict.warnings))
+        return GuardOutcome(
+            blocked=False, destructive=True, risk="low", warnings=list(verdict.warnings)
+        )
     targets = _targets_text(verdict)
     risk = verdict.risk
     if branch == BUILTIN_REFUSE_CRITICAL:
@@ -2673,7 +2713,7 @@ async def _dangerous_delete(
     eligible = _scope_eligible(case, verdict, ctx) if forked_judge else {}
     result = await run_judge(
         JudgeBrief(
-            tool="bash",
+            tool=tool_name,
             call_text=command,
             flagged=targets,
             policy=rule.body if rule else "",
@@ -2964,6 +3004,28 @@ async def _check_tool_call(
     outcome: GuardOutcome | None = None
     if tool_name == "bash":
         outcome = await _dangerous_delete(args, ctx, settings, judge, builtin, forked_judge)
+        if outcome is not None and outcome.blocked:
+            return outcome
+    elif tool_name == "eval" and ctx.eval_delete_paths:
+        from local_operator.guardrails.classify import RankedTarget
+        from local_operator.guardrails.resolve import Target
+
+        verdict = Verdict(
+            risk=Risk.HIGH,
+            targets=[
+                RankedTarget(
+                    Target(path=path, op="delete", program="shutil.rmtree"),
+                    Risk.HIGH,
+                    "foreign worktree with tracked or untracked changes",
+                )
+                for path in ctx.eval_delete_paths
+            ],
+        )
+        # Judge the exact effect, not the Python source. The established
+        # delete brief still applies its normal evidence and consent rules.
+        outcome = await _decide_delete(
+            "shutil.rmtree", verdict, ctx, settings, judge, builtin, forked_judge, tool_name="eval"
+        )
         if outcome is not None and outcome.blocked:
             return outcome
     elif tool_name in FILE_DESTINATION_TOOLS:

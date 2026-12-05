@@ -715,6 +715,13 @@ def test_apply_json_receipt_shape_and_file(fx: Fx, capsys: Any) -> None:
     outcomes = {os.path.basename(i["path"]): i["outcome"] for i in payload["items"]}
     assert outcomes["receipt"] == "removed" and outcomes["receipt-dirty"] == "kept"
     assert keep.exists() and not wt.exists()
+    from local_operator.guardrails.removals import history
+
+    (removed,) = history(wt, state_root=fx.cfg)
+    assert removed["source"] == "disk_reclaim"
+    assert removed["guard_decision"] == "allow:policy"
+    assert removed["dirty"] is False and removed["untracked"] is False
+    assert history(keep, state_root=fx.cfg) == []
     files = list((fx.cfg / dp.RECEIPT_DIRNAME).glob("*.json"))
     assert len(files) == 1
     on_disk = json.loads(files[0].read_text())

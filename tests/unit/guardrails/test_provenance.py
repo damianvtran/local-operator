@@ -1447,6 +1447,7 @@ def test_state_root_glob_outside_evidence_is_low(home: Path) -> None:
         "ORIGIN.JSON",
         "Transcript.JSONL",
         "created.sqlite-wal",
+        "removed.sqlite-shm",
         "lineage.jsonl-journal",
         "orig*.json",
     ],
@@ -1456,8 +1457,15 @@ def test_evidence_names_case_globs_and_side_files(home: Path, name: str) -> None
     assert _verdict(home, f"cd $(echo x) && touch {name}").risk is Risk.HIGH
     from local_operator.guardrails.classify import _is_evidence_name
 
-    if "*" not in name and "lineage" not in name and "created" not in name:
+    if "*" not in name and not name.startswith(("lineage", "created", "removed")):
         assert _is_evidence_name(name)
+
+
+@pytest.mark.parametrize("suffix", ["", "-shm", "-wal", "-journal"])
+def test_the_removal_ledger_uses_the_creation_ledger_fence(home: Path, suffix: str) -> None:
+    path = f"~/.local-operator/guardrails/removed.sqlite{suffix}"
+    assert _verdict(home, f"rm -f {path}").risk is Risk.CRITICAL
+    assert _verdict(home, f"echo x >> {path}").risk is Risk.CRITICAL
 
 
 # -- round 8: bash glob semantics, relative glob mentions --------------------------------
