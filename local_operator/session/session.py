@@ -6157,6 +6157,13 @@ class Session:
         # task, not one of the host's, and a relaunched runtime otherwise
         # idle-exits 3 s after the pump and cancels the ping mid-request.
         self._keepalive_fire_task: asyncio.Task[Any] | None = None
+        # Bounded in-turn prompt-cache keep-alive for Gemini 4+ sessions blocked
+        # inside long tool calls (``wait()``, builds, test runs). Tracks active
+        # tool calls in the current batch so pings start only while tools are
+        # running and are aborted/joined before the next model turn dispatches.
+        self._in_turn_active_tools: set[str] = set()
+        self._in_turn_keepalive_task: asyncio.Task[None] | None = None
+        self._in_turn_keepalive_signal: AbortSignal | None = None
         # Kill switch. An advisor-triggered pass that fails to clear the
         # recovery band proved the advice was not merely early but wrong about
         # there being headroom to reclaim, and repeating it is a compaction
@@ -17517,6 +17524,8 @@ class Session:
         self.cancel_fork()
         if self._signal is not None:
             self._signal.abort(reason)
+        if self._in_turn_keepalive_signal is not None:
+            self._in_turn_keepalive_signal.abort(reason)
 
     def request_graceful_cancel(self, reason: str = "cancelled") -> None:
         """Stop after the current tool call finishes, not in the middle of it.
@@ -26243,7 +26252,20 @@ class Session:
                         self._turn_tool_calls += 1
                 if isinstance(event, ToolExecutionStartEvent):
                     self._turn_tool_args[event.tool_call_id] = dict(event.args or {})
+                    was_empty = not self._in_turn_active_tools
+                    self._in_turn_active_tools.add(event.tool_call_id)
+                    if was_empty and (
+                        self._in_turn_keepalive_task is None
+                        or self._in_turn_keepalive_task.done()
+                    ):
+                        self._maybe_start_in_turn_keepalive()
                 if isinstance(event, ToolExecutionEndEvent):
+                    self._in_turn_active_tools.discard(event.tool_call_id)
+                    if not self._in_turn_active_tools:
+                        # Abort and join any in-turn keep-alive ping BEFORE
+                        # yielding control back to AgentLoop so the next
+                        # main-turn LLM request can never overlap a ping.
+                        await self._stop_in_turn_keepalive()
                     if event.tool_name != "no_reply":
                         _guard_turn_tool_calls += 1
                     tool_args = self._turn_tool_args.pop(event.tool_call_id, {})
@@ -26373,6 +26395,7 @@ class Session:
             self._arm_cache_keepalive()
             _guard_turn_settled_normally = True
         finally:
+            await self._stop_in_turn_keepalive(clear_tools=True)
             try:
                 from local_operator.guard import diagnostics as _guard_diag
                 from local_operator.guard import work_runtime as _guard_rt
@@ -33895,7 +33918,9 @@ class Session:
             logger.debug("cache keep-alive: ledger read failed", exc_info=True)
             return None
 
-    async def _cache_keepalive_ping(self) -> Usage | None:
+    async def _cache_keepalive_ping(
+        self, *, signal: AbortSignal | None = None
+    ) -> Usage | None:
         """ONE read-only request over the current prefix; the usage, or ``None`` on failure.
 
         :meth:`advise_compaction`'s request, for its reasons (append-only on the
@@ -33934,7 +33959,7 @@ class Session:
             context_tokens_hint=hint,
         )
         usage: Usage | None = None
-        async for event in self._stream_fn(request, None):
+        async for event in self._stream_fn(request, signal):
             if isinstance(event, StreamUsageEvent):
                 usage = event.usage
             elif isinstance(event, StreamEndEvent):
@@ -33943,6 +33968,191 @@ class Session:
                 if event.usage is not None:
                     usage = event.usage
         return usage
+
+    def _in_turn_keepalive_interval_s(self) -> float:
+        """Interval between Gemini 4+ in-turn keep-alive pings (test seam)."""
+        from local_operator.compaction import keepalive
+
+        return keepalive.GEMINI_IN_TURN_KEEPALIVE_INTERVAL_S
+
+    @staticmethod
+    def _in_turn_keepalive_env_disabled() -> bool:
+        """Whether ``LOP_IN_TURN_CACHE_KEEPALIVE`` explicitly opts out."""
+        from local_operator.compaction import keepalive
+
+        raw = os.environ.get(keepalive.IN_TURN_KEEPALIVE_ENV_VAR)
+        return raw is not None and raw.strip().lower() in {"0", "false", "no", "off"}
+
+    def _maybe_start_in_turn_keepalive(self) -> None:
+        """Start the bounded in-turn prompt-cache keep-alive loop if eligible.
+
+        Called when a tool batch transitions from 0 to >0 active tools. Gates
+        on :func:`keepalive.in_turn_keepalive_decision` (Gemini 4+, large
+        context, Saver off, not opted out) and refuses while a fallback route
+        is pinned so a ``same_route_retry`` ping never hits the wrong namespace.
+        """
+        if self._disposed:
+            return
+        if self._in_turn_keepalive_task is not None and not self._in_turn_keepalive_task.done():
+            return
+        if self._active_fallback is not None:
+            return
+        if self._last_usage is not None and not self._keepalive_route_matches(self._last_usage):
+            return
+        from local_operator.compaction import api as compaction_api
+        from local_operator.compaction import keepalive
+
+        settings = self._compaction_settings or compaction_api.CompactionSettings()
+        mode = str(
+            getattr(settings, "keepalive_mode", keepalive.DEFAULT_KEEPALIVE_MODE)
+            or keepalive.DEFAULT_KEEPALIVE_MODE
+        )
+        usage = self._last_usage
+        context_tokens = int(
+            (usage.context_tokens if usage is not None and usage.context_tokens else None)
+            or (usage.input_tokens if usage is not None and usage.input_tokens else None)
+            or self._context_tokens_hint
+            or 0
+        )
+        cached_tokens = int(usage.cache_read_tokens or 0) if usage is not None else 0
+        decision = keepalive.in_turn_keepalive_decision(
+            model_id=self._model.model_id,
+            context_tokens=context_tokens,
+            cached_tokens=cached_tokens,
+            saver_active=self._keepalive_saver_active(),
+            env_disabled=self._in_turn_keepalive_env_disabled(),
+            mode=mode,
+        )
+        if not decision.ok:
+            logger.debug("in-turn cache keep-alive skipped: %s", decision.reason)
+            return
+        expected_model_id = self._model.model_id
+        self._in_turn_keepalive_task = self._spawn_background(
+            self._in_turn_keepalive_loop(expected_model_id)
+        )
+
+    async def _stop_in_turn_keepalive(self, *, clear_tools: bool = False) -> None:
+        """Abort and join any running in-turn prompt-cache keep-alive task.
+
+        Awaited on the last ``ToolExecutionEndEvent`` of a batch (BEFORE control
+        returns to ``AgentLoop`` for the next model turn), in ``_run_turn``'s
+        ``finally`` block, and on session disposal. Aborting the ping's
+        ``AbortSignal`` first tears down any in-flight HTTP stream immediately
+        so the next main-turn LLM request can never overlap a keep-alive ping.
+        """
+        if clear_tools:
+            self._in_turn_active_tools.clear()
+        signal = self._in_turn_keepalive_signal
+        self._in_turn_keepalive_signal = None
+        if signal is not None:
+            signal.abort("in-turn tool batch ended")
+        task = self._in_turn_keepalive_task
+        self._in_turn_keepalive_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def _in_turn_keepalive_loop(self, expected_model_id: str) -> None:
+        """Periodically ping Gemini 4+'s prompt cache while a tool batch runs.
+
+        Bounded to ``GEMINI_IN_TURN_KEEPALIVE_MAX_PINGS`` pings spaced by
+        ``GEMINI_IN_TURN_KEEPALIVE_INTERVAL_S`` (4 min), with a 50 % cache-read
+        circuit-breaker so a cold cache never triggers a second cold write.
+        Total: any provider error or timeout ends the loop silently without
+        ever failing or delaying the live tool turn.
+        """
+        from local_operator.compaction import api as compaction_api
+        from local_operator.compaction import keepalive
+
+        try:
+            for ping_idx in range(keepalive.GEMINI_IN_TURN_KEEPALIVE_MAX_PINGS):
+                await asyncio.sleep(self._in_turn_keepalive_interval_s())
+                if (
+                    self._disposed
+                    or not self._in_turn_active_tools
+                    or self._model.model_id != expected_model_id
+                    or self._active_fallback is not None
+                    or self._keepalive_saver_active()
+                ):
+                    return
+                settings = self._compaction_settings or compaction_api.CompactionSettings()
+                mode = str(
+                    getattr(settings, "keepalive_mode", keepalive.DEFAULT_KEEPALIVE_MODE)
+                    or keepalive.DEFAULT_KEEPALIVE_MODE
+                )
+                if mode == "off" or self._in_turn_keepalive_env_disabled():
+                    return
+                raw_daily_max = getattr(settings, "keepalive_daily_max", None)
+                daily_max = (
+                    keepalive.DEFAULT_KEEPALIVE_DAILY_MAX
+                    if raw_daily_max is None
+                    else int(raw_daily_max)
+                )
+                if self._session_id:
+                    daily = await asyncio.to_thread(self._keepalive_daily_count)
+                    if daily is None or daily >= daily_max:
+                        logger.info(
+                            "in-turn cache keep-alive stopped: %s (daily=%s max=%d)",
+                            "ledger_unreadable" if daily is None else "daily_cap",
+                            daily,
+                            daily_max,
+                        )
+                        return
+                # Re-check after the thread-pool hop in case the tool batch
+                # ended or the session switched models while SQLite ran.
+                if (
+                    self._disposed
+                    or not self._in_turn_active_tools
+                    or self._model.model_id != expected_model_id
+                    or self._active_fallback is not None
+                ):
+                    return
+                sig = AbortSignal()
+                self._in_turn_keepalive_signal = sig
+                try:
+                    usage = await asyncio.wait_for(
+                        self._cache_keepalive_ping(signal=sig),
+                        timeout=keepalive.KEEPALIVE_PING_TIMEOUT_S,
+                    )
+                except TimeoutError:
+                    sig.abort("in-turn keepalive timeout")
+                    logger.info(
+                        "in-turn cache keep-alive ping %d: timed out; stopping",
+                        ping_idx + 1,
+                    )
+                    break
+                finally:
+                    if self._in_turn_keepalive_signal is sig:
+                        self._in_turn_keepalive_signal = None
+                if usage is None or usage.input_tokens <= 0:
+                    logger.info(
+                        "in-turn cache keep-alive ping %d: no usage reported; stopping",
+                        ping_idx + 1,
+                    )
+                    break
+                read = int(usage.cache_read_tokens or 0)
+                inp = int(usage.input_tokens)
+                logger.info(
+                    "in-turn cache keep-alive ping %d: cache_read=%d input=%d",
+                    ping_idx + 1,
+                    read,
+                    inp,
+                )
+                if read < inp * 0.5:
+                    logger.info(
+                        "in-turn cache keep-alive ping %d: low cache read (%d/%d); stopping",
+                        ping_idx + 1,
+                        read,
+                        inp,
+                    )
+                    break
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - must never fail or delay the live tool turn
+            logger.debug("in-turn cache keep-alive ping failed; stopping", exc_info=True)
+        finally:
+            if self._in_turn_keepalive_task is asyncio.current_task():
+                self._in_turn_keepalive_task = None
 
     async def _journal_idle_decline(self, context_tokens: int, why: str) -> None:
         """Durably record "not now" so the advisor waits for ``G`` more growth."""
@@ -43588,6 +43798,7 @@ class Session:
                 if _parked:
                     held: list[AgentMessage] = list(_parked)
                     await self._hold_deliveries_at_admission(held)
+            await self._stop_in_turn_keepalive(clear_tools=True)
             self._bridge_ask_maintenance_rerun = False
             maintenance_task = getattr(self, "_bridge_ask_maintenance_task", None)
             if maintenance_task is not None and not maintenance_task.done():

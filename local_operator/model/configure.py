@@ -4384,9 +4384,17 @@ class SessionStreamFn:
         # it, so physical reservation lives on a transport proxy UNDER the
         # client (team_bridge.model_boundary._ChargingAsyncTransport).
         self._wrap_client = wrap_client
-        self._transport = _transport or _SessionTransport(
-            http_client or httpx.AsyncClient(timeout=httpx.Timeout(600.0, connect=30.0))
-        )
+        if _transport is not None:
+            self._transport = _transport
+        else:
+            if http_client is None:
+                from local_operator.providers.clients import STREAM_HTTP_LIMITS
+
+                http_client = httpx.AsyncClient(
+                    timeout=httpx.Timeout(600.0, connect=30.0),
+                    limits=STREAM_HTTP_LIMITS,
+                )
+            self._transport = _SessionTransport(http_client)
         self._http = self._transport.http
         self._closed = False
         # Forked child streams share this scalar counter with their root session.

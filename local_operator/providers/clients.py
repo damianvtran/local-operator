@@ -3418,6 +3418,21 @@ def _stream_timeout(total: float) -> httpx.Timeout:
     return httpx.Timeout(total, connect=30.0, read=total, write=120.0)
 
 
+#: Persistent connection-pool limits for streaming LLM HTTP clients.
+#:
+#: ``httpx.DEFAULT_LIMITS`` expires idle keep-alive sockets after 5.0 s, tearing
+#: down TCP+TLS connections to Google GFE and OpenRouter on nearly every tool
+#: call (>5 s) and forcing fresh handshakes on every turn step. Holding idle
+#: sockets for 300.0 s keeps connections warm across ordinary tool steps and
+#: aligns with the 240 s Gemini 4+ in-turn keepalive cadence. HTTP/2 remains
+#: disabled (no ``h2`` dependency and Radient HTTP/2 body-read caveats).
+STREAM_HTTP_LIMITS = httpx.Limits(
+    max_connections=100,
+    max_keepalive_connections=20,
+    keepalive_expiry=300.0,
+)
+
+
 _OPENAI_RESPONSE_ERROR_STATUS = {
     "invalid_api_key": 401,
     "authentication_error": 401,
@@ -4021,7 +4036,10 @@ class OpenAICompatClient:
         self._openai_api = openai_api
         self._extra_headers = dict(extra_headers or {})
         self._owns_client = http_client is None
-        self._http = http_client or httpx.AsyncClient(timeout=_stream_timeout(timeout))
+        self._http = http_client or httpx.AsyncClient(
+            timeout=_stream_timeout(timeout),
+            limits=STREAM_HTTP_LIMITS,
+        )
 
     async def aclose(self) -> None:
         if self._owns_client:
@@ -6481,7 +6499,10 @@ class AnthropicClient:
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._owns_client = http_client is None
-        self._http = http_client or httpx.AsyncClient(timeout=_stream_timeout(timeout))
+        self._http = http_client or httpx.AsyncClient(
+            timeout=_stream_timeout(timeout),
+            limits=STREAM_HTTP_LIMITS,
+        )
         # Context size (tokens) from which requests carry the 1h TTL; 0 keeps
         # every request on the default 5m. Defaults OFF at the constructor so a
         # bare ``AnthropicClient()`` (tests, scripts) sends the exact body it
@@ -8133,14 +8154,21 @@ def _google_prefix_snapshot(
     body: Mapping[str, Any],
     *,
     has_inline_ui_suffix: bool = False,
+    has_continuation_suffix: bool = False,
     model_id: str = "",
     vertex: bool = False,
 ) -> _GooglePrefixSnapshot:
     contents = body.get("contents") or []
-    # This classifier attributes changes to the durable history. The builder's
-    # own final discovery row moves after new messages, without rewriting any
-    # of them. Do not alter the actual POST or the provider's token receipts.
+    # This classifier attributes changes to the durable history. Both
+    # synthetic tail rows move after new messages without rewriting any durable
+    # prefix bytes: ``_google_user_boundary`` appends ``_HARNESS_CONTINUATION``
+    # first and ``_build_body_with_meta`` appends ``inline_ui_hint`` last, so
+    # stripping ``inline_ui_hint`` first and ``_HARNESS_CONTINUATION`` second
+    # removes the exact transient suffix(es) in reverse order. Do not alter the
+    # actual POST or the provider's token receipts.
     if has_inline_ui_suffix:
+        contents = contents[:-1]
+    if has_continuation_suffix:
         contents = contents[:-1]
     generation_config = body.get("generationConfig")
     gen_cfg = generation_config if isinstance(generation_config, Mapping) else {}
@@ -8298,7 +8326,10 @@ class GoogleClient:
         self._base_url = base_url.rstrip("/")
         self._vertex = vertex
         self._owns_client = http_client is None
-        self._http = http_client or httpx.AsyncClient(timeout=_stream_timeout(timeout))
+        self._http = http_client or httpx.AsyncClient(
+            timeout=_stream_timeout(timeout),
+            limits=STREAM_HTTP_LIMITS,
+        )
 
     async def aclose(self) -> None:
         if self._owns_client:
@@ -8373,6 +8404,16 @@ class GoogleClient:
         scope: str | None = None,
         oauth_access: "OAuthAccess | None" = None,
     ) -> dict[str, Any]:
+        body, _ = self._build_body_with_meta(request, scope=scope, oauth_access=oauth_access)
+        return body
+
+    def _build_body_with_meta(
+        self,
+        request: ChatRequest,
+        *,
+        scope: str | None = None,
+        oauth_access: "OAuthAccess | None" = None,
+    ) -> tuple[dict[str, Any], bool]:
         # Request-time document policy: Gemini's row is the only one this wire
         # may use, and its limits are checked per block (contract amendment 6).
         doc_form = document_form(
@@ -8495,6 +8536,7 @@ class GoogleClient:
                 contents.append({"role": role, "parts": parts or [{"text": EMPTY_USER_TEXT}]})
 
         boundary_tokens = _google_user_boundary(contents, native=True)
+        has_continuation_suffix = boundary_tokens > 0
         request = bind_native_context(
             request,
             self._base_url,
@@ -8601,7 +8643,7 @@ class GoogleClient:
             # per-account/per-project cache stickiness.
             ttl_ms = 3_600_000 if is_gemini_4_or_later(request.model.model_id) else 300_000
             set_wire_hint(request, mode, ttl_ms, "bounded-heuristic")
-        return body
+        return body, has_continuation_suffix
 
     @staticmethod
     def _tool_response_content(message: Message) -> str:
@@ -8840,7 +8882,9 @@ class GoogleClient:
         #: carrier wins and ``None`` means it was never named.
         served_model: str | None = None
 
-        body = self._build_body(request, scope=scope, oauth_access=oauth_access)
+        body, has_continuation_suffix = self._build_body_with_meta(
+            request, scope=scope, oauth_access=oauth_access
+        )
         is_vertex = self._is_vertex(request)
         cache_key = _google_chain_key(request, _google_route_key(url), is_vertex, scope)
         prefix: _GooglePrefixSnapshot | None = None
@@ -8859,6 +8903,7 @@ class GoogleClient:
                     prefix = _google_prefix_snapshot(
                         effective_body,
                         has_inline_ui_suffix=request.inline_ui_hint is not None,
+                        has_continuation_suffix=has_continuation_suffix,
                         model_id=request.model.model_id,
                         vertex=is_vertex,
                     )
