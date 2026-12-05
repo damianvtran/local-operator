@@ -7581,13 +7581,17 @@ GOOGLE_API_URL = "https://generativelanguage.googleapis.com"
 VERTEX_API_URL = "https://aiplatform.googleapis.com"
 
 #: Official Vertex AI HTTPS hosts: global ``aiplatform.googleapis.com``,
-#: regional ``<region>-aiplatform.googleapis.com`` (e.g.
-#: ``us-central1-aiplatform.googleapis.com``, ``us-aiplatform.googleapis.com``),
-#: subdomain ``<label>.aiplatform.googleapis.com``, and multi-region
-#: ``aiplatform.(us|eu).rep.googleapis.com``.
+#: multi-region ``aiplatform.(us|eu).rep.googleapis.com`` (and optional
+#: ``(us|eu)-aiplatform.googleapis.com``), and GCP regional endpoints
+#: ``<region>-aiplatform.googleapis.com`` (e.g. ``us-central1``,
+#: ``europe-west4``, ``northamerica-northeast1``). Arbitrary prefixes and
+#: dot-subdomains fail closed.
 _VERTEX_OFFICIAL_HOST_RE = re.compile(
-    r"^(?:(?:[a-z0-9-]+(?:\.|-))?aiplatform\.googleapis\.com"
-    r"|aiplatform\.(?:us|eu)\.rep\.googleapis\.com)$"
+    r"^(?:"
+    r"aiplatform\.googleapis\.com"
+    r"|aiplatform\.(?:us|eu)\.rep\.googleapis\.com"
+    r"|(?:us|eu|[a-z]{2,16}-[a-z]{1,16}\d{1,2})-aiplatform\.googleapis\.com"
+    r")$"
 )
 
 
@@ -7595,12 +7599,17 @@ def _is_official_google_base_url(base_url: str) -> bool:
     """Whether ``base_url`` is Google's official AI Studio HTTPS origin."""
     if base_url == GOOGLE_API_URL:
         return True
-    parsed = urllib.parse.urlsplit(base_url)
+    try:
+        parsed = urllib.parse.urlsplit(base_url)
+        port = parsed.port
+    except ValueError:
+        return False
     if (
         parsed.scheme != "https"
-        or parsed.username
-        or parsed.password
-        or parsed.port not in (None, 443)
+        or "@" in (parsed.netloc or "")
+        or parsed.username is not None
+        or parsed.password is not None
+        or port not in (None, 443)
         or parsed.path not in ("", "/")
         or parsed.query
         or parsed.fragment
@@ -7613,12 +7622,17 @@ def _is_official_vertex_base_url(base_url: str) -> bool:
     """Whether ``base_url`` is an official Vertex AI HTTPS origin."""
     if base_url == VERTEX_API_URL:
         return True
-    parsed = urllib.parse.urlsplit(base_url)
+    try:
+        parsed = urllib.parse.urlsplit(base_url)
+        port = parsed.port
+    except ValueError:
+        return False
     if (
         parsed.scheme != "https"
-        or parsed.username
-        or parsed.password
-        or parsed.port not in (None, 443)
+        or "@" in (parsed.netloc or "")
+        or parsed.username is not None
+        or parsed.password is not None
+        or port not in (None, 443)
         or parsed.path not in ("", "/")
         or parsed.query
         or parsed.fragment
@@ -7970,22 +7984,75 @@ class GoogleClient:
         if self._owns_client:
             await self._http.aclose()
 
+    def _vertex_effective_route(
+        self, oauth_access: "OAuthAccess | None"
+    ) -> tuple[str, str, str, str] | None:
+        """Resolve the validated official Vertex route tuple for cache affinity.
+
+        Returns ``(effective_host, auth_kind, project_id, location)`` or
+        ``None`` (fail closed) when the origin is non-official or OAuth
+        project/location routing inputs are missing or invalid. Matches the
+        exact precedence and host synthesis of :meth:`_vertex_endpoint_and_headers`.
+        """
+        from local_operator.model.defaults import vertex_location
+        from local_operator.providers.oauth.vertex import LOCATION_RE, PROJECT_ID_RE
+
+        if oauth_access is not None and oauth_access.kind == "oauth":
+            raw = oauth_access.raw or {}
+            project_id = (
+                str(raw.get("project_id") or "").strip()
+                or (os.environ.get("GOOGLE_CLOUD_PROJECT") or "").strip()
+                or (os.environ.get("VERTEX_PROJECT") or "").strip()
+            )
+            if not project_id or not PROJECT_ID_RE.fullmatch(project_id) or ".." in project_id:
+                return None
+            location = vertex_location(str(raw.get("location") or ""))
+            if not LOCATION_RE.fullmatch(location):
+                return None
+            effective_host = self._base_url
+            if self._base_url == VERTEX_API_URL:
+                if location in {"us", "eu"}:
+                    effective_host = f"https://aiplatform.{location}.rep.googleapis.com"
+                elif location != "global":
+                    effective_host = f"https://{location}-aiplatform.googleapis.com"
+            if not _is_official_vertex_base_url(effective_host):
+                return None
+            return (effective_host, "oauth", project_id, location)
+        if not _is_official_vertex_base_url(self._base_url):
+            return None
+        return (self._base_url, "api_key", "", "")
+
     def account_cache_endpoint_mode(
         self, request: ChatRequest, oauth_access: "OAuthAccess | None" = None
     ) -> str | None:
         """Selection-time cache affinity mode for official Google / Vertex routes.
 
         Fails closed (``None``) for models before Gemini 2.5 (no implicit
-        caching) and for any custom/third-party base URL so proxies or test
-        gateways never inherit Google-origin account stickiness.
+        caching), for any custom/third-party base URL, and for Vertex OAuth
+        credentials whose project or location cannot be validated. Vertex modes
+        bind to a credential-free 16-hex digest of ``(effective_host, auth_kind,
+        project_id, location)`` so project/region/host/auth changes never reuse
+        an unrelated cache receipt.
         """
         if not is_gemini_2_5_or_later(request.model.model_id):
             return None
         if self._is_vertex(request):
-            return "google-vertex:content" if _is_official_vertex_base_url(self._base_url) else None
+            route = self._vertex_effective_route(oauth_access)
+            if route is None:
+                return None
+            route_hash = hashlib.sha256(
+                json.dumps(route, separators=(",", ":")).encode()
+            ).hexdigest()[:16]
+            return f"google-vertex:content:{route_hash}"
         return "google:content" if _is_official_google_base_url(self._base_url) else None
 
-    def _build_body(self, request: ChatRequest, *, scope: str | None = None) -> dict[str, Any]:
+    def _build_body(
+        self,
+        request: ChatRequest,
+        *,
+        scope: str | None = None,
+        oauth_access: "OAuthAccess | None" = None,
+    ) -> dict[str, Any]:
         # Request-time document policy: Gemini's row is the only one this wire
         # may use, and its limits are checked per block (contract amendment 6).
         doc_form = document_form(
@@ -8206,7 +8273,7 @@ class GoogleClient:
                     )
                 }
             }
-        mode = self.account_cache_endpoint_mode(request)
+        mode = self.account_cache_endpoint_mode(request, oauth_access)
         if mode is not None:
             # Google implicit caching carries no wire-guaranteed TTL; use a
             # bounded-heuristic lease (60m cap for Gemini 4+ durable SSD cache,
@@ -8453,7 +8520,7 @@ class GoogleClient:
         #: carrier wins and ``None`` means it was never named.
         served_model: str | None = None
 
-        body = self._build_body(request, scope=scope)
+        body = self._build_body(request, scope=scope, oauth_access=oauth_access)
         is_vertex = self._is_vertex(request)
         cache_key = _google_chain_key(request, _google_route_key(url), is_vertex, scope)
         prefix: _GooglePrefixSnapshot | None = None

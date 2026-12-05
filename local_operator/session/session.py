@@ -3726,6 +3726,28 @@ def _pruned_ids(messages: Sequence[AgentMessage]) -> set[str]:
     }
 
 
+def _accepts_kwarg(fn: Any, name: str) -> bool:
+    """Whether ``fn`` accepts ``name`` as a keyword argument (explicit or ``**kwargs``).
+
+    Guards optional pruning/sweep kwargs per callable so mixed test hooks (e.g.
+    a legacy 3-arg ``prune_tool_outputs`` monkeypatched onto the real
+    ``compaction_api`` module) never raise ``TypeError`` on newer kwargs.
+    """
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        param.kind is inspect.Parameter.VAR_KEYWORD
+        or (
+            param.name == name
+            and param.kind
+            in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        )
+        for param in params
+    )
+
+
 def _should_compact(
     compaction_api: Any,
     context_tokens: int,
@@ -34306,8 +34328,10 @@ class Session:
                 resolved_ceilings: Any = ceilings_resolver(model)
                 max_frames, max_text_bytes = resolved_ceilings
                 if (max_frames, max_text_bytes) != (default_max_frames, default_max_text_bytes):
-                    due_extra["max_frames"] = max_frames
-                    due_extra["max_text_bytes"] = max_text_bytes
+                    if _accepts_kwarg(due, "max_frames"):
+                        due_extra["max_frames"] = max_frames
+                    if _accepts_kwarg(due, "max_text_bytes"):
+                        due_extra["max_text_bytes"] = max_text_bytes
             flush = bool(
                 due(
                     swept,
@@ -34321,25 +34345,43 @@ class Session:
             return False
         pruned_before = _pruned_ids(llm_history)
         # ``flush``, ``idle_flush_ms`` and ``victims`` are passed only when they
-        # differ from the default, so duck-typed hooks that predate the
-        # parameters (the suite has several) keep their old signature.
-        extra: dict[str, Any] = {"flush": True} if flush else {}
-        if idle_flush_ms != default_idle_flush_ms:
-            extra["idle_flush_ms"] = idle_flush_ms
+        # differ from the default AND the concrete callable accepts them, so
+        # duck-typed or monkeypatched legacy hooks keep their old signature.
         try:
-            compaction_api.prune_tool_outputs(swept, now_ms, last_ms, **extra)
+            prune_outputs = compaction_api.prune_tool_outputs
         except (ImportError, AttributeError):
-            pass  # optional pruning hook absent; degrade to no pruning
-        if frames:
-            frame_extra = dict(extra)
-            if stale is not None:
-                frame_extra["victims"] = stale.frames
+            prune_outputs = None
+        if prune_outputs is not None:
+            prune_extra: dict[str, Any] = {}
+            if flush and _accepts_kwarg(prune_outputs, "flush"):
+                prune_extra["flush"] = True
+            if idle_flush_ms != default_idle_flush_ms and _accepts_kwarg(
+                prune_outputs, "idle_flush_ms"
+            ):
+                prune_extra["idle_flush_ms"] = idle_flush_ms
             try:
-                compaction_api.prune_stale_frames_in_place(
-                    swept, now_ms=now_ms, last_activity_ms=last_ms, **frame_extra
-                )
+                prune_outputs(swept, now_ms, last_ms, **prune_extra)
             except (ImportError, AttributeError):
-                pass  # optional frame sweep absent; degrade to no sweep
+                pass  # optional pruning hook absent; degrade to no pruning
+        if frames:
+            try:
+                prune_frames = compaction_api.prune_stale_frames_in_place
+            except (ImportError, AttributeError):
+                prune_frames = None
+            if prune_frames is not None:
+                frame_extra: dict[str, Any] = {}
+                if flush and _accepts_kwarg(prune_frames, "flush"):
+                    frame_extra["flush"] = True
+                if idle_flush_ms != default_idle_flush_ms and _accepts_kwarg(
+                    prune_frames, "idle_flush_ms"
+                ):
+                    frame_extra["idle_flush_ms"] = idle_flush_ms
+                if stale is not None and _accepts_kwarg(prune_frames, "victims"):
+                    frame_extra["victims"] = stale.frames
+                try:
+                    prune_frames(swept, now_ms=now_ms, last_activity_ms=last_ms, **frame_extra)
+                except (ImportError, AttributeError):
+                    pass  # optional frame sweep absent; degrade to no sweep
         await self._journal_prunes(llm_history, pruned_before)
         return flush
 
@@ -37169,8 +37211,11 @@ class Session:
             )
             for call in rejected
         )
+        # ``isolated=True``: dropping ``tools=[]`` leaves the main turn's cache
+        # prefix, so this fallback borrows the session credential read-only and
+        # must never displace the main turn's account affinity receipt.
         retry = request.model_copy(
-            update={"tools": [], "messages": [*request.messages, *correction]}
+            update={"tools": [], "messages": [*request.messages, *correction], "isolated": True}
         )
         async for event in self._stream_fn(retry, None):
             if isinstance(event, StreamTextDelta):
@@ -37210,8 +37255,8 @@ class Session:
         Preserves the provider cache prefix by sending
         ``tools=self._side_channel_tools()`` with ``tool_choice="none"``,
         ``isolated=False``, and ``replayable=True``. Retries once with
-        ``tools=[]`` and ``tool_call_refusal`` if the model replies with a bare
-        tool call and no text.
+        ``tools=[]``, ``isolated=True``, and ``tool_call_refusal`` if the model
+        replies with a bare tool call and no text.
         """
         blocks, messages = await self._read_only_prompt(turns)
         request = ChatRequest(
@@ -37265,8 +37310,11 @@ class Session:
             )
             for call in rejected
         )
+        # ``isolated=True``: dropping ``tools=[]`` leaves the main turn's cache
+        # prefix, so this fallback borrows the session credential read-only and
+        # must never displace the main turn's account affinity receipt.
         retry = request.model_copy(
-            update={"tools": [], "messages": [*request.messages, *correction]}
+            update={"tools": [], "messages": [*request.messages, *correction], "isolated": True}
         )
         async for event in self._stream_fn(retry, signal):
             if isinstance(event, StreamTextDelta):
