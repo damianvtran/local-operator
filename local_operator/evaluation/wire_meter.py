@@ -1884,12 +1884,8 @@ def summarize_ledger(path: str | Path) -> dict[str, Any]:
                 status = int(row.get("http_status") or 0)
                 has_error = bool(row.get("error"))
                 explicit_ok = row.get("ok")
-                is_ok = (
-                    (not refused)
-                    and (200 <= status < 300)
-                    and (not has_error)
-                    and (explicit_ok is not False)
-                )
+                accepted = not refused and 200 <= status < 300
+                is_ok = accepted and not has_error and explicit_ok is not False
 
                 req_in = _nonneg_int(row, "input_tokens") or 0
                 req_cached = _nonneg_int(row, "cached_input_tokens") or 0
@@ -1898,7 +1894,10 @@ def summarize_ledger(path: str | Path) -> dict[str, Any]:
                 req_out = _nonneg_int(row, "output_tokens") or 0
                 req_reason = _nonneg_int(row, "reasoning_tokens") or 0
                 total_req_tokens = req_in + req_cached + req_w5 + req_w1 + req_out + req_reason
-                is_billed_or_ok = is_ok or ((not refused) and total_req_tokens > 0)
+                # A 2xx can be billable even if the stream breaks before any
+                # usage arrives. For non-2xx failures, keep requiring observed
+                # tokens before treating missing billing data as a parity failure.
+                requires_billing_coverage = accepted or (not refused and total_req_tokens > 0)
 
                 if refused:
                     cap_refusals += 1
@@ -1910,7 +1909,7 @@ def summarize_ledger(path: str | Path) -> dict[str, Any]:
                 wire_model = _bounded_wire_model(row.get("wire_served_model"))
                 if wire_model is not None:
                     wire_served_models.add(wire_model)
-                elif is_billed_or_ok:
+                elif requires_billing_coverage:
                     missing_wire_model_requests += 1
 
                 if not refused:
@@ -1944,7 +1943,7 @@ def summarize_ledger(path: str | Path) -> dict[str, Any]:
                     effective_usd += Fraction(str(eff_usd))
 
                 cost_basis = row.get("cost_basis")
-                if not refused and cost_basis == "unknown" and is_billed_or_ok:
+                if requires_billing_coverage and cost_basis == "unknown":
                     unknown_cost_requests += 1
 
     return {
@@ -2019,8 +2018,8 @@ def check_parity(
                     "code": "missing_wire_model",
                     "arm": arm_name,
                     "message": (
-                        f"Arm {arm_name!r} has {missing_model} OK request(s) without a "
-                        "wire-reported served model"
+                        f"Arm {arm_name!r} has {missing_model} request(s) requiring "
+                        "billing coverage without a wire-reported served model"
                     ),
                     "details": {
                         "missing_wire_model_requests": missing_model,
