@@ -4018,6 +4018,19 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "sessions/); unlink rejects directories",
     ),
     (
+        "local_operator/session/creation.py::write_session_cwd",
+        "os.replace",
+        "Atomic write of the session's own cwd.json record through a private, "
+        "randomly named O_EXCL staging FILE under a verified directory handle; it "
+        "never creates, moves or removes a directory",
+    ),
+    (
+        "local_operator/session/creation.py::write_session_cwd",
+        "os.unlink",
+        "Drops only this call's own staging FILE name (after a link, a failure or a "
+        "replace that already consumed it); never a journal or directory",
+    ),
+    (
         "local_operator/network/mobility.py::_verify_staging",
         "<path>.replace",
         "Before replacing, the containment helper checks every staging directory component "
@@ -4083,16 +4096,16 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
     # (``network/replicas/<id>/`` or ``network/staging/<id>/`` — both deliberately
     # outside ``sessions/``; the only route into the session store is
     # ``mobility._promote`` above, allow-listed by name), the shared attachment store
-    # ``<config>/attachments/``, and — in ``promote_replica`` — the
-    # ``<config>/sessions/<new_id>/`` directory that call has just refused to reuse
-    # (an existing id raises) and then created and claimed itself. In every case the
+    # ``<config>/attachments/``, and — in ``promote_replica`` — its own off-store
+    # ``<config>/network/staging/<new_id>/`` (since #4403 r2 S2; it reaches
+    # ``sessions/`` only through ``cleanup.publish_staged_recovery``). In every case the
     # operation names ONE member component inside an already-open directory.
     (
         "local_operator/network/sync.py::_replace_at",
         "os.replace",
         "Publishes THIS attempt's own staged file/link onto one member name as a "
         "same-directory dirfd rename (replica or staging tree, attachment store, or "
-        "recovery's just-created sessions/<new_id>); both operands are direct "
+        "recovery's own network/staging/<new_id>); both operands are direct "
         "children of that opened directory, so no directory is ever renamed",
     ),
     (
@@ -5536,6 +5549,7 @@ def test_no_session_directory_removal_outside_cleanup() -> None:
 #: in ``write_session_title`` rode on that function's existing row).
 _NEAR_DISPLACERS: frozenset[str] = frozenset(
     {
+        "local_operator/session/creation.py::write_session_cwd",  # tmp -> cwd.json
         # tmp -> the session's own transcript archive / a cache meta FILE /
         # sessions/last-compression.json; never a session directory (see the
         # allow-list rows above for the full argument).
