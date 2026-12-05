@@ -33,6 +33,7 @@ import threading
 import time
 import uuid
 from collections.abc import Mapping, MutableMapping, Sequence
+from contextvars import copy_context
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import (
@@ -14351,6 +14352,31 @@ class OperatorApp(App[None]):
         source = source or self._interaction
         if not self._is_current(source):
             raise asyncio.CancelledError
+
+        session = source.session
+
+        def has_foreground_input() -> bool:
+            if source.session is not session:
+                return False
+            try:
+                proof = getattr(session, "_has_local_foreground_approval_input", None)
+                return callable(proof) and proof() is True
+            except Exception:  # noqa: BLE001 — unavailable proof requires a card
+                logger.debug("could not verify foreground approval input", exc_info=True)
+                return False
+
+        # The proof belongs to the originating Session task, not Textual's
+        # callback task. Capture it before dispatch and keep its context for
+        # queued rechecks, so a run that loses eligibility cannot borrow Auto.
+        foreground_context = (
+            copy_context()
+            if job_id is None and not _is_viewer(session) and has_foreground_input()
+            else None
+        )
+
+        def recheck_local_foreground() -> bool:
+            return foreground_context is not None and foreground_context.run(has_foreground_input)
+
         return bool(
             await self._run_gate_on_app_loop(
                 lambda: self.request_tool_approval(
@@ -14361,6 +14387,7 @@ class OperatorApp(App[None]):
                     taint_raised=taint_raised,
                     bridge_latched=bridge_latched,
                     sensitive_reference=sensitive_reference,
+                    _local_foreground=recheck_local_foreground,
                 )
             )
         )
@@ -28857,6 +28884,7 @@ class OperatorApp(App[None]):
         taint_raised: bool = False,
         bridge_latched: bool = False,
         sensitive_reference: bool = False,
+        _local_foreground: Callable[[], bool] | None = None,
     ) -> bool:
         """The session's approval gate while this app owns the terminal.
 
@@ -28912,7 +28940,9 @@ class OperatorApp(App[None]):
         # still person-only.
         latched = bool(bridge_latched) or self._source_bridge_latched(source)
         if session_grant_covers(
-            self._draft_grant(source), title=tool_name, sensitive_reference=sensitive_reference
+            self._draft_grant(source, local_foreground=_local_foreground),
+            title=tool_name,
+            sensitive_reference=sensitive_reference,
         ):
             return True
         # ADOPT THE CARD THE REVEAL ALREADY MOUNTED FOR THIS GATE, if there is
@@ -28956,7 +28986,9 @@ class OperatorApp(App[None]):
             # front of this method, so an approve-all set while it waited
             # answers it exactly as it would answer a fresh call.
             if session_grant_covers(
-                self._draft_grant(source), title=tool_name, sensitive_reference=sensitive_reference
+                self._draft_grant(source, local_foreground=_local_foreground),
+                title=tool_name,
+                sensitive_reference=sensitive_reference,
             ):
                 return True
         # The prompt is a transcript block, and the subagent page hides the
@@ -32204,12 +32236,17 @@ class OperatorApp(App[None]):
             reason=card_options_off_notice(),
         )
 
-    def _draft_grant(self, source: SessionInteraction) -> Any:
+    def _draft_grant(
+        self, source: SessionInteraction, *, local_foreground: Callable[[], bool] | None
+    ) -> Any:
         from local_operator.harness.bridge_egress import ApprovalGrant
 
         draft = source.draft
+        auto = _draft_auto_applies(source)
+        if auto and draft.approve_implicit_local:
+            auto = local_foreground is not None and local_foreground()
         return ApprovalGrant(
-            auto=_draft_auto_applies(source),
+            auto=auto,
             scope="global" if draft.approve_scope == "global" else "session",
             implicit_local=draft.approve_implicit_local,
         )

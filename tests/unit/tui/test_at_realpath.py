@@ -36,12 +36,14 @@ test reads, writes or asserts on a real credential, and the markers are what mak
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from local_operator.harness.types import AgentTool, TextContent, ToolResult
 from local_operator.references import REFERENCE_BLOCK_OPEN
 from local_operator.session.session import Session
 from local_operator.session.transcript import Transcript
@@ -57,6 +59,7 @@ from tests.e2e.harness import (
     drain,
     settle_on,
     text_turn,
+    tool_call_turn,
     transcript_text,
     wait_for_adoption,
 )
@@ -90,7 +93,9 @@ def _sent_to_model(stream: ScriptedStream) -> str:
     return "\n".join(chunks)
 
 
-def _armed_session(directory: Path, stream: Any, cwd: Path) -> Session:
+def _armed_session(
+    directory: Path, stream: Any, cwd: Path, *, tools: list[AgentTool] | None = None
+) -> Session:
     """A real session with the approval gate ARMED (``yolo=False``).
 
     ``build_session`` hardcodes ``yolo=True``, and under yolo the resolver's
@@ -107,7 +112,7 @@ def _armed_session(directory: Path, stream: Any, cwd: Path) -> Session:
     return Session(
         model=TEST_MODEL,
         stream_fn=stream,
-        tools=[],
+        tools=tools or [],
         transcript=Transcript(directory),
         system_blocks_provider=lambda *_args: [],
         yolo=False,
@@ -359,6 +364,131 @@ async def test_aside_declining_gate_refuses_a_sensitive_path_and_still_settles(
                 ("what is in @.env ?", "Aside answer.")
             ], "the aside panel did not keep the typed question and the answer"
     finally:
+        await dispose_quietly(session)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("saved_mode", [None, "auto", "ask"], ids=["fresh", "auto", "ask"])
+async def test_embedded_warm_wake_needs_approval_unless_auto_was_explicit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, saved_mode: str | None
+) -> None:
+    from local_operator.config import ConfigManager
+    from local_operator.harness.wake import DueWake, WakeSchedule
+    from local_operator.session import session as session_module
+
+    root = tmp_path / "config"
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(root))
+    monkeypatch.setattr(session_module, "WAKE_OPERATOR_QUIET_S", 0)
+    if saved_mode is not None:
+        ConfigManager(root).set_config_value("tool_approval_mode", saved_mode)
+    executed: list[str] = []
+
+    async def execute(call_id: str, *_args: Any) -> ToolResult:
+        executed.append(call_id)
+        return ToolResult(
+            tool_call_id=call_id, tool_name="probe", content=[TextContent(text="fixture")]
+        )
+
+    stream = ScriptedStream(
+        [
+            event
+            for call_id in ("typed", "scheduled")
+            for event in (
+                tool_call_turn(
+                    text="Checking.", tool_name="probe", tool_call_id=call_id, arguments={}
+                ),
+                text_turn("Done."),
+            )
+        ]
+    )
+    tool = AgentTool(name="probe", approval_tier="write", execute=execute)
+    session = _armed_session(tmp_path / "session", stream, tmp_path, tools=[tool])
+    session.set_conversation_name("fixture", user_set=True)
+    app = OperatorApp(lambda: _factory(session))
+
+    async def verify_call(pilot: Any, call_id: str, *, should_auto: bool) -> None:
+        before = list(executed)
+        assert await _settle(pilot, lambda: app._approval is not None or executed != before)
+        if should_auto:
+            assert app._approval is None
+            assert executed == [*before, call_id]
+        else:
+            assert app._approval is not None, "fixture ran without required approval"
+            assert executed == before
+            await pilot.press("n")
+        assert await _settle(pilot, lambda: session._turn_task is None and not session.is_streaming)
+        if not should_auto:
+            assert executed == before
+
+    try:
+        async with app.run_test(size=(100, 30)) as pilot:
+            await wait_for_adoption(app, pilot)
+            assert app._approve_all == (saved_mode != "ask")
+            await _type_and_submit(pilot, app, "Check the foreground fixture.")
+            await verify_call(pilot, "typed", should_auto=saved_mode != "ask")
+            schedule = WakeSchedule(
+                id="fixture", message="Check again.", next_due_at=0, created_at=0
+            )
+            await session._deliver_wake(
+                DueWake(schedule=schedule, occurrence=1, planned_total=1, final=True)
+            )
+            await verify_call(pilot, "scheduled", should_auto=saved_mode == "auto")
+            assert len(stream.requests) == 4
+    finally:
+        await dispose_quietly(session)
+
+
+@pytest.mark.asyncio
+async def test_embedded_implicit_auto_requires_proof_again_after_queueing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.harness.approval import GUARD_CONSENT_GATE
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "config"))
+    session = _armed_session(tmp_path / "session", ScriptedStream([]), tmp_path)
+    app = OperatorApp(lambda: _factory(session))
+    calls: list[asyncio.Task[bool]] = []
+    try:
+        async with app.run_test(size=(100, 30)) as pilot:
+            await wait_for_adoption(app, pilot)
+            assert app._approve_all
+            calls.append(
+                asyncio.create_task(
+                    app._request_tool_approval_on_app_loop(GUARD_CONSENT_GATE, "Fixture.")
+                )
+            )
+            assert await _settle(pilot, lambda: app._approval is not None)
+            first = app._approval
+            assert first is not None
+            queued = asyncio.Event()
+            wait = first.wait
+
+            def note_queue() -> asyncio.Future[bool]:
+                queued.set()
+                return wait()
+
+            monkeypatch.setattr(first, "wait", note_queue)
+            # No Session turn supplied proof for this call. It must queue even
+            # though Auto is displayed, and still park when the first card clears.
+            calls.append(
+                asyncio.create_task(app._request_tool_approval_on_app_loop("probe", "Fixture."))
+            )
+            assert await _settle(pilot, lambda: queued.is_set() or calls[1].done())
+            assert queued.is_set() and not calls[1].done()
+            await pilot.press("y")
+            assert await _settle(
+                pilot,
+                lambda: (app._approval is not None and app._approval is not first)
+                or calls[1].done(),
+            )
+            assert app._approval is not None and app._approval is not first and not calls[1].done()
+            await pilot.press("n")
+            assert await asyncio.gather(*calls) == [True, False]
+    finally:
+        for call in calls:
+            if not call.done():
+                call.cancel()
+        await asyncio.gather(*calls, return_exceptions=True)
         await dispose_quietly(session)
 
 

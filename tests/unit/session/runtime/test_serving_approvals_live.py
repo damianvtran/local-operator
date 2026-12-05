@@ -33,6 +33,7 @@ from local_operator.harness.approval import (
     LOOSENING_REFUSED_NOTICE,
     REARM_KEPT_BY_AUTO_NOTICE,
 )
+from local_operator.harness.types import TextContent
 from local_operator.session.approval_policy import OVERRIDE_FILENAME
 from local_operator.session.runtime.serving import ServingSessionHandle
 from tests.unit.session.runtime.test_serving import FakeSession
@@ -250,7 +251,7 @@ async def test_owned_foreground_sensitive_reference_obeys_approval(tmp_path, app
             for request in stream.requests
             for message in request.messages
             for block in message.content
-            if getattr(block, "type", None) == "text"
+            if isinstance(block, TextContent)
         )
         assert "@.env" in wire
         assert (marker in wire) == (approval == "saved-auto")
