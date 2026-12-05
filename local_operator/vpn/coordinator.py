@@ -12,8 +12,11 @@ SAFETY INVARIANTS:
   in flight.
 - Active-user focus deferral (``HIDIdleTime < defer_while_active_s``) prevents
   stealing browser focus while the operator is actively typing, unless forced.
-- Persistent ``NeedsPerson`` breakers clear on fresh ``Connected``. Only a
-  native-only stall can also clear when a fresh disconnect admits a new attempt.
+- Persistent ``NeedsPerson`` breakers clear on fresh ``Connected``. A
+  native-only stall can also clear on a confirmed disconnect, and a lock-screen
+  auth timeout allows one post-unlock retry once the vendor confirms disconnect.
+- Sibling-profile busy deferral prevents concurrent connect attempts while
+  another profile on the same provider is establishing a connection.
 - Honest readiness: when zero route/DNS/canary probes are configured, reports
   ``connected_unverified`` instead of claiming routes and DNS were verified.
 - Concurrent DNS shadowing is reported ONLY when direct VPC DNS probe succeeds
@@ -28,7 +31,7 @@ import dataclasses
 import datetime as dt
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
@@ -58,10 +61,34 @@ _t = tr("wire.vpn")
 
 CONNECTED_VERDICTS = frozenset({"ready", "connected_unverified"})
 _NATIVE_RECOVERY = frozenset({"Connecting", "Reconnecting"})
+# AWS VPN Client serializes connection establishment across all profiles on a
+# single SAML callback port (35001). While any sibling profile is in one of
+# these vendor states, requesting connect on another profile fails with
+# ConnectionInProgress or SamlCallbackPortUnavailable.
+_IN_PROGRESS_VENDOR_STATUSES = _NATIVE_RECOVERY | {"WaitingForIdentity"}
+# Controlled static deferral message (B1): never include another profile's name
+# or raw vendor text in ProbeReport.detail, breaker_reason, logs, or state.json.
+_PEER_CONNECT_DEFER_DETAIL = (
+    "Deferred reconnect while another VPN profile is establishing a connection"
+)
 _DISCONNECTED = frozenset({"NotConnected", "Disconnected"})
 _READ_ERRORS = frozenset({"Error", "Unavailable"})
 _IDENTITY_FAILURES = _DISCONNECTED | {"WaitingForIdentity"}
 _PHASE_EXITS = _IDENTITY_FAILURES | {"Connected"}
+_BREAKER_SNAPSHOT_KEYS = (
+    "breaker_open",
+    "breaker_reason",
+    "breaker_cause",
+    "breaker_episode",
+    "tripped_at",
+    "notified_incident",
+    "lock_screen_retry_used",
+    "native_recovery_since",
+    "identity_pending_reason",
+    "identity_pending_locked",
+    "transient_connect_failures",
+)
+_UNSET = object()
 # About four normal 30s supervisor polls. Five observed successful reconnect
 # requests took 8.18s median / 27.99s max; those are not native recovery samples.
 # This is a conservative manual-action cutoff, not permission to reset a tunnel.
@@ -86,10 +113,12 @@ _TRANSIENT_CONNECT_RETRY_LIMIT = 3
 
 
 class _BreakerCause(StrEnum):
-    # Only the first cause admits an automatic retry. Missing causes in older
-    # entries fail closed, independently of the breaker reason's display text.
+    # Only NATIVE_TIMEOUT and a single post-unlock retry of IDENTITY_LOCKED
+    # admit an automatic retry. Missing causes in older entries fail closed,
+    # independently of the breaker reason's display text.
     NATIVE_TIMEOUT = "native_timeout"
     IDENTITY = "identity"
+    IDENTITY_LOCKED = "identity_locked"
     CONNECT_REJECTED = "connect_rejected"
     MANUAL_REQUIRED = "manual_required"
 
@@ -99,6 +128,7 @@ class _IdentityCutoff:
     observed: tuple[Any, ...]
     reason: str
     elapsed: bool
+    screen_locked: bool | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -201,6 +231,94 @@ class VpnCoordinator:
         )
 
     @staticmethod
+    def _lock_screen_only_breaker(pstate: dict[str, Any], locked_now: bool | None) -> bool:
+        # Require strictly False (confirmed unlocked); True or None (unknown on
+        # headless/Linux/probe failure) must fail closed and stay needs_person.
+        return bool(
+            pstate.get("breaker_open")
+            and pstate.get("breaker_cause") == _BreakerCause.IDENTITY_LOCKED
+            and not pstate.get("lock_screen_retry_used")
+            and locked_now is False
+        )
+
+    @staticmethod
+    def _other_profile_in_progress(
+        adapter: VpnProviderAdapter,
+        req: ProfileRequirement,
+        peer_profiles: Sequence[str],
+        *,
+        include_vendor_scan: bool = False,
+    ) -> bool:
+        """Return True if another profile on the same provider is mid-connection.
+
+        Unreadable or error statuses (Error/Unavailable/Unknown) return False so
+        an unreadable sibling never starves ``req``.
+        """
+        req_name = req.profile_name.strip()
+        checked: set[str] = {req.profile_name, req_name}
+        for raw_peer in peer_profiles:
+            peer = raw_peer.strip() if isinstance(raw_peer, str) else ""
+            if not peer or peer in checked:
+                continue
+            checked.add(peer)
+            obs = adapter.observe(peer)
+            if str((obs or {}).get("status", "")) in _IN_PROGRESS_VENDOR_STATUSES:
+                return True
+
+        # Only scan vendor-wide lists on reactive fallback after ConnectionInProgress
+        # / SamlCallbackPortUnavailable so normal single-profile polls make zero
+        # extra list-connections/list-profiles subprocess calls.
+        if not include_vendor_scan:
+            return False
+
+        list_connections = getattr(adapter, "list_connections", None)
+        if callable(list_connections):
+            conns = list_connections()
+            if isinstance(conns, list):
+                for entry in conns:
+                    if not isinstance(entry, dict):
+                        continue
+                    raw_name = (
+                        entry.get("profile-name") or entry.get("profile_name") or entry.get("name")
+                    )
+                    cname = raw_name.strip() if isinstance(raw_name, str) else ""
+                    if not cname or cname == req_name:
+                        continue
+                    cstatus = str(entry.get("connection-status") or entry.get("status") or "")
+                    if cstatus in _IN_PROGRESS_VENDOR_STATUSES:
+                        return True
+
+        discover_profiles = getattr(adapter, "discover_profiles", None)
+        if callable(discover_profiles):
+            discovered = discover_profiles()
+            if isinstance(discovered, list):
+                inspected = 0
+                for entry in discovered:
+                    if not isinstance(entry, dict):
+                        continue
+                    raw_name = (
+                        entry.get("name") or entry.get("profile-name") or entry.get("profile_name")
+                    )
+                    pname = raw_name.strip() if isinstance(raw_name, str) else ""
+                    if not pname or pname in checked:
+                        continue
+                    checked.add(pname)
+                    entry_status = str(entry.get("status", ""))
+                    if entry_status in _IN_PROGRESS_VENDOR_STATUSES:
+                        return True
+                    # Already-connected profiles from list-connections do not hold
+                    # the connection-establishment slot; skip redundant observe calls.
+                    if entry_status == "Connected":
+                        continue
+                    if inspected >= 10:
+                        continue
+                    inspected += 1
+                    obs = adapter.observe(pname)
+                    if str((obs or {}).get("status", "")) in _IN_PROGRESS_VENDOR_STATUSES:
+                        return True
+        return False
+
+    @staticmethod
     def _transient_connect_failures(pstate: dict[str, Any]) -> int:
         raw = pstate.get("transient_connect_failures")
         if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
@@ -218,7 +336,9 @@ class VpnCoordinator:
                 "paused",
                 "native_recovery_since",
                 "identity_pending_reason",
+                "identity_pending_locked",
                 "transient_connect_failures",
+                "lock_screen_retry_used",
                 "breaker_episode",
                 "breaker_open",
                 "breaker_cause",
@@ -239,7 +359,9 @@ class VpnCoordinator:
         pstate.pop("breaker_cause", None)
         pstate.pop("native_recovery_since", None)
         pstate.pop("identity_pending_reason", None)
+        pstate.pop("identity_pending_locked", None)
         pstate.pop("transient_connect_failures", None)
+        pstate.pop("lock_screen_retry_used", None)
 
     def _probe_can_reconcile(self, pstate: dict[str, Any], status: str) -> bool:
         # Status/doctor must not create state.lock unless a probe could change state.
@@ -250,7 +372,9 @@ class VpnCoordinator:
                 and (
                     bool(pstate.get("breaker_open"))
                     or "identity_pending_reason" in pstate
+                    or "identity_pending_locked" in pstate
                     or "transient_connect_failures" in pstate
+                    or "lock_screen_retry_used" in pstate
                 )
             )
             or (status == "WaitingForIdentity" and self._native_only_breaker(pstate))
@@ -273,8 +397,15 @@ class VpnCoordinator:
         if status in _PHASE_EXITS:
             changed = "native_recovery_since" in pstate
             pstate.pop("native_recovery_since", None)
-            if status == "Connected" and pstate.pop("identity_pending_reason", None):
-                changed = True
+            if status == "Connected":
+                for key in (
+                    "identity_pending_reason",
+                    "identity_pending_locked",
+                    "lock_screen_retry_used",
+                ):
+                    if key in pstate:
+                        pstate.pop(key, None)
+                        changed = True
             if (
                 status in ("Connected", "WaitingForIdentity")
                 and "transient_connect_failures" in pstate
@@ -302,6 +433,9 @@ class VpnCoordinator:
         started = parse_iso_timestamp(pstate.get("native_recovery_since"))
         # A tracked native phase takes over from a timed-out browser handoff.
         handed_off = pstate.pop("identity_pending_reason", None)
+        if "identity_pending_locked" in pstate:
+            pstate.pop("identity_pending_locked", None)
+            changed = True
         if handed_off or started is None or started.tzinfo is None or started > now:
             pstate["native_recovery_since"] = now.isoformat()
             return True, False
@@ -378,6 +512,9 @@ class VpnCoordinator:
                 identity_reason = (
                     pending if track_recovery and status in _IDENTITY_FAILURES else None
                 )
+                identity_locked_cutoff = (
+                    bool(pstate.get("identity_pending_locked")) if identity_reason else False
+                )
                 if (
                     identity_cutoff is not None
                     and identity_cutoff.observed == sampled
@@ -387,11 +524,13 @@ class VpnCoordinator:
                         identity_cutoff.elapsed and status == "WaitingForIdentity"
                     ):
                         identity_reason = identity_cutoff.reason
+                        identity_locked_cutoff = identity_cutoff.screen_locked is True
                     elif identity_cutoff.elapsed and status not in _PHASE_EXITS | _NATIVE_RECOVERY:
                         # A read failure isn't evidence that auth failed. Remember the
                         # elapsed handoff so the next definite read, even after a
                         # restart, resolves it before another connect can be admitted.
                         pstate["identity_pending_reason"] = identity_cutoff.reason
+                        pstate["identity_pending_locked"] = identity_cutoff.screen_locked is True
                         changed = True
 
                 rejection_reason: str | None = None
@@ -433,7 +572,15 @@ class VpnCoordinator:
                 if native_confirmed:
                     reason, cause = _NATIVE_STALL_REASON, _BreakerCause.NATIVE_TIMEOUT
                 elif identity_reason:
-                    reason, cause = identity_reason, _BreakerCause.IDENTITY
+                    # A lock-screen/DarkWake timeout admits at most one retry
+                    # after unlock; if that retry already ran (even if re-locked
+                    # mid-attempt), escalate to a permanent IDENTITY breaker.
+                    cause = (
+                        _BreakerCause.IDENTITY_LOCKED
+                        if identity_locked_cutoff and not pstate.get("lock_screen_retry_used")
+                        else _BreakerCause.IDENTITY
+                    )
+                    reason = identity_reason
                 elif rejection_reason is not None:
                     reason, cause = rejection_reason, _BreakerCause.CONNECT_REJECTED
                 # A rejected connect is evidence even if its follow-up read
@@ -452,6 +599,7 @@ class VpnCoordinator:
                     # across resets and rollbacks; the incident ID cannot.
                     episode = uuid.uuid4().hex
                     pstate.pop("identity_pending_reason", None)
+                    pstate.pop("identity_pending_locked", None)
                     pstate.pop("transient_connect_failures", None)
                     pstate.update(
                         breaker_open=True,
@@ -481,13 +629,19 @@ class VpnCoordinator:
             title = _t(_vpn_keys.alert_needs_person_title(profile=req.profile_name))
             body = _t(_vpn_keys.alert_needs_person_body())
             self._notify(title, body, key, episode=episode)
-        report = self._report_from_observation(req, obs, pstate)
+        report = self._report_from_observation(req, obs, pstate, just_tripped=episode is not None)
         if retry_detail is not None and report.verdict == "disconnected":
             report.detail = retry_detail
         return report, self._observation_identity(pstate)
 
     def _report_from_observation(
-        self, req: ProfileRequirement, obs: dict[str, Any], pstate: dict[str, Any]
+        self,
+        req: ProfileRequirement,
+        obs: dict[str, Any],
+        pstate: dict[str, Any],
+        *,
+        locked_now: bool | None | object = _UNSET,
+        just_tripped: bool = False,
     ) -> ProbeReport:
         vstatus = str(obs.get("status", "Unknown"))
         breaker_open = bool(pstate.get("breaker_open"))
@@ -544,10 +698,27 @@ class VpnCoordinator:
                 detail="Automation paused by kill-switch; live tunnel untouched",
             )
 
-        # A definite disconnect only qualifies a native-only breaker for a
-        # retry. Keep it open while focus is deferred, or if the final query
-        # no longer confirms disconnect (e.g. the client reached browser SSO).
-        eligible = vstatus in _DISCONNECTED and self._native_only_breaker(pstate)
+        # A definite disconnect qualifies a native-only breaker for retry, or a
+        # lock-screen identity timeout for its one-shot post-unlock retry. Only
+        # query lock_screen_fn in that exact narrow case so ordinary probes and
+        # unlocked breakers make zero extra posture calls. Suppress auto-retry
+        # eligibility on the call that just tripped the breaker so its verdict
+        # and detail always agree with the needs_person alert just emitted.
+        lock_screen_eligible = False
+        if (
+            not just_tripped
+            and vstatus in _DISCONNECTED
+            and breaker_open
+            and pstate.get("breaker_cause") == _BreakerCause.IDENTITY_LOCKED
+            and not pstate.get("lock_screen_retry_used")
+        ):
+            locked_state = self.lock_screen_fn() if locked_now is _UNSET else locked_now
+            lock_screen_eligible = locked_state is False
+        eligible = (
+            not just_tripped
+            and vstatus in _DISCONNECTED
+            and (self._native_only_breaker(pstate) or lock_screen_eligible)
+        )
         if breaker_open and vstatus != "Connected" and not eligible:
             return ProbeReport(
                 requirement=req.name,
@@ -686,6 +857,7 @@ class VpnCoordinator:
         native_settle_s: float = 12.0,
         defer_while_active_s: float = 0.0,
         force: bool = False,
+        peer_profiles: Sequence[str] = (),
     ) -> ProbeReport:
         """Ensure a profile is ready, obeying lock, focus, settle, and breaker rules."""
         lock_fh = self.store.acquire_lock(non_blocking=True)
@@ -747,11 +919,24 @@ class VpnCoordinator:
                     f"(user active {idle_now:.1f}s ago < {defer_while_active_s:.0f}s threshold)"
                 )
                 return rep
-            locked_now = self.lock_screen_fn()
 
             adapter = self.adapters[req.provider]
+            # Proactive sibling busy check: even with force=True, AWS VPN Client
+            # cannot establish two connections simultaneously on port 35001.
+            # Defer before mutating state, consuming a lock-screen retry, or
+            # clearing any breaker.
+            if peer_profiles and self._other_profile_in_progress(
+                adapter, req, peer_profiles, include_vendor_scan=False
+            ):
+                rep.verdict = "disconnected"
+                rep.detail = _PEER_CONNECT_DEFER_DETAIL
+                return rep
+
+            locked_now = self.lock_screen_fn()
+
             early_obs: dict[str, Any] | None = None
             connect_res: dict[str, Any] | None = None
+            breaker_snapshot: dict[str, Any] | None = None
 
             # Serialize final control-state admission (paused, breaker_open), live
             # vendor observe check, connect_requested audit write, and request_connect
@@ -760,8 +945,9 @@ class VpnCoordinator:
                 data = self.store.load()
                 pstate = self._profile_state(data, req.name)
                 native_only = self._native_only_breaker(pstate)
+                lock_screen_only = self._lock_screen_only_breaker(pstate, locked_now)
                 if pstate.get("paused") or (
-                    pstate.get("breaker_open") and not (force or native_only)
+                    pstate.get("breaker_open") and not (force or native_only or lock_screen_only)
                 ):
                     early_obs = {"status": rep.vendor_status}
                 else:
@@ -775,17 +961,35 @@ class VpnCoordinator:
                     if status not in _DISCONNECTED:
                         early_obs = obs
                     else:
+                        # Snapshot pre-connect breaker/retry state before clearing
+                        # it on disk for crash safety, so a reactive peer-busy
+                        # rejection can CAS-restore it if the profile stayed idle.
+                        if pstate.get("breaker_open") or (
+                            force and "lock_screen_retry_used" in pstate
+                        ):
+                            breaker_snapshot = {
+                                key: pstate[key] for key in _BREAKER_SNAPSHOT_KEYS if key in pstate
+                            }
                         if pstate.get("breaker_open"):
-                            self._clear_breaker(pstate)
-                            kind, detail = (
-                                (
+                            if native_only and not force:
+                                self._clear_breaker(pstate)
+                                kind, detail = (
                                     "breaker_cleared",
                                     "Native recovery ended with a confirmed disconnect",
                                 )
-                                if native_only
-                                else ("breaker_reset", "Manual reset")
-                            )
+                            elif lock_screen_only and not force:
+                                self._clear_breaker(pstate)
+                                pstate["lock_screen_retry_used"] = True
+                                kind, detail = (
+                                    "breaker_cleared",
+                                    "Screen unlocked after lock-screen auth timeout; retrying once",
+                                )
+                            else:
+                                self._clear_breaker(pstate)
+                                kind, detail = ("breaker_reset", "Manual reset")
                             self.store.record_event(data, kind, req.name, detail)
+                        elif force:
+                            pstate.pop("lock_screen_retry_used", None)
                         self.store.record_event(
                             data,
                             "connect_requested",
@@ -803,7 +1007,7 @@ class VpnCoordinator:
 
             observed = self._observation_identity(pstate)
             if early_obs is not None:
-                rep = self._report_from_observation(req, early_obs, pstate)
+                rep = self._report_from_observation(req, early_obs, pstate, locked_now=locked_now)
                 if rep.verdict == "waiting_for_identity":
                     return self._await_identity(req, auth_timeout_s, observed)
                 return rep
@@ -811,6 +1015,46 @@ class VpnCoordinator:
             if not (connect_res or {}).get("ok"):
                 err_code = str((connect_res or {}).get("error_code") or "")
                 err_msg = str((connect_res or {}).get("error") or "Native CLI connect rejected")
+                # Reactive defense-in-depth: if an unconfigured or newly started
+                # sibling profile holds the vendor slot, defer without burning a
+                # transient connect retry or tripping the breaker.
+                if err_code in (
+                    "ConnectionInProgress",
+                    "SamlCallbackPortUnavailable",
+                ) and self._other_profile_in_progress(
+                    adapter, req, peer_profiles, include_vendor_scan=True
+                ):
+                    rep, current = self._observe(req, track_recovery=True)
+                    if rep.vendor_status not in _DISCONNECTED:
+                        if rep.verdict == "waiting_for_identity":
+                            return self._await_identity(req, auth_timeout_s, current)
+                        return rep
+                    restored_pstate: dict[str, Any] | None = None
+                    if breaker_snapshot is not None:
+                        with self.store.state_lock():
+                            data = self.store.load()
+                            current_pstate = self._profile_state(data, req.name)
+                            if self._observation_identity(current_pstate) == observed:
+                                for key in _BREAKER_SNAPSHOT_KEYS:
+                                    if key in breaker_snapshot:
+                                        current_pstate[key] = breaker_snapshot[key]
+                                    else:
+                                        current_pstate.pop(key, None)
+                                self._save_observed_state(data, req.name, current_pstate)
+                                restored_pstate = current_pstate
+                            else:
+                                rep = self._report_from_observation(
+                                    req, {"status": rep.vendor_status}, current_pstate
+                                )
+                    if restored_pstate is not None:
+                        raw_reason = restored_pstate.get("breaker_reason")
+                        rep.verdict = "disconnected"
+                        rep.breaker_open = bool(restored_pstate.get("breaker_open"))
+                        rep.breaker_reason = raw_reason if isinstance(raw_reason, str) else None
+                        rep.detail = _PEER_CONNECT_DEFER_DETAIL
+                    elif rep.verdict == "disconnected":
+                        rep.detail = _PEER_CONNECT_DEFER_DETAIL
+                    return rep
                 rep, current = self._observe(
                     req,
                     track_recovery=True,
@@ -854,7 +1098,9 @@ class VpnCoordinator:
                 rep, current = self._observe(
                     req,
                     track_recovery=True,
-                    identity_cutoff=_IdentityCutoff(observed, reason, elapsed),
+                    identity_cutoff=_IdentityCutoff(
+                        observed, reason, elapsed, screen_locked=locked
+                    ),
                 )
                 if elapsed or current != observed or rep.vendor_status == "Connected":
                     return rep
@@ -917,7 +1163,9 @@ class VpnCoordinator:
             pstate["paused"] = paused
             pstate["observation_revision"] = uuid.uuid4().hex
             pstate.pop("identity_pending_reason", None)
+            pstate.pop("identity_pending_locked", None)
             pstate.pop("transient_connect_failures", None)
+            pstate.pop("lock_screen_retry_used", None)
             if paused:
                 pstate.pop("native_recovery_since", None)
             self.store.record_event(
