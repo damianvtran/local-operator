@@ -805,6 +805,38 @@ def test_exec_non_tty_honors_approval_mode(
         assert "user denied approval" not in payload
 
 
+@pytest.mark.parametrize(
+    ("saved_mode", "writes"),
+    [(None, False), ("ask", False), ("auto", True)],
+    ids=["fresh-implicit", "explicit-ask", "explicit-auto"],
+)
+def test_exec_loop_only_requires_explicit_auto(exec_server, tmp_path, saved_mode, writes):
+    run, requests, root = exec_server
+    goal = "WRITE_FIXTURE"
+    if saved_mode is not None:
+        ConfigManager(root).set_config_value("tool_approval_mode", saved_mode)
+    assert (read_config_values(root) or {}).get("tool_approval_mode") == saved_mode
+
+    # No positional prompt, empty stdin, and no supervisor: only the synthetic
+    # loop gets a turn, so there is no foreground provenance for implicit Auto.
+    result = run("exec", "--goal", goal, "--loop", "1", "--name", "Loop approval", stdin="")
+    assert result.returncode == 0
+    kinds = provider_call_kinds(requests, goal=goal)
+    assert "loop" in kinds and user_turns(kinds) == 0, kinds
+    assert any(
+        call["function"]["name"] == "write"
+        for request in requests
+        for message in request.get("messages", [])
+        for call in message.get("tool_calls", [])
+    ), "the loop must request the same benign write as the foreground fixture"
+    evidence = tmp_path / "written.txt"
+    if writes:
+        assert evidence.read_text() == "side-effect"
+    else:
+        assert not evidence.exists(), "the loop wrote without foreground approval provenance"
+        assert "approval unavailable" in json.dumps(requests).lower()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("team", [None, "release"])
 async def test_exec_live_tui_attachment_and_settled_frames(exec_server, tmp_path, team):

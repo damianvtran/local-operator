@@ -40,6 +40,7 @@ import tempfile
 import threading
 import time
 import uuid
+import weakref
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -1032,7 +1033,10 @@ def _bridge_notice_prefix(bridge_latched: bool) -> str:
 
 
 def _make_request_approval(
-    yolo: bool, *, implicit_local_scope: tuple[Path, str] | None = None
+    yolo: bool,
+    *,
+    implicit_local_scope: tuple[Path, str] | None = None,
+    has_local_foreground_input: Callable[[], bool] | None = None,
 ) -> Callable[..., Awaitable[bool]]:
     """Build the tool-approval gate.
 
@@ -1079,7 +1083,13 @@ def _make_request_approval(
                 # Exec also publishes a live runtime, so a peer may attach
                 # after enrollment while a foreground turn still owns this gate.
                 implicit_revoked = not may_inherit_local_auto(*implicit_local_scope)
-            if implicit_revoked or never_auto_approved(tool_name):
+            # An unsupervised run keeps this factory gate rather than installing
+            # the serving gate. Boot eligibility alone grants neither a loop nor
+            # a delegated/background turn the current owner's foreground consent.
+            needs_foreground = implicit_local_scope is not None and (
+                has_local_foreground_input is None or not has_local_foreground_input()
+            )
+            if implicit_revoked or needs_foreground or never_auto_approved(tool_name):
                 return await ask_approval(
                     _make_request_approval(False),
                     tool_name,
@@ -5792,6 +5802,7 @@ async def _prepare(
     cwd: str | None = None,
     world_root: Path | None = None,
     defer_index_build: bool = False,
+    has_local_foreground_input: Callable[[], bool] | None = None,
 ) -> _SessionPlan:
     """Shared wiring core used by :func:`create_session` and
     :func:`build_initial_blocks`. Returns the Session kwargs plus the blocks
@@ -6184,7 +6195,9 @@ async def _prepare(
         except Exception:  # noqa: BLE001 — an unreadable decision does not grant approval
             _approval_auto = False
     request_approval = _make_request_approval(
-        _approval_auto, implicit_local_scope=implicit_local_scope
+        _approval_auto,
+        implicit_local_scope=implicit_local_scope,
+        has_local_foreground_input=has_local_foreground_input,
     )
     # The variables surface behind list_variables/read_variable: config
     # overrides ride above the project file and process environment, and
@@ -7822,6 +7835,15 @@ async def create_session(
                     takeover_factory=takeover_factory,
                 )
 
+    # Both the session and its prepared tool context carry the fallback gate.
+    # Bind it to THIS owner after construction; an unbound gate (e.g. a plan
+    # made only to render initial blocks) cannot infer foreground authority.
+    approval_owner: weakref.ReferenceType[Session] | None = None
+
+    def has_local_foreground_input() -> bool:
+        owner = approval_owner() if approval_owner is not None else None
+        return owner is not None and owner._has_local_foreground_approval_input()
+
     plan = await _prepare(
         args,
         config_manager,
@@ -7830,6 +7852,7 @@ async def create_session(
         cwd=effective_cwd,
         world_root=world_root,
         defer_index_build=defer_mcp_wiring,
+        has_local_foreground_input=has_local_foreground_input,
     )
     if owner_prompt_consent:
         # Only the hosts that put a person in front of the session (the CLI
@@ -7844,6 +7867,7 @@ async def create_session(
         if plan.session_lease is not None:
             plan.session_lease.release()
         raise
+    approval_owner = weakref.ref(session)
     if plan.session_lease is not None:
         session.add_dispose_hook(plan.session_lease.release)
 

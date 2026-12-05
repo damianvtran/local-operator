@@ -2384,12 +2384,21 @@ async def test_headless_implicit_auto_keeps_person_only_approval_and_tightens(
 
     monkeypatch.setattr(session_factory.sys, "stdin", None)
     eligible = True
+    foreground = False
     monkeypatch.setattr(session_factory, "may_inherit_local_auto", lambda *_: eligible)
+    scope = (tmp_path, "local-fixture")
     implicit = session_factory._make_request_approval(
-        True, implicit_local_scope=(tmp_path, "local-fixture")
+        True, implicit_local_scope=scope, has_local_foreground_input=lambda: foreground
     )
     explicit = session_factory._make_request_approval(True)
+    unbound = session_factory._make_request_approval(True, implicit_local_scope=scope)
+    with pytest.raises(ApprovalUnavailableError):
+        await unbound("probe", "no owner bound")
+    with pytest.raises(ApprovalUnavailableError):
+        await implicit("probe", "not a local foreground turn")
 
+    # Missing foreground proof is a per-call refusal, not mesh revocation.
+    foreground = True
     # The upstream adapter must still deliver these new person-only gates to
     # Ask, even while the same callback can automatically answer ordinary work.
     for gate in (implicit, explicit):
@@ -2400,9 +2409,11 @@ async def test_headless_implicit_auto_keeps_person_only_approval_and_tightens(
             assert refused.value.tool_name == gate_name
 
     eligible = False
+    foreground = False
     with pytest.raises(ApprovalUnavailableError):
         await implicit("probe", "after synthetic enrollment", bridge_latched=True)
     eligible = True
+    foreground = True
     with pytest.raises(ApprovalUnavailableError):
         await implicit("probe", "after synthetic disconnect")
     assert await explicit("probe", "explicit mode is unaffected")
