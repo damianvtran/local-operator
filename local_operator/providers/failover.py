@@ -105,7 +105,6 @@ ProviderErrorKind = Literal[
 #: harness's notice voice ("turn failed", "interrupted", "usage panel
 #: unavailable") — a capitalised label in that column reads as a different app.
 _KIND_LABELS: dict[str, str] = {
-    "billing": "billing notice",
     "quota": "rate limit or quota exceeded",
     "auth": "authentication failed",
     "timeout": "provider timeout",
@@ -127,13 +126,11 @@ _KIND_LABELS: dict[str, str] = {
 #: and everything that dispatches on it, is untouched.
 _OUT_OF_CREDITS_LABEL = "out of credits"
 
-#: Render-time label for Radient's HTTP 429 ``promo_spend_limit_reached`` cap.
-#:
-#: Distinguished from ``_KIND_LABELS["quota"]`` so the user sees that a
-#: promotional spend window (wait out ``Retry-After`` or add credits) was hit
-#: rather than a generic 1-second RPM burst throttle, while keeping
-#: ``kind="quota"`` so rotation/retry logic never treats it as an auth fault.
-_PROMO_SPEND_LIMIT_LABEL = "promotional spend limit reached"
+#: Provider IDs that belong to Radient (OAuth/Pass and pasted-key flavours).
+#: Promotional-credit error classification is strictly scoped to Radient so
+#: unrelated providers' prose or codes can never be reclassified as Radient
+#: billing notices or promo throttles.
+RADIENT_PROVIDERS: frozenset[str] = frozenset({"radient", "radient-key"})
 
 #: Radient promotional-credit HTTP 403 refusal codes (RFC §4.2.4 & §4.4).
 #:
@@ -181,10 +178,33 @@ RADIENT_PROMO_ERROR_CODES: frozenset[str] = (
     | RADIENT_PROMO_REQUEST_400_CODES
 )
 
-_RADIENT_PROMO_CODE_RE = re.compile(
-    r"\b(" + "|".join(sorted(RADIENT_PROMO_ERROR_CODES)) + r")\b",
+#: Anchored prefix matchers for serialized machine codes (never incidental prose).
+_RADIENT_PROMO_PREFIX_RE = re.compile(
+    r"^(" + "|".join(sorted(RADIENT_PROMO_ERROR_CODES)) + r")(?:\s*\(|:|\s*$)",
     re.IGNORECASE,
 )
+_RADIENT_PROMO_BILLING_PREFIX_RE = re.compile(
+    r"^(" + "|".join(sorted(RADIENT_PROMO_BILLING_CODES)) + r")(?:\s*\(|:|\s*$)",
+    re.IGNORECASE,
+)
+_PROVENANCE_PREFIX_RE = re.compile(
+    r"^failed on [^\s:]+(?:\s+after failing over from [^\s:]+)?:\s*",
+    re.IGNORECASE,
+)
+_RENDERED_LABEL_PREFIX_RE = re.compile(
+    r"^(?:"
+    + "|".join(
+        re.escape(label) for label in sorted({*_KIND_LABELS.values(), _OUT_OF_CREDITS_LABEL})
+    )
+    + r")(?:\s*\([^)]*\))?:\s*",
+    re.IGNORECASE,
+)
+
+
+def is_radient_provider(provider: str | None) -> bool:
+    """Whether ``provider`` identifies a Radient provider flavour."""
+    return bool(provider) and provider.strip().lower() in RADIENT_PROVIDERS
+
 
 #: Substrings that mean "you have run out" UNAMBIGUOUSLY, wherever the provider
 #: chose to put them. Matched against the provider's own message because the
@@ -787,24 +807,34 @@ def extract_radient_promo_code(
     message: str,
     *,
     error_code: str | None = None,
+    provider: str | None = None,
 ) -> str | None:
     """Return the matched Radient promo error code for ``(status, message, error_code)``.
 
-    Checks in order:
+    Strictly scoped to Radient (``provider`` must be ``"radient"`` or
+    ``"radient-key"``) and strictly prefers structured evidence over incidental
+    prose so an unrelated provider or an explicit non-promo error code (e.g.
+    ``permission_denied`` whose prose happens to mention a promo identifier) is
+    never reclassified:
+
     1. Explicit structured ``error_code`` parsed from the response JSON
-       (``error.code`` / ``error.type``).
+       (``error.code`` / ``error.type``). If an explicit non-promo ``error_code``
+       is present, stop immediately — never fall through to prose matching.
     2. Structured JSON embedded directly in ``message`` (when a caller passed a
-       raw response body straight to :class:`ProviderError`).
-    3. Word-boundary token match in serialized provider error text (e.g.
-       ``"promo_verification_required: ..."`` or a capped JSON snippet).
+       raw response body straight to :class:`ProviderError`). Only JSON
+       ``code`` / ``type`` fields are inspected, never JSON ``message`` prose.
+    3. Anchored leading machine-code prefix in serialized error text (e.g.
+       ``"promo_verification_required: ..."`` or bare
+       ``"promo_verification_required"``), never arbitrary mid-sentence prose.
     """
+    if not is_radient_provider(provider):
+        return None
     eligible = _promo_codes_for_status(status)
     if not eligible:
         return None
-    if isinstance(error_code, str) and error_code:
+    if isinstance(error_code, str) and error_code.strip():
         normalized = error_code.strip().lower()
-        if normalized in eligible:
-            return normalized
+        return normalized if normalized in eligible else None
     if not message or "promo_" not in message.lower():
         return None
     stripped = message.lstrip()
@@ -824,7 +854,9 @@ def extract_radient_promo_code(
                     normalized = candidate.strip().lower()
                     if normalized in eligible:
                         return normalized
-    for match in _RADIENT_PROMO_CODE_RE.finditer(message):
+            return None
+    match = _RADIENT_PROMO_PREFIX_RE.match(stripped)
+    if match:
         token = match.group(1).lower()
         if token in eligible:
             return token
@@ -836,6 +868,7 @@ def _is_usage_limit(
     message: str,
     *,
     error_code: str | None = None,
+    provider: str | None = None,
 ) -> bool:
     """429, or a body that SAYS it ran out.
 
@@ -859,7 +892,9 @@ def _is_usage_limit(
       :func:`is_direct_credential_rotation_error`, without claiming that its
       credential is worth staying on.
     """
-    promo_code = extract_radient_promo_code(status, message, error_code=error_code)
+    promo_code = extract_radient_promo_code(
+        status, message, error_code=error_code, provider=provider
+    )
     if promo_code in RADIENT_PROMO_BILLING_CODES:
         # Promotional billing/verification (403) and per-request promo limit
         # (400) refusals are billing notices, never rate-limit/quota windows,
@@ -893,6 +928,7 @@ def _classify_fields(
     retryable: bool,
     auth_error: bool,
     error_code: str | None = None,
+    provider: str | None = None,
 ) -> ProviderErrorKind:
     """The kind, decided ONCE from the raw fields.
 
@@ -927,12 +963,14 @@ def _classify_fields(
     """
     if status == 401:
         return "auth"
-    promo_code = extract_radient_promo_code(status, message, error_code=error_code)
+    promo_code = extract_radient_promo_code(
+        status, message, error_code=error_code, provider=provider
+    )
     if promo_code in RADIENT_PROMO_BILLING_CODES:
         return "billing"
     if promo_code in RADIENT_PROMO_RATE_LIMIT_429_CODES:
         return "quota"
-    if status == 402 or _is_usage_limit(status, message, error_code=error_code):
+    if status == 402 or _is_usage_limit(status, message, error_code=error_code, provider=provider):
         return "quota"
     if auth_error or status == 403:
         return "auth"
@@ -1032,7 +1070,9 @@ class ProviderError(RenderedStreamError):
         action_url: str | None = None,
     ) -> None:
         provider_text = message.strip() if isinstance(message, str) else str(message)
-        promo_code = extract_radient_promo_code(status, provider_text, error_code=error_code)
+        promo_code = extract_radient_promo_code(
+            status, provider_text, error_code=error_code, provider=provider
+        )
         resolved_error_code = promo_code or (
             error_code.strip() if isinstance(error_code, str) and error_code.strip() else None
         )
@@ -1051,6 +1091,7 @@ class ProviderError(RenderedStreamError):
         #: "Insufficient Storage" is the status phrase, not a provider saying it
         #: ran out. Empty text matches no marker, so a wordless failure is
         #: classified from its status alone, which is all the evidence there is.
+        self._explicit_kind = kind is not None
         self.error_code: str | None = resolved_error_code
         self.action_url: str | None = action_url
         self.kind: ProviderErrorKind = kind or _classify_fields(
@@ -1059,6 +1100,7 @@ class ProviderError(RenderedStreamError):
             retryable=retryable,
             auth_error=auth_error,
             error_code=resolved_error_code,
+            provider=provider,
         )
         text = provider_text or _describe_bare_status(status)
         super().__init__(text)
@@ -1250,17 +1292,59 @@ class ProviderError(RenderedStreamError):
             facts.append(f"HTTP {self.status}")
         if self.retry_after_ms:
             facts.append(f"retry in {_format_retry_delay(self.retry_after_ms)}")
-        # Chosen from the status/code, not the kind: see ``_OUT_OF_CREDITS_LABEL``
-        # and ``_PROMO_SPEND_LIMIT_LABEL``. 402 and ``promo_spend_limit_reached``
-        # both keep ``kind="quota"`` while naming their distinct user remedies.
+        # Chosen from the status/kind, not new English product prose:
+        # - HTTP 402 uses ``_OUT_OF_CREDITS_LABEL`` (pre-existing).
+        # - ``kind="billing"`` renders with the provider's exact wire error code
+        #   (a technical identifier, not a client-authored English label) so no
+        #   untranslated product copy is introduced and canonical billing
+        #   classification survives serialization across statusful and statusless
+        #   paths.
+        # - ``promo_spend_limit_reached`` keeps ``kind="quota"`` and reuses the
+        #   existing quota label so statusless SSE renders stay ``rate-limit``.
         if self.status == 402 and self.kind == "quota":
             label = _OUT_OF_CREDITS_LABEL
-        elif self.error_code == "promo_spend_limit_reached" and self.kind == "quota":
-            label = _PROMO_SPEND_LIMIT_LABEL
+        elif self.kind == "billing":
+            label = self.error_code or self.kind
         else:
             label = _KIND_LABELS.get(self.kind, _KIND_LABELS["unknown"])
         detail = f" ({', '.join(facts)})" if facts else ""
-        return f"{label}{detail}: {self.message}"
+        body = self.message
+        if self.kind == "billing" and label:
+            lowered_body = body.lower()
+            lowered_label = label.lower()
+            if lowered_body == lowered_label:
+                return f"{label}{detail}"
+            if lowered_body.startswith(f"{lowered_label}:"):
+                body = body[len(label) + 1 :].strip()
+            elif lowered_body.startswith(f"{lowered_label} (") and body.endswith(")"):
+                body = body[len(label) :].strip()[1:-1].strip()
+        return f"{label}{detail}: {body}" if body else f"{label}{detail}"
+
+    def _reclassify_for_radient_provider(self) -> None:
+        """Apply Radient promo classification once ``self.provider`` is stamped.
+
+        Allows failover to classify a ``ProviderError`` raised by a minimal
+        client/test double targeting ``radient/...`` without admitting Radient
+        promo heuristics on unattributed or non-Radient errors.
+        """
+        if self._explicit_kind or not is_radient_provider(self.provider):
+            return
+        promo_code = extract_radient_promo_code(
+            self.status,
+            self.message,
+            error_code=self.error_code,
+            provider=self.provider,
+        )
+        if not promo_code:
+            return
+        self.error_code = promo_code
+        if promo_code in RADIENT_PROMO_BILLING_CODES:
+            self.auth_error = False
+            self.retryable = False
+            self.kind = "billing"
+        elif promo_code in RADIENT_PROMO_RATE_LIMIT_429_CODES:
+            self.auth_error = False
+            self.kind = "quota"
 
 
 #: Provider wordings that mean "THIS MODEL takes no images at all", as opposed
@@ -2029,15 +2113,48 @@ def classify_provider_error(error: BaseException) -> ProviderErrorKind:
     return "unknown"
 
 
+def _extract_promo_code_from_rendered_text(rendered: str) -> str | None:
+    """Extract a leading structured Radient promo code from rendered error text.
+
+    Matches ONLY an anchored code prefix (after optional provenance and/or an
+    existing ``ProviderError`` kind label), never incidental prose in the body.
+    """
+    if not rendered or "promo_" not in rendered.lower():
+        return None
+    head = _PROVENANCE_PREFIX_RE.sub("", rendered.strip(), count=1)
+    match = _RADIENT_PROMO_PREFIX_RE.match(head)
+    if match:
+        return match.group(1).lower()
+    # Also recognize a structured promo code immediately following an existing
+    # rendered label (e.g. ``rate limit or quota exceeded (HTTP 429): promo_concurrency_limit: ...``
+    # or legacy ``out of credits (HTTP 402): promo_verification_required: ...``).
+    # Never accept ``authentication failed`` so a 401/403 auth error mentioning a
+    # promo code stays auth.
+    lowered_head = head.lower()
+    if lowered_head.startswith(_KIND_LABELS["auth"]):
+        return None
+    body = _RENDERED_LABEL_PREFIX_RE.sub("", head, count=1)
+    if body != head:
+        match = _RADIENT_PROMO_PREFIX_RE.match(body)
+        if match:
+            return match.group(1).lower()
+    return None
+
+
 def is_radient_promo_error(error: BaseException | str) -> bool:
     """Whether ``error`` carries any Radient promotional-credit error code."""
     if isinstance(error, ProviderError):
         return (
-            extract_radient_promo_code(error.status, error.message, error_code=error.error_code)
+            extract_radient_promo_code(
+                error.status,
+                error.message,
+                error_code=error.error_code,
+                provider=error.provider,
+            )
             is not None
         )
     if isinstance(error, str):
-        return extract_radient_promo_code(None, error) is not None
+        return _extract_promo_code_from_rendered_text(error) is not None
     return False
 
 
@@ -2045,8 +2162,20 @@ def is_radient_promo_billing_error(error: BaseException) -> bool:
     """Whether ``error`` is a non-retryable Radient promo billing notice (403/400)."""
     if not isinstance(error, ProviderError):
         return False
-    code = extract_radient_promo_code(error.status, error.message, error_code=error.error_code)
+    code = extract_radient_promo_code(
+        error.status, error.message, error_code=error.error_code, provider=error.provider
+    )
     return code in RADIENT_PROMO_BILLING_CODES
+
+
+def is_radient_promo_rate_limit_error(error: BaseException) -> bool:
+    """Whether ``error`` is a Radient HTTP 429 promo cap (spend or concurrency)."""
+    if not isinstance(error, ProviderError):
+        return False
+    code = extract_radient_promo_code(
+        error.status, error.message, error_code=error.error_code, provider=error.provider
+    )
+    return code in RADIENT_PROMO_RATE_LIMIT_429_CODES
 
 
 def is_radient_promo_spend_limit_error(error: BaseException) -> bool:
@@ -2054,7 +2183,9 @@ def is_radient_promo_spend_limit_error(error: BaseException) -> bool:
     if not isinstance(error, ProviderError):
         return False
     return (
-        extract_radient_promo_code(error.status, error.message, error_code=error.error_code)
+        extract_radient_promo_code(
+            error.status, error.message, error_code=error.error_code, provider=error.provider
+        )
         == "promo_spend_limit_reached"
     )
 
@@ -2064,7 +2195,9 @@ def is_radient_promo_concurrency_limit_error(error: BaseException) -> bool:
     if not isinstance(error, ProviderError):
         return False
     return (
-        extract_radient_promo_code(error.status, error.message, error_code=error.error_code)
+        extract_radient_promo_code(
+            error.status, error.message, error_code=error.error_code, provider=error.provider
+        )
         == "promo_concurrency_limit"
     )
 
@@ -2175,15 +2308,20 @@ def is_rendered_out_of_credits_error(rendered_error: str) -> bool:
 
 
 def is_rendered_billing_error(rendered_error: str) -> bool:
-    """Whether a RENDERED error string carries this module's billing-notice label."""
-    return bool(rendered_error) and rendered_error.lower().startswith(_KIND_LABELS["billing"])
+    """Whether a RENDERED error string carries a Radient promo billing code prefix."""
+    if not rendered_error:
+        return False
+    head = _PROVENANCE_PREFIX_RE.sub("", rendered_error.strip(), count=1)
+    return bool(_RADIENT_PROMO_BILLING_PREFIX_RE.match(head))
 
 
 def is_usage_limit_error(error: BaseException) -> bool:
     """402/429 or provider-reported quota/rate exhaustion."""
     if not isinstance(error, ProviderError):
         return False
-    return _is_usage_limit(error.status, error.message, error_code=error.error_code)
+    return _is_usage_limit(
+        error.status, error.message, error_code=error.error_code, provider=error.provider
+    )
 
 
 def is_timeout_error(error: BaseException) -> bool:
@@ -2695,15 +2833,19 @@ def is_rotation_eligible(error: BaseException) -> bool:
     """
     if not isinstance(error, ProviderError):
         return False
-    if is_radient_promo_billing_error(error) or (
-        error.kind in ("request", "billing") and not error.auth_error and not error.retryable
+    if (
+        is_radient_promo_billing_error(error)
+        or is_radient_promo_rate_limit_error(error)
+        or (error.kind in ("request", "billing") and not error.auth_error and not error.retryable)
     ):
         # A raiser that EXPLICITLY classified a 403 as a request/billing refusal
         # (Bedrock's per-model access denial, or Radient's promo billing 403s)
-        # is saying the bearer itself is valid. The bare-403 clause below must
-        # not override that: rotating or refreshing cannot fix it and would
-        # misdiagnose a valid credential. A 403 constructed without an explicit
-        # kind or promo code still derives ``kind="auth"`` in ``_classify_fields``.
+        # is saying the bearer itself is valid. Radient promo 429 caps
+        # (``promo_spend_limit_reached``, ``promo_concurrency_limit``) are
+        # likewise same-credential-only: rotating to a sibling blocks a valid
+        # credential in ``auth_credential_blocks`` and retries immediately
+        # before the advertised reset window. A 403 constructed without an
+        # explicit kind or Radient promo code still derives ``kind="auth"``.
         return False
     return error.retryable or error.auth_error or error.status in (401, 403)
 
@@ -2738,7 +2880,7 @@ def is_direct_credential_rotation_error(error: BaseException) -> bool:
     """
     if not isinstance(error, ProviderError):
         return False
-    if is_radient_promo_billing_error(error):
+    if is_radient_promo_billing_error(error) or is_radient_promo_rate_limit_error(error):
         return False
     return (
         is_usage_limit_error(error) or error.status in (402, 403) or is_server_side_failure(error)
@@ -2801,9 +2943,12 @@ def _attribute_failure(
     would be noise in the one case a reader least needs it.
     """
     provider, _, model_id = target.selector.partition("/")
+    had_provider = bool(error.provider)
     error.provider = provider
     error.model = model_id
     error.failover_from = "" if target.selector == primary_selector else primary_selector
+    if not had_provider and is_radient_provider(provider):
+        error._reclassify_for_radient_provider()
     return error
 
 
@@ -3284,14 +3429,23 @@ def _same_credential_retry_allowed(
         return False
     if is_radient_promo_spend_limit_error(error):
         # Promotional spend-window caps (HTTP 429 ``promo_spend_limit_reached``)
-        # do not clear on blind 500ms burst retries like a 1s RPM throttle:
-        # either the server advertised a short Retry-After reset window we can
-        # honour once, or the user needs to wait out the longer window / add
-        # credits without blocking the session.
+        # are bounded and same-credential-only: honour a short advertised
+        # Retry-After once; never hammer blindly when Retry-After is absent or
+        # retry early before a long reset window (even on pinned routes).
         advertised = error.retry_after_ms or 0
         if advertised <= 0 or advertised > MAX_USAGE_RETRY_AFTER_MS:
             return False
         return transport_retries < min(retry.max_retries, 1)
+    if is_radient_promo_concurrency_limit_error(error):
+        # Promotional concurrency caps (HTTP 429 ``promo_concurrency_limit``)
+        # are likewise bounded and same-credential-only: retry in place when no
+        # long reset window is advertised, and surface immediately rather than
+        # retrying early (even on pinned routes) when Retry-After exceeds the
+        # short-wait cap.
+        advertised = error.retry_after_ms or 0
+        if advertised > MAX_USAGE_RETRY_AFTER_MS:
+            return False
+        return transport_retries < min(retry.max_retries, MAX_SAME_CREDENTIAL_USAGE_RETRIES)
     if is_usage_limit_error(error):
         advertised = error.retry_after_ms or 0
         if advertised > MAX_USAGE_RETRY_AFTER_MS:
@@ -5667,10 +5821,12 @@ async def _stream_with_failover_events(
                 vertex_429 = provider == "google-vertex" and exc.status == 429
                 if (
                     exc.kind == "quota"
-                    # Vertex's in-place retries already honor the hint with a
-                    # bounded budget. Don't schedule a second retry wave (or
-                    # a wait on a credential the walk just exhausted).
+                    # Vertex's in-place retries and Radient promo 429s already
+                    # honor the hint with a bounded same-credential budget.
+                    # Don't schedule a second retry wave (or revisit a
+                    # credential whose promo budget is unavailable/exhausted).
                     and not vertex_429
+                    and not is_radient_promo_rate_limit_error(exc)
                     and exc.retry_after_ms
                     and exc.retry_after_ms <= LOOPBACK_MAX_WAIT_MS
                 ):

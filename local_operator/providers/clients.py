@@ -107,6 +107,7 @@ from local_operator.providers.failover import (
     RADIENT_PROMO_ERROR_CODES,
     ProviderError,
     extract_radient_promo_code,
+    is_radient_provider,
 )
 from local_operator.providers.image_rejection import stream_with_rejected_image_retry
 from local_operator.providers.replay import (
@@ -582,13 +583,27 @@ def _extract_error_message(response: httpx.Response, payload: Any = _UNSET) -> s
             upstream = _openrouter_upstream_text(error)
             if message and upstream and upstream not in message:
                 return _capped(f"{message}: {upstream}")
-            resolved = message or upstream or _first_text(error.get("status"), error.get("code"))
+            resolved = (
+                message
+                or upstream
+                or _first_text(error.get("status"), error.get("code"), error.get("type"))
+            )
             if resolved:
                 return _capped(resolved)
         else:
-            direct = _first_text(error, payload.get("message"), payload.get("detail"))
+            direct = _first_text(
+                error,
+                payload.get("message"),
+                payload.get("detail"),
+                payload.get("code"),
+                payload.get("type"),
+            )
             if direct:
                 return _capped(direct)
+        # Never fall back to dumping raw JSON containing an unvalidated
+        # ``action_url`` field when a structured payload has no text.
+        if "action_url" in payload or (isinstance(error, Mapping) and "action_url" in error):
+            return ""
     return _capped(response.text)
 
 
@@ -596,31 +611,105 @@ def _capped(text: str) -> str:
     return text.strip()[:MAX_ERROR_MESSAGE_CHARS].strip()
 
 
-def _extract_error_code(payload: Any) -> str | None:
+_RESPONSES_EVENT_DISCRIMINATORS: frozenset[str] = frozenset({"response.failed", "error"})
+
+
+def _response_request_url(response: httpx.Response) -> httpx.URL | None:
+    """Return ``response.request.url`` when attached, else ``None``."""
+    try:
+        return response.request.url
+    except RuntimeError:
+        return None
+
+
+def _is_radient_request(
+    provider: str | None = None,
+    url: str | httpx.URL | None = None,
+) -> bool:
+    """Whether a wire error came from Radient (provider flavour or official host).
+
+    Mirrors :meth:`OpenAICompatClient._radient_correlation_headers`: an explicit
+    ``radient`` / ``radient-key`` provider matches even against custom or
+    loopback base URLs, and a custom provider targeting ``api.radienthq.com``
+    matches by host. Any other provider or host stays isolated from Radient
+    promo handling.
+    """
+    if is_radient_provider(provider):
+        return True
+    if url is not None:
+        try:
+            parsed = url if isinstance(url, httpx.URL) else httpx.URL(str(url))
+            if (parsed.host or "").lower() == "api.radienthq.com":
+                return True
+        except Exception:
+            return False
+    return False
+
+
+def _extract_error_code_from_mapping(
+    mapping: Mapping[str, Any],
+    *,
+    prefer_radient_promo: bool = False,
+    skip_types: frozenset[str] = frozenset(),
+) -> str | None:
+    """Extract ``code`` / ``type`` from one error mapping."""
+    candidates: list[str] = []
+    for key in ("code", "type"):
+        raw = mapping.get(key)
+        if not isinstance(raw, str):
+            continue
+        cleaned = raw.strip()
+        if not cleaned:
+            continue
+        if key == "type" and cleaned in skip_types:
+            continue
+        candidates.append(cleaned)
+    if prefer_radient_promo:
+        for candidate in candidates:
+            if candidate.lower() in RADIENT_PROMO_ERROR_CODES:
+                return candidate.lower()
+    return candidates[0] if candidates else None
+
+
+def _extract_error_code(payload: Any, *, prefer_radient_promo: bool = False) -> str | None:
     """Extract a structured string error code/type from an error JSON payload.
 
-    OpenAI-compatible providers (including Radient's Slice 3 promo responses)
-    carry structured identifiers on ``error.code`` and/or ``error.type`` (and
-    occasionally top-level ``code`` / ``type``). Prefer any known Radient promo
-    code over a generic envelope type so e.g. ``{"type": "invalid_request_error",
-    "code": "promo_request_cost_limit"}`` keeps the specific promo code.
+    Inspects nested ``error`` (or ``response.error``) before top-level
+    ``code`` / ``type`` and ignores SSE event discriminators
+    (``response.failed`` / ``error``). Prefers a known Radient promo code over a
+    generic envelope type ONLY when ``prefer_radient_promo=True`` (Radient
+    requests), so e.g. ``{"type": "invalid_request_error", "code":
+    "promo_request_cost_limit"}`` keeps the promo code without affecting other
+    providers.
     """
     if not isinstance(payload, Mapping):
         return None
     candidates: list[str] = []
     error = payload.get("error")
     if isinstance(error, Mapping):
-        for key in ("code", "type"):
-            raw = error.get(key)
-            if isinstance(raw, str) and raw.strip():
-                candidates.append(raw.strip())
-    for key in ("code", "type"):
-        raw = payload.get(key)
-        if isinstance(raw, str) and raw.strip():
-            candidates.append(raw.strip())
-    for candidate in candidates:
-        if candidate.lower() in RADIENT_PROMO_ERROR_CODES:
-            return candidate.lower()
+        nested = _extract_error_code_from_mapping(error, prefer_radient_promo=prefer_radient_promo)
+        if nested is not None:
+            candidates.append(nested)
+    response_obj = payload.get("response")
+    if isinstance(response_obj, Mapping):
+        resp_error = response_obj.get("error")
+        if isinstance(resp_error, Mapping):
+            nested = _extract_error_code_from_mapping(
+                resp_error, prefer_radient_promo=prefer_radient_promo
+            )
+            if nested is not None:
+                candidates.append(nested)
+    top = _extract_error_code_from_mapping(
+        payload,
+        prefer_radient_promo=prefer_radient_promo,
+        skip_types=_RESPONSES_EVENT_DISCRIMINATORS,
+    )
+    if top is not None:
+        candidates.append(top)
+    if prefer_radient_promo:
+        for candidate in candidates:
+            if candidate.lower() in RADIENT_PROMO_ERROR_CODES:
+                return candidate.lower()
     return candidates[0] if candidates else None
 
 
@@ -644,17 +733,30 @@ def _safe_action_url(value: Any) -> str | None:
     return value
 
 
-def _extract_action_url(payload: Any) -> str | None:
+def _extract_action_url(payload: Any, *, error: Any = None) -> str | None:
     """Extract and validate an optional ``action_url`` from an error payload."""
+    if isinstance(error, Mapping):
+        resolved = _safe_action_url(error.get("action_url"))
+        if resolved is not None:
+            return resolved
     if not isinstance(payload, Mapping):
         return None
-    direct = _safe_action_url(payload.get("action_url"))
-    if direct is not None:
-        return direct
-    error = payload.get("error")
-    if isinstance(error, Mapping):
-        return _safe_action_url(error.get("action_url"))
-    return None
+    nested_error = payload.get("error")
+    if isinstance(nested_error, Mapping):
+        resolved = _safe_action_url(nested_error.get("action_url"))
+        if resolved is not None:
+            return resolved
+    response_obj = payload.get("response")
+    if isinstance(response_obj, Mapping):
+        resp_error = response_obj.get("error")
+        if isinstance(resp_error, Mapping):
+            resolved = _safe_action_url(resp_error.get("action_url"))
+            if resolved is not None:
+                return resolved
+        resolved = _safe_action_url(response_obj.get("action_url"))
+        if resolved is not None:
+            return resolved
+    return _safe_action_url(payload.get("action_url"))
 
 
 def _attributed_relay_message(message: str, error: Mapping[str, Any]) -> str:
@@ -1159,7 +1261,12 @@ def _has_competing_stream_choice(chunk: Mapping[str, Any]) -> bool:
 
 
 def _compat_stream_error(
-    chunk: Mapping[str, Any], *, prior_disposition: bool = False, wire_data: str | None = None
+    chunk: Mapping[str, Any],
+    *,
+    prior_disposition: bool = False,
+    wire_data: str | None = None,
+    provider: str = "",
+    url: str | httpx.URL | None = None,
 ) -> ProviderError:
     """An in-band mid-stream failure on an OpenAI-compatible stream.
 
@@ -1213,13 +1320,23 @@ def _compat_stream_error(
         relayed_upstream = _relayed_upstream_failure(status, error)
     else:
         message = _first_text(error)
+    is_radient = _is_radient_request(provider, url)
+    resolved_provider = provider or ("radient" if is_radient else "")
+    error_code = _extract_error_code(chunk, prefer_radient_promo=is_radient)
+    action_url = _extract_action_url(chunk) if is_radient else None
+    promo_code = (
+        extract_radient_promo_code(
+            status, message, error_code=error_code, provider=resolved_provider
+        )
+        if is_radient
+        else None
+    )
+    if promo_code and not message:
+        message = promo_code
     if not message:
         message = error_type or "provider ended the stream with an error"
     elif error_type and error_type not in message:
         message = f"{error_type}: {message}"
-    error_code = _extract_error_code(chunk)
-    action_url = _extract_action_url(chunk)
-    promo_code = extract_radient_promo_code(status, message, error_code=error_code)
     if promo_code and action_url and action_url not in message:
         message = f"{message} ({action_url})"
     failure = ProviderError(
@@ -1227,6 +1344,7 @@ def _compat_stream_error(
         _capped(message),
         retryable=(relayed_upstream or status is None or status == 429 or status >= 500),
         auth_error=status in (401, 403),
+        provider=resolved_provider,
         error_code=promo_code or error_code,
         action_url=action_url,
     )
@@ -1351,7 +1469,7 @@ def _encode_json_body(body: Any) -> bytes:
     )
 
 
-def raise_for_status(response: httpx.Response) -> None:
+def raise_for_status(response: httpx.Response, *, provider: str = "") -> None:
     """Map HTTP errors onto ProviderError with failover-relevant flags.
 
     The body is parsed ONCE and handed to both extractors: the message and the
@@ -1384,9 +1502,20 @@ def raise_for_status(response: httpx.Response) -> None:
     # bad-request 404 stays a request defect.
     if _openrouter_no_route(status, message):
         retryable = True
-    error_code = _extract_error_code(payload)
-    action_url = _extract_action_url(payload)
-    promo_code = extract_radient_promo_code(status, message, error_code=error_code)
+    req_url = _response_request_url(response)
+    is_radient = _is_radient_request(provider, req_url)
+    resolved_provider = provider or ("radient" if is_radient else "")
+    error_code = _extract_error_code(payload, prefer_radient_promo=is_radient)
+    action_url = _extract_action_url(payload) if is_radient else None
+    promo_code = (
+        extract_radient_promo_code(
+            status, message, error_code=error_code, provider=resolved_provider
+        )
+        if is_radient
+        else None
+    )
+    if promo_code and not message:
+        message = promo_code
     if promo_code and action_url and action_url not in message:
         message = _capped(f"{message} ({action_url})")
     if promo_code in RADIENT_PROMO_BILLING_CODES:
@@ -1400,6 +1529,7 @@ def raise_for_status(response: httpx.Response) -> None:
         retryable=retryable,
         retry_after_ms=_parse_retry_after(response, payload),
         auth_error=auth_error,
+        provider=resolved_provider,
         error_code=promo_code or error_code,
         action_url=action_url,
     )
@@ -3298,23 +3428,75 @@ _OPENAI_RESPONSE_ERROR_STATUS = {
 }
 
 
-def _openai_response_error(payload: Mapping[str, Any]) -> ProviderError:
+def _openai_response_error(
+    payload: Mapping[str, Any],
+    *,
+    provider: str = "",
+    url: str | httpx.URL | None = None,
+) -> ProviderError:
     """Failed/top-level Responses terminal event -> shared ProviderError."""
     response_obj = payload.get("response") or {}
-    error = payload.get("error") or (
+    raw_error = payload.get("error") or (
         response_obj.get("error") if isinstance(response_obj, Mapping) else None
     )
-    if not isinstance(error, Mapping):
-        error = {"message": str(error or payload)}
-    code = _extract_error_code(payload) or str(error.get("code") or error.get("type") or "")
-    action_url = _extract_action_url(payload)
-    message = _first_text(error.get("message")) or code or "OpenAI Responses request failed"
+    is_radient = _is_radient_request(provider, url)
+    resolved_provider = provider or ("radient" if is_radient else "")
+    if isinstance(raw_error, Mapping):
+        error: Mapping[str, Any] = raw_error
+        # Read code/type from the resolved inner error object FIRST so the
+        # outer SSE event discriminator (``response.failed`` / ``error``) can
+        # never shadow the actual error code.
+        code = _extract_error_code_from_mapping(error, prefer_radient_promo=is_radient) or ""
+    else:
+        # Never dump ``str(payload)`` when ``raw_error`` is absent: a payload
+        # with no error message may carry an unvalidated ``action_url``.
+        error_text = _first_text(raw_error) if isinstance(raw_error, str) else ""
+        error = {"message": error_text} if error_text else {}
+        code = (
+            _extract_error_code_from_mapping(
+                payload,
+                prefer_radient_promo=is_radient,
+                skip_types=_RESPONSES_EVENT_DISCRIMINATORS,
+            )
+            or ""
+        )
+    action_url = _extract_action_url(payload, error=error) if is_radient else None
+    raw_message = _first_text(error.get("message"), error.get("detail"), error.get("msg"))
     status = _OPENAI_RESPONSE_ERROR_STATUS.get(code)
+    promo_code = (
+        extract_radient_promo_code(
+            status,
+            raw_message or code,
+            error_code=code or None,
+            provider=resolved_provider,
+        )
+        if is_radient
+        else None
+    )
+    if promo_code:
+        message = raw_message or promo_code
+        if action_url and action_url not in message:
+            message = _capped(f"{message} ({action_url})")
+        else:
+            message = _capped(message)
+        is_billing = promo_code in RADIENT_PROMO_BILLING_CODES
+        return ProviderError(
+            status,
+            message,
+            retryable=not is_billing,
+            auth_error=False,
+            provider=resolved_provider,
+            error_code=promo_code,
+            action_url=action_url,
+        )
+    message = raw_message or code or "OpenAI Responses request failed"
+    rendered_message = f"{code}: {message}" if code and code not in message else message
     return ProviderError(
         status,
-        f"{code}: {message}" if code and code not in message else message,
+        _capped(rendered_message),
         retryable=status is None or status == 429 or status >= 500,
         auth_error=status in (401, 403),
+        provider=resolved_provider,
         error_code=code or None,
         action_url=action_url,
     )
@@ -4939,7 +5121,7 @@ class OpenAICompatClient:
             ) as response:
                 if response.status_code >= 400:
                     await response.aread()
-                    raise_for_status(response)
+                    raise_for_status(response, provider=request.model.provider)
                 payloads = (
                     _iter_deepseek_sse_events(response)
                     if direct_deepseek
@@ -4971,7 +5153,11 @@ class OpenAICompatClient:
                         # Raise it NAMED; swallowing it left turns dying as
                         # wordless interruptions (see _compat_stream_error).
                         raise _compat_stream_error(
-                            chunk, prior_disposition=prior_disposition, wire_data=data
+                            chunk,
+                            prior_disposition=prior_disposition,
+                            wire_data=data,
+                            provider=request.model.provider,
+                            url=url,
                         )
                     if not prior_disposition:
                         # A refusal/finish can arrive in a separate SSE frame.
@@ -5474,7 +5660,7 @@ class OpenAICompatClient:
                 await response.aread()
                 self._observe_responses_headers(response.headers)
                 self._observe_responses_error(response)
-                raise_for_status(response)
+                raise_for_status(response, provider=request.model.provider)
             if turn_state is not None and turn_generation is not None:
                 turn_state.receive(turn_generation, response.headers.get("x-codex-turn-state"))
             self._observe_responses_headers(response.headers)
@@ -5494,7 +5680,9 @@ class OpenAICompatClient:
                     # response.completed and must reach the observer above;
                     # late output deltas must not mutate pending calls.
                     if event_type in ("response.failed", "error"):
-                        raise _openai_response_error(payload)
+                        raise _openai_response_error(
+                            payload, provider=request.model.provider, url=url
+                        )
                     continue
                 if event_type == "response.created":
                     created = payload.get("response") or {}
@@ -5777,7 +5965,7 @@ class OpenAICompatClient:
                                 retryable=False,
                             )
                 elif event_type in ("response.failed", "error"):
-                    raise _openai_response_error(payload)
+                    raise _openai_response_error(payload, provider=request.model.provider, url=url)
 
         if terminal_stop is None:
             raise ProviderError(
@@ -7379,7 +7567,7 @@ class AnthropicClient:
 
     def _raise_for_status(self, response: httpx.Response) -> None:
         """Map an HTTP error response (already read) onto ``ProviderError``."""
-        raise_for_status(response)
+        raise_for_status(response, provider="anthropic")
 
     @contextlib.asynccontextmanager
     async def _open_messages_stream(
@@ -8497,7 +8685,7 @@ class GoogleClient:
                 "thinkingConfig" in body.get("generationConfig", {})
                 and _refuses_thinking_level(response)
             ):
-                raise_for_status(response)
+                raise_for_status(response, provider=request.model.provider)
         generation_config = dict(body["generationConfig"])
         refused = generation_config.pop("thinkingConfig")
         refused_level = refused.get("thinkingLevel") if isinstance(refused, Mapping) else None
@@ -8517,7 +8705,7 @@ class GoogleClient:
         async with self._http.stream("POST", url, json=retry_body, headers=headers) as response:
             if response.status_code >= 400:
                 await response.aread()
-                raise_for_status(response)
+                raise_for_status(response, provider=request.model.provider)
             yield response, retry_body
 
     def _vertex_endpoint_and_headers(

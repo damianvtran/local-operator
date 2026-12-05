@@ -604,14 +604,16 @@ def test_the_cached_line_is_none_when_only_a_probe_could_decide(tmp_path, monkey
 @pytest.mark.parametrize(
     "rendered",
     [
-        "billing notice (HTTP 403): Your API key is valid. Free promotional credits on this "
-        "account are paused pending verification. Add credits at "
+        "promo_verification_required (HTTP 403): Your API key is valid. Free promotional credits "
+        "on this account are paused pending verification. Add credits at "
         "https://console.radienthq.com/dashboard/billing?unlock=starter-credit",
-        "billing notice (HTTP 403): This feature requires a funded account. Add credits at "
-        "https://console.radienthq.com/dashboard/billing to use it.",
-        "billing notice (HTTP 400): Estimated request cost exceeds promo limit.",
-        "billing notice (HTTP 400): Feature unsupported on promo credits.",
-        "promotional spend limit reached (HTTP 429, retry in 1h): Daily promo spend cap reached.",
+        "promo_funded_account_required (HTTP 403): This feature requires a funded account. "
+        "Add credits at https://console.radienthq.com/dashboard/billing to use it.",
+        "promo_verification_required: account policy",
+        "failed on radient/auto: promo_verification_required (HTTP 403): account policy",
+        "promo_request_cost_limit (HTTP 400): Estimated request cost exceeds promo limit.",
+        "promo_request_unsupported (HTTP 400): Feature unsupported on promo credits.",
+        "rate limit or quota exceeded (HTTP 429, retry in 1h): Daily promo spend cap reached.",
         "rate limit or quota exceeded (HTTP 429, retry in 2s): promo_concurrency_limit: busy",
         # Even if a legacy string paired an out-of-credits prefix with a promo code, the
         # promo guard prevents generic /v1/me prose from contradicting the server message.

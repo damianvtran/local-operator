@@ -19,8 +19,14 @@ Covers RFC §4.2.4 & §4.4:
 from __future__ import annotations
 
 import json
+import sqlite3
+import threading
+import time
+from collections.abc import Callable
+from contextlib import closing, contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 import httpx
 import pytest
@@ -36,6 +42,7 @@ from local_operator.harness.types import (
     TextContent,
 )
 from local_operator.hub_sync.resolver import classify_failure as classify_resolver_error
+from local_operator.incidents import classify_incident
 from local_operator.providers.auth_store import AuthStore
 from local_operator.providers.clients import (
     OpenAICompatClient,
@@ -44,6 +51,7 @@ from local_operator.providers.clients import (
     raise_for_status,
 )
 from local_operator.providers.failover import (
+    FailoverRouteState,
     ProviderError,
     append_auth_recovery,
     classify_provider_error,
@@ -57,6 +65,7 @@ from local_operator.providers.failover import (
     is_radient_promo_billing_error,
     is_radient_promo_concurrency_limit_error,
     is_radient_promo_error,
+    is_radient_promo_rate_limit_error,
     is_radient_promo_spend_limit_error,
     is_rendered_auth_error,
     is_rendered_billing_error,
@@ -189,7 +198,7 @@ def test_promo_403_via_raise_for_status_classifies_as_billing_never_auth(
     assert is_radient_promo_billing_error(err) is True
 
     rendered = str(err)
-    assert rendered == f"billing notice (HTTP 403): {expected_message}"
+    assert rendered == f"{code} (HTTP 403): {expected_message}"
     # Action URL already present in the RFC message must not be duplicated.
     if expected_action_url:
         assert rendered.count(expected_action_url) == 1
@@ -199,6 +208,7 @@ def test_promo_403_via_raise_for_status_classifies_as_billing_never_auth(
     assert append_auth_recovery(rendered, "radient") == rendered
     assert _child_failure_cause(rendered) == "child-provider-error"
     assert classify_resolver_error(err) == ("provider-error", "request", None)
+    assert classify_incident(rendered).category == "billing"
 
 
 @pytest.mark.parametrize(
@@ -217,16 +227,28 @@ def test_promo_403_detected_across_structured_json_and_serialized_forms(code: st
         }
     )
     variants = [
-        ProviderError(403, "Promo credits paused", error_code=code),
+        ProviderError(403, "Promo credits paused", provider="radient", error_code=code),
         ProviderError(
-            403, "Promo credits paused", auth_error=True, retryable=True, error_code=code
+            403,
+            "Promo credits paused",
+            auth_error=True,
+            retryable=True,
+            provider="radient",
+            error_code=code,
         ),
-        ProviderError(403, raw_json),
-        ProviderError(403, raw_json, auth_error=True),
-        ProviderError(403, f"{code}: Free credits paused pending verification."),
+        ProviderError(403, raw_json, provider="radient"),
+        ProviderError(403, raw_json, auth_error=True, provider="radient"),
+        ProviderError(
+            403, f"{code}: Free credits paused pending verification.", provider="radient"
+        ),
         # Even if message prose happens to contain a usage-limit marker ("limit reached"),
-        # the promo billing code wins over quota heuristics.
-        ProviderError(403, "Promotional limit reached; verify account", error_code=code),
+        # the promo billing code wins over quota heuristics on Radient.
+        ProviderError(
+            403,
+            "Promotional limit reached; verify account",
+            provider="radient-key",
+            error_code=code,
+        ),
     ]
     for err in variants:
         assert err.error_code == code
@@ -316,19 +338,22 @@ def test_promo_spend_limit_reached_429_respects_retry_after_and_distinguishes_la
     assert err.retry_after_ms == 3_600_000
     assert is_auth_error(err) is False
     assert is_usage_limit_error(err) is True
-    assert is_direct_credential_rotation_error(err) is True
+    assert is_rotation_eligible(err) is False
+    assert is_direct_credential_rotation_error(err) is False
     assert is_radient_promo_error(err) is True
     assert is_radient_promo_billing_error(err) is False
+    assert is_radient_promo_rate_limit_error(err) is True
     assert is_radient_promo_spend_limit_error(err) is True
     assert is_radient_promo_concurrency_limit_error(err) is False
 
     rendered = str(err)
     assert rendered == (
-        f"promotional spend limit reached (HTTP 429, retry in 1h): {PROMO_SPEND_MESSAGE}"
+        f"rate limit or quota exceeded (HTTP 429, retry in 1h): {PROMO_SPEND_MESSAGE}"
     )
     assert is_rendered_auth_error(rendered) is False
     assert is_rendered_out_of_credits_error(rendered) is False
     assert append_auth_recovery(rendered, "radient") == rendered
+    assert classify_incident(rendered).category == "rate-limit"
 
 
 def test_promo_concurrency_limit_429_respects_retry_after_and_is_not_auth() -> None:
@@ -351,9 +376,11 @@ def test_promo_concurrency_limit_429_respects_retry_after_and_is_not_auth() -> N
     assert err.retry_after_ms == 2000
     assert is_auth_error(err) is False
     assert is_usage_limit_error(err) is True
-    assert is_direct_credential_rotation_error(err) is True
+    assert is_rotation_eligible(err) is False
+    assert is_direct_credential_rotation_error(err) is False
     assert is_radient_promo_error(err) is True
     assert is_radient_promo_billing_error(err) is False
+    assert is_radient_promo_rate_limit_error(err) is True
     assert is_radient_promo_concurrency_limit_error(err) is True
     assert is_radient_promo_spend_limit_error(err) is False
 
@@ -364,6 +391,7 @@ def test_promo_concurrency_limit_429_respects_retry_after_and_is_not_auth() -> N
     )
     assert is_rendered_auth_error(rendered) is False
     assert append_auth_recovery(rendered, "radient") == rendered
+    assert classify_incident(rendered).category == "rate-limit"
 
 
 # ---------------------------------------------------------------------------
@@ -407,10 +435,11 @@ def test_promo_400_codes_classify_as_billing_not_generic_request_bug(
     assert is_radient_promo_billing_error(err) is True
 
     rendered = str(err)
-    assert rendered == f"billing notice (HTTP 400): {message}"
+    assert rendered == f"{code} (HTTP 400): {message}"
     assert not rendered.startswith("invalid request")
     assert is_rendered_billing_error(rendered) is True
     assert is_rendered_auth_error(rendered) is False
+    assert classify_incident(rendered).category == "billing"
 
     # Never trips request-shape recovery heuristics (context overflow / image / input refusal).
     for probe in (err, rendered):
@@ -424,11 +453,16 @@ def test_promo_400_with_serialized_string_and_usage_prose_stays_billing() -> Non
     err = ProviderError(
         400,
         "promo_request_cost_limit: Insufficient promo allowance for usage on this request.",
+        provider="radient",
     )
     assert err.error_code == "promo_request_cost_limit"
     assert err.kind == "billing"
     assert is_usage_limit_error(err) is False
     assert is_rotation_eligible(err) is False
+    assert str(err) == (
+        "promo_request_cost_limit (HTTP 400): "
+        "Insufficient promo allowance for usage on this request."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -445,7 +479,7 @@ def test_compat_stream_error_and_responses_error_classify_promo_codes() -> None:
         },
         "action_url": PROMO_VERIFICATION_URL,
     }
-    sse_err = _compat_stream_error(chunk)
+    sse_err = _compat_stream_error(chunk, provider="radient")
     assert sse_err.error_code == "promo_verification_required"
     assert sse_err.action_url == PROMO_VERIFICATION_URL
     assert sse_err.kind == "billing"
@@ -461,7 +495,8 @@ def test_compat_stream_error_and_responses_error_classify_promo_codes() -> None:
                 "code": "promo_funded_account_required",
                 "message": PROMO_FUNDED_MESSAGE,
             }
-        }
+        },
+        provider="radient",
     )
     assert resp_err.error_code == "promo_funded_account_required"
     assert resp_err.kind == "billing"
@@ -937,7 +972,7 @@ async def test_promo_spend_limit_429_honours_short_retry_after_once_and_skips_lo
     assert attempts_long == 1
     assert sleeps == []
     assert auth_long.force_refreshes == []
-    assert "promotional spend limit reached (HTTP 429, retry in 1h)" in str(long_exc.value)
+    assert "rate limit or quota exceeded (HTTP 429, retry in 1h)" in str(long_exc.value)
 
     # Case 3: no Retry-After -> does NOT do blind sub-second burst retries.
     sleeps.clear()
@@ -968,7 +1003,7 @@ async def test_promo_spend_limit_429_honours_short_retry_after_once_and_skips_lo
     assert attempts_no_header == 1
     assert sleeps == []
     assert auth_no_hdr.force_refreshes == []
-    assert str(no_hdr_exc.value).startswith("promotional spend limit reached (HTTP 429):")
+    assert str(no_hdr_exc.value).startswith("rate limit or quota exceeded (HTTP 429):")
 
 
 @pytest.mark.asyncio
@@ -1015,3 +1050,770 @@ async def test_promo_concurrency_limit_429_retries_after_retry_after_and_succeed
     assert attempts == 3
     assert sleeps == [2000, 2000]
     assert auth.force_refreshes == []
+
+
+# ---------------------------------------------------------------------------
+# Wave 1 remediation regressions — real loopback HTTP + AuthStore + SSE + i18n
+# ---------------------------------------------------------------------------
+
+
+@contextmanager
+def _loopback_server(
+    respond: Callable[[str, dict[str, str], bytes], tuple[int, dict[str, str], bytes]],
+) -> Iterator[tuple[str, list[dict[str, Any]]]]:
+    """Run a real loopback HTTP server on ``127.0.0.1:0`` and record every request."""
+    records: list[dict[str, Any]] = []
+    lock = threading.Lock()
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802 — BaseHTTPRequestHandler contract
+            length = int(self.headers.get("content-length", "0") or "0")
+            body = self.rfile.read(length) if length else b""
+            headers = {k.lower(): v for k, v in self.headers.items()}
+            with lock:
+                records.append(
+                    {
+                        "path": self.path,
+                        "authorization": headers.get("authorization", ""),
+                        "ts": time.monotonic(),
+                    }
+                )
+            status, resp_headers, resp_body = respond(self.path, headers, body)
+            self.send_response(status)
+            for key, value in resp_headers.items():
+                self.send_header(key, value)
+            self.send_header("Content-Length", str(len(resp_body)))
+            self.end_headers()
+            self.wfile.write(resp_body)
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{port}/v1", records
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5.0)
+
+
+def _credential_block_count(db_path: Path, provider: str | None = None) -> int:
+    with closing(sqlite3.connect(db_path)) as conn:
+        if provider is None:
+            row = conn.execute("SELECT COUNT(*) FROM auth_credential_blocks").fetchone()
+        else:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM auth_credential_blocks WHERE provider_key LIKE ?",
+                (f"{provider}:%",),
+            ).fetchone()
+        return int(row[0]) if row else 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("promo_code", "message"),
+    [
+        ("promo_spend_limit_reached", PROMO_SPEND_MESSAGE),
+        ("promo_concurrency_limit", PROMO_CONCURRENCY_MESSAGE),
+    ],
+)
+async def test_loopback_long_promo_429_never_rotates_or_blocks_valid_credentials(
+    tmp_path: Path,
+    promo_code: str,
+    message: str,
+) -> None:
+    """BLOCKER-1: long promo 429 (Retry-After: 3600) with siblings: 1 call, 0 rotations, 0 block."""
+    body = json.dumps(
+        {"error": {"type": promo_code, "code": promo_code, "message": message}}
+    ).encode("utf-8")
+
+    def respond(_path: str, _headers: dict[str, str], _req_body: bytes):
+        return (
+            429,
+            {"Content-Type": "application/json", "Retry-After": "3600"},
+            body,
+        )
+
+    db_path = tmp_path / "auth.db"
+    store = AuthStore(db_path)
+    try:
+        store.upsert_credential(
+            "radient",
+            {
+                "type": "oauth",
+                "access": "tok-primary",
+                "refresh": "ref-primary",
+                "expires": 9_999_999_999_000,
+            },
+        )
+        store.upsert_credential("radient", {"type": "api_key", "key": "rad-sibling-key"})
+
+        rotate_calls: list[tuple[Any, ...]] = []
+        force_refresh_calls: list[str] = []
+        orig_rotate = store.rotate_sibling
+        orig_get_oauth = store.get_oauth_access
+        orig_get_key = store.get_api_key
+
+        def spy_rotate(*args: Any, **kwargs: Any) -> bool:
+            rotate_calls.append(args)
+            return orig_rotate(*args, **kwargs)
+
+        async def spy_oauth(provider: str, *args: Any, **kwargs: Any) -> Any:
+            if kwargs.get("force_refresh"):
+                force_refresh_calls.append(f"oauth:{provider}")
+            return await orig_get_oauth(provider, *args, **kwargs)
+
+        async def spy_key(provider: str, *args: Any, **kwargs: Any) -> Any:
+            if kwargs.get("force_refresh"):
+                force_refresh_calls.append(f"key:{provider}")
+            return await orig_get_key(provider, *args, **kwargs)
+
+        store.rotate_sibling = spy_rotate  # type: ignore[method-assign]
+        store.get_oauth_access = spy_oauth  # type: ignore[method-assign]
+        store.get_api_key = spy_key  # type: ignore[method-assign]
+
+        with _loopback_server(respond) as (base_url, wire_records):
+            req = ChatRequest(
+                model=ModelSpec(provider="radient", model_id="auto", base_url=base_url),
+                messages=[Message(role="user", content=[TextContent(text="hello")])],
+            )
+            async with httpx.AsyncClient() as http_client:
+                wire_client = OpenAICompatClient(base_url, http_client=http_client)
+
+                async def client_for(_spec: ModelSpec) -> OpenAICompatClient:
+                    return wire_client
+
+                settings = {"retry": {"enabled": True, "maxRetries": 3, "baseDelayMs": 10}}
+                t0 = time.monotonic()
+                with pytest.raises(ProviderError) as exc_info:
+                    async for _ in stream_with_failover(req, store, settings, client_for):
+                        pass
+                elapsed = time.monotonic() - t0
+
+        err = exc_info.value
+        assert err.status == 429
+        assert err.error_code == promo_code
+        assert err.retry_after_ms == 3_600_000
+        assert len(wire_records) == 1
+        assert [r["authorization"] for r in wire_records] == ["Bearer tok-primary"]
+        assert rotate_calls == []
+        assert force_refresh_calls == []
+        assert _credential_block_count(db_path) == 0
+        assert all(row.disabled_cause is None for row in store.list_credentials("radient"))
+        assert elapsed < 5.0
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("promo_code", "expected_attempts"),
+    [
+        ("promo_spend_limit_reached", 2),  # 1 initial + 1 bounded same-credential retry
+        ("promo_concurrency_limit", 3),  # 1 initial + 2 bounded same-credential retries
+    ],
+)
+async def test_loopback_short_persistent_promo_429_stays_same_credential_bounded_and_unblocked(
+    tmp_path: Path,
+    promo_code: str,
+    expected_attempts: int,
+) -> None:
+    """BLOCKER-1: persistent short promo 429 retries in place, honours Retry-After, 0 blocks."""
+    body = json.dumps(
+        {"error": {"type": promo_code, "code": promo_code, "message": "temporary promo cap"}}
+    ).encode("utf-8")
+
+    def respond(_path: str, _headers: dict[str, str], _req_body: bytes):
+        return (429, {"Content-Type": "application/json", "Retry-After": "1"}, body)
+
+    db_path = tmp_path / "auth.db"
+    store = AuthStore(db_path)
+    try:
+        store.upsert_credential(
+            "radient",
+            {
+                "type": "oauth",
+                "access": "tok-primary",
+                "refresh": "ref-primary",
+                "expires": 9_999_999_999_000,
+            },
+        )
+        store.upsert_credential("radient", {"type": "api_key", "key": "rad-sibling-key"})
+
+        rotate_calls: list[Any] = []
+        orig_rotate = store.rotate_sibling
+
+        def spy_rotate(*args: Any, **kwargs: Any) -> bool:
+            rotate_calls.append(args)
+            return orig_rotate(*args, **kwargs)
+
+        store.rotate_sibling = spy_rotate  # type: ignore[method-assign]
+
+        with _loopback_server(respond) as (base_url, wire_records):
+            req = ChatRequest(
+                model=ModelSpec(provider="radient", model_id="auto", base_url=base_url),
+                messages=[Message(role="user", content=[TextContent(text="hello")])],
+            )
+            async with httpx.AsyncClient() as http_client:
+                wire_client = OpenAICompatClient(base_url, http_client=http_client)
+
+                async def client_for(_spec: ModelSpec) -> OpenAICompatClient:
+                    return wire_client
+
+                settings = {"retry": {"enabled": True, "maxRetries": 5, "baseDelayMs": 10}}
+                with pytest.raises(ProviderError) as exc_info:
+                    async for _ in stream_with_failover(req, store, settings, client_for):
+                        pass
+
+        assert exc_info.value.error_code == promo_code
+        assert len(wire_records) == expected_attempts
+        # Every attempt used the exact same primary bearer — never rotated to sibling.
+        assert [r["authorization"] for r in wire_records] == [
+            "Bearer tok-primary"
+        ] * expected_attempts
+        # Each retry waited at least the advertised 1s Retry-After.
+        for prev, curr in zip(wire_records, wire_records[1:]):
+            assert curr["ts"] - prev["ts"] >= 0.9
+        assert rotate_calls == []
+        assert _credential_block_count(db_path) == 0
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "promo_code",
+    ["promo_spend_limit_reached", "promo_concurrency_limit"],
+)
+async def test_promo_429_isolated_pinned_and_revisit_paths_never_rotate_or_double_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    promo_code: str,
+) -> None:
+    """BLOCKER-1: isolated, pinned, and revisit paths respect the same-credential cap."""
+    import local_operator.providers.failover as fo
+
+    sleeps: list[int] = []
+
+    async def fake_sleep(delay_ms: int, _signal: Any) -> None:
+        sleeps.append(delay_ms)
+
+    monkeypatch.setattr(fo, "_abortable_sleep", fake_sleep)
+
+    db_path = tmp_path / "auth.db"
+    store = AuthStore(db_path)
+    try:
+        store.upsert_credential("radient", {"type": "api_key", "key": "rad-key-1"})
+        store.upsert_credential("radient", {"type": "api_key", "key": "rad-key-2"})
+        store.upsert_credential("openai", {"type": "api_key", "key": "sk-fallback"})
+
+        # 1. Isolated errand (retry disabled): 1 call, 0 sibling re-resolve, 0 blocks.
+        isolated_calls: list[str | None] = []
+
+        class _IsolatedClient:
+            async def stream(
+                self, _req: ChatRequest, api_key: str | None, oauth_access: Any = None
+            ):
+                isolated_calls.append(api_key)
+                raise ProviderError(
+                    429,
+                    "promo cap",
+                    retryable=True,
+                    retry_after_ms=3_600_000,
+                    provider="radient",
+                    error_code=promo_code,
+                )
+                yield  # pragma: no cover
+
+        async def iso_client_for(_spec: ModelSpec) -> Any:
+            return _IsolatedClient()
+
+        isolated_req = ChatRequest(
+            model=ModelSpec(provider="radient", model_id="auto"),
+            messages=[Message(role="user", content=[TextContent(text="title")])],
+            isolated=True,
+        )
+        with pytest.raises(ProviderError) as iso_exc:
+            async for _ in stream_with_failover(
+                isolated_req, store, {"retry": {"enabled": True, "maxRetries": 3}}, iso_client_for
+            ):
+                pass
+        assert iso_exc.value.error_code == promo_code
+        assert len(isolated_calls) == 1
+        assert _credential_block_count(db_path) == 0
+
+        # 2. Pinned route with long Retry-After (3600s): 1 call (no early probation retry!).
+        pinned_calls: list[str | None] = []
+        sleeps.clear()
+
+        class _PinnedClient:
+            async def stream(
+                self, _req: ChatRequest, api_key: str | None, oauth_access: Any = None
+            ):
+                pinned_calls.append(api_key)
+                raise ProviderError(
+                    429,
+                    "promo cap",
+                    retryable=True,
+                    retry_after_ms=3_600_000,
+                    provider="radient",
+                    error_code=promo_code,
+                )
+                yield  # pragma: no cover
+
+        async def pinned_client_for(_spec: ModelSpec) -> Any:
+            return _PinnedClient()
+
+        pinned_req = ChatRequest(
+            model=ModelSpec(provider="radient", model_id="auto"),
+            messages=[Message(role="user", content=[TextContent(text="pinned")])],
+        )
+        with pytest.raises(ProviderError):
+            async for _ in stream_with_failover(
+                pinned_req,
+                store,
+                {"retry": {"enabled": True, "maxRetries": 3, "baseDelayMs": 10}},
+                pinned_client_for,
+                route_state=FailoverRouteState(launch_pin="radient/auto"),
+            ):
+                pass
+        assert len(pinned_calls) == 1
+        assert sleeps == []
+        assert _credential_block_count(db_path) == 0
+
+        # 3. Revisit path: Radient exhausts its bounded short-retry budget, OpenAI fallback
+        #    returns a recoverable short 429 triggering the revisit sweep -> Radient is NOT
+        #    revisited a second time.
+        revisit_calls: list[tuple[str, str | None]] = []
+        sleeps.clear()
+
+        class _RevisitClient:
+            def __init__(self, spec: ModelSpec) -> None:
+                self.spec = spec
+
+            async def stream(
+                self, _req: ChatRequest, api_key: str | None, oauth_access: Any = None
+            ):
+                revisit_calls.append((self.spec.provider, api_key))
+                if self.spec.provider == "radient":
+                    raise ProviderError(
+                        429,
+                        "promo cap",
+                        retryable=True,
+                        retry_after_ms=1000,
+                        provider="radient",
+                        error_code=promo_code,
+                    )
+                raise ProviderError(
+                    429,
+                    "openai burst",
+                    retryable=True,
+                    retry_after_ms=1000,
+                    provider="openai",
+                )
+                yield  # pragma: no cover
+
+        async def revisit_client_for(spec: ModelSpec) -> Any:
+            return _RevisitClient(spec)
+
+        settings = {
+            "retry": {
+                "enabled": True,
+                "maxRetries": 3,
+                "baseDelayMs": 10,
+                "fallbackChains": {"radient/auto": ["openai/gpt-5"]},
+            }
+        }
+        with pytest.raises(ProviderError):
+            async for _ in stream_with_failover(
+                _radient_request(), store, settings, revisit_client_for
+            ):
+                pass
+        radient_hits = [key for prov, key in revisit_calls if prov == "radient"]
+        expected_radient = 2 if promo_code == "promo_spend_limit_reached" else 3
+        assert len(radient_hits) == expected_radient
+        assert len(set(radient_hits)) == 1
+        # OpenAI's ordinary 429 legitimately blocked its own credential while
+        # Radient's promo 429 left ZERO blocks on Radient credentials.
+        assert _credential_block_count(db_path, provider="radient") == 0
+        assert _credential_block_count(db_path, provider="openai") >= 1
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_loopback_responses_sse_terminal_events_preserve_nested_code() -> None:
+    """BLOCKER-2: POST /responses SSE response.failed reads inner error code & validated link."""
+    scenarios: list[tuple[str, dict[str, Any], int | None, str, str, bool, str | None]] = [
+        (
+            "openai",
+            {
+                "type": "response.failed",
+                "response": {
+                    "status": "failed",
+                    "error": {"code": "invalid_api_key", "message": "account policy"},
+                },
+            },
+            401,
+            "auth",
+            "invalid_api_key",
+            False,
+            None,
+        ),
+        (
+            "openai",
+            {
+                "type": "response.failed",
+                "response": {
+                    "status": "failed",
+                    "error": {"code": "context_length_exceeded", "message": "too many tokens"},
+                },
+            },
+            400,
+            "request",
+            "context_length_exceeded",
+            False,
+            None,
+        ),
+        (
+            "radient",
+            {
+                "type": "response.failed",
+                "response": {
+                    "status": "failed",
+                    "error": {
+                        "code": "promo_verification_required",
+                        "message": "account policy",
+                        "action_url": PROMO_VERIFICATION_URL,
+                    },
+                },
+            },
+            None,
+            "billing",
+            "promo_verification_required",
+            False,
+            PROMO_VERIFICATION_URL,
+        ),
+    ]
+
+    for (
+        provider,
+        event_payload,
+        expected_status,
+        expected_kind,
+        expected_code,
+        expected_retryable,
+        expected_url,
+    ) in scenarios:
+        sse_bytes = f"event: response.failed\ndata: {json.dumps(event_payload)}\n\n".encode("utf-8")
+
+        def respond(
+            _path: str,
+            _headers: dict[str, str],
+            _req_body: bytes,
+            payload_bytes: bytes = sse_bytes,
+        ):
+            return (200, {"Content-Type": "text/event-stream"}, payload_bytes)
+
+        with _loopback_server(respond) as (base_url, wire_records):
+            req = ChatRequest(
+                model=ModelSpec(
+                    provider=provider,
+                    model_id="gpt-5",
+                    base_url=base_url,
+                    supports_responses_api=True,
+                ),
+                messages=[Message(role="user", content=[TextContent(text="hello")])],
+            )
+            async with httpx.AsyncClient() as http_client:
+                client = OpenAICompatClient(
+                    base_url, http_client=http_client, openai_api="responses"
+                )
+                with pytest.raises(ProviderError) as exc_info:
+                    async for _ in client.stream(req, api_key="sk-test"):
+                        pass
+
+        err = exc_info.value
+        assert len(wire_records) == 1
+        assert wire_records[0]["path"].endswith("/responses")
+        assert err.status == expected_status
+        assert err.kind == expected_kind
+        assert err.error_code == expected_code
+        assert err.retryable is expected_retryable
+        assert err.action_url == expected_url
+        rendered = str(err)
+        assert "response.failed" not in rendered
+        if expected_url is not None:
+            assert rendered.count(expected_url) == 1
+            assert classify_incident(rendered).category == "billing"
+            assert _child_failure_cause(rendered) == "child-provider-error"
+
+    # Radient response.failed with top-level action_url appends valid link once and drops http://.
+    top_url_err = _openai_response_error(
+        {
+            "type": "response.failed",
+            "response": {
+                "error": {"code": "promo_verification_required", "message": "account policy"}
+            },
+            "action_url": PROMO_VERIFICATION_URL,
+        },
+        provider="radient",
+    )
+    assert top_url_err.kind == "billing"
+    assert top_url_err.action_url == PROMO_VERIFICATION_URL
+    assert str(top_url_err).count(PROMO_VERIFICATION_URL) == 1
+
+    unsafe_resp_err = _openai_response_error(
+        {
+            "type": "response.failed",
+            "response": {"error": {"type": "promo_verification_required"}},
+            "action_url": "http://example.org/billing",
+        },
+        provider="radient",
+    )
+    assert unsafe_resp_err.action_url is None
+    assert "http://example.org/billing" not in str(unsafe_resp_err)
+
+    # OpenAI response.failed carrying a promo code + action_url must NOT be treated as Radient.
+    openai_promo_err = _openai_response_error(
+        {
+            "type": "response.failed",
+            "response": {
+                "error": {
+                    "code": "promo_verification_required",
+                    "message": "account policy",
+                    "action_url": PROMO_VERIFICATION_URL,
+                }
+            },
+        },
+        provider="openai",
+    )
+    assert openai_promo_err.kind != "billing"
+    assert openai_promo_err.action_url is None
+    assert PROMO_VERIFICATION_URL not in str(openai_promo_err)
+
+
+@pytest.mark.asyncio
+async def test_provider_scoping_structured_precedence_and_statusless_inband() -> None:
+    """MAJOR-1: promo handling stays Radient-scoped, prefers structured codes, keeps categories."""
+    # 1. OpenAI 403 with explicit permission_denied and incidental promo prose stays auth.
+    openai_body = json.dumps(
+        {
+            "error": {
+                "code": "permission_denied",
+                "message": "Access to resource promo_verification_required denied",
+            }
+        }
+    ).encode("utf-8")
+
+    def respond_openai(_path: str, _headers: dict[str, str], _req_body: bytes):
+        return (403, {"Content-Type": "application/json"}, openai_body)
+
+    with _loopback_server(respond_openai) as (base_url, _records):
+        req = ChatRequest(
+            model=ModelSpec(provider="openai", model_id="gpt-5", base_url=base_url),
+            messages=[Message(role="user", content=[TextContent(text="hello")])],
+        )
+        async with httpx.AsyncClient() as http_client:
+            client = OpenAICompatClient(base_url, http_client=http_client)
+            with pytest.raises(ProviderError) as exc_info:
+                async for _ in client.stream(req, api_key="sk-openai"):
+                    pass
+    openai_err = exc_info.value
+    assert openai_err.status == 403
+    assert openai_err.kind == "auth"
+    assert openai_err.auth_error is True
+    assert is_rotation_eligible(openai_err) is True
+    assert is_radient_promo_error(openai_err) is False
+    assert classify_incident(str(openai_err)).category == "auth"
+    assert classify_incident(str(openai_err), provider="openai").category == "auth"
+
+    # 2. Even an OpenAI 403 with error.code == "promo_verification_required" stays auth.
+    openai_code_resp = httpx.Response(
+        403,
+        json={
+            "error": {
+                "code": "promo_verification_required",
+                "message": "Third-party resource policy",
+            },
+            "action_url": PROMO_VERIFICATION_URL,
+        },
+        request=httpx.Request("POST", "https://api.openai.com/v1/chat/completions"),
+    )
+    with pytest.raises(ProviderError) as openai_code_exc:
+        raise_for_status(openai_code_resp, provider="openai")
+    assert openai_code_exc.value.kind == "auth"
+    assert openai_code_exc.value.action_url is None
+    assert PROMO_VERIFICATION_URL not in str(openai_code_exc.value)
+    assert is_radient_promo_error(openai_code_exc.value) is False
+
+    # Same OpenAI URL without explicit provider argument also stays isolated from Radient.
+    with pytest.raises(ProviderError) as openai_url_exc:
+        raise_for_status(openai_code_resp)
+    assert openai_url_exc.value.kind == "auth"
+    assert is_radient_promo_error(openai_url_exc.value) is False
+
+    # 3. Even on Radient, an explicit non-promo code beats incidental promo prose in message.
+    radient_conflict_resp = _http_response(
+        403,
+        {
+            "error": {
+                "code": "permission_denied",
+                "message": "Access to resource promo_verification_required denied",
+            }
+        },
+    )
+    with pytest.raises(ProviderError) as radient_conflict_exc:
+        raise_for_status(radient_conflict_resp, provider="radient")
+    assert radient_conflict_exc.value.kind == "auth"
+    assert radient_conflict_exc.value.auth_error is True
+    assert classify_incident(str(radient_conflict_exc.value), provider="radient").category == "auth"
+
+    # 4. HTTP 401 with incidental promo prose stays auth across BOTH ProviderError and incidents.
+    err_401 = ProviderError(
+        401,
+        "Access to resource promo_verification_required denied",
+        auth_error=True,
+        provider="radient",
+    )
+    assert err_401.kind == "auth"
+    assert classify_incident(str(err_401)).category == "auth"
+    assert classify_incident(str(err_401), provider="radient").category == "auth"
+
+    # 5. Statusless in-band chat stream promo_spend_limit_reached classifies as rate-limit!
+    spend_sse = _compat_stream_error(
+        {
+            "error": {
+                "code": "promo_spend_limit_reached",
+                "message": "account policy",
+            }
+        },
+        provider="radient",
+    )
+    assert spend_sse.status is None
+    assert spend_sse.kind == "quota"
+    assert spend_sse.error_code == "promo_spend_limit_reached"
+    assert classify_incident(str(spend_sse)).category == "rate-limit"
+    assert classify_incident(str(spend_sse), provider="radient").category == "rate-limit"
+
+    # 6. Statusless in-band chat stream promo_verification_required classifies as billing!
+    billing_sse = _compat_stream_error(
+        {
+            "error": {
+                "code": "promo_verification_required",
+                "message": "account policy",
+            }
+        },
+        provider="radient",
+    )
+    assert billing_sse.status is None
+    assert billing_sse.kind == "billing"
+    assert classify_incident(str(billing_sse)).category == "billing"
+    assert _child_failure_cause(str(billing_sse)) == "child-provider-error"
+
+
+@pytest.mark.asyncio
+async def test_loopback_messageless_promo_response_scrubs_rejected_non_https_action_url() -> None:
+    """MAJOR-2: message-less promo response with rejected http:// URL never leaks URL into text."""
+    bad_payloads = [
+        (
+            {
+                "error": {"type": "promo_verification_required"},
+                "action_url": "http://example.org/billing",
+            },
+            "http://example.org/billing",
+        ),
+        (
+            {"type": "promo_verification_required", "action_url": "javascript:alert(1)"},
+            "javascript:alert(1)",
+        ),
+        (
+            {
+                "error": {},
+                "code": "promo_funded_account_required",
+                "action_url": "http://example.org/pay",
+            },
+            "http://example.org/pay",
+        ),
+    ]
+    for payload, rejected_url in bad_payloads:
+        payload_bytes = json.dumps(payload).encode("utf-8")
+
+        def respond(
+            _path: str,
+            _headers: dict[str, str],
+            _req_body: bytes,
+            body_bytes: bytes = payload_bytes,
+        ):
+            return (403, {"Content-Type": "application/json"}, body_bytes)
+
+        with _loopback_server(respond) as (base_url, _records):
+            req = ChatRequest(
+                model=ModelSpec(provider="radient", model_id="auto", base_url=base_url),
+                messages=[Message(role="user", content=[TextContent(text="hello")])],
+            )
+            async with httpx.AsyncClient() as http_client:
+                client = OpenAICompatClient(base_url, http_client=http_client)
+                with pytest.raises(ProviderError) as exc_info:
+                    async for _ in client.stream(req, api_key="rad-key"):
+                        pass
+
+        err = exc_info.value
+        rendered = str(err)
+        assert err.kind == "billing"
+        assert err.action_url is None
+        assert rejected_url not in err.message
+        assert rejected_url not in rendered
+        assert rendered == f"{err.error_code} (HTTP 403)"
+        assert is_rendered_billing_error(rendered) is True
+        assert classify_incident(rendered).category == "billing"
+
+    # Message-less promo response WITH a valid HTTPS action_url renders it cleanly once.
+    valid_resp = _http_response(
+        403,
+        {
+            "error": {"type": "promo_verification_required"},
+            "action_url": PROMO_VERIFICATION_URL,
+        },
+    )
+    with pytest.raises(ProviderError) as valid_exc:
+        raise_for_status(valid_resp, provider="radient")
+    rendered_valid = str(valid_exc.value)
+    assert valid_exc.value.action_url == PROMO_VERIFICATION_URL
+    assert rendered_valid == f"promo_verification_required (HTTP 403): {PROMO_VERIFICATION_URL}"
+    assert rendered_valid.count(PROMO_VERIFICATION_URL) == 1
+
+
+def test_no_untranslated_english_promo_labels_and_i18n_catalogues_clean() -> None:
+    """MAJOR-3: no new unkeyed English product labels in failover.py; i18n catalogues consistent."""
+    import local_operator.providers.failover as fo
+    from scripts.i18n.check import check_catalogues
+
+    assert "billing" not in fo._KIND_LABELS
+    assert not hasattr(fo, "_PROMO_SPEND_LIMIT_LABEL")
+    assert check_catalogues() == []
+
+    # Billing notices render using the wire machine identifier, never unkeyed English prose.
+    billing_err = ProviderError(
+        403,
+        PROMO_VERIFICATION_MESSAGE,
+        provider="radient",
+        error_code="promo_verification_required",
+    )
+    assert str(billing_err).startswith("promo_verification_required (HTTP 403):")
+    assert not str(billing_err).lower().startswith("billing notice")
+
+    # Spend-limit 429 reuses the pre-existing quota label.
+    spend_err = ProviderError(
+        429,
+        PROMO_SPEND_MESSAGE,
+        retryable=True,
+        retry_after_ms=3_600_000,
+        provider="radient",
+        error_code="promo_spend_limit_reached",
+    )
+    assert str(spend_err).startswith(f"{fo._KIND_LABELS['quota']} (HTTP 429, retry in 1h):")
