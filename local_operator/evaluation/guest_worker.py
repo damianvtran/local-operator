@@ -166,6 +166,14 @@ MIN_VERIFIER_REMAINING_WALL_S = 120.0
 #: remaining episode wall budget.
 VERIFIER_WALL_HEADROOM_S = 30.0
 
+#: Physical-RAM auto cap fraction seeded for dedicated single-task guest VMs.
+#: Shared multi-session hosts keep ``memory_guard``'s strict 0.25 cap; an
+#: isolated desktop VM has no peer sessions competing for RAM, so raising the
+#: physical cap to 0.75 avoids false-positive kills on legitimate renders (e.g.
+#: an 8 GB video render on a 31 GB VM with >24 GB available) while preserving
+#: pressure-sensitive ``0.75 x available``, OS reserve, and swap-floor guards.
+_DEDICATED_VM_MEMORY_PHYSICAL_CAP_FRACTION = 0.75
+
 #: Bounded shutdown timeout when draining owned child/subagent work at exit.
 DEFAULT_SHUTDOWN_TIMEOUT_S = 30.0
 
@@ -352,7 +360,7 @@ class GuestWorkerConfig(BaseModel):
     verifier_wall_s: float = Field(default=300.0, gt=0.0)
     verifier_reasoning_effort: str | None = Field(default="medium")
     verifier_repair_max_requests: int | None = Field(default=24, ge=1)
-    subagent_max_requests: int | None = Field(default=40, ge=1)
+    subagent_max_requests: int | None = Field(default=20, ge=1)
     compaction_threshold_tokens: int | None = Field(default=None, gt=0)
     screenshot_url: str | None = None
     a11y_url: str | None = None
@@ -635,6 +643,11 @@ def _seed_config_dir(config: GuestWorkerConfig, config_dir: Path) -> DesktopMcpD
             "model_name": config.model,
             "auto_save_conversation": False,
             "shell_environment": shell_env_block,
+            "bash": {
+                "memory": {
+                    "physical_cap_fraction": _DEDICATED_VM_MEMORY_PHYSICAL_CAP_FRACTION,
+                }
+            },
         }
         if config.compaction_threshold_tokens is not None:
             values["compaction"] = {
@@ -660,6 +673,19 @@ def _seed_config_dir(config: GuestWorkerConfig, config_dir: Path) -> DesktopMcpD
                 changed = True
             if "shell_environment" not in values:
                 values["shell_environment"] = shell_env_block
+                changed = True
+            bash_block = values.get("bash")
+            if not isinstance(bash_block, dict):
+                bash_block = {}
+                values["bash"] = bash_block
+                changed = True
+            memory_block = bash_block.get("memory")
+            if not isinstance(memory_block, dict):
+                memory_block = {}
+                bash_block["memory"] = memory_block
+                changed = True
+            if "physical_cap_fraction" not in memory_block:
+                memory_block["physical_cap_fraction"] = _DEDICATED_VM_MEMORY_PHYSICAL_CAP_FRACTION
                 changed = True
             if config.compaction_threshold_tokens is not None:
                 compaction_block = values.get("compaction")
@@ -1670,6 +1696,7 @@ async def run_guest_worker(
             model=config.model,
             birth_effort=config.reasoning_effort,
             tools=tool_surface,
+            respect_tool_deferral=True,
             approvals=ApprovalPolicy.auto(),
             mcp_ready_timeout_s=config.mcp_ready_timeout_s,
         )

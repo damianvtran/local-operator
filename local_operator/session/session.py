@@ -5618,6 +5618,10 @@ class Session:
         #: :meth:`set_tool_inventory` for why an interactive host that narrows a
         #: role still wants its human asked per call.
         self._declared_tools_unattended = False
+        #: Whether the declared tool subset honors ``DEFERRED_TOOLS`` instead of
+        #: pinning every listed name onto the wire (e.g. an allowlist excluding
+        #: host-only tools while keeping ``team`` schema-on-demand).
+        self._declared_tools_respect_deferral = False
         #: The ``tools:`` allow-list of the role CURRENTLY attached to this
         #: session, recorded when the role was attached rather than re-resolved
         #: later. Re-resolution would have to go back through a DISPLAY name,
@@ -18180,6 +18184,7 @@ class Session:
         *,
         unattended: bool = False,
         ops: Mapping[str, Sequence[str]] | None = None,
+        respect_deferral: bool = False,
     ) -> None:
         """Declare — and ENFORCE — the set of tools THIS session may reach.
 
@@ -18311,7 +18316,11 @@ class Session:
                     f"session: refusing to widen {widened_ops}"
                 )
         self._declared_tools = incoming
-        if incoming:
+        if in_force is None:
+            self._declared_tools_respect_deferral = bool(respect_deferral)
+        elif not respect_deferral:
+            self._declared_tools_respect_deferral = False
+        if incoming and not respect_deferral:
             # A DECLARATION PINS TOO, exactly as a role's ``tools:`` list does
             # (``set_tool_deferral``). A host that named this run's tools —
             # ``lop exec --tools console,bash``, ``AGENTS_CONFIG_TOOLS``, a
@@ -18322,6 +18331,11 @@ class Session:
             # inventory's line); this is about not spending the model's first
             # calls guessing the shape of a tool the host already chose
             # (review round 1, MINOR-2).
+            #
+            # Callers using ``tools`` as a broad security allowlist (e.g.,
+            # ``guest_worker`` excluding host-only tools while still carrying
+            # ``team``) pass ``respect_deferral=True`` so built-in
+            # ``DEFERRED_TOOLS`` stay on-demand instead of bloating Turn 1.
             self.set_tool_deferral(pins=incoming)
         if incoming_ops is not None:
             self._declared_tool_ops = incoming_ops

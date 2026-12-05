@@ -324,7 +324,10 @@ MEASURED_TOKENS: dict[str, int] = {
     # 1562 -> 1632 (+70): main's summary-plus-id ask clause folded into the
     # notes line, the ``field``/``part`` show params, and the notes line now
     # naming paged reads; ``team`` the same params plus ``project`` (1646).
-    "agent": 1689,
+    # RE-MEASURED (lean wire schemas): 1689 -> 1509 (-180), terse parameter
+    # descriptions on ``AgentParams`` while ``tool://agent`` ops/notes retain
+    # full reference prose.
+    "agent": 1509,
     # RE-MEASURED (ask/notify dedupe, asks/dedupe.py): 1079 -> 1078. The
     # restraint now says "decide, never for FYI" and "asking notifies: never
     # also `notify` it"; trims elsewhere in the same paragraph pay for it so
@@ -746,7 +749,9 @@ MEASURED_TOKENS: dict[str, int] = {
     # budget (-). Re-measured.
     # 875 -> 876 (PR #4566): the ``peek`` range blurb now spells the bare
     # ``'start[-]'`` form the parser accepts. Re-measured via this test's print.
-    "hub": 876,
+    # 876 -> 759 (lean wire schemas): terse ``hub`` description and field
+    # blurbs; per-op reference prose stays in ``tool://hub`` ops/notes.
+    "hub": 759,
     # 501 -> 532 (PR #4716): the ``scopes`` description documents read-only
     # ``chat:history`` and the default scope. Canonical render: only this entry moved.
     # 532 -> 558 (integrations hook control): adds ``get_app``, ``enable_hook``
@@ -1032,7 +1037,9 @@ MEASURED_TOKENS: dict[str, int] = {
 #: 1591 -> 1661, the same +70 as the canonical arm; ``task`` stays 764.
 #: RE-MEASURED (PR #4837, concise delegation wording): ``task`` 764 -> 750,
 #: the same -14 description trim as the canonical arm; ``agent`` stays 1718.
-TIER_ARM_TOKENS: dict[str, int] = {"agent": 1718, "task": 750}
+#: RE-MEASURED (lean wire schemas): ``agent`` 1718 -> 1535 (-183), terse
+#: parameter descriptions on ``AgentParams`` + ``_effort_pin_description``.
+TIER_ARM_TOKENS: dict[str, int] = {"agent": 1535, "task": 750}
 
 
 async def _noop_execute(*_args: Any, **_kwargs: Any) -> ToolResult:

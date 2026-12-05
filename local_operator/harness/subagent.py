@@ -5848,11 +5848,17 @@ async def _construct_child_session(
         bounded = surface.declaration(declared)
         declared = tuple(sorted(bounded)) if bounded is not None else None
     if declared is not None and hasattr(child, "set_tool_inventory"):
-        child.set_tool_inventory(
-            declared,
-            unattended=bool(getattr(parent_session, "_declared_tools_unattended", False)),
-            ops=getattr(parent_session, "_declared_tool_ops", None),
-        )
+        # Carry ``_declared_tools_respect_deferral`` down so a broad security
+        # allowlist on the parent does not un-defer ``DEFERRED_TOOLS`` (such as
+        # ``team``) on every child unless the child's own role allowlist pinned
+        # them above.
+        inv_kwargs: dict[str, Any] = {
+            "unattended": bool(getattr(parent_session, "_declared_tools_unattended", False)),
+            "ops": getattr(parent_session, "_declared_tool_ops", None),
+        }
+        if getattr(parent_session, "_declared_tools_respect_deferral", False):
+            inv_kwargs["respect_deferral"] = True
+        child.set_tool_inventory(declared, **inv_kwargs)
     # Record the denial on the child so its OWN children inherit it (see the
     # ``restricted`` computation above). Set UNCONDITIONALLY, outside the
     # ``mcp is not None`` branch below: a child built with no MCP surface --

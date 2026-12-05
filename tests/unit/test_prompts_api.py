@@ -1116,18 +1116,29 @@ def test_build_system_blocks_wires_the_browser_flags_it_renders_with(monkeypatch
     assert setup not in with_browser[0]
     assert "browser tool" not in with_browser[1].split("## Available tools")[1].split("\n\n")[0]
 
-    # Host genuinely has no backend: playbook, no usage prose, and the note
-    # still ships on the inventory — the asymmetry the code comment protects.
+    # Host genuinely has no backend: an interactive session (with ``ask``) gets
+    # the setup playbook and no usage prose, while the inventory note still
+    # ships. A headless session without ``ask`` omits the interactive
+    # ``guide://browser`` setup block from block 0 so autonomous workers do not
+    # waste turns trying to run interactive browser setup with no user.
     monkeypatch.setattr(builtin, "cmux_browser_available", lambda: False)
     monkeypatch.setattr(builtin, "bridge_browser_advertisable", lambda: False)
-    without = build_system_blocks(TOOLS, SKILLS, ENV, DATE)
-    assert usage not in without[0]
-    assert setup in without[0]
-    assert "NO browser tool" in without[1]
+    interactive_without = build_system_blocks(
+        [*TOOLS, _tool("ask", "Ask the user.")], SKILLS, ENV, DATE
+    )
+    assert usage not in interactive_without[0]
+    assert setup in interactive_without[0]
+    assert "NO browser tool" in interactive_without[1]
 
-    # A missing flag must never be how a section disappears: whichever way the
-    # host is configured, exactly one of the two sections is present.
-    for blocks in (with_browser, without):
+    headless_without = build_system_blocks(TOOLS, SKILLS, ENV, DATE)
+    assert usage not in headless_without[0]
+    assert setup not in headless_without[0]
+    assert "follow `guide://browser` with the user" not in headless_without[0]
+    assert "NO browser tool" in headless_without[1]
+
+    # A missing flag must never be how a section disappears: whichever way an
+    # interactive host is configured, exactly one of the two sections is present.
+    for blocks in (with_browser, interactive_without):
         assert (usage in blocks[0]) != (setup in blocks[0])
 
 
@@ -2420,6 +2431,8 @@ def test_todo_prompt_surfaces_an_operator_block_once(has_ask: bool, has_wake: bo
         },
     )
     todo = " ".join(rendered.split("Keep the todo list honest", 1)[1].split("\n\n", 1)[0].split())
+    assert "use `todo` only for complex multi-phase work" in todo
+    assert "never spend a solo turn on `todo` alone" in todo
     assert "operator-only decision not yet raised with the operator" in todo
     assert "Do not repeat an unchanged decision already raised with the operator." in todo
     assert "Re-check each `block`ed item" in todo
