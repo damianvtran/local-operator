@@ -489,6 +489,16 @@ BATCH_PENDING_COPY = (
 )
 
 
+#: The settlement lock was contended (``asks/admission.py``): nothing was
+#: written, and the same press sent again is the remedy. Deliberately NOT the
+#: owner-unreachable sentence — the owner is not involved.
+STORE_BUSY = "this answer could not be saved yet — try again."
+
+#: A ``submission_id`` replayed with a DIFFERENT payload. Not "already
+#: answered": the id is the caller's own, and the fault is in the request.
+SUBMISSION_CONFLICT = "this submission was already used for a different answer."
+
+
 def refusal_copy(record: Mapping[str, Any] | None) -> str:
     """Why an answer was refused, in one sentence per state (design §2.2).
 

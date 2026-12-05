@@ -7,6 +7,8 @@
   "wire.errors.desktop.aida_greet_failed": "The greeting could not be scheduled; try again (see the logs).",
   "wire.errors.desktop.aida_no_provider": "No provider is configured yet, so {name} has nothing to greet you with. Connect a provider, then try again.",
   "wire.errors.desktop.answer_epoch_mismatch": "This answer belongs to an earlier session owner",
+  "wire.errors.desktop.ask_store_busy": "This answer could not be saved yet. Try again.",
+  "wire.errors.desktop.ask_submission_conflict": "This submission was already used for a different answer.",
   "wire.errors.desktop.aside_adopt_unconfirmed": "Confirm adding this aside to the conversation",
   "wire.errors.desktop.aside_limit_reached": "Close an aside or wait for it to expire",
   "wire.errors.desktop.aside_max_turns": "Start a new aside after 16 exchanges",

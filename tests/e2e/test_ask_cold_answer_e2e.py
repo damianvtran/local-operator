@@ -36,6 +36,7 @@ from pathlib import Path
 import pytest
 from starlette.testclient import TestClient
 
+from local_operator.asks import admission, delivery
 from local_operator.asks import store as ask_store
 from local_operator.harness.types import Message
 from local_operator.mobile.daemon import MobileDaemon, build_app
@@ -322,3 +323,162 @@ def test_the_mock_hosting_is_what_the_child_would_run() -> None:
     isolation is a checked claim rather than an assumption.
     """
     assert is_mock_provider("test")
+
+
+# ---------------------------------------------------------------------------
+# The SAVED-FIRST answer (docs/design/ask-answer-hold.md §2.3–§2.4)
+# ---------------------------------------------------------------------------
+#
+# The cells above answer through a surface that ENGAGES and then sends the op.
+# The saved-first path writes the answer with NO runtime and acknowledges; what
+# is left to prove end to end is that a real owner then delivers it exactly once
+# — through a real engage and boot reconcile, the real ``ask_reconcile`` nudge
+# over the control socket, and the real live-inbox tick when no nudge is sent.
+# The unit suites (``tests/unit/asks/test_answer_hold.py``,
+# ``tests/unit/server/test_ask_answer_hold.py``) start no runtime, so they
+# cannot. One test for the three arms on purpose: arms two and three need the
+# owner arm one started, and a process spawn per arm would triple the cost.
+# It lives in this file rather than its own because it shares this file's seed
+# and reap, and is the same claim from the other side: a stopped session's
+# answer reaches the model.
+
+HOLD_SESSION = "holdask000001"
+HOLD_BOUND_S = 180.0
+
+
+def _queue_beside_the_owner(directory: Path, ask_id: str, question: str) -> None:
+    """A second open ask in the log of a session whose owner is running."""
+    now = ask_store.now_ms()
+    assert ask_store.append_event(
+        directory,
+        {
+            "v": ask_store.EVENT_SCHEMA,
+            "kind": ask_store.EVENT_QUEUED,
+            "ask_id": ask_id,
+            "at": now,
+            "expires_at": now + 3_600_000,
+            "timeout_s": 3600,
+            "urgent": False,
+            "tool_call_id": "",
+            "questions": [
+                {
+                    "id": "q1",
+                    "question": question,
+                    "options": [{"label": "yes", "description": ""}],
+                    "multi": False,
+                    "secret": False,
+                    "persist": False,
+                }
+            ],
+        },
+    )
+
+
+def _rows(directory: Path, row_id: str) -> list[dict[str, object]]:
+    path = directory / "transcript.jsonl"
+    if not path.exists():
+        return []
+    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
+    return [row for row in rows if row.get("id") == row_id]
+
+
+def _notify(config_dir: Path, cwd: Path) -> None:
+    """One REAL dispatcher pass: the production nudge and the production engage."""
+
+    async def _go() -> None:
+        dispatcher = delivery.HoldDispatcher(config_dir)
+        dispatcher.notify(HOLD_SESSION, cwd=str(cwd))
+        await dispatcher.drain()
+
+    asyncio.run(_go())
+
+
+def _hold(config_dir: Path, ask_id: str, submission_id: str, text: str) -> admission.Hold:
+    return admission.hold_first_answer(
+        config_dir, HOLD_SESSION, ask_id, {"q1": [text]}, submission_id=submission_id
+    )
+
+
+def test_a_saved_answer_reaches_the_transcript_once_cold_nudged_and_ticked(
+    headless_tui_env: Path, tmp_path: Path
+) -> None:
+    config = headless_tui_env
+    cold, nudged, ticked = "a-holdcold0001", "a-holdnudge001", "a-holdtick0001"
+    directory = _seed(config, session=HOLD_SESSION, ask_id=cold)
+    cwd = tmp_path / "work"
+    cwd.mkdir()
+    try:
+        with bounded(HOLD_BOUND_S, "a saved answer is delivered by a real owner"):
+            # --- 1. COLD: saved and acknowledged with NO runtime anywhere -----
+            assert not (directory / ".session.pid").exists(), "must start STOPPED"
+            assert delivery.owner_state(config, HOLD_SESSION) == ("absent", None)
+            first = _hold(config, cold, "e2e-submission-cold-0001", "cold answer words")
+            assert first.outcome == "held"
+            assert not (directory / ".session.pid").exists(), "saving must not boot"
+            row = ask_store.session_asks(config, HOLD_SESSION)[0]
+            assert (row["status"], row["delivered"]) == (ask_store.STATUS_ANSWERED, False)
+
+            # The real coalesced engage; the boot reconcile reads the log.
+            _notify(config, cwd)
+            cold_row = ask_store.response_row_id(cold)
+            _wait_until(
+                lambda: _rows(directory, cold_row), timeout_s=90, what="the cold response row"
+            )
+            assert "cold answer words" in json.dumps(_rows(directory, cold_row)[0])
+            # The owner's own tick proves the durable row and clears the hint.
+            _wait_until(
+                lambda: not ask_store.has_delivery_hint(config, HOLD_SESSION),
+                timeout_s=60,
+                what="the owner to clear the hint on proof",
+            )
+            assert _hold(config, cold, "e2e-submission-cold-0001", "cold answer words").outcome == (
+                "delivered"
+            )
+
+            # --- 2. LIVE: the real owner advertises the discipline; real nudge -
+            state, record = delivery.owner_state(config, HOLD_SESSION)
+            assert state == "participant", "a real runtime must advertise the lock and the tick"
+            assert record is not None
+            _queue_beside_the_owner(directory, nudged, "nudged question?")
+            assert _hold(config, nudged, "e2e-submission-nudge-001", "nudged words").outcome == (
+                "held"
+            )
+            # THE PRODUCTION NUDGE, called directly so a refusal RAISES here: the
+            # dispatcher logs and swallows a failed pass (the tick is its safety
+            # net), which would let the tick below hide an op the real server
+            # rejects. Authenticated dial, payload-free ``ask_reconcile``.
+            asyncio.run(delivery._nudge(config, HOLD_SESSION, record))  # noqa: SLF001
+            nudged_row = ask_store.response_row_id(nudged)
+            _wait_until(
+                lambda: _rows(directory, nudged_row), timeout_s=60, what="the nudged response row"
+            )
+
+            # --- 3. LOST NUDGE: nobody tells the owner; its tick finds the hint
+            _queue_beside_the_owner(directory, ticked, "ticked question?")
+            assert _hold(config, ticked, "e2e-submission-tick-0001", "ticked words").outcome == (
+                "held"
+            )
+            ticked_row = ask_store.response_row_id(ticked)
+            _wait_until(
+                lambda: _rows(directory, ticked_row), timeout_s=60, what="the ticked response row"
+            )
+            _wait_until(
+                lambda: not ask_store.has_delivery_hint(config, HOLD_SESSION),
+                timeout_s=60,
+                what="the hint to clear after the last delivery",
+            )
+            # Give a duplicate every chance to appear before counting.
+            time.sleep(2.5)
+
+        # EXACTLY ONE durable row per ask, with the saved words, and no timeout turn.
+        for ask_id, words in ((cold, "cold"), (nudged, "nudged"), (ticked, "ticked")):
+            rows = _rows(directory, ask_store.response_row_id(ask_id))
+            assert len(rows) == 1, (ask_id, len(rows))
+            assert f"{words} " in json.dumps(rows[0]) or f"{words} words" in json.dumps(rows[0])
+            assert _rows(directory, ask_store.timeout_row_id(ask_id)) == []
+        answered = [e for e in ask_store.read_events(directory) if e.get("kind") == "answered"]
+        assert sorted(e["ask_id"] for e in answered) == sorted([cold, nudged, ticked])
+        listed = {row["ask_id"]: row for row in ask_store.session_asks(config, HOLD_SESSION)}
+        assert all(listed[ask_id]["delivered"] is True for ask_id in (cold, nudged, ticked))
+    finally:
+        _reap()

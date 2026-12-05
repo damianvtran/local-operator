@@ -787,6 +787,23 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     except Exception:  # noqa: BLE001 - housekeeping never fails the daemon
         logger.warning("temporary-chat sweeper could not start", exc_info=True)
 
+    # SAVED ANSWERS OUTSTANDING AT STARTUP (``asks/delivery.py``): an answer
+    # saved by a backend that then exited — or whose engage failed — is still
+    # owed, and its hint is how this process finds it without scanning every
+    # session. One pass over ``asks/.delivery`` (empty on a healthy machine);
+    # each hinted session is nudged, engaged or left parked exactly as a fresh
+    # press would leave it. The dispatcher is the one the answers route uses.
+    try:
+        from local_operator.asks.delivery import HoldDispatcher
+        from local_operator.guard.session_scope import is_session_sealed
+
+        hold_dispatcher: Any = HoldDispatcher(config_dir, sealed=is_session_sealed)
+        app.state.ask_hold_dispatcher = hold_dispatcher
+        hold_dispatcher.recover()
+    except Exception:  # noqa: BLE001 - housekeeping never fails the daemon
+        hold_dispatcher = None
+        logger.warning("saved-answer recovery could not start", exc_info=True)
+
     # THE ORPHAN SWEEP (``asks/orphans.py``): settles inbox rows and ask-index
     # entries whose conversation left this device by a path that did not
     # cascade (a manual rm, a crash mid-move), so a "Waiting on you" row can
@@ -797,7 +814,14 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         from local_operator.asks.orphans import run_forever as run_orphan_sweep
 
-        orphan_sweep_task = asyncio.create_task(run_orphan_sweep(config_dir))
+        # The saved-answer recovery re-looks after each pass (no timer of its
+        # own): see ``run_forever``'s ``after_pass``.
+        orphan_sweep_task = asyncio.create_task(
+            run_orphan_sweep(
+                config_dir,
+                after_pass=hold_dispatcher.recover if hold_dispatcher is not None else None,
+            )
+        )
     except Exception:  # noqa: BLE001 - housekeeping never fails the daemon
         logger.warning("orphan sweep could not start", exc_info=True)
 
@@ -972,6 +996,18 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         if orphan_sweep_task is not None:
             orphan_sweep_task.cancel()
             await asyncio.gather(orphan_sweep_task, return_exceptions=True)
+        # After the sweep (its ``after_pass`` schedules these): a delivery pass
+        # parked on a stalled owner's dial must not hold the shutdown, and the
+        # hint on disk is what the next startup recovers from. The app's CURRENT
+        # dispatcher, which a route may have rebuilt for another store root.
+        for dispatcher in {
+            id(d): d for d in (hold_dispatcher, getattr(app.state, "ask_hold_dispatcher", None))
+        }.values():
+            if dispatcher is not None:
+                try:
+                    await dispatcher.close()
+                except Exception:  # noqa: BLE001 - shutdown must finish
+                    logger.debug("saved-answer dispatcher close failed", exc_info=True)
         if guard_producers_task is not None:
             guard_producers_task.cancel()
             await asyncio.gather(guard_producers_task, return_exceptions=True)

@@ -1645,9 +1645,32 @@ class Answer(Input):
     #: enforces. SECRET questions are refused later, at the session, because
     #: whether a question is secret is the ASK's fact and not this body's.
     images: list[AnswerImage] = Field(default_factory=list, max_length=8)
+    #: ONE PRESS OF "SEND ANSWER", named by the client (a UUID), on a WHOLE FIRST
+    #: answer only (``docs/design/ask-answer-hold.md`` §3). Its presence asks
+    #: this backend to SAVE the answer and acknowledge at once (HTTP 202
+    #: ``ask_answer_held``) instead of waiting for the session's owner; the same
+    #: id replayed is the same receipt, never a second answer. OMITTED by every
+    #: older renderer, whose body then behaves exactly as it always did — and
+    #: ``Answer`` is ``extra="forbid"``, so a renderer gates sending it on
+    #: ``capabilities.features.ask_answer_hold`` (an older backend 422s it).
+    #: Never a digest: the server computes that itself.
+    submission_id: str | None = Field(
+        default=None, min_length=8, max_length=64, pattern=r"^[A-Za-z0-9_-]+$"
+    )
 
     @model_validator(mode="after")
     def one_answer(self):
+        if self.submission_id is not None and (
+            self.ask_id is None
+            or not self.answers
+            or self.decline is True
+            or self.revise is True
+            or self.dismiss is True
+        ):
+            # A field a shape cannot honour is refused in words, never ignored:
+            # a decline, a dismissal and a revision have their own doors and no
+            # saved-first form, and a gate answer is bound to a live epoch.
+            raise ValueError("submission_id applies to a first answer to a queued ask")
         if self.dismiss is True:
             # THE FOURTH SHAPE (SA-D5): an id and nothing else. Every other field
             # of this body is a different act, so a body that carries one is
@@ -6275,6 +6298,17 @@ async def _answer_delegated_ask(
             return reply({"detail": "dismissed", "consent_bearing": None})
         if str(outcome.get("code") or "") != "ask_owner_present":
             raise _dismissal_refusal(outcome.get("error"))
+    if body.submission_id is not None and not body.images:
+        # SAVED FIRST, on this arm too: an indexed subagent ask is an ordinary
+        # ask the operator answers from the same card, so its press must not
+        # wait on the (often muted) subagent runtime and silently drop the id.
+        # The index and retirement gates above and in the wrapper have already
+        # run; no pool door is opened (``bridge=None``: nothing here is a peer
+        # mirror, and the dispatcher reads the session's own durable cwd).
+        # ``None`` keeps this arm's live path exactly as it was.
+        held = await _hold_queued_answer(request, session_id, None, body)
+        if held is not None:
+            return held
     # An engage failure (no provider, a runtime that died in the gap) reaches
     # the caller's ``errors(request)`` ladder as the SAME types the pool arm's
     # facade raises (``AttachedSession._ensure_bound``): a vetted sentence rides
@@ -6332,6 +6366,115 @@ async def profile_action_status(session_id: str, body: ProfileActionStatus, requ
     async with errors(request), host(request).session(session_id, read=True) as bridge:
         assert bridge.remote is not None
         return reply(await bridge.remote.profile_action_status(**body.model_dump()))
+
+
+def _hold_dispatcher(request: Request) -> Any:
+    """This backend's saved-answer delivery scheduler (``asks/delivery.py``).
+
+    One per app, created on first use: it holds no answers, only the in-flight
+    nudge/engage per session, so a backend that never saves one never builds it.
+    """
+    from local_operator.asks.delivery import HoldDispatcher
+    from local_operator.guard.session_scope import is_session_sealed
+
+    root = store_root(request)
+    dispatcher = getattr(request.app.state, "ask_hold_dispatcher", None)
+    if dispatcher is None or getattr(dispatcher, "root", None) != root:
+        # Rebuilt when the app's stores live somewhere other than the root the
+        # lifespan resolved (a relocated or test-mounted app): the dispatcher
+        # must look where this route just wrote.
+        dispatcher = HoldDispatcher(root, sealed=is_session_sealed)
+        request.app.state.ask_hold_dispatcher = dispatcher
+    return dispatcher
+
+
+def _ask_store_busy() -> HTTPException:
+    """503 ``ask_store_busy``: nothing was saved; the SAME press is retryable.
+
+    Its own code and sentence, never the owner-unreachable ones: the owner is
+    not involved, and "reconnect and reconcile" is a remedy for a different
+    fault. Raised before any receipt, so the press stays the client's to resend
+    with the same ``submission_id``.
+    """
+    return HTTPException(
+        503, _wd.ask_store_busy().envelope(code="ask_store_busy") | {"retryable": True}
+    )
+
+
+async def _hold_queued_answer(
+    request: Request, session_id: str, bridge: Any | None, body: Answer
+) -> JSONResponse | None:
+    """SAVE a whole first ordinary answer and acknowledge without the owner.
+
+    Returns the receipt, raises the ask's own refusal, or returns ``None`` when
+    this submission must keep the live path — decided from facts on THIS device
+    (the registry record and the ask's own log), never from the body:
+
+    * a PEER's conversation: its log is on another device (never save against
+      a mirror);
+    * a live writer that does not advertise the settlement lock, or that this
+      process cannot verify: never write behind it;
+    * the ask is a secret, a bridge/site card, a consent ask or a relay.
+
+    THE RECEIPT IS 202, AND IT MEANS "ON DISK" — the log row is synced and the
+    index already shows the ask answered with ``delivered: false``. It does not
+    mean the agent has read it; ``delivered`` flips when the owner's response
+    row is durable, and a replay of the same id then answers 200.
+    """
+    from local_operator.asks import admission, delivery
+
+    if getattr(bridge, "remote_row", None) is not None:
+        return None
+    root = store_root(request)
+    state, _record = await asyncio.to_thread(delivery.owner_state, root, session_id)
+    if state == "legacy":
+        return None
+    submission_id = str(body.submission_id)
+    try:
+        # Off the loop: one log read and two synced writes, on one session.
+        hold = await asyncio.to_thread(
+            admission.hold_first_answer,
+            root,
+            session_id,
+            str(body.ask_id),
+            body.answers or {},
+            submission_id=submission_id,
+        )
+    except (admission.SettlementBusy, admission.SettlementStorageError):
+        raise _ask_store_busy() from None
+    if hold.outcome == "live_only":
+        return None
+    if hold.outcome == "refused":
+        if hold.code == admission.CODE_CONFLICT:
+            raise HTTPException(
+                409, _wd.ask_submission_conflict().envelope(code=admission.CODE_CONFLICT)
+            )
+        # The ASK'S OWN sentence, exactly as the live arm reports it.
+        raise HTTPException(409, hold.error or "the answer was refused")
+    delivered = hold.outcome == "delivered"
+    if not delivered:
+        # After the commit and never awaited: the nudge or the cold engage.
+        _hold_dispatcher(request).notify(session_id, cwd=str(getattr(bridge, "cwd", "") or ""))
+    _bump_list_epoch(host(request))
+    status = 200 if delivered else 202
+    # HTTP status AND envelope status, set together: ``reply()`` hardcodes 200
+    # and ``AnswerReceipt`` would filter the receipt's own fields.
+    return JSONResponse(
+        status_code=status,
+        content={
+            "status": status,
+            "message": "Desktop session result.",
+            "result": {
+                "detail": "answered",
+                "code": admission.CODE_DELIVERED if delivered else admission.CODE_HELD,
+                "submission_id": submission_id,
+                "delivered": delivered,
+                # A saved answer is never delete/move consent, whatever
+                # capability this backend holds for that runtime.
+                "consent_bearing": False,
+            },
+        },
+    )
 
 
 class _AskOwnerUnknown(Exception):
@@ -6483,6 +6626,17 @@ async def answer(session_id: str, body: Answer, request: Request):
                 return reply(
                     {"detail": await _dismiss_queued_ask(request, session_id, bridge, body)}
                 )
+            if body.submission_id is not None and not body.images:
+                # SAVED FIRST (docs/design/ask-answer-hold.md): everything above
+                # this line — auth, sealing, the pool's lookup, retirement, the
+                # peer/deleted/delegated routing — has already run, and NOTHING
+                # below it is awaited from the owner before the receipt. ``None``
+                # means "this ask keeps the live path" (a secret, a bridge card,
+                # an owner that cannot take part), which then runs unchanged. An
+                # answer WITH images is not held in this build and never enters.
+                held = await _hold_queued_answer(request, session_id, bridge, body)
+                if held is not None:
+                    return held
             try:
                 # ``images`` is passed ONLY when the body carries some, so a
                 # text-only answer calls the facade exactly as it always did —

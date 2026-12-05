@@ -83,7 +83,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from local_operator.asks import render, store
+from local_operator.asks import admission, render, store
 from local_operator.wakes.arm import WakeWriteError, cancel_wake, repair_index
 from local_operator.wakes.store import is_held
 from local_operator.wakes.store import read_entry as read_wake_entry
@@ -158,15 +158,6 @@ async def dismiss_cold(
     if _live_owner(root, session_id) is not None:
         return {"ok": False, "code": "ask_owner_present"}
 
-    events = store.read_events(directory)
-    record = next(
-        (row for row in store.fold(events, now) if str(row.get("ask_id")) == ask_id),
-        None,
-    )
-    refusal = render.dismiss_refusal(record)
-    if refusal:
-        return {"ok": False, "error": refusal}
-
     payload = {
         "v": store.EVENT_SCHEMA,
         "kind": store.EVENT_DISMISSED,
@@ -175,8 +166,33 @@ async def dismiss_cold(
         "by": {"surface": by or _REMOTE_SURFACE},
         "reason": reason or store.DISMISS_REASON_DEFAULT,
     }
-    if not store.append_event(directory, payload):
-        return {"ok": False, "error": "the dismissal could not be recorded."}
+
+    def decide() -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        # THE FOLD IS READ UNDER THE SETTLEMENT LOCK (``asks/admission.py``): a
+        # saved-first answer is written by another process with no owner
+        # involved, so "read open, then append" here is the same race the live
+        # doors have, and the dismissal must lose to an answer that landed first.
+        events = store.read_events(directory)
+        record = next(
+            (row for row in store.fold(events, now) if str(row.get("ask_id")) == ask_id),
+            None,
+        )
+        refusal = render.dismiss_refusal(record)
+        if refusal:
+            return None, {"ok": False, "error": refusal}
+        return payload, None
+
+    if not directory.is_dir():
+        # No session, so no log and no lock to take (and none to create).
+        return {"ok": False, "error": render.dismiss_refusal(None)}
+    refused = await asyncio.to_thread(
+        admission.settle_terminal,
+        directory,
+        decide,
+        not_recorded="the dismissal could not be recorded.",
+    )
+    if refused is not None:
+        return refused
 
     _dismiss_in_index(root, session_id, ask_id, at=now, reason=payload["reason"])
     await _cancel_deadline_wake(root, session_id, ask_id)

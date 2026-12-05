@@ -3260,6 +3260,15 @@ class AttachClient:
         self._raise_for_reply_error(reply)
         return _stamped_receipt(reply)
 
+    async def ask_reconcile(self) -> str:
+        """Ask the owner to look for an answer saved beside it. Carries nothing.
+
+        The payload-free nudge of ``docs/design/ask-answer-hold.md`` §2.3: the
+        answer is already in the owner's own log, so this frame names no ask
+        and no answer, and losing it costs at most one owner tick.
+        """
+        return await self._request("ask_reconcile")
+
     async def ask_decline(self, ask_id: str, *, by: str = "", operator_ask: bool = False) -> str:
         """Decline a queued ask: explicit "no answer, decide yourself"."""
         fields: dict[str, Any] = {"ask_id": ask_id}

@@ -7,6 +7,8 @@
   "wire.errors.desktop.aida_greet_failed": "No se pudo programar el saludo; inténtalo de nuevo (consulta los registros).",
   "wire.errors.desktop.aida_no_provider": "Aún no hay ningún proveedor configurado, así que {name} no tiene con qué saludarte. Conecta un proveedor y vuelve a intentarlo.",
   "wire.errors.desktop.answer_epoch_mismatch": "Esta respuesta pertenece a un propietario anterior de la sesión",
+  "wire.errors.desktop.ask_store_busy": "Esta respuesta aún no se pudo guardar. Vuelve a intentarlo.",
+  "wire.errors.desktop.ask_submission_conflict": "Este envío ya se usó para una respuesta diferente.",
   "wire.errors.desktop.aside_adopt_unconfirmed": "Confirma que quieres añadir este apunte a la conversación",
   "wire.errors.desktop.aside_limit_reached": "Cierra un apunte o espera a que caduque",
   "wire.errors.desktop.aside_max_turns": "Inicia un nuevo apunte después de 16 intercambios",

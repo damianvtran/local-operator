@@ -61,6 +61,10 @@ DESKTOP_ONLY_FEATURES = frozenset(
         # The relay answers asks on its own route, which carries no
         # `consent_bearing` receipt (a phone answer is stamped `remote` anyway).
         "ask_consent_bearing",
+        # The relay's ask route takes no `submission_id` and returns no held
+        # receipt (its saved-first producer is a follow-on); a phone told it may
+        # send one would be refused. It still READS the held state off the rows.
+        "ask_answer_hold",
         # Same class: the relay serves no
         # `/v1/desktop/sessions/{id}/notification-avatar`; it is the desktop main
         # process's OS-banner image, and a phone told it may ask would 404.
@@ -1262,6 +1266,20 @@ def static_feature_flags() -> dict[str, Any]:
         # consent-bearing" (key present, field False) before it shows a caveat.
         # Computed server-side only; a hint for the card, never consent itself.
         "ask_consent_bearing": 1,
+        # SAVED-FIRST ANSWERS: the optional ``submission_id`` on a whole first
+        # ordinary answer to `POST /v1/desktop/sessions/{id}/answers`, and the
+        # receipt it selects — HTTP 202 ``ask_answer_held`` (the answer is on
+        # disk; the owner has not consumed it), 200 ``ask_answer_delivered`` on
+        # a replay after consumption, 409 ``ask_submission_conflict``, 503
+        # ``ask_store_busy`` — plus ``submission_id`` on the ask rows
+        # (``docs/design/ask-answer-hold.md`` §3).
+        #
+        # WHY A KEY -- the `ask_dismiss` argument verbatim: `Answer` is
+        # `extra="forbid"`, so a renderer that sent the id to an older backend
+        # would 422 the user's own answer. Gated, it omits the id and gets
+        # today's live behaviour; a body WITHOUT the id behaves exactly as it
+        # did before this key existed, on this backend too.
+        "ask_answer_hold": 1,
         # THE SPEECH SURFACE: `GET /v1/stt/paths` (the ordered cascade report)
         # and `POST /v1/stt/transcriptions` (the executor, with its 409
         # `stt_unavailable` structured refusal), plus the audio-accepting

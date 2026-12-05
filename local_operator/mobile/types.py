@@ -1157,6 +1157,13 @@ class PendingAskWire:
     #: newer than every message, and the card draws no line for it either way.
     user_messages_since: int | None = None
     last_user_message_at: int | None = None
+    #: The id of the press that SAVED this answer before its owner was reached
+    #: (``docs/design/ask-answer-hold.md`` §1). With ``delivered: false`` it is
+    #: "saved, waiting for delivery"; a surface that sent the id recognises its
+    #: own press, and a saved id must beat a stale open frame. Absent for every
+    #: other answer (``to_json`` drops ``None``), so those rows are unchanged.
+    #: The server's digest never rides the wire.
+    submission_id: str | None = None
 
     def to_json(self) -> dict[str, Any]:
         return {key: value for key, value in asdict(self).items() if value is not None}

@@ -1853,6 +1853,11 @@ class PendingAskState(BaseModel):
     leaves the session's memory store, so it can never ride this field.
     """
 
+    # ``submission_id`` (the press that SAVED the answer before its owner was
+    # reached, ``docs/design/ask-answer-hold.md`` §1) rides this model through
+    # ``extra="allow"`` and is deliberately NOT declared: a declared optional
+    # is serialised as ``null`` on every row (see ``attachments`` below), and
+    # this key must be absent from every answer that was not saved-first.
     model_config = ConfigDict(extra="allow")
 
     ask_id: str

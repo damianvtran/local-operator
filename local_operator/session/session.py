@@ -15442,6 +15442,31 @@ class Session:
                 await self._refresh_stale_pending_standing(bridge_owner)
         self._retry_pending_bridge_issuances()
 
+    async def deliver_held_asks(self) -> bool:
+        """Hand on an answer SAVED while this owner was not asked (True if it ran).
+
+        The owner-only delivery of ``docs/design/ask-answer-hold.md`` §2.3. A
+        surface may now record ``answered`` without reaching this runtime, so an
+        idle owner needs one more trigger than its turn starts: the runtime's
+        existing live-inbox tick and the payload-free ``ask_reconcile`` nudge
+        both call this. The steady-state cost is ONE ``stat`` of an empty hint
+        file's path; the log is folded only while a hint exists.
+
+        Nothing here carries or trusts an answer: the delivery is the ordinary
+        :meth:`reconcile_asks` reading this session's own log, so the response
+        row keeps its one writer and its one marker (``ask-response-<id>``).
+        """
+        from local_operator.asks import store as ask_store
+        from local_operator.paths import config_dir as _resolve_config_dir
+
+        if not ask_store.has_delivery_hint(_resolve_config_dir(), self._session_id):
+            return False
+        queue = self.ask_queue()
+        if queue is None or not queue.held_work():
+            return False
+        await self.reconcile_asks(schedule_bridge_maintenance=True)
+        return True
+
     def arm_ask_wake(self, row: Any) -> None:
         """Add or replace one internal ``ask_timeout`` row and re-arm wakes.
 
