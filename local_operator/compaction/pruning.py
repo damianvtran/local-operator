@@ -93,11 +93,17 @@ from .marker import marker_exists
 from .tokens import estimate_tokens, estimate_wire_bytes, invalidate_message_cache
 
 __all__ = [
+    "GEMINI_4_DURABLE_IDLE_FLUSH_MS",
+    "GEMINI_4_STALE_FLUSH_MAX_FRAMES",
+    "GEMINI_4_STALE_FLUSH_MAX_TEXT_BYTES",
+    "GEMINI_4_VERTEX_DURABLE_IDLE_FLUSH_MS",
     "IDLE_FLUSH_MS",
     "CaptureElision",
     "CapturePartition",
     "MIN_PRUNE_TOKENS",
     "SESSION_KEEP_RECENT_FRAMES",
+    "STALE_FLUSH_MAX_FRAMES",
+    "STALE_FLUSH_MAX_TEXT_BYTES",
     "STALE_FRAME_NOTICE",
     "SUPERSEDED_NOTICE",
     "USELESS_NOTICE",
@@ -107,6 +113,7 @@ __all__ = [
     "count_stale_observations",
     "downscale_stale_frames",
     "fit_frames_to_wire_budget",
+    "idle_flush_ms_for_model",
     "partition_captures",
     "prune_stale_frames",
     "prune_stale_frames_in_place",
@@ -115,6 +122,7 @@ __all__ = [
     "shed_frames_to_wire_budget",
     "shed_stale_frames",
     "StaleSet",
+    "stale_flush_ceilings_for_model",
     "stale_flush_due",
     "stale_set",
 ]
@@ -165,6 +173,16 @@ SESSION_KEEP_RECENT_FRAMES = 2
 #: so a gap this long proves the prompt cache cold and a blank costs nothing.
 #: The session's pre-run sweep reads it too, so the two cannot disagree.
 IDLE_FLUSH_MS = 5_400_000
+
+#: Idle flush window for Gemini 4+ on Gemini API / AI Studio and general
+#: Gemini 4 routes (OpenRouter, Radient, future Google OAuth): 12 hours matches
+#: Google's Dec 4, 2026 durable SSD implicit caching rollout on AI Studio so a
+#: multi-hour gap does not flush a still-warm prefix.
+GEMINI_4_DURABLE_IDLE_FLUSH_MS = 12 * 3_600_000
+
+#: Idle flush window for Gemini 4+ on Vertex AI: 24 hours matches Vertex AI's
+#: documented 24 h durable SSD implicit caching window.
+GEMINI_4_VERTEX_DURABLE_IDLE_FLUSH_MS = 24 * 3_600_000
 
 #: Batch-flush ceilings (see :func:`stale_flush_due`). The sent-prefix guard
 #: keeps stale frames and superseded reads resident while the cache is warm;
@@ -217,6 +235,68 @@ STALE_FLUSH_WIRE_TRIGGER_SHARE = 0.25
 #: for ~60 calls. The measured break-heavy subagents ran 100-370 calls, and
 #: the ceiling also caps the dead weight at ~16% of a 200k window.
 STALE_FLUSH_MAX_TEXT_BYTES = 128_000
+
+#: Gemini 4+ stale-frame batch-flush ceiling (3x Anthropic's 8 frames).
+#: Hard caps (:data:`STALE_FLUSH_MAX_REQUEST_IMAGES`,
+#: :func:`provider_image_limit`, and :data:`STALE_FLUSH_WIRE_TRIGGER_SHARE`)
+#: stay unchanged.
+GEMINI_4_STALE_FLUSH_MAX_FRAMES = 24
+
+#: Gemini 4+ stale text-byte batch-flush ceiling (~128k tokens ≈ 12.2% of a 1M
+#: context window). Matches Anthropic's carry-vs-rewrite break-even at
+#: Gemini 4's 0.05x (95% discount) cache-read rate and 1M context window.
+GEMINI_4_STALE_FLUSH_MAX_TEXT_BYTES = 512_000
+
+
+def _is_gemini_4_or_later_model(model: Any | None) -> bool:
+    """Whether ``model`` identifies a Gemini 4+ model, keeping ``model`` off import time.
+
+    Deferred import is load-bearing: this module sits on ``compaction.pass_``
+    and ``harness.render``'s import closure, both of which assert import
+    isolation from ``local_operator.model`` (``test_pass_module_is_import_isolated``
+    and ``tests/unit/evaluation/runner/test_isolation.py``). Short-circuiting
+    non-Gemini ids avoids touching ``local_operator.model`` at runtime on
+    Anthropic/OpenAI/mock models while delegating Gemini version parsing to the
+    single canonical recognizer in :mod:`local_operator.model.ids`.
+    """
+    if model is None:
+        return False
+    model_id = str(getattr(model, "model_id", "") or "")
+    if "gemini" not in model_id.casefold():
+        return False
+    from local_operator.model.ids import is_gemini_4_or_later
+
+    return is_gemini_4_or_later(model_id)
+
+
+def idle_flush_ms_for_model(model: Any | None) -> int:
+    """Idle flush threshold (ms) calibrated for ``model``'s prompt-cache retention.
+
+    Gemini 4+ on ``google-vertex`` uses :data:`GEMINI_4_VERTEX_DURABLE_IDLE_FLUSH_MS`
+    (24 h); Gemini 4+ on all other providers (AI Studio, OpenRouter, Radient,
+    future Google OAuth) uses :data:`GEMINI_4_DURABLE_IDLE_FLUSH_MS` (12 h).
+    Every other model — including Gemini 3 / 2.5, Anthropic, OpenAI, and
+    ``None`` — keeps :data:`IDLE_FLUSH_MS` (90 min).
+    """
+    if not _is_gemini_4_or_later_model(model):
+        return IDLE_FLUSH_MS
+    provider = str(getattr(model, "provider", "") or "").strip().casefold()
+    if provider == "google-vertex":
+        return GEMINI_4_VERTEX_DURABLE_IDLE_FLUSH_MS
+    return GEMINI_4_DURABLE_IDLE_FLUSH_MS
+
+
+def stale_flush_ceilings_for_model(model: Any | None) -> tuple[int, int]:
+    """Return ``(max_frames, max_text_bytes)`` batch-flush ceilings for ``model``.
+
+    Gemini 4+ models use ``(GEMINI_4_STALE_FLUSH_MAX_FRAMES,
+    GEMINI_4_STALE_FLUSH_MAX_TEXT_BYTES)`` to avoid premature mid-run prefix
+    breaks on 1M-window / 0.05x cache-read pricing; every other model keeps
+    ``(STALE_FLUSH_MAX_FRAMES, STALE_FLUSH_MAX_TEXT_BYTES)``.
+    """
+    if _is_gemini_4_or_later_model(model):
+        return (GEMINI_4_STALE_FLUSH_MAX_FRAMES, GEMINI_4_STALE_FLUSH_MAX_TEXT_BYTES)
+    return (STALE_FLUSH_MAX_FRAMES, STALE_FLUSH_MAX_TEXT_BYTES)
 
 
 def count_frame_messages(messages: Sequence[Message]) -> int:
@@ -1142,6 +1222,8 @@ def stale_flush_due(
     wire_bytes_trigger: int = 0,
     keep_recent_frames: int = SESSION_KEEP_RECENT_FRAMES,
     stale: StaleSet | None = None,
+    max_frames: int = STALE_FLUSH_MAX_FRAMES,
+    max_text_bytes: int = STALE_FLUSH_MAX_TEXT_BYTES,
 ) -> bool:
     """Whether the retained stale set has crossed a batch-flush ceiling.
 
@@ -1151,13 +1233,14 @@ def stale_flush_due(
     with ``flush=True``: everything stale goes in ONE batch, costing one break
     instead of one per item. Ceilings, first hit wins (constants above):
 
-    (a) stale images >= :data:`STALE_FLUSH_MAX_FRAMES`;
+    (a) stale images >= ``max_frames`` (defaults to :data:`STALE_FLUSH_MAX_FRAMES`);
     (b) images in the request >= min(provider limit - margin,
         :data:`STALE_FLUSH_MAX_REQUEST_IMAGES`), where the provider limit is
         :func:`provider_image_limit` of ``context_window``;
     (c) stale wire bytes >= :data:`STALE_FLUSH_WIRE_TRIGGER_SHARE` of
         ``wire_bytes_trigger`` (skipped when the trigger is 0, i.e. disabled);
-    (d) stale text bytes >= :data:`STALE_FLUSH_MAX_TEXT_BYTES`.
+    (d) stale text bytes >= ``max_text_bytes`` (defaults to
+        :data:`STALE_FLUSH_MAX_TEXT_BYTES`).
 
     (b) counts every image, stale or not, because the provider's limit does,
     but it only fires when a flush can free an image: a request whose images
@@ -1182,7 +1265,7 @@ def stale_flush_due(
                 continue
             if index in read_indices or reclaimable is None or (index, position) in reclaimable:
                 stale_images += 1
-    if stale_images >= STALE_FLUSH_MAX_FRAMES:
+    if stale_images >= max_frames:
         return True
     if stale_images:
         images = sum(
@@ -1224,7 +1307,7 @@ def stale_flush_due(
         for block in message.content
         if isinstance(block, TextContent)
     )
-    return text_bytes >= STALE_FLUSH_MAX_TEXT_BYTES
+    return text_bytes >= max_text_bytes
 
 
 def _payload_of(message: Message) -> dict[str, Any]:
