@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "hi",
   "namespace": "wire.settings",
-  "history_sha256": "bca3c136b7a5d2183a4c4c7370e08c1126b119eaa4c79b1c6ed5078964b24baf",
+  "history_sha256": "82374a6e146508e06d44bc2246cb027bb0ec5a547e659e1e6f0b4fde11ffd595",
   "entries": [
     {
       "locale": "hi",
@@ -7845,6 +7845,41 @@
       ],
       "status": "failed",
       "note": "Wave 1 of the independent consolidated seven-locale audit for the convergence of PR #4290 (fix/relay-preauth-limits) onto main: worktree commit 8c1bd89e2f0f21f4095c4a430aa7b3460a483dc6 (parents bc65158b0e53 PR tip, 08a1f504d3d1 main). The merge joined two English versions of this namespace (PR en 34b0fca0cc47, 887 keys; main en c515e528ce69, 919 keys) into en 437137f0e251 (923 keys), which no earlier row of this history covers. Delta against the main-stream row (c515e528ce69, r2): the 4 PR keys network_first_byte_timeout_s.{label,help} and network_max_handshakes_per_source.{label,help}. Delta against the PR-stream row (34b0fca0cc47, pr4290-r1): 36 keys added and 4 English values changed on main. All 44 rows of the union were read in this locale against the merged English, the context sidecar, i18n/glossary.md, i18n/style-guides/hi.md and the namespace's own usage. NOT re-read: the other 879 keys. They, and the 40 main-stream delta keys, are byte-identical in English and in hi to main 08a1f504d3d1, whose hi file is the target_sha256 d47d58b11e42 of the passed c515e528ce69 row; the 4 PR keys are byte-identical to the PR tip (target b2e2fc1bbcbd of the passed pr4290-r1 row). That carry is a mechanical comparison, not a new linguistic audit of those rows. Mechanical, all 923 keys: key set equals en; ICU argument names equal en (none in the 44 delta rows); NFC; no bidi or zero-width controls; digits, ~ paths and Latin tokens (MCP, JSON, URL, AWS_REGION, ambient, prose-links, strip-links, node_modules, PATH) byte-identical in the delta rows. Rendered: the 4 PR keys were resolved through local_operator.i18n.text.tr_record('wire.settings') with this locale active (source_locale=hi) and the two labels put through settings_view.truncate_cells at the 29-cell _LABEL_BUDGET; widths by rich.cells.cell_len. Verdict FAILED: 1 row(s) carry an unresolved major (network_max_handshakes_per_source.help). The auditor changed no catalogue value; the recommended string is in finding_rows and needs the translator step, then a wave-2 re-read of that key only. Translator model for the PR keys is not recorded in the PR, its commits or the brief, so it is left null rather than inferred; same-model-family overlap with the translator can therefore be neither confirmed nor excluded. No second independent audit, native-speaker review or rendered TUI/web frame is claimed."
+    },
+    {
+      "locale": "hi",
+      "namespace": "wire.settings",
+      "source_sha256": "437137f0e2510e64523970480ab227b1c647ae43df9e3c24caf744cb25d95bef",
+      "target_sha256": "c07fff42d5749d0e1d7ef6b437d128105cc3074814ec6780028f1b16d42756fe",
+      "round": "pr4290-merge-r2",
+      "status": "passed",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "anthropic/claude-fable-5-2",
+        "session": "a4655c562bc0",
+        "date": "2026-12-05",
+        "commit": "80ad42b770c013b65f0a4957ca73d1b207a05df5",
+        "provenance": "repair role/model/session supplied in the audit brief; commit and bytes checked; original authorship of unchanged rows is not attributed here"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openai/gpt-6.2-sol",
+        "session": "77cfe1a9e546",
+        "date": "2026-12-05",
+        "fallback": "none observed",
+        "result": "pass",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "rows_passed": 2,
+        "rows_failed": 0,
+        "independent_from_translator": true,
+        "scope": "Wave 2 only: 6086358838..80ad42b770, changed values in this locale",
+        "keys_read": [
+          "wire.settings.network_max_handshakes_per_source.help",
+          "wire.settings.network_first_byte_timeout_s.label"
+        ]
+      },
+      "note": "Independent repair audit for PR #4290. Inspected actual target and English file bytes, locale style/glossary and adjacent usage. No ICU arguments, plurality, markup, skeletons or bidi controls in the audited strings; all are NFC. Used the production tr_record resolver with matching source-locale provenance and Rich wrapping / repo label truncation, with English control. No live UI frame, terminal font shaping or new RTL pass (all changed locales are LTR). Earlier out-of-delta findings were not reopened or re-audited. network_max_handshakes_per_source.help: Preserves the per-address unauthenticated concurrent cap, its relation to the relay-wide cap, and immediate close on accept without a reply frame. Uses the same idiomatic closing clause as network_max_handshakes.help. 158 cells vs English 191; wrapped intact at 60 cells. network_first_byte_timeout_s.label: पहले बाइट का टाइमआउट distinguishes this timeout from the handshake time limit in the help and uses the same loan as nearby timeout labels. 16 cells, unchanged by truncate_cells at 29."
     }
   ]
 }
