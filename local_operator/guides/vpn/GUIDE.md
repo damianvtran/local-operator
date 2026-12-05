@@ -80,12 +80,18 @@ opt-in right in chat:
   per profile and survives supervisor restarts. At the cutoff the coordinator
   rechecks the vendor and operator controls. If AWS later confirms `NotConnected`
   or `Disconnected`, a native-only breaker can release into the normal
-  focus-guarded reconnect path. An unreadable or unknown result neither ends
-  the native timer nor permits a reconnect. If the client reaches
-  `WaitingForIdentity` while the breaker is open, it stays open for manual
-  recovery even after a disconnect, just like an auth timeout. The supervisor
-  never disconnects a tunnel or requests another connection during native
-  recovery or an identity transaction.
+  focus-guarded reconnect path. Likewise, if SAML/SSO timed out while the screen
+  was locked, once the screen is unlocked and AWS confirms `NotConnected` or
+  `Disconnected`, the coordinator allows one focus-guarded retry (if that retry
+  also fails, the breaker remains open until manual recovery). While another
+  profile on the same provider is `Connecting`, `Reconnecting`, or
+  `WaitingForIdentity`, reconnects for sibling profiles defer cleanly without
+  burning connect retries or tripping the breaker. An unreadable or unknown
+  result neither ends the native timer nor permits a reconnect. If the client
+  reaches `WaitingForIdentity` while a native-only breaker is open, it stays
+  open for manual recovery even after a disconnect, just like an unlocked auth
+  timeout. The supervisor never disconnects a tunnel or requests another
+  connection during native recovery or an identity transaction.
 - **Recovering manually:** Reconnect the profile once in AWS VPN Client; sign in
   or complete MFA only if prompted. The supervisor still checks the vendor at
   each poll and clears the breaker when it observes `Connected`. It does not
