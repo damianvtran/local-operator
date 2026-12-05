@@ -104,6 +104,7 @@ __all__ = [
     "SESSION_KEEP_RECENT_FRAMES",
     "STALE_FLUSH_MAX_FRAMES",
     "STALE_FLUSH_MAX_TEXT_BYTES",
+    "STALE_FLUSH_WIRE_TRIGGER_SHARE",
     "STALE_FRAME_NOTICE",
     "SUPERSEDED_NOTICE",
     "USELESS_NOTICE",
@@ -219,11 +220,14 @@ PROVIDER_IMAGE_LIMIT_LARGE_WINDOW_MIN = 1_000_000
 #: add several), so flushing exactly AT the limit would still 400.
 PROVIDER_IMAGE_LIMIT_MARGIN = 10
 
-#: Stale bytes as a share of the wire-byte compaction trigger. At 25% the
-#: flush lands well before the 16 MB trigger summarizes the session (which
-#: is what happened at ~58 frames in the review's probe), so a frame-heavy
-#: run sheds its dead weight by flushing instead of by a summary pass.
-STALE_FLUSH_WIRE_TRIGGER_SHARE = 0.25
+#: Stale bytes as a share of the wire-byte compaction trigger. At 65%
+#: (10.4 MB of the default 16 MB wire trigger) the flush still lands with
+#: 5.6 MB of headroom before wire-byte compaction summarizes the session,
+#: while preventing premature every-few-screenshots prefix cache wipes when
+#: large transparent or non-JPEG frames are carried (at the previous 25% /
+#: 4 MB share, four ~1 MB screenshots triggered a full-prefix invalidation
+#: before :data:`STALE_FLUSH_MAX_FRAMES` was even reached).
+STALE_FLUSH_WIRE_TRIGGER_SHARE = 0.65
 
 #: Stale TEXT bytes (superseded reads) that force a flush. Text has no image
 #: limit and rarely approaches the wire trigger, so without its own ceiling a

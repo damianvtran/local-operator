@@ -2583,6 +2583,7 @@ def test_stale_flush_due_gemini_4_ceilings_and_hard_caps() -> None:
         GEMINI_4_STALE_FLUSH_MAX_FRAMES,
         GEMINI_4_STALE_FLUSH_MAX_TEXT_BYTES,
         STALE_FLUSH_MAX_REQUEST_IMAGES,
+        STALE_FLUSH_WIRE_TRIGGER_SHARE,
         stale_flush_due,
     )
     from local_operator.harness.types import ImageContent
@@ -2682,16 +2683,26 @@ def test_stale_flush_due_gemini_4_ceilings_and_hard_caps() -> None:
         is True
     )
 
-    # (c) wire_bytes_trigger share (0.25) still triggers below 512 KB text ceiling.
+    # (c) wire_bytes_trigger share still triggers below the 512 KB text ceiling.
     assert (
         stale_flush_due(
             mid_text,
             context_window=1_000_000,
-            wire_bytes_trigger=400_000,  # 25% = 100 KB < 150 KB
+            wire_bytes_trigger=int(150_000 / STALE_FLUSH_WIRE_TRIGGER_SHARE) - 10_000,
             max_frames=GEMINI_4_STALE_FLUSH_MAX_FRAMES,
             max_text_bytes=GEMINI_4_STALE_FLUSH_MAX_TEXT_BYTES,
         )
         is True
+    )
+    assert (
+        stale_flush_due(
+            mid_text,
+            context_window=1_000_000,
+            wire_bytes_trigger=int(150_000 / STALE_FLUSH_WIRE_TRIGGER_SHARE) + 10_000,
+            max_frames=GEMINI_4_STALE_FLUSH_MAX_FRAMES,
+            max_text_bytes=GEMINI_4_STALE_FLUSH_MAX_TEXT_BYTES,
+        )
+        is False
     )
 
 

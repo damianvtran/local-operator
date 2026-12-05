@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 from typing import Any
 
 import pytest
@@ -547,8 +548,20 @@ async def test_mcp_screen_captures_batch_flush_without_premature_snapcompact_and
     assert all(req.purpose == "turn" for req in stream.requests)
     assert not any(entry.type == "compaction" for entry in session._transcript.entries())
 
-    # Batch flushes bounded resident frames well below 16 + 2 = 18.
-    assert max(stream.frames_sent) < 10
+    # Batch flushes bounded resident frames well below 16 + 2 = 18, governed by
+    # whichever of STALE_FLUSH_MAX_FRAMES or STALE_FLUSH_WIRE_TRIGGER_SHARE hits first.
+    from local_operator.compaction.pruning import (
+        SESSION_KEEP_RECENT_FRAMES,
+        STALE_FLUSH_MAX_FRAMES,
+        STALE_FLUSH_WIRE_TRIGGER_SHARE,
+    )
+
+    wire_stale_cap = math.ceil(STALE_FLUSH_WIRE_TRIGGER_SHARE * 16_000_000 / len(screen_payload))
+    max_expected_frames = (
+        min(STALE_FLUSH_MAX_FRAMES, wire_stale_cap) - 1 + SESSION_KEEP_RECENT_FRAMES + 2
+    )
+    assert max(stream.frames_sent) <= max_expected_frames
+    assert max(stream.frames_sent) < total_steps + 2
     broken = _divergences(stream.sent)
     assert len(broken) >= 1, "expected at least one batch flush across 16 large frames"
     assert len(broken) < total_steps // 2, f"expected batch flushes, not per-turn breaks: {broken}"
