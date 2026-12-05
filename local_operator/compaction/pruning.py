@@ -244,10 +244,11 @@ STALE_FLUSH_WIRE_TRIGGER_SHARE = 0.65
 #: the ceiling also caps the dead weight at ~16% of a 200k window.
 STALE_FLUSH_MAX_TEXT_BYTES = 128_000
 
-#: Gemini 4+ stale-frame batch-flush ceiling (3x Anthropic's 8 frames).
-#: Hard caps (:data:`STALE_FLUSH_MAX_REQUEST_IMAGES`,
-#: :func:`provider_image_limit`, and :data:`STALE_FLUSH_WIRE_TRIGGER_SHARE`)
-#: stay unchanged.
+#: Gemini 4+ stale-frame batch-flush ceiling (currently equal to
+#: :data:`STALE_FLUSH_MAX_FRAMES`, kept separate so Gemini 4+ retains its own
+#: independent knob if the default ceiling changes). Hard caps
+#: (:data:`STALE_FLUSH_MAX_REQUEST_IMAGES`, :func:`provider_image_limit`, and
+#: :data:`STALE_FLUSH_WIRE_TRIGGER_SHARE`) stay unchanged.
 GEMINI_4_STALE_FLUSH_MAX_FRAMES = 24
 
 #: Gemini 4+ stale text-byte batch-flush ceiling (~128k tokens ≈ 12.2% of a 1M
