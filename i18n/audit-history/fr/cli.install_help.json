@@ -1,0 +1,36 @@
+{
+  "schema": 1,
+  "locale": "fr",
+  "namespace": "cli.install_help",
+  "history_sha256": "d152db8a5798eec23edeff9d0124162269add573ab3ef1ec96244f032395f57c",
+  "entries": [
+    {
+      "locale": "fr",
+      "namespace": "cli.install_help",
+      "source_sha256": "1a15fad60551b0db6c86a4771292b97a87d0552e367794c8640c48d1207a1003",
+      "context_sha256": "8967c4315e08afd527e7c58a68acaed1b33a0a6b9716ee274ea9bcb74f703979",
+      "target_sha256": "6792022965c0ed1bd3e5939af5eb97cccf16f867a4123e36f9bc700eb7bddf8c",
+      "translator": {
+        "agent": "coder (lopdev, session f9dadb87a728)",
+        "session": "f9dadb87a728",
+        "model": "google-vertex/gemini-4-neon",
+        "date": "2026-12-04"
+      },
+      "auditor": {
+        "agent": "reviewer acting as independent i18n auditor (lopdev, session 932c0fdf7d44; wrote no locale values)",
+        "session": "932c0fdf7d44",
+        "model": "google-vertex/gemini-4-neon",
+        "fallback": "none observed in this session",
+        "date": "2026-12-04",
+        "result": "passed",
+        "findings": 1,
+        "unresolved_blocker_major": 0,
+        "minor": 0,
+        "nit": 1
+      },
+      "status": "passed",
+      "keys_audited": 11,
+      "note": "Independent i18n audit of cli.install_help (11/11 keys; 6 new: check, repair, rollback, force, generation, no_services) in worktree fix-otel-dep-rescue @ ecb6a96d9e35, 2026-12-04. Semantic, glossary, style-guide (i18n/style-guides/fr.md), and cross-catalogue review: infinitive CLI help register matches existing 5 keys; literal tokens `/health`, `current`, `lop serve` preserved verbatim; U+2019 apostrophes and U+202F before ':' in generation (`par défaut\\u202f:`) verified; `retour arrière`, `daemons`, `services supervisés`, `actualiser`, `saine` align with glossary and shipped cli.* catalogues; NFC, zero stray Cc/Cf. Non-blocking nit: `vérifiée saine` (rollback, generation) is slightly terse vs `vérifiée comme saine`, unambiguous and accepted unchanged. Translator (session f9dadb87a728) and independent auditor (session 932c0fdf7d44) share model google-vertex/gemini-4-neon (disclosed); auditor wrote no locale bytes. No native-speaker review claimed."
+    }
+  ]
+}

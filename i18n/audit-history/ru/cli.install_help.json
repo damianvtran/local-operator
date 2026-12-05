@@ -1,0 +1,36 @@
+{
+  "schema": 1,
+  "locale": "ru",
+  "namespace": "cli.install_help",
+  "history_sha256": "dc8232badea0d477c9b890014a730ffbd10e0655a6316c94b92454e365061449",
+  "entries": [
+    {
+      "locale": "ru",
+      "namespace": "cli.install_help",
+      "source_sha256": "1a15fad60551b0db6c86a4771292b97a87d0552e367794c8640c48d1207a1003",
+      "context_sha256": "8967c4315e08afd527e7c58a68acaed1b33a0a6b9716ee274ea9bcb74f703979",
+      "target_sha256": "96c8744a21b39cd3c6624f871d91b6bfdbac614b5049c9621225c5f998730f1a",
+      "translator": {
+        "agent": "coder (lopdev, session f9dadb87a728)",
+        "session": "f9dadb87a728",
+        "model": "google-vertex/gemini-4-neon",
+        "date": "2026-12-04"
+      },
+      "auditor": {
+        "agent": "reviewer acting as independent i18n auditor (lopdev, session 932c0fdf7d44; wrote no locale values)",
+        "session": "932c0fdf7d44",
+        "model": "google-vertex/gemini-4-neon",
+        "fallback": "none observed in this session",
+        "date": "2026-12-04",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "minor": 0,
+        "nit": 0
+      },
+      "status": "passed",
+      "keys_audited": 11,
+      "note": "Independent i18n audit of cli.install_help (11/11 keys; 6 new: check, repair, rollback, force, generation, no_services) in worktree fix-otel-dep-rescue @ ecb6a96d9e35, 2026-12-04. Semantic, glossary, style-guide (i18n/style-guides/ru.md), and cross-catalogue review: infinitive CLI register matches existing 5 keys; literal tokens `/health`, `current`, `lop serve` preserved verbatim; `поколение`, `откат`, `исправное`, `демоны`, `службы под управлением`, `обновлять`, `по умолчанию:` align with glossary and shipped cli.* catalogues; no space before ':'; NFC, zero stray Cc/Cf. 0 findings. Translator (session f9dadb87a728) and independent auditor (session 932c0fdf7d44) share model google-vertex/gemini-4-neon (disclosed); auditor wrote no locale bytes. No native-speaker review claimed."
+    }
+  ]
+}

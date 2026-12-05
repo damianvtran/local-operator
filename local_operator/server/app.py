@@ -6,7 +6,9 @@ through HTTP requests instead of CLI.
 """
 
 import asyncio
+import inspect
 import logging
+import os
 import secrets
 import threading
 import time
@@ -1174,6 +1176,41 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.serve_heartbeat = None
 
 
+def _default_fastapi_telemetry_kwargs(
+    fastapi_cls: type[FastAPI] = FastAPI,
+) -> dict[str, Any]:
+    """Disable FastAPI's native OpenTelemetry auto-instrumentation by default.
+
+    FastAPI >= 0.153 enables native OpenTelemetry middleware unless disabled;
+    when paired with ``opentelemetry-api 1.46.0`` (which moved
+    ``ProxyLoggerProvider`` and made ``opentelemetry._logs.get_logger()``
+    keyword-only after ``name``), unconfigured apps crash with HTTP 500
+    ``TypeError`` on every route including ``/health``.
+
+    Checking the ``__init__`` signature keeps full compatibility with older
+    FastAPI releases (e.g. 0.143) that predate the ``telemetry`` parameter.
+    Operators who explicitly want FastAPI's OpenTelemetry auto-configuration
+    can opt in by setting ``FASTAPI_OTEL_AUTO_CONFIGURE=true`` (or ``1`` /
+    ``yes``).
+    """
+    if "telemetry" not in inspect.signature(fastapi_cls.__init__).parameters:
+        return {}
+    if os.environ.get("FASTAPI_OTEL_AUTO_CONFIGURE", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    ):
+        return {}
+    return {
+        "telemetry": {
+            "tracing": False,
+            "metrics": False,
+            "logs": False,
+            "auto_configure": False,
+        }
+    }
+
+
 app = FastAPI(
     title="Local Operator API",
     description="REST API interface for Local Operator agent",
@@ -1194,6 +1231,7 @@ app = FastAPI(
         {"name": "Transcription", "description": "Audio transcription endpoints"},  # Added
         {"name": "Static", "description": "Static file hosting endpoints"},
     ],
+    **_default_fastapi_telemetry_kwargs(),
 )
 
 

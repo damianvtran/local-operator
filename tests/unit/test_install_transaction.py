@@ -38,6 +38,7 @@ def isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         return artifact
 
     monkeypatch.setattr(update, "_download_candidate_artifact", download)
+    monkeypatch.setattr(update, "_verify_candidate_runtime", lambda _generation: None)
     return tmp_path
 
 

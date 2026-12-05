@@ -77,7 +77,11 @@ if ($Uv) {
 # -- 2. the CLI ----------------------------------------------------------------
 Write-Step 2 ("Installing Local Operator (uv brings Python {0}+)" -f $PythonVersion) '20 s'
 & $Uv tool install --upgrade --quiet --python $PythonVersion $Package
-if ($LASTEXITCODE -ne 0) { Stop-Install "uv could not install $Package" }
+if ($LASTEXITCODE -ne 0) {
+    Write-Host 'Initial install failed; retrying with fresh dependency resolution (--reinstall --refresh --no-cache)...' -ForegroundColor Yellow
+    & $Uv tool install --upgrade --reinstall --refresh --no-cache --quiet --python $PythonVersion $Package
+    if ($LASTEXITCODE -ne 0) { Stop-Install "uv could not install $Package" }
+}
 
 # -- 3. check ------------------------------------------------------------------
 Write-Step 3 'Checking it works' '5 s'
@@ -86,6 +90,31 @@ $Lop = Join-Path $BinDir 'lop.exe'
 if (-not (Test-Path $Lop)) { Stop-Install "the install finished but $Lop is missing" }
 $Version = (& $Lop --version | Select-Object -Last 1)
 if ($LASTEXITCODE -ne 0) { Stop-Install 'lop is installed but did not start' }
+
+$PrevErrorAction = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
+& $Lop install check --help *> $null
+$HasInstallCheck = ($LASTEXITCODE -eq 0)
+if ($HasInstallCheck) {
+    $CheckOut = (& $Lop install check 2>&1)
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host 'Health check failed; retrying with fresh dependency resolution (--reinstall --refresh --no-cache)...' -ForegroundColor Yellow
+        & $Uv tool install --upgrade --reinstall --refresh --no-cache --quiet --python $PythonVersion $Package
+        if ($LASTEXITCODE -ne 0) {
+            $ErrorActionPreference = $PrevErrorAction
+            Stop-Install "uv rescue reinstall failed for $Package"
+        }
+        $CheckOut = (& $Lop install check 2>&1)
+        if ($LASTEXITCODE -ne 0) {
+            $ErrorActionPreference = $PrevErrorAction
+            $LastLine = ($CheckOut | Select-Object -Last 1)
+            Stop-Install "install health check failed: $LastLine"
+        }
+        $RescuedVersion = (& $Lop --version | Select-Object -Last 1)
+        if ($LASTEXITCODE -eq 0 -and $RescuedVersion) { $Version = $RescuedVersion }
+    }
+}
+$ErrorActionPreference = $PrevErrorAction
 
 Write-Host ''
 Write-Host ("Local Operator {0} installed in {1}" -f $Version, (Get-Elapsed)) -ForegroundColor Green

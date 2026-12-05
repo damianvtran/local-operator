@@ -1,0 +1,794 @@
+"""Tests for FastAPI telemetry opt-out, install health verification, rescue retries, and CLI verbs.
+
+Exercises both pure-Python metadata inspection and REAL subprocess probes
+(against the worktree's own ``.venv`` and against broken isolated venvs) so
+the pre-promotion gate, bounded rescue retries, and ``lop install
+{check,repair,rollback}`` paths are verified end-to-end without touching live
+user state.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import sys
+import venv
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from local_operator import cli, install_health, install_transaction
+from local_operator import update as update_mod
+from local_operator.install_health import (
+    InstallHealthReport,
+    inspect_site_packages_dependencies,
+    looks_like_dependency_failure,
+    verify_install_root,
+)
+from local_operator.server import app as server_app_mod
+from local_operator.update import InstallKind, UpdateError
+
+
+def _write_dist_info(
+    site_packages: Path,
+    name: str,
+    version: str,
+    requires: tuple[str, ...] = (),
+) -> Path:
+    dist_name = name.replace("-", "_")
+    dist = site_packages / f"{dist_name}-{version}.dist-info"
+    dist.mkdir(parents=True, exist_ok=True)
+    lines = [
+        "Metadata-Version: 2.1",
+        f"Name: {name}",
+        f"Version: {version}",
+    ]
+    for req in requires:
+        lines.append(f"Requires-Dist: {req}")
+    (dist / "METADATA").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return dist
+
+
+def _make_generation(
+    name: str,
+    version: str = "0.117.14",
+    *,
+    unfinished: bool = False,
+) -> Path:
+    generation = update_mod.generations_dir() / name
+    venv_root = update_mod._generation_install_root(generation)
+    site_packages = (
+        venv_root
+        / "lib"
+        / f"python{sys.version_info.major}.{sys.version_info.minor}"
+        / "site-packages"
+    )
+    _write_dist_info(site_packages, "local-operator", version)
+    bin_dir = generation / update_mod._interpreter_dir()
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    for script in ("lop", "local-operator"):
+        path = bin_dir / script
+        path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        path.chmod(0o755)
+    interp = update_mod._venv_interpreter(venv_root)
+    interp.parent.mkdir(parents=True, exist_ok=True)
+    interp.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    interp.chmod(0o755)
+    (venv_root / ".lop-source").write_text(f"pypi {version}\n", encoding="utf-8")
+    if unfinished:
+        (generation / install_transaction.ATTEMPT_NAME).write_text(
+            json.dumps({"pid": os.getpid(), "nonce": "in-flight"}),
+            encoding="utf-8",
+        )
+    return generation
+
+
+def _healthy_report(root: Path, version: str = "0.117.14") -> InstallHealthReport:
+    return InstallHealthReport(
+        ok=True,
+        install_root=root,
+        python=root / "bin" / "python3",
+        version=version,
+        dependency_issues=(),
+        runtime_error="",
+        checks=(
+            "dependencies: ok",
+            f"import local_operator: ok ({version})",
+            "server /health: ok (HTTP 200)",
+        ),
+    )
+
+
+def _unhealthy_report(
+    root: Path,
+    *,
+    deps: tuple[str, ...] = (
+        "local-operator 0.117.14 requires opentelemetry-api>=1.28.0,!=1.46.0, "
+        "but 1.46.0 is installed",
+    ),
+    runtime_error: str = "GET /health returned HTTP 500: TypeError",
+    version: str = "0.117.14",
+) -> InstallHealthReport:
+    return InstallHealthReport(
+        ok=False,
+        install_root=root,
+        python=root / "bin" / "python3",
+        version=version,
+        dependency_issues=deps,
+        runtime_error=runtime_error,
+        checks=(
+            f"dependencies: {len(deps)} issue(s)" if deps else "dependencies: ok",
+            "server /health: failed (HTTP 500)",
+        ),
+    )
+
+
+@pytest.fixture
+def isolated_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / ".local-operator"))
+    monkeypatch.delenv("LOP_INSTALL_ROOT", raising=False)
+    monkeypatch.setattr(update_mod, "_fresh_publication", lambda _target, _mode: None)
+    monkeypatch.setattr(update_mod, "_verify_signed_candidate", lambda _gen, _mode: None)
+    return tmp_path
+
+
+class TestFastApiTelemetryGuard:
+    def test_disables_telemetry_by_default_when_supported(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("FASTAPI_OTEL_AUTO_CONFIGURE", raising=False)
+        kwargs = server_app_mod._default_fastapi_telemetry_kwargs()
+        assert kwargs == {
+            "telemetry": {
+                "tracing": False,
+                "metrics": False,
+                "logs": False,
+                "auto_configure": False,
+            }
+        }
+
+    @pytest.mark.parametrize("raw", ["1", "true", "TRUE", "yes", " Yes "])
+    def test_respects_opt_in_env_var(self, monkeypatch: pytest.MonkeyPatch, raw: str) -> None:
+        monkeypatch.setenv("FASTAPI_OTEL_AUTO_CONFIGURE", raw)
+        assert server_app_mod._default_fastapi_telemetry_kwargs() == {}
+
+    def test_omits_kwarg_for_older_fastapi_without_telemetry_param(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("FASTAPI_OTEL_AUTO_CONFIGURE", raising=False)
+
+        class LegacyFastAPI:
+            def __init__(self, *, title: str = "") -> None:
+                self.title = title
+
+        assert (
+            server_app_mod._default_fastapi_telemetry_kwargs(
+                fastapi_cls=LegacyFastAPI  # type: ignore[arg-type]
+            )
+            == {}
+        )
+
+    def test_real_server_app_health_returns_200(self) -> None:
+        async def probe() -> tuple[int | None, str]:
+            status: int | None = None
+            chunks: list[bytes] = []
+
+            async def receive() -> dict[str, object]:
+                return {"type": "http.request", "body": b"", "more_body": False}
+
+            async def send(msg: Any) -> None:
+                nonlocal status
+                if msg["type"] == "http.response.start":
+                    raw = msg.get("status")
+                    if isinstance(raw, int):
+                        status = raw
+                elif msg["type"] == "http.response.body":
+                    chunk = msg.get("body")
+                    if isinstance(chunk, (bytes, bytearray)):
+                        chunks.append(bytes(chunk))
+
+            scope = {
+                "type": "http",
+                "asgi": {"version": "3.0"},
+                "http_version": "1.1",
+                "method": "GET",
+                "scheme": "http",
+                "path": "/health",
+                "raw_path": b"/health",
+                "query_string": b"",
+                "headers": [(b"host", b"127.0.0.1")],
+                "client": ("127.0.0.1", 0),
+                "server": ("127.0.0.1", 80),
+            }
+            await server_app_mod.app(scope, receive, send)
+            return status, b"".join(chunks).decode("utf-8", "replace")
+
+        status, body = asyncio.run(probe())
+        assert status == 200, body
+        payload = json.loads(body)
+        assert payload["status"] == 200
+
+
+class TestDependencyMetadataInspection:
+    def test_healthy_tree_reports_no_issues(self, tmp_path: Path) -> None:
+        site = tmp_path / "site-packages"
+        _write_dist_info(
+            site,
+            "local-operator",
+            "0.117.14",
+            requires=(
+                "opentelemetry-api>=1.28.0,!=1.46.0",
+                "pytest>=8.0; extra == 'dev'",
+            ),
+        )
+        _write_dist_info(site, "opentelemetry-api", "1.46.1")
+        assert inspect_site_packages_dependencies(site) == ()
+
+    def test_detects_missing_and_conflicting_distributions(self, tmp_path: Path) -> None:
+        site = tmp_path / "site-packages"
+        _write_dist_info(
+            site,
+            "local-operator",
+            "0.117.14",
+            requires=(
+                "opentelemetry-api>=1.28.0,!=1.46.0",
+                "missing-pkg>=2.0",
+                "only-for-extra>=1.0; extra == 'test'",
+                "unparseable ;;; !!!",
+            ),
+        )
+        _write_dist_info(site, "opentelemetry-api", "1.46.0")
+        issues = inspect_site_packages_dependencies(site)
+        assert any(
+            "opentelemetry-api" in i
+            and ">=1.28.0" in i
+            and "!=1.46.0" in i
+            and "but 1.46.0 is installed" in i
+            for i in issues
+        ), issues
+        assert any("missing-pkg>=2.0" in i and "not installed" in i for i in issues)
+        assert not any("only-for-extra" in i for i in issues)
+
+    def test_looks_like_dependency_failure(self) -> None:
+        assert looks_like_dependency_failure("error: ResolutionImpossible: unsatisfiable")
+        assert looks_like_dependency_failure(
+            "TypeError: get_logger() takes 1 positional argument but 2 were given"
+        )
+        assert looks_like_dependency_failure("ImportError: cannot import name ProxyLoggerProvider")
+        assert looks_like_dependency_failure("GET /health returned HTTP 500")
+        assert not looks_like_dependency_failure("everything installed cleanly")
+        assert not looks_like_dependency_failure("")
+
+
+class TestVerifyInstallRootSubprocess:
+    def test_passes_against_worktree_venv(self) -> None:
+        report = verify_install_root(Path(sys.prefix))
+        assert report.ok, report.detail_lines()
+        assert report.version != ""
+        assert report.dependency_issues == ()
+        assert report.runtime_error == ""
+        assert any("server /health: ok (HTTP 200)" in item for item in report.checks)
+
+    def test_detects_broken_isolated_venv_with_dep_conflict_and_http_500(
+        self, tmp_path: Path
+    ) -> None:
+        broken_venv = tmp_path / "broken-venv"
+        venv.EnvBuilder(symlinks=True, with_pip=False).create(broken_venv)
+        # Locate the venv's site-packages directory.
+        site_candidates = list(broken_venv.glob("lib/python*/site-packages"))
+        if not site_candidates:
+            site_candidates = [broken_venv / "Lib" / "site-packages"]
+        site = site_candidates[0]
+        site.mkdir(parents=True, exist_ok=True)
+        # Copy packaging into the isolated venv via .pth so metadata checks run.
+        import packaging
+
+        packaging_parent = str(Path(packaging.__file__).resolve().parent.parent)
+        (site / "test_packaging.pth").write_text(f"{packaging_parent}\n", encoding="utf-8")
+        # Plant a conflicting dependency pair AND a stub local_operator whose /health returns 500.
+        _write_dist_info(
+            site,
+            "local-operator",
+            "0.117.14",
+            requires=("opentelemetry-api>=1.28.0,!=1.46.0",),
+        )
+        _write_dist_info(site, "opentelemetry-api", "1.46.0")
+        pkg = site / "local_operator" / "server"
+        pkg.mkdir(parents=True)
+        (site / "local_operator" / "__init__.py").write_text("", encoding="utf-8")
+        (pkg / "__init__.py").write_text("", encoding="utf-8")
+        (pkg / "app.py").write_text(
+            "async def app(scope, receive, send):\n"
+            "    await send({'type': 'http.response.start', 'status': 500, 'headers': []})\n"
+            "    await send({'type': 'http.response.body', 'body': b'TypeError: get_logger'})\n",
+            encoding="utf-8",
+        )
+
+        report = verify_install_root(broken_venv, timeout_s=20.0)
+        assert not report.ok
+        assert any("opentelemetry-api" in i and "1.46.0" in i for i in report.dependency_issues)
+        assert "HTTP 500" in report.runtime_error
+
+    def test_reports_missing_interpreter(self, tmp_path: Path) -> None:
+        empty = tmp_path / "empty-root"
+        empty.mkdir()
+        report = verify_install_root(empty)
+        assert not report.ok
+        assert report.python is None
+        assert "no Python interpreter" in report.runtime_error
+
+
+class TestGenerationPrePromotionAndRescueRetry:
+    def test_unpatched_verify_blocks_promotion_of_broken_generation(
+        self, isolated_home: Path
+    ) -> None:
+        # First plant a valid existing current generation so we prove it stays untouched.
+        good = _make_generation("20261204T000001Z-good", "0.117.13")
+        update_mod.flip_pointer(good)
+
+        def build_broken_tree(argv: list[str], env: dict[str, str]) -> int:
+            venv_root = Path(env["UV_TOOL_DIR"]) / "local-operator"
+            site = (
+                venv_root
+                / "lib"
+                / f"python{sys.version_info.major}.{sys.version_info.minor}"
+                / "site-packages"
+            )
+            _write_dist_info(site, "local-operator", "0.117.14")
+            return 0
+
+        # _verify_candidate_runtime is UNPATCHED here: build_broken_tree writes
+        # no Python interpreter, so real verification MUST block promotion.
+        with pytest.raises(UpdateError) as exc_info:
+            update_mod.install_into_generation(runner=build_broken_tree, version="0.117.14")
+
+        msg = str(exc_info.value)
+        assert "candidate runtime verification failed" in msg
+        assert "lop install repair" in msg
+        assert update_mod.current_generation() == good.resolve()
+        assert [p.name for p in update_mod.generations_dir().iterdir()] == [good.name]
+
+    def test_retries_once_with_rescue_flags_after_exit_failure(
+        self, isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(update_mod, "_verify_candidate_runtime", lambda _g: None)
+        calls: list[list[str]] = []
+        attempt_files_seen: list[bool] = []
+
+        def flaky_runner(argv: list[str], env: dict[str, str]) -> int:
+            calls.append(list(argv))
+            gen = Path(env["UV_TOOL_DIR"]).parent
+            attempt_files_seen.append((gen / install_transaction.ATTEMPT_NAME).exists())
+            if len(calls) == 1:
+                # Plant partial debris inside tools/ to confirm attempt 2 wipes it cleanly.
+                debris = Path(env["UV_TOOL_DIR"]) / "stale-file"
+                debris.parent.mkdir(parents=True, exist_ok=True)
+                debris.write_text("stale", encoding="utf-8")
+                return 1
+            assert not (Path(env["UV_TOOL_DIR"]) / "stale-file").exists()
+            venv_root = Path(env["UV_TOOL_DIR"]) / "local-operator"
+            site = (
+                venv_root
+                / "lib"
+                / f"python{sys.version_info.major}.{sys.version_info.minor}"
+                / "site-packages"
+            )
+            _write_dist_info(site, "local-operator", "0.117.14")
+            return 0
+
+        promoted = update_mod.install_into_generation(runner=flaky_runner, version="0.117.14")
+        assert len(calls) == 2
+        assert "--reinstall" not in calls[0]
+        assert "--reinstall" in calls[1]
+        assert "--refresh" in calls[1]
+        assert "--no-cache" in calls[1]
+        assert attempt_files_seen == [True, True]
+        assert update_mod.current_generation() == promoted.resolve()
+
+    def test_retries_once_when_runtime_verification_fails_on_attempt_1(
+        self, isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls: list[list[str]] = []
+        verify_attempts = 0
+
+        def fake_verify(_gen: Path) -> None:
+            nonlocal verify_attempts
+            verify_attempts += 1
+            if verify_attempts == 1:
+                raise UpdateError("candidate runtime verification failed (HTTP 500)")
+
+        monkeypatch.setattr(update_mod, "_verify_candidate_runtime", fake_verify)
+
+        def runner(argv: list[str], env: dict[str, str]) -> int:
+            calls.append(list(argv))
+            venv_root = Path(env["UV_TOOL_DIR"]) / "local-operator"
+            site = (
+                venv_root
+                / "lib"
+                / f"python{sys.version_info.major}.{sys.version_info.minor}"
+                / "site-packages"
+            )
+            _write_dist_info(site, "local-operator", "0.117.14")
+            return 0
+
+        promoted = update_mod.install_into_generation(runner=runner, version="0.117.14")
+        assert len(calls) == 2
+        assert verify_attempts == 2
+        assert "--reinstall" in calls[1] and "--no-cache" in calls[1]
+        assert update_mod.current_generation() == promoted.resolve()
+
+    def test_both_attempts_failing_discards_candidate_and_preserves_current(
+        self, isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        good = _make_generation("20261204T000001Z-good", "0.117.13")
+        update_mod.flip_pointer(good)
+        calls: list[list[str]] = []
+
+        def always_fail(argv: list[str], _env: dict[str, str]) -> int:
+            calls.append(list(argv))
+            return 2
+
+        with pytest.raises(UpdateError) as exc_info:
+            update_mod.install_into_generation(runner=always_fail, version="0.117.14")
+        assert len(calls) == 2
+        assert "exited 2" in str(exc_info.value)
+        assert "lop install repair" in str(exc_info.value)
+        assert update_mod.current_generation() == good.resolve()
+        assert [p.name for p in update_mod.generations_dir().iterdir()] == [good.name]
+
+
+class TestRescueInvocationsAndInPlaceUpgrade:
+    def test_rescue_installer_invocation_shapes(self) -> None:
+        uv_argv, uv_img = update_mod.rescue_installer_invocation(
+            InstallKind.UV_TOOL, version="0.117.14"
+        )
+        assert uv_img is None
+        assert uv_argv == [
+            "uv",
+            "tool",
+            "install",
+            "--force",
+            "--reinstall",
+            "--refresh",
+            "--no-cache",
+            "local-operator==0.117.14",
+        ]
+
+        pip_eager, _ = update_mod.rescue_installer_invocation(InstallKind.PIP)
+        assert "--upgrade-strategy" in pip_eager and "eager" in pip_eager
+        assert "--no-cache-dir" in pip_eager
+        assert "--force-reinstall" not in pip_eager
+
+        pip_force, _ = update_mod.rescue_installer_invocation(InstallKind.PIP, force_reinstall=True)
+        assert "--force-reinstall" in pip_force and "--no-cache-dir" in pip_force
+
+        pipx_argv, pipx_img = update_mod.rescue_installer_invocation(InstallKind.PIPX)
+        assert pipx_argv == ["pipx", "reinstall", "local-operator"]
+        assert pipx_img is None
+
+        with pytest.raises(UpdateError):
+            update_mod.rescue_installer_invocation(InstallKind.EDITABLE)
+
+    def test_pip_in_place_upgrade_falls_back_to_eager_then_force_reinstall(
+        self, isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        seen: list[list[str]] = []
+
+        def fake_installer(argv: list[str], *, executable: str | None = None) -> int:
+            seen.append(list(argv))
+            return 0
+
+        verifies = 0
+
+        def fake_verify(root: Path) -> InstallHealthReport:
+            nonlocal verifies
+            verifies += 1
+            if verifies < 3:
+                return _unhealthy_report(root)
+            return _healthy_report(root, version="0.117.14")
+
+        monkeypatch.setattr(update_mod, "_run_installer", fake_installer)
+        monkeypatch.setattr(update_mod, "_verify_in_place_install", fake_verify)
+
+        out = update_mod.perform_upgrade(
+            target="0.117.14",
+            kind=InstallKind.PIP,
+            prefix=isolated_home / "venv",
+            executable=sys.executable,
+        )
+        assert out == "0.117.14"
+        assert len(seen) == 3
+        assert "-U" in seen[0]
+        assert "--upgrade-strategy" in seen[1] and "eager" in seen[1]
+        assert "--force-reinstall" in seen[2] and "--no-cache-dir" in seen[2]
+
+    def test_pip_in_place_upgrade_raises_loudly_when_all_rescues_stay_unhealthy(
+        self, isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(update_mod, "_run_installer", lambda argv, executable=None: 0)
+        monkeypatch.setattr(
+            update_mod,
+            "_verify_in_place_install",
+            lambda root: _unhealthy_report(root),
+        )
+        with pytest.raises(UpdateError) as exc_info:
+            update_mod.perform_upgrade(
+                target="0.117.14",
+                kind=InstallKind.PIP,
+                prefix=isolated_home / "venv",
+                executable=sys.executable,
+            )
+        assert "opentelemetry-api" in str(exc_info.value)
+        assert "lop install repair" in str(exc_info.value)
+
+
+class TestInstallCheckRepairRollbackCommands:
+    def test_install_check_healthy_and_unhealthy(
+        self,
+        isolated_home: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        gen = _make_generation("20261204T000001Z-good", "0.117.14")
+        update_mod.flip_pointer(gen)
+        root = update_mod._generation_install_root(gen)
+
+        monkeypatch.setattr(install_health, "verify_install_root", lambda _r: _healthy_report(root))
+        assert update_mod.install_check_command() == 0
+        out = capsys.readouterr().out
+        assert "healthy" in out
+        assert "0.117.14" in out
+        assert "ok (HTTP 200)" in out
+
+        monkeypatch.setattr(
+            install_health, "verify_install_root", lambda _r: _unhealthy_report(root)
+        )
+        assert update_mod.install_check_command() == 1
+        out = capsys.readouterr().out
+        assert "unhealthy" in out
+        assert "opentelemetry-api" in out
+        assert "lop install repair" in out and "lop install rollback" in out
+
+    def test_install_repair_noop_when_healthy_unless_forced(
+        self,
+        isolated_home: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        gen = _make_generation("20261204T000001Z-good", "0.117.14")
+        update_mod.flip_pointer(gen)
+        root = update_mod._generation_install_root(gen)
+
+        monkeypatch.setattr(update_mod, "install_kind", lambda: InstallKind.UV_TOOL)
+        monkeypatch.setattr(update_mod, "generation_layout_supported", lambda: True)
+        monkeypatch.setattr(install_health, "verify_install_root", lambda _r: _healthy_report(root))
+
+        called: list[dict[str, Any]] = []
+        monkeypatch.setattr(
+            update_mod,
+            "install_into_generation",
+            lambda *a, **kw: called.append(kw) or gen,
+        )
+
+        assert update_mod.install_repair_command(force=False, services=False) == 0
+        assert called == []
+        assert "healthy" in capsys.readouterr().out
+
+        monkeypatch.setattr(update_mod, "_fetch_pypi_version", lambda: "0.117.14")
+        assert update_mod.install_repair_command(force=True, services=False) == 0
+        assert len(called) == 1 and called[0]["fresh"] is True
+
+    def test_install_repair_rebuilds_fresh_generation_when_broken(
+        self,
+        isolated_home: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        broken = _make_generation("20261204T000001Z-bad", "0.117.14")
+        rebuilt = _make_generation("20261204T000002Z-fresh", "0.117.15")
+        update_mod.flip_pointer(broken)
+
+        monkeypatch.setattr(update_mod, "install_kind", lambda: InstallKind.UV_TOOL)
+        monkeypatch.setattr(update_mod, "generation_layout_supported", lambda: True)
+        monkeypatch.setattr(update_mod, "_fetch_pypi_version", lambda: "0.117.15")
+        monkeypatch.setattr(
+            install_health,
+            "verify_install_root",
+            lambda r: _unhealthy_report(r),
+        )
+
+        def fake_install(*args: Any, **kwargs: Any) -> Path:
+            assert kwargs["fresh"] is True
+            assert kwargs["version"] == "0.117.15"
+            update_mod.flip_pointer(rebuilt)
+            return rebuilt
+
+        monkeypatch.setattr(update_mod, "install_into_generation", fake_install)
+
+        assert update_mod.install_repair_command(force=False, services=False) == 0
+        assert update_mod.current_generation() == rebuilt.resolve()
+        out = capsys.readouterr().out
+        assert "repaired" in out and rebuilt.name in out
+
+    def test_install_repair_falls_back_to_healthy_rollback_when_rebuild_fails(
+        self,
+        isolated_home: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        healthy_prev = _make_generation("20261204T000001Z-good", "0.117.13")
+        broken_cur = _make_generation("20261204T000002Z-bad", "0.117.14")
+        update_mod.flip_pointer(broken_cur)
+
+        monkeypatch.setattr(update_mod, "install_kind", lambda: InstallKind.UV_TOOL)
+        monkeypatch.setattr(update_mod, "generation_layout_supported", lambda: True)
+        monkeypatch.setattr(update_mod, "_fetch_pypi_version", lambda: None)
+
+        def fake_verify(root: Path) -> InstallHealthReport:
+            if healthy_prev.name in str(root):
+                return _healthy_report(root, version="0.117.13")
+            return _unhealthy_report(root)
+
+        monkeypatch.setattr(install_health, "verify_install_root", fake_verify)
+        monkeypatch.setattr(
+            update_mod,
+            "install_into_generation",
+            lambda *a, **kw: (_ for _ in ()).throw(UpdateError("offline: PyPI unreachable")),
+        )
+
+        assert update_mod.install_repair_command(force=False, services=False) == 0
+        assert update_mod.current_generation() == healthy_prev.resolve()
+        captured = capsys.readouterr()
+        assert "offline: PyPI unreachable" in captured.err
+        assert "rolled back" in captured.out
+        assert healthy_prev.name in captured.out
+
+    def test_install_repair_refuses_editable_with_dev_guidance(
+        self,
+        isolated_home: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        monkeypatch.setattr(update_mod, "install_kind", lambda: InstallKind.EDITABLE)
+        assert update_mod.install_repair_command(force=True, services=False) == 1
+        err = capsys.readouterr().err
+        assert ".venv" in err and "editable" in err
+
+    def test_install_repair_in_place_pip_uses_eager_then_force_reinstall(
+        self,
+        isolated_home: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        monkeypatch.setattr(update_mod, "install_kind", lambda: InstallKind.PIP)
+        seen: list[list[str]] = []
+
+        def fake_installer(argv: list[str], *, executable: str | None = None) -> int:
+            seen.append(list(argv))
+            return 0
+
+        calls = 0
+
+        def fake_verify(root: Path) -> InstallHealthReport:
+            nonlocal calls
+            calls += 1
+            # 1: initial health check (unhealthy)
+            # 2: after eager upgrade (still unhealthy)
+            # 3: after --force-reinstall (healthy!)
+            if calls < 3:
+                return _unhealthy_report(root)
+            return _healthy_report(root, version="0.117.14")
+
+        monkeypatch.setattr(update_mod, "_run_installer", fake_installer)
+        monkeypatch.setattr(install_health, "verify_install_root", fake_verify)
+        monkeypatch.setattr(update_mod, "_verify_in_place_install", fake_verify)
+
+        assert update_mod.install_repair_command(force=False, services=False) == 0
+        assert len(seen) == 2
+        assert "--upgrade-strategy" in seen[0] and "eager" in seen[0]
+        assert "--force-reinstall" in seen[1]
+        assert "repaired" in capsys.readouterr().out
+
+    def test_install_rollback_auto_selects_newest_healthy_skipping_unfinished_and_broken(
+        self,
+        isolated_home: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        older_good = _make_generation("20261204T000001Z-oldgood", "0.117.11")
+        newer_good = _make_generation("20261204T000002Z-newgood", "0.117.12")
+        broken_prev = _make_generation("20261204T000003Z-broken", "0.117.13")
+        unfinished = _make_generation("20261204T000004Z-wip", "0.117.14", unfinished=True)
+        current_bad = _make_generation("20261204T000005Z-current", "0.117.14")
+        update_mod.flip_pointer(current_bad)
+
+        monkeypatch.setattr(update_mod, "generation_layout_supported", lambda: True)
+
+        def fake_verify(root: Path) -> InstallHealthReport:
+            text = str(root)
+            if newer_good.name in text:
+                return _healthy_report(root, version="0.117.12")
+            if older_good.name in text:
+                return _healthy_report(root, version="0.117.11")
+            return _unhealthy_report(root)
+
+        monkeypatch.setattr(install_health, "verify_install_root", fake_verify)
+
+        assert update_mod.install_rollback_command(generation=None, services=False) == 0
+        assert update_mod.current_generation() == newer_good.resolve()
+        # Rollback never deletes any generation on disk.
+        remaining = {p.name for p in update_mod.generations_dir().iterdir()}
+        assert remaining == {
+            older_good.name,
+            newer_good.name,
+            broken_prev.name,
+            unfinished.name,
+            current_bad.name,
+        }
+        out = capsys.readouterr().out
+        assert current_bad.name in out and newer_good.name in out
+
+    def test_install_rollback_explicit_target_and_path_traversal_rejection(
+        self,
+        isolated_home: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        target = _make_generation("20261204T000001Z-target", "0.117.12")
+        current = _make_generation("20261204T000002Z-current", "0.117.14")
+        update_mod.flip_pointer(current)
+        monkeypatch.setattr(update_mod, "generation_layout_supported", lambda: True)
+        monkeypatch.setattr(
+            install_health,
+            "verify_install_root",
+            lambda root: _healthy_report(root, version="0.117.12"),
+        )
+
+        # Path traversal attacks are refused cleanly before touching current.
+        for bad_name in ("../outside", "a/b", "..", ".", "a\\b"):
+            assert update_mod.install_rollback_command(generation=bad_name, services=False) == 1
+            assert update_mod.current_generation() == current.resolve()
+            capsys.readouterr()
+
+        # Valid explicit generation succeeds.
+        assert update_mod.install_rollback_command(generation=target.name, services=False) == 0
+        assert update_mod.current_generation() == target.resolve()
+        out = capsys.readouterr().out
+        assert target.name in out
+
+    def test_install_rollback_refuses_non_generation_layout(
+        self,
+        isolated_home: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        monkeypatch.setattr(update_mod, "generation_layout_supported", lambda: False)
+        assert update_mod.install_rollback_command(generation=None, services=False) == 1
+        assert "generation layout" in capsys.readouterr().err
+
+    def test_cli_parser_accepts_check_repair_and_rollback(self) -> None:
+        parser = cli.build_cli_parser()
+
+        args_check = parser.parse_args(["install", "check"])
+        assert args_check.subcommand == "install"
+        assert args_check.install_command == "check"
+
+        args_repair = parser.parse_args(["install", "repair", "--force", "--no-services"])
+        assert args_repair.install_command == "repair"
+        assert args_repair.force is True
+        assert args_repair.no_services is True
+
+        args_rb = parser.parse_args(
+            ["install", "rollback", "20261204T000001Z-abc", "--no-services"]
+        )
+        assert args_rb.install_command == "rollback"
+        assert args_rb.generation == "20261204T000001Z-abc"
+        assert args_rb.no_services is True
+
+        args_rb_auto = parser.parse_args(["install", "rollback"])
+        assert args_rb_auto.install_command == "rollback"
+        assert args_rb_auto.generation is None
+        assert args_rb_auto.no_services is False

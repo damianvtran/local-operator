@@ -134,12 +134,20 @@ fi
 # promised for both).
 if PYTHON_BIN="$(find_python)"; then
     step 2 "Installing Local Operator (using ${PYTHON_BIN})" "10 s"
-    "$UV" tool install --upgrade --quiet --python "$PYTHON_BIN" "$PACKAGE" \
-        || fail "uv could not install ${PACKAGE}"
+    INSTALL_PYTHON="$PYTHON_BIN"
+    if ! "$UV" tool install --upgrade --quiet --python "$PYTHON_BIN" "$PACKAGE"; then
+        printf 'Initial install failed; retrying with fresh dependency resolution (--reinstall --refresh --no-cache)...\n' >&2
+        "$UV" tool install --upgrade --reinstall --refresh --no-cache --quiet --python "$PYTHON_BIN" "$PACKAGE" \
+            || fail "uv could not install ${PACKAGE}"
+    fi
 else
     step 2 "Installing Local Operator (uv brings Python ${PYTHON_VERSION}+)" "30 s"
-    "$UV" tool install --upgrade --quiet --python "$PYTHON_VERSION" "$PACKAGE" \
-        || fail "uv could not install ${PACKAGE}"
+    INSTALL_PYTHON="$PYTHON_VERSION"
+    if ! "$UV" tool install --upgrade --quiet --python "$PYTHON_VERSION" "$PACKAGE"; then
+        printf 'Initial install failed; retrying with fresh dependency resolution (--reinstall --refresh --no-cache)...\n' >&2
+        "$UV" tool install --upgrade --reinstall --refresh --no-cache --quiet --python "$PYTHON_VERSION" "$PACKAGE" \
+            || fail "uv could not install ${PACKAGE}"
+    fi
 fi
 
 # -- 3. check ------------------------------------------------------------------
@@ -158,6 +166,24 @@ if ! VERSION_OUT="$("$LOP" --version 2>&1)"; then
 fi
 VERSION="$(printf '%s\n' "$VERSION_OUT" | tail -n 1)"
 [ -n "$VERSION" ] || fail "lop started but printed no version"
+
+# Verify dependency consistency and server /health when this version supports
+# `lop install check`. If broken deps/runtime slipped in from cache, run one
+# bounded full-refresh rescue reinstall and re-check before failing.
+if "$LOP" install check --help >/dev/null 2>&1; then
+    if ! CHECK_OUT="$("$LOP" install check 2>&1)"; then
+        printf 'Health check failed; retrying with fresh dependency resolution (--reinstall --refresh --no-cache)...\n' >&2
+        "$UV" tool install --upgrade --reinstall --refresh --no-cache --quiet --python "$INSTALL_PYTHON" "$PACKAGE" \
+            || fail "uv rescue reinstall failed for ${PACKAGE}"
+        if ! CHECK_OUT="$("$LOP" install check 2>&1)"; then
+            fail "install health check failed: $(printf '%s\n' "$CHECK_OUT" | tail -n 1)"
+        fi
+        if VERSION_OUT="$("$LOP" --version 2>&1)"; then
+            RESCUED_VERSION="$(printf '%s\n' "$VERSION_OUT" | tail -n 1)"
+            [ -n "$RESCUED_VERSION" ] && VERSION="$RESCUED_VERSION"
+        fi
+    fi
+fi
 
 printf '\n%s✓ Local Operator %s installed in %s%s\n' "$GREEN" "$VERSION" "$(elapsed)" "$RESET"
 
