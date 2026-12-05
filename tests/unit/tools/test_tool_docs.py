@@ -917,7 +917,9 @@ MEASURED_TOKENS: dict[str, int] = {
     # first ``tool://`` read or call teaches; its schema adds nothing to the
     # start context (``scripts/bench_context_budget.py`` unchanged).
     "artifact_data": 836,
-    "task": 616,
+    # RE-MEASURED (PR #4837, concise delegation wording): 616 -> 602 (-14
+    # tokens from tightening the ``task`` tool description).
+    "task": 602,
     # 485 -> 779 (#2521, team-member model tier / reasoning effort): the whole
     # delta is the new ``overrides`` parameter, and it is SCHEMA rather than
     # prose — the same arm renders the doc back at 485 when that property and its
@@ -1025,7 +1027,9 @@ MEASURED_TOKENS: dict[str, int] = {
 #: 1500 -> 1591, the same +91 params/notes as the canonical arm; ``task`` 764.
 #: RE-MEASURED (merge of main #3777 + paged show, PR #3804 round 1): agent
 #: 1591 -> 1661, the same +70 as the canonical arm; ``task`` stays 764.
-TIER_ARM_TOKENS: dict[str, int] = {"agent": 1718, "task": 764}
+#: RE-MEASURED (PR #4837, concise delegation wording): ``task`` 764 -> 750,
+#: the same -14 description trim as the canonical arm; ``agent`` stays 1718.
+TIER_ARM_TOKENS: dict[str, int] = {"agent": 1718, "task": 750}
 
 
 async def _noop_execute(*_args: Any, **_kwargs: Any) -> ToolResult:
