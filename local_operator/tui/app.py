@@ -6675,6 +6675,7 @@ class OperatorApp(App[None]):
         # gate armed, and will it still be tomorrow" — and the list, the band
         # and the bare report all have to answer both halves from the same pair.
         self._approvals_default_auto: bool = False
+        self._approvals_default_implicit: bool = False
         # The mode the user typed with `/approvals` in THIS pane, or None.
         # Deliberately the same shape as `Session._explicit_model_choice` (and
         # `ServingSessionHandle._explicit_approvals_mode`, which is the authority
@@ -8633,6 +8634,7 @@ class OperatorApp(App[None]):
                 source.draft.approve_all = self._approvals_default_auto
                 # The machine default, not a choice for this conversation.
                 source.draft.approve_scope = "global"
+                source.draft.approve_implicit_local = self._approvals_default_implicit
             source.preparations = 1
             # A newly leased source starts its clock at birth. Prewarm leases
             # sources the user never visits, and those are parked by
@@ -13287,6 +13289,7 @@ class OperatorApp(App[None]):
             # Adopted from the boot default / machine setting: global scope
             # (team-bridge-egress.md: "Grants"). A conversation record read below re-scopes it.
             source.draft.approve_scope = "global"
+            source.draft.approve_implicit_local = self._approvals_default_implicit
         self._interaction = source
         # Load THIS conversation's recorded approval choice (or its absence)
         # on every adoption. Doing it here rather than at boot is what stops
@@ -14336,6 +14339,7 @@ class OperatorApp(App[None]):
         source: SessionInteraction | None = None,
         taint_raised: bool = False,
         bridge_latched: bool = False,
+        sensitive_reference: bool = False,
     ) -> bool:
         """Enter the real approval surface from a pre-Textual socket task.
 
@@ -14356,6 +14360,7 @@ class OperatorApp(App[None]):
                     source=source,
                     taint_raised=taint_raised,
                     bridge_latched=bridge_latched,
+                    sensitive_reference=sensitive_reference,
                 )
             )
         )
@@ -28851,6 +28856,7 @@ class OperatorApp(App[None]):
         source: SessionInteraction | None = None,
         taint_raised: bool = False,
         bridge_latched: bool = False,
+        sensitive_reference: bool = False,
     ) -> bool:
         """The session's approval gate while this app owns the terminal.
 
@@ -28905,7 +28911,9 @@ class OperatorApp(App[None]):
         # the CARD (fail-closed), so a card whose raiser passed no flag is
         # still person-only.
         latched = bool(bridge_latched) or self._source_bridge_latched(source)
-        if session_grant_covers(self._draft_grant(source), title=tool_name):
+        if session_grant_covers(
+            self._draft_grant(source), title=tool_name, sensitive_reference=sensitive_reference
+        ):
             return True
         # ADOPT THE CARD THE REVEAL ALREADY MOUNTED FOR THIS GATE, if there is
         # one. It is not a competing prompt — it IS this gate's card, built by
@@ -28947,7 +28955,9 @@ class OperatorApp(App[None]):
             # The queued asker's waking re-check: the same grant rule as the
             # front of this method, so an approve-all set while it waited
             # answers it exactly as it would answer a fresh call.
-            if session_grant_covers(self._draft_grant(source), title=tool_name):
+            if session_grant_covers(
+                self._draft_grant(source), title=tool_name, sensitive_reference=sensitive_reference
+            ):
                 return True
         # The prompt is a transcript block, and the subagent page hides the
         # transcript — mounted behind it the question was invisible while
@@ -32201,6 +32211,7 @@ class OperatorApp(App[None]):
         return ApprovalGrant(
             auto=_draft_auto_applies(source),
             scope="global" if draft.approve_scope == "global" else "session",
+            implicit_local=draft.approve_implicit_local,
         )
 
     def _latch_approval_answer(self, answer: str) -> None:
@@ -32229,7 +32240,9 @@ class OperatorApp(App[None]):
                 )
             )
 
-    def _set_approve_all(self, approve_all: bool, *, scope: str = "session") -> None:
+    def _set_approve_all(
+        self, approve_all: bool, *, scope: str = "session", implicit: bool | None = None
+    ) -> None:
         """THE writer of the auto-approve mode, band included.
 
         The band and the shown mode move together. For a local source that
@@ -32255,6 +32268,11 @@ class OperatorApp(App[None]):
             scope = "session"
         if scope != "keep":
             draft.approve_scope = scope if scope in ("session", "global") else "session"
+            draft.approve_implicit_local = (
+                approve_all
+                and scope == "global"
+                and (self._approvals_default_implicit if implicit is None else implicit)
+            )
         if self._status is not None:
             # The band reports the mode, which IS the effect: since #3928 the
             # Team Bridge latch suspends no grant, so there is no fold here.
@@ -32724,6 +32742,7 @@ class OperatorApp(App[None]):
             if setting is None:  # pragma: no cover - the key is in the registry
                 raise KeyError("tool_approval_mode is not a registered setting")
             settings_io.write_setting(manager, setting, mode_word(auto))
+            self._approvals_default_implicit = False
             return _home_relative(str(manager.config_file)), ""
         except Exception as error:  # config write failure
             return "", (
@@ -32748,11 +32767,14 @@ class OperatorApp(App[None]):
             from local_operator.config import ConfigManager
             from local_operator.paths import config_dir
 
-            saved = ConfigManager(config_dir()).get_config_value("tool_approval_mode", "ask")
+            manager = ConfigManager(config_dir())
+            saved = manager.get_config_value("tool_approval_mode", "ask")
+            implicit = "tool_approval_mode" not in manager.config.values
         except Exception:
             logger.debug("could not read the saved tool approval mode", exc_info=True)
             return
         self._approvals_default_auto = str(saved).strip().lower() == "auto"
+        self._approvals_default_implicit = self._approvals_default_auto and implicit
         self._explicit_approvals_mode = None
         self._set_approve_all(self._approvals_default_auto, scope="global")
 
@@ -33011,7 +33033,7 @@ class OperatorApp(App[None]):
         """
         if auto:
             self._allow_approvals_again()
-        self._set_approve_all(auto, scope="global")
+        self._set_approve_all(auto, scope="global", implicit=False)
 
     def route_approvals_default_from_page(self, view: Any) -> None:
         """Route a settings-page ``auto`` write to the process holding the gate.
@@ -45496,7 +45518,18 @@ class OperatorApp(App[None]):
         # where the live gate does not: the file IS the saved default, and
         # `_report_approvals` needs the pair to be able to disagree.
         self._approvals_default_auto = wanted_auto
+        self._approvals_default_implicit = wanted_auto and "tool_approval_mode" not in values
         if wanted_auto == self._approve_all:
+            draft = self._interaction.draft
+            if wanted_auto and draft.approve_scope == "global":
+                # An unchanged mode can still change authority. A reset can
+                # only tighten; promoting implicit to explicit takes an
+                # attributed write in the process holding this gate.
+                if self._approvals_default_implicit or loosening_is_authorised(
+                    source="disk" if announce else "local",
+                    gate_is_here=not self._gate_is_owned_elsewhere(),
+                ):
+                    draft.approve_implicit_local = self._approvals_default_implicit
             self._set_approve_all(
                 self._approve_all, scope="keep"
             )  # re-assert the band's `always` marker

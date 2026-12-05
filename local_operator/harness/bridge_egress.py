@@ -1184,12 +1184,15 @@ class ApprovalGrant:
 
     auto: bool = False
     scope: GrantScope = "session"
+    implicit_local: bool = False
 
 
 NO_GRANT = ApprovalGrant()
 
 
-def session_grant_covers(grant: ApprovalGrant | None, *, title: str) -> bool:
+def session_grant_covers(
+    grant: ApprovalGrant | None, *, title: str, sensitive_reference: bool = False
+) -> bool:
     """Whether an auto grant answers a NEW call without a card (§4.2.1).
 
     Deliberately blind to the latch and to the grant's scope (#3928). Until
@@ -1212,6 +1215,10 @@ def session_grant_covers(grant: ApprovalGrant | None, *, title: str) -> bool:
     from local_operator.harness.approval import never_auto_approved
 
     if grant is None or not grant.auto:
+        return False
+    # The fresh default grants ordinary foreground work, not consent to carry
+    # a sensitive reference into a provider request. An explicit grant is unchanged.
+    if grant.implicit_local and sensitive_reference:
         return False
     return not never_auto_approved(title)
 

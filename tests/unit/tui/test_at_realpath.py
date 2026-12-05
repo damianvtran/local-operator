@@ -239,21 +239,27 @@ async def test_reference_reaches_the_model_expanded_and_the_row_stays_short(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("saved_ask", [False, True], ids=["fresh-auto", "saved-ask"])
 async def test_sensitive_env_mounts_a_real_card_and_a_denial_keeps_the_secret_out(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, saved_ask: bool
 ) -> None:
     """A sensitive in-workspace ``.env`` escalates to the REAL card, and a
     denial keeps the secret off the wire.
 
-    ``.env`` is inside the workspace, so the ``inside and not sensitive``
-    short-circuit in ``_approved`` is the only thing standing between it and an
-    unasked read. This is the test that a ``FakeSession`` cannot write: the gate
-    it would record is not the gate the app installs.
+    The same confirmation must mount under both fresh implicit Auto and
+    explicitly saved Ask. Use a real Session so the assertion covers the
+    gate the app installs, not just one a fake records.
 
     The absence assertion is guarded by a presence one — the turn must still have
     run — so "the secret is not in the payload" cannot pass on a payload that
     was never sent.
     """
+    from local_operator.config import ConfigManager
+
+    config_root = tmp_path / "config"
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(config_root))
+    if saved_ask:
+        ConfigManager(config_root).set_config_value("tool_approval_mode", "ask")
     workspace = tmp_path / "ws"
     workspace.mkdir(parents=True)
     (workspace / ".env").write_text(ENV_BODY, encoding="utf-8")
@@ -265,6 +271,7 @@ async def test_sensitive_env_mounts_a_real_card_and_a_denial_keeps_the_secret_ou
         async with app.run_test(size=(100, 30)) as pilot:
             await wait_for_adoption(app, pilot)
             await drain(pilot)
+            assert app._approve_all == (not saved_ask)
             editor = app.query_one(Editor)
             editor.focus()
             await pilot.pause()
@@ -284,6 +291,7 @@ async def test_sensitive_env_mounts_a_real_card_and_a_denial_keeps_the_secret_ou
                 "no approval card mounted for a sensitive in-workspace .env — "
                 "the deny-list escalation did not reach the app's gate"
             )
+            assert not stream.requests, "the provider was called before approval settled"
             await pilot.press("n")  # deny
             settled = await _settle(pilot, lambda: bool(stream.requests))
             await drain(pilot, cycles=20)

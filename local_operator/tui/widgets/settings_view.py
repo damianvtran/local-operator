@@ -57,6 +57,7 @@ from textual.widgets import Static
 from local_operator import keymap as keymap_mod
 from local_operator import settings_io
 from local_operator.agent_profiles import AgentFact, AgentFacts, agent_fact_record
+from local_operator.config import ConfigStructureWriteRefused
 from local_operator.i18n import catalogues
 from local_operator.i18n.keys import tui_settings_view as _sv
 from local_operator.i18n.keys import tui_settings_view_chrome as _svc
@@ -2734,19 +2735,17 @@ class SettingsView(Vertical):
             self._error = error_text(error)
             self._repaint()
             return False
-        except TypeError as error:
-            # A config that parses to a mapping but holds the wrong SHAPE
-            # underneath — `values: not-a-mapping` is the reachable case — gets
-            # this far, because the pre-parse deliberately checks only what
-            # `_load_config` checks and must stay in step with it. Left to the
-            # generic branch it reached the page as a raw Python message
-            # ("'str' object does not support item assignment"), which names
-            # nothing the user can act on (review round 3, n3). The bytes are
-            # preserved either way; only the wording was unhelpful, so this
-            # names the file and the remedy while keeping the original text for
-            # anyone reporting it.
+        except (ConfigStructureWriteRefused, TypeError) as error:
+            # A typed structure refusal already names the full path in its
+            # detail. Name just the file before the remedy so a long path does
+            # not push the repair guidance out of the page's one-line alert.
+            path = (
+                "config.yml"
+                if isinstance(error, ConfigStructureWriteRefused)
+                else self._config_path()
+            )
             self._error = _svc.error_unexpected_structure(
-                path=_detail_param(self._config_path()), error=_detail_param(error)
+                path=_detail_param(path), error=_detail_param(error)
             )
             self._repaint()
             return False

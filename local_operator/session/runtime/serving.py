@@ -1876,6 +1876,7 @@ class ServingSessionHandle(SessionHandle):
             *,
             taint_raised: bool = False,
             bridge_latched: bool = False,
+            sensitive_reference: bool = False,
         ) -> bool:
             # Full-auto: the owner's saved default is to approve every tier,
             # exactly as the TUI adopts ``tool_approval_mode: auto`` at boot
@@ -1897,7 +1898,9 @@ class ServingSessionHandle(SessionHandle):
                 session_grant_covers,
             )
 
-            if session_grant_covers(self._approval_grant(), title=tool_name):
+            if session_grant_covers(
+                self._approval_grant(), title=tool_name, sensitive_reference=sensitive_reference
+            ):
                 return True
             latched = bool(bridge_latched) or self._session_bridge_latched()
             if self._gates_closed_for_exit:
@@ -2105,14 +2108,19 @@ class ServingSessionHandle(SessionHandle):
         pinned = bool(getattr(self, "_approval_pinned", False))
         scope = "session" if explicit is not None and not pinned else "global"
         auto = bool(getattr(self, "_auto_approve", False))
-        if auto and self._implicit_local_approval_id and explicit is None and not pinned:
+        implicit_local = (
+            bool(getattr(self, "_implicit_local_approval_id", None))
+            and explicit is None
+            and not pinned
+        )
+        if auto and implicit_local:
             # Eligibility at boot is not authority for a turn. A wake can
             # start or reuse this same owner; only a locally driven run may
             # consume the implicit default. Don't revoke it for the next prompt.
             foreground = getattr(self._session, "_has_local_foreground_approval_input", None)
             # The Session predicate returns bool; keep the callable check for sessions without it.
             auto = callable(foreground) and cast(Callable[[], bool], foreground)()
-        return ApprovalGrant(auto=auto, scope=scope)
+        return ApprovalGrant(auto=auto, scope=scope, implicit_local=implicit_local)
 
     def _tighten_implicit_local_approval(self) -> None:
         session_id = getattr(self, "_implicit_local_approval_id", None)

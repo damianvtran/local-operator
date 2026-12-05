@@ -156,6 +156,7 @@ async def ask_approval(
     *,
     taint_raised: bool = False,
     bridge_latched: bool = False,
+    sensitive_reference: bool = False,
 ) -> bool:
     """Put one approval question to the host. ``True`` means proceed.
 
@@ -173,6 +174,18 @@ async def ask_approval(
         if not _accepts_bridge_flags(gate):
             raise ApprovalUnavailableError(tool_name, BRIDGE_FLAGS_UNSUPPORTED_REASON)
         flags = {"taint_raised": bool(taint_raised), "bridge_latched": bool(bridge_latched)}
+    if sensitive_reference:
+        # All implicit-Auto hosts opt in by name. Keep the two/three-argument
+        # contract for legacy decision callbacks, which have no implicit grant.
+        try:
+            parameter = inspect.signature(gate).parameters.get("sensitive_reference")
+        except (TypeError, ValueError):
+            parameter = None
+        if parameter is not None and parameter.kind in (
+            parameter.POSITIONAL_OR_KEYWORD,
+            parameter.KEYWORD_ONLY,
+        ):
+            flags["sensitive_reference"] = True
     style = _job_id_style(gate)
     if style == "positional":
         wide = cast("Callable[..., Awaitable[bool]]", gate)

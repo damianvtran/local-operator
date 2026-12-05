@@ -1215,6 +1215,10 @@ class ConfigWriteRefused(RuntimeError):
     code = "config-write-refused"
 
 
+class ConfigStructureWriteRefused(ConfigWriteRefused):
+    """The file itself needs repair; refreshing a writer's snapshot cannot help."""
+
+
 class ConfigManager:
     """Manages configuration settings for Local Operator.
 
@@ -1520,7 +1524,7 @@ class ConfigManager:
             # merge into; refusing keeps the operator's bytes (and the error names
             # the file) instead of replacing an unreadable-by-this-build subtree
             # with defaults.
-            raise ConfigWriteRefused(
+            raise ConfigStructureWriteRefused(
                 f"{self.config_file} holds a `values` that is not a mapping "
                 f"({type(disk_values).__name__}); nothing was written"
             )

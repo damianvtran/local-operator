@@ -2380,6 +2380,7 @@ async def test_headless_implicit_auto_keeps_person_only_approval_and_tightens(
         GUARD_CONSENT_GATE,
         VAULT_SHARE_GATE,
         ApprovalUnavailableError,
+        ask_approval,
     )
 
     monkeypatch.setattr(session_factory.sys, "stdin", None)
@@ -2407,6 +2408,10 @@ async def test_headless_implicit_auto_keeps_person_only_approval_and_tightens(
             with pytest.raises(ApprovalUnavailableError) as refused:
                 await gate(gate_name, "synthetic prompt", taint_raised=True, bridge_latched=True)
             assert refused.value.tool_name == gate_name
+
+    with pytest.raises(ApprovalUnavailableError):
+        await ask_approval(implicit, "read", "fixture", sensitive_reference=True)
+    assert await ask_approval(explicit, "read", "fixture", sensitive_reference=True)
 
     eligible = False
     foreground = False

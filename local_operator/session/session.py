@@ -12210,6 +12210,7 @@ class Session:
                     text,
                     self._cwd,
                     request_approval=None if self._yolo else self._request_approval,
+                    allow_sensitive_without_gate=self._yolo,
                 )
             finally:
                 _APPROVAL_RUN.reset(approval_origin)

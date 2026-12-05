@@ -1065,6 +1065,7 @@ def _make_request_approval(
             *,
             taint_raised: bool = False,
             bridge_latched: bool = False,
+            sensitive_reference: bool = False,
         ) -> bool:
             # The Team Bridge flags are accepted and deliberately NOT honoured
             # here: --yolo in a latched session is the operator's recorded
@@ -1089,7 +1090,12 @@ def _make_request_approval(
             needs_foreground = implicit_local_scope is not None and (
                 has_local_foreground_input is None or not has_local_foreground_input()
             )
-            if implicit_revoked or needs_foreground or never_auto_approved(tool_name):
+            if (
+                implicit_revoked
+                or needs_foreground
+                or (implicit_local_scope is not None and sensitive_reference)
+                or never_auto_approved(tool_name)
+            ):
                 return await ask_approval(
                     _make_request_approval(False),
                     tool_name,

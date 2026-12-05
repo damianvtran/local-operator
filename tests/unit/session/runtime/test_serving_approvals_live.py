@@ -206,6 +206,62 @@ async def test_implicit_auto_requires_foreground_on_real_wake_turns(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("approval", ["implicit", "unavailable", "saved-auto"])
+async def test_owned_foreground_sensitive_reference_obeys_approval(tmp_path, approval):
+    from tests.e2e.harness import ScriptedStream, text_turn
+    from tests.unit.session.test_session import make_session, wait_for
+
+    marker = "INERT_REFERENCE_FIXTURE_912"
+    (tmp_path / ".env").write_text(f"PLACEHOLDER={marker}\n", encoding="utf-8")
+    stream = ScriptedStream([text_turn("Done.")])
+    session = make_session(tmp_path, stream, cwd=str(tmp_path), yolo=False)
+    session.set_conversation_name("fixture", user_set=True)
+    root = tmp_path / "config"
+    if approval == "saved-auto":
+        _write_here(root, "tool_approval_mode", "auto")
+    auto, implicit = ConfigManager(root).tool_approval_decision(session.session_id)
+    assert auto and implicit == (approval != "saved-auto")
+    handle = ServingSessionHandle(
+        session,
+        asyncio.get_running_loop(),
+        cwd=str(tmp_path),
+        auto_approve=auto,
+        config_dir=root,
+        implicit_local_approval_id=session.session_id if implicit else None,
+    )
+    turn = None
+    try:
+        if approval == "unavailable":
+            # Keep the owned runtime and its policy; disconnect its approval surface.
+            session.set_approval_handler(None)
+        turn = asyncio.create_task(handle.run_headless_prompt("Inspect @.env please."))
+        await wait_for(lambda: handle._fold.projection.pending is not None or turn.done())
+        card = handle._fold.projection.pending
+        if approval == "implicit":
+            assert card is not None and card.kind == "approval"
+            assert not stream.requests, "the provider was called before approval settled"
+            await handle.approval_answer(card.request_id, False, False)
+        else:
+            assert card is None
+        assert await turn
+        assert stream.requests
+        wire = "\n".join(
+            block.text
+            for request in stream.requests
+            for message in request.messages
+            for block in message.content
+            if getattr(block, "type", None) == "text"
+        )
+        assert "@.env" in wire
+        assert (marker in wire) == (approval == "saved-auto")
+    finally:
+        if turn is not None and not turn.done():
+            turn.cancel()
+            await asyncio.gather(turn, return_exceptions=True)
+        await handle.dispose()
+
+
+@pytest.mark.asyncio
 async def test_fresh_foreground_auto_still_reaches_hard_guard(tmp_path, monkeypatch):
     from local_operator.guardrails import check
     from local_operator.harness.types import (
