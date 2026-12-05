@@ -44,7 +44,11 @@ FULL_FALLBACK_PATHS: frozenset[str] = frozenset(
 )
 
 #: Above this many files, whole-tree pyright is safer and avoids huge argv lists.
-MAX_SCOPED_FILES = 300
+#: Core modules (e.g. session/transcript/serving) pull ~550-700 depth-1 importers
+#: (~11-14% of the ~5,200-file repo), and the 1,000 longest repo paths total ~55 KB
+#: (well under Linux's ARG_MAX and GNU xargs's 128 KB buffer), so 1,000 keeps
+#: core-module PRs on the fast scoped path instead of falling back to whole-tree.
+MAX_SCOPED_FILES = 1000
 GIT_TIMEOUT_S = 60
 
 _IMPORT_LINE_RE = re.compile(

@@ -333,6 +333,27 @@ READ_FIRST_FRAME_GRACE_S = 0.05
 #: surface keeps the historical envelope.
 DESKTOP_CONTROL_ATTACH_S = 3.0
 
+#: Total control-connection deadline for queued-ask mutations (dial + recovery
+#: wait + bounded retry across transient owner rotation). Well inside the
+#: desktop renderer's 20 s per-op deadline while giving an in-flight recovery
+#: or owner rotation room to settle instead of firing an upfront 503.
+DESKTOP_ASK_CONTROL_DEADLINE_S = 6.0
+_DESKTOP_ASK_CONTROL_ATTEMPTS = 2
+_DESKTOP_ASK_CONTROL_RETRY_YIELD_S = 0.15
+#: Runtime capability token advertising the dedicated ask control lane
+#: (``conn.ask_chain`` + unchained live gate answers) on ``SessionRecord``.
+ASK_LANE_CAPABILITY = "ask-lane-v1"
+
+
+def _ask_record_key(record: Any) -> tuple[Any, ...]:
+    """Identify one located owner record across bounded ask-control retries."""
+    pid = getattr(record, "pid", None)
+    port = getattr(record, "control_port", None)
+    if pid is not None or port is not None:
+        return (pid, port)
+    return (id(record),)
+
+
 #: How long a read's RETAINED dial may wait for its canonical sync before the
 #: socket is abandoned.
 #:
@@ -3994,7 +4015,22 @@ class AttachedSession:
             fields["delivery"] = delivery
         if inline_ui is True:
             fields["inline_ui"] = True
-        return await client.request_ack_with_duplicate("steer" if steer else "prompt", **fields)
+        if steer:
+            return await client.request_ack_with_duplicate("steer", **fields)
+        # Non-blocking admission: ask a busy owner to refuse immediately with
+        # ``TurnInFlight`` instead of parking on the turn lock until
+        # ``OwnerAckTimeout`` (15 s). On ``TurnInFlight``, immediately resend as
+        # ``steer`` under the exact same ``command_id`` and metadata/attachments
+        # (matching ``mobile/daemon.py::_deliver_continuation``). Wedged owners
+        # never send ``TurnInFlight`` and still hit ``OwnerAckTimeout`` -> spool.
+        try:
+            return await client.request_ack_with_duplicate("prompt", wait_for_turn=False, **fields)
+        except RuntimeError as exc:
+            from local_operator.session.errors import TURN_IN_FLIGHT, TurnInFlight
+
+            if not isinstance(exc, TurnInFlight) and TURN_IN_FLIGHT not in str(exc):
+                raise
+        return await client.request_ack_with_duplicate("steer", **fields)
 
     async def bind_runtime(
         self,
@@ -4587,47 +4623,234 @@ class AttachedSession:
                 return await method(ask_id, by=by, reason=reason, **operator)
             return await method(ask_id, by=by, **operator)
 
+    def _client_supports_ask_lane(self, client: Any) -> bool:
+        """Whether ``client`` is attached to a runtime with a dedicated ask lane."""
+        if (
+            getattr(client, "ask_lane_supported", None) is True
+            or getattr(client, "_ask_lane_supported", None) is True
+        ):
+            return True
+        caps = getattr(client, "capabilities", None)
+        if isinstance(caps, Mapping) and caps.get("ask_lane") is True:
+            return True
+        if client is self._client:
+            record = getattr(self, "_runtime_record", None)
+            record_caps = getattr(record, "capabilities", None)
+            if isinstance(record_caps, (list, tuple, set, frozenset)):
+                return ASK_LANE_CAPABILITY in record_caps
+        return False
+
+    def _can_reuse_client_for_ask(self, client: Any) -> bool:
+        """Whether reusing ``self._client`` for an ask op is sync- and HOL-safe.
+
+        Requires ``_ready_for_events`` so the runtime's ``frontend_sync_pending``
+        gate has already cleared (otherwise ask ops are refused as still
+        connecting). When the runtime advertises the dedicated ask lane, reuse is
+        always HOL-safe even during active turns; for pre-upgrade runtimes, reuse
+        only when no RPC is currently pending on the socket.
+        """
+        if not getattr(self, "_ready_for_events", False):
+            return False
+        if self._client_supports_ask_lane(client):
+            return True
+        pending = getattr(client, "_pending", None)
+        return isinstance(pending, Mapping) and len(pending) == 0
+
+    async def _call_ensure_bound_bounded(self, *, deadline: float) -> None:
+        """Call ``_ensure_bound`` respecting ``deadline`` and reduced test doubles."""
+        ensure_bound = self._ensure_bound
+        try:
+            takes_deadline = "deadline" in inspect.signature(ensure_bound).parameters
+        except (TypeError, ValueError):
+            takes_deadline = False
+        if takes_deadline:
+            await ensure_bound(deadline=deadline)
+        else:
+            remaining = max(0.0, deadline - time.monotonic())
+            await asyncio.wait_for(ensure_bound(), timeout=remaining)
+
+    async def _await_owner_ready_for_ask(self, *, deadline: float) -> None:
+        """Bind or wait out an in-flight recovery within ``deadline``.
+
+        Unlike bare :meth:`_ensure_bound` — which returns immediately as a no-op
+        when ``self._recovering`` is True — this waits for ``self._runtime_ready``
+        bounded by ``deadline`` and then binds once if recovery released the
+        facade into a cold state (mirroring :meth:`_await_owner_ready`).
+        """
+        if getattr(self, "_recovering", False):
+            runtime_ready = getattr(self, "_runtime_ready", None)
+            if runtime_ready is not None and not runtime_ready.is_set():
+                remaining = max(0.0, deadline - time.monotonic())
+                if remaining <= 0:
+                    raise TimeoutError("owner recovery timed out")
+                await asyncio.wait_for(runtime_ready.wait(), timeout=remaining)
+            client = self._client
+            if (
+                client is not None
+                and client.connected
+                and getattr(self, "_ready_for_events", False)
+            ):
+                return
+        remaining = max(0.0, deadline - time.monotonic())
+        if remaining <= 0:
+            raise TimeoutError("owner bind timed out")
+        await self._call_ensure_bound_bounded(deadline=deadline)
+        # If recovery started while binding, wait for it inside the same budget.
+        if getattr(self, "_recovering", False):
+            runtime_ready = getattr(self, "_runtime_ready", None)
+            if runtime_ready is not None and not runtime_ready.is_set():
+                remaining = max(0.0, deadline - time.monotonic())
+                if remaining <= 0:
+                    raise TimeoutError("owner recovery timed out")
+                await asyncio.wait_for(runtime_ready.wait(), timeout=remaining)
+
     @asynccontextmanager
     async def _ask_control_client(self) -> AsyncIterator[AttachClient]:
-        """Yield a control connection without making durable asks depend on paint.
+        """Yield an authenticated control connection for queued-ask mutations.
 
-        A live older owner can exceed the canonical snapshot's socket limit.
-        Durable ask IDs still resolve atomically there, and the existing attach
-        protocol supports a projection-only handshake. Keep this connection
-        separate from the facade's display client: installing a partial client
-        there would falsely claim that its epoch and history were synchronized.
-        Authentication, identity checks and operator proofs remain AttachClient's.
-        Cold sessions and remote owners retain their normal engage/bind path.
+        Fast path: reuse the already-connected, synced display client when the
+        owner supports the dedicated ask lane (or has no RPC in flight), paying
+        0 ms dial overhead.
+
+        One-shot fallback & self-healing path (fixes the ``a-78c0`` stale-record
+        and mid-recovery 503 races): if a projection-only control dial against a
+        located local record fails with ``ConnectionError``, ``OSError``, or
+        ``TimeoutError``, close that throwaway socket and fall through to
+        bounded owner-readiness / bind recovery (waiting out ``_recovering``
+        instead of hitting bare ``_ensure_bound``'s no-op). Retries at most once
+        within ``DESKTOP_ASK_CONTROL_DEADLINE_S`` across transient owner
+        rotation while preserving ``runtime_busy`` vs ``runtime_unreachable``
+        classification. Never bypasses the runtime by writing to ``asks.jsonl``.
         """
-        if self._surface == "desktop" and self._owner.placement.is_local:
-            record, _ = await asyncio.to_thread(self._owner.locate)
-            if record is not None:
-                client = self._owner.make_client(
-                    lambda _projection: None,
-                    lambda _reason: None,
-                    surface=self._surface,
-                    frontend_state=False,
-                )
-                try:
-                    try:
-                        await self._connect_client(
-                            client,
-                            record,
-                            deadline=time.monotonic() + DESKTOP_CONTROL_ATTACH_S,
-                        )
-                    except TimeoutError:
-                        raise await self._refusal_while_reconnecting(
-                            self._unavailable_reason()
-                        ) from None
-                    yield client
-                finally:
-                    client.close()
+        # Step 1: Fast path — reuse live synced display client (0 ms dial).
+        live_client = self._client
+        if (
+            live_client is not None
+            and live_client.connected
+            and not getattr(self, "_recovering", False)
+            and self._can_reuse_client_for_ask(live_client)
+        ):
+            yield live_client
+            return
+
+        deadline = time.monotonic() + DESKTOP_ASK_CONTROL_DEADLINE_S
+        is_local_desktop = (
+            getattr(self, "_surface", "") == "desktop" and self._owner.placement.is_local
+        )
+        last_error: BaseException | None = None
+        failed_record_key: tuple[Any, ...] | None = None
+
+        for attempt in range(_DESKTOP_ASK_CONTROL_ATTEMPTS):
+            live_client = self._client
+            if (
+                live_client is not None
+                and live_client.connected
+                and not getattr(self, "_recovering", False)
+                and self._can_reuse_client_for_ask(live_client)
+            ):
+                yield live_client
                 return
-        await self._ensure_bound()
-        client = self._client
-        if client is None or not client.connected:
-            raise await self._refusal_while_reconnecting(self._unavailable_reason())
-        yield client
+
+            # Step 2: Local desktop one-shot control dial (projection-only,
+            # never replaces display client).
+            dial_failed = False
+            if is_local_desktop:
+                record, _ = await asyncio.to_thread(self._owner.locate)
+                rec_key = _ask_record_key(record) if record is not None else None
+                if record is not None and (attempt == 0 or rec_key != failed_record_key):
+                    remaining = deadline - time.monotonic()
+                    if remaining > 0:
+                        control = self._owner.make_client(
+                            lambda _projection: None,
+                            lambda _reason: None,
+                            surface=self._surface,
+                            frontend_state=False,
+                        )
+                        connect_budget = min(DESKTOP_CONTROL_ATTACH_S, remaining)
+                        try:
+                            await self._connect_client(
+                                control,
+                                record,
+                                deadline=time.monotonic() + connect_budget,
+                            )
+                        except (ConnectionError, OSError, TimeoutError) as exc:
+                            control.close()
+                            last_error = exc
+                            failed_record_key = rec_key
+                            dial_failed = True
+                        else:
+                            try:
+                                yield control
+                            finally:
+                                control.close()
+                            return
+
+            # Step 3: Bounded owner-readiness / bind recovery (handles cold
+            # sessions, remote owners, mid-recovery ``_recovering == True``,
+            # and stale/retiring located records whose dial failed above).
+            if time.monotonic() >= deadline and last_error is not None:
+                break
+            before_client = self._client
+            before_ready = bool(getattr(self, "_ready_for_events", False))
+            try:
+                await self._await_owner_ready_for_ask(deadline=deadline)
+            except TimeoutError as exc:
+                # Never overwrite a concrete closed-port / refused-dial
+                # ConnectionError with a synthetic deadline-expiry TimeoutError:
+                # doing so would let _refusal_while_reconnecting misclassify a
+                # dead port whose stale record still names an alive PID as busy.
+                if not (
+                    isinstance(last_error, ConnectionError)
+                    and not getattr(last_error, "owner_alive", False)
+                ):
+                    last_error = exc
+            except (ConnectionError, OSError) as exc:
+                last_error = exc
+            else:
+                client = self._client
+                if client is not None and client.connected:
+                    # After a failed one-shot dial, only yield ``self._client``
+                    # if recovery/bind produced a synced or newly-bound client
+                    # (never fall back to an unsynced pre-existing stub).
+                    if not dial_failed or (
+                        getattr(self, "_ready_for_events", False)
+                        or client is not before_client
+                        or before_ready
+                    ):
+                        yield client
+                        return
+
+            if attempt + 1 >= _DESKTOP_ASK_CONTROL_ATTEMPTS or time.monotonic() >= deadline:
+                break
+            if (
+                dial_failed
+                and not getattr(self, "_recovering", False)
+                and isinstance(last_error, ConnectionError)
+                and not getattr(last_error, "owner_alive", False)
+                and getattr(self, "_runtime_ready", None) is None
+            ):
+                # Construction-free test double with no recovery machinery.
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            await asyncio.sleep(min(_DESKTOP_ASK_CONTROL_RETRY_YIELD_S, remaining))
+
+        # Preserve typed ``owner_alive`` / busy vs unreachable classification.
+        if isinstance(last_error, ConnectionError) and getattr(last_error, "owner_alive", False):
+            # Re-check liveness so an owner that exited after proving itself
+            # alive does not stay misclassified as retryable busy (R1-1).
+            refusal = await self._refusal_while_reconnecting(str(last_error))
+            if getattr(refusal, "owner_alive", False):
+                raise last_error
+            raise refusal from last_error
+        if isinstance(last_error, ConnectionError) and not getattr(self, "_recovering", False):
+            # Concrete non-busy transport refusal (e.g. closed port / refused
+            # connect / failed startup) must stay unreachable — do NOT let
+            # ``_refusal_while_reconnecting`` promote a dead port whose stale
+            # record still names an alive PID into ``runtime_busy``.
+            raise last_error
+        raise await self._refusal_while_reconnecting(self._unavailable_reason())
 
     def move_will_wait(self) -> bool:
         """Whether :meth:`set_working_directory` is about to make the user wait.
@@ -5396,7 +5619,19 @@ class AttachedSession:
                     raise ActionableConnectionError(error.actionable) from error
                 raise ConnectionError(self._unavailable_reason()) from error
 
-        outcome = await _engage()
+        if deadline is not None:
+            # Forward the caller's remaining deadline into the initial engage so
+            # bounded callers (e.g. ``_call_ensure_bound_bounded``'s 6 s ask
+            # self-heal) do not fall through to ``engage_runtime``'s 30 s default.
+            # Per ``launch.py::engage_runtime``, a shorter ``deadline_s`` only
+            # yields waiting — any candidate already spawned finishes cleanly on
+            # its own and is never orphaned.
+            engage_remaining = max(0.0, deadline - time.monotonic())
+            if engage_remaining <= 0.0:
+                raise ConnectionError(self._unavailable_reason())
+            outcome = await _engage(deadline_s=engage_remaining)
+        else:
+            outcome = await _engage()
         # THE OWNER WAS RETIRING WHEN WE ENGAGED. ``engage_runtime`` answers a
         # warm engage on a ``leaving`` record with ``LEAVING_DETAIL`` and spawns
         # nothing, because the record is still published. A retiring owner
@@ -5667,6 +5902,32 @@ class AttachedSession:
             return
         if client is None or self._recovering or self.is_cold:
             raise ConnectionError(_MODEL_INTENT_PENDING)
+        # Skip the redundant synchronous ``set_model`` RPC when the freshly
+        # synced owner already serves the exact requested birth model (and no
+        # fallback pin is active that an explicit selection would withdraw).
+        frontend = getattr(self, "frontend_state", None)
+        live = getattr(frontend, "selected_model", None)
+        effective = getattr(frontend, "effective_model", None)
+        fallback_active = (
+            effective is not None
+            and live is not None
+            and (effective.provider, effective.model_id) != (live.provider, live.model_id)
+        )
+        requested_effort = getattr(requested, "reasoning_effort", None)
+        requested_fast = bool(getattr(requested, "fast_mode", False))
+        if (
+            live is not None
+            and not fallback_active
+            and live.provider == requested.provider
+            and live.model_id == requested.model_id
+            and (
+                requested_effort is None
+                or getattr(live, "reasoning_effort", None) == requested_effort
+            )
+            and bool(getattr(live, "fast_mode", False)) == requested_fast
+        ):
+            self._model_selection_override = False
+            return
         # The chosen reasoning level rides WITH the pair rather than in a second
         # RPC, and that is a correctness requirement rather than tidiness: the
         # owner's ``set_model`` rebuilds the spec from the model's own metadata,
@@ -5676,7 +5937,6 @@ class AttachedSession:
         # on the very send that consumes the intent. Sent only when a level was
         # chosen, so every caller who chose none (the CLI's ``--model`` birth,
         # and every older client) sends exactly the frame it always sent.
-        requested_effort = getattr(requested, "reasoning_effort", None)
         if requested_effort:
             await client.set_model(requested.provider, requested.model_id, requested_effort)
         else:
@@ -12284,6 +12544,156 @@ class AttachedSession:
                 "the runtime is not attached, so it cannot register this redaction"
             )
         await client.register_secret_redaction(value)
+
+    # -- operator → subagent composer (docs/SUBAGENT_COMPOSER.md §3.4 item 5) ---
+    #
+    # The SAME five names as the owner's ``Session`` so the TUI calls
+    # ``self._session.child_input(...)`` whether it owns the session or follows
+    # it. Every one awaits the owner's answer: the composer has to paint
+    # ``outcome`` (injected|queued|resumed) and re-key on a resumed id, which an
+    # optimistic fire-and-forget could not report.
+
+    async def _child_client(self) -> AttachClient:
+        await self._await_owner_ready()
+        client = self._client
+        if client is None or not client.connected:
+            raise ConnectionError("not attached")
+        return client
+
+    async def child_input(
+        self,
+        job_id: str,
+        message: Message,
+        *,
+        delivery: str | None = None,
+        resume: bool = False,
+        model: str | None = None,
+    ) -> dict[str, Any]:
+        """Send an operator composer row to ONE subagent through the owner.
+
+        ``message`` is the row the TUI built exactly as it builds a parent
+        steer (``Message.user(text, images, audio, documents, id=…)``); it is
+        serialised to the wire here — images inline, audio inline, documents
+        as digest refs the owner resolves with ``document_blocks``.
+        """
+        from local_operator.harness.types import AudioContent, DocumentContent
+
+        images = [_image_to_wire(b) for b in message.content if isinstance(b, ImageContent)]
+        audio = [
+            {"data_b64": b.data, "mime_type": b.mime_type}
+            for b in message.content
+            if isinstance(b, AudioContent)
+        ]
+        files = [
+            {
+                "digest": b.digest,
+                "name": b.filename,
+                "mime_type": b.mime_type,
+                **({"path": b.path} if b.path else {}),
+            }
+            for b in message.content
+            if isinstance(b, DocumentContent) and b.digest
+        ]
+        return await self.admit_child_input(
+            job_id,
+            message.text,
+            command_id=str(message.id),
+            images=images,
+            audio=audio or None,
+            files=files or None,
+            input_mode=str(getattr(message, "input_mode", "") or "") or None,
+            input_path=str(getattr(message, "input_path", "") or "") or None,
+            delivery=delivery,
+            resume=resume,
+            model=model,
+            inline_ui=True,
+        )
+
+    async def admit_child_input(
+        self,
+        job_id: str,
+        text: str,
+        *,
+        command_id: str,
+        images: list[dict[str, str]],
+        audio: list[dict[str, str]] | None = None,
+        files: list[dict[str, Any]] | None = None,
+        input_mode: str | None = None,
+        input_path: str | None = None,
+        delivery: str | None = None,
+        resume: bool = False,
+        model: str | None = None,
+        inline_ui: bool = False,
+    ) -> dict[str, Any]:
+        """The WIRE-shaped twin of :meth:`child_input` — ``admit_prompt``'s shape.
+
+        The desktop route hands over its ``Prompt`` body's dicts verbatim (images
+        inline, ``files`` as ``FileRef`` digests the OWNER resolves, audio
+        inline); the TUI's :meth:`child_input` serialises its ``Message`` into
+        the same call. The peer-owner document refusal and the busy-delivery
+        capability check are ``admit_prompt``'s, applied identically: a child
+        row is a user row and must not be downgraded any more than a parent one.
+        """
+        if files and self.runtime_locality == "another-machine":
+            from local_operator.session.errors import RemoteDocumentUnsupported
+
+            raise RemoteDocumentUnsupported()
+        client = await self._child_client()
+        if (
+            delivery
+            and delivery != "steer"
+            and not getattr(client, "_busy_delivery_supported", False)
+        ):
+            from local_operator.session.runtime.types import BUSY_DELIVERY_UNSUPPORTED
+
+            raise ValueError(BUSY_DELIVERY_UNSUPPORTED)
+        return await client.child_input(
+            job_id,
+            text,
+            command_id=command_id,
+            images=images,
+            audio=audio or None,
+            files=files or None,
+            input_mode=input_mode or "",
+            input_path=input_path or "",
+            delivery=delivery or "",
+            resume=resume,
+            model=model,
+            inline_ui=inline_ui,
+        )
+
+    async def child_set_model(
+        self,
+        job_id: str,
+        *,
+        provider: str | None = None,
+        model_id: str | None = None,
+        effort: str | None = None,
+    ) -> dict[str, Any]:
+        client = await self._child_client()
+        return await client.child_set_model(
+            job_id, provider=provider, model_id=model_id, effort=effort
+        )
+
+    async def child_recall(self, job_id: str, command_id: str) -> bool:
+        """True when the owner removed the queued row; False when it was gone."""
+        client = await self._child_client()
+        try:
+            await client.child_recall(job_id, command_id)
+        except RuntimeError as error:
+            if "no longer queued" in str(error):
+                return False
+            raise
+        return True
+
+    async def child_pause(self, job_id: str, *, reason: str = "") -> dict[str, Any]:
+        client = await self._child_client()
+        return await client.child_pause(job_id, reason=reason)
+
+    async def child_status(self, job_id: str) -> dict[str, Any]:
+        client = await self._child_client()
+        payload = await client.child_status(job_id)
+        return dict(payload) if isinstance(payload, dict) else {}
 
     def cancel_subagents(self, reason: str = "interrupted") -> int:
         """Optimistic cancel: returns the running count the offer promised.

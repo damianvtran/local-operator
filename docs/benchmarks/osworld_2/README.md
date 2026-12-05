@@ -10,6 +10,10 @@ which this document cross-references rather than duplicates. For the harness's
 own cost and throughput measurements — a different subject — see
 [`docs/BENCHMARKS.md`](../../BENCHMARKS.md).
 
+**Latest OSWorld 2.1 publications (2026-12):**
+- **82-task descriptive baseline (`local-operator` across 3 models):** [`RESULTS_V21_OFFLINE82_2026_12.md`](RESULTS_V21_OFFLINE82_2026_12.md)
+- **Stratified 20-task same-model matched pilot (`local-operator` vs. Claude Code & Codex CLI + PR #4826 ablation, with credential-free replay):** [`v2.1/matched-offline20/README.md`](v2.1/matched-offline20/README.md)
+
 **Historical baseline (2026-09-02):** one paid episode had failed on its first
 decision and no score existed at that point. The dated observations under
 [Status and honest limitations](#status-and-honest-limitations) preserve that
@@ -26,6 +30,10 @@ It preserves the historical v2.0 baseline here and distinguishes the measured
 main16 diagnostic from proposed, not-yet-run main17 work. See the
 [2026-11-20 o37 baseline](BASELINE_V21_O37_2026_11_20.md) for the completed
 77-attempt offline wave, its exact denominator and limits on comparison.
+
+**OSWorld 2.1 offline-82 results (2026-12):** The [baseline report and figures](RESULTS_V21_OFFLINE82_2026_12.md) and [scored rows](results_v21_offline82_2026_12.json) cover all 82 task IDs for each of three Local Operator configurations. Kimi K3.1 Pro scored 31/82 (37.80%) at $234.44 in recorded model-cost estimates; DeepSeek V4.1 Flash 1017 scored 26/82 (31.71%) at $18.62; MuseSpark 1.3 scored 26/82 (31.71%) at $243.35. Kimi and DeepSeek each have one missing usage receipt. These are descriptive results, not a same-model comparison or independently verified leaderboard submission.
+
+See the [matched-model protocol](v2.1/matched-offline82/PROTOCOL.md) for the reproducible 82-task confirmation specification and the completed [stratified 20-task matched pilot](v2.1/matched-offline20/README.md) for paired results against Claude Code `2.1.337` and Codex CLI `0.174.0`.
 
 ## 1. The benchmark
 

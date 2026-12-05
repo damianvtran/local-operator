@@ -84,8 +84,8 @@ def _make_dense_journal(
                 if tname == "send"
                 else {"op": "run", "cmd": f"cmd {k}"}
             )
-            # Mid-turn narration on a tool-calling assistant row collapses in
-            # ``by-turn`` mode and stays visible in ``by-response`` mode.
+            # Paintable mid-turn prose on a tool-calling assistant row stays
+            # visible and splits tool groups around it in both modes.
             narr_content: list[dict[str, Any]] = (
                 [{"type": "text", "text": f"Thinking {i}"}] if (with_narration and k == 1) else []
             )
@@ -282,7 +282,7 @@ async def test_http_snapshot_history_and_span_round_trip(tmp_path: Path) -> None
 
 @pytest.mark.asyncio
 async def test_display_mode_by_turn_vs_by_response_and_hide_cross_session(tmp_path: Path) -> None:
-    """display_mode toggles narration; hide_cross_session adjusts cross-session counts."""
+    """Paintable narration stays visible in both modes; hide_cross_session drops send work."""
     sid = "c0de00000003"
     _make_dense_journal(
         tmp_path, sid, turns=2, tools_per_turn=3, with_narration=True, with_cross_session=True
@@ -312,20 +312,30 @@ async def test_display_mode_by_turn_vs_by_response_and_hide_cross_session(tmp_pa
 
     turn_ids = {e["id"] for e in by_turn["entries"]}
     resp_ids = {e["id"] for e in by_resp["entries"]}
-    assert "narr-0" not in turn_ids and "narr-1" not in turn_ids
+    # Unified single-tier rules keep paintable between-call prose visible in both modes,
+    # splitting tool groups around it instead of swallowing narration into a turn bar.
+    assert "narr-0" in turn_ids and "narr-1" in turn_ids
     assert "narr-0" in resp_ids and "narr-1" in resp_ids
-    assert any(s["has_narration_rows"] for s in by_turn["collapsed_segments"])
+    assert not any(s["has_narration_rows"] for s in by_turn["collapsed_segments"])
+    assert not any(s["has_narration_rows"] for s in by_resp["collapsed_segments"])
 
-    # With hide_cross_session=0: 3 actions (1 send + 2 bash) and cross_session_action_count=1.
-    seg_default = [s for s in by_turn["collapsed_segments"] if s["run_key"] == "ans-1"][0]
-    assert seg_default["action_count"] == 3
-    assert seg_default["cross_session_action_count"] == 1
+    # With hide_cross_session=0: ans-1 splits around narr-1 into 1 send segment + 2 bash segment.
+    ans1_default = [s for s in by_turn["collapsed_segments"] if s["run_key"] == "ans-1"]
+    assert len(ans1_default) == 2
+    assert sum(s["action_count"] for s in ans1_default) == 3
+    assert sum(s["cross_session_action_count"] for s in ans1_default) == 1
+    assert ans1_default[0]["action_count"] == 1
+    assert ans1_default[0]["cross_session_action_count"] == 1
+    assert ans1_default[1]["action_count"] == 2
+    assert ans1_default[1]["cross_session_action_count"] == 0
 
-    # With hide_cross_session=1: action_count drops to 2 and delta zeros to avoid double-subtract.
-    seg_hidden = [s for s in hidden["collapsed_segments"] if s["run_key"] == "ans-1"][0]
-    assert seg_hidden["action_count"] == 2
-    assert seg_hidden["cross_session_action_count"] == 0
-    assert all(b["name"] != "send" for b in seg_hidden["action_buckets"])
+    # With hide_cross_session=1: the cross-session-only send segment drops, leaving 2 bash actions
+    # and zero cross-session delta to avoid double-subtraction.
+    ans1_hidden = [s for s in hidden["collapsed_segments"] if s["run_key"] == "ans-1"]
+    assert len(ans1_hidden) == 1
+    assert ans1_hidden[0]["action_count"] == 2
+    assert ans1_hidden[0]["cross_session_action_count"] == 0
+    assert all(b["name"] != "send" for b in ans1_hidden[0]["action_buckets"])
 
 
 @pytest.mark.asyncio
@@ -501,3 +511,650 @@ async def test_peer_condensed_fallback_restores_raw_limit_100_and_through_id_hon
             assert body["condensed"] is False
             assert body["condensed_state"] == "unsupported"
             assert route_limits == [100]
+
+
+@pytest.mark.asyncio
+async def test_condensed_history_emits_normalized_intents_streaming_indexed_and_hide_cross(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real HTTP GET /history?condensed=1 emits normalized intents on CollapsedSegment."""
+    sid = "c0de00000007"
+    sdir = tmp_path / "sessions" / sid
+    sdir.mkdir(parents=True, exist_ok=True)
+    t = 1_700_020_000.0
+    lines = [
+        # Turn 0: tool calls with arguments["i"] (whitespace, trailing punct, case-insensitive dup)
+        _line("u-0", t, "message", {"role": "user", "content": [{"type": "text", "text": "Fix"}]}),
+        _line(
+            "ac-0",
+            t + 1.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [
+                    {
+                        "id": "call-0a",
+                        "name": "send",
+                        "arguments": {"to": "peer-1", "text": "ping", "i": "Messaging peer..."},
+                    },
+                    {
+                        "id": "call-0b",
+                        "name": "bash",
+                        "arguments": {"cmd": "ls", "i": "  Checking   workspace files:  "},
+                    },
+                    {
+                        "id": "call-0c",
+                        "name": "bash",
+                        "arguments": {"cmd": "pwd", "i": "checking workspace files…"},
+                    },
+                    {
+                        "id": "call-0d",
+                        "name": "bash",
+                        "arguments": {"cmd": "pytest", "i": "Running test suite."},
+                    },
+                ],
+            },
+        ),
+        _line(
+            "tr-0a",
+            t + 2.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "call-0a",
+                "tool_name": "send",
+                "content": [{"type": "text", "text": "sent"}],
+                "provider_payload": {"duration_s": 0.6},
+            },
+        ),
+        _line(
+            "tr-0b",
+            t + 3.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "call-0b",
+                "tool_name": "bash",
+                "content": [{"type": "text", "text": "ok"}],
+                "provider_payload": {"duration_s": 0.5},
+            },
+        ),
+        _line(
+            "tr-0c",
+            t + 4.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "call-0c",
+                "tool_name": "bash",
+                "content": [{"type": "text", "text": "ok"}],
+                "provider_payload": {"duration_s": 0.5},
+            },
+        ),
+        _line(
+            "tr-0d",
+            t + 5.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "call-0d",
+                "tool_name": "bash",
+                "content": [{"type": "text", "text": "ok"}],
+                "provider_payload": {"duration_s": 1.1},
+            },
+        ),
+        _line(
+            "ans-0",
+            t + 10.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Fixed."}],
+                "stop_reason": "stop",
+            },
+        ),
+        # Turn 1: legacy tool call with no intent -> intents == []
+        _line(
+            "u-1",
+            t + 20.0,
+            "message",
+            {"role": "user", "content": [{"type": "text", "text": "Old"}]},
+        ),
+        _line(
+            "ac-1",
+            t + 21.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [{"id": "call-1a", "name": "bash", "arguments": {"cmd": "echo hi"}}],
+            },
+        ),
+        _line(
+            "tr-1a",
+            t + 22.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "call-1a",
+                "tool_name": "bash",
+                "content": [{"type": "text", "text": "hi"}],
+                "provider_payload": {"duration_s": 1.0},
+            },
+        ),
+        _line(
+            "ans-1",
+            t + 25.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Done."}],
+                "stop_reason": "stop",
+            },
+        ),
+    ]
+    (sdir / TRANSCRIPT_FILENAME).write_bytes(b"".join(lines))
+
+    # Prevent the first cold-streaming request from building the index in the background
+    # before the second cold-streaming request runs.
+    refresh_calls: list[str] = []
+    monkeypatch.setattr(
+        ti, "start_refresh", lambda _root, s, **_kw: refresh_calls.append(s) or False
+    )
+
+    app, _ = _build_app(tmp_path)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        # 1. Cold-streaming (before index exists).
+        stream_default = (
+            await client.get(f"/v1/desktop/sessions/{sid}/history?condensed=1", headers=AUTH)
+        ).json()["result"]
+        stream_hidden = (
+            await client.get(
+                f"/v1/desktop/sessions/{sid}/history?condensed=1&hide_cross_session=1",
+                headers=AUTH,
+            )
+        ).json()["result"]
+
+    assert refresh_calls == [sid, sid]
+    assert stream_default["condensed_state"] == "streaming"
+    assert stream_hidden["condensed_state"] == "streaming"
+    assert [s["intents"] for s in stream_default["collapsed_segments"]] == [
+        ["Messaging peer", "Checking workspace files", "Running test suite"],
+        [],
+    ]
+    assert [s["intents"] for s in stream_hidden["collapsed_segments"]] == [
+        ["Checking workspace files", "Running test suite"],
+        [],
+    ]
+
+    # 2. Indexed SQLite companion path.
+    _index_session(tmp_path, sid)
+    ti._reset_for_tests()
+    index_read_model.reset_for_tests()
+    app2, _ = _build_app(tmp_path)
+    async with AsyncClient(transport=ASGITransport(app=app2), base_url="http://test") as client:
+        indexed_default = (
+            await client.get(f"/v1/desktop/sessions/{sid}/history?condensed=1", headers=AUTH)
+        ).json()["result"]
+        indexed_hidden = (
+            await client.get(
+                f"/v1/desktop/sessions/{sid}/history?condensed=1&hide_cross_session=1",
+                headers=AUTH,
+            )
+        ).json()["result"]
+
+    assert indexed_default["condensed_state"] == "indexed"
+    assert indexed_hidden["condensed_state"] == "indexed"
+    assert [s["intents"] for s in indexed_default["collapsed_segments"]] == [
+        ["Messaging peer", "Checking workspace files", "Running test suite"],
+        [],
+    ]
+    assert [s["intents"] for s in indexed_hidden["collapsed_segments"]] == [
+        ["Checking workspace files", "Running test suite"],
+        [],
+    ]
+
+
+@pytest.mark.asyncio
+async def test_sse_snapshot_and_history_pagination_bound_giant_unsettled_session(
+    tmp_path: Path,
+) -> None:
+    """Real SSE /events snapshot on a >8.5 MiB unsettled tail stays far below Electron's
+    8 MiB IPC frame limit (<= 2.6 MiB) and paginates backward cleanly via /history."""
+    from local_operator.session.condensed_reader import (
+        CONDENSED_HISTORY_MAX_WIRE_BYTES,
+        CONDENSED_SNAPSHOT_MAX_WIRE_BYTES,
+    )
+    from local_operator.session.row_clip import wire_size
+
+    sid = "c0de00000008"
+    sdir = tmp_path / "sessions" / sid
+    sdir.mkdir(parents=True, exist_ok=True)
+    t = 1_700_050_000.0
+    lines: list[bytes] = []
+
+    # One older settled turn followed by a giant unsettled turn (> 8.5 MiB on disk).
+    lines.append(
+        _line(
+            "u-old", t, "message", {"role": "user", "content": [{"type": "text", "text": "Init"}]}
+        )
+    )
+    lines.append(
+        _line(
+            "ac-old",
+            t + 1.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [{"id": "c-old", "name": "bash", "arguments": {"cmd": "echo init"}}],
+            },
+        )
+    )
+    lines.append(
+        _line(
+            "tr-old",
+            t + 2.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c-old",
+                "tool_name": "bash",
+                "content": [{"type": "text", "text": "init ok"}],
+                "provider_payload": {"duration_s": 0.3},
+            },
+        )
+    )
+    lines.append(
+        _line(
+            "ans-old",
+            t + 5.0,
+            "message",
+            {"role": "assistant", "content": [{"type": "text", "text": "Initialized."}]},
+        )
+    )
+    lines.append(
+        _line(
+            "att-old-end",
+            t + 5.5,
+            "custom",
+            {
+                "custom_type": "completion_attention",
+                "details": {"anchor": "ans-old", "kind": "closed"},
+            },
+        )
+    )
+
+    # Giant unsettled tail run: 1,100 tool pairs * ~8 KiB -> ~9.0 MiB raw.
+    t_live = t + 100.0
+    lines.append(
+        _line(
+            "u-live",
+            t_live,
+            "message",
+            {"role": "user", "content": [{"type": "text", "text": "Coordinate release"}]},
+        )
+    )
+    lines.append(
+        _line(
+            "att-live-start",
+            t_live + 0.1,
+            "custom",
+            {"custom_type": "attention_started", "details": {"token": "tok-live"}},
+        )
+    )
+    expected_live_ids = ["u-live"]
+    pad = "R" * 7800
+    for k in range(1100):
+        cid = f"lc-{k}"
+        ac_id = f"lac-{k}"
+        tr_id = f"ltr-{k}"
+        lines.append(
+            _line(
+                ac_id,
+                t_live + 1.0 + k * 2.0,
+                "message",
+                {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": f"Working {k}"}],
+                    "tool_calls": [{"id": cid, "name": "bash", "arguments": {"cmd": f"step {k}"}}],
+                },
+            )
+        )
+        lines.append(
+            _line(
+                tr_id,
+                t_live + 2.0 + k * 2.0,
+                "message",
+                {
+                    "role": "tool",
+                    "tool_call_id": cid,
+                    "tool_name": "bash",
+                    "content": [{"type": "text", "text": f"res-{k}:{pad}"}],
+                    "is_error": False,
+                    "provider_payload": {"duration_s": 0.2},
+                },
+            )
+        )
+        expected_live_ids.extend([ac_id, tr_id])
+
+    raw_bytes = sum(len(ln) for ln in lines)
+    assert raw_bytes > 8_500_000
+    (sdir / TRANSCRIPT_FILENAME).write_bytes(b"".join(lines))
+    _index_session(tmp_path, sid)
+
+    # 1. Open real ASGI SSE stream with the desktop's exact condensed snapshot query.
+    app, _ = _build_app(tmp_path)
+    raw_data_lines: list[bytes] = []
+    frames: list[dict[str, Any]] = []
+    disconnected = asyncio.Event()
+
+    async def _receive() -> dict[str, Any]:
+        await disconnected.wait()
+        return {"type": "http.disconnect"}
+
+    async def _send(message: MutableMapping[str, Any]) -> None:
+        if message["type"] == "http.response.start":
+            assert message["status"] == 200
+        elif message["type"] == "http.response.body":
+            raw_chunk = message.get("body", b"")
+            for raw_line in raw_chunk.splitlines():
+                if raw_line.startswith(b"data: "):
+                    raw_data_lines.append(raw_line)
+                    frames.append(json.loads(raw_line[6:].decode("utf-8")))
+            if len(frames) >= 2:
+                disconnected.set()
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": f"/v1/desktop/sessions/{sid}/events",
+        "raw_path": f"/v1/desktop/sessions/{sid}/events".encode("ascii"),
+        "query_string": b"open_frame=1&condensed=1&display_mode=by-turn&journal_order=1",
+        "headers": [(b"authorization", f"Bearer {TOKEN}".encode("ascii"))],
+        "client": ("127.0.0.1", 0),
+        "server": ("test", 80),
+    }
+    sse_task = asyncio.create_task(app(scope, _receive, _send))
+    await asyncio.wait_for(disconnected.wait(), timeout=15.0)
+    try:
+        await asyncio.wait_for(sse_task, timeout=2.0)
+    except (TimeoutError, asyncio.CancelledError):
+        sse_task.cancel()
+        try:
+            await sse_task
+        except asyncio.CancelledError:
+            pass
+
+    assert frames[0]["type"] == "open"
+    assert frames[1]["type"] == "snapshot"
+    snapshot_record_bytes = len(raw_data_lines[1])
+    # Entire SSE `data:` frame (frontend + history + envelope) stays well under 8 MiB!
+    assert snapshot_record_bytes <= 2_600_000, f"SSE snapshot too large: {snapshot_record_bytes} B"
+
+    snap_hist = frames[1]["payload"]["history"]
+    assert snap_hist["condensed"] is True
+    assert snap_hist["condensed_state"] == "indexed"
+    assert snap_hist["has_more"] is True
+    assert snap_hist["entries"]
+    assert snap_hist["entries"][-1]["id"] == expected_live_ids[-1]
+    assert snap_hist["next_before_id"] == snap_hist["entries"][0]["id"]
+    assert wire_size(snap_hist) <= CONDENSED_SNAPSHOT_MAX_WIRE_BYTES
+    # journal_ordinals pruned strictly to surviving items
+    assert set(snap_hist["journal_ordinals"]) == {e["id"] for e in snap_hist["entries"]}
+
+    # 2. Walk backward via HTTP GET /history?condensed=1&before_id=... to BOF.
+    collected_ids = [e["id"] for e in snap_hist["entries"]]
+    collected_seg_keys: set[str] = {s["run_key"] for s in snap_hist["collapsed_segments"]}
+    seq_by_id: dict[str, int] = dict(snap_hist["journal_ordinals"])
+    cursor = snap_hist["next_before_id"]
+    pages_fetched = 0
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        while cursor is not None:
+            pages_fetched += 1
+            assert pages_fetched <= 10, "backward /history pagination failed to terminate"
+            resp = await client.get(
+                f"/v1/desktop/sessions/{sid}/history",
+                params={
+                    "condensed": 1,
+                    "before_id": cursor,
+                    "display_mode": "by-turn",
+                    "journal_order": 1,
+                },
+                headers=AUTH,
+            )
+            assert resp.status_code == 200
+            page = resp.json()["result"]
+            assert page["condensed"] is True
+            assert page["condensed_state"] == "indexed"
+            assert wire_size(page) <= CONDENSED_HISTORY_MAX_WIRE_BYTES
+
+            cursor_seq = seq_by_id[cursor]
+            for row in page["entries"]:
+                assert row["journal_seq"] < cursor_seq
+                seq_by_id[row["id"]] = row["journal_seq"]
+            for seg in page["collapsed_segments"]:
+                assert seg["last_seq"] < cursor_seq
+                seq_by_id[seg["span_start_id"]] = seg["first_seq"]
+                collected_seg_keys.add(seg["run_key"])
+
+            collected_ids = [row["id"] for row in page["entries"]] + collected_ids
+            if not page["has_more"]:
+                break
+            assert page["next_before_id"] is not None
+            assert page["next_before_id"] != cursor
+            cursor = page["next_before_id"]
+
+    assert pages_fetched >= 2
+    assert len(collected_ids) == len(set(collected_ids)), "duplicate rows across pages"
+    live_recovered = [
+        eid for eid in collected_ids if eid == "u-live" or eid.startswith(("lac-", "ltr-"))
+    ]
+    assert live_recovered == expected_live_ids
+    assert "u-old" in collected_ids and "ans-old" in collected_ids
+    assert collected_seg_keys == {"ans-old"}
+
+
+@pytest.mark.asyncio
+async def test_condensed_history_emits_receipt_sender_for_single_receipt_segments_only(
+    tmp_path: Path,
+) -> None:
+    """Real HTTP GET /history?condensed=1 emits receipt_sender on single peer/hub/bridge
+    segments and omits it on multi-receipt, tool-bearing, or non-named segments."""
+    sid = "c0de00000009"
+    sdir = tmp_path / "sessions" / sid
+    sdir.mkdir(parents=True, exist_ok=True)
+    t = 1_700_060_000.0
+    lines = [
+        _line("u-0", t, "message", {"role": "user", "content": [{"type": "text", "text": "Go"}]}),
+        _line(
+            "ans-0",
+            t + 1.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Ready."}],
+                "stop_reason": "stop",
+            },
+        ),
+        _line(
+            "peer-0",
+            t + 2.0,
+            "message",
+            {
+                "kind": "custom",
+                "custom_type": "peer_message",
+                "details": {
+                    "text": "Status?",
+                    "sender": {"conversation_name": "Release Bot", "pid": "8801"},
+                },
+            },
+        ),
+        _line(
+            "nr-0",
+            t + 2.5,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "cnr-0",
+                "tool_name": "no_reply",
+                "content": [{"type": "text", "text": ""}],
+            },
+        ),
+        _line(
+            "u-1",
+            t + 10.0,
+            "message",
+            {"role": "user", "content": [{"type": "text", "text": "Bridge"}]},
+        ),
+        _line(
+            "ans-1",
+            t + 11.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Listening."}],
+                "stop_reason": "stop",
+            },
+        ),
+        _line(
+            "bridge-1",
+            t + 12.0,
+            "message",
+            {
+                "kind": "custom",
+                "custom_type": "team_bridge_message",
+                "details": {
+                    "text": "DM from teammate",
+                    "bridge_receipt": {
+                        "v": 1,
+                        "sender": {"name": "Priya Shah", "kind": "human"},
+                        "conversation": {"kind": "dm"},
+                    },
+                },
+            },
+        ),
+        _line(
+            "nr-1",
+            t + 12.5,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "cnr-1",
+                "tool_name": "no_reply",
+                "content": [{"type": "text", "text": ""}],
+            },
+        ),
+        _line(
+            "u-2",
+            t + 20.0,
+            "message",
+            {"role": "user", "content": [{"type": "text", "text": "Hub"}]},
+        ),
+        _line(
+            "ans-2",
+            t + 21.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Standing by."}],
+                "stop_reason": "stop",
+            },
+        ),
+        _line(
+            "hub-2",
+            t + 22.0,
+            "message",
+            {
+                "kind": "custom",
+                "custom_type": "hub_message",
+                "details": {
+                    "body": "Check status",
+                    "direction": "to_parent",
+                    "label": "Worker 1",
+                    "expects_reply": False,
+                    "steer": False,
+                },
+            },
+        ),
+        _line(
+            "nr-2",
+            t + 22.5,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "cnr-2",
+                "tool_name": "no_reply",
+                "content": [{"type": "text", "text": ""}],
+            },
+        ),
+        _line(
+            "u-3",
+            t + 30.0,
+            "message",
+            {"role": "user", "content": [{"type": "text", "text": "Work"}]},
+        ),
+        _line(
+            "ac-3",
+            t + 31.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [{"id": "c-3", "name": "bash", "arguments": {"cmd": "ls"}}],
+            },
+        ),
+        _line(
+            "tr-3",
+            t + 32.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c-3",
+                "tool_name": "bash",
+                "content": [{"type": "text", "text": "ok"}],
+                "provider_payload": {"duration_s": 1.2},
+            },
+        ),
+        _line(
+            "ans-3",
+            t + 33.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Done."}],
+                "stop_reason": "stop",
+            },
+        ),
+    ]
+    (sdir / TRANSCRIPT_FILENAME).write_bytes(b"".join(lines))
+    _index_session(tmp_path, sid)
+
+    app, _ = _build_app(tmp_path)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        default_res = (
+            await client.get(f"/v1/desktop/sessions/{sid}/history?condensed=1", headers=AUTH)
+        ).json()["result"]
+        hidden_res = (
+            await client.get(
+                f"/v1/desktop/sessions/{sid}/history?condensed=1&hide_cross_session=1",
+                headers=AUTH,
+            )
+        ).json()["result"]
+
+    assert default_res["condensed_state"] == "indexed"
+    by_first = {seg["first_id"]: seg for seg in default_res["collapsed_segments"]}
+    assert by_first["peer-0"]["receipt_sender"] == "Release Bot"
+    assert by_first["bridge-1"]["receipt_sender"] == "Priya Shah"
+    assert by_first["hub-2"]["receipt_sender"] == "Worker 1"
+    assert "receipt_sender" not in by_first["tool:c-3"]
+
+    by_first_hidden = {seg["first_id"]: seg for seg in hidden_res["collapsed_segments"]}
+    assert "peer-0" not in by_first_hidden
+    assert by_first_hidden["bridge-1"]["receipt_sender"] == "Priya Shah"
+    assert by_first_hidden["hub-2"]["receipt_sender"] == "Worker 1"

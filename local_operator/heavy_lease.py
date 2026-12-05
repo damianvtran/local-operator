@@ -92,7 +92,6 @@ from and never capped by the command's own ``timeout``).
 
 from __future__ import annotations
 
-import asyncio
 import configparser
 import json
 import math
@@ -1891,7 +1890,7 @@ async def acquire(
     memory_mb: int | None = None,
     on_wait: Callable[[str], None] | None = None,
     aborted: Callable[[], bool] | None = None,
-    sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+    sleep: Callable[[float], Awaitable[Any]] | None = None,
     label: str | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> Lease | InheritedLease | Refusal | None:
@@ -1907,6 +1906,10 @@ async def acquire(
     ``nested`` audit line, instead of queueing behind its own ancestor (the
     2026-11-20 deadlock, see :data:`HEAVY_LEASE_INHERITED_ENV`).
     """
+    if sleep is None:
+        import asyncio
+
+        sleep = asyncio.sleep
     label = label or heavy_audit.command_label(command)
     inherited = inherited_lease(directory, environ)
     if inherited is not None:

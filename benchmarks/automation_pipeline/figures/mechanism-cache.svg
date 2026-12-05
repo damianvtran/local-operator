@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="400" viewBox="0 0 960 400" role="img" aria-labelledby="title desc" font-family="Arial, Helvetica, sans-serif">
+<title id="title">Where the 51% cost difference shows up: Turn-1 cache mix &amp; cumulative tokens</title><desc id="desc">Shared prompt prefix (273f6d193a98) · 2 catalog tools observed · warmup excluded</desc>
+<rect x="0.5" y="0.5" width="959" height="399" fill="#ffffff" stroke="#d0d7de" stroke-width="1" rx="12"/>
+<text x="32.00" y="38.00" dy="0.35em" text-anchor="start" font-size="22" font-weight="bold" fill="#0f172a">Where the 51% cost difference shows up: Turn-1 cache mix &amp; cumulative tokens</text>
+<text x="32.00" y="68.00" dy="0.35em" text-anchor="start" font-size="14" font-weight="normal" fill="#475569">Shared prompt prefix (273f6d193a98) · 2 catalog tools observed · warmup excluded</text>
+<line x1="32.00" y1="90.00" x2="928.00" y2="90.00" stroke="#e2e8f0" stroke-width="1"/>
+<text x="32.00" y="114.00" dy="0.35em" text-anchor="start" font-size="16" font-weight="bold" fill="#0f172a">Turn-1 input tokens</text>
+<text x="32.00" y="137.00" dy="0.35em" text-anchor="start" font-size="12" font-weight="normal" fill="#64748b">Mean per extraction · % of all Turn-1 input</text>
+<text x="476.00" y="114.00" dy="0.35em" text-anchor="start" font-size="16" font-weight="bold" fill="#0f172a">Cumulative tokens &amp; cost across all 36 records</text>
+<text x="32.00" y="160.00" dy="0.35em" text-anchor="start" font-size="13" font-weight="bold" fill="#0f172a">local-operator</text>
+<rect x="32.000" y="172.000" width="306.294" height="13.000" rx="0" fill="#3b82f6"/>
+<rect x="32.000" y="195.000" width="8.000" height="8.000" rx="2" fill="#3b82f6"/>
+<text x="46.00" y="199.00" dy="0.35em" text-anchor="start" font-size="12" font-weight="normal" fill="#0f172a">9,473 read · 99.6%</text>
+<rect x="338.294" y="172.000" width="1.121" height="13.000" rx="0" fill="#d97706"/>
+<rect x="237.000" y="195.000" width="8.000" height="8.000" rx="2" fill="#d97706"/>
+<text x="251.00" y="199.00" dy="0.35em" text-anchor="start" font-size="12" font-weight="normal" fill="#0f172a">35 write (5m) · 0.4%</text>
+<rect x="339.415" y="172.000" width="0.129" height="13.000" rx="0" fill="#94a3b8"/>
+<rect x="32.000" y="211.000" width="8.000" height="8.000" rx="2" fill="#94a3b8"/>
+<text x="46.00" y="215.00" dy="0.35em" text-anchor="start" font-size="12" font-weight="normal" fill="#0f172a">4 fresh input · 0.0%</text>
+<text x="32.00" y="242.00" dy="0.35em" text-anchor="start" font-size="13" font-weight="bold" fill="#0f172a">Claude Code</text>
+<rect x="32.000" y="254.000" width="86.071" height="13.000" rx="0" fill="#3b82f6"/>
+<rect x="32.000" y="277.000" width="8.000" height="8.000" rx="2" fill="#3b82f6"/>
+<text x="46.00" y="281.00" dy="0.35em" text-anchor="start" font-size="12" font-weight="normal" fill="#0f172a">2,662 read · 24.8%</text>
+<rect x="118.071" y="254.000" width="260.693" height="13.000" rx="0" fill="#d97706"/>
+<rect x="237.000" y="277.000" width="8.000" height="8.000" rx="2" fill="#d97706"/>
+<text x="251.00" y="281.00" dy="0.35em" text-anchor="start" font-size="12" font-weight="normal" fill="#0f172a">8,063 write (5m) · 75.2%</text>
+<rect x="378.764" y="254.000" width="0.065" height="13.000" rx="0" fill="#94a3b8"/>
+<rect x="32.000" y="293.000" width="8.000" height="8.000" rx="2" fill="#94a3b8"/>
+<text x="46.00" y="297.00" dy="0.35em" text-anchor="start" font-size="12" font-weight="normal" fill="#0f172a">2 fresh input · 0.0%</text>
+<line x1="32.00" y1="307.00" x2="420.00" y2="307.00" stroke="#e2e8f0" stroke-width="1"/>
+<line x1="32.00" y1="307.00" x2="32.00" y2="312.00" stroke="#e2e8f0" stroke-width="1"/>
+<text x="32.00" y="325.00" dy="0.35em" text-anchor="start" font-size="11" font-weight="normal" fill="#64748b">0</text>
+<line x1="161.33" y1="307.00" x2="161.33" y2="312.00" stroke="#e2e8f0" stroke-width="1"/>
+<text x="161.33" y="325.00" dy="0.35em" text-anchor="middle" font-size="11" font-weight="normal" fill="#64748b">4k</text>
+<line x1="290.67" y1="307.00" x2="290.67" y2="312.00" stroke="#e2e8f0" stroke-width="1"/>
+<text x="290.67" y="325.00" dy="0.35em" text-anchor="middle" font-size="11" font-weight="normal" fill="#64748b">8k</text>
+<line x1="420.00" y1="307.00" x2="420.00" y2="312.00" stroke="#e2e8f0" stroke-width="1"/>
+<text x="420.00" y="325.00" dy="0.35em" text-anchor="end" font-size="11" font-weight="normal" fill="#64748b">12k</text>
+<text x="32.00" y="353.00" dy="0.35em" text-anchor="start" font-size="12" font-weight="normal" fill="#475569">SDK: the static prefix is cached across extractions.</text>
+<text x="32.00" y="374.00" dy="0.35em" text-anchor="start" font-size="12" font-weight="normal" fill="#475569">Claude Code: standard single-prompt --print invocation.</text>
+<text x="476.00" y="144.00" dy="0.35em" text-anchor="start" font-size="12" font-weight="normal" fill="#64748b">Each bucket scaled to its row max</text>
+<text x="476.00" y="174.00" dy="0.35em" text-anchor="start" font-size="14" font-weight="bold" fill="#0f172a">5m cache writes</text>
+<rect x="855.000" y="162.000" width="73.000" height="24.000" rx="6" fill="#f0fdfa"/>
+<text x="891.00" y="174.00" dy="0.35em" text-anchor="middle" font-size="13" font-weight="bold" fill="#0f766e">−74.0%</text>
+<text x="476.00" y="197.00" dy="0.35em" text-anchor="start" font-size="11" font-weight="normal" fill="#475569">local-operator</text>
+<rect x="563.000" y="193.000" width="46.529" height="8.000" rx="2" fill="#0f766e"/>
+<text x="928.00" y="197.00" dy="0.35em" text-anchor="end" font-size="12" font-weight="normal" fill="#0f172a">112,159 tokens · $0.308</text>
+<text x="476.00" y="215.00" dy="0.35em" text-anchor="start" font-size="11" font-weight="normal" fill="#475569">Claude Code</text>
+<rect x="563.000" y="211.000" width="179.000" height="8.000" rx="2" fill="#475569"/>
+<text x="928.00" y="215.00" dy="0.35em" text-anchor="end" font-size="12" font-weight="normal" fill="#0f172a">431,481 tokens · $1.187</text>
+<text x="476.00" y="252.00" dy="0.35em" text-anchor="start" font-size="14" font-weight="bold" fill="#0f172a">Cache reads</text>
+<rect x="855.000" y="240.000" width="73.000" height="24.000" rx="6" fill="#f0fdfa"/>
+<text x="891.00" y="252.00" dy="0.35em" text-anchor="middle" font-size="13" font-weight="bold" fill="#0f766e">−5.7%</text>
+<text x="476.00" y="275.00" dy="0.35em" text-anchor="start" font-size="11" font-weight="normal" fill="#475569">local-operator</text>
+<rect x="563.000" y="271.000" width="168.770" height="8.000" rx="2" fill="#0f766e"/>
+<text x="928.00" y="275.00" dy="0.35em" text-anchor="end" font-size="12" font-weight="normal" fill="#0f172a">1,054,684 tokens · $0.116</text>
+<text x="476.00" y="293.00" dy="0.35em" text-anchor="start" font-size="11" font-weight="normal" fill="#475569">Claude Code</text>
+<rect x="563.000" y="289.000" width="179.000" height="8.000" rx="2" fill="#475569"/>
+<text x="928.00" y="293.00" dy="0.35em" text-anchor="end" font-size="12" font-weight="normal" fill="#0f172a">1,118,615 tokens · $0.123</text>
+<text x="476.00" y="330.00" dy="0.35em" text-anchor="start" font-size="14" font-weight="bold" fill="#0f172a">Output tokens</text>
+<rect x="855.000" y="318.000" width="73.000" height="24.000" rx="6" fill="#f1f5f9"/>
+<text x="891.00" y="330.00" dy="0.35em" text-anchor="middle" font-size="13" font-weight="bold" fill="#475569">+9.8%</text>
+<text x="476.00" y="353.00" dy="0.35em" text-anchor="start" font-size="11" font-weight="normal" fill="#475569">local-operator</text>
+<rect x="563.000" y="349.000" width="179.000" height="8.000" rx="2" fill="#0f766e"/>
+<text x="928.00" y="353.00" dy="0.35em" text-anchor="end" font-size="12" font-weight="normal" fill="#0f172a">34,626 tokens · $0.381</text>
+<text x="476.00" y="371.00" dy="0.35em" text-anchor="start" font-size="11" font-weight="normal" fill="#475569">Claude Code</text>
+<rect x="563.000" y="367.000" width="162.985" height="8.000" rx="2" fill="#475569"/>
+<text x="928.00" y="371.00" dy="0.35em" text-anchor="end" font-size="12" font-weight="normal" fill="#0f172a">31,528 tokens · $0.347</text>
+</svg>

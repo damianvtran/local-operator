@@ -7,6 +7,7 @@ import logging
 import os  # Added os
 import re
 import shutil
+import stat
 import tempfile
 import threading
 import time
@@ -53,6 +54,7 @@ from local_operator.model.suggestion import (
 )
 from local_operator.optional import missing_extra_error
 from local_operator.paths import default_agent_cwd
+from local_operator.stat_cache import StatFileCache
 from local_operator.types import Schedule  # Keep existing Schedule import
 from local_operator.types import (
     AgentState,
@@ -775,6 +777,16 @@ class AgentImport:
     model_notice: Optional[ModelNotice] = None
 
 
+# Stat-validated YAML parse cache for ``agent.yml`` manifests keyed by
+# ``(path, st_dev, st_ino, st_size, st_mtime_ns)``. Always returns a deep copy
+# so callers mutating an ``AgentData`` instance never poison the cache.
+_AGENT_YAML_CACHE: StatFileCache["AgentData"] = StatFileCache(maxsize=1024)
+
+
+def _clone_agent_data(agent: "AgentData") -> "AgentData":
+    return agent.model_copy(deep=True)
+
+
 class AgentRegistry:
     """
     Registry for managing agents and their conversation histories.
@@ -978,6 +990,10 @@ class AgentRegistry:
         # as before. Imported lazily to match the module's other agent_avatar uses.
         from local_operator.agent_avatar import _read_manifest_text
 
+        def _load_agent_yaml(path: Path) -> AgentData:
+            agent_data = yaml.safe_load(_read_manifest_text(path))
+            return AgentData.model_validate(agent_data)
+
         for agent_dir in self.agents_dir.iterdir():
             if not agent_dir.is_dir():
                 continue
@@ -995,9 +1011,23 @@ class AgentRegistry:
                 continue
 
             try:
-                agent_data = yaml.safe_load(_read_manifest_text(agent_config_file))
-
-                agent = AgentData.model_validate(agent_data)
+                # ``os.stat`` follows symlinks (matching ``_read_manifest_text``)
+                # and never blocks on a FIFO; non-regular files still pass
+                # straight into ``_read_manifest_text`` so they land in
+                # ``incomplete`` with the exact same error.
+                info = os.stat(agent_config_file)
+                if not stat.S_ISREG(info.st_mode):
+                    agent = _load_agent_yaml(agent_config_file)
+                else:
+                    loaded_agent = _AGENT_YAML_CACHE.get_or_load(
+                        agent_config_file,
+                        _load_agent_yaml,
+                        copy_fn=_clone_agent_data,
+                        stat_result=info,
+                    )
+                    if loaded_agent is None:
+                        raise ValueError("empty agent metadata")
+                    agent = loaded_agent
                 agents[agent.id] = agent
                 if not is_conforming_agent_id(agent.id):
                     # A REPAIR SUGGESTION, NOT AN UNREADABLE DEFINITION (review round 2).
@@ -1154,6 +1184,7 @@ class AgentRegistry:
                 agent_dir / "agent.yml",
                 yaml.dump(agent_metadata.model_dump(), default_flow_style=False),
             )
+            _AGENT_YAML_CACHE.invalidate(agent_dir / "agent.yml")
         except Exception as e:
             # Remove from in-memory if file save fails
             self._agents.pop(agent_metadata.id)
@@ -1488,6 +1519,7 @@ class AgentRegistry:
         if agent_dir.exists():
             try:
                 shutil.rmtree(agent_dir)
+                _AGENT_YAML_CACHE.invalidate(agent_dir / "agent.yml")
             except Exception as e:
                 raise Exception(f"Failed to delete agent directory: {str(e)}")
 

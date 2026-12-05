@@ -137,6 +137,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterator
 from uuid import uuid4
 
+from local_operator.harness.intent import INTENT_FIELD, sanitize_intent
 from local_operator.session import open_trace
 from local_operator.session.condensed_projection import (
     CondensedRunSummary,
@@ -208,7 +209,27 @@ CROSS_SESSION_TOOL_NAME = "send"
 #: and ``tail_facts`` (witnessed byte-range pointers for frontend checkpoint,
 #: spend, usage, and model-selection evidence). Preserves ``naming`` via
 #: ``preserved_naming`` when v8 caches are discarded.
-TRANSCRIPT_INDEX_VERSION = 9
+#: 10: populates bounded, deduplicated tool ``intents`` (and cross-session
+#: split) on each ``CondensedSegmentSummary`` inside ``condensed_runs``.
+#: Discards v9 caches on rebuild while preserving ``naming`` via
+#: ``preserved_naming``.
+#: 11: reprojects ``condensed_runs`` under the unified single-tier rules
+#: (paintable between-call prose stays visible and splits segments in
+#: ``by-turn`` mode; failed/stopped/not-run tools, mid-turn compaction,
+#: image-bearing ``read`` calls, and non-error ``hub_message`` receipts roll
+#: into their enclosing tool group). Discards v10 caches on rebuild while
+#: preserving ``naming`` via ``preserved_naming``.
+#: 12: populates ``receipt_sender`` on single-receipt collapsed
+#: ``CondensedSegmentSummary`` entries (``peer``, ``hub_message``, and
+#: ``team_bridge_message``) so collapsed single-receipt bars display
+#: ``Message from <sender>`` directly from persisted condensed history.
+#: Discards v11 caches on rebuild while preserving ``naming`` via
+#: ``preserved_naming``.
+#: 13: keeps ``ask_response`` and ``ask_timeout`` visible outside collapsed
+#: tool groups via ``stays_visible_while_collapsed`` (matching Desktop
+#: ``turn-collapse-model.ts``). Discards v12 caches on rebuild while preserving
+#: ``naming`` via ``preserved_naming``.
+TRANSCRIPT_INDEX_VERSION = 13
 
 #: Per-doc cap on stored message text. A match beyond the cap is a stated miss.
 DOC_TEXT_CAP = 32 * 1024
@@ -2413,6 +2434,8 @@ class _Row:
     declared_call_ids: tuple[str, ...] = ()
     #: Non-empty ``tool_op(args)`` values keyed by ``tool_call_id`` on an assistant row.
     declared_call_ops: dict[str, str] | None = None
+    #: Sanitized ``arguments["i"]`` intent strings keyed by ``tool_call_id`` on an assistant row.
+    declared_call_intents: dict[str, str] | None = None
     #: Tail-fact discriminator for cold-open pointer tracking:
     #: ``"frontend_checkpoint" | "spend" | "selected_model" | "shrink" | None``.
     tail_fact_kind: str | None = None
@@ -2739,13 +2762,14 @@ def _tail_fact_kind_from_entry(entry: dict[str, Any]) -> tuple[str | None, bool]
 
 def _declared_calls_from_payload(
     payload: dict[str, Any],
-) -> tuple[tuple[str, ...], dict[str, str] | None]:
-    """Extract declared ``tool_calls`` ids and non-empty ``tool_op`` values."""
+) -> tuple[tuple[str, ...], dict[str, str] | None, dict[str, str] | None]:
+    """Extract declared ``tool_calls`` ids, non-empty ``tool_op`` values, and intents."""
     raw_calls = payload.get("tool_calls")
     if not isinstance(raw_calls, list) or not raw_calls:
-        return (), None
+        return (), None, None
     ids: list[str] = []
     ops: dict[str, str] = {}
+    intents: dict[str, str] = {}
     for call in raw_calls:
         if not isinstance(call, dict):
             continue
@@ -2758,7 +2782,10 @@ def _declared_calls_from_payload(
             op = tool_op(args)
             if op:
                 ops[cid] = op
-    return tuple(ids), (ops or None)
+            intent = sanitize_intent(args.get(INTENT_FIELD))
+            if intent:
+                intents[cid] = intent
+    return tuple(ids), (ops or None), (intents or None)
 
 
 def _classify(
@@ -2933,8 +2960,8 @@ def _classify(
                     tail_fact_kind=tf_kind,
                     has_valid_usage=valid_usage,
                 )
-            declared_ids, declared_ops = (
-                _declared_calls_from_payload(payload) if role == "assistant" else ((), None)
+            declared_ids, declared_ops, declared_intents = (
+                _declared_calls_from_payload(payload) if role == "assistant" else ((), None, None)
             )
             return make_row(
                 ordinal=ordinal,
@@ -2947,6 +2974,7 @@ def _classify(
                 condense_record=cond_rec,
                 declared_call_ids=declared_ids,
                 declared_call_ops=declared_ops,
+                declared_call_intents=declared_intents,
                 tail_fact_kind=tf_kind,
                 has_valid_usage=valid_usage,
             )
@@ -3424,6 +3452,7 @@ class _Derivation:
         self._has_prior_condensed_runs = has_prior_condensed_runs
         self._cond_rows: list[RawRunRow] = []
         self._cond_call_ops: dict[str, str] = {}
+        self._cond_call_intents: dict[str, str] = {}
         self._cond_opens_with_user = False
         self._cond_last_painter: CondenseRecord | None = None
         self._cond_saw_terminal = False
@@ -3481,6 +3510,7 @@ class _Derivation:
             self._condensed_runs.append(summary)
         self._cond_rows = []
         self._cond_call_ops.clear()
+        self._cond_call_intents.clear()
         self._cond_opens_with_user = False
         self._cond_last_painter = None
         self._cond_saw_terminal = False
@@ -3499,8 +3529,23 @@ class _Derivation:
             return
         if row.declared_call_ops:
             self._cond_call_ops.update(row.declared_call_ops)
-        if rec.kind == "tool" and not rec.tool_op and rec.tool_call_id in self._cond_call_ops:
-            rec = replace(rec, tool_op=self._cond_call_ops[rec.tool_call_id])
+        if row.declared_call_intents:
+            self._cond_call_intents.update(row.declared_call_intents)
+        if rec.kind == "tool":
+            patched_op = (
+                self._cond_call_ops[rec.tool_call_id]
+                if (not rec.tool_op and rec.tool_call_id in self._cond_call_ops)
+                else rec.tool_op
+            )
+            # Match durable_record_from_entry precedence: assistant tool_calls["i"]
+            # overrides any fallback intent carried on the tool row itself.
+            patched_intent = (
+                self._cond_call_intents[rec.tool_call_id]
+                if rec.tool_call_id in self._cond_call_intents
+                else rec.intent
+            )
+            if patched_op != rec.tool_op or patched_intent != rec.intent:
+                rec = replace(rec, tool_op=patched_op, intent=patched_intent)
 
         raw_item = RawRunRow(
             seq=row.ordinal,

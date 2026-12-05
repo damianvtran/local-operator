@@ -184,6 +184,102 @@ def test_configure_model_anthropic_spec(mock_credential_manager):
     assert config.temperature is None
 
 
+def test_configure_model_anthropic_and_openai_base_url_env_overrides(
+    mock_credential_manager, monkeypatch
+):
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    for ant_provider in ("anthropic", "anthropic-key"):
+        assert (
+            configure_model(
+                ant_provider, "claude-sonnet-5-5", mock_credential_manager
+            ).spec.base_url
+            == "https://api.anthropic.com"
+        )
+        assert (
+            build_model_spec(ant_provider, "claude-sonnet-5-5").base_url
+            == "https://api.anthropic.com"
+        )
+    for oai_provider in ("openai", "openai-api-key", "openai-device"):
+        assert (
+            configure_model(oai_provider, "gpt-6.2-sol", mock_credential_manager).spec.base_url
+            == "https://api.openai.com/v1"
+        )
+        assert build_model_spec(oai_provider, "gpt-6.2-sol").base_url == "https://api.openai.com/v1"
+
+    # Valid http/https overrides take effect with trailing slash stripped across
+    # canonical providers and all login flavours (including build_model_spec).
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://127.0.0.1:41234/")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://proxy.example.com/v1/")
+    for ant_provider in ("anthropic", "anthropic-key"):
+        assert (
+            configure_model(
+                ant_provider, "claude-sonnet-5-5", mock_credential_manager
+            ).spec.base_url
+            == "http://127.0.0.1:41234"
+        )
+        assert (
+            build_model_spec(ant_provider, "claude-sonnet-5-5").base_url == "http://127.0.0.1:41234"
+        )
+    for oai_provider in ("openai", "openai-api-key", "openai-device"):
+        assert (
+            configure_model(oai_provider, "gpt-6.2-sol", mock_credential_manager).spec.base_url
+            == "https://proxy.example.com/v1"
+        )
+        assert (
+            build_model_spec(oai_provider, "gpt-6.2-sol").base_url == "https://proxy.example.com/v1"
+        )
+
+    # IPv6 loopback URLs remain valid.
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://[::1]:8080/")
+    assert (
+        configure_model("anthropic-key", "claude-sonnet-5-5", mock_credential_manager).spec.base_url
+        == "http://[::1]:8080"
+    )
+
+    # Non-http(s) or malformed strings are strictly ignored; defaults remain intact.
+    for bad in (
+        "file:///etc/passwd",
+        "ftp://proxy.local",
+        "not-a-url",
+        "   ",
+        "http://bad url",
+        "http://:8080",
+        "http://127.0.0.1:notaport",
+        "http://127.0.0.1:",
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:65536",
+        "http://user@127.0.0.1:8080",
+        "http://user:pass@127.0.0.1:8080",
+        "http://@127.0.0.1:8080",
+        "http://127.0.0.1:8080?q=1",
+        "http://127.0.0.1:8080?",
+        "http://127.0.0.1:8080#frag",
+        "http://127.0.0.1:8080#",
+        "http://[::1",
+    ):
+        monkeypatch.setenv("ANTHROPIC_BASE_URL", bad)
+        monkeypatch.setenv("OPENAI_BASE_URL", bad)
+        assert (
+            configure_model("anthropic", "claude-sonnet-5-5", mock_credential_manager).spec.base_url
+            == "https://api.anthropic.com"
+        )
+        assert (
+            configure_model(
+                "anthropic-key", "claude-sonnet-5-5", mock_credential_manager
+            ).spec.base_url
+            == "https://api.anthropic.com"
+        )
+        assert (
+            configure_model("openai", "gpt-6.2-sol", mock_credential_manager).spec.base_url
+            == "https://api.openai.com/v1"
+        )
+        assert (
+            configure_model("openai-api-key", "gpt-6.2-sol", mock_credential_manager).spec.base_url
+            == "https://api.openai.com/v1"
+        )
+
+
 def test_configure_model_kimi_base_url(mock_credential_manager):
     config = configure_model("kimi", "moonshot-v1-8k", mock_credential_manager)
     assert config.spec.base_url == "https://api.moonshot.cn/v1"
@@ -6093,6 +6189,66 @@ async def test_paid_shared_bypass_blocks_only_exhausted_spark(tmp_path) -> None:
         assert not store.is_blocked_for_model(row.id, "openai", "gpt-spark")
     finally:
         await stream.close()
+        store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["oauth", "api_key"])
+async def test_preflight_row_is_tagged_with_its_accounts_identity_and_ref(tmp_path, route) -> None:
+    """The preflight's per-account cache row names the account it measured.
+
+    Through the real configure wiring: the fetch backfills neither field, so an
+    untagged row reached the desktop panel as a nameless report that no card
+    could claim. The ref is the SAME spelling the controller stamps on its own
+    reports (``ProviderController._credential_ref``), or a reset chip beside
+    the preflight's numbers would name a different login than the panel's.
+
+    The API-key route stays UNTAGGED: its row is keyed by a digest of the
+    secret, which is not an account label a card could be named by.
+    """
+    from local_operator.providers.controller import ProviderController
+    from local_operator.providers.usage_cache import (
+        UsageCacheStore,
+        account_preflight_key,
+        fingerprint_secret,
+    )
+
+    store = AuthStore(tmp_path / "auth.db")
+    if route == "oauth":
+        row = store.upsert_credential(
+            "anthropic", {**_oauth("oauth-b", "account-b"), "email": "b@example.com"}
+        )
+        label = "b@example.com"
+        expected = ("b@example.com", ProviderController._credential_ref(row))
+    else:
+        store.upsert_credential("anthropic", {"key": "sk-ant-synthetic", "source": "login"})
+        label = fingerprint_secret("sk-ant-synthetic")
+        expected = (None, None)
+    stream = create_stream_fn(
+        store, {"retry": {"usageAwareFallback": True}}, session_id="synthetic-tag"
+    )
+    cache = UsageCacheStore(tmp_path / "usage.db")
+    stream._usage_cache = cache
+    try:
+        with patch(
+            "local_operator.providers.usage.fetch_usage", return_value=_anthropic_usage(20.0)
+        ):
+            if route == "oauth":
+                await stream.preflight_usage(
+                    ModelSpec(provider="anthropic", model_id="claude-opus")
+                )
+            else:
+                # The boundary preflight returns early for an API-key access;
+                # the key is probed on the fallback-availability route.
+                await stream._provider_quota_availability(
+                    "anthropic", "claude-opus", reserve_percent=10, cache={}
+                )
+        cached = cache.get(account_preflight_key("anthropic", label))
+        assert cached is not None
+        assert (cached[0].identity, cached[0].credential_ref) == expected
+    finally:
+        await stream.close()
+        cache.close()
         store.close()
 
 

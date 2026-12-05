@@ -139,6 +139,37 @@ jobs:
               } >> "$GITHUB_STEP_SUMMARY"
               exit 0
             fi
+            # Even on a `chore(release)` push to `main`, a strictly verified
+            # 1-line `pyproject.toml` version bump changes zero runtime code
+            # and is already checked by `release-gate.yml` (release invariants +
+            # 3-Python wheel smoke) and `full-suite.yml` on the exact SHA.
+            base="$(git rev-parse --verify --quiet 'HEAD^1^{commit}' 2>/dev/null || true)"
+            if [ -n "$base" ] && git cat-file -e "$base:scripts/ci_scope.py" 2>/dev/null; then
+              git show "$base:scripts/ci_scope.py" > "$RUNNER_TEMP/ci_scope.py"
+              is_bump="$(python - "$RUNNER_TEMP/ci_scope.py" "$base" "$GITHUB_WORKSPACE" <<'PY'
+          import importlib.util, pathlib, sys
+          spec = importlib.util.spec_from_file_location("ci_scope_base", sys.argv[1])
+          mod = importlib.util.module_from_spec(spec)
+          sys.modules[spec.name] = mod
+          spec.loader.exec_module(mod)
+          root = pathlib.Path(sys.argv[3])
+          paths = mod.collect_paths(sys.argv[2], False, cwd=root)
+          diff = mod.manifest_diff(sys.argv[2], False, cwd=root)
+          print("true" if (paths is not None and mod.is_release_bump(paths, diff)) else "false")
+          PY
+              )"
+              if [ "$is_bump" = "true" ]; then
+                for flag in lint types budget unit packaging tui windows xplat audit cli server i18n; do
+                  echo "${flag}=false" >> "$GITHUB_OUTPUT"
+                done
+                {
+                  echo "## Change classification"
+                  echo ""
+                  echo "Verified 1-line \`pyproject.toml\` release-bump push to \`main\`: skipping duplicate full-repo \`ci.yml\` (covered by \`release-gate.yml\` + \`full-suite.yml\` + \`publish.yml\`)."
+                } >> "$GITHUB_STEP_SUMMARY"
+                exit 0
+              fi
+            fi
           fi
           base="$(git rev-parse HEAD^1 2>/dev/null || true)"
           if [ -n "$base" ] && git cat-file -e "$base:scripts/ci_scope.py" 2>/dev/null; then
@@ -410,8 +441,13 @@ jobs:
       needs.changes.outputs.packaging != 'false'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    outputs:
+      packaging_pythons: ${{ steps.packaging_scope.outputs.packaging_pythons }}
+      upgrade_smoke: ${{ steps.packaging_scope.outputs.upgrade_smoke }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
 
       - name: Set up Python
         uses: actions/setup-python@v7
@@ -434,11 +470,24 @@ jobs:
           cache: pnpm
           cache-dependency-path: local_operator/mobile/web/pnpm-lock.yaml
 
+      - name: Restore cached mobile web bundle
+        id: mobile_web_cache
+        uses: actions/cache@v4
+        with:
+          path: local_operator/mobile/web/dist
+          key: mobile-web-dist-v2-${{ hashFiles('local_operator/mobile/web/**', '!local_operator/mobile/web/dist/**', '!local_operator/mobile/web/node_modules/**') }}
+
       - name: Build the mobile web bundle
         working-directory: local_operator/mobile/web
+        env:
+          MOBILE_WEB_CACHE_HIT: ${{ steps.mobile_web_cache.outputs.cache-hit }}
         run: |
-          pnpm install --frozen-lockfile
-          pnpm build
+          if [ "${MOBILE_WEB_CACHE_HIT:-}" = "true" ] && [ -f dist/index.html ]; then
+            echo "Reusing cached mobile web bundle (dist/index.html present)"
+          else
+            pnpm install --frozen-lockfile
+            pnpm build
+          fi
 
       - name: Build the wheel
         run: |
@@ -460,6 +509,73 @@ jobs:
           path: dist/packaging-smoke/*.whl
           overwrite: true
 
+      # Scope PR `packaging-smoke` interpreter matrix and team-session upgrade
+      # smoke: full ["3.12", "3.13", "3.14"] + upgrade smoke on nightly/dispatch
+      # or PRs touching manifest/lock/workflows/packaging scripts; ordinary PRs
+      # run Python 3.13 only and run upgrade smoke only when session/team/network
+      # paths changed (release-gate.yml + nightly always run all 3 Pythons).
+      - name: Scope packaging-smoke matrix
+        id: packaging_scope
+        run: |
+          python - <<'PY'
+          import os, pathlib, subprocess
+
+          out = pathlib.Path(os.environ["GITHUB_OUTPUT"])
+          full_pythons = '["3.12", "3.13", "3.14"]'
+          pr_pythons = '["3.13"]'
+
+          def emit(pythons: str, upgrade: bool, reason: str) -> None:
+              print(f"packaging scope: pythons={pythons} upgrade_smoke={upgrade} ({reason})")
+              with out.open("a", encoding="utf-8") as fh:
+                  fh.write(f"packaging_pythons={pythons}\n")
+                  fh.write(f"upgrade_smoke={'true' if upgrade else 'false'}\n")
+
+          if os.environ.get("GITHUB_EVENT_NAME") != "pull_request":
+              emit(full_pythons, True, "non-PR event")
+              raise SystemExit(0)
+
+          proc = subprocess.run(
+              ["git", "diff", "-z", "--name-only", "--no-renames", "HEAD^1", "HEAD"],
+              capture_output=True,
+              text=True,
+          )
+          if proc.returncode != 0:
+              emit(full_pythons, True, "git diff failed (fail-open)")
+              raise SystemExit(0)
+
+          changed = [p for p in proc.stdout.split("\0") if p]
+          if not changed:
+              emit(full_pythons, True, "empty diff (fail-open)")
+              raise SystemExit(0)
+
+          full_exact = {
+              "pyproject.toml",
+              "uv.lock",
+              "scripts/smoke_wheel.py",
+              "scripts/smoke_team_session_upgrade.py",
+              "scripts/slim_wheel.py",
+              "scripts/check_dist_size.py",
+          }
+          if any(p in full_exact or p.startswith(".github/") for p in changed):
+              emit(full_pythons, True, "manifest/workflow/packaging-script touched")
+              raise SystemExit(0)
+
+          upgrade_prefixes = (
+              "local_operator/session/",
+              "local_operator/teams/",
+              "local_operator/team_bridge/",
+              "local_operator/network/",
+          )
+          upgrade_exact = {
+              "local_operator/session_factory.py",
+              "local_operator/server/app.py",
+          }
+          run_upgrade = any(
+              p in upgrade_exact or p.startswith(upgrade_prefixes) for p in changed
+          )
+          emit(pr_pythons, run_upgrade, f"{len(changed)} changed path(s)")
+          PY
+
   packaging-smoke:
     needs: [changes, packaging-smoke-build]
     if: >-
@@ -470,9 +586,9 @@ jobs:
     timeout-minutes: 10
     strategy:
       fail-fast: false
-      max-parallel: 1
+      max-parallel: 3
       matrix:
-        python-version: ["3.12", "3.13", "3.14"]
+        python-version: ${{ fromJSON(needs.packaging-smoke-build.outputs.packaging_pythons || '["3.12", "3.13", "3.14"]') }}
     steps:
       - uses: actions/checkout@v7
 
@@ -480,8 +596,12 @@ jobs:
         uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
-          cache: pip
-          cache-dependency-path: pyproject.toml
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: pyproject.toml
 
       - uses: actions/download-artifact@v8
         with:
@@ -489,10 +609,17 @@ jobs:
           path: dist/packaging-smoke
 
       - name: Install and start the built wheel
+        env:
+          LOP_SMOKE_USE_UV: "1"
         run: python scripts/smoke_wheel.py --wheel dist/packaging-smoke/local_operator-*.whl
 
       - name: Resume pre-binding team sessions after upgrading
-        if: matrix.python-version == '3.12'
+        if: >-
+          needs.packaging-smoke-build.outputs.upgrade_smoke != 'false' &&
+          (matrix.python-version == '3.12' ||
+           (matrix.python-version == '3.13' && needs.packaging-smoke-build.outputs.packaging_pythons == '["3.13"]'))
+        env:
+          LOP_SMOKE_USE_UV: "1"
         run: python scripts/smoke_team_session_upgrade.py --wheel dist/packaging-smoke/local_operator-*.whl
 
   # Scoped PR `pyright` (changed .py files + depth-1 reverse importers via
@@ -567,46 +694,154 @@ jobs:
         if: steps.pyright_targets.outputs.mode != 'none'
         shell: bash
         env:
-          NODE_OPTIONS: "--max-old-space-size=8192"
+          # Pyright 1.1.414 CLI `--threads N` spawns N separate child_process
+          # Node workers, each inheriting NODE_OPTIONS independently (no shared
+          # heap cap across CLI workers). 2 workers x 6144 MB caps combined V8
+          # old-space at 12288 MB on the 16 GB 4-vCPU ubuntu-latest runner
+          # (per-worker cache eviction fires at ~90% of 6144 MB), replacing the
+          # single-threaded 8255 MB / 707s cliff (run 46705125955) while keeping
+          # comfortable OS headroom and satisfying ci_heap >= local NODE_HEAP_MB.
+          NODE_OPTIONS: "--max-old-space-size=6144"
           PYRIGHT_MODE: ${{ steps.pyright_targets.outputs.mode }}
+          PYRIGHT_THREADS: "2"
+          PYRIGHT_AGG_WARN_MB: "12288"
         run: |
-          heap_mb=8192
-          time_log="$RUNNER_TEMP/pyright-time.txt"
-          start=$SECONDS
-          rc=0
-          run_pyright() {
-            if [ "$PYRIGHT_MODE" = "changed" ]; then
-              xargs -0 pyright < "$RUNNER_TEMP/pyright_files.txt"
-            else
-              pyright
-            fi
-          }
-          if [ -x /usr/bin/time ]; then
-            /usr/bin/time -v -o "$time_log" bash -c '
-              if [ "$PYRIGHT_MODE" = "changed" ]; then
-                xargs -0 pyright < "$RUNNER_TEMP/pyright_files.txt"
-              else
-                pyright
-              fi
-            ' || rc=$?
-          else
-            run_pyright || rc=$?
-          fi
-          wall=$((SECONDS - start))
-          peak_kb=$(awk -F': ' '/Maximum resident set size/ {print $2}' "$time_log" 2>/dev/null || true)
-          if [ -n "$peak_kb" ]; then
-            peak_mb=$((peak_kb / 1024))
-            msg="pyright (${PYRIGHT_MODE}) peak RSS ${peak_mb} MB (heap cap ${heap_mb} MB), wall ${wall}s, exit ${rc}"
-            if [ $((peak_mb * 100)) -gt $((heap_mb * 75)) ]; then
-              echo "::warning::${msg}: above 75% of the configured heap; raise it before the next OOM"
-            fi
-          else
-            msg="pyright (${PYRIGHT_MODE}) peak RSS unavailable (no GNU time), wall ${wall}s, exit ${rc}"
-          fi
-          echo "$msg"
-          echo "### pyright resource use" >> "$GITHUB_STEP_SUMMARY"
-          echo "$msg" >> "$GITHUB_STEP_SUMMARY"
-          exit "$rc"
+          heap_mb=6144
+          HEAP_MB="$heap_mb" python3 - <<'PY'
+          import os
+          import pathlib
+          import subprocess
+          import sys
+          import time
+
+          mode = os.environ.get("PYRIGHT_MODE", "full")
+          threads = os.environ.get("PYRIGHT_THREADS", "2")
+          heap_mb = int(os.environ.get("HEAP_MB", "6144"))
+          agg_warn_mb = int(os.environ.get("PYRIGHT_AGG_WARN_MB", "12288"))
+          runner_temp = pathlib.Path(os.environ["RUNNER_TEMP"])
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "")
+
+          def _snapshot_tree_rss_kb(root_pid: int) -> tuple[int, int, int]:
+              """Return (aggregate_rss_kb, max_single_rss_kb, proc_count) for root_pid + descendants."""
+              children: dict[int, list[int]] = {}
+              rss_by_pid: dict[int, int] = {}
+              if sys.platform.startswith("linux") and pathlib.Path("/proc").is_dir():
+                  for entry in pathlib.Path("/proc").iterdir():
+                      if not entry.name.isdigit():
+                          continue
+                      pid = int(entry.name)
+                      try:
+                          stat = (entry / "stat").read_text(encoding="utf-8", errors="replace")
+                          rp = stat.rfind(")")
+                          if rp < 0:
+                              continue
+                          fields = stat[rp + 2 :].split()
+                          if len(fields) < 2:
+                              continue
+                          ppid = int(fields[1])
+                          rss_kb = 0
+                          for line in (entry / "status").read_text(
+                              encoding="utf-8", errors="replace"
+                          ).splitlines():
+                              if line.startswith("VmRSS:"):
+                                  parts = line.split()
+                                  if len(parts) >= 2:
+                                      rss_kb = int(parts[1])
+                                  break
+                      except (OSError, ValueError):
+                          continue
+                      children.setdefault(ppid, []).append(pid)
+                      rss_by_pid[pid] = rss_kb
+              else:
+                  try:
+                      out = subprocess.check_output(
+                          ["ps", "-eo", "pid=,ppid=,rss="],
+                          text=True,
+                          stderr=subprocess.DEVNULL,
+                          timeout=2,
+                      )
+                  except (OSError, subprocess.SubprocessError):
+                      return 0, 0, 0
+                  for line in out.splitlines():
+                      parts = line.split()
+                      if len(parts) != 3:
+                          continue
+                      try:
+                          pid, ppid, rss_kb = int(parts[0]), int(parts[1]), int(parts[2])
+                      except ValueError:
+                          continue
+                      children.setdefault(ppid, []).append(pid)
+                      rss_by_pid[pid] = rss_kb
+              if root_pid not in rss_by_pid:
+                  return 0, 0, 0
+              stack = [root_pid]
+              seen: set[int] = set()
+              agg_kb = 0
+              max_kb = 0
+              while stack:
+                  cur = stack.pop()
+                  if cur in seen:
+                      continue
+                  seen.add(cur)
+                  rss = rss_by_pid.get(cur, 0)
+                  agg_kb += rss
+                  if rss > max_kb:
+                      max_kb = rss
+                  stack.extend(children.get(cur, ()))
+              return agg_kb, max_kb, len(seen)
+
+          if mode == "changed":
+              raw_paths = (runner_temp / "pyright_files.txt").read_bytes()
+              targets = [p.decode("utf-8") for p in raw_paths.split(b"\0") if p]
+              if not targets:
+                  sys.exit("pyright (changed): empty target list")
+              argv = ["pyright", "--threads", threads, *targets]
+          else:
+              argv = ["pyright", "--threads", threads]
+
+          t0 = time.monotonic()
+          proc = subprocess.Popen(argv)
+          peak_agg_kb = 0
+          peak_single_kb = 0
+          max_procs = 0
+          sample_idx = 0
+          while True:
+              agg_kb, single_kb, n_procs = _snapshot_tree_rss_kb(proc.pid)
+              if agg_kb > peak_agg_kb:
+                  peak_agg_kb = agg_kb
+              if single_kb > peak_single_kb:
+                  peak_single_kb = single_kb
+              if n_procs > max_procs:
+                  max_procs = n_procs
+              if proc.poll() is not None:
+                  break
+              time.sleep(0.05 if sample_idx < 10 else 0.25)
+              sample_idx += 1
+          rc = proc.wait()
+          wall = int(round(time.monotonic() - t0))
+
+          peak_agg_mb = peak_agg_kb // 1024
+          peak_single_mb = peak_single_kb // 1024
+          combined_cap_mb = heap_mb * max(int(threads), 1)
+          msg = (
+              f"pyright ({mode}, threads={threads}) aggregate peak RSS {peak_agg_mb} MB "
+              f"(max single proc {peak_single_mb} MB, max procs {max_procs}, "
+              f"per-worker cap {heap_mb} MB x {threads} = {combined_cap_mb} MB, "
+              f"runner warn {agg_warn_mb} MB), wall {wall}s, exit {rc}"
+          )
+          if peak_agg_mb > agg_warn_mb:
+              print(
+                  f"::warning::{msg}: aggregate RSS exceeds {agg_warn_mb} MB "
+                  f"(75% of 16 GB runner); lower PYRIGHT_THREADS or per-worker "
+                  f"--max-old-space-size before OOM",
+                  flush=True,
+              )
+          print(msg, flush=True)
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as fh:
+                  fh.write(f"### pyright resource use\n{msg}\n")
+          sys.exit(rc)
+          PY
 
       - name: Verify benchmark analysis and offline guards
         if: steps.pyright_targets.outputs.mode == 'full' || steps.pyright_targets.outputs.benchmarks_changed == 'true'
@@ -661,7 +896,7 @@ jobs:
         run: uv pip install --system --python "$(command -v python)" -e ".[dev]"
 
       - name: Run the cross-platform probe battery
-        run: python scripts/xplat_probe.py --json xplat-ubuntu.json --budget 1200
+        run: python scripts/xplat_probe.py --jobs 4 --json xplat-ubuntu.json --budget 1200
 
       - name: Upload the probe matrix
         if: always()
@@ -729,7 +964,7 @@ jobs:
           $env:USERPROFILE = $env:HOME
           $env:LOCAL_OPERATOR_CONFIG_DIR = Join-Path $env:HOME ".local-operator"
           New-Item -ItemType Directory -Force $env:HOME | Out-Null
-          python scripts/xplat_probe.py --json xplat-windows.json --budget 2400
+          python scripts/xplat_probe.py --jobs 4 --json xplat-windows.json --budget 2400
 
       - name: Upload the probe matrix
         if: always() && needs.changes.outputs.xplat != 'false'

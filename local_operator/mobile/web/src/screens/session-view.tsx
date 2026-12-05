@@ -39,7 +39,6 @@ import { PendingCard } from "../components/pending-card";
 import { SubagentsPanel } from "../components/subagents-panel";
 import { TodosPanel } from "../components/todos-panel";
 import { Transcript, TranscriptSkeleton } from "../components/transcript";
-import { WorkingLine } from "../components/working-line";
 import { SessionHealthControl, useResume } from "../components/session-health";
 import { sessionHealth } from "../lib/session-health";
 import { AboveComposerStack } from "../components/above-composer";
@@ -854,8 +853,8 @@ export function SessionScreen({
 
 	   The projection arrives over SSE, so the first frames of a cold open have
 	   no session data at all. This branch used to paint a header and one centred
-	   sentence, then mount the header, the transcript, the working line and the
-	   composer in a single commit when the projection landed — a full-layout
+	   sentence, then mount the header, transcript and composer in a single
+	   commit when the projection landed — a full-layout
 	   swap in which the composer APPEARED rather than being filled. Reserve the
 	   column instead: the same header row, the same transcript box (`flex-1`,
 	   holding a status line instead of rows) and the composer's box
@@ -1033,6 +1032,9 @@ export function SessionScreen({
 						hasOlder={projection.transcript_has_older}
 						pending={pendingEchoes}
 						streaming={projection.streaming}
+						activeBlocked={!connected || Boolean(blocking)}
+						activeFallbackElapsedS={projection.activity_started_s}
+						liveThinkingBar
 						revealEpoch={projectionRevealEpoch(projection, connected)}
 						topInset={0}
 						supplements={projection.supplements}
@@ -1048,21 +1050,10 @@ export function SessionScreen({
 						   row lands on the bottom edge, so a top-stacked skeleton here would
 						   swap top → bottom at the first row, the same jump D1 removed. */
 						emptyContent={projection.streaming ? <TranscriptSkeleton /> : undefined}
+						/* The transcript presents inline intent; the composer owns the fixed Stop. */
 					/>
 				</AskChipHostProvider>
 			)}
-
-			{/* THE WORKING LINE LIVES HERE, NOT IN THE TRANSCRIPT'S SCROLLING TAIL. It
-			    carries the turn's Stop, and a control inside the scroller is out of
-			    reach whenever the reader has scrolled up or the keyboard has shrunk
-			    the column. As a `shrink-0` sibling at a fixed 44 px it is always on
-			    screen while a turn is alive; the transcript above takes whatever
-			    height is left. */}
-			{projection.streaming ? (
-				<div className="shrink-0">
-					<WorkingLine activity={projection.activity} startedS={projection.activity_started_s} stopPid={sessionId} />
-				</div>
-			) : null}
 
 			{/* EVERYTHING BETWEEN THE TRANSCRIPT AND THE COMPOSER sits in ONE slot
 			    with one gap and one inset (`components/above-composer.tsx`), never

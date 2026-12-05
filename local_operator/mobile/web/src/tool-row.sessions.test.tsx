@@ -8,7 +8,7 @@
 // the truncating lane that lets a narrow phone shed its tail instead of the
 // name or the clock (the "the mode must survive" property the TUI's own
 // `_send_summary` records, on the phone).
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Transcript } from "./components/transcript";
 import type { TranscriptEntry } from "./types";
@@ -43,12 +43,13 @@ function entry(over: Partial<TranscriptEntry>): TranscriptEntry {
 
 describe("the phone's sessions tool row", () => {
 	it("shows the op-leading summary the daemon composed", () => {
-		render(
+		const { container } = render(
 			<Transcript
 				pid="1"
 				entries={[entry({ summary: "spawn · workstream · night-audit" })]}
 			/>,
 		);
+		fireEvent.click(container.querySelector("[data-condense-header]")!);
 		expect(screen.getByText("spawn · workstream · night-audit")).toBeTruthy();
 		expect(screen.getByText("sessions")).toBeTruthy();
 	});
@@ -56,7 +57,7 @@ describe("the phone's sessions tool row", () => {
 	it("keeps a stop and a peek on one target as two different rows", () => {
 		/* The defect class the leading op closes: both used to render as the
 		   same `op=…`-less target once the summary was the only text. */
-		render(
+		const { container } = render(
 			<Transcript
 				pid="1"
 				entries={[
@@ -65,6 +66,7 @@ describe("the phone's sessions tool row", () => {
 				]}
 			/>,
 		);
+		fireEvent.click(container.querySelector("[data-condense-header]")!);
 		expect(screen.getByText("stop · release-crew")).toBeTruthy();
 		expect(screen.getByText("peek · release-crew · last 12")).toBeTruthy();
 	});
@@ -73,12 +75,13 @@ describe("the phone's sessions tool row", () => {
 		/* `min-w-0 flex-1 truncate`: on a 360px phone a long prompt must shed
 		   from the summary's tail — the op and target lead — rather than push
 		   the name or the clock out of the row. */
-		render(
+		const { container } = render(
 			<Transcript
 				pid="1"
 				entries={[entry({ summary: "spawn · ephemeral · " + "x".repeat(200) })]}
 			/>,
 		);
+		fireEvent.click(container.querySelector("[data-condense-header]")!);
 		const summary = screen.getByText(/spawn · ephemeral/);
 		expect(summary.className).toContain("truncate");
 		expect(summary.className).toContain("flex-1");

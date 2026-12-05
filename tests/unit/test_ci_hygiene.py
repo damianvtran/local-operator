@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import functools
 import itertools
 import json
 import os
@@ -65,7 +66,9 @@ CI_YML = REPO / ".github" / "workflows" / "ci.yml"
 #: `_ci_jobs` for how the pins follow them.
 FULL_SUITE_YML = REPO / ".github" / "workflows" / "full-suite.yml"
 #: Jobs that live in full-suite.yml, not ci.yml. `changes` is in both.
-FULL_SUITE_JOBS = frozenset({"test", "coverage-report", "tui-e2e", "merge-gate", "precondition"})
+FULL_SUITE_JOBS = frozenset(
+    {"test", "coverage-report", "update-test-cache", "tui-e2e", "merge-gate", "precondition"}
+)
 PYPROJECT = REPO / "pyproject.toml"
 MAKEFILE = REPO / "Makefile"
 
@@ -570,11 +573,13 @@ _PR_MATRIX_EXPR_RE = re.compile(
     r"(?:github\.event_name\s*==\s*'pull_request'"
     r"|\(\s*github\.event_name\s*==\s*'pull_request'\s*\|\|\s*"
     r"\(\s*github\.event_name\s*==\s*'schedule'\s*&&\s*"
-    r"github\.event\.schedule\s*==\s*'([^']+)'\s*\)\s*\))\s*"
+    r"github\.event\.schedule\s*==\s*'([^']+)'\s*\)"
+    r"(?:\s*\|\|\s*needs\.precondition\.outputs\.release_bump_batch\s*==\s*'true')?\s*\))\s*"
     r"&&\s*'([^']+)'\s*\|\|\s*'([^']+)'\s*\)\s*\}\}$"
 )
 _DYNAMIC_SHARD_EXPR_RE = re.compile(
-    r"^\$\{\{\s*fromJSON\(\s*needs\.changes\.outputs\.[A-Za-z0-9_]+\s*\|\|\s*'([^']+)'\s*\)\s*\}\}$"
+    r"^\$\{\{\s*fromJSON\(\s*(?:needs\.precondition\.outputs\.[A-Za-z0-9_]+\s*\|\|\s*)?"
+    r"needs\.changes\.outputs\.[A-Za-z0-9_]+\s*\|\|\s*'([^']+)'\s*\)\s*\}\}$"
 )
 _PR_BOOL_EXPR_RE = re.compile(r"^\$\{\{\s*github\.event_name\s*==\s*'pull_request'\s*\}\}$")
 
@@ -1236,14 +1241,20 @@ def _serial_step_ceiling_seconds() -> int:
     return minutes * 60
 
 
-def _top_level_names(path: Path) -> list[str]:
-    """Names a pytest node id can START with after ``file::`` (functions and classes)."""
+@functools.lru_cache(maxsize=None)
+def _top_level_names(path: Path) -> tuple[str, ...]:
+    """Names a pytest node id can START with after ``file::`` (functions and classes).
+
+    Cached across the 18 mutation audits in
+    :func:`test_every_wiring_defect_is_caught_by_the_audit` so the immutable
+    serial-control test files are parsed once per file instead of ~228 times.
+    """
     tree = ast.parse(path.read_text(encoding="utf-8"))
-    return [
+    return tuple(
         node.name
         for node in tree.body
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
-    ]
+    )
 
 
 def _flag_value(argv: list[str], flag: str) -> str | None:
@@ -1290,10 +1301,11 @@ def _audit_unit_serial_wiring(steps: list[dict[str, Any]], env: dict[str, Any]) 
     if "--cov-append" in ordinary_run or ".coverage." in ordinary_run:
         problems.append("the ordinary run must not append or rename coverage data")
     # #4074: shard 0 only, and only when full or a serial-control file is in the tiered plan.
-    if (
-        serial.get("if")
-        != "matrix.shard == 0 && needs.changes.outputs.run_serial_controls != 'false'"
-    ):
+    expected_serial_if = (
+        "matrix.shard == 0 && needs.changes.outputs.run_serial_controls != 'false' "
+        "&& needs.precondition.outputs.run_serial_controls != 'false'"
+    )
+    if serial.get("if") != expected_serial_if:
         problems.append(f"the serial step must run on shard 0 only, has if={serial.get('if')!r}")
     if serial.get("continue-on-error"):
         problems.append("the serial step must not continue-on-error")
@@ -3124,7 +3136,10 @@ def test_coverage_report_inherits_a_skipped_test_job_and_has_no_always() -> None
     assert _needs("coverage-report") == {
         "test"
     }, "coverage-report's only dependency must stay `test`"
-    assert scope.INHERITS_SKIP == {"coverage-report": ("test",)}, (
+    assert scope.INHERITS_SKIP == {
+        "coverage-report": ("test",),
+        "update-test-cache": ("test",),
+    }, (
         "the module's job plan must model the inherited skip: the `--summary` "
         "job list is the only place the real per-run job set is written down, so "
         "listing a job as running when GitHub will skip it is a false report"
@@ -3877,12 +3892,14 @@ def test_pr_merge_gate_path_still_runs_every_shard() -> None:
     unit_gate = (
         "!cancelled() && needs.precondition.result == 'success' && "
         "needs.precondition.outputs.ok == 'true' && needs.changes.outputs.unit != 'false' && "
-        "needs.changes.outputs.run_unit != 'false'"
+        "needs.changes.outputs.run_unit != 'false' && "
+        "needs.precondition.outputs.run_unit != 'false'"
     )
     e2e_gate = (
         "!cancelled() && needs.precondition.result == 'success' && "
         "needs.precondition.outputs.ok == 'true' && needs.changes.outputs.tui != 'false' && "
-        "needs.changes.outputs.run_e2e != 'false'"
+        "needs.changes.outputs.run_e2e != 'false' && "
+        "needs.precondition.outputs.run_e2e != 'false'"
     )
     assert " ".join(jobs["test"]["if"].split()) == unit_gate
     assert " ".join(jobs["tui-e2e"]["if"].split()) == e2e_gate
@@ -5064,6 +5081,7 @@ GATE_MERGE_JOBS = {
     "changes": "steps.gate_base.outputs.gate_base",
     "test": "needs.changes.outputs.gate_base",
     "coverage-report": "needs.test.outputs.gate_base",
+    "update-test-cache": "needs.test.outputs.gate_base",
     "tui-e2e": "needs.changes.outputs.gate_base",
 }
 
@@ -5112,8 +5130,16 @@ def test_every_full_suite_checkout_is_rebuilt_on_the_run_main_tip() -> None:
     assert jobs["test"]["outputs"] == {
         "gate_base": "${{ needs.changes.outputs.gate_base }}",
         # #4074: pass-through so `coverage-report` (needs: test only) can skip itself
-        "lane": "${{ needs.changes.outputs.lane }}",
-        "run_coverage": "${{ needs.changes.outputs.run_coverage }}",
+        "lane": "${{ needs.precondition.outputs.lane || needs.changes.outputs.lane }}",
+        "run_coverage": (
+            "${{ needs.precondition.outputs.release_bump_batch == 'true' "
+            "&& 'false' || needs.changes.outputs.run_coverage }}"
+        ),
+        "record_test_cache": (
+            "${{ (needs.precondition.outputs.release_bump_batch != 'true' "
+            "|| (needs.precondition.outputs.lane || needs.changes.outputs.lane) == 'full') "
+            "&& needs.changes.outputs.record_test_cache == 'true' && 'true' || 'false' }}"
+        ),
     }
     # The greppable per-job line the requester asked for, and the comment
     # that tells a log reader how to check it.
@@ -5872,8 +5898,10 @@ def test_ci_and_full_suite_use_uv_with_cache() -> None:
         ), f"{path.name} still upgrades pip serially instead of using cached uv"
 
 
-def test_ci_type_check_scopes_pull_requests_via_pyright_scope() -> None:
-    """PR type-check runs trusted base `pyright_scope.py` and fails open to `mode=full`."""
+def test_ci_type_check_scopes_pull_requests_via_pyright_scope(tmp_path: Path) -> None:
+    """PR type-check runs trusted base `pyright_scope.py`, parallelizes via `--threads 2`
+    with bounded combined heap + aggregate process-tree RSS tracking, and fails open to `mode=full`.
+    """
     steps = _steps("type-check")
     selector = next((s for s in steps if s.get("id") == "pyright_targets"), None)
     assert selector is not None, "type-check missing pyright_targets selector step"
@@ -5884,8 +5912,128 @@ def test_ci_type_check_scopes_pull_requests_via_pyright_scope() -> None:
     assert "mode=full" in run_script
     pyright_step = next((s for s in steps if s.get("name") == "Run pyright"), None)
     assert pyright_step is not None
-    assert "xargs -0 pyright <" in str(pyright_step.get("run", ""))
-    assert "pyright --" not in str(pyright_step.get("run", ""))
+    step_env = pyright_step.get("env") or {}
+    threads = int(step_env.get("PYRIGHT_THREADS", "0"))
+    assert threads == 2
+    match = re.search(r"--max-old-space-size=(\d+)", str(step_env.get("NODE_OPTIONS", "")))
+    assert match is not None
+    per_worker_mb = int(match.group(1))
+    # Pyright CLI `--threads N` spawns N separate Node processes; combined heap cap must
+    # stay bounded on the 16 GB ubuntu-latest runner (<= 12288 MB).
+    assert threads * per_worker_mb <= 12288, (threads, per_worker_mb)
+    pyright_run = str(pyright_step.get("run", ""))
+    assert '["pyright", "--threads", threads, *targets]' in pyright_run
+    assert '["pyright", "--threads", threads]' in pyright_run
+    assert "aggregate peak RSS" in pyright_run
+    # Pyright rejects a bare `--` end-of-options separator; valid `--threads` flags are allowed.
+    assert '"--"' not in pyright_run
+    assert re.search(r"pyright\b[^\n]*\s--(?:\s|$)", pyright_run) is None
+
+    # Live execution of the single unified `Run pyright` shell body with a stub `pyright`
+    # verifying: (a) `changed` & `full` argv forwarding, (b) non-zero exit propagation in
+    # BOTH modes, (c) empty target list fail-closed, and (d) aggregate multi-child RSS
+    # sampling + >warn-threshold warning emission.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    argv_log = tmp_path / "argv.txt"
+    stub = bin_dir / "pyright"
+    stub.write_text(
+        f"#!{sys.executable}\n"
+        "import os, pathlib, subprocess, sys\n"
+        'pathlib.Path(os.environ["ARGV_LOG"]).write_text(\n'
+        '    "\\n".join(sys.argv[1:]), encoding="utf-8"\n'
+        ")\n"
+        'if os.environ.get("SPAWN_CHILDREN") == "1":\n'
+        '    kid_code = "import time; b = bytearray(8 * 1024 * 1024); time.sleep(0.5)"\n'
+        "    kids = [subprocess.Popen([sys.executable, '-c', kid_code]) for _ in range(2)]\n"
+        "    for k in kids:\n"
+        "        k.wait()\n"
+        'sys.exit(int(os.environ.get("STUB_RC", "0")))\n',
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+    rtemp = tmp_path / "rtemp"
+    rtemp.mkdir()
+    (rtemp / "pyright_files.txt").write_bytes(b"local_operator/a.py\0tests/unit/test_a.py\0")
+    summary = rtemp / "summary.md"
+    base_env = {
+        "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+        "RUNNER_TEMP": str(rtemp),
+        "GITHUB_STEP_SUMMARY": str(summary),
+        "PYRIGHT_THREADS": "2",
+        "PYRIGHT_AGG_WARN_MB": "12288",
+        "ARGV_LOG": str(argv_log),
+    }
+
+    proc_changed = subprocess.run(
+        ["bash", "-c", pyright_run],
+        env={**base_env, "PYRIGHT_MODE": "changed"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_changed.returncode == 0, proc_changed.stderr
+    assert argv_log.read_text(encoding="utf-8").splitlines() == [
+        "--threads",
+        "2",
+        "local_operator/a.py",
+        "tests/unit/test_a.py",
+    ]
+
+    proc_changed_fail = subprocess.run(
+        ["bash", "-c", pyright_run],
+        env={**base_env, "PYRIGHT_MODE": "changed", "STUB_RC": "1"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_changed_fail.returncode == 1
+
+    proc_full_multi = subprocess.run(
+        ["bash", "-c", pyright_run],
+        env={
+            **base_env,
+            "PYRIGHT_MODE": "full",
+            "SPAWN_CHILDREN": "1",
+            "PYRIGHT_AGG_WARN_MB": "1",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_full_multi.returncode == 0, proc_full_multi.stderr
+    assert argv_log.read_text(encoding="utf-8").splitlines() == ["--threads", "2"]
+    rss_match = re.search(
+        r"aggregate peak RSS (\d+) MB \(max single proc (\d+) MB, max procs (\d+),",
+        proc_full_multi.stdout,
+    )
+    assert rss_match is not None, proc_full_multi.stdout
+    agg_mb, single_mb, max_procs = (int(rss_match.group(i)) for i in (1, 2, 3))
+    assert max_procs >= 3, proc_full_multi.stdout
+    assert agg_mb > single_mb, proc_full_multi.stdout
+    assert "::warning::" in proc_full_multi.stdout
+    assert "lower PYRIGHT_THREADS or per-worker --max-old-space-size" in proc_full_multi.stdout
+
+    proc_full_fail = subprocess.run(
+        ["bash", "-c", pyright_run],
+        env={**base_env, "PYRIGHT_MODE": "full", "STUB_RC": "1"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_full_fail.returncode == 1
+
+    empty_rtemp = tmp_path / "empty_rtemp"
+    empty_rtemp.mkdir()
+    (empty_rtemp / "pyright_files.txt").write_bytes(b"")
+    proc_empty = subprocess.run(
+        ["bash", "-c", pyright_run],
+        env={**base_env, "RUNNER_TEMP": str(empty_rtemp), "PYRIGHT_MODE": "changed"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_empty.returncode != 0
 
 
 def test_release_gate_and_ci_unsuffixed_artifact_uploads_enable_overwrite() -> None:
@@ -6080,3 +6228,79 @@ def test_local_check_changed_runs_folded_i18n_and_budget_checks() -> None:
         {"lint": (".venv/bin/python -m flake8 tests/unit/test_ci_hygiene.py",)},
     )
     assert tests_only_cmds["lint"] == (".venv/bin/python -m flake8 tests/unit/test_ci_hygiene.py",)
+
+
+def test_ci_release_bump_skip_snippet_executes_cleanly_on_real_git_repo(tmp_path: Path) -> None:
+    """Regression guard: `ci.yml` push-main release-bump skip detects 1-line bumps."""
+    changes_steps = yaml.safe_load(CI_YML.read_text(encoding="utf-8"))["jobs"]["changes"]["steps"]
+    classify_run = next(s["run"] for s in changes_steps if s.get("id") == "classify")
+    pattern = (
+        r'is_bump="\$\(python - "\$RUNNER_TEMP/ci_scope\.py" '
+        r'"\$base" "\$GITHUB_WORKSPACE" <<\'PY\'\n(.*?)\nPY'
+    )
+    m = re.search(pattern, classify_run, re.DOTALL)
+    assert m is not None, "release-bump skip snippet missing from ci.yml classify step"
+    snippet = m.group(1)
+
+    git_env = {
+        **os.environ,
+        "GIT_CONFIG_SYSTEM": "/dev/null",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_AUTHOR_NAME": "test",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "test",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+    }
+
+    def run_git(*args: str) -> str:
+        return subprocess.check_output(["git", *args], cwd=tmp_path, env=git_env, text=True).strip()
+
+    run_git("init", "-b", "main")
+    (tmp_path / "pyproject.toml").write_text('[project]\nversion = "0.1.0"\n', encoding="utf-8")
+    (tmp_path / "app.py").write_text("x = 1\n", encoding="utf-8")
+    run_git("add", ".")
+    run_git("commit", "-m", "init")
+    base = run_git("rev-parse", "HEAD")
+
+    # 1-line version bump -> snippet MUST print "true".
+    (tmp_path / "pyproject.toml").write_text('[project]\nversion = "0.1.1"\n', encoding="utf-8")
+    run_git("commit", "-am", "chore(release): bump version to 0.1.1")
+    out = subprocess.check_output(
+        [sys.executable, "-c", snippet, str(REPO / "scripts" / "ci_scope.py"), base, str(tmp_path)],
+        cwd=tmp_path,
+        env=git_env,
+        text=True,
+    ).strip()
+    assert out == "true", f"expected release-bump snippet to print 'true', got {out!r}"
+
+    # Touching an extra file -> snippet MUST print "false".
+    (tmp_path / "app.py").write_text("x = 2\n", encoding="utf-8")
+    run_git("commit", "-am", "feat: extra file")
+    out2 = subprocess.check_output(
+        [sys.executable, "-c", snippet, str(REPO / "scripts" / "ci_scope.py"), base, str(tmp_path)],
+        cwd=tmp_path,
+        env=git_env,
+        text=True,
+    ).strip()
+    assert out2 == "false", f"expected non-bump snippet to print 'false', got {out2!r}"
+
+
+def test_mobile_web_cache_key_covers_all_build_inputs_across_workflows() -> None:
+    """Every workflow caching `mobile/web/dist` must hash all mobile web inputs (incl. scripts)."""
+    for wf_path in (
+        CI_YML,
+        REPO / ".github" / "workflows" / "release-gate.yml",
+        REPO / ".github" / "workflows" / "publish.yml",
+    ):
+        data = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
+        cache_steps = [
+            step
+            for job in data["jobs"].values()
+            for step in job.get("steps", [])
+            if step.get("id") == "mobile_web_cache"
+        ]
+        assert len(cache_steps) == 1, f"{wf_path.name} missing mobile_web_cache step"
+        key = str(cache_steps[0]["with"]["key"])
+        assert "local_operator/mobile/web/**" in key, (wf_path.name, key)
+        assert "!local_operator/mobile/web/dist/**" in key, (wf_path.name, key)
+        assert "!local_operator/mobile/web/node_modules/**" in key, (wf_path.name, key)

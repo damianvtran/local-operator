@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -38,6 +37,7 @@ from local_operator.server.utils.desktop_profiles import (
     team_catalogue,
     team_effective,
 )
+from local_operator.server.utils.executors import run_interactive
 from local_operator.teams import TeamEditFields, TeamMember, TeamRegistry
 
 router = APIRouter(tags=["Desktop profiles"], dependencies=[Depends(require_desktop)])
@@ -170,32 +170,49 @@ class TeamCreate(Input):
     project: str | None = Field(default=None, max_length=8000)
 
 
+def agent_registry(request: Request) -> AgentRegistry:
+    """Fresh ``AgentRegistry`` adapter over ``<config_dir>/agents`` only."""
+    return AgentRegistry(request.app.state.config_manager.config_dir)
+
+
+def team_registry(request: Request) -> TeamRegistry:
+    """Fresh ``TeamRegistry`` adapter over ``<config_dir>/teams`` only."""
+    return TeamRegistry(request.app.state.config_manager.config_dir)
+
+
 def registries(request: Request) -> tuple[AgentRegistry, TeamRegistry]:
     # Fresh metadata per operation sees authoring from another process without
     # waiting for the legacy chat API's polling cache. These are adapters over
     # the same directories, not an alternate registry or migration.
-    root = request.app.state.config_manager.config_dir
-    return AgentRegistry(root), TeamRegistry(root)
+    return agent_registry(request), team_registry(request)
 
 
 @router.get("/v1/desktop/profiles", response_model=CRUDResponse)
 async def profiles(request: Request):
     async with errors(request):
         return reply(
-            {"profiles": await asyncio.to_thread(lambda: profile_catalogue(registries(request)[0]))}
+            {
+                "profiles": await run_interactive(
+                    request.app, lambda: profile_catalogue(agent_registry(request))
+                )
+            }
         )
 
 
 @router.get("/v1/desktop/profiles/{name}", response_model=CRUDResponse)
 async def profile(name: str, request: Request):
     async with errors(request):
-        return reply(await asyncio.to_thread(lambda: profile_detail(registries(request)[0], name)))
+        return reply(
+            await run_interactive(
+                request.app, lambda: profile_detail(agent_registry(request), name)
+            )
+        )
 
 
 @router.post("/v1/desktop/profiles/install", response_model=CRUDResponse)
 async def install(body: NamedMutation, request: Request):
     def mutate() -> dict[str, Any]:
-        agents, _ = registries(request)
+        agents = agent_registry(request)
         agents.require_complete_metadata()
         try:
             installed = install_seed(body.name, registry=agents, scope="global")
@@ -217,7 +234,7 @@ async def install(body: NamedMutation, request: Request):
             await receipts(request).run(
                 "profile-install:" + body.request_id,
                 body.model_dump(),
-                lambda: asyncio.to_thread(mutate),
+                lambda: run_interactive(request.app, mutate),
                 retry_safe=True,
             )
         )
@@ -254,8 +271,12 @@ async def sync_profiles(
     from local_operator.hub_sync import service as svc
 
     async def mutate() -> dict[str, Any]:
-        agents, _ = registries(request)
-        agents.require_complete_metadata()
+        def _load_agents() -> AgentRegistry:
+            loaded = agent_registry(request)
+            loaded.require_complete_metadata()
+            return loaded
+
+        agents = await run_interactive(request.app, _load_agents)
         # The person-scoped resolver with the route's shared AuthStore, the pattern
         # the Radient routes already use so a credential refresh persists in the one
         # place the login owns. Best-effort rather than a 401: without a login the
@@ -291,7 +312,7 @@ async def sync_profiles(
             payload["hub"] = hub.to_json()
             return payload
 
-        return await asyncio.to_thread(run)
+        return await run_interactive(request.app, run)
 
     async with errors(request):
         return reply(
@@ -337,9 +358,10 @@ async def save_profile(
     )
     expected = getattr(body, "expected_definition_revision", None)
     params = AgentParams(op="create" if creating else "update", name=name, **payload)
+    prose_only = bool(payload) and payload.keys() <= {"description", "instructions"}
 
     def mutate() -> dict[str, Any]:
-        agents, _ = registries(request)
+        agents = agent_registry(request)
         agents.require_complete_metadata()
         try:
             # Three values since the class shipped; the third is only used by the
@@ -354,7 +376,7 @@ async def save_profile(
                 # account write, so no tool consent is involved.
                 scope="global",
                 expected_definition_revision=expected,
-                desktop_instruction_edit=not creating and payload.keys() == {"instructions"},
+                user_prose_editor="desktop" if prose_only else None,
             )
         except DefinitionRevisionMismatch as mismatch:
             raise HTTPException(
@@ -367,7 +389,7 @@ async def save_profile(
         await receipts(request).run(
             "profile-write:" + body.request_id,
             {"name": name, "creating": creating, **body.model_dump()},
-            lambda: asyncio.to_thread(mutate),
+            lambda: run_interactive(request.app, mutate),
         )
     )
 
@@ -388,14 +410,18 @@ async def update_profile(name: str, body: ProfileEdit, request: Request):
 async def teams(request: Request):
     async with errors(request):
         return reply(
-            {"teams": await asyncio.to_thread(lambda: team_catalogue(registries(request)[1]))}
+            {
+                "teams": await run_interactive(
+                    request.app, lambda: team_catalogue(team_registry(request))
+                )
+            }
         )
 
 
 @router.get("/v1/desktop/teams/{name}", response_model=CRUDResponse)
 async def team(name: str, request: Request):
     def read() -> dict[str, Any]:
-        found = registries(request)[1].get_team_by_name(name)
+        found = team_registry(request).get_team_by_name(name)
         if found is None:
             raise KeyError(name)
         # The detail route is account-only too; the additive fact comes from the
@@ -407,7 +433,7 @@ async def team(name: str, request: Request):
         return data
 
     async with errors(request):
-        return reply(await asyncio.to_thread(read))
+        return reply(await run_interactive(request.app, read))
 
 
 @router.get("/v1/desktop/teams/{name}/effective", response_model=CRUDResponse)
@@ -439,7 +465,7 @@ async def team_effective_report(name: str, request: Request):
         return team_effective(agents, teams, name, locale=locale)
 
     async with errors(request):
-        return reply(await asyncio.to_thread(read))
+        return reply(await run_interactive(request.app, read))
 
 
 async def save_team(name: str, body: TeamEdit | TeamCreate, request: Request, *, creating: bool):
@@ -467,7 +493,7 @@ async def save_team(name: str, body: TeamEdit | TeamCreate, request: Request, *,
     def mutate() -> dict[str, Any]:
         from local_operator.profile_scope import scope_store
 
-        registry = registries(request)[1]
+        registry = team_registry(request)
         if creating:
             # The editor is the USER's act: a new team is saved for every
             # conversation. The update below needs no scope because it follows
@@ -486,7 +512,7 @@ async def save_team(name: str, body: TeamEdit | TeamCreate, request: Request, *,
         await receipts(request).run(
             "team-write:" + body.request_id,
             {"target": name, "creating": creating, **body.model_dump()},
-            lambda: asyncio.to_thread(mutate),
+            lambda: run_interactive(request.app, mutate),
         )
     )
 

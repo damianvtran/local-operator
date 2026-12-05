@@ -112,7 +112,11 @@ TRUTHY_FLAG_SPELLINGS: frozenset[str] = frozenset({"true", "yes", "y", "t", "on"
 
 _MCP_PREFIX = "mcp__"
 _SENDER_FIELD_MAX_CHARS = 120
+# Bounded per-segment intent normalization matching Desktop's `normalizeIntent`.
+SEGMENT_INTENT_MAX_CHARS = 120
+SEGMENT_MAX_INTENTS = 8
 _WHITESPACE_RUN = re.compile(r"\s+")
+_TRAILING_INTENT_PUNCT = re.compile(r"[\s.\u2026:]+$")
 _TRAILING_SEPARATORS = re.compile(r"[\\/]+$")
 _PATH_SEPARATOR = re.compile(r"[\\/]")
 _CONTROL_SEQUENCES = re.compile(
@@ -235,6 +239,7 @@ class HubReceipt:
     sender: PeerSender = field(default_factory=PeerSender)
     expects_reply: bool | None = None
     steer: bool | None = None
+    actor: str = ""
 
 
 @dataclass(frozen=True)
@@ -298,6 +303,7 @@ class CondenseRecord:
     tool_name: str = ""
     tool_call_id: str = ""
     tool_op: str = ""
+    intent: str | None = None
     phase: str = "done"  # done | running | composing | queued
     is_error: bool = False
     stopped: bool = False
@@ -315,6 +321,7 @@ class CondenseRecord:
     body: str = ""
     sender: PeerSender | None = None
     receipt: HubReceipt | None = None
+    bridge_sender: str = ""
     has_music_receipt: bool = False
     # Media flags (attachment refs vs inline base64)
     has_media: bool = False
@@ -495,6 +502,7 @@ class TurnSummaryFacts:
     count_units: tuple[CountUnit, ...]
     action_buckets: tuple[ActionBucket, ...]
     group: QuietGroup | None = None
+    receipt_sender: str | None = None
 
 
 @dataclass(frozen=True)
@@ -692,6 +700,9 @@ def hub_fields(details: Mapping[str, Any]) -> HubReceipt:
     else:
         steer = None
 
+    raw_actor = details.get("actor")
+    actor = raw_actor.strip() if isinstance(raw_actor, str) else ""
+
     return HubReceipt(
         body=body,
         envelope=envelope,
@@ -701,7 +712,31 @@ def hub_fields(details: Mapping[str, Any]) -> HubReceipt:
         sender=sender,
         expects_reply=expects_reply,
         steer=steer,
+        actor=actor,
     )
+
+
+def _bridge_sender_name(details: Mapping[str, Any]) -> str:
+    """Extract a sanitized sender display name from a ``team_bridge_message`` details mapping."""
+    bridge_receipt = details.get("bridge_receipt")
+    if isinstance(bridge_receipt, Mapping):
+        br_sender = bridge_receipt.get("sender")
+        if isinstance(br_sender, Mapping):
+            raw_name = br_sender.get("name")
+            if isinstance(raw_name, str):
+                name = sender_field(raw_name)
+                if name:
+                    return name
+    raw_sender = details.get("sender")
+    if isinstance(raw_sender, Mapping):
+        for key in ("name", "conversation_name"):
+            raw_val = raw_sender.get(key)
+            if isinstance(raw_val, str):
+                name = sender_field(raw_val)
+                if name:
+                    return name
+    raw_label = details.get("label")
+    return sender_field(raw_label) if isinstance(raw_label, str) else ""
 
 
 def display_name(tool_name: str) -> str:
@@ -1104,7 +1139,16 @@ def visible_records(
 
 
 def stays_visible_while_collapsed(record: CondenseRecord) -> bool:
-    return boundary_kind_of(record) is not None
+    # Settled ask answers and deadline notices stay visible outside collapsed
+    # tool groups so the user always sees their ask outcomes and timed-out cards
+    # (matching Desktop `turn-collapse-model.ts`). Mid-turn context compaction
+    # rolls cleanly into its enclosing tool group instead of splitting
+    # `[tool 1, compaction, tool 2]` into two groups. Standalone post-answer
+    # compaction stays visible via `is_statement_row`, and quiet groups
+    # explicitly keep compaction as a splitter below.
+    if record.kind in ("ask_response", "ask_timeout"):
+        return True
+    return is_terminal_marker(record)
 
 
 def is_failed_call(record: CondenseRecord) -> bool:
@@ -1132,15 +1176,22 @@ def owns_detached_music_job(record: CondenseRecord) -> bool:
 def owns_material_artifact(record: CondenseRecord) -> bool:
     if record.kind == "supplement":
         return True
-    if record.kind in ("tool", "custom") and (record.has_media or bool(record.media_refs)):
-        return True
-    if record.kind == "custom" and record.has_music_receipt:
-        return True
+    if record.kind == "custom":
+        if record.has_media or bool(record.media_refs) or record.has_music_receipt:
+            return True
+        return False
     if record.kind != "tool":
         return False
     if record.is_image_gen or is_image_gen_tool(record.tool_name):
         return True
-    return owns_detached_music_job(record)
+    if owns_detached_music_job(record):
+        return True
+    # Non-picture media (video, audio) stays pinned inline because collapsed
+    # tool-group thumbnail strips preview pictures only. Picture-only tool calls
+    # (such as `read` inspecting an image) roll cleanly into the tool group.
+    if record.media_refs:
+        return any(not m.is_picture for m in record.media_refs)
+    return False
 
 
 def is_trace_foldable(record: CondenseRecord) -> bool:
@@ -1183,16 +1234,23 @@ def internal_episode_boundary(record: CondenseRecord) -> bool:
         return record.text == "" or record.streaming
     if owns_material_artifact(record):
         return True
-    if record.kind in ("notice", "custom"):
+    if record.kind == "custom":
+        if record.level == "error":
+            return True
+        # Non-error `hub_message` rows (including `expects_reply=True`,
+        # `steer=True`, or legacy rows without `receipt`) roll up inside their
+        # tool group instead of splitting a continuous tool run into alternating
+        # bars and hub notices. Error-level session incidents remain pinned above.
+        if record.custom_type == "hub_message":
+            return False
+        return not is_internal_episode_origin(record)
+    if record.kind == "notice":
         return not is_internal_episode_origin(record)
     if record.kind == "tool":
-        return (
-            record.tool_name == "ask"
-            or is_failed_call(record)
-            or record.stopped
-            or record.never_sent
-            or record.not_run_reason is not None
-        )
+        # Individual failed/stopped/never-sent tool calls roll up inside their
+        # tool group (remaining visible in red when expanded) rather than
+        # popping out and splitting one continuous tool run.
+        return record.tool_name == "ask"
     return stays_visible_while_collapsed(record)
 
 
@@ -1396,39 +1454,20 @@ def partition_run(
         last_cycle = cycles[-1]
         if not is_quiet_turn_close(records[last_cycle.close_index]):
             visible.add(last_cycle.close_index)
-    response_cycle_rows: set[int] = set()
-    for cycle in cycles:
-        if cycle.cls != "response":
-            continue
-        response_cycle_rows.update(range(cycle.start, cycle.close_index + 1))
-    last_c = cycles[-1] if cycles else None
-    if last_c is None:
-        open_tail_from = 0
-    elif last_c.cls == "response":
-        open_tail_from = last_c.close_index + 1
-    else:
-        open_tail_from = len(records)
-    response_cycle_rows.update(range(open_tail_from, len(records)))
 
     for idx, rec in enumerate(records):
         if idx < from_idx:
             continue
         if rec.kind == "user":
             visible.add(idx)
-        elif paints_something(rec) and (
-            reports_completed_thought(rec)
-            or (is_final_response(rec) and idx in response_cycle_rows)
-        ):
+        elif rec.kind == "assistant" and paints_something(rec):
+            # Keep every paintable assistant row (both streaming and settled,
+            # whether or not it declared tool calls) visible in both `by-turn`
+            # and `by-response` modes so helpful between-call text splits tool
+            # groups rather than being swallowed. Empty tool-call-only assistant
+            # rows (`not paints_something(rec)`) remain unpinned so consecutive
+            # tool batches without prose still coalesce into one tool group.
             visible.add(idx)
-
-    if mode == "by-response":
-        for idx, rec in enumerate(records):
-            if idx < from_idx:
-                continue
-            if rec.kind != "assistant" or rec.streaming:
-                continue
-            if paints_something(rec):
-                visible.add(idx)
 
     segments: list[SegmentSpan] = []
     open_from: int | None = None
@@ -1643,8 +1682,10 @@ def runs_of(rows: Sequence[Row]) -> list[TurnRun]:
     records = [row.record for row in rows]
     out: list[TurnRun] = []
     for span in walk_turns(records):
-        key = span.closing_answer_id or (
-            rows[span.end_index].record.id if 0 <= span.end_index < len(rows) else ""
+        key = (
+            span.closing_answer_id
+            or span.quiet_close_id
+            or (rows[span.end_index].record.id if 0 <= span.end_index < len(rows) else "")
         )
         out.append(
             TurnRun(
@@ -1700,6 +1741,8 @@ def _quiet_family_of(trigger: str) -> Literal["peer", "wake", "monitor", "job"] 
 
 def _group_splitter_of(record: CondenseRecord) -> bool:
     if record.kind in ("user", "unknown"):
+        return True
+    if record.kind == "compaction":
         return True
     if stays_visible_while_collapsed(record):
         return True
@@ -1932,6 +1975,61 @@ def action_buckets_of(rows: Sequence[Row]) -> list[ActionBucket]:
     return [ActionBucket(name=name, op=op, count=count) for (name, op), count in buckets.items()]
 
 
+def normalize_intent(value: Any) -> str | None:
+    """Normalize a tool intent matching Desktop's ``normalizeIntent``.
+
+    Sanitizes control sequences, collapses internal whitespace runs to single
+    spaces, trims, strips trailing ``.``, ``…``, and ``:``, and caps at
+    :data:`SEGMENT_INTENT_MAX_CHARS` (120) chars so persisted segment summaries
+    stay small and deterministic. Returns ``None`` for non-strings or strings
+    that become empty after normalization.
+    """
+    cleaned = _sanitize_intent_value(value)
+    if not cleaned:
+        return None
+    cleaned = _TRAILING_INTENT_PUNCT.sub("", cleaned)
+    if len(cleaned) > SEGMENT_INTENT_MAX_CHARS:
+        # Re-strip trailing whitespace/punctuation exposed by the character cap.
+        cleaned = _TRAILING_INTENT_PUNCT.sub("", cleaned[:SEGMENT_INTENT_MAX_CHARS])
+    return cleaned or None
+
+
+def _dedupe_normalized_intents(raw_items: Iterable[Any]) -> tuple[str, ...]:
+    """Normalize, case-insensitively deduplicate (keeping first order), and cap intents."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        norm = normalize_intent(item)
+        if norm is None:
+            continue
+        key = norm.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(norm)
+        if len(out) >= SEGMENT_MAX_INTENTS:
+            break
+    return tuple(out)
+
+
+def collect_segment_intents(
+    rows: Sequence[Row],
+    *,
+    exclude_cross_session: bool = False,
+) -> tuple[str, ...]:
+    """Collect bounded, deduplicated normalized intents from non-quiet tool rows."""
+    raw_intents: list[str] = []
+    for row in rows:
+        rec = row.record
+        if rec.kind != "tool" or is_quiet_turn_call(rec):
+            continue
+        if exclude_cross_session and is_cross_session_record(rec):
+            continue
+        if rec.intent:
+            raw_intents.append(rec.intent)
+    return _dedupe_normalized_intents(raw_intents)
+
+
 def worked_seconds_of(row: Row) -> float | None:
     return row.record.duration_s if row.record.kind == "tool" else None
 
@@ -2042,6 +2140,71 @@ def _segment_gap(
     return first.gap
 
 
+def _positive_pid_label(pid: str) -> str:
+    """Return ``"pid <N>"`` only for a positive integer PID, else ``""``."""
+    raw = sender_field(pid)
+    if not raw or not raw.isdigit():
+        return ""
+    value = int(raw)
+    return f"pid {value}" if value > 0 else ""
+
+
+def _single_receipt_sender_of(records: Sequence[CondenseRecord]) -> str | None:
+    """Return the clean sender name for a single named peer/hub/bridge receipt.
+
+    Matches Desktop's ``singleReceiptSenderOf`` so collapsed single-receipt
+    segments can display ``Message from <sender>`` directly from server-side
+    condensed history without waiting for raw row expansion.
+    """
+    found: str | None = None
+    receipt_count = 0
+    for rec in records:
+        if rec.kind == "peer":
+            receipt_count += 1
+            if receipt_count > 1:
+                return None
+            sender = rec.sender or PeerSender()
+            name, _quoted = peer_name(sender)
+            if not name:
+                if sender.model_label:
+                    name = sender.model_label
+                else:
+                    name = _positive_pid_label(sender.pid)
+            found = sender_field(name) or None
+        elif rec.kind == "custom" and rec.custom_type == "hub_message":
+            if rec.receipt is not None and rec.receipt.actor == "operator":
+                return None
+            receipt_count += 1
+            if receipt_count > 1:
+                return None
+            receipt = rec.receipt
+            if receipt is not None:
+                label = sender_field(receipt.label)
+                sender_name, _quoted = peer_name(receipt.sender)
+                job_id = sender_field(receipt.job_id)
+                found = label or sender_field(sender_name) or job_id or None
+            else:
+                found = None
+        elif rec.kind == "custom" and rec.custom_type == "team_bridge_message":
+            receipt_count += 1
+            if receipt_count > 1:
+                return None
+            bridge_name = sender_field(rec.bridge_sender)
+            if not bridge_name and rec.receipt is not None:
+                bridge_name = sender_field(rec.receipt.label) or sender_field(
+                    peer_name(rec.receipt.sender)[0]
+                )
+            if not bridge_name and rec.sender is not None:
+                bridge_name = sender_field(peer_name(rec.sender)[0])
+            found = bridge_name or None
+        elif is_internal_episode_origin(rec) or _is_quiet_group_trigger(rec):
+            receipt_count += 1
+            if receipt_count > 1:
+                return None
+            found = None
+    return found if receipt_count == 1 else None
+
+
 def _facts_of(
     rows: Sequence[Row],
     *,
@@ -2070,6 +2233,11 @@ def _facts_of(
                 first_failed_id = row.record.id
     worked = worked_seconds(work_rows)
     duration_s = worked if (head_loaded and worked is not None and worked >= 1) else None
+    receipt_sender = (
+        _single_receipt_sender_of([row.record for row in work_rows])
+        if (not actions and group is None)
+        else None
+    )
     return TurnSummaryFacts(
         duration_s=duration_s,
         actions=len(actions),
@@ -2079,6 +2247,7 @@ def _facts_of(
         count_units=tuple(fold_count_segments(actions)) if actions else (),
         action_buckets=tuple(action_buckets_of(work_rows)),
         group=group,
+        receipt_sender=receipt_sender,
     )
 
 
@@ -2121,6 +2290,35 @@ def _plan_run(
     head_loaded_is_runs_own = run.opens_with_user_row
     ep_pins = internal_episode_pins(records)
 
+    # Lone opening receipt safety rule: when a run opens directly on an
+    # internal-origin receipt (no user row, no older rows above the window, no
+    # settled closing answer, and strictly < 2 receipts before the first
+    # boundary), pin that opening receipt inline so a failed job verdict or
+    # opening peer request stays visible while any following tools condense
+    # cleanly beneath it.
+    opening_receipt_pin: int | None = None
+    if (
+        not run.opens_with_user_row
+        and not older_rows_exist
+        and run.closing_answer_id is None
+        and run.quiet_close_id is None
+        and records
+        and is_internal_episode_origin(records[0])
+    ):
+        opening_receipts = 0
+        for rec in records:
+            if (
+                stays_visible_while_collapsed(rec)
+                or internal_episode_boundary(rec)
+                or rec.kind == "user"
+                or (rec.kind == "assistant" and not rec.streaming)
+            ):
+                break
+            if is_internal_episode_origin(rec):
+                opening_receipts += 1
+        if opening_receipts < 2:
+            opening_receipt_pin = 0
+
     def is_pinned(idx: int, rec: CondenseRecord) -> bool:
         if rec.unknown or rec.has_inline_media:
             return True
@@ -2128,7 +2326,11 @@ def _plan_run(
             return True
         if idx in ep_pins:
             return True
+        if opening_receipt_pin == idx:
+            return True
         if owns_detached_music_job(rec):
+            return True
+        if rec.kind == "tool" and is_music_gen_tool(rec.tool_name) and rec.phase != "done":
             return True
         if pin_extra is not None and pin_extra(rec):
             return True
@@ -2177,17 +2379,16 @@ def _plan_run(
             nearest = i
             pre_answer_count += 1
 
-    collapsible = bool(partition.segments) and (
-        run.opens_with_user_row
-        or run.closing_answer_id is not None
-        or run.quiet_close_id is not None
-    )
+    # Single-tier immediate condensing: every run with at least one hidden
+    # segment is eligible to condense, even on a head-cut run whose closing
+    # answer has been superseded by new live work. Head-cut duration honesty is
+    # still enforced per segment via `head_loaded` / `partial`.
+    collapsible = bool(partition.segments)
 
     anchored = live or _run_states_its_own_liveness(records)
     settled_at = _settled_close_of(records, partition.cycles) if anchored else -1
     live_from = (settled_at + 1) if anchored else -1
 
-    ordinary_slots: set[int] = set()
     segments: list[SegmentPlan] = []
     for i, span in enumerate(partition.segments):
         seg_rows = tuple(run_rows[span.from_idx : span.to_idx + 1])
@@ -2231,24 +2432,53 @@ def _plan_run(
         if label_kind is None and internal is not None and records[span.from_idx].kind == "notice":
             label_kind = {"kind": "job"}
 
-        group_keeps_bar = internal is not None and group is not None and settled_at >= span.from_idx
-        fold_eligible = (collapsible or internal is not None) and (
-            live_from < 0 or span.to_idx < live_from or group_keeps_bar or internal is not None
-        )
         facts = _facts_of(seg_rows, partial=not head_loaded, head_loaded=head_loaded, group=group)
+        has_settled_answer_before = any(
+            records[idx].kind == "assistant" and not records[idx].streaming
+            for idx in range(span.from_idx)
+        )
+        receipt_count = sum(
+            1
+            for row in seg_rows
+            if is_internal_episode_origin(row.record) or _is_quiet_group_trigger(row.record)
+        )
+        has_tool_row = any(
+            row.record.kind == "tool" and not is_quiet_turn_call(row.record) for row in seg_rows
+        )
+        is_lone_opening_receipt = (
+            not has_tool_row
+            and not has_settled_answer_before
+            and 0 < receipt_count < 2
+            and internal is None
+            and group is None
+        )
+        fold_eligible = (collapsible or internal is not None) and not is_lone_opening_receipt
         has_nothing_to_show = (
             label_kind is None
             and internal is None
             and group is None
             and facts.actions == 0
             and facts.duration_s is None
+            and not collect_segment_intents(seg_rows)
+            and facts.receipt_sender is None
         )
-        if internal is None and fold_eligible and not has_nothing_to_show:
-            ordinary_slots.add(i)
         collapsed_here = fold_eligible and not has_nothing_to_show
+        has_in_flight_tool = any(
+            row.record.kind == "tool"
+            and row.record.phase in ("running", "composing", "queued")
+            and not is_quiet_turn_call(row.record)
+            for row in seg_rows
+        )
+        is_tail_run = run.end_index == len(rows) - 1
+        is_active_tail_span = (
+            live and span.to_idx >= live_from and span.to_idx == len(run_rows) - 1 and is_tail_run
+        )
+        active_here = (
+            anchored and span.to_idx >= live_from and is_tail_run and has_in_flight_tool
+        ) or (is_active_tail_span and (has_tool_row or receipt_count > 0 or internal is not None))
         completed = (
             False
-            if (internal is not None and internal.live)
+            if active_here
             else segment_is_completed(
                 records,
                 partition.cycles,
@@ -2259,9 +2489,13 @@ def _plan_run(
             )
         )
         stamp_ts = (
-            records[answer_at].ts
-            if (i == nearest and answer_at is not None and pre_answer_count == 1)
-            else None
+            None
+            if active_here
+            else (
+                records[answer_at].ts
+                if (i == nearest and answer_at is not None and pre_answer_count == 1)
+                else None
+            )
         )
         segments.append(
             SegmentPlan(
@@ -2280,27 +2514,6 @@ def _plan_run(
                 span=span,
             )
         )
-
-    # One-bar quota while the turn thinks (`turn-collapse-model.ts:3369-3393`)
-    for gate_idx, gate_seg in enumerate(segments):
-        if not gate_seg.collapsed or gate_seg.internal is None or not gate_seg.internal.unsettled:
-            continue
-        if any(slot != gate_idx for slot in ordinary_slots):
-            segments[gate_idx] = SegmentPlan(
-                key=gate_seg.key,
-                rows=gate_seg.rows,
-                first_id=gate_seg.first_id,
-                segment_ids=gate_seg.segment_ids,
-                gap=gate_seg.gap,
-                after_answer=gate_seg.after_answer,
-                label_kind=gate_seg.label_kind,
-                internal=gate_seg.internal,
-                completed=gate_seg.completed,
-                collapsed=False,
-                stamp_ts=gate_seg.stamp_ts,
-                facts=gate_seg.facts,
-                span=gate_seg.span,
-            )
 
     turn_rows = run_rows if answer_at is None else run_rows[: answer_at + 1]
     turn_facts = _facts_of(
@@ -2362,6 +2575,7 @@ def _is_ask_gate_divert_details(details: Any) -> bool:
 
 _HARNESS_ROWS_FUNCS: tuple[Any, Any, Any, Any] | None = None
 _HUB_RECEIPT_FUNC: Any = None
+_SANITIZE_INTENT_FUNC: Callable[[Any], str | None] | None = None
 
 
 def _harness_row_funcs() -> tuple[Any, Any, Any, Any]:
@@ -2404,6 +2618,15 @@ def _hub_receipt_marker_for(payload: Mapping[str, Any]) -> dict[str, Any] | None
     return _HUB_RECEIPT_FUNC(payload)
 
 
+def _sanitize_intent_value(value: Any) -> str | None:
+    global _SANITIZE_INTENT_FUNC
+    if _SANITIZE_INTENT_FUNC is None:
+        from local_operator.harness.intent import sanitize_intent
+
+        _SANITIZE_INTENT_FUNC = sanitize_intent
+    return _SANITIZE_INTENT_FUNC(value)
+
+
 def _delivery_state_of(details: Mapping[str, Any]) -> str | None:
     delivery = details.get("delivery")
     if isinstance(delivery, Mapping):
@@ -2418,6 +2641,7 @@ def durable_record_from_entry(
     *,
     seq: int | None = None,
     call_ops: Mapping[str, str] | None = None,
+    call_intents: Mapping[str, str] | None = None,
     inline_ui_ids: set[str] | frozenset[str] | None = None,
     supplements: bool = True,
     diff_bindings: bool = False,
@@ -2614,6 +2838,7 @@ def durable_record_from_entry(
                 return None
         music = ctype == "job_result" and is_music_receipt(details_map)
         music_refs = _music_receipt_media_refs(details_map) if music else []
+        bridge_sender = _bridge_sender_name(details_map) if ctype == "team_bridge_message" else ""
         lvl = "error" if ctype == "session_incident" else "info"
         return CondenseRecord(
             kind="custom",
@@ -2624,6 +2849,7 @@ def durable_record_from_entry(
             custom_type=ctype,
             text=text,
             level=lvl,
+            bridge_sender=bridge_sender,
             has_music_receipt=music,
             has_media=bool(music_refs),
             media_refs=tuple(music_refs),
@@ -2726,6 +2952,18 @@ def durable_record_from_entry(
             raw_args = details_map.get("args")
             if isinstance(raw_args, Mapping):
                 op = tool_op(raw_args)
+        # Intent comes from the assistant tool_calls[].arguments["i"] pass (via
+        # call_intents) or a direct payload["intent"] on the tool row. Never fall
+        # back to details_map["args"]["i"]: any "i" that survived execution belongs
+        # to a tool schema that genuinely owns an "i" parameter.
+        raw_intent: Any = (
+            call_intents[tool_call_id]
+            if (call_intents is not None and tool_call_id in call_intents)
+            else None
+        )
+        intent = _sanitize_intent_value(raw_intent) if raw_intent is not None else None
+        if intent is None:
+            intent = _sanitize_intent_value(payload.get("intent"))
         refs, has_inline = extract_media_refs(payload, rec_id)
         return CondenseRecord(
             kind="tool",
@@ -2736,6 +2974,7 @@ def durable_record_from_entry(
             tool_name=tool_name,
             tool_call_id=tool_call_id,
             tool_op=op,
+            intent=intent,
             phase="done",
             is_error=False if interrupted else bool(payload.get("is_error")),
             stopped=interrupted,
@@ -2814,9 +3053,16 @@ class CondensedSegmentSummary:
     has_cross_session: bool = False
     has_internal_origin: bool = False
     exits_receipt_context: bool = False
+    intents: tuple[str, ...] = ()
+    # Non-cross-session intent list computed only when ``cross_session_action_count > 0``
+    # so ``_segment_to_wire(..., hide_cross_session=True)`` never leaks ``send`` intents.
+    non_cross_session_intents: tuple[str, ...] | None = None
+    # Clean sender display name when this collapsed segment holds strictly one named
+    # peer, hub_message, or team_bridge_message receipt with zero tool actions.
+    receipt_sender: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "id": self.id,
             "run_key": self.run_key,
             "segment_key": self.segment_key,
@@ -2846,6 +3092,7 @@ class CondensedSegmentSummary:
             "cross_session_action_count": self.cross_session_action_count,
             "cross_session_worked_seconds": self.cross_session_worked_seconds,
             "action_buckets": [b.to_dict() for b in self.action_buckets],
+            "intents": list(self.intents),
             "group": self.group,
             "internal": self.internal,
             "media_seqs": list(self.media_seqs),
@@ -2856,12 +3103,20 @@ class CondensedSegmentSummary:
             "has_internal_origin": self.has_internal_origin,
             "exits_receipt_context": self.exits_receipt_context,
         }
+        if self.non_cross_session_intents is not None:
+            out["non_cross_session_intents"] = list(self.non_cross_session_intents)
+        if self.receipt_sender is not None:
+            out["receipt_sender"] = self.receipt_sender
+        return out
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> CondensedSegmentSummary:
         lk = raw.get("label_kind")
         grp = raw.get("group")
         intr = raw.get("internal")
+        raw_intents = raw.get("intents")
+        raw_non_cross_intents = raw.get("non_cross_session_intents")
+        raw_receipt_sender = raw.get("receipt_sender")
         return cls(
             id=str(raw["id"]),
             run_key=str(raw["run_key"]),
@@ -2913,6 +3168,19 @@ class CondensedSegmentSummary:
             has_cross_session=bool(raw.get("has_cross_session", False)),
             has_internal_origin=bool(raw.get("has_internal_origin", False)),
             exits_receipt_context=bool(raw.get("exits_receipt_context", False)),
+            intents=(
+                _dedupe_normalized_intents(raw_intents) if isinstance(raw_intents, list) else ()
+            ),
+            non_cross_session_intents=(
+                _dedupe_normalized_intents(raw_non_cross_intents)
+                if isinstance(raw_non_cross_intents, list)
+                else None
+            ),
+            receipt_sender=(
+                sender_field(raw_receipt_sender) or None
+                if isinstance(raw_receipt_sender, str)
+                else None
+            ),
         )
 
 
@@ -3199,6 +3467,13 @@ def _project_mode_segments(
             if rec.kind == "user":
                 exits_receipt_context = False
 
+        seg_intents = collect_segment_intents(seg.rows)
+        non_cross_intents = (
+            collect_segment_intents(seg.rows, exclude_cross_session=True)
+            if cross_actions > 0
+            else None
+        )
+
         segments_out.append(
             CondensedSegmentSummary(
                 id=f"seg-span:{span_start_id}",
@@ -3247,6 +3522,9 @@ def _project_mode_segments(
                 has_cross_session=has_cross,
                 has_internal_origin=has_internal_origin,
                 exits_receipt_context=exits_receipt_context,
+                intents=seg_intents,
+                non_cross_session_intents=non_cross_intents,
+                receipt_sender=seg.facts.receipt_sender,
             )
         )
 

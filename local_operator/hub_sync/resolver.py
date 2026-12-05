@@ -271,7 +271,7 @@ def classify_failure(
             return "prompt-too-long", None, None
         if kind == "auth":
             return "model-unavailable", None, None
-        if kind == "request":
+        if kind in ("request", "billing"):
             return "provider-error", "request", None
         if fo.is_connectivity_loss(error):
             return "provider-error", "offline", None

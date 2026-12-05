@@ -1300,6 +1300,21 @@ class SubagentBand:
     #: ``""`` = not recorded, and the segment falls back to the parent's level
     #: only when the child inherited the parent's model (see ``_shown_effort``).
     effort: str = ""
+    #: Whether the COMPOSER currently addresses this child (docs/SUBAGENT_COMPOSER.md
+    #: §4). While it does, the model and effort cells carry the ``⇢`` prefix:
+    #: the band sits directly under a composer whose Enter now goes to the
+    #: child, so these two cells — the ones ``/model`` and ``/effort`` change —
+    #: must never read as the parent's. The other segments (name, context,
+    #: spend) are unprefixed: they were already the child's before the composer
+    #: could reach it, and the name segment is what tells the reader whose page
+    #: this is.
+    addressed: bool = False
+
+
+#: The "addressed" mark on the model/effort cells of a child the composer
+#: targets. A rightwards dashed arrow: "a change here goes THERE", and visually
+#: distinct from both the fallback badge's solid ``→`` and the chevron spine.
+ADDRESSED_MARKER = "⇢"
 
 
 class StatusLine:
@@ -2013,15 +2028,23 @@ class StatusLine:
             # child runs, so it is the honest reading even on a different-model
             # child — the case that previously showed nothing at all.
             if self._subagent.effort:
-                return self._subagent.effort
+                return self._addressed(self._subagent.effort)
             # No recorded tier: fall back to the parent's level ONLY when the
             # child inherited the parent's model (the spec is copied whole,
             # effort included). A different model with no recorded tier still
             # gets nothing rather than a level its ladder may not contain.
             if self._subagent.model_label == self._model_label:
-                return self._effort
+                return self._addressed(self._effort)
             return ""
         return self._effort
+
+    def _addressed(self, text: str) -> str:
+        """Prefix a model/effort cell with the ``⇢`` mark while the composer
+        addresses the overlay's child; a no-op on an empty cell or when the
+        page is merely being read."""
+        if not text or self._subagent is None or not self._subagent.addressed:
+            return text
+        return f"{ADDRESSED_MARKER} {text}"
 
     def _shown_model_label(self) -> str:
         if self._subagent is not None:
@@ -2053,14 +2076,18 @@ class StatusLine:
             self._subagent.requested_model_label, self._subagent.model_label
         ):
             if not short:
-                return model_fallback_badge(
-                    self._subagent.requested_model_label,
-                    self._subagent.model_label,
-                    effective_name=self._shown_model_name(),
+                return self._addressed(
+                    model_fallback_badge(
+                        self._subagent.requested_model_label,
+                        self._subagent.model_label,
+                        effective_name=self._shown_model_name(),
+                    )
                 )
             shown = format_model_label(model_label, short=True, name=self._shown_model_name())
-            return f"{FALLBACK_MARKER} {shown}"
-        return format_model_label(model_label, short=short, name=self._shown_model_name())
+            return self._addressed(f"{FALLBACK_MARKER} {shown}")
+        return self._addressed(
+            format_model_label(model_label, short=short, name=self._shown_model_name())
+        )
 
     def _shown_model_name(self) -> str:
         """The resolved name for whichever model the segment is describing.
@@ -2437,7 +2464,11 @@ class StatusLine:
             # ladder gives the model label a rung just ahead of the alarm (D10).
             parked=getattr(self, "_tunnel_parked", False),
         )
-        fitted = self._walk(ladder, width, dim, muted, seam, accent, hidden=hidden)
+        # Precompute per-segment cell widths ONCE for both walks so failing
+        # ladder rungs test fit with integer arithmetic instead of allocating
+        # throwaway Rich `Text`/`Style` objects on every rung.
+        widths = self._measure_walk_widths()
+        fitted = self._walk(ladder, width, dim, muted, seam, accent, hidden=hidden, widths=widths)
         if fitted is None or "name" not in fitted[0]:
             return fitted
         restart = self._walk(
@@ -2449,10 +2480,161 @@ class StatusLine:
             accent,
             forgo_name=True,
             hidden=hidden,
+            widths=widths,
         )
         if restart is None:
             return fitted
         return restart if len(restart[0]) <= len(fitted[0]) else fitted
+
+    def _measure_walk_widths(
+        self,
+    ) -> tuple[
+        list[tuple[str, int, int]],
+        int,
+        list[tuple[str | None, int, int]],
+        int,
+        int,
+        int,
+    ]:
+        """Precompute plain cell widths of every active segment for :meth:`_walk`.
+
+        Returns ``(left_items, spinner_len, right_items, name_full_len,
+        name_floor_len, custom_full_len)`` where each item is
+        ``(key, full_len, short_len)``. ``key is None`` marks an undroppable
+        segment (the subagent overlay label). Measuring once per ``_fit`` call
+        avoids building ~15–36 throwaway ``rich.text.Text`` / ``Style`` trees
+        per render while producing the exact same rung selection as measuring
+        ``_left_text`` / ``_right_text`` on every step (separators start and
+        end with ASCII space, so segment widths are strictly additive).
+        """
+        last_known = getattr(self, "_last_known", False)
+        left_items: list[tuple[str, int, int]] = []
+
+        model_full = self._shown_model_display(short=False)
+        model_short = self._shown_model_display(short=True)
+        if model_full or model_short:
+            model_icon = ICON_MODEL_LAST_KNOWN if last_known else ICON_MODEL
+            left_items.append(
+                (
+                    "model",
+                    cell_len(f"{model_icon} {model_full}") if model_full else 0,
+                    cell_len(f"{model_icon} {model_short}") if model_short else 0,
+                )
+            )
+        effort = self._shown_effort()
+        if effort:
+            w = cell_len(f"{ICON_EFFORT} {effort}")
+            left_items.append(("effort", w, w))
+        if self._fast and self._subagent is None:
+            w = cell_len(f"{ICON_FAST} {self._fast}")
+            left_items.append(("fast", w, w))
+        if self._saver and self._subagent is None:
+            w = cell_len(f"{ICON_SAVER} {self._saver}")
+            left_items.append(("saver", w, w))
+        if self._temporary:
+            w = cell_len(f"{ICON_TEMPORARY} {self._temporary}")
+            left_items.append(("temporary", w, w))
+        if self._team:
+            w = cell_len(f"{ICON_TEAM} {truncate_cells(self._team, AGENT_PROFILE_CELLS)}")
+            left_items.append(("team", w, w))
+        if self._agent_profile:
+            w = cell_len(
+                f"{ICON_AGENT_PROFILE} {truncate_cells(self._agent_profile, AGENT_PROFILE_CELLS)}"
+            )
+            left_items.append(("agent", w, w))
+        if self._cwd:
+            cwd_full = format_cwd(self._cwd, short=False)
+            cwd_short = format_cwd(self._cwd, short=True)
+            if cwd_full or cwd_short:
+                left_items.append(
+                    (
+                        "cwd",
+                        cell_len(f"{ICON_CWD} {cwd_full}") if cwd_full else 0,
+                        cell_len(f"{ICON_CWD} {cwd_short}") if cwd_short else 0,
+                    )
+                )
+        mcp = format_mcp(self._mcp)
+        if mcp:
+            w = cell_len(f"{ICON_MCP} {mcp}")
+            left_items.append(("mcp", w, w))
+        parked = format_tunnel(getattr(self, "_tunnel_parked", False))
+        if parked:
+            w = cell_len(f"{ICON_TUNNEL} {parked}")
+            left_items.append(("tunnel", w, w))
+        guard_badge = getattr(self, "_guard_badge", "")
+        if guard_badge:
+            w = cell_len(f"{ICON_GUARD} {guard_badge}")
+            left_items.append(("guard", w, w))
+
+        spinner_len = 0
+        if not last_known:
+            if getattr(self, "_starting", False):
+                spinner_len = cell_len(
+                    f"{_SPINNER_FRAMES[self._spinner_index]} {_t(tui_status.band_starting())}"
+                )
+            elif self._streaming:
+                from local_operator.tui.shimmer import shimmer_enabled
+
+                spinner = _SPINNER_FRAMES[self._spinner_index]
+                if not shimmer_enabled():
+                    spinner = f"{spinner} {_t(tui_status.band_working())}"
+                spinner_len = cell_len(spinner)
+
+        right_items: list[tuple[str | None, int, int]] = []
+        if self._subagent is not None and self._subagent.label:
+            w = cell_len(f"{ICON_AGENTS} {truncate_cells(self._subagent.label, 24)}")
+            right_items.append((None, w, w))
+        else:
+            agents = format_agents(self._subagents)
+            if agents:
+                w = cell_len(f"{ICON_AGENTS} {agents}")
+                right_items.append(("subagents", w, w))
+        jobs = format_jobs(self._jobs)
+        if jobs:
+            w = cell_len(f"{ICON_JOBS} {jobs}")
+            right_items.append(("jobs", w, w))
+        custom_full_len = cell_len(self._custom) if self._custom else 0
+        if self._custom:
+            custom_short_len = cell_len(truncate_cells(self._custom, CUSTOM_CELLS_FLOOR))
+            right_items.append(("custom", custom_full_len, custom_short_len))
+        tokens, window = self._shown_context()
+        usage = format_context_usage(tokens, window)
+        if usage:
+            w = cell_len(f"{ICON_CONTEXT} {usage}")
+            right_items.append(("context", w, w))
+        if self._last_rate:
+            w = cell_len(f"{ICON_LAST_RATE} {self._last_rate}")
+            right_items.append(("last-rate", w, w))
+        cost = self._shown_cost()
+        if cost:
+            w = cell_len(f"{ICON_COST} {cost}")
+            right_items.append(("cost", w, w))
+        elapsed = self._elapsed()
+        if elapsed > 0:
+            w = cell_len(f"{ICON_DURATION} {format_duration(elapsed)}")
+            right_items.append(("duration", w, w))
+        if self._fork_pending:
+            w = cell_len(f"{ICON_FORK_PENDING} {FORK_PENDING_TEXT}")
+            right_items.append(("fork", w, w))
+        if self._approvals_auto:
+            alarm_text = f"{ICON_APPROVALS} auto" if self._alarm_with_word else ICON_APPROVALS
+            w = cell_len(alarm_text)
+            right_items.append(("approvals", w, w))
+
+        name_full_len = 0
+        name_floor_len = 0
+        if self._conversation_name:
+            name_full_len = cell_len(truncate_name(self._conversation_name, NAME_CELLS))
+            name_floor_len = cell_len(truncate_name(self._conversation_name, NAME_CELLS_FLOOR))
+
+        return (
+            left_items,
+            spinner_len,
+            right_items,
+            name_full_len,
+            name_floor_len,
+            custom_full_len,
+        )
 
     def _walk(
         self,
@@ -2465,13 +2647,24 @@ class StatusLine:
         *,
         forgo_name: bool = False,
         hidden: frozenset[str] = frozenset(),
+        widths: (
+            tuple[
+                list[tuple[str, int, int]],
+                int,
+                list[tuple[str | None, int, int]],
+                int,
+                int,
+                int,
+            ]
+            | None
+        ) = None,
     ) -> tuple[frozenset[str], Text, Text] | None:
         """One monotone pass down ``ladder``, stopping at the first row that fits.
 
-        Building a row is a handful of string joins and the ladder is ten steps,
-        so the worst case is eleven cheap rebuilds on a resize — far cheaper than
-        measuring segments independently and getting the separator arithmetic
-        subtly wrong.
+        Precomputes plain segment widths once and only builds the styled Rich
+        ``Text`` objects on the single rung that fits, cutting ~90% of
+        throwaway ``Text``/``Style`` allocations during narrow-terminal renders
+        and width sweeps while keeping output byte-identical.
 
         The name is offered a CAP — the full :data:`NAME_CELLS` until the
         ``flex-name`` rung fires, its floor after — and then the cap is grown
@@ -2483,6 +2676,19 @@ class StatusLine:
         arriving or being rewritten now re-flows the right group — is priced in
         :data:`NAME_CELLS`'s own comment.
         """
+        if widths is None:
+            widths = self._measure_walk_widths()
+        (
+            left_items,
+            spinner_len,
+            right_items,
+            name_full_len,
+            name_floor_len,
+            custom_full_len,
+        ) = widths
+        sep_left_len = cell_len(f" {_SEP_LEFT} ")
+        sep_right_len = cell_len(f" {_SEP_RIGHT} ")
+
         dropped: set[str] = {"name"} if forgo_name else set()
         # The frame's hidden segments start dropped: the emission gates below
         # then leave them out of every row this walk builds, and the fit test
@@ -2504,8 +2710,42 @@ class StatusLine:
                 else NAME_CELLS_FLOOR if flexed else NAME_CELLS
             )
             custom_cap = CUSTOM_CELLS_FLOOR if "custom" in short else 0
-            left = self._left_text(dropped, short, dim, muted, seam, accent)
-            right = self._right_text(dropped, short, cap, dim, seam, custom_cap=custom_cap)
+
+            # Measure fit from precomputed segment cell widths before paying to
+            # build styled Rich `Text` objects.
+            left_len = 0
+            left_count = 0
+            for key, full_w, short_w in left_items:
+                if key in dropped:
+                    continue
+                seg_w = short_w if key in short else full_w
+                if seg_w:
+                    left_len += seg_w
+                    left_count += 1
+            if left_count > 1:
+                left_len += sep_left_len * (left_count - 1)
+            if spinner_len:
+                if left_count:
+                    left_len += sep_left_len
+                left_len += spinner_len
+
+            right_len = 0
+            right_count = 0
+            for key, full_w, short_w in right_items:
+                if key is not None and key in dropped:
+                    continue
+                seg_w = short_w if (key == "custom" and custom_cap) else full_w
+                if seg_w:
+                    right_len += seg_w
+                    right_count += 1
+            if cap:
+                name_w = name_floor_len if flexed else name_full_len
+                if name_w:
+                    right_len += name_w
+                    right_count += 1
+            if right_count > 1:
+                right_len += sep_right_len * (right_count - 1)
+
             # The fit test reserves the group gap rather than asking whether the
             # composed row happens to fit. `_compose` pads with `max(1, …)`, so a
             # row could "fit" with the two groups ONE cell apart — tighter than
@@ -2518,6 +2758,12 @@ class StatusLine:
             # the gap bought separation from nothing: the two-group layout was
             # abandoned four columns early and the spinner hopped across the model
             # label at a width where the row it reflowed to was no narrower.
+            gap = _MIN_GROUP_GAP if right_len else 0
+            if width - left_len - right_len - gap < 0:
+                continue
+
+            left = self._left_text(dropped, short, dim, muted, seam, accent)
+            right = self._right_text(dropped, short, cap, dim, seam, custom_cap=custom_cap)
             gap = _MIN_GROUP_GAP if right.plain else 0
             slack = width - cell_len(left.plain) - cell_len(right.plain) - gap
             if slack < 0:
@@ -2533,17 +2779,25 @@ class StatusLine:
                 # band's edge. From the ink, the rebuilt title adds at most
                 # `slack` cells to the measured row, so it fits by
                 # construction.
-                ink = cell_len(truncate_name(self._conversation_name, cap))
+                ink = (
+                    name_floor_len
+                    if cap == NAME_CELLS_FLOOR
+                    else cell_len(truncate_name(self._conversation_name, cap))
+                )
                 cap = min(NAME_CELLS, ink + slack)
                 right = self._right_text(dropped, short, cap, dim, seam, custom_cap=custom_cap)
                 slack = width - cell_len(left.plain) - cell_len(right.plain) - gap
-            full = cell_len(self._custom)
-            if custom_cap and slack > 0 and "custom" not in dropped and custom_cap < full:
+            if (
+                custom_cap
+                and slack > 0
+                and "custom" not in dropped
+                and custom_cap < custom_full_len
+            ):
                 # The same regrow for the command's reading, after the name's:
                 # from its measured ink, so the rebuilt row adds at most
                 # `slack` cells and fits by construction.
                 ink = cell_len(truncate_cells(self._custom, custom_cap))
-                custom_cap = min(full, ink + slack)
+                custom_cap = min(custom_full_len, ink + slack)
                 right = self._right_text(dropped, short, cap, dim, seam, custom_cap=custom_cap)
             return frozenset(dropped), left, right
         return None

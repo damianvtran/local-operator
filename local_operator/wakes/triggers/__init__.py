@@ -86,6 +86,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import tempfile
 import time
@@ -178,6 +179,10 @@ RETRY_CAP_S = 3600.0
 #: Per-record instance cap; extras ride the record's ``overflow`` count and are
 #: summarised as "and N more" by the message composer.
 INSTANCE_CAP = 20
+
+#: Maximum interval between re-checks of an unchanged stale condition
+#: (4 h -> 8 h -> 16 h -> 24 h cap).
+RENOTIFY_CAP_S = 24 * 3600.0
 
 #: Which engagement outcomes COUNT against a pending record's retry walk. Same
 #: vocabulary and same reasoning as ``supervisor._SPOOLED_ATTEMPT_REASONS``:
@@ -573,14 +578,47 @@ def _read_state(config_dir: Path) -> dict[str, Any]:
     except (OSError, ValueError):
         data = None
     if not isinstance(data, dict) or data.get("schema_version") != STATE_SCHEMA:
-        return {"schema_version": STATE_SCHEMA, "instances": {}, "targets": {}}
+        return {"schema_version": STATE_SCHEMA, "instances": {}, "notified": {}, "targets": {}}
     instances = data.get("instances")
+    notified = data.get("notified")
     targets = data.get("targets")
     return {
         "schema_version": STATE_SCHEMA,
         "instances": dict(instances) if isinstance(instances, Mapping) else {},
+        "notified": dict(notified) if isinstance(notified, Mapping) else {},
         "targets": dict(targets) if isinstance(targets, Mapping) else {},
     }
+
+
+def _renotify_wait_s(count: int, base_s: float) -> float:
+    """Bounded exponential re-check delay for an unchanged stale condition.
+
+    Starts at ``base_s`` (the configured staleness window, default 4 h),
+    doubles per consecutive unchanged notification (4 h -> 8 h -> 16 h), and
+    caps at :data:`RENOTIFY_CAP_S` (24 h) so stale work is neither forgotten
+    forever nor spammed every hour.
+    """
+    exponent = min(16, max(0, int(count) - 1))
+    return min(RENOTIFY_CAP_S, base_s * (2**exponent))
+
+
+def _notified_meta(notified: Mapping[str, Any], ikey: str) -> tuple[int, int] | None:
+    """Return ``(at_ms, count)`` for ``ikey`` when valid, else ``None``."""
+    raw = notified.get(ikey)
+    if not isinstance(raw, Mapping):
+        return None
+    at_ms = raw.get("at_ms")
+    count = raw.get("count")
+    if (
+        isinstance(at_ms, bool)
+        or not isinstance(at_ms, int)
+        or at_ms < 0
+        or isinstance(count, bool)
+        or not isinstance(count, int)
+        or count < 1
+    ):
+        return None
+    return at_ms, count
 
 
 def _target_state(state: Mapping[str, Any], target: str) -> dict[str, Any]:
@@ -985,13 +1023,20 @@ def commit(
     written/merged.
 
     The ONLY writer of pending records. Dedupe compares each instance's
-    fingerprint against ``state.json``; instances whose fingerprint has not
-    moved since they were notified are not candidates. Budgets are per target
-    over a rolling 24 h window: ``wakes.triggers.max_per_day`` caps record
-    creations, ``wakes.triggers.min_gap_minutes`` spaces them, and a blocked
-    instance stays a candidate — nothing is marked notified until a record is
-    actually written. Only the CREATION of a record counts as a fire; a merge
-    into an existing record rides that record's single wake.
+    fingerprint against ``state.json``:
+    - a new or moved fingerprint is eligible immediately;
+    - an unchanged fingerprint already sitting in the pending record is skipped;
+    - an unchanged fingerprint that was previously notified backs off
+      exponentially from the staleness window (4 h -> 8 h -> 16 h -> 24 h cap),
+      resets after an honest ``op='refresh'`` newer than the last notification,
+      and unfreezes once if it is a legacy bare-list entry without ``notified``
+      metadata.
+
+    Budgets are per target over a rolling 24 h window:
+    ``wakes.triggers.max_per_day`` caps record creations,
+    ``wakes.triggers.min_gap_minutes`` spaces them, and a blocked or
+    overflow-trimmed instance is NEVER marked notified until it actually lands
+    in the kept slice of a written record.
     """
     if not instances:
         return []
@@ -1001,19 +1046,60 @@ def commit(
         return []
     max_per_day = _int_value(values, "wakes.triggers.max_per_day", DEFAULT_MAX_PER_DAY)
     gap_minutes = _int_value(values, "wakes.triggers.min_gap_minutes", DEFAULT_MIN_GAP_MINUTES)
+    stale_hours = _int_value(values, "projects.stale_after_hours", 4)
+    base_s = max(3600.0, float(stale_hours if stale_hours > 0 else 4) * 3600.0)
     state = _read_state(root)
     budget = _target_state(state, target)
     window_start = now_ms - 86_400_000
     fires = [f for f in budget["fires"] if f > window_start]
 
-    # -- dedupe ---------------------------------------------------------------
+    # Read any already-pending record before dedupe so instances already waiting
+    # on disk are never double-counted or churned.
+    existing = read_pending_record(root, target)
+    pending_fps: dict[str, list[Any]] = {}
+    if existing is not None:
+        for entry in existing.get("instances") or []:
+            if isinstance(entry, dict):
+                pfp = _fingerprint_list(entry.get("fingerprint"))
+                if pfp is not None:
+                    pending_fps[_instance_key(entry)] = pfp
+
+    # -- dedupe & bounded re-check backoff ------------------------------------
     known = state["instances"]
-    candidates = [
-        instance
-        for instance in instances
-        if _fingerprint_list(known.get(_instance_key(_instance_as_entry(instance))))
-        != list(instance.fingerprint)
-    ]
+    notified = state["notified"]
+    candidates: list[tuple[TriggerInstance, int]] = []
+    for instance in instances:
+        entry = _instance_as_entry(instance)
+        ikey = _instance_key(entry)
+        fp = list(instance.fingerprint)
+        if ikey in pending_fps and pending_fps[ikey] == fp:
+            continue
+        prev_fp = _fingerprint_list(known.get(ikey))
+        if prev_fp != fp:
+            candidates.append((instance, 1))
+            continue
+        meta = _notified_meta(notified, ikey)
+        if meta is None:
+            # Legacy bare-list entry predating ``state["notified"]``: unfreeze
+            # once now, then enter the normal 4 h -> 8 h -> 16 h -> 24 h ramp.
+            candidates.append((instance, 1))
+            continue
+        at_ms, count = meta
+        refreshed_at_s = instance.payload.get("refreshed_at_s")
+        if (
+            not isinstance(refreshed_at_s, bool)
+            and isinstance(refreshed_at_s, (int, float))
+            and math.isfinite(float(refreshed_at_s))
+            and int(float(refreshed_at_s) * 1000) > at_ms
+        ):
+            # An honest op='refresh' landed after our last fire and the source
+            # already waited a full staleness window past it: fresh episode.
+            candidates.append((instance, 1))
+            continue
+        wait_ms = int(_renotify_wait_s(count, base_s) * 1000)
+        if now_ms - at_ms >= wait_ms:
+            candidates.append((instance, count + 1))
+
     if not candidates:
         return []
 
@@ -1028,12 +1114,11 @@ def commit(
         return []
 
     # -- merge ----------------------------------------------------------------
-    existing = read_pending_record(root, target)
     record = dict(existing) if existing else {}
     merged: list[dict[str, Any]] = [
         dict(entry) for entry in (record.get("instances") or []) if isinstance(entry, dict)
     ]
-    for instance in candidates:
+    for instance, _next_count in candidates:
         entry = _instance_as_entry(instance)
         for position, prior in enumerate(merged):
             if (prior.get("source"), prior.get("key")) == (entry["source"], entry["key"]):
@@ -1042,6 +1127,19 @@ def commit(
         else:
             merged.append(entry)
     merged.sort(key=lambda item: (-_age_of(item), str(item.get("source")), str(item.get("key"))))
+    kept = merged[:INSTANCE_CAP]
+    kept_keys = {_instance_key(entry) for entry in kept}
+    admitted = [
+        (instance, next_count)
+        for instance, next_count in candidates
+        if _instance_key(_instance_as_entry(instance)) in kept_keys
+    ]
+    if existing is not None and not admitted:
+        # All new candidates fell behind older already-pending rows past
+        # INSTANCE_CAP: leave the pending file untouched so we do not bump its
+        # updated_at_ms or race settle(); overflow rows will surface on the next
+        # batch once the current cap drains.
+        return []
     overflow = max(0, len(merged) - INSTANCE_CAP)
     record["schema_version"] = RECORD_SCHEMA
     record["target"] = target
@@ -1049,7 +1147,7 @@ def commit(
         record.get("noted_at_ms") if isinstance(record.get("noted_at_ms"), int) else now_ms
     )
     record["updated_at_ms"] = now_ms
-    record["instances"] = merged[:INSTANCE_CAP]
+    record["instances"] = kept
     record["overflow"] = overflow
     # A merge that brings new work pulls the retry walk no later than one base
     # interval from now — the same reasoning spooled states for a re-note: the
@@ -1068,12 +1166,17 @@ def commit(
         return []
 
     # -- state: notified + budget ---------------------------------------------
-    for instance in candidates:
-        known[_instance_key(_instance_as_entry(instance))] = list(instance.fingerprint)
+    # Mark ONLY the candidates that actually landed in ``kept`` so overflow
+    # rows stay unmarked and batch cleanly into the next check-in.
+    for instance, next_count in admitted:
+        ikey = _instance_key(_instance_as_entry(instance))
+        known[ikey] = list(instance.fingerprint)
+        notified[ikey] = {"at_ms": now_ms, "count": next_count}
     if existing is None:
         fires.append(now_ms)
         last_fire = now_ms
     state["instances"] = known
+    state["notified"] = notified
     state["targets"] = dict(state.get("targets") or {})
     # The PRUNED window is what gets written back on both paths — a merge that
     # appended nothing must still shed fires that fell out of the 24 h window,
@@ -1084,7 +1187,7 @@ def commit(
         "trigger record for %s: %d instance(s) (%d new), overflow %d, attempts %s",
         target,
         len(record["instances"]),
-        len(candidates),
+        len(admitted),
         overflow,
         record.get("attempts") or 0,
     )

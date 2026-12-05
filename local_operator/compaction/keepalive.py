@@ -34,10 +34,12 @@ __all__ = [
     "DEFAULT_KEEPALIVE_DAILY_MAX",
     "DEFAULT_KEEPALIVE_MAX_CONSECUTIVE",
     "DEFAULT_KEEPALIVE_MODE",
+    "KEEPALIVE_FIRE_CUSTOM_TYPE",
     "KEEPALIVE_KIND",
     "KEEPALIVE_LEAD_S",
     "KEEPALIVE_MAX_TOKENS",
     "KEEPALIVE_PING_INTERVAL_S",
+    "KEEPALIVE_PING_TIMEOUT_S",
     "KEEPALIVE_PURPOSE",
     "KEEPALIVE_ROW_PREFIX",
     "KEEPALIVE_TTL_S",
@@ -72,6 +74,11 @@ DEFAULT_KEEPALIVE_DAILY_MAX = 24
 KEEPALIVE_KIND = "cache_keepalive"
 KEEPALIVE_PURPOSE = "cache_keepalive"
 
+#: The transcript custom row recording each fire's outcome (``sent``,
+#: ``not_sent``, ``failed``, ``cancelled``) with its reason; written by
+#: ``Session._record_keepalive_fire``. Never part of the context.
+KEEPALIVE_FIRE_CUSTOM_TYPE = "cache_keepalive_fire"
+
 #: Row ids are ``cache-keepalive:<anchor_ms>`` — a FRESH id per write, so the
 #: pump retiring the row that just fired can never remove the re-armed one.
 KEEPALIVE_ROW_PREFIX = "cache-keepalive:"
@@ -99,21 +106,54 @@ KEEPALIVE_TURN_TEXT = "Reply OK."
 #: thinking can stop on its own rather than every ping ending on ``length``.
 KEEPALIVE_MAX_TOKENS = 64
 
+#: The ping's own bound once its gates passed. The relaunched runtime counts an
+#: in-flight fire as work (it would otherwise idle-exit 3 s after the pump and
+#: cancel the request), so a hung stream must not hold it resident forever.
+#: Measured on the chief-of-staff session (``analytics.db``, 14 days to
+#: 2026-12-01, requests reading >100k cached tokens with <=64 output tokens, the
+#: ping's shape): n=229, median 2.1 s, p90 3.5 s, max 10.3 s. 60 s is ~6x that
+#: max and still inside the lead's 80 s left after the supervisor (190 s) and
+#: MCP (30 s) budgets above.
+KEEPALIVE_PING_TIMEOUT_S = 60.0
+
 
 def row_id(anchor_ms: int) -> str:
     return f"{KEEPALIVE_ROW_PREFIX}{int(anchor_ms)}"
 
 
 def prefix_digest(
-    system_blocks: Sequence[str], tools: Iterable[Any], last_message_id: str | None
+    system_blocks: Sequence[str], tools: Iterable[Any], message_ids: Sequence[str]
 ) -> str:
-    """sha256 over what the cached prefix is made of: system, tools, history tail.
+    """sha256 over what the cached prefix is made of: system, tools, history ids.
+
+    ``message_ids`` is the id of every message in the transcript's replay of
+    the context (``""`` for one without an id, so it still counts; see
+    ``Session._keepalive_prefix_digest`` for why the replay and not the live
+    list), in journal order. The row stores the digest AND
+    that count; the fire hashes only its context's FIRST ``count`` ids. A
+    message appended since (a quiet peer message, which never runs a turn) is
+    therefore not part of the comparison: the ping sends it as uncached tail
+    and still reads the prefix. Hashing the arm-time LAST id instead refused
+    every such fire, which on the chief of staff (a peer message every ~30
+    min) killed every overnight chain before its first ping. A message removed
+    or replaced at or before the recorded span (compaction rewrote history)
+    shifts an id and still refuses.
 
     Computed by the SAME call at turn end (stored on the row) and at fire (after
     the relaunched runtime's tools connected). A mismatch means the ping would
     write a new prefix rather than read the old one, so it is not sent. Tools
     are reduced to their wire fields; ``execute`` and other callables never
     reach the provider and are not stable across processes.
+
+    The ids are hashed IN ORDER, so the digest compares the persisted replay at
+    arm against the persisted replay at fire: it refuses a row added, removed or
+    replaced at or before the recorded span. It is not proof that the ping
+    re-sends the bytes the cached request held. A live-vs-journal order
+    difference made in an earlier turn of the same runtime sits inside the
+    cached span from the next turn on, so the first ping after a relaunch pays
+    one cache write for the span after that swap, and the chain ends on
+    ``low_read`` when the read falls below half the context — bounded at one
+    write per chain. See ``Session._keepalive_prefix_digest``.
     """
     wire_tools = [
         {
@@ -127,7 +167,9 @@ def prefix_digest(
         {
             "system": list(system_blocks),
             "tools": wire_tools,
-            "last_message_id": last_message_id or "",
+            # A key the pre-split digest never used, so a row armed by that
+            # build can never compare equal here: it refuses once and clears.
+            "message_ids": list(message_ids),
         },
         sort_keys=True,
         default=str,
@@ -138,7 +180,7 @@ def prefix_digest(
 
 @dataclass(frozen=True)
 class KeepaliveDecision:
-    """``ok`` plus the reason, logged at debug either way."""
+    """``ok`` plus the reason, logged at INFO either way (the runtime log is INFO-only)."""
 
     ok: bool
     reason: str

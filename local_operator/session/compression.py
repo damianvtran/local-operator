@@ -582,6 +582,32 @@ def transcript_source(directory: Path) -> tuple[Path, str | None]:
     return plain, None
 
 
+def observe_transcript_source(
+    directory: Path, *, plain_only: bool = False
+) -> tuple[str, os.stat_result] | None:
+    """Strict, metadata-only observation for a reader's generation proof.
+
+    Follow the resolver's plain → preferred archive order, but don't turn a
+    permission or storage error into evidence of absence. A plain cut need only
+    prove the preferred name still exists at its original stamp, so it can skip
+    both archive probes. Nothing here opens, restores, or decompresses content.
+    """
+    plain = plain_path(directory)
+    try:
+        return plain.name, plain.stat()
+    except FileNotFoundError:
+        if plain_only:
+            return None
+    for name in ARCHIVE_FILENAMES:
+        try:
+            info = (directory / name).stat()
+        except FileNotFoundError:
+            continue
+        if _stat.S_ISREG(info.st_mode):
+            return name, info
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Streaming readers
 # ---------------------------------------------------------------------------
@@ -856,10 +882,35 @@ def _read_json(path: Path) -> Any:
         return None
 
 
+JournalFileStamp = tuple[int, int, int, int]
+ArchiveGeneration = tuple[str, JournalFileStamp]
+
+
+def journal_file_stamp(info: os.stat_result) -> JournalFileStamp:
+    # No ctime: publishing a decoded temp by rename can itself change it.
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+
+
+@dataclass(frozen=True, slots=True)
+class ArchiveReadProof:
+    """Selected archive and the exact decoded file it produced."""
+
+    generation: ArchiveGeneration
+    decoded: JournalFileStamp
+
+    def for_descriptor(self, info: os.stat_result) -> ArchiveGeneration | None:
+        return self.generation if self.decoded == journal_file_stamp(info) else None
+
+
 def _cached_plain(
-    directory: Path, archive: Path, codec: str, *, verify_source: bool = False
+    directory: Path,
+    archive: Path,
+    codec: str,
+    *,
+    verify_source: bool = False,
+    proof: list[ArchiveReadProof] | None = None,
 ) -> Path | None:
-    """The validated cache copy of ``archive``, or ``None`` (dropping a stale one)."""
+    """The validated cache copy of ``archive``, or ``None`` on a miss."""
     entry = _cache_entry_dir(directory)
     plain = entry / PLAIN_FILENAME
     meta = _read_json(entry / ".meta.json")
@@ -867,31 +918,36 @@ def _cached_plain(
         try:
             archive_stat = archive.stat()
             cached_stat = plain.stat()
-            valid = (
+            archive_stamp = journal_file_stamp(archive_stat)
+            cached_stamp = journal_file_stamp(cached_stat)
+            # Names and mtimes alone cannot tell apart two archive generations,
+            # nor a cache file and sidecar published by different materializations.
+            # Old sidecars safely miss once; do not give their bytes today's stamp.
+            if (
                 meta.get("archive") == archive.name
                 and meta.get("codec") == codec
-                and meta.get("archive_size") == archive_stat.st_size
-                and meta.get("archive_mtime_ns") == archive_stat.st_mtime_ns
-                and meta.get("plain_size") == cached_stat.st_size
-            )
-            if verify_source:
-                valid = (
-                    valid
-                    and meta.get("source_proof") == _CACHE_SOURCE_PROOF
+                and meta.get("archive_stamp") == list(archive_stamp)
+                and meta.get("decoded_stamp") == list(cached_stamp)
+            ):
+                # Desktop can use the generation pair; mobile journal proof
+                # also requires a witness from the very FD used for decoding.
+                if verify_source and not (
+                    meta.get("source_proof") == _CACHE_SOURCE_PROOF
                     and meta.get("archive_source") == _cache_source_stamp(archive_stat)
                     and meta.get("plain_source") == _cache_source_stamp(cached_stat)
-                )
+                ):
+                    return None
+                if proof is not None:
+                    proof.append(ArchiveReadProof((archive.name, archive_stamp), cached_stamp))
+                _touch_cache_meta(entry / ".meta.json", meta)
+                return plain
         except OSError:
-            valid = False
-        if valid:
-            _touch_cache_meta(entry / ".meta.json", meta)
-            return plain
-    # A strict miss is replaced only by a fresh, checked decode. Don't unlink
-    # another reader's publication (or a still-usable legacy cache) on refusal.
-    if not verify_source:
-        _unlink_file(plain)
-        if isinstance(meta, dict):
-            _unlink_file(entry / ".meta.json")
+            pass
+    # Mismatch can mean another reader has just published its verified file
+    # and has yet to publish its metadata. A reader can't delete either shared
+    # name: that would remove the new writer's file before it returns the path.
+    # A miss safely reconstructs and replaces the pair; normal eviction owns
+    # cleanup of leftovers.
     return None
 
 
@@ -955,7 +1011,7 @@ def _evict_cache(root: Path) -> None:
 
 
 def _cache_source_stamp(st: os.stat_result) -> list[int]:
-    return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+    return [*journal_file_stamp(st), st.st_ctime_ns]
 
 
 def verify_archive_cache_source(
@@ -978,7 +1034,12 @@ def verify_archive_cache_source(
 
 
 def _materialise(
-    directory: Path, archive: Path, codec: str, *, verify_source: bool = False
+    directory: Path,
+    archive: Path,
+    codec: str,
+    *,
+    verify_source: bool = False,
+    proof: list[ArchiveReadProof] | None = None,
 ) -> Path:
     """Decompress one physical archive generation and publish its cache copy.
 
@@ -1071,6 +1132,8 @@ def _materialise(
                         "codec": codec,
                         "archive_size": archive_stat.st_size,
                         "archive_mtime_ns": archive_stat.st_mtime_ns,
+                        "archive_stamp": journal_file_stamp(archive_stat),
+                        "decoded_stamp": journal_file_stamp(published),
                         "source_proof": _CACHE_SOURCE_PROOF,
                         "archive_source": archive_source,
                         "plain_source": plain_source,
@@ -1088,6 +1151,13 @@ def _materialise(
                     )
                 ):
                     raise ArchiveCacheUnavailable(f"{archive.name}: cache proof unavailable")
+                if proof is not None:
+                    proof.append(
+                        ArchiveReadProof(
+                            (archive.name, journal_file_stamp(archive_stat)),
+                            journal_file_stamp(published),
+                        )
+                    )
     except (OSError, ArchiveError) as exc:
         logger.warning("transcript compression: cannot cache %s: %s", directory.name, exc)
         if reserved:
@@ -1103,7 +1173,11 @@ def _materialise(
 
 
 def transcript_for_read(
-    directory: Path, *, read_only: bool = False, verify_source: bool = False
+    directory: Path,
+    *,
+    read_only: bool = False,
+    verify_source: bool = False,
+    archive_proof: list[ArchiveReadProof] | None = None,
 ) -> Path | None:
     """A real file path holding this session's transcript, or ``None``.
 
@@ -1131,7 +1205,9 @@ def transcript_for_read(
     copy — a cache volume with no room, an unwritable cache directory. The two are
     separate types because the remedies differ: free space versus repair the file. A
     caller that only needs "does this session have a body" wants :func:`has_transcript`,
-    which never raises.
+    which never raises. If requested, ``archive_proof`` receives the selected
+    archive generation and its decoded file's identity; the caller still has
+    to compare the latter with what it actually opens.
     """
     directory = Path(directory)
     plain = plain_path(directory)
@@ -1150,13 +1226,15 @@ def transcript_for_read(
     # cold path opens the archive once, in _materialise, for the actual decode.
     if not verify_source or (codec == "zstd" and _zstd_decoder is None):
         _open_archive_reader(archive, codec).close()
-    cached = _cached_plain(directory, archive, codec, verify_source=verify_source)
+    cached = _cached_plain(
+        directory, archive, codec, verify_source=verify_source, proof=archive_proof
+    )
     if cached is not None:
         return cached
     try:
-        if verify_source:
-            return _materialise(directory, archive, codec, verify_source=True)
-        return _materialise(directory, archive, codec)
+        return _materialise(
+            directory, archive, codec, verify_source=verify_source, proof=archive_proof
+        )
     except (ArchiveCorrupt, ArchiveCacheUnavailable) as failure:
         # TWO REASONS, TWO REPORTS, and the read-only caller gets the real one. The
         # cache copy failed either because the archive did not decode or because
@@ -1398,7 +1476,7 @@ def _stat_sig(path: Path) -> tuple[int, int, int, int] | None:
         info = os.stat(os.fspath(path))
     except OSError:
         return None
-    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+    return journal_file_stamp(info)
 
 
 # ---------------------------------------------------------------------------

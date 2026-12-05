@@ -67,6 +67,7 @@ from collections.abc import (
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypedDict, cast
 
@@ -101,6 +102,7 @@ from local_operator.harness import chrome_prompts as _chrome_prompts
 from local_operator.harness.approval import ApprovalGate, ask_approval
 from local_operator.harness.comms import SubagentComms
 from local_operator.harness.guard_area import source_is_exempt
+from local_operator.harness.intent import DelegatedInput, InputEpoch
 from local_operator.harness.jobs import (
     JOB_RESULT_MESSAGE_TYPE,
     AsyncJob,
@@ -207,6 +209,7 @@ from local_operator.harness.types import (
     NoticeEvent,
     PeerMessageDeliveredEvent,
     ReasoningDeltaEvent,
+    RetryEndEvent,
     SteeringDeliveredEvent,
     StreamEndEvent,
     StreamEvent,
@@ -268,7 +271,10 @@ from local_operator.monitors.spec import (
     MonitorSpec,
 )
 from local_operator.projects import (
+    ATTACHMENT_MAX_BYTES,
     Project,
+    active_projects_fingerprint,
+    active_projects_for_session,
     reported_age,
     stale_projects_fingerprint,
     stale_projects_for_session,
@@ -2740,6 +2746,35 @@ def _stamped_project_fingerprint(
     return tuple(out)
 
 
+def _stamped_sync_fingerprint(
+    details: Mapping[str, Any],
+) -> tuple[tuple[str, str, int, int, int, int], ...]:
+    """Normalized 6-tuple active-project fingerprint carried by a sync reminder.
+
+    Arity must match :func:`active_projects_fingerprint`. Malformed entries are
+    dropped so an unverifiable reminder expires safely on the next render.
+    """
+    stamped = details.get("sync_fingerprint") or ()
+    out: list[tuple[str, str, int, int, int, int]] = []
+    for item in stamped:
+        if not isinstance(item, (list, tuple)) or len(item) != 6:
+            continue
+        try:
+            out.append(
+                (
+                    str(item[0]),
+                    str(item[1]),
+                    int(item[2]),
+                    int(item[3]),
+                    int(item[4]),
+                    int(item[5]),
+                )
+            )
+        except (TypeError, ValueError):
+            continue
+    return tuple(out)
+
+
 # Relocated to ``compaction.marker`` so hosts that must not import the session
 # (the evaluation runner's ``run_compaction_pass``) render a marker exactly as
 # this session does. The private names stay bound here because they are the
@@ -3013,6 +3048,95 @@ _WIRE_BUDGET_RATCHET = 0.75
 #: at least says plainly that images are gone.
 _WIRE_BUDGET_FLOOR = 4_000_000
 
+#: Minimum and maximum plausible request-body byte ceilings accepted from a
+#: provider HTTP 413 message (64 KiB .. 1 GiB). Rejects absurd figures such as
+#: error codes, port numbers, or multi-terabyte artifacts while covering every
+#: real API/proxy body cap.
+_PROVIDER_BYTE_LIMIT_MIN_BYTES = 65_536
+_PROVIDER_BYTE_LIMIT_MAX_BYTES = 1_073_741_824
+
+#: Safety headroom applied when snapping the session wire budget to a provider-
+#: reported byte ceiling so JSON/base64/header framing never trips the same cap
+#: on the next turn.
+_WIRE_BUDGET_SNAP_HEADROOM = 0.90
+
+_PROVIDER_BYTE_UNIT_MULTIPLIERS: dict[str, int] = {
+    "byte": 1,
+    "bytes": 1,
+    "kib": 1024,
+    "mib": 1024 * 1024,
+    "gib": 1024 * 1024 * 1024,
+    "kb": 1_000,
+    "mb": 1_000_000,
+    "gb": 1_000_000_000,
+}
+
+# Quantity token: optional thousands commas or decimal fraction followed by an
+# explicit byte/binary/decimal unit. Lookbehind rejects negative numbers and
+# version/identifier prefixes (e.g. ``-8 MiB``, ``v1.8 MiB``, ``foo10MB``).
+_PROVIDER_BYTE_QTY_PATTERN = (
+    r"(?<![-\w.])"
+    r"(?P<num>(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)"
+    r"\s*(?P<unit>bytes?|kib|mib|gib|kb|mb|gb)\b"
+)
+
+# Prefix ceiling context: ceiling verb/noun + bounded size/body/payload/grammar
+# connectors + quantity (e.g. ``maximum size of 8388608 bytes``, ``limit of
+# 8388608 bytes``, ``exceeds 10485760 bytes``, ``exceeds the 8 MiB limit``,
+# ``max body size 16 MiB``, ``exceeds 10 MB``, ``limit: 4.5 MB``).
+_PROVIDER_BYTE_PREFIX_CONNECTOR = (
+    r"(?:the|a|an|of|to|is|be|at|in|for|by|"
+    r"request|http|api|body|payload|entity|content|message|upload|input|file|"
+    r"size|length|limit|max|maximum|allowed|configured|permitted|supported|accepted|total)"
+)
+_PROVIDER_BYTE_LIMIT_PREFIX_RE = re.compile(
+    r"(?<![A-Za-z0-9])"
+    r"(?:max(?:imum)?|limit(?:ed)?|exceed(?:s|ed|ing)?|cap|ceiling|at\s+most|up\s+to)"
+    r"(?:[\s_:=(\-/]+" + _PROVIDER_BYTE_PREFIX_CONNECTOR + r"){0,6}"
+    r"(?:\s+-\s+|[\s_:=(\/]+)" + _PROVIDER_BYTE_QTY_PATTERN,
+    re.IGNORECASE,
+)
+
+# Suffix ceiling context: quantity followed immediately by an optional
+# request/body/payload/size noun and a ceiling noun (e.g. ``8 MiB limit``,
+# ``16 MiB body limit``, ``10 MB max``, ``10 MB payload cap``).
+_PROVIDER_BYTE_LIMIT_SUFFIX_RE = re.compile(
+    _PROVIDER_BYTE_QTY_PATTERN
+    + r"(?:[\s\-]+(?:request|body|payload|entity|content|upload|size)){0,2}"
+    + r"[\s\-]+(?:limit|max(?:imum)?|cap)\b",
+    re.IGNORECASE,
+)
+
+
+def _parse_provider_request_byte_limit(error_text: str) -> int | None:
+    """Parse an explicit provider request-body byte limit from a 413 error string.
+
+    Supports bytes (``bytes``/``byte``), binary units (``KiB``, ``MiB``, ``GiB``),
+    and decimal units (``KB``, ``MB``, ``GB``) only when adjacent to explicit
+    ceiling/limit context (e.g. ``maximum size of 8388608 bytes``, ``exceeds the
+    8 MiB limit``, ``max body size 16 MiB``, ``limit: 4.5 MB``). Rejects values
+    outside ``[64 KiB, 1 GiB]`` so unrelated figures never distort the budget.
+    """
+    if not error_text:
+        return None
+    candidates: list[int] = []
+    for pattern in (_PROVIDER_BYTE_LIMIT_PREFIX_RE, _PROVIDER_BYTE_LIMIT_SUFFIX_RE):
+        for match in pattern.finditer(error_text):
+            raw_num = match.group("num").replace(",", "")
+            if len(raw_num) > 20:
+                continue
+            unit = match.group("unit").lower()
+            multiplier = _PROVIDER_BYTE_UNIT_MULTIPLIERS.get(unit)
+            if multiplier is None:
+                continue
+            try:
+                parsed = int(Decimal(raw_num) * multiplier)
+            except (InvalidOperation, ValueError, OverflowError):
+                continue
+            if _PROVIDER_BYTE_LIMIT_MIN_BYTES <= parsed <= _PROVIDER_BYTE_LIMIT_MAX_BYTES:
+                candidates.append(parsed)
+    return min(candidates) if candidates else None
+
 
 def _idle_cache_ttl_from_usage(usage: Any) -> float | None:
     """``compaction.idle.cache_ttl_from_usage``, degrading to ``None``.
@@ -3266,25 +3390,8 @@ def _resumed_cache_diagnostics_id(transcript: Transcript) -> str | None:
     return newest_cache_diagnostics_id(entries)
 
 
-def _history_captured_browser_views(messages: Sequence[Message]) -> bool:
-    """Whether this rendered history shows the session capturing browser views.
-
-    The gate for the stale-frame sweep, and deliberately narrow: a browser
-    result counts only when it WROTE a screenshot — ``details`` carries both
-    the file path and the byte count, the shape both browser hosts return
-    from a capture. The sweep's claim ("an older frame is superseded by a
-    newer view of the same surface") only holds for a session that captured
-    surfaces; a session that never did is left byte-identical, and a session
-    that merely browsed without capturing keeps its frames too — whatever
-    images it holds are neither browser views nor superseded by one.
-
-    Read off the history rather than a session flag because the property IS
-    historical: a session that starts driving a browser mid-conversation
-    (measured on this fleet: an ordinary chat for hundreds of turns, then a
-    screen) becomes sweep-eligible on the turn the first capture lands, with
-    no config change — the same reason the runner's byte-backed variant keys
-    on observed pressure rather than a static kind.
-    """
+def _history_has_browser_screenshots(messages: Sequence[Message]) -> bool:
+    """Whether ``messages`` has a non-error ``browser`` screenshot write."""
     for message in messages:
         if not isinstance(message, Message) or message.is_error:
             continue
@@ -3299,6 +3406,52 @@ def _history_captured_browser_views(messages: Sequence[Message]) -> bool:
         ):
             return True
     return False
+
+
+def _history_has_captured_frames(messages: Sequence[Message]) -> bool:
+    """Whether ``messages`` carries a non-error image with capture provenance."""
+    for message in messages:
+        if not isinstance(message, Message) or message.is_error:
+            continue
+        if any(
+            isinstance(block, ImageContent) and block.captured_frame is not None
+            for block in message.content
+        ):
+            return True
+    return False
+
+
+def _history_captured_browser_views(messages: Sequence[Message]) -> bool:
+    """Whether this rendered history shows the session capturing screen/browser views.
+
+    The gate for the stale-frame sweep, and deliberately narrow: a session
+    qualifies when EITHER:
+
+    - a non-error ``browser`` result WROTE a screenshot — ``details`` carries
+      both the file path and the byte count, the shape both browser hosts
+      return from a capture (legacy browser-only sessions whose screenshots
+      re-enter context through ``read`` without capture provenance); OR
+    - any non-error message carries an :class:`ImageContent` with harness-
+      stamped ``captured_frame`` provenance (e.g. MCP computer-use /
+      screen-capture streams).
+
+    The sweep's claim ("an older frame is superseded by a newer view of the
+    same surface") only holds for a session that captured surfaces; a session
+    that never did is left byte-identical, and a session that merely browsed
+    without capturing keeps its frames too — whatever images it holds are
+    neither captured views nor superseded by one. When ``captured_frame``
+    provenance is present, the sweep itself narrows via
+    ``compaction.pruning.partition_captures`` so unstamped tool/user images
+    and each stream's latest capture stay protected.
+
+    Read off the history rather than a session flag because the property IS
+    historical: a session that starts driving a screen or browser
+    mid-conversation (measured on this fleet: an ordinary chat for hundreds of
+    turns, then a screen) becomes sweep-eligible on the turn the first capture
+    lands, with no config change — the same reason the runner's byte-backed
+    variant keys on observed pressure rather than a static kind.
+    """
+    return _history_has_browser_screenshots(messages) or _history_has_captured_frames(messages)
 
 
 def _fit_frames_to_budget(
@@ -3571,6 +3724,28 @@ def _pruned_ids(messages: Sequence[AgentMessage]) -> set[str]:
         for message in messages
         if isinstance(message, Message) and (message.provider_payload or {}).get("pruned")
     }
+
+
+def _accepts_kwarg(fn: Any, name: str) -> bool:
+    """Whether ``fn`` accepts ``name`` as a keyword argument (explicit or ``**kwargs``).
+
+    Guards optional pruning/sweep kwargs per callable so mixed test hooks (e.g.
+    a legacy 3-arg ``prune_tool_outputs`` monkeypatched onto the real
+    ``compaction_api`` module) never raise ``TypeError`` on newer kwargs.
+    """
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        param.kind is inspect.Parameter.VAR_KEYWORD
+        or (
+            param.name == name
+            and param.kind
+            in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        )
+        for param in params
+    )
 
 
 def _should_compact(
@@ -4191,6 +4366,7 @@ class Session:
         transcript: Transcript,
         *,
         session_id: str | None = None,
+        construction_tools: frozenset[str] | None = None,
         agent_id: str = "main",
         convert_to_llm: Callable[[list[AgentMessage]], list[Message]] | None = None,
         compaction_settings: Any | None = None,
@@ -4653,6 +4829,31 @@ class Session:
         #: provenance: the pre-filter's touched-directory sweep only lists files modified
         #: at or after it.
         self._run_started_at: float = 0.0
+        #: The INPUT EPOCH: an opaque token replaced each time a PERSON-authored
+        #: message enters the conversation, and at no other time (see
+        #: ``_advance_input_epoch`` for the exact set). NOT per run and not reset
+        #: at the pipeline head: a wake, a peer message or an auto-continuation
+        #: opens a run without anybody having asked for anything. The loop reads
+        #: it through ``LoopConfig.input_epoch`` and ``browser`` sends it as
+        #: ``params.turn``; the desktop host lifts a person's take-over of a tab
+        #: when it changes (ui-browser-tab §11.10). Minted here rather than left
+        #: empty so a session whose first run a wake opens still sends ONE stable
+        #: value, which the host can tell from the value after a person speaks.
+        #: Its start time is ``None`` on purpose: no person has written to THIS
+        #: process, and a host that saw a timestamp here would read a session
+        #: restart as "a person has spoken" and lift a take-over nobody lifted.
+        #: A subagent starts the same way: its launch prompt is written by its
+        #: parent, so the first stamp it can hold is the one that prompt
+        #: carries from the parent (``_adopt_delegated_person_stamp``), never
+        #: the time of its own launch.
+        #: Token and start time are ONE tuple, replaced in one assignment
+        #: (``_advance_input_epoch`` / ``_adopt_delegated_person_stamp``), so
+        #: no reader can see half a rotation.
+        self._input_epoch: InputEpoch = InputEpoch(uuid.uuid4().hex, None)
+        #: ``message_id -> DelegatedInput`` for a prompt the launcher has
+        #: announced as parent-written (``expect_delegated_prompt``); consumed
+        #: when ``prompt`` mints that row. At most one entry per launch.
+        self._delegated_prompts: dict[str, DelegatedInput] = {}
         #: ADR 0009 origin: the surface of the most recent HUMAN input admitted
         #: into the current run (a stamped prompt/steer row, an ask answer, a live
         #: approval or picker answer), or ``None`` for a run with none so far.
@@ -5330,6 +5531,7 @@ class Session:
         #: Set through :meth:`set_tool_inventory` by a host that needs a BOUNDED
         #: runtime rather than a trusted one — an unattended compliance worker
         #: that must reach its screening tools and nothing else.
+        self._construction_tools = construction_tools
         self._declared_tools: frozenset[str] | None = None
         #: Whether the bounded wait for declared/preloaded MCP servers has
         #: SUCCEEDED (``session/declared_mcp_ready.py``). Once per session: the
@@ -5503,7 +5705,7 @@ class Session:
                 )
             )
         self._context = LoopContext(
-            system_blocks=[],
+            system_blocks=list(self._frozen_system_blocks or []),
             messages=replayed_messages,
             tools=self._tools,
         )
@@ -5950,6 +6152,11 @@ class Session:
         # mode is resolved once per session, not per turn end (review R1-4).
         self._keepalive_turn_ends = 0
         self._keepalive_bridge_covered: bool | None = None
+        # The fired row's gate-and-ping task. The runtime reaper reads it as
+        # work (``ServingSessionHandle.is_busy``): it is a session background
+        # task, not one of the host's, and a relaunched runtime otherwise
+        # idle-exits 3 s after the pump and cancels the ping mid-request.
+        self._keepalive_fire_task: asyncio.Task[Any] | None = None
         # Kill switch. An advisor-triggered pass that fails to clear the
         # recovery band proved the advice was not merely early but wrong about
         # there being headroom to reclaim, and repeating it is a compaction
@@ -6066,6 +6273,18 @@ class Session:
         # one would be asking for a report on nothing. Reset beside the two
         # latches in _run_turn_pipeline.
         self._turn_tool_calls = 0
+        # Warm-prefix project-sync check state (Pillar 3): monotonic turn
+        # counter for sync-reminder expiry across user turns, hard 1/turn latch,
+        # and per-turn tool/todo/artifact signals reset in _run_turn_pipeline.
+        self._project_sync_turn_seq: int = 0
+        self._project_sync_checked_turn: bool = False
+        self._turn_tool_args: dict[str, dict[str, Any]] = {}
+        self._turn_work_signals: int = 0
+        self._turn_todos_completed: list[str] = []
+        self._turn_project_written_since_work: bool = False
+        self._turn_milestone_completed_bare: bool = False
+        self._turn_artifact_paths: list[str] = []
+        self._turn_secondary_artifact_paths: list[str] = []
 
         # ``_disposed`` is the ADMISSION latch and liveness marker every gate
         # reads -- never a completion receipt. Completion is the canonical
@@ -6363,6 +6582,10 @@ class Session:
         # of the rows: the snapshot and the write have to happen together, which
         # is what this lock is for (review round 1, MAJOR 4).
         self._ask_wake_lock = asyncio.Lock()
+        # Single-flight background maintenance for Team Bridge ask standing
+        # refreshes and 24 h unclaimed-row repair scans deferred off ask ACKs.
+        self._bridge_ask_maintenance_task: asyncio.Task[Any] | None = None
+        self._bridge_ask_maintenance_rerun: bool = False
         self._ask_reach: Callable[[], Any] | None = None
         #: The host's wire publisher for the ask fold (design §4, N2). A
         #: runtime/terminal host registers one so the queue's own change path
@@ -6508,9 +6731,12 @@ class Session:
         # Monitors load and rebuild their own derived index on EVERY open,
         # exactly like the wake pair above: the transcript is the source of
         # truth, and the open-time rewrite is what heals a deleted, stale or
-        # corrupt index entry (§10.2).
+        # corrupt index entry (§10.2). Store-wide ghost/empty-dir pruning is
+        # deferred to a background worker thread in ``async_init`` so opening a
+        # new session does not scan every sibling monitor file synchronously.
+        self._monitor_store_pruned = False
         self._load_monitor_schedules()
-        self._rebuild_monitor_index_entry()
+        self._rebuild_monitor_index_entry(prune=False)
         # The conversation's title is restored from the SAME transcript the
         # history came from, and for the same reason: a resumed session is the
         # same conversation, so the band and the terminal tab must name it the
@@ -7151,15 +7377,34 @@ class Session:
         if not any(_is_project_reminder(message) for message in messages):
             return messages
         registry = self.project_registry
-        current = stale_projects_fingerprint(
+        current_stale = stale_projects_fingerprint(
             stale_projects_for_session(registry, self._session_id) if registry is not None else []
+        )
+        has_sync = any(
+            _is_project_reminder(message)
+            and isinstance(message.details, Mapping)
+            and "sync_fingerprint" in message.details
+            for message in messages
+        )
+        current_active = (
+            active_projects_fingerprint(
+                active_projects_for_session(registry, self._session_id)
+                if registry is not None
+                else []
+            )
+            if has_sync
+            else ()
         )
 
         def expired(message: AgentMessage) -> bool:
-            return (
-                _is_project_reminder(message)
-                and _stamped_project_fingerprint(message.details) != current
-            )
+            if not _is_project_reminder(message):
+                return False
+            details = message.details if isinstance(message.details, Mapping) else {}
+            if "sync_fingerprint" in details:
+                if details.get("sync_turn_seq") != self._project_sync_turn_seq:
+                    return True
+                return _stamped_sync_fingerprint(details) != current_active
+            return _stamped_project_fingerprint(details) != current_stale
 
         return [message for message in messages if not expired(message)]
 
@@ -7430,7 +7675,17 @@ class Session:
             for message in rendered
             if any(isinstance(block, ImageContent) for block in message.content)
         )
-        tightened = max(int(budget * _WIRE_BUDGET_RATCHET), _WIRE_BUDGET_FLOOR)
+        ratcheted = int(budget * _WIRE_BUDGET_RATCHET)
+        parsed_limit = _parse_provider_request_byte_limit(str(error))
+        if parsed_limit is not None:
+            # Snap directly under the provider-reported ceiling (with 10%
+            # framing headroom) instead of burning multiple 25% ratchet turns
+            # to converge, while keeping ``min(ratcheted, snapped)`` so a
+            # repeat 413 at the snapped budget still ratchets strictly down.
+            snapped = int(parsed_limit * _WIRE_BUDGET_SNAP_HEADROOM)
+            tightened = max(min(ratcheted, snapped), _WIRE_BUDGET_FLOOR)
+        else:
+            tightened = max(ratcheted, _WIRE_BUDGET_FLOOR)
 
         # Two INDEPENDENT ways to have nothing left to buy, and either one on
         # its own is terminal — joining them with ``and`` is the round 1
@@ -7784,6 +8039,13 @@ class Session:
         try:
             from local_operator.tools.registry import create_tools
 
+            # Capability arrivals rerun these same builders. Do not probe a
+            # provider for an excluded tool, even before the SDK has applied
+            # its post-attachment declaration and approval policy.
+            if self._construction_tools is not None:
+                names = [name for name in names if name in self._construction_tools]
+            if not names:
+                return
             capability = create_tools(self._build_tool_context(), enabled=names)
         except Exception:  # tooling must never break session construction
             return
@@ -7834,6 +8096,9 @@ class Session:
         # The same re-arm for monitors: adopted rows whose first check lands
         # inside the grace window start here rather than waiting for a turn.
         await self._monitors.pump()
+        if not getattr(self, "_monitor_store_pruned", False):
+            self._monitor_store_pruned = True
+            self._spawn_background(asyncio.to_thread(self._prune_monitor_store))
         # And the one retro-active duty an open owes: a monitor disabled before
         # this build (or by a crash between the disable and its notice) tells
         # the operator exactly once here, instead of staying silently stopped.
@@ -8094,9 +8359,36 @@ class Session:
         # joins the next prompt instead of waiting for a reopen. See
         # :meth:`_reresolve_unresolved_attachment`.
         self._reresolve_unresolved_attachment()
-        desired = self._system_blocks(model)
-        if inspect.isawaitable(desired):
-            desired = await desired
+        desired_or_coro = self._system_blocks(model)
+        # Live memory belongs in tail deltas, never block zero. Checking at each
+        # provider boundary harvests late captures without opening another turn.
+        # Overlap memory search with async knowledge/classification selection so
+        # turn 1 pays max(knowledge, memory) rather than their sum, and reuse
+        # the already-built turn ToolContext instead of constructing a second.
+        from local_operator.memory_capture import session_tail
+
+        turn_tool_context = getattr(getattr(self, "_context", None), "tool_context", None)
+        if turn_tool_context is not None:
+            # Verify the cached turn ToolContext still matches live team/agent
+            # scope in case ``_adopt_stored_attachment`` or a mid-turn switch
+            # updated them after ``_build_tool_context`` ran.
+            from local_operator.harness.subagent import _session_lineage
+
+            lineage = _session_lineage(self)
+            expected_team_id = lineage[-1] if lineage else ""
+            if (
+                getattr(turn_tool_context, "team_id", "") != expected_team_id
+                or getattr(turn_tool_context, "agent_id", "") != self._agent_id
+            ):
+                turn_tool_context = None
+        if inspect.isawaitable(desired_or_coro):
+            desired, memory_tail = await asyncio.gather(
+                desired_or_coro,
+                session_tail(self, tool_context=turn_tool_context),
+            )
+        else:
+            desired = desired_or_coro
+            memory_tail = await session_tail(self, tool_context=turn_tool_context)
         # WHY (session 32deb1ecf45b, a team manager that went silent): a stored
         # team the runtime refused to restore was reported ONLY through
         # ``attachment_restore_notice``, which only the TUI reads. A
@@ -8110,11 +8402,6 @@ class Session:
             desired = list(desired)
             block = desired[3]
             desired[3] = f"{block}\n\n{notice}" if block else notice
-        # Live memory belongs in tail deltas, never block zero. Checking at each
-        # provider boundary harvests late captures without opening another turn.
-        from local_operator.memory_capture import session_tail
-
-        memory_tail = await session_tail(self)
         if memory_tail and len(desired) >= 4:
             desired = list(desired)
             desired[3] += "\n\n" + memory_tail
@@ -8135,12 +8422,22 @@ class Session:
         # built, so the loop's per-call hint read sees the settled latch.
         await self._settle_inline_ui_head_latch(model or self._model)
         if not getattr(self._system_blocks_provider, "append_only_state", False):
-            return desired
+            result = list(desired)
+            if getattr(self, "_context", None) is not None:
+                self._context.system_blocks = list(result)
+            return result
         if self._frozen_system_blocks is None:
-            await self._transcript.append_custom("system_prefix", {"blocks": desired})
+            try:
+                await self._transcript.append_custom("system_prefix", {"blocks": desired})
+            except OSError as exc:
+                setattr(exc, "_fatal_prefix_error", True)
+                raise
             self._frozen_system_blocks = list(desired)
             self._last_system_blocks = list(desired)
-            return list(desired)
+            result = list(desired)
+            if getattr(self, "_context", None) is not None:
+                self._context.system_blocks = list(result)
+            return result
         if desired[:1] != self._frozen_system_blocks[:1]:
             # Standing instructions are authoritative, not immutable. A resume
             # can load edited AGENTS/custom instructions or a newer packaged
@@ -8150,10 +8447,17 @@ class Session:
             # Keep _last_system_blocks until the delta below is committed: old
             # state messages still occur in history and must be superseded if
             # this epoch also changes a dynamic section.
-            await self._transcript.append_custom("system_prefix", {"blocks": desired})
+            try:
+                await self._transcript.append_custom("system_prefix", {"blocks": desired})
+            except OSError as exc:
+                setattr(exc, "_fatal_prefix_error", True)
+                raise
             self._frozen_system_blocks = list(desired)
         if not commit_state:
-            return list(self._frozen_system_blocks)
+            result = list(self._frozen_system_blocks)
+            if getattr(self, "_context", None) is not None:
+                self._context.system_blocks = list(result)
+            return result
         changes, compaction_id = self._system_state_delta(desired)
         if changes:
             message = self._system_state_message(changes)
@@ -8166,7 +8470,10 @@ class Session:
         # this runtime rendered, so a later message re-anchors the reminder
         # normally (see the open-asks replay rule in ``_system_state_delta``).
         self._state_baseline_from_replay = False
-        return list(self._frozen_system_blocks)
+        result = list(self._frozen_system_blocks)
+        if getattr(self, "_context", None) is not None:
+            self._context.system_blocks = list(result)
+        return result
 
     def _live_inline_ui_hint(self) -> str | None:
         """This run's discovery hint as the input surface decides it right now."""
@@ -9645,6 +9952,13 @@ class Session:
         # wiping an attached profile through ``_release_team_agent_slot``.
         had_team = self.active_team is not None
         self.active_team = team
+        try:
+            from local_operator.guard import work_runtime as _guard_rt
+
+            _new_team_id = str(getattr(team, "id", "") or "") if team is not None else None
+            _guard_rt.on_session_team_changed(self._config_dir, self._session_id, _new_team_id)
+        except Exception:  # noqa: BLE001 -- Guard telemetry never blocks team switching
+            pass
         # Either branch is the user acting on the team slot, so a carried
         # unresolved name stops being a recovery hint here (R1): a detach means
         # they no longer want it, and an attach replaces it outright.
@@ -11759,6 +12073,11 @@ class Session:
         """
         if self._disposed:
             raise RuntimeError("session is disposed")
+        # Durable one-way Guard work seal: refuse any new user turn before
+        # touching files, locks, or the model.
+        from local_operator.guard.session_scope import require_session_writable
+
+        require_session_writable(self._config_dir, self._session_id)
         # THE PROBE COMES FIRST, ahead of anything that can touch the disk or a
         # human. Expansion reads every referenced file and can raise a live
         # approval card, so with the probe below it a caller that arrives
@@ -11945,6 +12264,14 @@ class Session:
             elif input_path is not None:
                 extra["input_path"] = input_path
             user = Message.user(text, images, audio=audio, documents=documents, **extra)
+            # A launch prompt its launcher announced as parent-written: marked
+            # on the row itself, at the one place the row is born, so the
+            # pipeline head classifies it as delegated rather than as a person
+            # typing (``_note_run_input``). Popped so a later prompt reusing
+            # the id cannot inherit the mark.
+            delegated_prompt = self._delegated_prompts.pop(user.id, None)
+            if delegated_prompt is not None:
+                user._delegated_input = delegated_prompt
             # Every other prompt disarms: only this message id is asked to carry it.
             self._voice_note_for = user.id if wants_voice_note else None
             voice_note_armed = wants_voice_note
@@ -12153,6 +12480,9 @@ class Session:
         against an idle session (running subagents, a parked job) was never
         processed — the operator's report.
         """
+        from local_operator.guard.session_scope import require_session_writable
+
+        require_session_writable(self._config_dir, self._session_id)
         extra: dict[str, Any] = {}
         if message_id:
             extra["id"] = message_id
@@ -12240,6 +12570,9 @@ class Session:
         The idle arm is :meth:`steer`'s, for the same reason: this method is
         the composer's other spelling.
         """
+        from local_operator.guard.session_scope import require_session_writable
+
+        require_session_writable(self._config_dir, self._session_id)
         self._steering_queue.put_nowait(message)
         # This Message-shaped seam also carries parent-agent steers. Only the
         # in-process TUI composer stamps its own input with this capability.
@@ -12534,6 +12867,81 @@ class Session:
         if found:
             self.refresh_frontend_state()
         return found
+
+    # ------------------------------------------------------------------
+    # Operator → subagent composer (docs/SUBAGENT_COMPOSER.md §3.4 item 5)
+    # ------------------------------------------------------------------
+    #
+    # The OWNER's spelling of the five child ops, named exactly as
+    # ``AttachedSession``'s so the TUI calls ``self._session.child_input(...)``
+    # whether it owns the session or follows one. Thin delegates: the single
+    # implementation is ``SubagentComms`` (envelope, marker, journal, parent
+    # notice) and the single attachment decoder is ``harness/child_input.py``,
+    # which ``ServingSessionHandle`` calls too — one decode path, two hosts.
+
+    def _child_comms(self) -> Any:
+        from local_operator.session.errors import ChildInputRefused
+
+        comms = getattr(self, "_subagent_comms", None)
+        if comms is None or not callable(getattr(comms, "operator_input", None)):
+            raise ChildInputRefused("unknown_job", job_id="")
+        return comms
+
+    async def child_input(
+        self,
+        job_id: str,
+        message: Message,
+        *,
+        delivery: str | None = None,
+        resume: bool = False,
+        model: str | None = None,
+        surface: str = "tui",
+    ) -> dict[str, Any]:
+        """Send an operator composer row to ONE subagent.
+
+        ``message`` is already built (``Message.user(text, images, audio,
+        documents, id=command_id, …)``) — the in-process TUI bounds its own
+        attachments, so there is nothing left to decode; the row goes straight
+        to ``comms.operator_input``. Returns ``{detail, job_id, outcome,
+        resumed_from?}``; see that method for the state table.
+        """
+        return await self._child_comms().operator_input(
+            job_id,
+            message,
+            delivery=delivery,
+            resume=resume,
+            model=model,
+            surface=surface,
+            # The owner's own composer is a human at this machine's keyboard:
+            # never bridge-tainted, whatever the parent's latch says (§8).
+            bridge_tainted=False,
+        )
+
+    async def child_set_model(
+        self,
+        job_id: str,
+        *,
+        provider: str | None = None,
+        model_id: str | None = None,
+        effort: str | None = None,
+    ) -> dict[str, Any]:
+        """``/model`` or ``/effort`` on a child as the operator (bypasses the
+        delegating model's ``subagents.model_choice`` gate)."""
+        return await self._child_comms().operator_set_model(
+            job_id, provider=provider, model_id=model_id, effort=effort
+        )
+
+    async def child_recall(self, job_id: str, command_id: str) -> bool:
+        """Esc on a queued operator steer to a child; False when already drained."""
+        return bool(self._child_comms().recall_steer(job_id, command_id))
+
+    async def child_pause(self, job_id: str, *, reason: str = "") -> dict[str, Any]:
+        """The composer's Stop on a child — pause, resumable."""
+        return await self._child_comms().operator_pause(job_id, reason=reason, by="operator-tui")
+
+    async def child_status(self, job_id: str) -> dict[str, Any]:
+        """The composer's on-demand snapshot (model, effort rungs, liveness)."""
+        return self._child_comms().child_status(job_id)
 
     # ------------------------------------------------------------------
     # Untrusted-text helpers for the bridge wrapper (TB-06, PR #2378)
@@ -13421,6 +13829,10 @@ class Session:
             # The durable spool survives cancellation while a live turn settles.
             self.queue_profile_save_result(message_id or "")
             return PeerReceiveDetail("profile receipt queued for verification", {})
+        # Durable one-way Guard work seal (MAJOR-2): refuse peer deliveries into sealed sessions.
+        from local_operator.guard.session_scope import require_session_writable
+
+        require_session_writable(self._config_dir, self._session_id)
         from local_operator.mobile.peer_send import valid_peer_message_id
 
         incoming = message_id if valid_peer_message_id(message_id) else None
@@ -14759,45 +15171,39 @@ class Session:
         # dedupe still prevents any second ask. ASK-only, bounded window.
         self._repair_unclaimed_bridge_rows(runtime, store, owner)
 
-    def _repair_unclaimed_bridge_rows(self, runtime: Any, store: Any, owner: Any) -> None:
-        """H5-F3-4: an append-before-claim kill leaves a durable bridge row
-        with no issuance record, and nothing else would ever ask about it.
-
-        The scan is BOUNDED on purpose (newest 20 TEAM_BRIDGE rows, 24h): the
-        kill window is seconds wide, while an unbounded rescan of ancient rows
-        whose ask logs were since pruned could re-ask a settled message. The
-        SAME envelope validator runs for each hit; the durable claim plus the
-        tri-state lookup still prevent any second ask. ASK-only — never a
-        decision POST (the S5 wrote-guard is a separate door).
-        """
-
-        import time as _time
-
+    def _scan_recent_bridge_rows(self, now: float) -> list[Any]:
+        """Read the newest 24 h Team Bridge transcript rows off disk (pure read)."""
         from local_operator.asks import store as asks_store
         from local_operator.session import transcript as transcript_mod
-        from local_operator.team_bridge import ask_issuance as ledger_mod
 
         directory = asks_store.session_dir(self._config_dir, self.session_id)
-        now = _time.time()
         try:
             # A delivered bridge row is a CustomMessage, persisted as a
             # ``message`` row (payload kind ``custom``) — never a ``custom``
             # entry, so ``custom_messages`` is what makes this scan see it at
             # all. ``min_ts`` is the repair's own 24 h window pushed into the
-            # walk: this runs synchronously on the event loop at every turn
-            # start, ask op and deadline tick, and without the bound its cost
-            # tracked the journal's whole size (1.07 s warm on a 688 MB one,
-            # while matching nothing). With both, it reads back only as far as
-            # the window or the 20th row, whichever comes first.
-            rows = transcript_mod.read_custom_entries(
-                directory,
-                TEAM_BRIDGE_MESSAGE_TYPE,
-                max_rows=20,
-                custom_messages=True,
-                min_ts=now - 86400,
+            # walk: without the bound its cost tracked the journal's whole size
+            # (1.07 s warm on a 688 MB one, while matching nothing). With both,
+            # it reads back only as far as the window or the 20th row, whichever
+            # comes first.
+            return list(
+                transcript_mod.read_custom_entries(
+                    directory,
+                    TEAM_BRIDGE_MESSAGE_TYPE,
+                    max_rows=20,
+                    custom_messages=True,
+                    min_ts=now - 86400,
+                )
             )
         except Exception:  # noqa: BLE001 — repair is best-effort, never a crash
-            return
+            return []
+
+    def _apply_unclaimed_bridge_rows(
+        self, runtime: Any, store: Any, owner: Any, rows: Sequence[Any], now: float
+    ) -> None:
+        """Apply repaired unclaimed bridge rows on the session event loop."""
+        from local_operator.team_bridge import ask_issuance as ledger_mod
+
         ledger = ledger_mod.AskIssuance(runtime.config_dir)
         for entry in rows:
             if now - float(getattr(entry, "ts", 0.0) or 0.0) > 86400:
@@ -14822,7 +15228,145 @@ class Session:
                 local_row_id=str(getattr(entry, "id", "") or ""),
             )
 
-    async def reconcile_asks(self, now_ms: int | None = None, *, load_time: bool = False) -> None:
+    def _repair_unclaimed_bridge_rows(self, runtime: Any, store: Any, owner: Any) -> None:
+        """H5-F3-4: an append-before-claim kill leaves a durable bridge row
+        with no issuance record, and nothing else would ever ask about it.
+
+        The scan is BOUNDED on purpose (newest 20 TEAM_BRIDGE rows, 24h): the
+        kill window is seconds wide, while an unbounded rescan of ancient rows
+        whose ask logs were since pruned could re-ask a settled message. The
+        SAME envelope validator runs for each hit; the durable claim plus the
+        tri-state lookup still prevent any second ask. ASK-only — never a
+        decision POST (the S5 wrote-guard is a separate door).
+        """
+        import time as _time
+
+        now = _time.time()
+        rows = self._scan_recent_bridge_rows(now)
+        if rows:
+            self._apply_unclaimed_bridge_rows(runtime, store, owner, rows, now)
+
+    def _retry_granted_bridge_issuances(self, runtime: Any, store: Any, owner: Any) -> None:
+        """Drive grant-scoped retries for durably PENDING request asks."""
+        from local_operator.team_bridge.ask_issuance import AskIssuance
+
+        grants = getattr(self, "_standing_grants", {}) or {}
+        for record in AskIssuance(runtime.config_dir).pending(owner):
+            message_id = str(record.get("message_id") or "")
+            if not message_id:
+                continue
+            grant = grants.get(message_id)
+            if grant is None:
+                continue
+            meta = {
+                "message_id": message_id,
+                "delivery_ref": str(record.get("delivery_ref") or ""),
+            }
+            meta.update(grant.get("display") or {})
+            self._authorize_bridge_envelope(
+                runtime,
+                store,
+                owner,
+                meta,
+                message_id,
+                str(record.get("delivery_ref") or ""),
+                local_row_id=str(record.get("local_row_id") or ""),
+            )
+
+    async def _retry_pending_bridge_issuances_async(self) -> None:
+        """Async variant for background ask maintenance: runs 24 h scan off-loop."""
+        if (
+            "_retry_pending_bridge_issuances" in self.__dict__
+            or type(self)._retry_pending_bridge_issuances
+            is not Session._retry_pending_bridge_issuances
+        ):
+            self._retry_pending_bridge_issuances()
+            return
+        runtime = self.bridge_runtime
+        if runtime is None:
+            return
+        from local_operator.team_bridge.authority import authority_fence
+        from local_operator.team_bridge.store import Store
+
+        if authority_fence(runtime) is not None:
+            return
+        store = Store(runtime.config_dir)
+        owner = await asyncio.to_thread(store.active_owner)
+        if owner is None:
+            return
+        self._retry_granted_bridge_issuances(runtime, store, owner)
+        if (
+            "_repair_unclaimed_bridge_rows" in self.__dict__
+            or type(self)._repair_unclaimed_bridge_rows is not Session._repair_unclaimed_bridge_rows
+        ):
+            self._repair_unclaimed_bridge_rows(runtime, store, owner)
+            return
+        import time as _time
+
+        now = _time.time()
+        rows = await asyncio.to_thread(self._scan_recent_bridge_rows, now)
+        if rows:
+            self._apply_unclaimed_bridge_rows(runtime, store, owner, rows, now)
+
+    async def _run_bridge_ask_maintenance_once(self) -> None:
+        """Run one pass of Team Bridge standing refresh + retry + off-loop repair."""
+        bridge_runtime = self.bridge_runtime
+        if bridge_runtime is None:
+            return
+        from local_operator.team_bridge.store import Store as _BridgeStore
+
+        bridge_owner = await asyncio.to_thread(
+            lambda: _BridgeStore(bridge_runtime.config_dir).active_owner()
+        )
+        if bridge_owner is not None:
+            await self._refresh_stale_pending_standing(bridge_owner)
+        await self._retry_pending_bridge_issuances_async()
+
+    def _schedule_bridge_ask_maintenance(self) -> None:
+        """Coalesce Team Bridge ask maintenance onto one single-flight background task.
+
+        Why single-flight + background: ask RPC ACKs (``ask_respond``,
+        ``bridge_decide``, ``ask_revise``, ``ask_decline``, ``ask_dismiss``)
+        only need the local durable ask fold + delivery handoff before ACKing.
+        Running outbound standing HTTP pulls and the 24 h transcript repair
+        scan inline added multi-second stalls to every ask answer. Coalescing
+        keeps at most one maintenance loop in flight per session (recording a
+        single trailing rerun if another ask settles mid-run) and registers the
+        task on ``_background_tasks`` so ``Session.dispose`` cancels it cleanly.
+        """
+        if self.bridge_runtime is None:
+            return
+        task = getattr(self, "_bridge_ask_maintenance_task", None)
+        if task is not None and not task.done():
+            self._bridge_ask_maintenance_rerun = True
+            return
+
+        async def _runner() -> None:
+            try:
+                while True:
+                    self._bridge_ask_maintenance_rerun = False
+                    await self._run_bridge_ask_maintenance_once()
+                    if not getattr(self, "_bridge_ask_maintenance_rerun", False):
+                        break
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 — background bridge maintenance is best-effort
+                logger.warning("ask: background bridge maintenance failed", exc_info=True)
+            finally:
+                if getattr(self, "_bridge_ask_maintenance_task", None) is asyncio.current_task():
+                    self._bridge_ask_maintenance_task = None
+
+        spawned = self._spawn_background(_runner())
+        if spawned is not None:
+            self._bridge_ask_maintenance_task = spawned
+
+    async def reconcile_asks(
+        self,
+        now_ms: int | None = None,
+        *,
+        load_time: bool = False,
+        schedule_bridge_maintenance: bool = False,
+    ) -> None:
         """Level-triggered: deliver whatever the ask log says is owed.
 
         Called at runtime boot (beside ``process._drain_inbox_into``), at turn
@@ -14835,11 +15379,21 @@ class Session:
         what arms the "lapsed while the session was stopped" annotation, which the
         design scopes to the reopen (review round 2, M1). Every other caller is a
         path where the session is running, so the annotation cannot be true there.
+
+        ``schedule_bridge_maintenance=True`` (used by live ask RPC handlers) runs
+        the local durable ask fold + delivery handoff synchronously and defers
+        Team Bridge standing HTTP refreshes and 24 h transcript repair scans to
+        :meth:`_schedule_bridge_ask_maintenance` so ask ACKs never block on
+        outbound HTTP or disk scans. The default ``False`` preserves exact
+        synchronous semantics for boot/turn-start callers and direct tests.
         """
         queue = self.ask_queue()
         if queue is None:
             return
         await queue.reconcile(now_ms, load_time=load_time)
+        if schedule_bridge_maintenance:
+            self._schedule_bridge_ask_maintenance()
+            return
         # H5a: the same boundary also retries durably PENDING bridge request
         # asks (ASK only — never a decide), so an open-ask-cap refusal is not a
         # silent loss. S-8: the boundary FIRST refreshes server standing for
@@ -20717,6 +21271,137 @@ class Session:
         self.refresh_frontend_state()
         return state
 
+    def _advance_input_epoch(self) -> None:
+        """Replace the input epoch: a PERSON-authored message just entered.
+
+        Called from exactly the two branches of ``_note_run_input`` that set
+        ``_run_typed_user`` -- a person's answer to an ask, and a typed user
+        row the harness did not mint -- so "a person spoke" has one definition
+        in this class, and it holds wherever the message came in: at the
+        pipeline head (a send) or through ``_drain_steering`` (a steer folded
+        into a live run).
+
+        One more thing moves it, by a different door and never to "now": a
+        row a delegating agent wrote that carries a NEWER person stamp than
+        this session holds (``_adopt_delegated_person_stamp``). The operator's
+        own composer message into a subagent is a person's message and lands
+        here.
+
+        Everything else keeps the epoch, deliberately: a wake or monitor
+        delivery, a peer message, a job result, a goal/judge continuation,
+        spooled owner chrome. The browser host lifts a person's take-over of a
+        tab when this value changes, so moving it for anything a person did
+        not write would hand the tab back to the agent with nobody having
+        asked (agent review round 1, M1). A peer message is not a person here
+        on purpose: failing towards "still paused" costs one press of Resume,
+        failing the other way acts on a tab its user is holding. A live
+        approval click is not one either: approving one action is not asking
+        the agent to carry on in the tab.
+
+        The rotation is stamped with the wall clock (unix ms) and travels as
+        ``turn_started_at``. The host can only compare ``turn`` with the last
+        value it happened to see, so without a time a take-over pressed AFTER
+        this message but BEFORE the run's first browser command was lifted by
+        that command (UI review M2); with it the host lifts only when the
+        message is later than the press. Wall clock, not monotonic: the host
+        is another process comparing against its own ``Date.now()`` on the
+        same machine (loopback), and a monotonic reading means nothing there.
+        Deliberately NOT clamped to the previous value: after a backwards
+        clock step a clamped stamp would sit ahead of a take-over pressed
+        later, and lift it; the raw reading fails towards "still paused".
+        """
+        self._input_epoch = InputEpoch(uuid.uuid4().hex, int(time.time() * 1000))
+
+    @property
+    def input_epoch(self) -> InputEpoch:
+        """This session's current input epoch (token and person stamp, one read).
+
+        Public because a session that DELEGATES reads its own stamp to hand
+        down with the row it writes (``intent.delegated_input_from``): a hub
+        note / ask / steer, a child's launch prompt.
+        """
+        return self._input_epoch
+
+    def expect_delegated_prompt(self, message_id: str, delegated: DelegatedInput) -> None:
+        """Announce that the prompt with ``message_id`` is written by a parent agent.
+
+        Called by the subagent launcher immediately before ``prompt``. The
+        launch prompt is a typed user row like any other, and the epoch rule
+        cannot tell it from a person typing; this is the explicit "not a
+        person" flag for it, with the parent's person stamp to carry instead.
+
+        A separate call rather than a ``prompt`` keyword so the launch keeps
+        its historical call shape (the reduced child doubles the launcher is
+        tested with take ``prompt(text, message_id=...)`` only), and keyed by
+        the id only to bind the mark to that one call, not to recognise the
+        row by its name.
+        """
+        if message_id:
+            self._delegated_prompts[message_id] = delegated
+
+    @staticmethod
+    def _delegated_input_of(message: AgentMessage) -> DelegatedInput | None:
+        """How a parent-written row is told from a person's, or ``None`` for a person.
+
+        Two sources, in this order:
+
+        * the in-memory mark the harness put on the row (a hub note / ask /
+          steer, a launch prompt), which also carries the sender's stamp;
+        * the durable ``hub_receipt`` marker of a hub steer, for a row that
+          lost the mark (queued in one process and read back in another, or
+          written by a producer that never set it): it is still a parent's
+          row, so it must not count as a person, and it carries no stamp.
+
+        ``actor == "operator"`` on the marker is the operator's own composer
+        message into this child (``SubagentComms._stamp_operator_message``):
+        a person, whatever else is on the row. Anything else under the marker
+        key -- no actor, another actor, a malformed value -- is not a person:
+        failing towards "still paused" costs one press of Resume.
+        """
+        from local_operator.harness.comms import OPERATOR_ACTOR
+        from local_operator.harness.hub_receipts import HUB_RECEIPT_MARKER_KEY
+
+        payload = getattr(message, "provider_payload", None)
+        marker = payload.get(HUB_RECEIPT_MARKER_KEY) if isinstance(payload, Mapping) else None
+        if isinstance(marker, Mapping) and marker.get("actor") == OPERATOR_ACTOR:
+            return None
+        carried = getattr(message, "_delegated_input", None)
+        if isinstance(carried, DelegatedInput):
+            return carried
+        if isinstance(payload, Mapping) and HUB_RECEIPT_MARKER_KEY in payload:
+            return DelegatedInput(None)
+        return None
+
+    def _adopt_delegated_person_stamp(self, delegated: DelegatedInput) -> None:
+        """A parent-written row entered: take its person stamp if it is newer.
+
+        The stamp means "the time of the last PERSON-authored message behind
+        this command", so it has to follow a delegation: a person who tells
+        the PARENT "I have signed in, continue" expects the child that drives
+        the tab to carry on by itself. The epoch advances only when the row
+        carries a stamp and that stamp is strictly later than the one held
+        (or none is held): a new token, with the CARRIED time. Never the wall
+        clock: the parent writing is not a person speaking, and stamping "now"
+        here is what let an agent's own steer lift a person's take-over
+        (agent review round 2, R2-M1).
+
+        So a parent that steers twice with no new person message carries the
+        same stamp twice and the second changes nothing; a parent with no
+        person behind it carries ``None`` and changes nothing; and a take-over
+        pressed at T2 is not lifted by anything that happened before T2, on
+        any hop, because every stamp on the chain is a person's own time.
+
+        A ``bool`` or a negative value is not a time (``delegated_input_from``
+        already refuses them; checked again because this is where it counts).
+        """
+        stamp = delegated.person_at_ms
+        if isinstance(stamp, bool) or not isinstance(stamp, int) or stamp < 0:
+            return
+        held = self._input_epoch.started_at_ms
+        if held is not None and stamp <= held:
+            return
+        self._input_epoch = InputEpoch(uuid.uuid4().hex, stamp)
+
     def _note_run_input(self, message: AgentMessage) -> None:
         """Record one of the run's inputs for §14.2's trigger set.
 
@@ -20805,6 +21490,7 @@ class Session:
                 self._run_user_text = ask_answer_text(
                     self._last_typed_user_text, getattr(message, "details", None)
                 )
+                self._advance_input_epoch()
         else:
             self._run_triggers.add("user")
             # Turn supplements (§2.2 rules 1-2): a user-role row is "typed" only if the
@@ -20817,6 +21503,15 @@ class Session:
                 self._run_last_trigger = TRIGGER_TYPED
                 self._run_user_text = str(getattr(message, "text", "") or "")[:USER_TEXT_MAX_CHARS]
                 self._last_typed_user_text = self._run_user_text
+                # A typed user row is a person speaking UNLESS a delegating
+                # agent wrote it (a parent's hub steer, a child's launch
+                # prompt): that one only hands down the person stamp it
+                # carries. Everything else this branch records is unchanged.
+                delegated = self._delegated_input_of(message)
+                if delegated is None:
+                    self._advance_input_epoch()
+                else:
+                    self._adopt_delegated_person_stamp(delegated)
                 # THE OWNER-PROMPT WITNESS for account profile saves. Only this
                 # branch writes it: a typed, non-injected user row with no
                 # custom type. An ask answer also sets ``_run_typed_user`` above
@@ -23443,6 +24138,11 @@ class Session:
         """
         if self._disposed:
             raise RuntimeError("session is disposed")
+        # Durable one-way Guard work seal: refuse any new user turn before
+        # touching files, locks, or the model.
+        from local_operator.guard.session_scope import require_session_writable
+
+        require_session_writable(self._config_dir, self._session_id)
         # Sampled BEFORE the lock wait, so it dates this work's ARRIVAL rather
         # than the moment it reached the front of the queue. An abort landing
         # during the wait therefore bumps the epoch past this sample, which is
@@ -23453,6 +24153,13 @@ class Session:
         # release rule.
         await self._turn_lock.acquire()
         try:
+            from local_operator.guard.session_scope import is_session_sealed
+
+            if is_session_sealed(self._config_dir, self._session_id):
+                logger.info(
+                    "delivery skipped: Guard work session %s is sealed read-only", self._session_id
+                )
+                return
             if self._leaving_deliveries:
                 # THE LATCH, RE-CHECKED AT ADMISSION (session 664a234ec561,
                 # 2026-09-28). The spawn-time check (``_deliver_job_results``)
@@ -23750,6 +24457,15 @@ class Session:
         # in a PREVIOUS user turn must not license a nudge in this one.
         self._project_reminder_fingerprint = None
         self._turn_tool_calls = 0
+        self._project_sync_turn_seq += 1
+        self._project_sync_checked_turn = False
+        self._turn_tool_args.clear()
+        self._turn_work_signals = 0
+        self._turn_todos_completed.clear()
+        self._turn_project_written_since_work = False
+        self._turn_milestone_completed_bare = False
+        self._turn_artifact_paths.clear()
+        self._turn_secondary_artifact_paths.clear()
         begin_message = getattr(self._stream_fn, "begin_message", None)
         if callable(begin_message):
             begin_message()
@@ -24798,6 +25514,18 @@ class Session:
             # Ctrl+C in the microseconds this turn took to start. Honour it on
             # the fresh signal rather than running work the user just stopped.
             signal.abort("interrupted")
+        _guard_ctx_token: Any = None
+        _guard_team_token: Any = None
+        _guard_team_id = ""
+        _guard_team_label = ""
+        _guard_turn_tool_calls = 0
+        _guard_turn_errors = 0
+        _guard_turn_retries = 0
+        _guard_provider_error = False
+        _guard_user_aborted = False
+        _guard_compaction_before = self._system_state_compaction_id
+        _guard_turn_settled_normally = False
+        new_messages: list[AgentMessage] = []
         try:
             await self._ensure_selected_model()
             # Before anything is sent: the one point that can see the user's
@@ -24977,8 +25705,15 @@ class Session:
             # boundary, so a transient detach inside a turn publishes no
             # ``[session-state]`` row (see ``GoalState.latch_interactivity``).
             self._goal_state.latch_interactivity()
-            blocks = await self._prepare_system_blocks(commit_state=False)
-            self._context.system_blocks = list(blocks)
+            # Adopt any stored attachment (e.g. a draft pre-engage whose
+            # ``attachment.json`` landed on send) before building
+            # ``tool_context`` so team/agent ids are current on turn 1. Full
+            # ``_prepare_system_blocks`` (skill/memory/classification) runs ONCE
+            # inside ``Loop._model_turn`` AFTER ``AgentStartEvent`` is emitted
+            # so viewers transition immediately to thinking and never pay
+            # system-block assembly twice per turn.
+            self._adopt_stored_attachment()
+            self._reresolve_unresolved_attachment()
             self._context.tool_context = self._build_tool_context()
 
             # EVIDENCE FOR ANY CUT-OFF VERDICT THE EXIT MIGHT OWE THIS RUN
@@ -25302,6 +26037,9 @@ class Session:
                 redact_tool_arguments=(
                     self._redact_tool_arguments_text if self._variables is not None else None
                 ),
+                # A reader, not the value: a person's steer folded into THIS
+                # loop run replaces the epoch, and the next tool call must see it.
+                input_epoch=lambda: self._input_epoch,
                 # Tool-call outcomes into the shared ledger, so /session can
                 # report this model's tool-call validity. Supplied as a closure
                 # for the same reason redact_tool_result is: the harness has no
@@ -25341,10 +26079,54 @@ class Session:
                 final_response_gate=self._output_contract,
             )
 
-            new_messages: list[AgentMessage] = []
+            # Install process-boundary C4 work-session sinks (O(1) no-op for
+            # non-Team/unshared sessions) and bind this turn's ContextVar + trace.
+            from local_operator.guard import work_runtime as _guard_rt
+
+            _guard_active_team = getattr(self, "active_team", None)
+            _guard_team_id = (
+                str(getattr(_guard_active_team, "id", "") or "")
+                if _guard_active_team is not None
+                else ""
+            )
+            _guard_team_label = (
+                str(
+                    getattr(_guard_active_team, "label", "")
+                    or getattr(_guard_active_team, "name", "")
+                    or ""
+                )
+                if _guard_active_team is not None
+                else ""
+            )
+            _guard_turn_tool_calls = 0
+            _guard_turn_errors = 0
+            _guard_turn_retries = 0
+            _guard_provider_error = False
+            _guard_user_aborted = False
+            _guard_compaction_before = self._system_state_compaction_id
+            _guard_turn_settled_normally = False
+
+            _guard_rt.ensure_work_runtime_sinks()
+            _guard_rt.enter_work_turn(self._config_dir, self._session_id)
+            _guard_rt.set_session_team(self._config_dir, self._session_id, _guard_team_id or None)
+            _guard_ctx_token = _guard_rt._ACTIVE_SESSION.set((self._config_dir, self._session_id))
+            _guard_team_token = _guard_rt._ACTIVE_TEAM.set(_guard_team_id or None)
+            _guard_rt.begin_active_trace(
+                workflow_class=_guard_rt._act.workflow_class_of(
+                    getattr(self, "_agent_role", None) or getattr(self, "_agent_name", None)
+                ),
+                team_id=_guard_team_id or None,
+            )
+            new_messages = []
             async for event in self._loop.run(
                 initial, self._context, config, signal, generation=self._generation
             ):
+                if isinstance(event, RetryEndEvent):
+                    _guard_turn_retries += 1
+                elif isinstance(event, ModelChangeEvent) and bool(
+                    getattr(event, "is_fallback", False)
+                ):
+                    _guard_turn_retries += 1
                 if isinstance(event, AgentStartEvent):
                     if self._logical_generation is None:
                         # First run of the pipeline: this start opens the run
@@ -25404,6 +26186,11 @@ class Session:
                         # no further run can open a second boundary inside the
                         # same prompt (§B).
                         if event.error is not None:
+                            _guard_turn_errors += 1
+                            _guard_provider_error = True
+                        if event.aborted:
+                            _guard_user_aborted = True
+                        if event.error is not None:
                             # Size first: a 413 is a different diagnosis with
                             # a far cheaper remedy than the sticky image
                             # degrade, and must not be read as a poisoned
@@ -25454,8 +26241,20 @@ class Session:
                 if isinstance(event, (ToolExecutionStartEvent, ToolExecutionEndEvent)):
                     if event.tool_name != "no_reply":
                         self._turn_tool_calls += 1
+                if isinstance(event, ToolExecutionStartEvent):
+                    self._turn_tool_args[event.tool_call_id] = dict(event.args or {})
                 if isinstance(event, ToolExecutionEndEvent):
+                    if event.tool_name != "no_reply":
+                        _guard_turn_tool_calls += 1
+                    tool_args = self._turn_tool_args.pop(event.tool_call_id, {})
                     details = event.result.details or {}
+                    if event.is_error and details.get(FAULT_KEY) != FAULT_DENIED:
+                        # Pre-execution guardrail blocks and user approval denials emit
+                        # synthetic ToolResult(is_error=True, details={FAULT_KEY: FAULT_DENIED})
+                        # and are already recorded in guardrail_blocks / Q1 security_events;
+                        # excluding them here avoids double-counting blocks as provider/tool
+                        # failures and inflating high_error_or_retry_rate advisories.
+                        _guard_turn_errors += 1
                     if details.get(FAULT_KEY) == FAULT_DENIED:
                         # The terminal producer must not ask the model to find a
                         # different route around a gate that refused this work.
@@ -25468,6 +26267,8 @@ class Session:
                         and details.get("session_id") == self._session_id
                     ):
                         self._todo_terminal_parked = True
+                    if not event.is_error:
+                        self._record_project_sync_tool_end(event.tool_name, tool_args, details)
                 is_todo_end = isinstance(event, ToolExecutionEndEvent) and event.tool_name == "todo"
                 if is_todo_end:
                     # The tool has already mutated its store when this event is
@@ -25570,7 +26371,68 @@ class Session:
             # After compaction, which may have rewritten the prefix this keeps
             # warm. Every main-thread turn end, wakes and quiet turns included.
             self._arm_cache_keepalive()
+            _guard_turn_settled_normally = True
         finally:
+            try:
+                from local_operator.guard import diagnostics as _guard_diag
+                from local_operator.guard import work_runtime as _guard_rt
+
+                if _guard_ctx_token is not None:
+                    _live_team = getattr(self, "active_team", None)
+                    _live_team_id = (
+                        str(getattr(_live_team, "id", "") or "") if _live_team is not None else ""
+                    )
+                    _team_changed_mid_turn = _live_team_id != _guard_team_id
+                    # Distinguish provider errors from user-initiated aborts (m-5):
+                    # provider-errored turns record error_count and outcome="dropped"
+                    # into Q3 diagnostics, while user aborts and mid-turn team
+                    # switches/detaches (B-1) discard cleanly.
+                    _user_aborted = _guard_user_aborted or (
+                        self._abort_requested and not _guard_provider_error
+                    )
+                    if _user_aborted:
+                        _outcome = _guard_rt._act.TERMINAL_CANCELLED
+                    elif _guard_provider_error:
+                        _outcome = _guard_rt._act.TERMINAL_DROPPED
+                    else:
+                        _outcome = _guard_rt._act.TERMINAL_DONE
+                    if _team_changed_mid_turn:
+                        _guard_rt.settle_auto_work_turn(
+                            self._config_dir,
+                            self._session_id,
+                            team_id=None,
+                            outcome=_outcome,
+                            enrichment=None,
+                            settled_normally=False,
+                        )
+                    else:
+                        _guard_compactions = int(
+                            self._system_state_compaction_id != _guard_compaction_before
+                        )
+                        _turn_enrichment = _guard_diag.extract_turn_telemetry(
+                            session=self,
+                            new_messages=new_messages,
+                            tool_call_count=_guard_turn_tool_calls,
+                            error_count=_guard_turn_errors,
+                            retry_count=_guard_turn_retries,
+                            compaction_count=_guard_compactions,
+                            team_label=_guard_team_label or None,
+                        )
+                        _guard_rt.settle_auto_work_turn(
+                            self._config_dir,
+                            self._session_id,
+                            team_id=_live_team_id or None,
+                            outcome=_outcome,
+                            enrichment=_turn_enrichment,
+                            settled_normally=_guard_turn_settled_normally and not _user_aborted,
+                        )
+                    if _guard_team_token is not None:
+                        _guard_rt._ACTIVE_TEAM.reset(_guard_team_token)
+                    _guard_rt._ACTIVE_SESSION.reset(_guard_ctx_token)
+                    _guard_rt.clear_session_team(self._config_dir, self._session_id)
+                    _guard_rt.exit_work_turn(self._config_dir, self._session_id)
+            except Exception:  # noqa: BLE001 -- Guard telemetry never fails turn teardown
+                pass
             runtime = getattr(self, "bridge_runtime", None)
             if runtime is not None:
                 # Clear before awaited cleanup, including error/cancellation:
@@ -30304,6 +31166,17 @@ class Session:
         thunks = self._aside_thunks
         self._aside_thunks = []
         messages = _materialize_asides(thunks)
+        # A parent's hub note / ask (and a steer buffered before this child
+        # attached) arrives HERE, not through ``_note_run_input``. It is never
+        # a person's message, but it may hand down the person stamp its sender
+        # held (``DelegatedInput``): "the user has signed in, carry on" relayed
+        # as a note must reach the next browser command like a steer does.
+        # Only rows the harness marked carry one; a child's reply to its
+        # parent, a wake and a job result have none and leave the epoch alone.
+        for message in messages:
+            carried = getattr(message, "_delegated_input", None)
+            if isinstance(carried, DelegatedInput):
+                self._adopt_delegated_person_stamp(carried)
         # Asides explicitly admit custom hub/wake rows, which the generic
         # flush excludes because those producers already own persistence.
         await self._transcript.append_messages(
@@ -30726,73 +31599,222 @@ class Session:
         self._todo_projections = {message.id: (pending, due)}
         return [message]
 
-    async def _project_continuation(self) -> list[AgentMessage]:
-        """The completion-time project check: re-assert stale project rows at the yield boundary.
+    def _record_turn_artifact_path(self, raw: Any, *, tool_name: str) -> None:
+        """Record an existing non-sensitive attachable file path from this turn."""
+        if not isinstance(raw, str) or not raw.strip():
+            return
+        from local_operator.session import project_sync
 
-        The todo guardrail's twin, one store over (design §V2.C). A project
-        this session is linked to whose recorded progress has gone stale gets
-        its row put back in front of the model when the turn is about to end:
-        the yield boundary is the last point at which the model can still act
-        on it, and the act (``project op='update'``) is what keeps the
-        operator's record true. In-process and at the boundary by
-        construction — injecting into a live turn is something only the
-        process running that turn's loop can do, which is why no background
-        sweep exists (§V2.C.4).
+        candidate = Path(raw.strip()).expanduser()
+        if not candidate.is_absolute():
+            candidate = Path(self._cwd) / candidate
+        bucket = project_sync.classify_artifact_path(candidate, tool_name)
+        if bucket is None:
+            return
+        try:
+            st = candidate.stat()
+            if not candidate.is_file() or st.st_size > ATTACHMENT_MAX_BYTES:
+                return
+        except OSError:
+            return
+        resolved = str(candidate)
+        target = (
+            self._turn_artifact_paths
+            if bucket == "priority"
+            else self._turn_secondary_artifact_paths
+        )
+        target[:] = [item for item in target if item != resolved][-15:] + [resolved]
 
-        Fires only while the turn is MOVING and the record is quiet: at least
-        one tool-execution event landed this turn (``_turn_tool_calls`` — a
-        turn that ran no tools cannot have moved a project's state), and the
-        stale set (``stale_projects_for_session``: WORK-linked, in-flight
-        (``PROJECT_LIVE_STATUSES``), content-stale AND not asserted within the
-        window) has moved since the last nudge THIS turn. The latch is the
-        stale-set fingerprint
-        ``(id, status, int(progress_updated_at or 0), int(progress_refreshed_at or 0))``:
-        a byte-identical set is never nudged twice (a model yielding twice on
-        it is stuck, and the reminder's own exits — update / refresh / unlink —
-        are what move it), while a refresh or a status change moves the
-        fingerprint and lets the REMAINING stale projects earn another nudge in
-        the same turn (a refresh lands a stamp newer than the content it
-        asserts about, so it cannot collide with the values it replaces — see
-        ``stale_projects_fingerprint``). A fresh user
-        turn re-arms it (see ``_run_turn_pipeline``).
+    def _record_project_sync_tool_end(
+        self,
+        tool_name: str,
+        args: Mapping[str, Any],
+        details: Mapping[str, Any],
+    ) -> None:
+        """Update per-turn work/todo/milestone/artifact signals for Tier 2 project sync."""
+        from local_operator.session import file_provenance, project_sync
 
-        PAGE-SCOPED: the stale set is derived from the store's recency page
-        (``stale_projects_for_session``), so a project that has aged off the
-        page is never nudged here. That is the same bound every listing
-        carries; addressed reads (``project op='show'``) still resolve it (m2).
+        if tool_name == "todo" and args.get("op") in ("done", "drop"):
+            resolved = details.get("resolved")
+            names: list[str] = []
+            if isinstance(resolved, list):
+                names = [str(item) for item in resolved if isinstance(item, str) and item.strip()]
+            elif isinstance(args.get("items"), list):
+                names = [
+                    str(item) for item in args["items"] if isinstance(item, str) and item.strip()
+                ]
+            for name in names:
+                if len(self._turn_todos_completed) >= 12:
+                    break
+                if name not in self._turn_todos_completed:
+                    self._turn_todos_completed.append(name)
+            if names:
+                self._turn_project_written_since_work = False
+        elif tool_name == "project" and args.get("op") in (
+            "update",
+            "milestone",
+            "refresh",
+            "create",
+        ):
+            self._turn_project_written_since_work = True
+            if args.get("op") == "milestone":
+                if (
+                    args.get("milestone_completed") is True
+                    and not str(args.get("progress") or "").strip()
+                ):
+                    self._turn_milestone_completed_bare = True
+                elif str(args.get("progress") or "").strip():
+                    self._turn_milestone_completed_bare = False
+            elif args.get("op") == "update" and str(args.get("progress") or "").strip():
+                self._turn_milestone_completed_bare = False
+        elif project_sync.is_work_signal_tool(tool_name, args):
+            self._turn_work_signals += 1
+            self._turn_project_written_since_work = False
 
-        Budget: shares ``max_follow_up_continuations`` with the todo producer
-        through the ONE hook below (``_guardrail_continuations``), so the
-        loop's batch rule — a mixed todos+projects batch re-enters once,
-        charged to the follow-up budget — applies unchanged; it never touches
-        the steering/aside budget.
+        # Candidate attachable artifacts produced by this tool call (edit calls
+        # and sensitive/secret paths are filtered by project_sync.classify_artifact_path).
+        for candidate in file_provenance.native_result_candidates(tool_name, details):
+            self._record_turn_artifact_path(candidate.reference, tool_name=tool_name)
+        if tool_name == "bash":
+            deliver = args.get("deliver")
+            if isinstance(deliver, str):
+                self._record_turn_artifact_path(deliver, tool_name=tool_name)
+            elif isinstance(deliver, list):
+                for item in deliver:
+                    self._record_turn_artifact_path(item, tool_name=tool_name)
+        elif tool_name == "generate_image":
+            self._record_turn_artifact_path(details.get("path"), tool_name=tool_name)
 
-        Ephemeral exactly as the todo nudge is: appended by the follow-up
-        drain with no AgentEvent, never in the run's ``new_messages``, never
-        persisted (``PROJECT_REMINDER_MESSAGE_TYPE`` is NOT in
-        ``_PERSISTABLE_CUSTOM_TYPES``), and it stops being SENT the moment
-        the stale set moves — see :meth:`_live_project_reminders`.
+    def _last_turn_assistant_text(self) -> str:
+        """Latest assistant text produced in the current user turn, or ``""``."""
+        for message in reversed(self._context.messages):
+            if isinstance(message, Message):
+                if message.role == "user":
+                    break
+                if message.role == "assistant":
+                    return message.text
+        return ""
+
+    async def _project_continuation(self, *, allow_sync_fork: bool = True) -> list[AgentMessage]:
+        """Two-tier completion-time project check at the yield boundary.
+
+        Tier 1 (0 LLM calls) is the deterministic staleness fast-path for
+        work-linked in-flight projects older than ``projects.stale_after_hours``
+        (or missing progress) on any worked turn.
+
+        Tier 2 (at most 1 warm-prefix fork per user turn) runs only when Tier 1
+        did not fire and a high-signal condition holds on a work-linked
+        in-flight project: unsynced todo completions, unsynced substantive work,
+        all milestones complete (``M N/N``) or bare milestone completion with
+        captured artifacts, or a 0-tool-call operator wrap-up / closure turn.
+        Fails open on timeout/error/unparseable output and emits zero
+        transcript or event trace.
         """
         registry = self.project_registry
         if registry is None:
             return []
-        if self._turn_tool_calls <= 0:
+        if self._todo_retry_forbidden() or self._quiet_requested_by_body:
             return []
-        stale = stale_projects_for_session(registry, self._session_id)
-        if not stale:
+
+        # -- Tier 1 (0 LLM calls): deterministic staleness fast-path ----------
+        if self._turn_tool_calls > 0:
+            stale = stale_projects_for_session(registry, self._session_id)
+            if stale:
+                fingerprint = stale_projects_fingerprint(stale)
+                if fingerprint == self._project_reminder_fingerprint:
+                    return []
+                self._project_reminder_fingerprint = fingerprint
+                return [
+                    CustomMessage(
+                        custom_type=PROJECT_REMINDER_MESSAGE_TYPE,
+                        attribution="system",
+                        # The fingerprint rides ALONG with the text, as on the todo
+                        # side: it is what the render path compares to decide the
+                        # assertion is still true (see :meth:`_live_project_reminders`).
+                        details={"text": _project_reminder_text(stale), "fingerprint": fingerprint},
+                    )
+                ]
+
+        # -- Tier 2 (warm-prefix forked check, <= 1/turn) ---------------------
+        if not allow_sync_fork or self._project_sync_checked_turn:
             return []
-        fingerprint = stale_projects_fingerprint(stale)
-        if fingerprint == self._project_reminder_fingerprint:
+        from local_operator.session import project_sync
+
+        if not project_sync.sync_check_enabled():
             return []
-        self._project_reminder_fingerprint = fingerprint
+        in_flight = active_projects_for_session(registry, self._session_id)
+        if not in_flight:
+            return []
+
+        all_milestones_done = any(
+            project.milestones and all(milestone.completed_at for milestone in project.milestones)
+            for project in in_flight
+        )
+        todo_unsynced = (
+            bool(self._turn_todos_completed) and not self._turn_project_written_since_work
+        )
+        work_unsynced = self._turn_work_signals > 0 and not self._turn_project_written_since_work
+        milestone_gap = self._turn_tool_calls > 0 and (
+            all_milestones_done
+            or (
+                self._turn_milestone_completed_bare
+                and bool(self._turn_artifact_paths or self._turn_secondary_artifact_paths)
+            )
+        )
+        zero_tool_wrapup = (
+            self._turn_tool_calls == 0
+            and self._run_typed_user
+            and (
+                project_sync.matches_operator_wrapup_cue(self._run_user_text)
+                or project_sync.matches_assistant_closure_cue(self._last_turn_assistant_text())
+                or all_milestones_done
+            )
+        )
+        if not (todo_unsynced or work_unsynced or milestone_gap or zero_tool_wrapup):
+            return []
+
+        # Latch BEFORE calling the fork so at most one sync check ever runs per
+        # user turn even on errors, timeouts, or follow-up yields.
+        self._project_sync_checked_turn = True
+        prioritized_artifacts = project_sync.prioritize_artifact_paths(
+            self._turn_artifact_paths,
+            self._turn_secondary_artifact_paths,
+        )
+        prompt = project_sync.build_sync_prompt(
+            in_flight,
+            completed_todos=self._turn_todos_completed,
+            artifact_paths=prioritized_artifacts,
+            zero_tool_wrapup=zero_tool_wrapup,
+        )
+        try:
+            async with asyncio.timeout(project_sync.PROJECT_SYNC_TIMEOUT_S):
+                raw = await self.complete_project_sync(
+                    [Message.user(prompt)],
+                    signal=self._signal,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 — fail open so a fork error never blocks a turn
+            logger.debug("project sync fork failed; failing open", exc_info=True)
+            return []
+
+        if self._todo_retry_forbidden() or (self._signal is not None and self._signal.aborted):
+            return []
+
+        verdict = project_sync.parse_sync_verdict(raw)
+        if verdict is None or verdict.verdict != "update":
+            return []
+
+        sync_fp = active_projects_fingerprint(in_flight)
         return [
             CustomMessage(
                 custom_type=PROJECT_REMINDER_MESSAGE_TYPE,
                 attribution="system",
-                # The fingerprint rides ALONG with the text, as on the todo
-                # side: it is what the render path compares to decide the
-                # assertion is still true (see :meth:`_live_project_reminders`).
-                details={"text": _project_reminder_text(stale), "fingerprint": fingerprint},
+                details={
+                    "text": project_sync.build_sync_reminder(verdict.actions),
+                    "sync_fingerprint": sync_fp,
+                    "sync_turn_seq": self._project_sync_turn_seq,
+                },
             )
         ]
 
@@ -30805,9 +31827,14 @@ class Session:
         ``_collect_yield_injections`` / the outer-loop tail), so the two
         producers compose here instead of registering through a second seam
         the charging rule does not know about. Order is stable — todos first,
-        then projects — so a mixed batch's contents are deterministic.
+        then projects — so a mixed batch's contents are deterministic. When
+        open todos already force re-entry, Tier 1 deterministic staleness still
+        batches cleanly while Tier 2 waits until todos settle so the sync fork
+        runs at most once at the real end of the turn.
         """
-        return [*await self._todo_continuation(), *await self._project_continuation()]
+        todos = await self._todo_continuation()
+        projects = await self._project_continuation(allow_sync_fork=not todos)
+        return [*todos, *projects]
 
     # -- compaction ------------------------------------------------------------
 
@@ -31776,6 +32803,86 @@ class Session:
             logger.debug("economic compaction: pricing failed", exc_info=True)
             return None
 
+    async def _stale_flush_cache_ratio(self) -> float | None:
+        """Serving-route ``cache_read / cache_write`` rate ratio, or ``None``.
+
+        Computes unquantized float USD via :func:`cost_for_usage` (mirroring
+        :meth:`_economic_prices`'s serving route, full prompt size, TTL,
+        inclusive-input convention, and tariff provenance, without
+        :func:`price_call`'s integer micro-USD rounding that can nudge exact
+        ``0.10`` routes above threshold on non-round token counts). Fails
+        closed to ``None`` whenever pricing or provenance is unavailable.
+
+        Uses ``max(cost_write, cost_input)`` as the rewrite denominator because
+        some router rows (e.g. OpenRouter Gemini) record only an explicit-cache
+        storage surcharge in ``cache_writes_price`` while a prefix break
+        actually pays at least the uncached input rate.
+
+        For first-party OpenAI, ``cost_for_usage`` rejects ``cache_write_tokens``
+        when write TTL (30m vs 12h) is absent on ``Usage``; when the service
+        tier is verified (``default``/``fast``), falls back to ``cost_read /
+        cost_input``, a conservative upper bound on ``p_read / p_write`` since
+        cache writes are never cheaper than uncached input.
+        """
+        provider, model_id = self._idle_cache_route or (
+            self.effective_model.provider,
+            self.effective_model.model_id,
+        )
+        provider_id = str(provider or "")
+        model_name = str(model_id or "")
+        count = int(self._idle_gate_tokens() or 0)
+        provenance = self._economic_price_provenance(provider_id)
+        if not provider_id or not model_name or count <= 0 or provenance is None:
+            return None
+        from local_operator.compaction.idle import CACHE_TTL_1H_S
+        from local_operator.model.configure import (
+            _cache_tokens_are_inside_input,
+            cost_for_usage,
+            resolve_model_info,
+        )
+        from local_operator.providers.registry import credential_provider_id
+
+        inclusive = _cache_tokens_are_inside_input(provider_id)
+        ttl = float(self._idle_cache_ttl_s or 0.0)
+        write_fields: dict[str, Any] = {"cache_write_tokens": count}
+        write_fields[
+            "cache_write_1h_tokens" if ttl >= CACHE_TTL_1H_S else "cache_write_5m_tokens"
+        ] = count
+        if inclusive:
+            write_fields["input_tokens"] = count
+        read_fields: dict[str, Any] = {"cache_read_tokens": count}
+        if inclusive:
+            read_fields["input_tokens"] = count
+        is_openai = credential_provider_id(provider_id) == "openai"
+
+        def lookup() -> float | None:
+            info = resolve_model_info(provider_id, model_name)
+            if not (info.input_price or info.output_price):
+                return None
+            read_usd = cost_for_usage(provider_id, info, Usage(**read_fields, **provenance))
+            input_usd = cost_for_usage(provider_id, info, Usage(input_tokens=count, **provenance))
+            try:
+                write_usd = cost_for_usage(provider_id, info, Usage(**write_fields, **provenance))
+            except ValueError:
+                if not is_openai:
+                    return None
+                write_usd = input_usd
+            write_ref = max(write_usd, input_usd)
+            if (
+                math.isfinite(read_usd)
+                and math.isfinite(write_ref)
+                and read_usd > 0.0
+                and write_ref > 0.0
+            ):
+                return read_usd / write_ref
+            return None
+
+        try:
+            return await asyncio.to_thread(lookup)
+        except Exception:  # noqa: BLE001 - an optimization never breaks a sweep
+            logger.debug("stale flush: cache-ratio pricing failed", exc_info=True)
+            return None
+
     def _economic_price_provenance(self, provider: str) -> dict[str, Any] | None:
         """Only carry a tariff stamp from the route that actually served it."""
         route = self._idle_cache_route
@@ -31784,8 +32891,10 @@ class Session:
             self.effective_model.model_id,
         ):
             return None
+        from local_operator.providers.registry import credential_provider_id
+
         usage = self._last_usage
-        if provider == "openai" and (
+        if credential_provider_id(str(provider)) == "openai" and (
             usage is None or usage.openai_service_tier not in ("default", "fast")
         ):
             return None
@@ -32473,20 +33582,49 @@ class Session:
         )
         return route == (self._model.provider, self._model.model_id)
 
-    async def _keepalive_prefix_digest(self) -> str:
-        """The digest of the prefix a ping would send NOW (system, tools, history tail)."""
+    async def _keepalive_prefix_digest(self, count: int | None = None) -> tuple[str | None, int]:
+        """``(digest, count)`` of the prefix a ping would send NOW.
+
+        ``count=None`` (the arm) hashes every context message; the fire passes
+        the row's count so messages appended since are left out (see
+        ``keepalive.prefix_digest``). A context now SHORTER than that count
+        lost part of the cached span: ``None``, which refuses.
+
+        Both ends hash the TRANSCRIPT's projection (``build_llm_history``, the
+        replay a resume builds its context from), never the live list, and
+        ``count`` counts its rows. The fire almost always runs in a relaunched
+        runtime, which holds exactly that projection: none of the live-only rows
+        (todo/project reminders, a transient model switch, MCP recovery and
+        credential notices, any future one), and rows in JOURNAL order, which
+        differs from the live order where a continuation's ``session_state`` is
+        journalled ahead of the reply it follows in memory. Measured 2026-12-01:
+        three overnight fires, all ``prefix_changed``. One projection on both
+        sides covers every such row without enumerating kinds, and keeps the
+        ids ordered.
+
+        WHAT A MATCH PROVES: that the persisted replay holds the same rows in
+        the same order at arm and at fire, which is what refuses a row added,
+        removed or replaced at or before the recorded span (compaction, a
+        rewritten turn). It does NOT prove the ping re-sends the bytes the
+        cached request held: a live-vs-journal order difference made in an
+        earlier turn of the SAME runtime sits inside the cached span from the
+        next turn on, so the first ping after a relaunch pays one cache write
+        for the span after that swap, and the chain then ends on ``low_read``
+        if the read falls below half the context. Bounded at one write per
+        chain.
+        """
         from local_operator.compaction import keepalive
 
         _desired, blocks = await self._read_only_system_blocks()
-        last_id = next(
-            (
-                str(message.id)
-                for message in reversed(self._context.messages)
-                if getattr(message, "id", None)
-            ),
-            None,
-        )
-        return keepalive.prefix_digest(blocks, self._side_channel_tools(), last_id)
+        # TODO(follow-up): place the continuation's session_state in memory where
+        # it is journalled, so the live order equals the replay order.
+        messages = self._transcript.build_llm_history()
+        if count is None:
+            count = len(messages)
+        elif len(messages) < count:
+            return None, count
+        ids = [str(getattr(message, "id", "") or "") for message in messages[:count]]
+        return keepalive.prefix_digest(blocks, self._side_channel_tools(), ids), count
 
     def _keepalive_arm_check(
         self,
@@ -32607,8 +33745,11 @@ class Session:
                 decision = self._keepalive_arm_check(
                     settings, usage=usage, ttl_s=ttl_s, anchor_ms=anchor_ms, attempt=attempt
                 )
-                logger.debug("cache keep-alive arm (attempt %d): %s", attempt, decision.reason)
+                # INFO, not DEBUG: the runtime file log is INFO-only, and a
+                # row that was never armed otherwise leaves no trace of why.
+                logger.info("cache keep-alive arm (attempt %d): %s", attempt, decision.reason)
                 if decision.ok:
+                    digest, count = await self._keepalive_prefix_digest()
                     row = WakeSchedule(
                         id=keepalive.row_id(anchor_ms),
                         message="prompt-cache keep-alive",
@@ -32620,7 +33761,8 @@ class Session:
                         origin="tool",
                         attempt=attempt,
                         cache_anchor_ms=int(anchor_ms),
-                        prefix_digest=await self._keepalive_prefix_digest(),
+                        prefix_digest=digest or "",
+                        prefix_message_count=count,
                     )
             async with self._ask_wake_lock:
                 keep_newer_than: int | None = None
@@ -32654,12 +33796,39 @@ class Session:
         the re-arm needs it, so the work is spawned. The pump's own advance has
         already retired the fired one-shot by the time the re-arm lands.
         """
-        self._spawn_background(self._run_cache_keepalive(due.schedule))
+        self._keepalive_fire_task = self._spawn_background(self._run_cache_keepalive(due.schedule))
 
     async def _run_cache_keepalive(self, row: WakeSchedule) -> None:
-        """Gate, ping, re-arm. Total: any refusal or failure ends the chain."""
+        """Gate, ping, re-arm. Total: any refusal or failure ends the chain.
+
+        Bounded by the MCP wait plus :data:`keepalive.KEEPALIVE_PING_TIMEOUT_S`,
+        because the runtime stays resident while this runs.
+        """
+        from local_operator.compaction import keepalive
+        from local_operator.session.declared_mcp_ready import (
+            DECLARED_MCP_READY_TIMEOUT_S,
+        )
+
         epoch = self._keepalive_turn_ends
-        if await self._cache_keepalive_fire(row, epoch=epoch):
+        mcp_s = (
+            DECLARED_MCP_READY_TIMEOUT_S
+            if self._first_turn_mcp_timeout_s is None
+            else float(self._first_turn_mcp_timeout_s)
+        )
+        try:
+            async with asyncio.timeout(mcp_s + keepalive.KEEPALIVE_PING_TIMEOUT_S):
+                rearmed = await self._cache_keepalive_fire(row, epoch=epoch)
+        except TimeoutError:
+            logger.warning("cache keep-alive %s: timed out; chain ended", row.id)
+            await self._record_keepalive_fire(row, "failed", "timeout")
+            rearmed = False
+        except asyncio.CancelledError:
+            # Disposal mid-fire. Shielded so the record is not itself cancelled
+            # by the cancellation it reports.
+            logger.info("cache keep-alive %s: cancelled", row.id)
+            await asyncio.shield(self._record_keepalive_fire(row, "cancelled", "cancelled"))
+            raise
+        if rearmed:
             # Re-armed, or cleared by the re-arm's own refusal (a spent chain).
             return
         # Every stop reason ends in an explicit clear (review R1-5).
@@ -32679,13 +33848,14 @@ class Session:
         try:
             settings = self._keepalive_settings()
             if settings is None:
-                logger.debug("cache keep-alive %s: mode no longer covers this session", row.id)
+                logger.info("cache keep-alive %s: mode no longer covers this session", row.id)
+                await self._record_keepalive_fire(row, "not_sent", "not_covered")
                 return False
             # The next turn waits for its declared MCP tools before publishing
             # its array; hashing before they connect would compare a smaller
             # array than either side sends.
             await self._await_declared_mcp_ready()
-            digest = await self._keepalive_prefix_digest()
+            digest, _count = await self._keepalive_prefix_digest(int(row.prefix_message_count))
             daily = await asyncio.to_thread(self._keepalive_daily_count)
             decision = keepalive.fire_decision(
                 now_ms=int(time.time() * 1000),
@@ -32702,14 +33872,17 @@ class Session:
             )
             if not decision.ok:
                 logger.info("cache keep-alive %s: not sent (%s)", row.id, decision.reason)
+                await self._record_keepalive_fire(row, "not_sent", decision.reason)
                 return False
             started_ms = int(time.time() * 1000)
             usage = await self._cache_keepalive_ping()
-        except Exception:  # noqa: BLE001 - a 429/provider error retires the chain
+        except Exception as exc:  # noqa: BLE001 - a 429/provider error retires the chain
             logger.warning("cache keep-alive %s: ping failed; chain ended", row.id, exc_info=True)
+            await self._record_keepalive_fire(row, "failed", type(exc).__name__)
             return False
         if usage is None:
             logger.warning("cache keep-alive %s: no usage reported; chain ended", row.id)
+            await self._record_keepalive_fire(row, "failed", "no_usage")
             return False
         context = int(getattr(self._last_usage, "context_tokens", 0) or 0)
         read = int(usage.cache_read_tokens or 0)
@@ -32720,6 +33893,14 @@ class Session:
             read,
             int(usage.cache_write_tokens or 0),
             context,
+        )
+        await self._record_keepalive_fire(
+            row,
+            "sent",
+            "low_read" if read * 2 < context else "ping",
+            cache_read=read,
+            cache_write=int(usage.cache_write_tokens or 0),
+            context=context,
         )
         if read * 2 < context:
             # The prefix was not reused, so every further ping would write it
@@ -32743,6 +33924,37 @@ class Session:
             turn_epoch=epoch,
         )
         return True
+
+    async def _record_keepalive_fire(
+        self, row: WakeSchedule, outcome: str, reason: str, **extra: int
+    ) -> None:
+        """Journal one fire's outcome (``sent``/``not_sent``/``failed``/``cancelled``). Total.
+
+        The runtime log rotates within a day and the analytics ledger only sees
+        requests that went out, so a chain that never sent left no record:
+        three overnight fires on 2026-12-01 were findable only in a rotated
+        log. A transcript custom row (the store ``wake_schedules`` rows already
+        use) survives both, is never part of the context, and is not a ledger
+        call that would count against ``keepalive_daily_max``.
+        """
+        from local_operator.compaction import keepalive
+
+        payload: dict[str, Any] = {
+            "row_id": row.id,
+            "attempt": int(row.attempt),
+            "outcome": outcome,
+            "reason": reason,
+            "at_ms": int(time.time() * 1000),
+            **extra,
+        }
+        try:
+            # Bookkeeping: an overnight fire is not operator activity, so it
+            # must not re-rank the session or reset its cleanup age.
+            await self._transcript.append_custom(
+                keepalive.KEEPALIVE_FIRE_CUSTOM_TYPE, payload, preserve_mtime=True
+            )
+        except Exception:  # noqa: BLE001 - a record must never change the fire's outcome
+            logger.warning("cache keep-alive %s: could not record the outcome", row.id)
 
     def _keepalive_daily_count(self) -> int | None:
         """This session's keep-alive requests in the trailing 24 h, or ``None``.
@@ -33146,7 +34358,6 @@ class Session:
         """
         now_ms = int(time.time() * 1000)
         last_ms = self._last_provider_request_ms
-        frames = _history_captured_browser_views(llm_history)
         # RADIENT SAVER (contract §7): while Saver is reducing the request, both
         # sweeps act only on messages at or after the chain's frontier. Rows
         # before it are already frozen into epochs: blanking one saves nothing on
@@ -33165,41 +34376,169 @@ class Session:
         # unspliced (R-2).
         frontier = self._saver_frontier(llm_history)
         swept = llm_history[frontier:] if frontier else llm_history
+        # When Saver froze earlier epochs (``frontier > 0``), legacy browser
+        # screenshots may sit before the frontier while ``read`` frames sit
+        # after it; capture-provenance frames must be present in ``swept``
+        # itself so an annotated frame in the frozen prefix cannot flip an
+        # unannotated tail into legacy every-image mode.
+        if frontier:
+            frames = _history_has_browser_screenshots(llm_history) or _history_has_captured_frames(
+                swept
+            )
+        else:
+            frames = _history_captured_browser_views(llm_history)
+        default_idle_flush_ms = int(getattr(compaction_api, "IDLE_FLUSH_MS", 5_400_000))
+        model = getattr(self, "effective_model", None)
+        idle_resolver: Any = getattr(compaction_api, "idle_flush_ms_for_model", None)
+        resolved_idle: Any = (
+            idle_resolver(model) if callable(idle_resolver) else default_idle_flush_ms
+        )
+        idle_flush_ms = int(resolved_idle)
         flush = False
         stale: Any = None
         compute: Any = getattr(compaction_api, "stale_set", None)
         due: Any = getattr(compaction_api, "stale_flush_due", None)
         if callable(compute) and callable(due):
             stale = compute(swept, frames=frames)
-            flush = bool(
-                due(
+            default_max_frames = int(getattr(compaction_api, "STALE_FLUSH_MAX_FRAMES", 24))
+            default_max_text_bytes = int(
+                getattr(compaction_api, "STALE_FLUSH_MAX_TEXT_BYTES", 128_000)
+            )
+            default_max_request_images = int(
+                getattr(compaction_api, "STALE_FLUSH_MAX_REQUEST_IMAGES", 50)
+            )
+            context_window = getattr(model, "context_window", None)
+            wire_trigger = self._wire_trigger_bytes(compaction_api, settings) or 0
+            route_resolver: Any = getattr(compaction_api, "stale_flush_ceilings_for_route", None)
+            ceilings_resolver: Any = getattr(compaction_api, "stale_flush_ceilings_for_model", None)
+            due_extra: dict[str, Any] = {}
+            cache_ratio: float | None = None
+            if callable(route_resolver):
+                # Skip price lookup on text-only boundaries (zero stale images):
+                # cache-economics extension only raises image-frame ceilings.
+                stale_reads: Any = getattr(stale, "reads", ())
+                has_stale_images = bool(getattr(stale, "frames", ())) or any(
+                    isinstance(block, ImageContent)
+                    for idx in stale_reads
+                    if isinstance(idx, int) and 0 <= idx < len(swept)
+                    for block in swept[idx].content
+                )
+                if has_stale_images:
+                    ratio_lookup: Any = getattr(self, "_stale_flush_cache_ratio", None)
+                    if callable(ratio_lookup):
+                        ratio_awaitable: Any = ratio_lookup()
+                        cache_ratio = await ratio_awaitable
+                resolved_route: Any = route_resolver(
+                    model=model,
+                    context_window=context_window,
+                    cache_read_to_write_ratio=cache_ratio,
+                )
+                max_frames, max_text_bytes, max_request_images = resolved_route
+                if max_frames != default_max_frames and _accepts_kwarg(due, "max_frames"):
+                    due_extra["max_frames"] = max_frames
+                if max_text_bytes != default_max_text_bytes and _accepts_kwarg(
+                    due, "max_text_bytes"
+                ):
+                    due_extra["max_text_bytes"] = max_text_bytes
+                if max_request_images != default_max_request_images and _accepts_kwarg(
+                    due, "max_request_images"
+                ):
+                    due_extra["max_request_images"] = max_request_images
+            elif callable(ceilings_resolver):
+                resolved_ceilings: Any = ceilings_resolver(model)
+                max_frames, max_text_bytes = resolved_ceilings
+                if (max_frames, max_text_bytes) != (default_max_frames, default_max_text_bytes):
+                    if _accepts_kwarg(due, "max_frames"):
+                        due_extra["max_frames"] = max_frames
+                    if _accepts_kwarg(due, "max_text_bytes"):
+                        due_extra["max_text_bytes"] = max_text_bytes
+            reason_fn: Any = getattr(compaction_api, "stale_flush_reason", None)
+            use_reason = False
+            if callable(reason_fn):
+                try:
+                    from local_operator.compaction.pruning import (
+                        stale_flush_due as _default_stale_flush_due,
+                    )
+
+                    # Prefer a single ``stale_flush_reason`` pass on the
+                    # unpatched default hook to avoid running
+                    # ``_stale_flush_diagnosis`` and ``estimate_wire_bytes``
+                    # twice (and emitting duplicate DEBUG logs), while still
+                    # honoring monkeypatched ``stale_flush_due`` hooks.
+                    use_reason = due is _default_stale_flush_due
+                except Exception:  # noqa: BLE001 - optional pruning hook
+                    use_reason = False
+            if use_reason:
+                reason_extra = {
+                    key: value for key, value in due_extra.items() if _accepts_kwarg(reason_fn, key)
+                }
+                reason: Any = reason_fn(
                     swept,
                     context_window=self.effective_model.context_window,
-                    wire_bytes_trigger=self._wire_trigger_bytes(compaction_api, settings) or 0,
+                    wire_bytes_trigger=wire_trigger,
                     stale=stale,
+                    **reason_extra,
                 )
-            )
+                flush = reason is not None
+            else:
+                reason = None
+                flush = bool(
+                    due(
+                        swept,
+                        context_window=self.effective_model.context_window,
+                        wire_bytes_trigger=wire_trigger,
+                        stale=stale,
+                        **due_extra,
+                    )
+                )
+            if flush and logger.isEnabledFor(logging.DEBUG):
+                logger.debug(
+                    "stale batch flush due: reason=%s cache_ratio=%s ceilings=%s",
+                    reason,
+                    f"{cache_ratio:.4f}" if cache_ratio is not None else "unknown",
+                    due_extra or "default",
+                )
         if only_if_due and not flush:
             return False
         pruned_before = _pruned_ids(llm_history)
-        # ``flush`` and ``victims`` are passed only when set, so a duck-typed
-        # hook that predates the parameters (the suite has several) keeps its
-        # old signature.
-        extra: dict[str, Any] = {"flush": True} if flush else {}
+        # ``flush``, ``idle_flush_ms`` and ``victims`` are passed only when they
+        # differ from the default AND the concrete callable accepts them, so
+        # duck-typed or monkeypatched legacy hooks keep their old signature.
         try:
-            compaction_api.prune_tool_outputs(swept, now_ms, last_ms, **extra)
+            prune_outputs = compaction_api.prune_tool_outputs
         except (ImportError, AttributeError):
-            pass  # optional pruning hook absent; degrade to no pruning
-        if frames:
-            frame_extra = dict(extra)
-            if stale is not None:
-                frame_extra["victims"] = stale.frames
+            prune_outputs = None
+        if prune_outputs is not None:
+            prune_extra: dict[str, Any] = {}
+            if flush and _accepts_kwarg(prune_outputs, "flush"):
+                prune_extra["flush"] = True
+            if idle_flush_ms != default_idle_flush_ms and _accepts_kwarg(
+                prune_outputs, "idle_flush_ms"
+            ):
+                prune_extra["idle_flush_ms"] = idle_flush_ms
             try:
-                compaction_api.prune_stale_frames_in_place(
-                    swept, now_ms=now_ms, last_activity_ms=last_ms, **frame_extra
-                )
+                prune_outputs(swept, now_ms, last_ms, **prune_extra)
             except (ImportError, AttributeError):
-                pass  # optional frame sweep absent; degrade to no sweep
+                pass  # optional pruning hook absent; degrade to no pruning
+        if frames:
+            try:
+                prune_frames = compaction_api.prune_stale_frames_in_place
+            except (ImportError, AttributeError):
+                prune_frames = None
+            if prune_frames is not None:
+                frame_extra: dict[str, Any] = {}
+                if flush and _accepts_kwarg(prune_frames, "flush"):
+                    frame_extra["flush"] = True
+                if idle_flush_ms != default_idle_flush_ms and _accepts_kwarg(
+                    prune_frames, "idle_flush_ms"
+                ):
+                    frame_extra["idle_flush_ms"] = idle_flush_ms
+                if stale is not None and _accepts_kwarg(prune_frames, "victims"):
+                    frame_extra["victims"] = stale.frames
+                try:
+                    prune_frames(swept, now_ms=now_ms, last_activity_ms=last_ms, **frame_extra)
+                except (ImportError, AttributeError):
+                    pass  # optional frame sweep absent; degrade to no sweep
         await self._journal_prunes(llm_history, pruned_before)
         return flush
 
@@ -33264,7 +34603,14 @@ class Session:
         settings = self._compaction_settings or compaction_api.CompactionSettings()
         if not getattr(settings, "enabled", True):
             return
-        idle_flush_ms = int(getattr(compaction_api, "IDLE_FLUSH_MS", 5_400_000))
+        default_idle_flush_ms = int(getattr(compaction_api, "IDLE_FLUSH_MS", 5_400_000))
+        idle_resolver: Any = getattr(compaction_api, "idle_flush_ms_for_model", None)
+        resolved_idle: Any = (
+            idle_resolver(getattr(self, "effective_model", None))
+            if callable(idle_resolver)
+            else default_idle_flush_ms
+        )
+        idle_flush_ms = int(resolved_idle)
         if int(time.time() * 1000) - last_ms < idle_flush_ms:
             return
         # The same cold-cache proof licenses shrinking the tools array: this
@@ -35888,18 +37234,18 @@ class Session:
         whole conversation at full/cache-write price instead of a cache READ.
         Sending the SAME tool schema the turn sends is what keeps the aside
         warm against the turn's cached prefix. ``tool_choice="none"`` states
-        the "reads the turn, calls nothing" intent, and the OpenAI-compatible
-        and Gemini builders put it on the wire literally (Gemini is taught to
-        honour it, since it otherwise ignores ``tool_choice`` and non-empty
-        tools would newly ALLOW a call).
+        the "reads the turn, calls nothing" intent, and non-Gemini
+        OpenAI-compatible builders put it on the wire literally.
 
-        On Anthropic the wire says ``auto``, NOT ``none``. The prompt-caching
-        docs list ``tool_choice`` as invalidating the MESSAGES level of that
-        provider's cache hierarchy (tools -> system -> messages), which made a
-        differing value the prime suspect for the fleet's head-only cache
-        events; measured live, ``none`` reads the turn's full prefix just as
-        well (``scripts/measure_aside_tool_choice_cache.py``), so the mapping
-        is hygiene against that documented rule rather than a measured saving.
+        On Anthropic and Gemini wires (native ``GoogleClient`` and Gemini
+        models routed over ``OpenAICompatClient`` such as OpenRouter/Radient),
+        the wire says ``auto``/``AUTO``, NOT ``none``/``NONE``. Anthropic's
+        prompt-caching docs list ``tool_choice`` as invalidating the MESSAGES
+        level of its cache hierarchy (tools -> system -> messages), and on
+        Gemini 4 sending ``toolConfig.functionCallingConfig.mode="NONE"`` strips
+        Position #2 (``tools``) from prompt tokenization and invalidates 100%
+        of ``systemInstruction`` + ``contents`` (measured live on Vertex
+        ``gemini-4-neon``: 21/21 = 0% cache read on first warm-prefix forks).
         The contract is enforced HERE: the loop below consumes text and
         usage only, never a ``StreamToolCallDelta``, so a ``tool_use`` block
         in the answer is inert — nothing runs, nothing joins the history. The
@@ -36022,8 +37368,11 @@ class Session:
             )
             for call in rejected
         )
+        # ``isolated=True``: dropping ``tools=[]`` leaves the main turn's cache
+        # prefix, so this fallback borrows the session credential read-only and
+        # must never displace the main turn's account affinity receipt.
         retry = request.model_copy(
-            update={"tools": [], "messages": [*request.messages, *correction]}
+            update={"tools": [], "messages": [*request.messages, *correction], "isolated": True}
         )
         async for event in self._stream_fn(retry, None):
             if isinstance(event, StreamTextDelta):
@@ -36044,56 +37393,32 @@ class Session:
 
         raise AsideUnanswered()
 
-    async def complete_clearance(self, turns: Sequence[AgentMessage]) -> str:
-        """One off-the-record request that reads the live conversation and writes nothing.
+    async def _complete_warm_fork(
+        self,
+        turns: Sequence[AgentMessage],
+        *,
+        purpose: str,
+        tool_call_refusal: str,
+        signal: AbortSignal | None = None,
+    ) -> str:
+        """One off-the-record read-only fork on the live turn's warm cache prefix.
 
-        The former ask gate's fork (design docs/design/ask-gate.md §2.1), no
-        longer used for queued ask admission. Like :meth:`complete_aside`, it
-        READS the live
-        system blocks (including the frozen-vs-desired epoch check and the
-        system-state delta message), the wire-legal snapshot of the live
-        history (:meth:`_wire_legal_snapshot` pairs pending ``tool_use``s with
-        placeholders, so the call is legal mid-batch), the caller's appended
-        gate message, and ``bound_replay_payloads`` over the result — and
-        WRITES nothing: no transcript entry, no ``_context.messages`` append,
-        no event fan-out, on every path including failure.
+        Reads the live system blocks (including the frozen-vs-desired epoch
+        check and the system-state delta message), the wire-legal snapshot of
+        the live history, and the caller's appended message — and writes
+        NOTHING to transcript, ``_context.messages``, or event streams on every
+        path including failure.
 
-        The request shape is the aside's, with the deltas the design tables:
-
-        * ``purpose="clearance"`` — a new string, honest in the request ledger
-          and the counter the later "material reduction" measurement reads
-          (``purpose`` is open-valued; consumers compare ``"turn"``/
-          ``"compaction"`` only);
-        * ``tools=self._side_channel_tools()`` — the tools block is the FRONT of
-          the provider cache prefix, so ``[]`` would force a full re-process;
-        * ``tool_choice="none"`` — same value the aside sends; the wire mapping
-          (Anthropic sends the turn's own choice) is inherited unchanged, and
-          this method consumes text only, so a tool call in the answer is
-          inert;
-        * ``replayable=True`` — nothing is shown until the whole answer is
-          parsed, so a stalled read may be discarded and retried whole;
-        * ``isolated`` left absent (``False``) — LOAD-BEARING: ``isolated=True``
-          strips the session's cache key and puts the call on a cold namespace
-          (the advisor's docstring measures 92.9% cache-read against ~25.6%
-          cost when isolated). The gate must stay on the turn's warm prefix —
-          it rides the session's own ``_stream_fn``, which is what keeps the
-          cache lineage key.
-
-        Mechanics inherited from :meth:`complete_aside`, including the one
-        bounded retry when the answer is a bare tool call (the rejected call is
-        handed back, paired, with ``tools=[]`` for this request only). If the
-        retry still yields no text, this raises :class:`AsideUnanswered`.
-
-        Deliberately NO ``on_delta``/``on_usage`` in v1: no surface watches the
-        gate run, and cost accounting is the request ledger's, as for every
-        other request.
+        Preserves the provider cache prefix by sending
+        ``tools=self._side_channel_tools()`` with ``tool_choice="none"``,
+        ``isolated=False``, and ``replayable=True``. Retries once with
+        ``tools=[]``, ``isolated=True``, and ``tool_call_refusal`` if the model
+        replies with a bare tool call and no text.
         """
-        from local_operator.session import clearance
-
         blocks, messages = await self._read_only_prompt(turns)
         request = ChatRequest(
             model=self._model,
-            purpose="clearance",
+            purpose=purpose,
             system_blocks=list(blocks),
             # Same head row as the turn on a thinking wire, or the replayed
             # signed blocks lose their prefix (``_settle_inline_ui_head_latch``);
@@ -36108,38 +37433,27 @@ class Session:
             tools=self._side_channel_tools(),
             tool_choice="none",
             # Same prefix as the turn, so the same size — the session stamps its
-            # own hint because the shared stream fn holds none. On Anthropic a
-            # clearance is an auxiliary errand at 5m regardless, and still reads
-            # the turn's 1h prefix in full (``anthropic_cache_ttl``).
+            # own hint because the shared stream fn holds none. On Anthropic an
+            # auxiliary errand at 5m still reads the turn's 1h prefix in full.
             context_tokens_hint=self._context_tokens_hint,
             # Nothing here reaches a screen until the whole answer is parsed, so
-            # a stalled read may be discarded and retried whole (the advisor's
-            # argument, verbatim).
+            # a stalled read may be discarded and retried whole.
             replayable=True,
         )
         parts: list[str] = []
         called_tool = False
-        # Per-index accumulation of the call the wire carried, keyed by the
-        # delta's own ``index``: an answer that is nothing BUT a call is handed
-        # back to the model on the retry below.
         calls: dict[int, dict[str, Any]] = {}
-        async for event in self._stream_fn(request, None):
+        async for event in self._stream_fn(request, signal):
             if isinstance(event, StreamTextDelta):
                 parts.append(event.delta)
             elif isinstance(event, StreamToolCallDelta):
-                # Inert by design (see the docstring): recorded only so an
-                # answer that was NOTHING BUT a call can be corrected below.
                 called_tool = True
                 _collect_tool_call_delta(calls, event)
         if parts or not called_tool:
             return "".join(parts)
-        # Tool call and no text: the model tried to act instead of answering.
-        # Hand the rejected call back — the assistant turn verbatim, paired with
-        # one error result per call id — and retry once with no tools at all.
-        # The refusal sentence is the clearance-specific one (the gate's
-        # question, not a user question) while the PAIRING mechanics are the
-        # aside's, unchanged.
-        logger.debug("ask gate: clearance answered with a bare tool call; retrying without tools")
+        if signal is not None and signal.aborted:
+            return ""
+        logger.debug("%s warm fork answered with a bare tool call; retrying without tools", purpose)
         rejected = _assemble_aside_tool_calls(calls)
         correction: list[AgentMessage] = [
             Message(role="assistant", content=[], tool_calls=rejected)
@@ -36147,25 +37461,60 @@ class Session:
         correction.extend(
             Message(
                 role="tool",
-                content=[TextContent(text=clearance.CLEARANCE_TOOL_CALL_REFUSAL)],
+                content=[TextContent(text=tool_call_refusal)],
                 tool_call_id=call.id,
                 tool_name=call.name,
             )
             for call in rejected
         )
+        # ``isolated=True``: dropping ``tools=[]`` leaves the main turn's cache
+        # prefix, so this fallback borrows the session credential read-only and
+        # must never displace the main turn's account affinity receipt.
         retry = request.model_copy(
-            update={"tools": [], "messages": [*request.messages, *correction]}
+            update={"tools": [], "messages": [*request.messages, *correction], "isolated": True}
         )
-        async for event in self._stream_fn(retry, None):
+        async for event in self._stream_fn(retry, signal):
             if isinstance(event, StreamTextDelta):
                 parts.append(event.delta)
         if parts:
             return "".join(parts)
-        # A second bare call, or an empty answer AFTER being corrected: the
-        # model will not answer this in text. Use the same failure as the aside.
         from local_operator.session.errors import AsideUnanswered
 
         raise AsideUnanswered()
+
+    async def complete_clearance(self, turns: Sequence[AgentMessage]) -> str:
+        """One off-the-record request that reads the live conversation and writes nothing.
+
+        Delegates to :meth:`_complete_warm_fork` with ``purpose="clearance"``
+        and the clearance bare-tool-call refusal.
+        """
+        from local_operator.session import clearance
+
+        return await self._complete_warm_fork(
+            turns,
+            purpose="clearance",
+            tool_call_refusal=clearance.CLEARANCE_TOOL_CALL_REFUSAL,
+        )
+
+    async def complete_project_sync(
+        self,
+        turns: Sequence[AgentMessage],
+        *,
+        signal: AbortSignal | None = None,
+    ) -> str:
+        """One off-the-record warm-prefix project-sync check that writes nothing.
+
+        Delegates to :meth:`_complete_warm_fork` with ``purpose="project_sync"``
+        and the project-sync bare-tool-call refusal.
+        """
+        from local_operator.session import project_sync
+
+        return await self._complete_warm_fork(
+            turns,
+            purpose="project_sync",
+            tool_call_refusal=project_sync.PROJECT_SYNC_TOOL_CALL_REFUSAL,
+            signal=signal,
+        )
 
     async def advise_compaction(self, turns: Sequence[AgentMessage]) -> str:
         """One off-loop request asking the model WHEN to compact (BETA).
@@ -37442,8 +38791,14 @@ class Session:
             logger.warning("aida: reconcile failed; leaving the list as given", exc_info=True)
             return schedules
 
-    async def _aida_reconcile_now(self) -> None:
-        """Reconcile the LIVE list and persist only when something moved."""
+    async def _aida_reconcile_now(self) -> bool:
+        """Reconcile the LIVE list and persist only when something moved.
+
+        Returns ``True`` when the reconcile completed cleanly (whether or not
+        schedules changed) and ``False`` when persisting failed so callers
+        (such as ``ServingSessionHandle.tick_aida_triggers``) leave the pending
+        trigger file unlatched for retry on the next heartbeat.
+        """
         outcome = "unchanged"
         try:
             current = list(self._wake.schedules)
@@ -37471,7 +38826,7 @@ class Session:
         # which is what keeps :meth:`_sync_aida_display_name` (which a rename
         # rings) from ringing the watcher straight back.
         if not getattr(self, "_aida_duty", False):
-            return
+            return outcome != "failed"
         try:
             from local_operator.aida import naming as aida_naming
             from local_operator.paths import config_dir
@@ -37481,6 +38836,7 @@ class Session:
                 self.set_conversation_name(wanted, user_set=True)
         except Exception:  # noqa: BLE001 — an instrument never fails a turn
             logger.warning("aida: could not apply the configured name", exc_info=True)
+        return outcome != "failed"
 
     async def _aida_settle_triggers_after_persist(self) -> None:
         """Receipt + compare-and-delete for a consumed trigger record.
@@ -38610,19 +39966,24 @@ class Session:
         if self._monitors.next_monitor_due_at() is not None:
             self._spawn_background(asyncio.to_thread(self._ensure_wake_supervisor))
 
-    def _rebuild_monitor_index_entry(self) -> None:
+    def _rebuild_monitor_index_entry(self, *, prune: bool = True) -> None:
         """Open-time rewrite of the index from the scheduler's adopted rows.
 
         Clears ``stopped_at``: a stopped session's monitors are dormant only
         until someone opens it again, and opening is exactly this. Runs on
         EVERY open, which is the self-healing property for the derived file a
         cold reader (cleanup guard, picker, ``lop monitor status``) sees.
+
+        ``prune=False`` lets :meth:`__init__` keep the per-session index write
+        synchronous while deferring the store-wide orphan/ghost scan
+        (:meth:`_prune_monitor_store`) to :meth:`async_init`'s background thread.
         """
         # ``parked_at`` is cleared for the same reason as on the wake entry.
         self._write_monitor_index_entry(
             list(self._monitors.monitors), clear=("stopped_at", "parked_at")
         )
-        self._prune_monitor_store()
+        if prune:
+            self._prune_monitor_store()
 
     def _prune_monitor_store(self) -> None:
         """Reclaim what a cancel and a dead session leave behind (§D5).
@@ -39725,6 +41086,10 @@ class Session:
             # FIRST, ahead of the refetch below: a keep-alive delivers nothing
             # into the session, so the context did not move.
             await self._deliver_cache_keepalive(due)
+            return
+        from local_operator.guard.session_scope import is_session_sealed
+
+        if is_session_sealed(self._config_dir, self._session_id):
             return
         # A delivery into the session is one of the design's refetch moments
         # (§D.5): the context moved, and the operator may look next.
@@ -42380,12 +43745,19 @@ class Session:
                 if _parked:
                     held: list[AgentMessage] = list(_parked)
                     await self._hold_deliveries_at_admission(held)
+            self._bridge_ask_maintenance_rerun = False
+            maintenance_task = getattr(self, "_bridge_ask_maintenance_task", None)
+            if maintenance_task is not None and not maintenance_task.done():
+                maintenance_task.cancel()
             for task in list(self._background_tasks):
                 if not task.done():
                     task.cancel()
             if self._background_tasks:
                 await asyncio.gather(*self._background_tasks, return_exceptions=True)
             self._background_tasks.clear()
+            if maintenance_task is not None and not maintenance_task.done():
+                await asyncio.gather(maintenance_task, return_exceptions=True)
+            self._bridge_ask_maintenance_task = None
             if self._tg_stack is not None:
                 with contextlib.suppress(Exception):
                     await self._tg_stack.aclose()

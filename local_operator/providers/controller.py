@@ -83,6 +83,8 @@ from local_operator.providers.usage_cache import (
     USAGE_UNAVAILABLE_RETRY_MS,
     UsageCacheStore,
     account_backoff_ms,
+    account_preflight_key,
+    credential_ref_for_row,
     default_cache_path,
     fingerprint_accounts,
     fingerprint_secret,
@@ -1379,11 +1381,12 @@ class ProviderController:
         for a legacy row with none it is the EMAIL -- which is why the phone
         only ever receives an HMAC alias of this value
         (:func:`local_operator.mobile.daemon._phone_reset_alias`, Q7).
+
+        The spelling lives in :func:`usage_cache.credential_ref_for_row` so the
+        routing preflight (which cannot import this module) stamps its cache
+        rows with the identical ref.
         """
-        identity_key = getattr(row, "identity_key", None)
-        if isinstance(identity_key, str) and identity_key.strip():
-            return identity_key.strip()
-        return f"cred:{int(getattr(row, 'id', 0) or 0)}"
+        return credential_ref_for_row(row)
 
     @staticmethod
     def _row_account_id(row: Any) -> str | None:
@@ -2078,9 +2081,120 @@ class ProviderController:
                 cached = cache.get(key, include_expired=True)
             except Exception:  # noqa: BLE001 — a bad read is an empty open
                 cached = None
-            if cached:
-                reports.extend(cached)
+            reports.extend(self._with_preflight_readings(target, cached or [], cache))
         return reports
+
+    def _with_preflight_readings(
+        self, provider: str, reports: list[UsageReport], cache: UsageCacheStore | None
+    ) -> list[UsageReport]:
+        """``reports`` with each account's NEWER routing-preflight reading swapped in.
+
+        The routing preflight probes one account at a time into its own ``:pf:``
+        row (``ModelConfigurator._cached_account_usage``), on every message
+        boundary while usage-aware fallback is on. That is often the freshest
+        reading of an account on the machine, yet the panel read only its own
+        provider-set row: an account whose panel probe kept missing (a 429 under
+        the fan-out) showed "Last known 1h ago" beside a minutes-old reading in
+        the next row of the same file.
+
+        Invariants:
+
+        * Only an account the store still names (``_expected_oauth_identities``)
+          is consulted, by the SAME label the preflight keys its row on, so a row
+          for a logged-out account never invents a card.
+        * A label two stored logins share is skipped: its row cannot say which
+          login it measured.
+        * A reading that names a DIFFERENT account is ignored, never moved.
+        * The swap happens only when the preflight reading is strictly newer, and
+          it moves only the reading's DATA (limits, notes, reset credits,
+          ``fetched_at``). The card keeps its ``identity``/``credential_ref`` so
+          the panel attaches it to that card (and its reset chip still spends on
+          that row), and keeps its failure streak, backoff schedule and
+          unavailable ceiling: those pace the PANEL's own probe, and a preflight
+          200 resetting them every message boundary made a failing probe retry on
+          every warm instead of following its backoff ladder.
+        * A card carrying a dead-grant verdict (``credential_invalid``) is never
+          filled. The verdict has no timestamp of its own -- ``_mark_account_invalid``
+          keeps the last success's ``fetched_at`` -- so a newer-looking preflight
+          200 may predate the grant's death (a writer that sets the verdict
+          without this merge, e.g. an older ``lop`` on the same cache file), and
+          swapping it in would erase the only line telling the user to re-login.
+          The panel's own next 200 clears the verdict (``_mark_account_success``).
+        * A card the set row lacks gets its ``credential_ref`` from the stored
+          row (:func:`credential_ref_for_row`), not only from the reading: a row
+          the preflight wrote before readings were tagged carries none, and a
+          card without a ref offers no reset chip.
+
+        Read-only and exception-safe: any failure leaves ``reports`` as they were.
+        """
+        if cache is None:
+            return reports
+        expected = self._expected_oauth_identities(provider)
+        if not expected:
+            return reports
+        storage = self._storage_id(provider)
+        rows_by_label: dict[str, list[Any]] = {}
+        try:
+            for row in self.auth_store.list_credentials(storage):
+                if getattr(row, "credential_type", None) != "oauth":
+                    continue
+                label = self._stored_row_label(row)
+                if label:
+                    rows_by_label.setdefault(label, []).append(row)
+        except Exception:  # noqa: BLE001 — refs are labels; the fill still runs
+            rows_by_label = {}
+        merged = list(reports)
+        position = {report.identity: i for i, report in enumerate(merged) if report.identity}
+        for identity in dict.fromkeys(expected):
+            if expected.count(identity) > 1:
+                continue
+            stored = rows_by_label.get(identity, [])
+            row = stored[0] if len(stored) == 1 else None
+            # A row with no email or account id is labelled by its identity_key
+            # here, but the preflight's accesses carry no such fallback and key
+            # it ``cred:<id>``; reading only this label left its card stale.
+            labels = [identity]
+            if row is not None and getattr(row, "id", 0):
+                labels.append(f"cred:{row.id}")
+            reading = None
+            for label in dict.fromkeys(labels):
+                try:
+                    rows = cache.get(account_preflight_key(storage, label), include_expired=True)
+                except Exception:  # noqa: BLE001 — a bad read keeps the set row's answer
+                    rows = None
+                if rows and not (rows[0].identity and rows[0].identity != label):
+                    reading = rows[0]
+                    break
+            if reading is None:
+                continue
+            at = position.get(identity)
+            card = merged[at] if at is not None else None
+            if card is not None and (
+                card.credential_invalid or reading.fetched_at <= card.fetched_at
+            ):
+                continue
+            ref = (
+                (card.credential_ref if card is not None else None)
+                or (credential_ref_for_row(row) if row is not None else None)
+                or reading.credential_ref
+            )
+            if card is None:
+                filled = dataclasses.replace(reading, identity=identity, credential_ref=ref)
+            else:
+                filled = dataclasses.replace(
+                    card,
+                    fetched_at=reading.fetched_at,
+                    limits=list(reading.limits),
+                    notes=reading.notes,
+                    resets_available=reading.resets_available,
+                    credential_ref=ref,
+                )
+            if at is None:
+                position[identity] = len(merged)
+                merged.append(filled)
+            else:
+                merged[at] = filled
+        return merged
 
     def invalidate_cached_usage(self, storage_id: str) -> None:
         """Best-effort drop of ``storage_id``'s cached usage row after a login.
@@ -2762,7 +2876,7 @@ class ProviderController:
             if not force_refresh:
                 fresh = cache.get(key)
                 if fresh is not None:
-                    return fresh
+                    return self._with_preflight_readings(provider, fresh, cache)
         return await self._refresh_provider_usage(client, provider, key, cache, force_refresh)
 
     async def _refresh_provider_usage(
@@ -2803,6 +2917,12 @@ class ProviderController:
         accepted_empty = False
         if cache is not None and key:
             stale = cache.get(key, include_expired=True)
+            if stale is not None:
+                # Last-good is each account's NEWEST reading, so a probe that
+                # misses now falls back to the preflight's fresher one rather
+                # than to this row's older numbers (and the merged payload
+                # written below carries it forward under the card's identity).
+                stale = self._with_preflight_readings(provider, stale, cache)
             # The lease only has something to protect when a stale value exists:
             # the loser serves it while the winner refreshes. With nothing on
             # hand every session must fetch anyway (the pre-cache behaviour).

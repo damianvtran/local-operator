@@ -263,20 +263,43 @@ class FakeJobs:
 
 
 class FakeChild:
-    """A child session as comms sees it: aside queue, steering, event stream."""
+    """A child session as comms sees it: aside queue, steering, event stream.
+
+    Carries the composer family's members too (``queued_steering``,
+    ``recall_steering``, ``is_streaming``, ``model``, ``set_model``), so the
+    double still satisfies the ``ChildSession`` protocol ``attach`` is typed
+    against; ``test_operator_input.ComposerChild`` gives them behaviour.
+    """
 
     def __init__(self) -> None:
         self.asides: list[Callable[[], AsideResult]] = []
         self.steers: list[str] = []
         self.steer_messages: list[Message] = []
         self.handlers: list[Callable[[AgentEvent], Any]] = []
+        self.streaming = False
+        self.model = ModelSpec(provider="test", model_id="fake-child", context_window=100_000)
 
     def queue_aside(self, thunk: Callable[[], AsideResult]) -> None:
         self.asides.append(thunk)
 
-    def steer_message(self, message: Message) -> None:
+    def steer_message(self, message: Message, delivery: Any = None) -> None:
         self.steers.append(message.text)
         self.steer_messages.append(message)
+
+    def queued_steering(self) -> list[Any]:
+        return []
+
+    def recall_steering(self, message: Any) -> bool:
+        return False
+
+    @property
+    def is_streaming(self) -> bool:
+        return self.streaming
+
+    def set_model(
+        self, model: ModelSpec, *, explicit: bool = False, effort_choice: Any = None
+    ) -> None:
+        self.model = model
 
     def subscribe(self, handler: Callable[[AgentEvent], Any]) -> Callable[[], None]:
         self.handlers.append(handler)

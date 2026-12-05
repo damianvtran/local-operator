@@ -375,6 +375,7 @@ projects; thank you to their authors and contributors:
 [agent-config](https://github.com/event4u-app/agent-config) (event4u-app) ·
 [platform-design-skills](https://github.com/ehmo/platform-design-skills) (ehmo) ·
 [microsoft/skills](https://github.com/microsoft/skills) (Microsoft) ·
+[Vercel design.md](https://vercel.com/design.md) & [Web Interface Guidelines](https://vercel.com/design/guidelines) (Vercel; not reviewed or endorsed by them) ·
 [mattpocock/skills](https://github.com/mattpocock/skills) (Matt Pocock) ·
 [awesome-agent-skills](https://github.com/VoltAgent/awesome-agent-skills) (VoltAgent).
 What each one informed, and a note on reuse and credit:

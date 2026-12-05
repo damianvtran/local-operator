@@ -2205,7 +2205,10 @@ def test_workspace_rest_refuses_mid_probe_owner_and_unreadable_authority(tmp_pat
     def state_many(store, ids):
         nonlocal calls
         calls += 1
-        if calls == 3:
+        # Call #1 is catalogue_page's single attention read (reused by
+        # DesktopSessions.list); call #2 is workspace_rest's read between the
+        # two cold fences.
+        if calls == 2:
             # A runtime that arrived and finished between the two cold fences
             # invalidates this read, even with the same row and attention token.
             acquire_session_lease(directory).release()
@@ -2214,7 +2217,7 @@ def test_workspace_rest_refuses_mid_probe_owner_and_unreadable_authority(tmp_pat
     with monkeypatch.context() as patch:
         patch.setattr(AttentionStore, "state_many", state_many)
         assert "workspace_rest" not in _workspace_row(tmp_path, sid, feed)
-        assert calls == 3
+        assert calls == 2
 
     real_stat = workspace_rest._stat
 

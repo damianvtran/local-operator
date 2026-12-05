@@ -1,0 +1,175 @@
+"""Priority-isolated thread pools for the HTTP server.
+
+WHY THIS EXISTS. Previously every foreground route (sidebar listing, companion
+catalogues, settings/config writes, receipt commits) shared Python's single
+default ``ThreadPoolExecutor`` with background pollers (``DesktopFeed`` ticks,
+attention polling, boot warmups, index/library background work). When a
+background worker stalled on a busy SQLite write or a cold filesystem walk,
+interactive operator requests queued behind it.
+
+THREE BOUNDED LANES, lifespan-owned on ``app.state.executors`` and shut down in
+``app.py`` teardown so worker threads never outlive ``TestClient`` or a server
+shutdown:
+
+* ``interactive`` (``lop-io-fast``): foreground HTTP handlers only.
+* ``background`` (``lop-io-bg``): periodic pollers and deferred boot warmups.
+* ``snapshot`` (``lop-io-snap``): heavy transcript/history snapshot reads.
+
+Standalone unit tests that construct routers or helper objects without running
+the full ``lifespan`` pass ``None`` (or an app without ``state.executors``) and
+fall back cleanly to :func:`asyncio.to_thread`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextvars
+import functools
+import os
+import threading
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, ParamSpec, TypeVar
+
+_P = ParamSpec("_P")
+_T = TypeVar("_T")
+
+
+def _default_interactive_workers() -> int:
+    return min(16, max(8, os.cpu_count() or 4))
+
+
+class ServerExecutors:
+    """Lifespan-owned priority-isolated thread pools for ``local_operator.server``."""
+
+    def __init__(
+        self,
+        *,
+        interactive_workers: int | None = None,
+        background_workers: int = 4,
+        snapshot_workers: int = 2,
+    ) -> None:
+        interactive_count = (
+            _default_interactive_workers()
+            if interactive_workers is None
+            else max(1, int(interactive_workers))
+        )
+        background_count = max(1, int(background_workers))
+        snapshot_count = max(1, int(snapshot_workers))
+
+        self.interactive = ThreadPoolExecutor(
+            max_workers=interactive_count,
+            thread_name_prefix="lop-io-fast",
+        )
+        self.background = ThreadPoolExecutor(
+            max_workers=background_count,
+            thread_name_prefix="lop-io-bg",
+        )
+        self.snapshot = ThreadPoolExecutor(
+            max_workers=snapshot_count,
+            thread_name_prefix="lop-io-snap",
+        )
+        self._lock = threading.Lock()
+        self._closed = False
+
+    @property
+    def closed(self) -> bool:
+        """Whether :meth:`shutdown` has been invoked on this executor set."""
+        return self._closed
+
+    def shutdown(self, wait: bool = True, cancel_futures: bool = True) -> None:
+        """Shut down all three pools cleanly. Safe to call repeatedly."""
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+        first_error: BaseException | None = None
+        for pool in (self.interactive, self.background, self.snapshot):
+            try:
+                pool.shutdown(wait=wait, cancel_futures=cancel_futures)
+            except BaseException as exc:  # pragma: no cover - defensive teardown
+                if first_error is None:
+                    first_error = exc
+        if first_error is not None:
+            raise first_error
+
+
+def get_executors(target: Any) -> ServerExecutors | None:
+    """Extract a :class:`ServerExecutors` from an executor, app, state, or request.
+
+    Accepts a ``ServerExecutors`` directly, a FastAPI/Starlette ``app``, a
+    ``State``/holder with ``.executors``, or a Starlette ``Request`` (via
+    ``request.app.state.executors``). Returns ``None`` when absent so standalone
+    unit tests degrade gracefully to :func:`asyncio.to_thread`.
+    """
+    if target is None:
+        return None
+    if isinstance(target, ServerExecutors):
+        return target
+    direct = getattr(target, "executors", None)
+    if isinstance(direct, ServerExecutors):
+        return direct
+    state = getattr(target, "state", None)
+    if state is not None:
+        from_state = getattr(state, "executors", None)
+        if isinstance(from_state, ServerExecutors):
+            return from_state
+    app_obj = getattr(target, "app", None)
+    if app_obj is not None:
+        app_state = getattr(app_obj, "state", None)
+        if app_state is not None:
+            from_app = getattr(app_state, "executors", None)
+            if isinstance(from_app, ServerExecutors):
+                return from_app
+    return None
+
+
+async def _run_on_pool(
+    pool: ThreadPoolExecutor | None,
+    fn: Callable[_P, _T],
+    *args: _P.args,
+    **kwargs: _P.kwargs,
+) -> _T:
+    """Execute ``fn`` on ``pool`` with ``contextvars`` propagation like ``to_thread``."""
+    if pool is None:
+        return await asyncio.to_thread(fn, *args, **kwargs)
+    loop = asyncio.get_running_loop()
+    ctx = contextvars.copy_context()
+    call = functools.partial(ctx.run, fn, *args, **kwargs)
+    return await loop.run_in_executor(pool, call)
+
+
+async def run_interactive(
+    target: Any,
+    fn: Callable[_P, _T],
+    *args: _P.args,
+    **kwargs: _P.kwargs,
+) -> _T:
+    """Run foreground blocking I/O on the ``interactive`` pool (fallback: ``to_thread``)."""
+    executors = get_executors(target)
+    pool = executors.interactive if executors is not None else None
+    return await _run_on_pool(pool, fn, *args, **kwargs)
+
+
+async def run_background(
+    target: Any,
+    fn: Callable[_P, _T],
+    *args: _P.args,
+    **kwargs: _P.kwargs,
+) -> _T:
+    """Run background blocking I/O on the ``background`` pool (fallback: ``to_thread``)."""
+    executors = get_executors(target)
+    pool = executors.background if executors is not None else None
+    return await _run_on_pool(pool, fn, *args, **kwargs)
+
+
+async def run_snapshot(
+    target: Any,
+    fn: Callable[_P, _T],
+    *args: _P.args,
+    **kwargs: _P.kwargs,
+) -> _T:
+    """Run heavy snapshot reads on the ``snapshot`` pool (fallback: ``to_thread``)."""
+    executors = get_executors(target)
+    pool = executors.snapshot if executors is not None else None
+    return await _run_on_pool(pool, fn, *args, **kwargs)

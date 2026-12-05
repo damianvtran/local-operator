@@ -1,0 +1,1871 @@
+"""Tests proving fail-closed soundness and multi-branch warmth of `scripts/test_cache.py`."""
+
+from __future__ import annotations
+
+import gzip
+import json
+import os
+import subprocess
+import sys
+import venv
+from pathlib import Path
+
+import pytest
+import yaml
+
+from scripts import affected_tests
+from scripts import test_cache as tc
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+
+
+def _make_mini_repo(tmp_path: Path) -> Path:
+    """Create a self-contained mini repo wired to the real `tests/ci_test_cache.py` plugin."""
+    repo = tmp_path / "repo"
+    (repo / "local_operator").mkdir(parents=True)
+    (repo / "tests" / "unit").mkdir(parents=True)
+    (repo / "scripts").mkdir(parents=True)
+    (repo / "local_operator" / "__init__.py").write_text("", encoding="utf-8")
+    (repo / "tests" / "__init__.py").write_text("", encoding="utf-8")
+    (repo / "tests" / "unit" / "__init__.py").write_text("", encoding="utf-8")
+    (repo / "conftest.py").write_text("", encoding="utf-8")
+    (repo / "tests" / "conftest.py").write_text("", encoding="utf-8")
+    (repo / "pyproject.toml").write_text(
+        '[project]\nname = "mini-repo"\nversion = "0.1.0"\ndependencies = ["pydantic>=2"]\n',
+        encoding="utf-8",
+    )
+    # Copy the real plugin & test_cache so `env_key` and `-p tests.ci_test_cache`
+    # exercise the exact code shipped in this repo.
+    (repo / "tests" / "ci_test_cache.py").write_text(
+        (REPO_ROOT / "tests" / "ci_test_cache.py").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    (repo / "scripts" / "test_cache.py").write_text(
+        (REPO_ROOT / "scripts" / "test_cache.py").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    return repo
+
+
+def _run_pytest_record(
+    repo: Path,
+    targets: list[str],
+    cache_path: Path,
+    *,
+    extra_args: list[str] | None = None,
+    workers: str = "0",
+) -> tuple[int, tc.MergeStats]:
+    frag_dir = repo / ".tmp_frags"
+    if frag_dir.exists():
+        for p in frag_dir.rglob("*"):
+            if p.is_file():
+                p.unlink()
+    frag_dir.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(repo)
+    env[tc.RECORD_DIR_ENV] = str(frag_dir)
+    env[tc.REPO_ROOT_ENV] = str(repo)
+    cmd = [
+        sys.executable,
+        "-m",
+        "pytest",
+        "-o",
+        "addopts=",
+        "-p",
+        "tests.ci_test_cache",
+        "-n",
+        workers,
+        "-q",
+        *(extra_args or []),
+        *targets,
+    ]
+    proc = subprocess.run(cmd, cwd=str(repo), env=env, capture_output=True, text=True)
+    stats = tc.merge_fragments(repo, cache_path, frag_dir)
+    return proc.returncode, stats
+
+
+def test_direct_and_selective_invalidation(tmp_path: Path) -> None:
+    """Editing `mod_a.py` invalidates `test_a.py` while keeping `test_b.py` warm."""
+    repo = _make_mini_repo(tmp_path)
+    (repo / "local_operator" / "mod_a.py").write_text(
+        "def val():\n    return 1\n", encoding="utf-8"
+    )
+    (repo / "local_operator" / "mod_b.py").write_text(
+        "def val():\n    return 2\n", encoding="utf-8"
+    )
+    (repo / "tests" / "unit" / "test_a.py").write_text(
+        "from local_operator import mod_a\ndef test_a():\n    assert mod_a.val() == 1\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_b.py").write_text(
+        "from local_operator import mod_b\ndef test_b():\n    assert mod_b.val() == 2\n",
+        encoding="utf-8",
+    )
+    cache_path = tmp_path / "cache.json"
+    targets = ["tests/unit/test_a.py", "tests/unit/test_b.py"]
+
+    rc, stats = _run_pytest_record(repo, targets, cache_path)
+    assert rc == 0
+    assert stats.cached == 2
+
+    # Warm check: both hit.
+    res = tc.filter_targets(repo, cache_path, targets)
+    assert list(res.hits) == targets
+    assert list(res.misses) == []
+
+    # Edit mod_a.py -> ONLY test_a.py invalidates!
+    (repo / "local_operator" / "mod_a.py").write_text(
+        "def val():\n    return 99\n", encoding="utf-8"
+    )
+    res = tc.filter_targets(repo, cache_path, targets)
+    assert list(res.hits) == ["tests/unit/test_b.py"]
+    assert list(res.misses) == ["tests/unit/test_a.py"]
+
+
+def test_lazy_dynamic_import_edit_invalidates(tmp_path: Path) -> None:
+    """A lazy `importlib.import_module` inside a function body is captured at runtime."""
+    repo = _make_mini_repo(tmp_path)
+    (repo / "local_operator" / "dyn_leaf.py").write_text("X = 7\n", encoding="utf-8")
+    (repo / "local_operator" / "dyn_caller.py").write_text(
+        "import importlib\n"
+        "def load_x():\n"
+        "    return importlib.import_module('local_operator.dyn_leaf').X\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_dyn.py").write_text(
+        "from local_operator.dyn_caller import load_x\n"
+        "def test_dyn():\n"
+        "    assert load_x() == 7\n",
+        encoding="utf-8",
+    )
+    cache_path = tmp_path / "cache.json"
+    targets = ["tests/unit/test_dyn.py"]
+
+    rc, stats = _run_pytest_record(repo, targets, cache_path)
+    assert rc == 0
+    assert stats.cached == 1
+    assert list(tc.filter_targets(repo, cache_path, targets).hits) == targets
+
+    (repo / "local_operator" / "dyn_leaf.py").write_text("X = 8\n", encoding="utf-8")
+    assert list(tc.filter_targets(repo, cache_path, targets).misses) == targets
+
+
+def test_constant_only_preloaded_module_invalidates_across_files(tmp_path: Path) -> None:
+    """Module-level constants imported by a pre-loaded module still invalidate later tests."""
+    repo = _make_mini_repo(tmp_path)
+    (repo / "local_operator" / "consts.py").write_text("LIMIT = 10\n", encoding="utf-8")
+    (repo / "local_operator" / "reader.py").write_text(
+        "from local_operator.consts import LIMIT\n" "def get_limit():\n" "    return LIMIT\n",
+        encoding="utf-8",
+    )
+    # test_first pre-loads consts.py & reader.py into sys.modules in the same worker;
+    # test_second only calls reader.get_limit() (never invokes any code in consts.py!).
+    (repo / "tests" / "unit" / "test_first.py").write_text(
+        "from local_operator import consts, reader\n"
+        "def test_first():\n"
+        "    assert consts.LIMIT == reader.get_limit() == 10\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_second.py").write_text(
+        "from local_operator import reader\n"
+        "def test_second():\n"
+        "    assert reader.get_limit() == 10\n",
+        encoding="utf-8",
+    )
+    cache_path = tmp_path / "cache.json"
+    targets = ["tests/unit/test_first.py", "tests/unit/test_second.py"]
+
+    rc, stats = _run_pytest_record(repo, targets, cache_path, workers="0")
+    assert rc == 0
+    assert stats.cached == 2
+    assert list(tc.filter_targets(repo, cache_path, targets).hits) == targets
+
+    (repo / "local_operator" / "consts.py").write_text("LIMIT = 20\n", encoding="utf-8")
+    res = tc.filter_targets(repo, cache_path, targets)
+    assert list(res.hits) == []
+    assert list(res.misses) == targets
+
+
+def test_lru_cached_package_data_invalidates_second_test_file(tmp_path: Path) -> None:
+    """An `@lru_cache` hit skipping `open()` in a later test file still invalidates on data edit."""
+    repo = _make_mini_repo(tmp_path)
+    pkg = repo / "local_operator" / "pkg_data"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "msg.json").write_text('{"greeting": "hello"}', encoding="utf-8")
+    (pkg / "loader.py").write_text(
+        "import functools, json\n"
+        "from pathlib import Path\n"
+        "@functools.lru_cache(maxsize=None)\n"
+        "def greeting() -> str:\n"
+        "    return json.loads((Path(__file__).parent / 'msg.json').read_text())['greeting']\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_one.py").write_text(
+        "from local_operator.pkg_data.loader import greeting\n"
+        "def test_one():\n"
+        "    assert greeting() == 'hello'\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_two.py").write_text(
+        "from local_operator.pkg_data.loader import greeting\n"
+        "def test_two():\n"
+        "    assert greeting() == 'hello'\n",
+        encoding="utf-8",
+    )
+    cache_path = tmp_path / "cache.json"
+    targets = ["tests/unit/test_one.py", "tests/unit/test_two.py"]
+
+    rc, stats = _run_pytest_record(repo, targets, cache_path, workers="0")
+    assert rc == 0
+    assert stats.cached == 2
+    assert list(tc.filter_targets(repo, cache_path, targets).hits) == targets
+
+    # Modify msg.json -> BOTH test_one and test_two must invalidate!
+    (pkg / "msg.json").write_text('{"greeting": "goodbye"}', encoding="utf-8")
+    res = tc.filter_targets(repo, cache_path, targets)
+    assert list(res.hits) == []
+    assert list(res.misses) == targets
+
+
+def test_directory_listing_invalidates_on_newly_added_file(tmp_path: Path) -> None:
+    """Adding a file into a scanned repo directory invalidates the scanning test."""
+    repo = _make_mini_repo(tmp_path)
+    plugins_dir = repo / "local_operator" / "plugs"
+    plugins_dir.mkdir(parents=True)
+    (plugins_dir / "__init__.py").write_text("", encoding="utf-8")
+    (plugins_dir / "alpha.py").write_text("", encoding="utf-8")
+    (repo / "local_operator" / "scanner.py").write_text(
+        "import os\n"
+        "from pathlib import Path\n"
+        "def list_plugs():\n"
+        "    return sorted(os.listdir(Path(__file__).parent / 'plugs'))\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_scan.py").write_text(
+        "from local_operator.scanner import list_plugs\n"
+        "def test_scan():\n"
+        "    assert 'alpha.py' in list_plugs()\n",
+        encoding="utf-8",
+    )
+    cache_path = tmp_path / "cache.json"
+    targets = ["tests/unit/test_scan.py"]
+
+    rc, stats = _run_pytest_record(repo, targets, cache_path)
+    assert rc == 0
+    assert stats.cached == 1
+    assert list(tc.filter_targets(repo, cache_path, targets).hits) == targets
+
+    # Adding beta.py changes directory listing -> MISS!
+    (plugins_dir / "beta.py").write_text("", encoding="utf-8")
+    assert list(tc.filter_targets(repo, cache_path, targets).misses) == targets
+
+
+def test_runtime_subprocess_and_repo_write_are_never_cached(tmp_path: Path) -> None:
+    """A test spawning a subprocess or writing into repo via helper is tainted at runtime."""
+    repo = _make_mini_repo(tmp_path)
+    (repo / "local_operator" / "hidden_ops.py").write_text(
+        "import subprocess, sys\n"
+        "from pathlib import Path\n"
+        "def run_child():\n"
+        "    return subprocess.run([sys.executable, '-c', 'pass'], check=True).returncode\n"
+        "def write_artifact():\n"
+        "    out = Path(__file__).resolve().parents[1] / 'test-artifacts' / 'proof.txt'\n"
+        "    out.parent.mkdir(parents=True, exist_ok=True)\n"
+        "    out.write_text('ok', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    # Neither test file mentions subprocess or test-artifacts statically!
+    (repo / "tests" / "unit" / "test_hidden_spawn.py").write_text(
+        "from local_operator.hidden_ops import run_child\n"
+        "def test_spawn():\n"
+        "    assert run_child() == 0\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_hidden_write.py").write_text(
+        "from local_operator.hidden_ops import write_artifact\n"
+        "def test_write():\n"
+        "    write_artifact()\n",
+        encoding="utf-8",
+    )
+    cache_path = tmp_path / "cache.json"
+    targets = ["tests/unit/test_hidden_spawn.py", "tests/unit/test_hidden_write.py"]
+
+    rc, stats = _run_pytest_record(repo, targets, cache_path)
+    assert rc == 0
+    assert stats.cached == 0
+    assert stats.skipped_tainted == 2
+    assert list(tc.filter_targets(repo, cache_path, targets).misses) == targets
+
+
+def test_partial_runs_and_failures_never_cache_and_failure_evicts(tmp_path: Path) -> None:
+    """Partial runs (`-k`, `--deselect`, `::node`) never cache; a failure evicts warm entries."""
+    repo = _make_mini_repo(tmp_path)
+    (repo / "local_operator" / "flag.py").write_text("OK = True\n", encoding="utf-8")
+    (repo / "tests" / "unit" / "test_two_cases.py").write_text(
+        "from local_operator import flag\n"
+        "def test_first():\n"
+        "    assert flag.OK\n"
+        "def test_second():\n"
+        "    assert True\n",
+        encoding="utf-8",
+    )
+    cache_path = tmp_path / "cache.json"
+    target = "tests/unit/test_two_cases.py"
+
+    # Partial run via `-k` must NOT cache.
+    rc, stats = _run_pytest_record(repo, [target], cache_path, extra_args=["-k", "test_second"])
+    assert rc == 0
+    assert stats.cached == 0
+
+    # Partial run via `::node` must NOT cache.
+    rc, stats = _run_pytest_record(repo, [f"{target}::test_second"], cache_path)
+    assert rc == 0
+    assert stats.cached == 0
+
+    # Full green run caches.
+    rc, stats = _run_pytest_record(repo, [target], cache_path)
+    assert rc == 0
+    assert stats.cached == 1
+    assert list(tc.filter_targets(repo, cache_path, [target]).hits) == [target]
+
+    # Break code & run -> failure MUST NOT cache AND must evict stale entry.
+    (repo / "local_operator" / "flag.py").write_text("OK = False\n", encoding="utf-8")
+    rc, stats = _run_pytest_record(repo, [target], cache_path)
+    assert rc != 0
+    assert stats.cached == 0
+    assert stats.evicted == 1
+
+    # Even if reverted back to OK = True, the evicted file starts fresh (miss).
+    (repo / "local_operator" / "flag.py").write_text("OK = True\n", encoding="utf-8")
+    assert list(tc.filter_targets(repo, cache_path, [target]).misses) == [target]
+
+
+def test_version_bump_preserves_env_key_while_dep_or_conftest_edit_invalidates(
+    tmp_path: Path,
+) -> None:
+    """Release version bumps preserve cache warmth; dependency or conftest edits bust it."""
+    repo = _make_mini_repo(tmp_path)
+    k1 = tc.compute_env_key(repo)
+
+    # 1-line [project] version bump keeps identical env_key.
+    (repo / "pyproject.toml").write_text(
+        '[project]\nname = "mini-repo"\nversion = "0.1.1"\ndependencies = ["pydantic>=2"]\n',
+        encoding="utf-8",
+    )
+    assert tc.compute_env_key(repo) == k1
+
+    # Dependency edit busts env_key.
+    (repo / "pyproject.toml").write_text(
+        '[project]\nname = "mini-repo"\nversion = "0.1.1"\ndependencies = ["pydantic>=2.5"]\n',
+        encoding="utf-8",
+    )
+    k_dep = tc.compute_env_key(repo)
+    assert k_dep != k1
+
+    # Global tests/conftest.py edit busts env_key.
+    (repo / "tests" / "conftest.py").write_text("# modified\n", encoding="utf-8")
+    assert tc.compute_env_key(repo) != k_dep
+
+
+def test_multi_branch_lru_keeps_both_states_warm_and_xdist_merges_cleanly(tmp_path: Path) -> None:
+    """Switching between `main` and a feature branch keeps BOTH passing digests cached."""
+    repo = _make_mini_repo(tmp_path)
+    (repo / "local_operator" / "calc.py").write_text("def f():\n    return 1\n", encoding="utf-8")
+    (repo / "tests" / "unit" / "test_calc.py").write_text(
+        "from local_operator.calc import f\n"
+        "def test_1():\n"
+        "    assert f() in (1, 2)\n"
+        "def test_2():\n"
+        "    assert f() > 0\n"
+        "def test_3():\n"
+        "    assert isinstance(f(), int)\n",
+        encoding="utf-8",
+    )
+    cache_path = tmp_path / "cache.json"
+    target = "tests/unit/test_calc.py"
+
+    # Record state A (main) under xdist -n 2 to verify multi-worker fragment merge!
+    rc, stats = _run_pytest_record(repo, [target], cache_path, workers="2")
+    assert rc == 0
+    assert stats.cached == 1
+
+    # Switch to branch state B and record.
+    (repo / "local_operator" / "calc.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+    assert list(tc.filter_targets(repo, cache_path, [target]).misses) == [target]
+    rc, stats = _run_pytest_record(repo, [target], cache_path, workers="0")
+    assert rc == 0
+    assert stats.cached == 1
+
+    # Both state B and reverted state A hit without re-running!
+    assert list(tc.filter_targets(repo, cache_path, [target]).hits) == [target]
+    (repo / "local_operator" / "calc.py").write_text("def f():\n    return 1\n", encoding="utf-8")
+    assert list(tc.filter_targets(repo, cache_path, [target]).hits) == [target]
+
+
+def test_static_exclusions_cover_guards_e2e_and_corrupt_cache_fails_open(tmp_path: Path) -> None:
+    """Every GUARD_TESTS file is excluded, e2e is excluded, and corrupt cache never crashes."""
+    for entry in affected_tests.GUARD_TESTS:
+        file_rel = entry.split("::", 1)[0]
+        assert tc.static_exclusion_reason(REPO_ROOT, file_rel) == "guard_test"
+
+    assert tc.static_exclusion_reason(REPO_ROOT, "tests/e2e/test_boot.py") == "not_unit_tree"
+    assert (
+        tc.static_exclusion_reason(REPO_ROOT, "tests/unit/test_foo.py::test_bar") == "node_selector"
+    )
+
+    bad_cache = tmp_path / "corrupt.json"
+    bad_cache.write_text("{not valid json", encoding="utf-8")
+    store = tc.load_store(bad_cache)
+    assert store["schema"] == tc.SCHEMA_VERSION
+    assert store["envs"] == {}
+    assert json.loads(json.dumps(store)) == store
+
+
+def test_xdist_worker_crash_never_caches_via_controller_and_duration_is_not_doubled(
+    tmp_path: Path,
+) -> None:
+    """B1: xdist controller never emits passed_nodes/duration_s; crashed worker fails closed."""
+    repo = _make_mini_repo(tmp_path)
+    (repo / "local_operator" / "secret_dep.py").write_text("VAL = 1\n", encoding="utf-8")
+    (repo / "tests" / "unit" / "test_a.py").write_text(
+        "import importlib\n"
+        "def test_ok():\n"
+        "    mod = importlib.import_module('local_operator.secret_dep')\n"
+        "    assert mod.VAL == 1\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_z_crash.py").write_text(
+        "import os\n" "def test_boom():\n" "    os._exit(137)\n",
+        encoding="utf-8",
+    )
+    cache_path = tmp_path / "cache.json"
+    # Run under xdist -n 1 so the single worker runs test_a then crashes in test_z_crash
+    # before pytest_sessionfinish; the controller survives and MUST NOT cache test_a.
+    rc, stats = _run_pytest_record(
+        repo,
+        ["tests/unit/test_a.py", "tests/unit/test_z_crash.py"],
+        cache_path,
+        workers="1",
+    )
+    assert rc != 0
+    assert stats.cached == 0
+    assert list(tc.filter_targets(repo, cache_path, ["tests/unit/test_a.py"]).misses) == [
+        "tests/unit/test_a.py"
+    ]
+
+    # Also prove controller fragments do not double-count duration_s on clean xdist runs.
+    frag_dir = tmp_path / "frags_dur"
+    frag_dir.mkdir()
+    (frag_dir / "fragment-gw0-100.json").write_text(
+        json.dumps(
+            {
+                "schema": 1,
+                "worker_id": "gw0",
+                "is_controller": False,
+                "collected_counts": {"tests/unit/test_a.py": 1},
+                "files": {
+                    "tests/unit/test_a.py": {
+                        "py_files": ["tests/unit/test_a.py", "local_operator/secret_dep.py"],
+                        "data_files": [],
+                        "dir_deps": [],
+                        "tainted": False,
+                        "passed_nodes": ["tests/unit/test_a.py::test_ok"],
+                        "skipped_nodes": [],
+                        "failed_nodes": [],
+                        "duration_s": 1.25,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (frag_dir / "fragment-controller-99.json").write_text(
+        json.dumps(
+            {
+                "schema": 1,
+                "worker_id": "main",
+                "is_controller": True,
+                "collected_counts": {"tests/unit/test_a.py": 1},
+                "files": {
+                    "tests/unit/test_a.py": {
+                        "py_files": [],
+                        "data_files": [],
+                        "dir_deps": [],
+                        "tainted": False,
+                        "passed_nodes": ["tests/unit/test_a.py::test_ok"],
+                        "skipped_nodes": [],
+                        "failed_nodes": [],
+                        "duration_s": 1.25,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    cache_dur = tmp_path / "cache_dur.json"
+    mstats = tc.merge_fragments(repo, cache_dur, frag_dir)
+    assert mstats.cached == 1
+    fres = tc.filter_targets(repo, cache_dur, ["tests/unit/test_a.py"])
+    assert fres.hits == ("tests/unit/test_a.py",)
+    assert fres.estimated_saved_s == pytest.approx(1.25)
+
+
+def test_chdir_inside_test_still_caches_passes_and_evicts_failures(tmp_path: Path) -> None:
+    """B2: monkeypatch.chdir(tmp_path) must not drop call reports or skip failure eviction."""
+    repo = _make_mini_repo(tmp_path)
+    (repo / "local_operator" / "flag.py").write_text("OK = True\n", encoding="utf-8")
+    (repo / "tests" / "unit" / "test_chdir.py").write_text(
+        "from local_operator import flag\n"
+        "def test_pass_with_chdir(tmp_path, monkeypatch):\n"
+        "    monkeypatch.chdir(tmp_path)\n"
+        "    assert flag.OK\n",
+        encoding="utf-8",
+    )
+    cache_path = tmp_path / "cache.json"
+    target = "tests/unit/test_chdir.py"
+
+    rc, stats = _run_pytest_record(repo, [target], cache_path)
+    assert rc == 0
+    assert stats.cached == 1
+    assert list(tc.filter_targets(repo, cache_path, [target]).hits) == [target]
+
+    # Break flag so the chdir test fails — must record failure and evict stale cache.
+    (repo / "local_operator" / "flag.py").write_text("OK = False\n", encoding="utf-8")
+    rc, stats = _run_pytest_record(repo, [target], cache_path)
+    assert rc != 0
+    assert stats.evicted == 1
+
+
+def test_inter_test_hook_does_not_permanently_disable_py_start(tmp_path: Path) -> None:
+    """B3: code executed while _current_file is None must not DISABLE PY_START."""
+    repo = _make_mini_repo(tmp_path)
+    (repo / "local_operator" / "hooked.py").write_text("def compute():\n    return 42\n")
+    (repo / "tests" / "conftest.py").write_text(
+        "from local_operator import hooked\n"
+        "def pytest_runtest_logfinish(nodeid, location):\n"
+        "    hooked.compute()\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_two.py").write_text(
+        "from local_operator import hooked\n"
+        "def test_1():\n"
+        "    assert True\n"
+        "def test_2():\n"
+        "    assert hooked.compute() == 42\n",
+        encoding="utf-8",
+    )
+    cache_path = tmp_path / "cache.json"
+    target = "tests/unit/test_two.py"
+    rc, stats = _run_pytest_record(repo, [target], cache_path)
+    assert rc == 0
+    assert stats.cached == 1
+    assert list(tc.filter_targets(repo, cache_path, [target]).hits) == [target]
+
+    (repo / "local_operator" / "hooked.py").write_text("def compute():\n    return 99\n")
+    assert list(tc.filter_targets(repo, cache_path, [target]).misses) == [target]
+
+
+def test_parent_init_and_pep562_getattr_constants_invalidate_subsequent_tests(
+    tmp_path: Path,
+) -> None:
+    """B4: ancestor __init__.py and PEP 562 __getattr__ cached constants are tracked."""
+    repo = _make_mini_repo(tmp_path)
+    sub = repo / "local_operator" / "sub"
+    sub.mkdir(parents=True)
+    (sub / "__init__.py").write_text("INIT_VAL = 1\n", encoding="utf-8")
+    (sub / "leaf.py").write_text("def f():\n    return 7\n", encoding="utf-8")
+
+    prov = repo / "local_operator" / "prov"
+    prov.mkdir(parents=True)
+    (prov / "registry.py").write_text("PROVIDER_REGISTRY = {'a': 1}\n", encoding="utf-8")
+    (prov / "__init__.py").write_text(
+        "import importlib\n"
+        "_EXPORTS = {'PROVIDER_REGISTRY': ('.registry', 'PROVIDER_REGISTRY')}\n"
+        "def __getattr__(name):\n"
+        "    if name in _EXPORTS:\n"
+        "        mod_name, attr = _EXPORTS[name]\n"
+        "        val = getattr(importlib.import_module(mod_name, __name__), attr)\n"
+        "        globals()[name] = val\n"
+        "        return val\n"
+        "    raise AttributeError(name)\n",
+        encoding="utf-8",
+    )
+
+    (repo / "tests" / "unit" / "test_1.py").write_text(
+        "from local_operator.sub.leaf import f\n"
+        "from local_operator.prov import PROVIDER_REGISTRY\n"
+        "def test_a():\n"
+        "    assert f() == 7 and PROVIDER_REGISTRY['a'] == 1\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_2.py").write_text(
+        "def test_b():\n"
+        "    from local_operator.sub.leaf import f\n"
+        "    from local_operator.prov import PROVIDER_REGISTRY\n"
+        "    assert f() == 7 and PROVIDER_REGISTRY['a'] == 1\n",
+        encoding="utf-8",
+    )
+    cache_path = tmp_path / "cache.json"
+    targets = ["tests/unit/test_1.py", "tests/unit/test_2.py"]
+    rc, stats = _run_pytest_record(repo, targets, cache_path)
+    assert rc == 0
+    assert stats.cached == 2
+
+    # 4a: Editing ancestor sub/__init__.py MUST invalidate BOTH test_1 and test_2.
+    (sub / "__init__.py").write_text("raise RuntimeError('broken init')\n", encoding="utf-8")
+    assert set(tc.filter_targets(repo, cache_path, targets).misses) == set(targets)
+
+    # Restore sub/__init__.py; 4b: editing prov/registry.py MUST invalidate BOTH.
+    (sub / "__init__.py").write_text("INIT_VAL = 1\n", encoding="utf-8")
+    assert set(tc.filter_targets(repo, cache_path, targets).hits) == set(targets)
+    (prov / "registry.py").write_text("PROVIDER_REGISTRY = {'a': 2}\n", encoding="utf-8")
+    assert set(tc.filter_targets(repo, cache_path, targets).misses) == set(targets)
+
+
+def test_audit_root_listdir_noarg_listdir_non_open_mutations_and_dotdot_writes(
+    tmp_path: Path,
+) -> None:
+    """B5: root/no-arg listdir tracked; mkdir/replace/rmtree and `..` writes tainted."""
+    repo = _make_mini_repo(tmp_path)
+    (repo / ".git").mkdir()
+    (repo / "tests" / "unit" / "test_root_ls.py").write_text(
+        "import os\nfrom pathlib import Path\n"
+        "def test_root():\n"
+        "    entries = os.listdir(Path(__file__).resolve().parents[2])\n"
+        "    assert 'conftest.py' in entries\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_noarg_ls.py").write_text(
+        "import os\n" "def test_cwd():\n" "    assert 'conftest.py' in os.listdir()\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_mut.py").write_text(
+        "import os, shutil\nfrom pathlib import Path\n"
+        "def test_mut(tmp_path):\n"
+        "    root = Path(__file__).resolve().parents[2]\n"
+        "    d = root / 'scratch_mut_dir'\n"
+        "    os.mkdir(d)\n"
+        "    src = tmp_path / 'f.txt'\n"
+        "    src.write_text('x')\n"
+        "    os.replace(src, d / 'f.txt')\n"
+        "    shutil.rmtree(d)\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_dotdot.py").write_text(
+        "from pathlib import Path\n"
+        "def test_escape():\n"
+        "    root = Path(__file__).resolve().parents[2]\n"
+        "    p = root / '.git' / '..' / 'escaped_write.txt'\n"
+        "    p.write_text('boom')\n"
+        "    p.unlink()\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_tmp_rmtree.py").write_text(
+        "import shutil\n"
+        "def test_rmtree_in_tmp(tmp_path):\n"
+        "    d = tmp_path / 'nested' / 'sub'\n"
+        "    d.mkdir(parents=True)\n"
+        "    (d / 'a.txt').write_text('ok')\n"
+        "    shutil.rmtree(tmp_path / 'nested')\n",
+        encoding="utf-8",
+    )
+    ls_targets = [
+        "tests/unit/test_root_ls.py",
+        "tests/unit/test_noarg_ls.py",
+        "tests/unit/test_tmp_rmtree.py",
+    ]
+    mut_targets = [
+        "tests/unit/test_mut.py",
+        "tests/unit/test_dotdot.py",
+    ]
+    if os.mkdir in os.supports_dir_fd:
+        (repo / "tests" / "unit" / "test_dirfd_repo_mut.py").write_text(
+            "import os\nfrom pathlib import Path\n"
+            "def test_dirfd_mut():\n"
+            "    root = Path(__file__).resolve().parents[2]\n"
+            "    fd = os.open(root, os.O_RDONLY)\n"
+            "    try:\n"
+            "        os.mkdir('dirfd_tmp', dir_fd=fd)\n"
+            "        os.rmdir('dirfd_tmp', dir_fd=fd)\n"
+            "    finally:\n"
+            "        os.close(fd)\n",
+            encoding="utf-8",
+        )
+        mut_targets.append("tests/unit/test_dirfd_repo_mut.py")
+    cache_path = tmp_path / "cache.json"
+
+    rc, stats = _run_pytest_record(repo, ls_targets + mut_targets, cache_path)
+    assert rc == 0
+    assert stats.cached == len(ls_targets)
+    assert stats.skipped_tainted == len(mut_targets)
+    assert set(tc.filter_targets(repo, cache_path, ls_targets).hits) == set(ls_targets)
+    assert set(tc.filter_targets(repo, cache_path, mut_targets).misses) == set(mut_targets)
+
+    # Adding a new file at repo root MUST invalidate both root and no-arg listdir tests,
+    # while leaving the isolated tmp_path rmtree test cached.
+    (repo / "brand_new_root_file.txt").write_text("hi\n", encoding="utf-8")
+    f_after = tc.filter_targets(repo, cache_path, ls_targets)
+    assert set(f_after.misses) == {
+        "tests/unit/test_root_ls.py",
+        "tests/unit/test_noarg_ls.py",
+    }
+    assert set(f_after.hits) == {"tests/unit/test_tmp_rmtree.py"}
+
+
+def test_cold_from_import_new_ancestor_conftest_and_session_fixture_invalidate(
+    tmp_path: Path,
+) -> None:
+    """B6: `from pkg import sub`, newly created ancestor conftest, and session fixtures."""
+    repo = _make_mini_repo(tmp_path)
+    # 6a: `from local_operator.pkg import sub` when `local_operator.pkg` is already loaded.
+    pkg = repo / "local_operator" / "pkg"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("PKG_LOADED = True\n", encoding="utf-8")
+    fx = repo / "fixtures"
+    fx.mkdir()
+    (fx / "val.txt").write_text("v1\n", encoding="utf-8")
+    (pkg / "sub.py").write_text(
+        "from pathlib import Path\n"
+        "DATA = (\n"
+        "    Path(__file__).resolve().parents[2] / 'fixtures' / 'val.txt'\n"
+        ").read_text().strip()\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_c1.py").write_text(
+        "import local_operator.pkg\n"
+        "def test_1():\n"
+        "    from local_operator.pkg import sub\n"
+        "    assert sub.DATA == 'v1'\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_c2.py").write_text(
+        "def test_2():\n"
+        "    from local_operator.pkg import sub\n"
+        "    assert sub.DATA == 'v1'\n",
+        encoding="utf-8",
+    )
+
+    # 6b: deep test with no parent conftest yet.
+    deep_dir = repo / "tests" / "unit" / "parent" / "child"
+    deep_dir.mkdir(parents=True)
+    (deep_dir / "test_deep.py").write_text("def test_deep():\n    assert True\n", encoding="utf-8")
+
+    # 6c: session-scoped conftest fixture loading scripts/gen.py.
+    scripts_dir = repo / "scripts"
+    scripts_dir.mkdir(exist_ok=True)
+    (scripts_dir / "__init__.py").write_text("", encoding="utf-8")
+    (scripts_dir / "gen.py").write_text("CONST = 10\n", encoding="utf-8")
+    sfix_dir = repo / "tests" / "unit" / "sfix"
+    sfix_dir.mkdir(parents=True)
+    (sfix_dir / "conftest.py").write_text(
+        "import importlib, pytest\n"
+        "@pytest.fixture(scope='session')\n"
+        "def gen_mod():\n"
+        "    return importlib.import_module('scripts.gen')\n",
+        encoding="utf-8",
+    )
+    (sfix_dir / "test_s1.py").write_text(
+        "def test_s1(gen_mod):\n    assert gen_mod.CONST == 10\n", encoding="utf-8"
+    )
+    (sfix_dir / "test_s2.py").write_text(
+        "def test_s2(gen_mod):\n    assert gen_mod.CONST == 10\n", encoding="utf-8"
+    )
+
+    cache_path = tmp_path / "cache.json"
+    all_targets = [
+        "tests/unit/test_c1.py",
+        "tests/unit/test_c2.py",
+        "tests/unit/parent/child/test_deep.py",
+        "tests/unit/sfix/test_s1.py",
+        "tests/unit/sfix/test_s2.py",
+    ]
+    rc, stats = _run_pytest_record(repo, all_targets, cache_path)
+    assert rc == 0
+    assert stats.cached == 5
+    assert set(tc.filter_targets(repo, cache_path, all_targets).hits) == set(all_targets)
+
+    # 6a: editing fixtures/val.txt invalidates BOTH test_c1 and test_c2.
+    (fx / "val.txt").write_text("v2\n", encoding="utf-8")
+    fres = tc.filter_targets(repo, cache_path, ["tests/unit/test_c1.py", "tests/unit/test_c2.py"])
+    assert set(fres.misses) == {"tests/unit/test_c1.py", "tests/unit/test_c2.py"}
+
+    # 6b: creating a brand-new ancestor conftest.py invalidates test_deep.py.
+    (repo / "tests" / "unit" / "parent" / "conftest.py").write_text(
+        "import pytest\n@pytest.fixture(autouse=True)\ndef _boom():\n    assert False\n",
+        encoding="utf-8",
+    )
+    assert tc.filter_targets(repo, cache_path, ["tests/unit/parent/child/test_deep.py"]).misses == (
+        "tests/unit/parent/child/test_deep.py",
+    )
+
+    # 6c: editing scripts/gen.py invalidates BOTH test_s1 AND test_s2.
+    (scripts_dir / "gen.py").write_text("CONST = 99\n", encoding="utf-8")
+    fres_s = tc.filter_targets(
+        repo, cache_path, ["tests/unit/sfix/test_s1.py", "tests/unit/sfix/test_s2.py"]
+    )
+    assert set(fres_s.misses) == {"tests/unit/sfix/test_s1.py", "tests/unit/sfix/test_s2.py"}
+
+
+def test_nested_cold_import_data_bubbles_to_parent_module_both_orders(tmp_path: Path) -> None:
+    """W2-B2: `pkg.a -> pkg.b` import-time data reads bubble to `pkg.a` regardless of order."""
+    # Case 1: test_1 imports pkg.a cold (which imports pkg.b cold, reading b.txt),
+    # then test_2 imports pkg.a warm (no fromlist). Editing b.txt MUST miss BOTH.
+    repo1 = _make_mini_repo(tmp_path / "case1")
+    pkg1 = repo1 / "local_operator" / "nested"
+    pkg1.mkdir(parents=True)
+    (pkg1 / "__init__.py").write_text("", encoding="utf-8")
+    fx1 = repo1 / "fixtures"
+    fx1.mkdir()
+    (fx1 / "b.txt").write_text("v1\n", encoding="utf-8")
+    (pkg1 / "b.py").write_text(
+        "from pathlib import Path\n"
+        "VAL = (Path(__file__).resolve().parents[2] / 'fixtures' / 'b.txt').read_text().strip()\n",
+        encoding="utf-8",
+    )
+    (pkg1 / "a.py").write_text(
+        "from local_operator.nested import b\nOUT = b.VAL\n",
+        encoding="utf-8",
+    )
+    (repo1 / "tests" / "unit" / "test_1.py").write_text(
+        "def test_1():\n    import local_operator.nested.a as a\n    assert a.OUT == 'v1'\n",
+        encoding="utf-8",
+    )
+    (repo1 / "tests" / "unit" / "test_2.py").write_text(
+        "def test_2():\n    import local_operator.nested.a as a\n    assert a.OUT == 'v1'\n",
+        encoding="utf-8",
+    )
+    cache1 = tmp_path / "cache1.json"
+    t1 = ["tests/unit/test_1.py", "tests/unit/test_2.py"]
+    rc, stats = _run_pytest_record(repo1, t1, cache1)
+    assert rc == 0 and stats.cached == 2
+    assert set(tc.filter_targets(repo1, cache1, t1).hits) == set(t1)
+    (fx1 / "b.txt").write_text("v2\n", encoding="utf-8")
+    assert set(tc.filter_targets(repo1, cache1, t1).misses) == set(t1)
+
+    # Case 2: test_0 warms pkg.b first, test_1 imports pkg.a cold (pkg.b warm),
+    # test_2 imports pkg.a warm. Editing b.txt MUST invalidate all three.
+    repo2 = _make_mini_repo(tmp_path / "case2")
+    pkg2 = repo2 / "local_operator" / "nested"
+    pkg2.mkdir(parents=True)
+    (pkg2 / "__init__.py").write_text("", encoding="utf-8")
+    fx2 = repo2 / "fixtures"
+    fx2.mkdir()
+    (fx2 / "b.txt").write_text("v1\n", encoding="utf-8")
+    (pkg2 / "b.py").write_text(
+        "from pathlib import Path\n"
+        "VAL = (Path(__file__).resolve().parents[2] / 'fixtures' / 'b.txt').read_text().strip()\n",
+        encoding="utf-8",
+    )
+    (pkg2 / "a.py").write_text(
+        "from local_operator.nested import b\nOUT = b.VAL\n",
+        encoding="utf-8",
+    )
+    (repo2 / "tests" / "unit" / "test_0.py").write_text(
+        "def test_0():\n    import local_operator.nested.b as b\n    assert b.VAL == 'v1'\n",
+        encoding="utf-8",
+    )
+    (repo2 / "tests" / "unit" / "test_1.py").write_text(
+        "def test_1():\n    import local_operator.nested.a as a\n    assert a.OUT == 'v1'\n",
+        encoding="utf-8",
+    )
+    (repo2 / "tests" / "unit" / "test_2.py").write_text(
+        "def test_2():\n    import local_operator.nested.a as a\n    assert a.OUT == 'v1'\n",
+        encoding="utf-8",
+    )
+    cache2 = tmp_path / "cache2.json"
+    t2 = ["tests/unit/test_0.py", "tests/unit/test_1.py", "tests/unit/test_2.py"]
+    rc2, stats2 = _run_pytest_record(repo2, t2, cache2)
+    assert rc2 == 0 and stats2.cached == 3
+    assert set(tc.filter_targets(repo2, cache2, t2).hits) == set(t2)
+    (fx2 / "b.txt").write_text("v2\n", encoding="utf-8")
+    assert set(tc.filter_targets(repo2, cache2, t2).misses) == set(t2)
+
+
+def test_env_key_cross_interpreter_parity_and_cli_passthrough_and_edge_cases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B7, M1, M2, M3, M4, m2: env_key parity, `-- -k` split, collect eviction, corrupt JSON."""
+    repo = _make_mini_repo(tmp_path)
+
+    # B7a & B7b: subprocess probe matches in-process format byte-for-byte, AND
+    # comparing abspath (not realpath) keeps distinct venvs sharing a base
+    # CPython binary from colliding onto the caller's packages.
+    real_exe = sys.executable
+    k_inproc = tc.compute_env_key(repo, python_exe=real_exe)
+    with monkeypatch.context() as mp:
+        mp.setattr(tc.sys, "executable", str(tmp_path / "other_venv" / "bin" / "python"))
+        k_subproc = tc.compute_env_key(repo, python_exe=real_exe)
+    assert k_inproc == k_subproc
+
+    # An isolated empty venv sharing the same base CPython binary (identical
+    # os.path.realpath on POSIX, distinct os.path.abspath) must NOT collide
+    # with the caller's populated interpreter (whether caller is a venv or
+    # CI's `--system` Python).
+    empty_venv = tmp_path / "empty_venv"
+    venv.EnvBuilder(system_site_packages=False, symlinks=(os.name != "nt"), with_pip=False).create(
+        empty_venv
+    )
+    empty_py = empty_venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    assert empty_py.exists()
+    assert tc._installed_distributions_fingerprint(
+        str(empty_py)
+    ) != tc._installed_distributions_fingerprint(real_exe)
+
+    # M4: local_operator/mobile/*.py (depth 3) attaches local_operator/mobile pkg data.
+    mob = repo / "local_operator" / "mobile"
+    mob.mkdir(parents=True)
+    (mob / "__init__.py").write_text("", encoding="utf-8")
+    (mob / "server.py").write_text("X = 1\n", encoding="utf-8")
+    (mob / "config.json").write_text("{}\n", encoding="utf-8")
+    assert tc._touched_pkg_data_trees(repo, ["local_operator/mobile/server.py"]) == [
+        "local_operator/mobile"
+    ]
+
+    # m2: _expand_local_targets discovers both test_*.py and *_test.py.
+    (repo / "tests" / "unit" / "suffix_test.py").write_text(
+        "def test_s():\n    assert True\n", encoding="utf-8"
+    )
+    (repo / "tests" / "unit" / "test_pref.py").write_text(
+        "def test_p():\n    assert True\n", encoding="utf-8"
+    )
+    expanded = tc._expand_local_targets(repo, ["tests/unit"])
+    assert "tests/unit/suffix_test.py" in expanded and "tests/unit/test_pref.py" in expanded
+
+    # M2: collection error evicts stale cache entry.
+    col_rel = "tests/unit/test_col.py"
+    (repo / col_rel).write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+    cache_path = tmp_path / "cache.json"
+    rc, stats = _run_pytest_record(repo, [col_rel], cache_path)
+    assert rc == 0 and stats.cached == 1
+    (repo / col_rel).write_text("raise RuntimeError('import boom')\n", encoding="utf-8")
+    rc, stats = _run_pytest_record(repo, [col_rel], cache_path)
+    assert rc != 0 and stats.evicted == 1
+
+    # M3: corrupt inner numeric field fails open during merge/save and filter.
+    bad_inner = tmp_path / "bad_inner.json"
+    bad_inner.write_text(
+        json.dumps(
+            {
+                "schema": tc.SCHEMA_VERSION,
+                "paths": [],
+                "envs": {
+                    k_inproc: {
+                        "files": {
+                            "tests/unit/test_pref.py": [
+                                {
+                                    "digest": "abc",
+                                    "f": [],
+                                    "d": [],
+                                    "p": [],
+                                    "recorded_at": "not-a-float",
+                                    "duration_s": "bad",
+                                }
+                            ]
+                        }
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert tc.filter_targets(repo, bad_inner, ["tests/unit/test_pref.py"]).misses == (
+        "tests/unit/test_pref.py",
+    )
+    rc, stats = _run_pytest_record(repo, ["tests/unit/test_pref.py"], bad_inner)
+    assert rc == 0 and stats.cached == 1
+
+    # M1: `run <target> -- -k <expr>` keeps `<target>` in targets and `-k <expr>` in pytest_args.
+    seen_cmd: list[str] = []
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        seen_cmd.extend(cmd)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(tc.subprocess, "run", _fake_run)
+    code = tc.main(
+        [
+            "run",
+            "--root",
+            str(repo),
+            "--cache",
+            str(bad_inner),
+            "--python",
+            sys.executable,
+            "tests/unit/test_pref.py",
+            "--",
+            "-k",
+            "test_p",
+        ]
+    )
+    assert code == 0
+    assert "-k" in seen_cmd and "test_p" in seen_cmd
+    assert "tests/unit/test_pref.py" in seen_cmd
+
+
+def test_gzip_store_roundtrip_corrupt_fail_open_and_retention_caps(tmp_path: Path) -> None:
+    """Part B: `.json.gz` round-trip, corrupt gzip fail-open, `env-key` CLI, and retention caps."""
+    repo = _make_mini_repo(tmp_path)
+    (repo / "local_operator" / "val.py").write_text("X = 1\n", encoding="utf-8")
+    (repo / "tests" / "unit" / "test_gz.py").write_text(
+        "from local_operator import val\ndef test_v():\n    assert val.X > 0\n",
+        encoding="utf-8",
+    )
+    gz_cache = tmp_path / "ci-cache.json.gz"
+    target = "tests/unit/test_gz.py"
+
+    # CLI `env-key` prints the exact 32-hex digest matching compute_env_key().
+    env_proc = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "test_cache.py"),
+            "env-key",
+            "--root",
+            str(repo),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    cli_env_key = env_proc.stdout.strip()
+    assert cli_env_key == tc.compute_env_key(repo)
+    assert len(cli_env_key) == 32
+
+    # Record 3 distinct states with max_entries_per_file=2 -> only 2 survive on disk.
+    for n in (1, 2, 3):
+        (repo / "local_operator" / "val.py").write_text(f"X = {n}\n", encoding="utf-8")
+        frag_dir = tmp_path / f"frags_{n}"
+        frag_dir.mkdir()
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(repo)
+        env[tc.RECORD_DIR_ENV] = str(frag_dir)
+        env[tc.REPO_ROOT_ENV] = str(repo)
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "-o",
+                "addopts=",
+                "-p",
+                "tests.ci_test_cache",
+                "-n",
+                "0",
+                "-q",
+                target,
+            ],
+            cwd=str(repo),
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        stats = tc.merge_fragments(
+            repo,
+            gz_cache,
+            frag_dir,
+            env_key=cli_env_key,
+            max_entries_per_file=2,
+            max_env_keys=2,
+        )
+        assert stats.cached == 1
+
+    raw = gz_cache.read_bytes()
+    assert raw.startswith(b"\x1f\x8b"), "`.json.gz` cache must be gzip-compressed on disk"
+    decoded = json.loads(gzip.decompress(raw).decode("utf-8"))
+    entries = decoded["envs"][cli_env_key]["files"][target]
+    assert len(entries) == 2
+
+    # States 3 and 2 hit; evicted oldest state 1 misses.
+    assert tc.filter_targets(repo, gz_cache, [target]).hits == (target,)
+    (repo / "local_operator" / "val.py").write_text("X = 2\n", encoding="utf-8")
+    assert tc.filter_targets(repo, gz_cache, [target]).hits == (target,)
+    (repo / "local_operator" / "val.py").write_text("X = 1\n", encoding="utf-8")
+    assert tc.filter_targets(repo, gz_cache, [target]).misses == (target,)
+
+    # Reject malformed explicit env_key fail-closed.
+    with pytest.raises(ValueError, match="invalid env_key"):
+        tc.merge_fragments(repo, gz_cache, tmp_path / "frags_1", env_key="not-hex")
+
+    # Corrupt `.json.gz` fails open to empty store without raising.
+    bad_gz = tmp_path / "corrupt.json.gz"
+    bad_gz.write_bytes(b"\x1f\x8b\x08corrupt-garbage")
+    assert tc.load_store(bad_gz)["envs"] == {}
+
+
+def test_ci_test_cache_coexists_with_pytest_cov_sysmon_without_tainting(tmp_path: Path) -> None:
+    """Nightly `--cov` (`core = sysmon`) + `ci_order_owned_first` + `ci_test_cache` stay clean."""
+    from tests import ci_test_cache
+
+    # Per-worker coverage data files are never attributed as repo reads/writes.
+    root = str(tmp_path)
+    prefix = root + os.sep
+    assert (
+        ci_test_cache._normalize_repo_rel(
+            os.path.join(root, ".coverage.runner.pid42.XyZ"), root, root, prefix, prefix
+        )
+        is None
+    )
+    assert (
+        ci_test_cache._normalize_repo_rel(
+            os.path.join(root, "local_operator", "x.json"), root, root, prefix, prefix
+        )
+        == "local_operator/x.json"
+    )
+
+    # A fragment write failure must never raise (fail closed, never red a shard).
+    unwritable = tmp_path / "ro"
+    unwritable.mkdir()
+    unwritable.chmod(0o500)
+    try:
+        rec = ci_test_cache._DependencyRecorder(tmp_path, unwritable / "frags", "gw0")
+        rec.collected_counts["tests/unit/test_x.py"] = 1
+        rec.write_fragment(0)
+    finally:
+        unwritable.chmod(0o700)
+    repo = _make_mini_repo(tmp_path)
+    (repo / "tests" / "ci_order_owned_first.py").write_text(
+        (REPO_ROOT / "tests" / "ci_order_owned_first.py").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    (repo / "local_operator" / "math_mod.py").write_text(
+        "def double(n: int) -> int:\n    return n * 2\n", encoding="utf-8"
+    )
+    (repo / "tests" / "unit" / "test_math.py").write_text(
+        "from local_operator.math_mod import double\n"
+        "def test_double():\n    assert double(3) == 6\n",
+        encoding="utf-8",
+    )
+    (repo / "pyproject.toml").write_text(
+        '[project]\nname = "mini-repo"\nversion = "0.1.0"\ndependencies = []\n'
+        '[tool.coverage.run]\nsource = ["local_operator"]\ncore = "sysmon"\n',
+        encoding="utf-8",
+    )
+    cache_path = tmp_path / "cov_cache.json.gz"
+    rc, stats = _run_pytest_record(
+        repo,
+        ["tests/unit/test_math.py"],
+        cache_path,
+        workers="1",
+        extra_args=[
+            "-p",
+            "tests.ci_order_owned_first",
+            "--cov",
+            "--cov-fail-under=0",
+            "--cov-report=",
+        ],
+    )
+    assert rc == 0
+    assert stats.cached == 1
+    assert stats.skipped_tainted == 0
+    assert tc.filter_targets(repo, cache_path, ["tests/unit/test_math.py"]).hits == (
+        "tests/unit/test_math.py",
+    )
+
+
+def test_full_suite_ci_test_cache_wiring_invariants_and_real_shell_paths(tmp_path: Path) -> None:
+    """Static + live execution pins for Part B cross-branch test-cache wiring in full-suite.yml."""
+    wf = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "full-suite.yml").read_text())
+    jobs = wf["jobs"]
+    test_steps = jobs["test"]["steps"]
+    step_by_name = {s.get("name"): s for s in test_steps}
+
+    # 1. Precondition pins immutable shared main test-cache keys before matrix fan-out.
+    prec_steps = {s.get("name"): s for s in jobs["precondition"]["steps"]}
+    pin_step = prec_steps["Pin shared main test-cache keys"]
+    assert "pinned_test_cache_keys" in jobs["precondition"]["outputs"]
+    assert "sort=created_at&direction=desc" in str(pin_step["run"])
+
+    # 2. Prep extracts trusted HEAD^1 scripts (all 4 modules incl. shard_tests) on pull_request,
+    #    enables lookup on tiered PRs, automatic unplaced/unmapped Tier 3B PRs
+    #    (never explicit `run-full-suite`), and 6-hourly main rolling batches,
+    #    and records on full release-bump batches using the same lane fallback as `jobs.test`.
+    prep = step_by_name["Prepare cross-branch test cache"]
+    assert prep["if"] == "matrix.python-version == '3.13'"
+    assert (
+        prep["env"]["RECORD_TEST_CACHE"]
+        == jobs["test"]["outputs"]["record_test_cache"]
+        == (
+            "${{ (needs.precondition.outputs.release_bump_batch != 'true' "
+            "|| (needs.precondition.outputs.lane || needs.changes.outputs.lane) == 'full') "
+            "&& needs.changes.outputs.record_test_cache == 'true' && 'true' || 'false' }}"
+        )
+    )
+    prep_run = str(prep["run"])
+    for token in (
+        'if [ "$EVENT" = "pull_request" ] && [ "$LANE" = "tiered" ]',
+        'elif [ "$EVENT" = "pull_request" ] && [ "$TIER" = "3b" ]',
+        '[ "$HAS_FULL_SUITE_LABEL" != "true" ]',
+        'elif [ "$EVENT" = "schedule" ] && [ "$SCHEDULE" = "41 */6 * * *" ]',
+        "trusted_modules=(test_cache affected_tests ci_scope shard_tests)",
+        'git show "$base:scripts/$f.py"',
+        "$RUNNER_TEMP/trusted-test-cache",
+    ):
+        assert token in prep_run, token
+
+    # 3. Read-only restore in `test` (NEVER actions/cache@v4 or cache/save in test).
+    restore = step_by_name["Restore shared main test cache (read-only)"]
+    assert restore["id"] == "test_cache_restore"
+    assert restore["uses"] == "actions/cache/restore@v4"
+    assert restore.get("continue-on-error") is True
+    assert restore["with"]["key"] == "${{ steps.test_cache_prep.outputs.restore_key }}"
+    assert (
+        restore["with"]["restore-keys"]
+        == "${{ steps.test_cache_prep.outputs.restore_fallback_keys }}"
+    )
+    # Filter's PLAN_PATH MUST match Partition test suite byte-for-byte so tiered rebalance
+    # reads the exact artifact downloaded by `Download tiered merge-gate plan`.
+    filter_step = step_by_name["Filter shard tests against shared main cache"]
+    assert (
+        filter_step["env"]["PLAN_PATH"] == step_by_name["Partition test suite"]["env"]["PLAN_PATH"]
+    )
+    assert filter_step["env"]["RESTORE_OUTCOME"] == "${{ steps.test_cache_restore.outcome }}"
+    assert filter_step["env"]["RESTORE_HIT"] == "${{ steps.test_cache_restore.outputs.cache-hit }}"
+    for s in test_steps:
+        uses = str(s.get("uses", ""))
+        assert not uses.startswith("actions/cache@"), f"test job must never write cache: {s}"
+        assert not uses.startswith("actions/cache/save@"), f"test job must never save cache: {s}"
+
+    # 3. Run test shard loads `-p tests.ci_test_cache` after `-p tests.ci_order_owned_first`.
+    run_shard = str(step_by_name["Run test shard"]["run"])
+    assert '-p tests.ci_order_owned_first "${cache_plugin_flags[@]}"' in run_shard
+    assert "cache_plugin_flags=(-p tests.ci_test_cache)" in run_shard
+    # Fragments go into a per-shard subdir so `merge-multiple` never overwrites
+    # same-named `<worker>-<pid>` fragments from different runner VMs.
+    assert 'LOP_TEST_CACHE_RECORD_DIR="$TEST_CACHE_FRAG_DIR/shard-${SHARD_INDEX}"' in run_shard
+
+    # Every best-effort cache/artifact step is time-bounded below its job timeout.
+    for s in [*test_steps, *jobs["update-test-cache"]["steps"]]:
+        if s.get("continue-on-error") is True and (
+            "cache" in str(s.get("uses", "")) or "artifact" in str(s.get("uses", ""))
+        ):
+            assert s.get("timeout-minutes") == 3, s.get("name")
+    assert jobs["update-test-cache"]["timeout-minutes"] == 20
+
+    # 4. Live test of the real Filter step: 100% cache hit keeps `head -n 1 shard_tests.txt`,
+    #    and a failing filter fails open keeping original `shard_tests.txt`.
+    filter_run = str(filter_step["run"])
+    work = tmp_path / "filter_work"
+    work.mkdir()
+    rtemp = tmp_path / "rtemp"
+    rtemp.mkdir()
+    valid_cache_bytes = gzip.compress(
+        json.dumps({"schema": 1, "paths": [], "envs": {}}).encode("utf-8")
+    )
+    fake_cache = rtemp / "cache.json.gz"
+    fake_cache.write_bytes(valid_cache_bytes)
+    trusted_dir = tmp_path / "trusted_scripts"
+    trusted_dir.mkdir()
+    (trusted_dir / "shard_tests.py").write_text(
+        (REPO_ROOT / "scripts" / "shard_tests.py").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    stub_hit = trusted_dir / "stub_all_hit.py"
+    stub_hit.write_text(
+        "import pathlib, sys\n"
+        "out = sys.argv[sys.argv.index('--out') + 1]\n"
+        "pathlib.Path(out).write_text('', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    (work / "shard_tests.txt").write_text(
+        "tests/unit/test_first.py\ntests/unit/test_second.py\n", encoding="utf-8"
+    )
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "python").symlink_to(sys.executable)
+    (bin_dir / "python3").symlink_to(sys.executable)
+    base_env = {
+        "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+        "RUNNER_TEMP": str(rtemp),
+        "GITHUB_WORKSPACE": str(work),
+        "GITHUB_STEP_SUMMARY": str(rtemp / "summary.md"),
+        "CACHE_SCRIPT": str(stub_hit),
+        "CACHE_PATH": str(fake_cache),
+    }
+    proc_hit = subprocess.run(
+        ["bash", "-e", "-c", filter_run], cwd=work, env=base_env, capture_output=True, text=True
+    )
+    assert proc_hit.returncode == 0, proc_hit.stderr
+    assert (work / "shard_tests.txt").read_text(encoding="utf-8").splitlines() == [
+        "tests/unit/test_first.py"
+    ]
+
+    # Failing filter must fail open with original shard_tests.txt intact.
+    stub_fail = trusted_dir / "stub_fail.py"
+    stub_fail.write_text("raise SystemExit(2)\n", encoding="utf-8")
+    (work / "shard_tests.txt").write_text(
+        "tests/unit/test_first.py\ntests/unit/test_second.py\n", encoding="utf-8"
+    )
+    proc_fail = subprocess.run(
+        ["bash", "-e", "-c", filter_run],
+        cwd=work,
+        env={**base_env, "CACHE_SCRIPT": str(stub_fail)},
+        capture_output=True,
+        text=True,
+    )
+    assert proc_fail.returncode == 0, proc_fail.stderr
+    assert (work / "shard_tests.txt").read_text(encoding="utf-8").splitlines() == [
+        "tests/unit/test_first.py",
+        "tests/unit/test_second.py",
+    ]
+
+    # 4b. Live test of multi-shard pinned filter-then-shard rebalancing:
+    #     run all 3 shards against a synthetic plan with skewed cached vs remaining weights,
+    #     and prove union == 100% of remaining with zero duplicates, zero gaps, balanced loads,
+    #     isolation from untrusted PR scripts/stdlib decoys, fail-closed on missing/non-hit/corrupt
+    #     pinned cache, and smoke-file fallback on empty buckets.
+    rebal_work = tmp_path / "rebal_work"
+    (rebal_work / "scripts").mkdir(parents=True)
+    (rebal_work / "tests" / "unit").mkdir(parents=True)
+    # Plant hostile untrusted PR scripts AND a stdlib-shadowing `argparse.py` decoy in
+    # `$GITHUB_WORKSPACE/scripts`: Filter MUST run under `python3 -I` and load trusted
+    # `shard_tests.py` from `Path(CACHE_SCRIPT).resolve().parent`, never from workspace.
+    (rebal_work / "scripts" / "shard_tests.py").write_text(
+        'raise RuntimeError("untrusted workspace shard_tests executed")\n',
+        encoding="utf-8",
+    )
+    (rebal_work / "scripts" / "argparse.py").write_text(
+        'raise RuntimeError("untrusted workspace argparse decoy executed")\n',
+        encoding="utf-8",
+    )
+    for name in ("test_a.py", "test_b.py", "test_c.py", "test_d.py", "test_e.py", "test_f.py"):
+        (rebal_work / "tests" / "unit" / name).write_text("def test_ok(): pass\n", encoding="utf-8")
+    # 6 tests: a,b,c are heavy remaining tests all placed on shard 0 pre-cache;
+    # d,e,f are cached hits. Rebalance must spread a,b,c evenly 1 per shard across 3 shards.
+    (rebal_work / "tests" / "durations.json").write_text(
+        json.dumps(
+            {
+                "durations": {
+                    "tests/unit/test_a.py": 100.0,
+                    "tests/unit/test_b.py": 95.0,
+                    "tests/unit/test_c.py": 90.0,
+                    "tests/unit/test_d.py": 10.0,
+                    "tests/unit/test_e.py": 10.0,
+                    "tests/unit/test_f.py": 10.0,
+                },
+                "fallback_seconds": 5.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    plan_file = rtemp / "merge-gate-plan" / "merge-gate-plan.json"
+    plan_file.parent.mkdir(parents=True, exist_ok=True)
+    plan_file.write_text(
+        json.dumps(
+            {
+                "unit_shards": [
+                    ["tests/unit/test_a.py", "tests/unit/test_b.py", "tests/unit/test_c.py"],
+                    ["tests/unit/test_d.py", "tests/unit/test_e.py"],
+                    ["tests/unit/test_f.py"],
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    stub_partial = trusted_dir / "stub_partial.py"
+    stub_partial.write_text(
+        "import pathlib, sys\n"
+        "out = sys.argv[sys.argv.index('--out') + 1]\n"
+        "pathlib.Path(out).write_text("
+        "'tests/unit/test_a.py\\ntests/unit/test_b.py\\ntests/unit/test_c.py\\n', "
+        "encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    rebal_base_env = {
+        **base_env,
+        "GITHUB_WORKSPACE": str(rebal_work),
+        "CACHE_SCRIPT": str(stub_partial),
+        "REBALANCE": "true",
+        "PINNED_KEY": "test-cache-v1-linux-py3.13-0123456789abcdef-1-1",
+        "RESTORE_OUTCOME": "success",
+        "RESTORE_HIT": "true",
+        "LANE": "tiered",
+        "PLAN_PATH": str(plan_file),
+        "SHARDS_JSON": "[0, 1, 2]",
+        "RUN_SERIAL_CONTROLS": "false",
+    }
+    shard_outputs: list[list[str]] = []
+    for idx in range(3):
+        proc_r = subprocess.run(
+            ["bash", "-e", "-c", filter_run],
+            cwd=rebal_work,
+            env={**rebal_base_env, "SHARD_INDEX": str(idx)},
+            capture_output=True,
+            text=True,
+        )
+        assert proc_r.returncode == 0, proc_r.stderr
+        shard_outputs.append(
+            (rebal_work / "shard_tests.txt").read_text(encoding="utf-8").splitlines()
+        )
+    # Each of the 3 heavy remaining files lands on its own shard (1 per shard, union == 100%).
+    assert [len(b) for b in shard_outputs] == [1, 1, 1], shard_outputs
+    assert sorted(t for b in shard_outputs for t in b) == [
+        "tests/unit/test_a.py",
+        "tests/unit/test_b.py",
+        "tests/unit/test_c.py",
+    ]
+
+    # Full-lane rebalance also loads trusted `shard_tests.collect_test_files` cleanly
+    # despite hostile `$GITHUB_WORKSPACE/scripts/{shard_tests,argparse}.py`.
+    full_outputs: list[list[str]] = []
+    for idx in range(3):
+        proc_full = subprocess.run(
+            ["bash", "-e", "-c", filter_run],
+            cwd=rebal_work,
+            env={**rebal_base_env, "LANE": "full", "SHARD_INDEX": str(idx)},
+            capture_output=True,
+            text=True,
+        )
+        assert proc_full.returncode == 0, proc_full.stderr
+        full_outputs.append(
+            (rebal_work / "shard_tests.txt").read_text(encoding="utf-8").splitlines()
+        )
+    assert [len(b) for b in full_outputs] == [1, 1, 1], full_outputs
+
+    # Fail-closed when REBALANCE=true and pinned cache is missing, restore did not hit,
+    # restore outcome was non-success, or the downloaded gzip/JSON store is corrupt/invalid.
+    corrupt_cache = rtemp / "corrupt.json.gz"
+    corrupt_cache.write_bytes(b"\x1f\x8bnot-valid-gzip")
+    bad_schema_cache = rtemp / "bad_schema.json.gz"
+    bad_schema_cache.write_bytes(
+        gzip.compress(json.dumps({"schema": True, "paths": [], "envs": {}}).encode("utf-8"))
+    )
+    for extra_env, expected_msg in (
+        ({"CACHE_PATH": str(rtemp / "missing.json.gz")}, "failing closed"),
+        ({"RESTORE_HIT": "false"}, "failing closed"),
+        ({"RESTORE_OUTCOME": "failure"}, "failing closed"),
+        ({"CACHE_PATH": str(corrupt_cache)}, "integrity validation"),
+        ({"CACHE_PATH": str(bad_schema_cache)}, "integrity validation"),
+    ):
+        proc_bad = subprocess.run(
+            ["bash", "-e", "-c", filter_run],
+            cwd=rebal_work,
+            env={**rebal_base_env, "SHARD_INDEX": "1", **extra_env},
+            capture_output=True,
+            text=True,
+        )
+        assert proc_bad.returncode != 0, extra_env
+        assert expected_msg in proc_bad.stdout, (extra_env, proc_bad.stdout, proc_bad.stderr)
+
+    # Empty rebalanced bucket falls back cleanly to 1 deterministic smoke file.
+    proc_empty_bucket = subprocess.run(
+        ["bash", "-e", "-c", filter_run],
+        cwd=rebal_work,
+        env={**rebal_base_env, "CACHE_SCRIPT": str(stub_hit), "SHARD_INDEX": "2"},
+        capture_output=True,
+        text=True,
+    )
+    assert proc_empty_bucket.returncode == 0, proc_empty_bucket.stderr
+    assert (rebal_work / "shard_tests.txt").read_text(encoding="utf-8").splitlines() == [
+        "tests/unit/test_a.py"
+    ]
+
+    # 4c. Live shell tests for `Pin shared main test-cache keys` and
+    #     `Prepare cross-branch test cache`.
+    pin_run = str(pin_step["run"])
+    curl_ok_dir = tmp_path / "curl_ok"
+    curl_ok_dir.mkdir()
+    (curl_ok_dir / "curl").write_text(
+        "#!/bin/sh\n"
+        "cat <<'JSON'\n"
+        '{"actions_caches": ['
+        '{"key": "test-cache-v1-linux-py3.13-0123456789abcdef-100-1"},'
+        '{"key": "test-cache-v1-linux-py3.13-0123456789abcdef-100-1"},'
+        '{"key": "test-cache-v1-linux-py3.13-badkey-100-1"},'
+        '{"key": "other-prefix-0123456789abcdef-100-1"},'
+        '{"key": "test-cache-v1-linux-py3.13-fedcba9876543210-99-2"}'
+        "]}\n"
+        "JSON\n",
+        encoding="utf-8",
+    )
+    (curl_ok_dir / "curl").chmod(0o755)
+    pin_out_ok = rtemp / "pin_ok.out"
+    pin_out_ok.write_text("", encoding="utf-8")
+    proc_pin_ok = subprocess.run(
+        ["bash", "-e", "-c", pin_run],
+        cwd=work,
+        env={
+            "PATH": f"{curl_ok_dir}:{bin_dir}:{os.environ.get('PATH', '')}",
+            "GH_TOKEN": "tok",
+            "GITHUB_API_URL": "https://api.example.test",
+            "GITHUB_REPOSITORY": "owner/repo",
+            "GITHUB_OUTPUT": str(pin_out_ok),
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert proc_pin_ok.returncode == 0, proc_pin_ok.stderr
+    assert pin_out_ok.read_text(encoding="utf-8").strip() == (
+        'keys=["test-cache-v1-linux-py3.13-0123456789abcdef-100-1",'
+        '"test-cache-v1-linux-py3.13-fedcba9876543210-99-2"]'
+    )
+
+    curl_fail_dir = tmp_path / "curl_fail"
+    curl_fail_dir.mkdir()
+    (curl_fail_dir / "curl").write_text("#!/bin/sh\nexit 22\n", encoding="utf-8")
+    (curl_fail_dir / "curl").chmod(0o755)
+    pin_out_fail = rtemp / "pin_fail.out"
+    pin_out_fail.write_text("", encoding="utf-8")
+    proc_pin_fail = subprocess.run(
+        ["bash", "-e", "-c", pin_run],
+        cwd=work,
+        env={
+            "PATH": f"{curl_fail_dir}:{bin_dir}:{os.environ.get('PATH', '')}",
+            "GH_TOKEN": "tok",
+            "GITHUB_API_URL": "https://api.example.test",
+            "GITHUB_REPOSITORY": "owner/repo",
+            "GITHUB_OUTPUT": str(pin_out_fail),
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert proc_pin_fail.returncode == 0, proc_pin_fail.stderr
+    assert pin_out_fail.read_text(encoding="utf-8").strip() == "keys=[]"
+
+    # Live `Prepare cross-branch test cache` test against a real 2-commit git repo
+    # so `HEAD^1` extraction of all 4 scripts is exercised end-to-end.
+    prep_repo = tmp_path / "prep_repo"
+    (prep_repo / "scripts").mkdir(parents=True)
+    git_env = {
+        **os.environ,
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_SYSTEM": "/dev/null",
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+    }
+    subprocess.run(["git", "init", "-q"], cwd=prep_repo, env=git_env, check=True)
+    fake_env_key = "0123456789abcdef0123456789abcdef"
+    (prep_repo / "scripts" / "test_cache.py").write_text(
+        f'import sys\nif len(sys.argv) > 1 and sys.argv[1] == "env-key": print("{fake_env_key}")\n',
+        encoding="utf-8",
+    )
+    for helper in ("affected_tests.py", "ci_scope.py", "shard_tests.py"):
+        (prep_repo / "scripts" / helper).write_text("# trusted base\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=prep_repo, env=git_env, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=prep_repo, env=git_env, check=True)
+    # Second commit mutates scripts/test_cache.py so HEAD != HEAD^1; PR prep must extract HEAD^1.
+    (prep_repo / "scripts" / "test_cache.py").write_text(
+        'raise SystemExit("untrusted PR HEAD executed")\n', encoding="utf-8"
+    )
+    subprocess.run(["git", "add", "."], cwd=prep_repo, env=git_env, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "pr"], cwd=prep_repo, env=git_env, check=True)
+
+    def _run_prep(overrides: dict[str, str]) -> tuple[dict[str, str], str]:
+        out_file = rtemp / f"prep_{len(list(rtemp.glob('prep_*.out')))}.out"
+        out_file.write_text("", encoding="utf-8")
+        prep_rtemp = rtemp / f"prep_rt_{out_file.stem}"
+        prep_rtemp.mkdir()
+        env = {
+            "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+            "RUNNER_TEMP": str(prep_rtemp),
+            "GITHUB_WORKSPACE": str(prep_repo),
+            "GITHUB_OUTPUT": str(out_file),
+            "EVENT": "pull_request",
+            "SCHEDULE": "",
+            "TIER": "2",
+            "LANE": "tiered",
+            "LANE_REASON": "Tier 2",
+            "HAS_FULL_SUITE_LABEL": "false",
+            "SHARDS_JSON": "[0, 1]",
+            "PINNED_TEST_CACHE_KEYS": ('["test-cache-v1-linux-py3.13-0123456789abcdef-42-1"]'),
+            "RECORD_TEST_CACHE": "false",
+            **overrides,
+        }
+        proc = subprocess.run(
+            ["bash", "-e", "-c", prep_run],
+            cwd=prep_repo,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, proc.stderr
+        parsed_out: dict[str, str] = {}
+        for line in out_file.read_text(encoding="utf-8").splitlines():
+            k, _, v = line.partition("=")
+            parsed_out[k] = v
+        return parsed_out, proc.stdout
+
+    # (a) Multi-shard tiered PR with matching pinned key enables exact-key rebalance and extracts
+    #     all 4 trusted HEAD^1 modules (ignoring hostile HEAD `scripts/test_cache.py`).
+    out_multi, _ = _run_prep({})
+    assert out_multi["lookup"] == "true"
+    assert out_multi["rebalance"] == "true"
+    assert out_multi["restore_key"] == "test-cache-v1-linux-py3.13-0123456789abcdef-42-1"
+    assert out_multi["restore_fallback_keys"] == ""
+    extracted_dir = Path(out_multi["script"]).parent
+    assert sorted(p.name for p in extracted_dir.glob("*.py")) == [
+        "affected_tests.py",
+        "ci_scope.py",
+        "shard_tests.py",
+        "test_cache.py",
+    ]
+
+    # (b) Single-shard tiered PR keeps pinned exact restore_key with rebalance=false.
+    out_single, _ = _run_prep({"SHARDS_JSON": "[0]"})
+    assert out_single["lookup"] == "true"
+    assert out_single["rebalance"] == "false"
+    assert out_single["restore_key"] == "test-cache-v1-linux-py3.13-0123456789abcdef-42-1"
+
+    # (c) Automatic unplaced Tier 3B PR enables lookup + rebalance; explicit `run-full-suite`
+    #     or hard-denylist Tier 3B stays 100% uncached.
+    out_t3b_auto, _ = _run_prep(
+        {
+            "TIER": "3b",
+            "LANE": "full",
+            "LANE_REASON": "Tier 3B: unplaced script scripts/foo.py",
+            "SHARDS_JSON": "[0, 1, 2, 3, 4, 5]",
+        }
+    )
+    assert out_t3b_auto["lookup"] == "true"
+    assert out_t3b_auto["rebalance"] == "true"
+
+    for blocked_overrides in (
+        {
+            "TIER": "3b",
+            "LANE": "full",
+            "LANE_REASON": "Tier 3B: unplaced script scripts/foo.py",
+            "HAS_FULL_SUITE_LABEL": "true",
+        },
+        {
+            "TIER": "3b",
+            "LANE": "full",
+            "LANE_REASON": "Tier 3B: workflow/CI edit",
+        },
+    ):
+        out_blocked, _ = _run_prep(blocked_overrides)
+        assert out_blocked["lookup"] == "false"
+        assert out_blocked["rebalance"] == "false"
+
+    # (d) Non-list JSON in PINNED_TEST_CACHE_KEYS must not crash or drop shard_count.
+    out_nonlist, stdout_nonlist = _run_prep(
+        {"PINNED_TEST_CACHE_KEYS": '{"unexpected": true}', "SHARDS_JSON": "[0, 1]"}
+    )
+    assert out_nonlist["lookup"] == "true"
+    assert out_nonlist["pinned_key"] == ""
+    assert out_nonlist["rebalance"] == "false"
+    assert out_nonlist["restore_fallback_keys"] == "test-cache-v1-linux-py3.13-0123456789abcdef-"
+    assert "shards=2" in stdout_nonlist
+
+    # (e) Full release-bump push on main records fragments without lookup or rebalance.
+    (prep_repo / "scripts" / "test_cache.py").write_text(
+        f'import sys\nif len(sys.argv) > 1 and sys.argv[1] == "env-key": print("{fake_env_key}")\n',
+        encoding="utf-8",
+    )
+    out_push, _ = _run_prep(
+        {
+            "EVENT": "push",
+            "TIER": "full",
+            "LANE": "full",
+            "RECORD_TEST_CACHE": "true",
+            "SHARDS_JSON": "[0, 1, 2, 3, 4, 5]",
+        }
+    )
+    assert out_push["lookup"] == "false"
+    assert out_push["record"] == "true"
+    assert out_push["rebalance"] == "false"
+
+    # 5. `update-test-cache` job invariants & live env-key agreement check.
+    upd = jobs["update-test-cache"]
+    assert upd["needs"] == ["test"]
+    assert upd["permissions"] == {"contents": "read", "actions": "write"}
+    assert "github." not in str(upd["if"])
+    upd_steps = {s.get("name"): s for s in upd["steps"]}
+    save_step = upd_steps["Save updated shared main test cache"]
+    assert save_step["uses"] == "actions/cache/save@v4"
+    assert "github.ref == 'refs/heads/main'" in str(save_step["if"])
+    assert "steps.merge.outputs.changed == 'true'" in str(save_step["if"])
+    prune_step = upd_steps["Prune older test-cache generations"]
+    assert "steps.save.outcome == 'success'" in str(prune_step["if"])
+    assert '--prune-prefix-only "test-cache-v1-linux-py3.13-"' in str(prune_step["run"])
+    assert "--keep-main-per-family 2" in str(prune_step["run"])
+    # The prune argv must parse under the real helper's argparse (a stray flag
+    # such as `--apply` would exit 2 and, behind continue-on-error, silently
+    # leave every generation in place).
+    import shlex
+
+    from scripts import prune_actions_caches
+
+    prune_cmd = " ".join(
+        line.strip().rstrip("\\").strip()
+        for line in str(prune_step["run"]).splitlines()
+        if line.strip() and not line.strip().startswith(("if ", "fi"))
+    )
+    argv = shlex.split(prune_cmd)
+    argv = argv[argv.index("scripts/prune_actions_caches.py") + 1 :]
+    parsed = prune_actions_caches.build_parser().parse_args(
+        [a.replace("$GITHUB_REPOSITORY", "owner/repo") for a in argv]
+    )
+    assert parsed.prune_prefix_only == "test-cache-v1-linux-py3.13-"
+    assert parsed.keep_main_per_family == 2
+    assert parsed.dry_run is False
+
+    # Live execution of `Resolve verified shard env key` step:
+    resolve_run = str(upd_steps["Resolve verified shard env key"]["run"])
+    frags_ok = tmp_path / "frags_ok"
+    frags_ok.mkdir()
+    good_key = "a" * 32
+    (frags_ok / "env_key-0.txt").write_text(good_key + "\n", encoding="utf-8")
+    (frags_ok / "env_key-1.txt").write_text(good_key + "\n", encoding="utf-8")
+    (frags_ok / "fragment-gw0-1.json").write_text("{}", encoding="utf-8")
+    gh_out_ok = tmp_path / "gh_out_ok.txt"
+    gh_out_ok.write_text("", encoding="utf-8")
+    res_ok = subprocess.run(
+        ["bash", "-e", "-c", resolve_run],
+        env={
+            "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+            "FRAG_DIR": str(frags_ok),
+            "GITHUB_OUTPUT": str(gh_out_ok),
+            "RUNNER_TEMP": str(rtemp),
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert res_ok.returncode == 0, res_ok.stderr
+    assert f"valid=true\nenv_key={good_key}\nkey_prefix={good_key[:16]}\n" in gh_out_ok.read_text()
+
+    # Mismatched shard env keys fail closed (`valid=false`).
+    (frags_ok / "env_key-1.txt").write_text("b" * 32 + "\n", encoding="utf-8")
+    gh_out_bad = tmp_path / "gh_out_bad.txt"
+    gh_out_bad.write_text("", encoding="utf-8")
+    res_bad = subprocess.run(
+        ["bash", "-e", "-c", resolve_run],
+        env={
+            "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+            "FRAG_DIR": str(frags_ok),
+            "GITHUB_OUTPUT": str(gh_out_bad),
+            "RUNNER_TEMP": str(rtemp),
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert res_bad.returncode == 0, res_bad.stderr
+    assert "valid=false" in gh_out_bad.read_text()
+
+
+def test_warm_import_fast_path_scales_and_invalidates_across_files_and_swaps(
+    tmp_path: Path,
+) -> None:
+    """Tight-loop function-local imports stay fast and keep exact dependency attribution."""
+    repo = _make_mini_repo(tmp_path)
+    pkg = repo / "local_operator" / "hot"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "leaf.py").write_text("VAL = 1\n", encoding="utf-8")
+    (pkg / "alt.py").write_text("VAL = 2\n", encoding="utf-8")
+    (pkg / "sub.py").write_text("SUB_VAL = 3\n", encoding="utf-8")
+    (pkg / "caller.py").write_text(
+        "def read_rel() -> int:\n"
+        "    from .leaf import VAL\n"
+        "    return VAL\n"
+        "def read_abs() -> int:\n"
+        "    from local_operator.hot.leaf import VAL\n"
+        "    return VAL\n",
+        encoding="utf-8",
+    )
+    # M2 setup: top-level package whose __init__.py reads a data file on cold import.
+    toppkg = repo / "toppkg"
+    toppkg.mkdir(parents=True)
+    fx = repo / "fixtures"
+    fx.mkdir()
+    (fx / "top.txt").write_text("v1\n", encoding="utf-8")
+    (toppkg / "__init__.py").write_text(
+        "from pathlib import Path\n"
+        "TOP = (\n"
+        "    Path(__file__).resolve().parents[1] / 'fixtures' / 'top.txt'\n"
+        ").read_text().strip()\n",
+        encoding="utf-8",
+    )
+    (toppkg / "child.py").write_text("CHILD = 1\n", encoding="utf-8")
+
+    # Non-tautological sys.modules swap: synthesize a ModuleType pointing __file__
+    # at alt.py WITHOUT importing alt.py, so ONLY the `is warm_mod` identity check
+    # on the memoized fast path can attribute alt.py to test_hot_one.py!
+    (repo / "tests" / "unit" / "test_hot_one.py").write_text(
+        "import sys, types\n"
+        "from pathlib import Path\n"
+        "from local_operator.hot import caller\n"
+        "def test_tight_loop():\n"
+        "    total = 0\n"
+        "    for _ in range(5000):\n"
+        "        total += caller.read_rel() + caller.read_abs()\n"
+        "    assert total == 10000\n"
+        "def test_sys_modules_swap_without_importing_alt(monkeypatch):\n"
+        "    alt_path = str(\n"
+        "        Path(__file__).resolve().parents[2] / 'local_operator' / 'hot' / 'alt.py'\n"
+        "    )\n"
+        "    fake = types.ModuleType('local_operator.hot.leaf')\n"
+        "    fake.__file__ = alt_path\n"
+        "    fake.VAL = 2\n"
+        "    monkeypatch.setitem(sys.modules, 'local_operator.hot.leaf', fake)\n"
+        "    from local_operator.hot.leaf import VAL\n"
+        "    assert VAL == 2\n"
+        "def test_exotic_fromlist_bool_and_single_use_iterator():\n"
+        "    mod_bool = __import__('local_operator.hot.leaf', fromlist=True)\n"
+        "    assert mod_bool.VAL == 1\n"
+        "    mod_iter = __import__('local_operator.hot', fromlist=iter(['sub']))\n"
+        "    assert mod_iter.sub.SUB_VAL == 3\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_hot_two.py").write_text(
+        "from local_operator.hot import caller\n"
+        "def test_second_file_warm_import():\n"
+        "    assert caller.read_rel() == 1 and caller.read_abs() == 1\n",
+        encoding="utf-8",
+    )
+    # M2 regression: child already in sys.modules while top-level `toppkg` is absent;
+    # test_m2_first cold-imports toppkg via `import toppkg.child` (CPython loads
+    # `toppkg/__init__.py` because fromlist is empty), then test_m2_second imports
+    # toppkg warm. Editing fixtures/top.txt must miss BOTH.
+    (repo / "tests" / "unit" / "test_m2_first.py").write_text(
+        "import sys, types\n"
+        "def test_warm_child_missing_parent():\n"
+        "    stub = types.ModuleType('toppkg.child')\n"
+        "    stub.CHILD = 1\n"
+        "    sys.modules['toppkg.child'] = stub\n"
+        "    sys.modules.pop('toppkg', None)\n"
+        "    import toppkg.child\n"
+        "    assert toppkg.TOP == 'v1'\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_m2_second.py").write_text(
+        "def test_reads_warm_toppkg():\n" "    import toppkg as tp\n" "    assert tp.TOP == 'v1'\n",
+        encoding="utf-8",
+    )
+    cache_path = tmp_path / "hot.json.gz"
+    targets = [
+        "tests/unit/test_hot_one.py",
+        "tests/unit/test_hot_two.py",
+        "tests/unit/test_m2_first.py",
+        "tests/unit/test_m2_second.py",
+    ]
+
+    import time
+
+    t0 = time.monotonic()
+    rc, stats = _run_pytest_record(repo, targets, cache_path, workers="0")
+    elapsed = time.monotonic() - t0
+    assert rc == 0
+    assert stats.cached == 4
+    assert elapsed < 15.0, f"5,000 tight-loop warm imports took {elapsed:.2f}s"
+    assert set(tc.filter_targets(repo, cache_path, targets).hits) == set(targets)
+
+    # Editing leaf.py must invalidate BOTH test_hot_one and test_hot_two.
+    (pkg / "leaf.py").write_text("VAL = 99\n", encoding="utf-8")
+    fres_leaf = tc.filter_targets(repo, cache_path, targets[:2])
+    assert set(fres_leaf.misses) == set(targets[:2])
+
+    # Restore leaf.py; editing alt.py (ONLY seen via synthetic sys.modules swap)
+    # must invalidate test_hot_one while keeping test_hot_two warm!
+    (pkg / "leaf.py").write_text("VAL = 1\n", encoding="utf-8")
+    assert set(tc.filter_targets(repo, cache_path, targets[:2]).hits) == set(targets[:2])
+    (pkg / "alt.py").write_text("VAL = 42\n", encoding="utf-8")
+    fres_alt = tc.filter_targets(repo, cache_path, targets[:2])
+    assert fres_alt.misses == ("tests/unit/test_hot_one.py",)
+    assert fres_alt.hits == ("tests/unit/test_hot_two.py",)
+
+    # M2: editing fixtures/top.txt must invalidate BOTH test_m2_first and test_m2_second!
+    (fx / "top.txt").write_text("v2\n", encoding="utf-8")
+    fres_m2 = tc.filter_targets(repo, cache_path, targets[2:])
+    assert set(fres_m2.misses) == set(targets[2:])

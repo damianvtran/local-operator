@@ -524,6 +524,7 @@ def _consumer_defaults() -> dict[str, object]:
     consumers.update(_monitor_consumer_defaults())
     consumers.update(_supplements_consumer_defaults())
     consumers.update(_team_bridge_consumer_defaults())
+    consumers.update(_vpn_consumer_defaults())
     # ``asks.lapsed_visible_for``'s reader table lives beside its consumer in
     # the stdlib-only store; the registry row carries a literal (D7).
     from local_operator.asks.store import DEFAULT_LAPSED_VISIBLE_FOR
@@ -781,6 +782,23 @@ def _team_bridge_consumer_defaults() -> dict[str, object]:
             DEFAULT_TEAM_BRIDGE_SCREENING_UNADDRESSED_BUDGET_PER_HOUR
         ),
         "team_bridge.session": DEFAULT_TEAM_BRIDGE_SESSION,
+    }
+
+
+def _vpn_consumer_defaults() -> dict[str, object]:
+    """The registry's ``vpn.*`` rows, asked of the stdlib-only reader module."""
+    from local_operator.vpn.settings import (
+        DEFAULT_VPN_DEFER_WHILE_ACTIVE_S,
+        DEFAULT_VPN_ENABLED,
+        DEFAULT_VPN_PREVENT_IDLE_SLEEP,
+        DEFAULT_VPN_PROFILES,
+    )
+
+    return {
+        "vpn.enabled": DEFAULT_VPN_ENABLED,
+        "vpn.profiles": DEFAULT_VPN_PROFILES,
+        "vpn.defer_while_active_s": DEFAULT_VPN_DEFER_WHILE_ACTIVE_S,
+        "vpn.prevent_idle_sleep": DEFAULT_VPN_PREVENT_IDLE_SLEEP,
     }
 
 

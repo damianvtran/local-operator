@@ -283,8 +283,10 @@ async def test_the_ping_re_reads_the_prefix_the_next_turn_sends(
         new_entries = session._transcript.entries()[len(entries_before) :]
         assert all(getattr(e, "type", "") == "custom" for e in new_entries)
         assert [e.payload.get("custom_type") for e in new_entries] == [
-            "wake_schedules"
-        ], "only the re-armed wake row is persisted"
+            keepalive.KEEPALIVE_FIRE_CUSTOM_TYPE,
+            "wake_schedules",
+        ], "only the fire's outcome and the re-armed wake row are persisted"
+        assert new_entries[0].payload["details"]["outcome"] == "sent"
         (rearmed,) = _keepalive_rows(session)
         assert rearmed.attempt == 1 and rearmed.id != row.id
         assert rearmed.cache_anchor_ms >= row.cache_anchor_ms
@@ -316,7 +318,10 @@ async def test_turn_end_arms_one_row_and_replaces_it(tmp_path) -> None:
         assert first.hidden and first.kind == "cache_keepalive" and first.attempt == 0
         assert first.id == keepalive.row_id(first.cache_anchor_ms)
         assert first.next_due_at == first.cache_anchor_ms + 3_300_000
-        assert first.prefix_digest == await session._keepalive_prefix_digest()
+        assert (first.prefix_digest, first.prefix_message_count) == (
+            await session._keepalive_prefix_digest()
+        )
+        assert first.prefix_message_count == len(session._context.messages)
         await session.prompt("again")
         await _drain(session)
         (second,) = _keepalive_rows(session)
@@ -371,6 +376,336 @@ async def test_a_changed_prefix_sends_nothing(tmp_path) -> None:
         await session._run_cache_keepalive(row.model_copy(update={"prefix_digest": "stale"}))
         await _drain(session)
         assert len(wire.bodies) == 2
+        # Durable: the refusal and its reason outlive the rotating runtime log.
+        record = session._transcript.latest_custom(keepalive.KEEPALIVE_FIRE_CUSTOM_TYPE)
+        assert record is not None
+        assert (record["outcome"], record["reason"]) == ("not_sent", "prefix_changed")
+        assert record["row_id"] == row.id
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("relaunch", [False, True])
+async def test_a_turn_ending_on_a_todo_reminder_still_pings(tmp_path, relaunch: bool) -> None:
+    """The production failure: the chief of staff almost always has open todos.
+
+    Her turns end on the todo guardrail's reminder, which lives only in memory,
+    and its continuation's ``session_state`` row is journalled ahead of the
+    reply it follows in memory. The arm hashed that live list; the relaunched
+    runtime the supervisor boots for the row rebuilds the context from the
+    transcript, so every overnight fire refused ``prefix_changed`` (three of
+    three on 2026-12-01, reproduced on a copy of her transcript).
+    """
+    from local_operator.harness.message_types import TODO_REMINDER_MESSAGE_TYPE
+    from local_operator.tools import builtin
+
+    session_id = "keepalive-todo"
+    nudged = _signed(4, read=CONTEXT_READ + TAIL_WRITE, write_1h=40, tool=False)
+    wire = Wire([*TURN, nudged, PING])
+    state = {"goal": "g"}
+
+    def build() -> Session:
+        return Session(
+            model=THINKING_SPEC,
+            stream_fn=wire,
+            tools=[_bash()],
+            transcript=Transcript(tmp_path / "sess"),
+            system_blocks_provider=_provider(state),
+            session_id=session_id,
+        )
+
+    builtin.TODO_STORE[session_id] = [{"text": "check the deploy", "status": "pending"}]
+    session = build()
+    try:
+        await session.prompt("go")
+        await _drain(session)
+        assert any(
+            getattr(m, "custom_type", "") == TODO_REMINDER_MESSAGE_TYPE
+            for m in session._context.messages
+        ), "the turn ended on a todo reminder, as hers do"
+        (row,) = _keepalive_rows(session)
+        if relaunch:
+            await session.dispose()
+            session = build()
+            (row,) = _keepalive_rows(session)
+        await session._run_cache_keepalive(row)
+        await _drain(session)
+        assert len(wire.bodies) == 4, "the ping was sent"
+        assert wire.requests[3].purpose == "cache_keepalive"
+        record = session._transcript.latest_custom(keepalive.KEEPALIVE_FIRE_CUSTOM_TYPE)
+        assert record is not None and record["outcome"] == "sent", record
+    finally:
+        builtin.TODO_STORE.pop(session_id, None)
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_a_state_delta_journalled_ahead_of_its_reply_still_pings(tmp_path) -> None:
+    """Review R1-2: the measured swap, with the ids hashed in order.
+
+    The todo continuation commits a ``session_state`` delta before the reply
+    it follows in memory is journalled, so the live list and the transcript's
+    replay hold the same rows in different orders (the chief of staff's 1,119
+    ids, two adjacent swapped). Both ends hash the replay, so the relaunched
+    runtime the fire runs in still matches without an order-free hash — but the
+    match only proves the journal projection did not change, not that the ping
+    re-sends the bytes the previous request cached. The swap sits inside the
+    cached span from the turn after the one that made it, so the first ping
+    after a relaunch pays one cache write for the span after the swap and the
+    chain ends on ``low_read`` if the read falls below half the context.
+    """
+    from local_operator.tools import builtin
+
+    session_id = "keepalive-swap"
+    calls = {"n": 0}
+
+    def blocks(model_label: str = "") -> list[str]:
+        # The state moves once, between the turn's last call and the todo
+        # continuation, as an operator's goal edit or a new ask would.
+        calls["n"] += 1
+        return ["standing instructions", "tools", "environment", "g" if calls["n"] < 3 else "g2"]
+
+    setattr(blocks, "append_only_state", True)
+    nudged = _signed(4, read=CONTEXT_READ + TAIL_WRITE, write_1h=40, tool=False)
+    wire = Wire([*TURN, nudged, PING])
+
+    def build() -> Session:
+        return Session(
+            model=THINKING_SPEC,
+            stream_fn=wire,
+            tools=[_bash()],
+            transcript=Transcript(tmp_path / "sess"),
+            system_blocks_provider=blocks,
+            session_id=session_id,
+        )
+
+    builtin.TODO_STORE[session_id] = [{"text": "check the deploy", "status": "pending"}]
+    session = build()
+    try:
+        await session.prompt("go")
+        await _drain(session)
+        replayed = [m.id for m in session._transcript.build_llm_history()]
+        live = [m.id for m in session._context.messages if m.id in set(replayed)]
+        assert sorted(live) == sorted(replayed) and live != replayed, "the swap is reproduced"
+        await session.dispose()
+        session = build()
+        (row,) = _keepalive_rows(session)
+        await session._run_cache_keepalive(row)
+        await _drain(session)
+        record = session._transcript.latest_custom(keepalive.KEEPALIVE_FIRE_CUSTOM_TYPE)
+        assert record is not None and record["outcome"] == "sent", record
+        assert len(wire.bodies) == 4 and wire.requests[3].purpose == "cache_keepalive"
+    finally:
+        builtin.TODO_STORE.pop(session_id, None)
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("notice", ["mcp_recovery", "credential"])
+async def test_a_live_only_notice_mid_day_still_pings_after_a_relaunch(
+    tmp_path, notice: str
+) -> None:
+    """Review R1-1: an MCP recovery or a credential notice is never journalled.
+
+    Both enter the live context and are deliberately not persisted, so a digest
+    over the live list could never be matched by the relaunched runtime the
+    fire runs in: an MCP grant that expires and recovers during the day ended
+    every overnight chain on ``prefix_changed``. The digest reads the
+    transcript's projection instead, which no live-only kind can enter.
+    """
+    from local_operator.harness.message_types import (
+        SESSION_CREDENTIAL_MESSAGE_TYPE,
+        SESSION_MCP_RECOVERY_MESSAGE_TYPE,
+    )
+
+    second = _signed(3, read=CONTEXT_READ + TAIL_WRITE, write_1h=40, tool=False)
+    ping = _signed(4, read=CONTEXT_READ + TAIL_WRITE + 40, write_1h=60, tool=False)
+    wire = Wire([*TURN, second, ping])
+    state = {"goal": "g"}
+    session = _session(tmp_path, wire, state)
+    try:
+        await session.prompt("go")
+        await _drain(session)
+        if notice == "mcp_recovery":
+            await session.journal_mcp_recovery("minerva-qa", 7)
+            custom_type = SESSION_MCP_RECOVERY_MESSAGE_TYPE
+        else:
+            session.journal_credential_change("DEPLOY_TOKEN")
+            custom_type = SESSION_CREDENTIAL_MESSAGE_TYPE
+        await _drain(session)
+        await session.prompt("again")
+        await _drain(session)
+        assert any(
+            getattr(m, "custom_type", "") == custom_type for m in session._context.messages
+        ), "the notice reached the live context, as in production"
+        assert all(
+            e.payload.get("custom_type") != custom_type for e in session._transcript.entries()
+        ), "and was never journalled"
+        await session.dispose()
+        session = _session(tmp_path, wire, state)
+        (row,) = _keepalive_rows(session)
+        await session._run_cache_keepalive(row)
+        await _drain(session)
+        record = session._transcript.latest_custom(keepalive.KEEPALIVE_FIRE_CUSTOM_TYPE)
+        assert record is not None and record["outcome"] == "sent", record
+        assert len(wire.bodies) == 4 and wire.requests[3].purpose == "cache_keepalive"
+    finally:
+        await session.dispose()
+
+
+def test_the_fire_record_is_bookkeeping() -> None:
+    """Review R1-3: an overnight fire must not move the session's activity clock.
+
+    The literal in ``transcript.BOOKKEEPING_CUSTOM_TYPES`` is pinned against the
+    writer's constant (the transcript module does not import the compaction
+    package).
+    """
+    from local_operator.session.transcript import BOOKKEEPING_CUSTOM_TYPES
+
+    assert keepalive.KEEPALIVE_FIRE_CUSTOM_TYPE in BOOKKEEPING_CUSTOM_TYPES
+
+
+@pytest.mark.asyncio
+async def test_a_fire_record_keeps_the_transcript_mtime(tmp_path) -> None:
+    import os
+
+    wire = Wire([*TURN])
+    session = _session(tmp_path, wire, {"goal": "g"})
+    try:
+        await session.prompt("go")
+        await _drain(session)
+        (row,) = _keepalive_rows(session)
+        path = tmp_path / "sess" / "transcript.jsonl"
+        past = time.time() - 3600
+        os.utime(path, (past, past))
+        before = path.stat().st_mtime_ns
+        size = path.stat().st_size
+        await session._record_keepalive_fire(row, "not_sent", "prefix_changed")
+        assert path.stat().st_size > size, "the record was written"
+        assert path.stat().st_mtime_ns == before
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("relaunch", [False, True])
+async def test_a_peer_message_appended_after_the_arm_still_pings(tmp_path, relaunch: bool) -> None:
+    """The regression: a quiet peer message between arm and fire is uncached tail.
+
+    The chief of staff gets one every ~30 min without a turn; hashing the
+    arm-time LAST message id refused every overnight fire as ``prefix_changed``.
+    """
+    wire = Wire([*TURN, PING, NEXT])
+    session = _session(tmp_path, wire, {"goal": "g"})
+    try:
+        await session.prompt("go")
+        await _drain(session)
+        (row,) = _keepalive_rows(session)
+        await session.receive_peer_message("status: all green", mode="mailbox")
+        assert len(session._context.messages) == row.prefix_message_count + 1
+        if relaunch:
+            await session.dispose()
+            session = _session(tmp_path, wire, {"goal": "g"})
+            (row,) = _keepalive_rows(session)
+            assert len(session._context.messages) == row.prefix_message_count + 1
+        await session._run_cache_keepalive(row)
+        await _drain(session)
+        assert len(wire.bodies) == 3, "the ping was sent"
+        assert wire.requests[2].purpose == "cache_keepalive"
+        (rearmed,) = _keepalive_rows(session)
+        assert rearmed.attempt == 1 and rearmed.id != row.id
+        # The re-arm hashes the context it pinged, peer message included.
+        assert rearmed.prefix_message_count == row.prefix_message_count + 1
+        await session.prompt("next")
+    finally:
+        await session.dispose()
+
+    last_turn, ping, following = wire.bodies[1], wire.bodies[2], wire.bodies[3]
+    k = len(last_turn["messages"])
+    assert _strip(ping, "tools") == _strip(following, "tools") == _strip(last_turn, "tools")
+    assert _strip(ping, "system") == _strip(following, "system") == _strip(last_turn, "system")
+    cached = _without_cache_control(last_turn["messages"])
+    assert _without_cache_control(ping["messages"][:k]) == cached
+    assert _without_cache_control(following["messages"][:k]) == cached
+    # The peer message IS the uncached tail the ping writes: it sits one past
+    # the last turn's final reply, so the ping's write covers it, and the
+    # following turn's body carries those same bytes — the reason that turn can
+    # read the ping's write back. The comparison has to run through the peer
+    # message's index (k + 1); stopping at the reply (k) proves only the span
+    # below it.
+    peer_index = next(
+        (
+            index
+            for index, message in enumerate(ping["messages"])
+            if "status: all green" in json.dumps(message)
+        ),
+        None,
+    )
+    assert peer_index is not None, "the ping body carries the peer message"
+    assert peer_index == k + 1, "the peer message is the first message after the cached span"
+    assert _without_cache_control(ping["messages"][: peer_index + 1]) == _without_cache_control(
+        following["messages"][: peer_index + 1]
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rewrite", ["replace_head", "drop_middle", "truncate"])
+async def test_history_rewritten_inside_the_recorded_span_sends_nothing(
+    tmp_path, rewrite: str
+) -> None:
+    """Compaction (or anything) moving a message the arm hashed still refuses."""
+    wire = Wire([*TURN])
+    session = _session(tmp_path, wire, {"goal": "g"})
+    try:
+        await session.prompt("go")
+        await _drain(session)
+        (row,) = _keepalive_rows(session)
+        messages = list(session._context.messages)
+        assert len(messages) >= 3
+        if rewrite == "replace_head":
+            messages[0] = messages[0].model_copy(update={"id": "summary-epoch"})
+        elif rewrite == "drop_middle":
+            # Same length as the arm saw: a later message slid into the span.
+            del messages[1]
+            messages.append(messages[-1].model_copy(update={"id": "appended"}))
+        else:
+            del messages[-1]
+        session._context.messages = messages
+        await session._run_cache_keepalive(row)
+        await _drain(session)
+        assert len(wire.bodies) == 2, "no ping"
+        assert _keepalive_rows(session) == [], "the chain is cleared"
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("moved", ["system", "tools"])
+async def test_a_changed_system_or_tool_array_sends_nothing(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, moved: str
+) -> None:
+    wire = Wire([*TURN])
+    session = _session(tmp_path, wire, {"goal": "g"})
+    try:
+        await session.prompt("go")
+        await _drain(session)
+        (row,) = _keepalive_rows(session)
+        if moved == "system":
+            real = session._read_only_system_blocks
+
+            async def moved_blocks() -> tuple[list[str], list[str]]:
+                desired, sent = await real()
+                return desired, ["a new epoch", *sent[1:]]
+
+            monkeypatch.setattr(session, "_read_only_system_blocks", moved_blocks)
+        else:
+            tools = [*session._side_channel_tools(), _bash().model_copy(update={"name": "read"})]
+            monkeypatch.setattr(session, "_side_channel_tools", lambda: tools)
+        await session._run_cache_keepalive(row)
+        await _drain(session)
+        assert len(wire.bodies) == 2, "no ping"
+        assert _keepalive_rows(session) == []
     finally:
         await session.dispose()
 

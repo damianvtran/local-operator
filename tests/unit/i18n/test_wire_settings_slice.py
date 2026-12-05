@@ -24,6 +24,9 @@ catalogue; no existing slot changes. The ``mcp.search_snippet_chars`` row
 (PR #4525) adds two more (label and help), copied the same way, and so does
 the ``mcp.result_text_rendering`` row and the
 ``web_search.claude_subscription_search`` row (PR #4569).
+The ``vpn`` section and its four rows (``vpn.enabled``, ``vpn.profiles``,
+``vpn.defer_while_active_s``, ``vpn.prevent_idle_sleep``) add nineteen slots
+the same way, copied byte-for-byte from ``wire.vpn``; no existing slot changes.
 
 The second test pins the resolution PATH: the registry's strings must come
 through the `wire.settings` catalogue (not from leftovers), and an unknown

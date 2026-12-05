@@ -248,6 +248,11 @@ BOOKKEEPING_CUSTOM_TYPES: frozenset[str] = frozenset(
         # the compaction package).
         "compaction_idle_pass",
         "compaction_idle_declined",
+        # The cache keep-alive's per-fire outcome record
+        # (``Session._record_keepalive_fire``): written overnight with the
+        # operator away. Literal pinned against
+        # ``keepalive.KEEPALIVE_FIRE_CUSTOM_TYPE`` by a unit test, as above.
+        "cache_keepalive_fire",
         # Each finite display proof has its own deterministic key. Unlike the
         # hot checkpoint this archive must survive compaction of later turns.
         "frontend_peer_cycle_display_v1",
@@ -1383,6 +1388,11 @@ class TranscriptPage:
     #: only if its inode/size/mtime did not change during the read. A raced page
     #: remains a legacy read but cannot borrow authority from a newer index.
     source_signature: tuple[int, int, float] | None = field(default=None, compare=False)
+    #: The descriptor can belong to a materialized archive, whose inode is not
+    #: the canonical plain journal's. Keep that distinction even on a raced read.
+    source_is_plain: bool | None = field(default=None, compare=False)
+    #: The compressed source of the descriptor, not the cache file's identity.
+    archive_generation: compression.ArchiveGeneration | None = field(default=None, compare=False)
 
 
 def _page_source_signature(st: os.stat_result) -> tuple[int, int, float]:
@@ -1854,6 +1864,7 @@ def _read_around_page(
     cursor_offset_hint: int | None = None,
     anchor_end: int | None = None,
     expected_source: tuple[int, int, int, int, int] | None = None,
+    archive_proof: compression.ArchiveReadProof | None = None,
 ) -> TranscriptPage:
     """The anchored page behind ``read_transcript_page(around_id=...)``.
 
@@ -1966,11 +1977,26 @@ def _read_around_page(
         if strict and not after:
             has_newer = located_end < end_of_file
         page = tuple(reversed(older[:before])) + (anchor,) + tuple(newer[:after])
-        verified = source if _page_source_signature(os.fstat(handle.fileno())) == source else None
-        return TranscriptPage(page, has_older, False, has_newer, source_signature=verified)
+        end_stat = os.fstat(handle.fileno())
+        verified = source if _page_source_signature(end_stat) == source else None
+        return TranscriptPage(
+            page,
+            has_older,
+            False,
+            has_newer,
+            source_signature=verified,
+            archive_generation=(
+                archive_proof.for_descriptor(end_stat) if verified and archive_proof else None
+            ),
+        )
 
 
-def _resolved_transcript_path(directory: str | Path, *, read_only: bool = False) -> Path | None:
+def _resolved_transcript_path(
+    directory: str | Path,
+    *,
+    read_only: bool = False,
+    archive_proof: list[compression.ArchiveReadProof] | None = None,
+) -> Path | None:
     """The path a READER may open for ``directory``, or ``None`` when there is none.
 
     THE read-side resolver for this module: a plain transcript is returned
@@ -1984,7 +2010,9 @@ def _resolved_transcript_path(directory: str | Path, *, read_only: bool = False)
     ``read_only`` is ``transcript_for_read``'s: no in-place restore, the cache
     copy or the typed error (see there).
     """
-    return compression.transcript_for_read(Path(directory), read_only=read_only)
+    return compression.transcript_for_read(
+        Path(directory), read_only=read_only, archive_proof=archive_proof
+    )
 
 
 def read_transcript_page(
@@ -2103,13 +2131,14 @@ def read_transcript_page(
       the two readers of the same file no longer disagree about a damaged row.
     """
     validate_page_request(before_id, through_id, around_id, before, after, limit)
-    path = _resolved_transcript_path(directory, read_only=read_only)
+    archive_proof: list[compression.ArchiveReadProof] = []
+    path = _resolved_transcript_path(directory, read_only=read_only, archive_proof=archive_proof)
     if path is None:
         # Same answer the plain-only reader gave for an absent file: the
         # callers distinguish "no journal" with FileNotFoundError, and a
         # compressed journal is NOT absent.
         raise FileNotFoundError(Path(directory) / TRANSCRIPT_FILENAME)
-    return _read_resolved_transcript_page(
+    page = _read_resolved_transcript_page(
         path,
         before_id=before_id,
         through_id=through_id,
@@ -2118,7 +2147,16 @@ def read_transcript_page(
         after=after,
         limit=limit,
         cursor_offset_hint=cursor_offset_hint,
+        archive_proof=archive_proof[0] if archive_proof else None,
+        source_is_plain=path == Path(directory) / TRANSCRIPT_FILENAME,
     )
+    if before_id is not None and page.reconciled:
+        # Legacy fallback asks for the current tail, which can now belong to a
+        # different source generation. Resolve it again and keep its receipt.
+        return replace(
+            read_transcript_page(directory, limit=limit, read_only=read_only), reconciled=True
+        )
+    return page
 
 
 def _read_resolved_transcript_page(
@@ -2133,6 +2171,8 @@ def _read_resolved_transcript_page(
     cursor_offset_hint: int | None = None,
     anchor_end: int | None = None,
     expected_source: tuple[int, int, int, int, int] | None = None,
+    archive_proof: compression.ArchiveReadProof | None = None,
+    source_is_plain: bool | None = None,
 ) -> TranscriptPage:
     """Read one resolved path; an expected source also requires strict parsing."""
     if around_id is not None:
@@ -2145,6 +2185,7 @@ def _read_resolved_transcript_page(
             cursor_offset_hint=cursor_offset_hint,
             anchor_end=anchor_end,
             expected_source=expected_source,
+            archive_proof=archive_proof,
         )
     # Newest-first, holding at most ``limit + 1`` rows: the extra row is the
     # forward reader's lookahead, kept here only so ``has_more`` can be answered
@@ -2192,16 +2233,21 @@ def _read_resolved_transcript_page(
                     break
             if len(retained) > limit:
                 break
-        verified = source if _page_source_signature(os.fstat(handle.fileno())) == source else None
-    if through_id is not None and not found:
-        return TranscriptPage((), False, True)
-    if before_id is not None and not found:
-        tail = _read_resolved_transcript_page(path, limit=limit, expected_source=expected_source)
-        return TranscriptPage(
-            tail.entries, tail.has_more, True, source_signature=tail.source_signature
+        end_stat = os.fstat(handle.fileno())
+        verified = source if _page_source_signature(end_stat) == source else None
+        archive_generation = (
+            archive_proof.for_descriptor(end_stat) if verified and archive_proof else None
         )
+    if not found:
+        return TranscriptPage((), False, True)
     rows = tuple(reversed(retained[:limit]))
-    return TranscriptPage(entries=rows, has_more=len(retained) > limit, source_signature=verified)
+    return TranscriptPage(
+        entries=rows,
+        has_more=len(retained) > limit,
+        source_signature=verified,
+        source_is_plain=source_is_plain,
+        archive_generation=archive_generation,
+    )
 
 
 #: How far back from a needle hit the reader will look for that row's opening

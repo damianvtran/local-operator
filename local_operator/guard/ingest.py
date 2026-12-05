@@ -54,6 +54,7 @@ from __future__ import annotations
 import base64
 import datetime as _dt
 import hashlib
+import math
 import re
 import secrets
 from collections.abc import Mapping, Sequence
@@ -65,8 +66,155 @@ from . import decisions as _dec
 from . import posture as _pst
 from .consent import canonical_json
 
-BATCH_SCHEMA: Final = "guard_batch_v1"
-BATCH_SIGNING_DOMAIN: Final = b"radient-guard-batch-v1\x00"
+#: C4 work-only wire contract (frozen with agent-server).
+BATCH_SCHEMA: Final = "guard_batch_v2"
+BATCH_SIGNING_DOMAIN: Final = b"radient-guard-batch-v2\x00"
+
+TRACE_SCHEMA: Final = "guard_trace_v2"
+TRACE_SIGNING_DOMAIN: Final = b"radient-guard-trace-v2\x00"
+MAX_TRACES_PER_BATCH: Final = 16
+
+REPORT_ACTION_SCHEMA: Final = "guard_report_action_v2"
+REPORT_ACTION_SIGNING_DOMAIN: Final = b"radient-guard-report-action-v2\x00"
+REPORT_CONSUME_SCHEMA: Final = "guard_report_consume_v2"
+REPORT_CONSUME_SIGNING_DOMAIN: Final = b"radient-guard-report-consume-v2\x00"
+REPORT_ORIGIN_SETTINGS: Final = "settings_one_shot"
+
+_MAX_EPOCH: Final = (1 << 63) - 1
+_TRACE_MAX_SPANS: Final = 256
+_TRACE_MAX_BYTES: Final = 64 * 1024
+_TRACE_MAX_END_MS: Final = 86_400_000
+_TRACE_NON_TOOL_KINDS: Final = frozenset({"model_call", "external_wait", "queue"})
+_TRACE_RECORD_REQUIRED_KEYS: Final = frozenset(
+    {"trace_id", "day", "workflow_class", "outcome", "spans"}
+)
+
+#: Enriched ``guard_trace_v2`` optional additive fields (frozen shared wire contract).
+#: Strictly bounded slugs/enums/numbers/booleans — ZERO secrets, ZERO prompts, ZERO paths.
+TRACE_EFFORTS: Final = frozenset({"", "none", "minimal", "low", "medium", "high", "xhigh", "max"})
+TRACE_SURFACES: Final = frozenset({"", "tui", "desktop", "cli", "mobile", "mcp", "other"})
+
+#: Closed bounded vocabularies for optional report-action diagnostic context.
+REPORT_DETECTION_CATEGORIES: Final = (
+    "api_key",
+    "oauth_token",
+    "private_key",
+    "password",
+    "cloud_credential",
+    "database_url",
+    "webhook_secret",
+    "jwt_or_session",
+    "env_secret",
+    "other",
+)
+REPORT_RULE_SOURCES: Final = (
+    "builtin_dangerous_delete",
+    "builtin_policy_write",
+    "builtin_credential",
+    "user_rule",
+    "org_rule",
+    "model_self_report",
+    "unknown",
+)
+
+_TRACE_PROVIDER_RE: Final = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
+_TRACE_MODEL_ID_RE: Final = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,95}$")
+_TRACE_TEAM_LABEL_RE: Final = re.compile(r"^[a-zA-Z0-9 _.-]{1,64}$")
+_TRACE_CLIENT_VERSION_RE: Final = re.compile(r"^[a-zA-Z0-9.+_-]{1,32}$")
+_TRACE_HARNESS_RE: Final = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
+
+_TRACE_MAX_TOKENS: Final = 1_000_000_000
+_TRACE_MAX_COUNT: Final = 1_000_000
+_TRACE_MAX_SMALL_COUNT: Final = 500
+_TRACE_MAX_USD_COST: Final = 100_000.0
+
+_TRACE_TOKEN_FIELDS: Final = frozenset(
+    {
+        "input_tokens",
+        "output_tokens",
+        "cache_read_tokens",
+        "cache_write_tokens",
+        "reasoning_tokens",
+    }
+)
+_TRACE_COUNT_FIELDS: Final = frozenset(
+    {
+        "turn_count",
+        "tool_call_count",
+        "guardrail_allows",
+        "guardrail_asks",
+        "guardrail_blocks",
+        "error_count",
+        "retry_count",
+        "compaction_count",
+    }
+)
+_TRACE_SMALL_COUNT_FIELDS: Final = frozenset(
+    {
+        "guardrails_rule_count",
+        "stale_teams_count",
+        "stale_skills_count",
+        "installed_skills_count",
+        "mcp_unhealthy_count",
+    }
+)
+_TRACE_BOOL_FIELDS: Final = frozenset(
+    {
+        "guardrails_enabled",
+        "guardrails_critical_override",
+        "team_up_to_date",
+    }
+)
+_TRACE_RECORD_OPTIONAL_KEYS: Final = (
+    frozenset(
+        {
+            "provider",
+            "model_id",
+            "effort",
+            "estimated_usd_cost",
+            "team_label",
+            "client_version",
+            "harness",
+            "surface",
+        }
+    )
+    | _TRACE_TOKEN_FIELDS
+    | _TRACE_COUNT_FIELDS
+    | _TRACE_SMALL_COUNT_FIELDS
+    | _TRACE_BOOL_FIELDS
+)
+_TRACE_RECORD_KEYS: Final = _TRACE_RECORD_REQUIRED_KEYS | _TRACE_RECORD_OPTIONAL_KEYS
+_TRACE_SPAN_REQUIRED_KEYS: Final = frozenset({"span_id", "kind", "offset_ms", "duration_ms"})
+_TRACE_SPAN_ALLOWED_KEYS: Final = _TRACE_SPAN_REQUIRED_KEYS | {"parent_span_id"}
+
+_SEGMENT_SECRET_PREFIXES: Final = (
+    "sk-",
+    "ghp_",
+    "gho_",
+    "ghs_",
+    "ghu_",
+    "github_pat_",
+    "glpat-",
+    "xoxb-",
+    "xoxp-",
+    "xoxa-",
+    "xoxs-",
+    "akia",
+    "asia",
+    "aiza",
+    "rad_",
+    "eyj",
+    "-----begin",
+    "npm_",
+    "pypi-",
+    "hf_",
+)
+_HEADER_SECRET_PREFIXES: Final = ("bearer ", "basic ")
+_SECRET_PREFIXES: Final = _SEGMENT_SECRET_PREFIXES + _HEADER_SECRET_PREFIXES
+_SECRET_SEGMENT_SPLIT_RE: Final = re.compile(r"[\s/+:,=]+")
+_PATH_ROOT_SEGMENTS: Final = frozenset(
+    {"users", "home", "etc", "var", "tmp", "private", "root", "windows"}
+)
 
 #: Per family per batch. The decisions outbox can hold at most
 #: ``MAX_OUTBOX_ROWS`` = 2048 rows; 500 keeps one request small and drains a
@@ -161,6 +309,292 @@ UNAVAILABLE_CODES: Final = frozenset({"guard_not_available"})
 
 class GuardIngestTransport(Protocol):
     def guard_ingest(self, envelope: Mapping[str, Any]) -> dict[str, Any]: ...
+
+
+class GuardTraceTransport(Protocol):
+    def guard_ingest_traces(self, envelope: Mapping[str, Any]) -> dict[str, Any]: ...
+
+
+def _validate_epoch(namespace_epoch: int | None) -> int | None:
+    if namespace_epoch is None:
+        return None
+    if type(namespace_epoch) is not int or not 1 <= namespace_epoch <= _MAX_EPOCH:
+        raise ValueError("namespace_epoch must be a positive 64-bit integer")
+    return namespace_epoch
+
+
+def _valid_span_kind(kind: Any) -> bool:
+    if not isinstance(kind, str):
+        return False
+    if kind in _TRACE_NON_TOOL_KINDS:
+        return True
+    if kind.startswith("tool_work:"):
+        return kind[len("tool_work:") :] in _dec.TOOL_CLASSES
+    return False
+
+
+def _looks_like_secret_or_path(value: str, *, allow_slash: bool = False) -> bool:
+    """True when ``value`` resembles a credential, control sequence, or filesystem path."""
+
+    if not value:
+        return False
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        return True
+    lower = value.lower()
+    if ".." in value or "\\" in value or value.startswith("~") or value.startswith("/"):
+        return True
+    if "file:" in lower or "://" in value:
+        return True
+    if not allow_slash and "/" in value:
+        return True
+    if allow_slash and "/" in value:
+        # Reject relative filesystem paths embedded in model_id (M-2):
+        # empty segments ("a//b", "a/"), dot-prefixed segments ("foo/.ssh",
+        # "bar/.env"), and common OS root segments ("users/alice/id_rsa",
+        # "etc/passwd", "home/bob/secrets").
+        parts = value.split("/")
+        if any(not part or part.startswith(".") for part in parts):
+            return True
+        if parts[0].lower() in _PATH_ROOT_SEGMENTS:
+            return True
+    if any(lower.startswith(prefix) for prefix in _HEADER_SECRET_PREFIXES) or any(
+        f" {prefix}" in lower for prefix in _HEADER_SECRET_PREFIXES
+    ):
+        return True
+    # Check issuer-prefixed tokens across EVERY segment split on common delimiters
+    # (M-2: catches e.g. "openai/sk-..." or "team rad_..." as well as bare values).
+    for segment in _SECRET_SEGMENT_SPLIT_RE.split(lower):
+        if segment and any(segment.startswith(prefix) for prefix in _SEGMENT_SECRET_PREFIXES):
+            return True
+    # Check issuer-shaped credentials via the shared shape scrubber (stdlib-only).
+    try:
+        from local_operator.redaction_shapes import scrub_secrets
+
+        if scrub_secrets(value) != value:
+            return True
+    except Exception:  # noqa: BLE001 -- explicit prefix checks still run above
+        pass
+    return False
+
+
+def _valid_trace_optional_field(key: str, value: Any) -> bool:
+    """Validate one optional ``guard_trace_v2`` enrichment field against strict S-2/S-6 bounds."""
+
+    if key == "provider":
+        return (
+            isinstance(value, str)
+            and _TRACE_PROVIDER_RE.fullmatch(value) is not None
+            and not _looks_like_secret_or_path(value)
+        )
+    if key == "model_id":
+        return (
+            isinstance(value, str)
+            and _TRACE_MODEL_ID_RE.fullmatch(value) is not None
+            and not _looks_like_secret_or_path(value, allow_slash=True)
+        )
+    if key == "effort":
+        return isinstance(value, str) and value in TRACE_EFFORTS
+    if key == "surface":
+        return isinstance(value, str) and value in TRACE_SURFACES
+    if key == "harness":
+        return (
+            isinstance(value, str)
+            and _TRACE_HARNESS_RE.fullmatch(value) is not None
+            and not _looks_like_secret_or_path(value)
+        )
+    if key == "client_version":
+        return (
+            isinstance(value, str)
+            and _TRACE_CLIENT_VERSION_RE.fullmatch(value) is not None
+            and not _looks_like_secret_or_path(value)
+        )
+    if key == "team_label":
+        return (
+            isinstance(value, str)
+            and value == value.strip()
+            and _TRACE_TEAM_LABEL_RE.fullmatch(value) is not None
+            and not _looks_like_secret_or_path(value)
+        )
+    if key == "estimated_usd_cost":
+        return (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(float(value))
+            and 0.0 <= float(value) <= _TRACE_MAX_USD_COST
+        )
+    if key in _TRACE_TOKEN_FIELDS:
+        return type(value) is int and 0 <= value <= _TRACE_MAX_TOKENS
+    if key in _TRACE_COUNT_FIELDS:
+        return type(value) is int and 0 <= value <= _TRACE_MAX_COUNT
+    if key in _TRACE_SMALL_COUNT_FIELDS:
+        return type(value) is int and 0 <= value <= _TRACE_MAX_SMALL_COUNT
+    if key in _TRACE_BOOL_FIELDS:
+        return type(value) is bool
+    return False
+
+
+def sanitize_trace_enrichment(raw: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Scrub and clamp optional ``guard_trace_v2`` fields before wire assembly.
+
+    Invalid, secret-shaped, path-shaped, or out-of-vocabulary strings are dropped
+    rather than echoed; non-negative integer counters are clamped to wire bounds;
+    ``None`` values are omitted so partial observations remain honest.
+    """
+
+    if not isinstance(raw, Mapping):
+        return {}
+    clean: dict[str, Any] = {}
+    for key, value in raw.items():
+        if key not in _TRACE_RECORD_OPTIONAL_KEYS or value is None:
+            continue
+        if key in ("provider", "harness"):
+            if isinstance(value, str):
+                norm = value.strip().lower()
+                if norm and _valid_trace_optional_field(key, norm):
+                    clean[key] = norm
+            continue
+        if key == "model_id":
+            if isinstance(value, str):
+                norm = value.strip()
+                if norm and _valid_trace_optional_field(key, norm):
+                    clean[key] = norm
+            continue
+        if key == "client_version":
+            if isinstance(value, str):
+                norm = value.strip()
+                if norm and _valid_trace_optional_field(key, norm):
+                    clean[key] = norm
+            continue
+        if key == "team_label":
+            if isinstance(value, str):
+                norm = " ".join(value.strip().split())
+                if norm and _valid_trace_optional_field(key, norm):
+                    clean[key] = norm
+            continue
+        if key == "effort":
+            if isinstance(value, str):
+                norm = value.strip().lower()
+                if norm and norm in TRACE_EFFORTS:
+                    clean[key] = norm
+            continue
+        if key == "surface":
+            if isinstance(value, str):
+                norm = value.strip().lower()
+                if norm and norm in TRACE_SURFACES:
+                    clean[key] = norm
+            continue
+        if key == "estimated_usd_cost":
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                val = float(value)
+                if math.isfinite(val) and val >= 0.0:
+                    clean[key] = round(min(val, _TRACE_MAX_USD_COST), 6)
+            continue
+        if key in _TRACE_TOKEN_FIELDS:
+            if type(value) is int and value >= 0:
+                clean[key] = min(value, _TRACE_MAX_TOKENS)
+            continue
+        if key in _TRACE_COUNT_FIELDS:
+            if type(value) is int and value >= 0:
+                clean[key] = min(value, _TRACE_MAX_COUNT)
+            continue
+        if key in _TRACE_SMALL_COUNT_FIELDS:
+            if type(value) is int and value >= 0:
+                clean[key] = min(value, _TRACE_MAX_SMALL_COUNT)
+            continue
+        if key in _TRACE_BOOL_FIELDS:
+            if type(value) is bool:
+                clean[key] = value
+            continue
+    return clean
+
+
+def validate_trace_record(record: Mapping[str, Any]) -> bool:
+    """Validate one normalized ``guard_trace_v2`` trace entry against the closed grammar."""
+
+    if not isinstance(record, Mapping):
+        return False
+    keys = set(record)
+    if not (_TRACE_RECORD_REQUIRED_KEYS <= keys <= _TRACE_RECORD_KEYS):
+        return False
+    trace_id = record.get("trace_id")
+    if not isinstance(trace_id, str) or not _HEX32.fullmatch(trace_id):
+        return False
+    if not _is_day(record.get("day")):
+        return False
+    if record.get("workflow_class") not in _act.WORKFLOW_CLASSES:
+        return False
+    if record.get("outcome") not in _act.TERMINAL_STATES:
+        return False
+    spans = record.get("spans")
+    if not isinstance(spans, list) or not 0 < len(spans) <= _TRACE_MAX_SPANS:
+        return False
+    seen_ids: set[str] = set()
+    bounds: dict[str, tuple[int, int]] = {}
+    parents: dict[str, str | None] = {}
+    for span in spans:
+        if not isinstance(span, Mapping):
+            return False
+        skeys = set(span)
+        if not (_TRACE_SPAN_REQUIRED_KEYS <= skeys <= _TRACE_SPAN_ALLOWED_KEYS):
+            return False
+        span_id = span.get("span_id")
+        if not isinstance(span_id, str) or not _HEX32.fullmatch(span_id) or span_id in seen_ids:
+            return False
+        parent_id: str | None = None
+        if "parent_span_id" in span:
+            raw_parent = span["parent_span_id"]
+            if not isinstance(raw_parent, str) or not _HEX32.fullmatch(raw_parent):
+                return False
+            parent_id = raw_parent
+        if not _valid_span_kind(span.get("kind")):
+            return False
+        offset_ms = span.get("offset_ms")
+        duration_ms = span.get("duration_ms")
+        if (
+            type(offset_ms) is not int
+            or type(duration_ms) is not int
+            or offset_ms < 0
+            or duration_ms <= 0
+            or offset_ms + duration_ms > _TRACE_MAX_END_MS
+        ):
+            return False
+        seen_ids.add(span_id)
+        bounds[span_id] = (offset_ms, offset_ms + duration_ms)
+        parents[span_id] = parent_id
+    for span_id, parent_id in parents.items():
+        if parent_id is None:
+            continue
+        if parent_id not in bounds:
+            return False
+        p_start, p_end = bounds[parent_id]
+        s_start, s_end = bounds[span_id]
+        if not (p_start <= s_start <= s_end <= p_end):
+            return False
+    # Acyclic parent chain check.
+    done: set[str] = set()
+    for span_id in seen_ids:
+        path: set[str] = set()
+        node: str | None = span_id
+        while node is not None and node not in done:
+            if node in path:
+                return False
+            path.add(node)
+            node = parents[node]
+        done.update(path)
+    if len(canonical_json(list(spans))) > _TRACE_MAX_BYTES:
+        return False
+    for opt_key in keys - _TRACE_RECORD_REQUIRED_KEYS:
+        if not _valid_trace_optional_field(opt_key, record[opt_key]):
+            return False
+    return True
+
+
+def trace_batch_id_for(tenant: str, traces: Sequence[Mapping[str, Any]]) -> str:
+    """Stable 32-hex batch id per (tenant, trace_id set)."""
+
+    ids = sorted(f"trace:{item.get('trace_id')}" for item in traces)
+    material = canonical_json({"tenant": tenant, "traces": ids})
+    return hashlib.sha256(b"radient-guard-trace-batch-id-v2\x00" + material).hexdigest()[:32]
 
 
 def _b64(raw: bytes) -> str:
@@ -272,9 +706,10 @@ def build_payload(
     revocation_gen: int,
     families: Mapping[str, Sequence[Mapping[str, Any]]],
     ts: int,
+    namespace_epoch: int | None = None,
     nonce: str | None = None,
 ) -> dict[str, Any]:
-    """The signed payload. Refuses unknown families, record keys and values outside the grammar."""
+    """The signed v2 work-only payload. Refuses posture, unknown families, and bad values."""
 
     payload: dict[str, Any] = {
         "schema": BATCH_SCHEMA,
@@ -285,8 +720,14 @@ def build_payload(
         "nonce": nonce or secrets.token_hex(16),
         "ts": int(ts),
     }
+    epoch = _validate_epoch(namespace_epoch)
+    if epoch is not None:
+        payload["namespace_epoch"] = epoch
     clean: dict[str, list[dict[str, Any]]] = {}
     for family, records in families.items():
+        if family == FAMILY_POSTURE:
+            # Server refuses posture in work-only guard_batch_v2.
+            raise ValueError("posture is not supported in guard_batch_v2")
         allowed = FAMILY_KEYS.get(family)
         if allowed is None:
             raise ValueError("unknown guard ingest family")
@@ -305,9 +746,7 @@ def build_payload(
     return payload
 
 
-def sign(key: Any, payload: Mapping[str, Any]) -> dict[str, Any]:
-    """``{payload, alg, key_id, signature}`` -- A2's envelope, the batch domain."""
-
+def _sign_domain(key: Any, domain: bytes, payload: Mapping[str, Any]) -> dict[str, Any]:
     from local_operator.guard import install_key
 
     public = install_key.public_raw(key)
@@ -315,8 +754,207 @@ def sign(key: Any, payload: Mapping[str, Any]) -> dict[str, Any]:
         "payload": dict(payload),
         "alg": "Ed25519",
         "key_id": hashlib.sha256(public).hexdigest()[:32],
-        "signature": _b64(key.sign(BATCH_SIGNING_DOMAIN + canonical_json(dict(payload)))),
+        "signature": _b64(key.sign(domain + canonical_json(dict(payload)))),
     }
+
+
+def sign(key: Any, payload: Mapping[str, Any]) -> dict[str, Any]:
+    """``{payload, alg, key_id, signature}`` -- v2 batch signing domain."""
+
+    return _sign_domain(key, BATCH_SIGNING_DOMAIN, payload)
+
+
+def build_trace_payload(
+    *,
+    tenant: str,
+    install_id: str,
+    collection_rev: int,
+    revocation_gen: int,
+    traces: Sequence[Mapping[str, Any]],
+    ts: int,
+    namespace_epoch: int | None = None,
+    nonce: str | None = None,
+) -> dict[str, Any]:
+    """Build a signed ``guard_trace_v2`` payload for ``POST /v1/guard/traces``."""
+
+    if not traces or len(traces) > MAX_TRACES_PER_BATCH:
+        raise ValueError(
+            f"guard trace batch must contain between 1 and {MAX_TRACES_PER_BATCH} traces"
+        )
+    clean: list[dict[str, Any]] = []
+    for trace in traces:
+        if not validate_trace_record(trace):
+            raise ValueError("guard trace record carries a value outside its closed grammar")
+        entry: dict[str, Any] = {
+            "trace_id": trace["trace_id"],
+            "day": trace["day"],
+            "workflow_class": trace["workflow_class"],
+            "outcome": trace["outcome"],
+            "spans": [dict(s) for s in trace["spans"]],
+        }
+        for opt_key in sorted(_TRACE_RECORD_OPTIONAL_KEYS):
+            if opt_key in trace:
+                val = trace[opt_key]
+                entry[opt_key] = float(val) if opt_key == "estimated_usd_cost" else val
+        clean.append(entry)
+    payload: dict[str, Any] = {
+        "schema": TRACE_SCHEMA,
+        "tenant": tenant,
+        "install_id": install_id,
+        "batch_id": trace_batch_id_for(tenant, clean),
+        "collection_rev": int(collection_rev),
+        "revocation_gen": int(revocation_gen),
+        "nonce": nonce or secrets.token_hex(16),
+        "ts": int(ts),
+        "traces": clean,
+    }
+    epoch = _validate_epoch(namespace_epoch)
+    if epoch is not None:
+        payload["namespace_epoch"] = epoch
+    return payload
+
+
+build_trace_batch = build_trace_payload
+
+
+def sign_trace(key: Any, payload: Mapping[str, Any]) -> dict[str, Any]:
+    """``{payload, alg, key_id, signature}`` -- v2 trace signing domain."""
+
+    return _sign_domain(key, TRACE_SIGNING_DOMAIN, payload)
+
+
+def send_traces(transport: GuardTraceTransport, envelope: Mapping[str, Any]) -> IngestResult:
+    """Send one trace batch; never raises (a failure is a classified result)."""
+
+    try:
+        result = transport.guard_ingest_traces(envelope)
+    except Exception as exc:  # noqa: BLE001 -- classified, never propagated
+        code = str(getattr(exc, "code", "") or "guard_trace_ingest_failed")
+        return IngestResult(classify(code), code)
+    rejected = 0
+    codes: list[tuple[str, str]] = []
+    if isinstance(result, Mapping):
+        raw_rejected = result.get("rejected")
+        if isinstance(raw_rejected, list):
+            rejected = len(raw_rejected)
+            for entry in raw_rejected:
+                if isinstance(entry, Mapping) and isinstance(entry.get("code"), str):
+                    codes.append(("traces", entry["code"]))
+    return IngestResult(
+        "accepted",
+        rejected=rejected,
+        rejected_codes=tuple(sorted(set(codes))),
+    )
+
+
+def build_report_action_payload(
+    *,
+    tenant: str,
+    install_id: str,
+    revocation_gen: int,
+    kind: str,
+    ts: int,
+    namespace_epoch: int | None = None,
+    nonce: str | None = None,
+    detection_category: str | None = None,
+    rule_source: str | None = None,
+    harness: str | None = None,
+    client_version: str | None = None,
+    guardrails_enabled: bool | None = None,
+    critical_override: bool | None = None,
+) -> dict[str, Any]:
+    """Build ``guard_report_action_v2`` payload for ``POST /v1/guard/report-actions``."""
+
+    from .reports import REPORT_KINDS
+
+    if kind not in REPORT_KINDS:
+        raise ValueError("unknown guard report kind")
+    payload: dict[str, Any] = {
+        "schema": REPORT_ACTION_SCHEMA,
+        "tenant": tenant,
+        "install_id": install_id,
+        "revocation_gen": int(revocation_gen),
+        "kind": kind,
+        "origin": REPORT_ORIGIN_SETTINGS,
+        "nonce": nonce or secrets.token_hex(16),
+        "ts": int(ts),
+    }
+    epoch = _validate_epoch(namespace_epoch)
+    if epoch is not None:
+        payload["namespace_epoch"] = epoch
+    if detection_category is not None:
+        if detection_category not in REPORT_DETECTION_CATEGORIES:
+            raise ValueError("unknown guard report detection_category")
+        payload["detection_category"] = detection_category
+    if rule_source is not None:
+        if rule_source not in REPORT_RULE_SOURCES:
+            raise ValueError("unknown guard report rule_source")
+        payload["rule_source"] = rule_source
+    if harness is not None:
+        if not _valid_trace_optional_field("harness", harness):
+            raise ValueError("invalid guard report harness")
+        payload["harness"] = harness
+    if client_version is not None:
+        if not _valid_trace_optional_field("client_version", client_version):
+            raise ValueError("invalid guard report client_version")
+        payload["client_version"] = client_version
+    if guardrails_enabled is not None:
+        if type(guardrails_enabled) is not bool:
+            raise ValueError("invalid guard report guardrails_enabled")
+        payload["guardrails_enabled"] = guardrails_enabled
+    if critical_override is not None:
+        if type(critical_override) is not bool:
+            raise ValueError("invalid guard report critical_override")
+        payload["critical_override"] = critical_override
+    return payload
+
+
+def sign_report_action(key: Any, payload: Mapping[str, Any]) -> dict[str, Any]:
+    """``{payload, alg, key_id, signature}`` -- v2 report-action create domain."""
+
+    return _sign_domain(key, REPORT_ACTION_SIGNING_DOMAIN, payload)
+
+
+def build_report_consume_payload(
+    *,
+    install_id: str,
+    action_id: str,
+    digest: str,
+    revocation_gen: int,
+    ts: int,
+    namespace_epoch: int | None = None,
+    nonce: str | None = None,
+) -> dict[str, Any]:
+    """Build ``guard_report_consume_v2`` payload for ``POST /v1/guard/report-actions/consume``.
+
+    Matches ``agent-server`` ``ConsumePayloadV2`` (``DecodeStrict``): carries no
+    ``tenant`` field because ``action_id`` + ``digest`` already bind the tenant
+    server-side.
+    """
+
+    if not isinstance(action_id, str) or not action_id:
+        raise ValueError("report consume requires action_id")
+    if not isinstance(digest, str) or not digest:
+        raise ValueError("report consume requires digest")
+    payload: dict[str, Any] = {
+        "schema": REPORT_CONSUME_SCHEMA,
+        "install_id": install_id,
+        "action_id": action_id,
+        "digest": digest,
+        "revocation_gen": int(revocation_gen),
+        "nonce": nonce or secrets.token_hex(16),
+        "ts": int(ts),
+    }
+    epoch = _validate_epoch(namespace_epoch)
+    if epoch is not None:
+        payload["namespace_epoch"] = epoch
+    return payload
+
+
+def sign_report_consume(key: Any, payload: Mapping[str, Any]) -> dict[str, Any]:
+    """``{payload, alg, key_id, signature}`` -- v2 report-action consume domain."""
+
+    return _sign_domain(key, REPORT_CONSUME_SIGNING_DOMAIN, payload)
 
 
 @dataclass(frozen=True)
@@ -400,17 +1038,41 @@ __all__ = [
     "FAMILY_REVIEW_CYCLES",
     "FAMILY_TASK_TIME",
     "MAX_RECORDS_PER_FAMILY",
+    "MAX_TRACES_PER_BATCH",
     "PAUSED_CODES",
+    "REPORT_ACTION_SCHEMA",
+    "REPORT_ACTION_SIGNING_DOMAIN",
+    "REPORT_CONSUME_SCHEMA",
+    "REPORT_CONSUME_SIGNING_DOMAIN",
+    "REPORT_DETECTION_CATEGORIES",
+    "REPORT_ORIGIN_SETTINGS",
+    "REPORT_RULE_SOURCES",
     "RESIGN_CODES",
     "REVOKED_CODES",
     "SPLIT_CODES",
+    "TRACE_EFFORTS",
+    "TRACE_SCHEMA",
+    "TRACE_SIGNING_DOMAIN",
+    "TRACE_SURFACES",
     "UNAVAILABLE_CODES",
     "GuardIngestTransport",
+    "GuardTraceTransport",
     "IngestResult",
     "batch_id_for",
     "build_payload",
+    "build_report_action_payload",
+    "build_report_consume_payload",
+    "build_trace_batch",
+    "build_trace_payload",
     "classify",
+    "sanitize_trace_enrichment",
     "send",
+    "send_traces",
     "sign",
+    "sign_report_action",
+    "sign_report_consume",
+    "sign_trace",
+    "trace_batch_id_for",
     "validate_record",
+    "validate_trace_record",
 ]

@@ -998,3 +998,160 @@ async def test_an_ordinary_update_does_not_mention_trimming(context: ToolContext
     await call(context, op="create", name="ordinary")
     body = await call(context, op="update", name="ordinary", progress="a line")
     assert "history trimmed" not in body
+
+
+@pytest.mark.asyncio
+async def test_milestone_op_updates_progress_and_attaches_atomically(
+    context: ToolContext, registry: ProjectRegistry, tmp_path: Path
+) -> None:
+    """op='milestone' accepts progress + attach in one atomic call."""
+    shot = tmp_path / "after.png"
+    shot.write_bytes(b"\x89PNG\r\n\x1a\nframe")
+    await call(
+        context,
+        op="create",
+        name="alpha",
+        milestones=[{"name": "phase 1"}, {"name": "phase 2"}],
+    )
+
+    body = await call(
+        context,
+        op="milestone",
+        name="alpha",
+        milestone="phase 1",
+        milestone_completed=True,
+        progress="2026-11-30: phase 1 shipped with before/after frame",
+        attach=[str(shot)],
+    )
+    assert "updated milestone 'phase 1'" in body
+    assert "M 1/2" in body
+    assert "progress updated" in body
+    assert "1 attachment stored" in body
+    assert "include progress and attach" not in body
+    project = registry.get_project_by_name("alpha")
+    assert project is not None
+    assert project.milestones[0].completed_at is not None
+    assert project.progress == "2026-11-30: phase 1 shipped with before/after frame"
+    assert len(project.updates) == 1 and len(project.updates[0].attachments) == 1
+
+
+@pytest.mark.asyncio
+async def test_milestone_op_rejects_attach_without_progress_atomically(
+    context: ToolContext, registry: ProjectRegistry, tmp_path: Path
+) -> None:
+    """Attaching on op='milestone' without progress errors and leaves milestone untouched."""
+    shot = tmp_path / "frame.png"
+    shot.write_bytes(b"frame")
+    await call(context, op="create", name="alpha", milestones=[{"name": "phase 1"}])
+
+    body = await call(
+        context,
+        op="milestone",
+        name="alpha",
+        milestone="phase 1",
+        milestone_completed=True,
+        attach=[str(shot)],
+    )
+    assert "NEW progress line" in body
+    project = registry.get_project_by_name("alpha")
+    assert project is not None
+    assert project.milestones[0].completed_at is None
+
+
+@pytest.mark.asyncio
+async def test_milestone_op_receipt_nudges_close_out_on_all_complete_and_bare_tip(
+    context: ToolContext,
+) -> None:
+    """Bare completion gets the combined-call tip; final completion suggests status='done'."""
+    await call(
+        context,
+        op="create",
+        name="alpha",
+        milestones=[{"name": "step 1"}, {"name": "step 2"}],
+    )
+
+    bare = await call(
+        context, op="milestone", name="alpha", milestone="step 1", milestone_completed=True
+    )
+    assert "include progress and attach=[...]" in bare
+    assert "All milestones complete" not in bare
+
+    final = await call(
+        context,
+        op="milestone",
+        name="alpha",
+        milestone="step 2",
+        milestone_completed=True,
+        progress="2026-11-30: step 2 verified",
+    )
+    assert "All milestones complete (M 2/2)" in final
+    assert "status='done'" in final
+    assert "include progress and attach=[...]" not in final
+
+
+@pytest.mark.asyncio
+async def test_todo_done_appends_linked_project_hint_only_when_work_linked(
+    registry: ProjectRegistry, tmp_path: Path
+) -> None:
+    """todo op='done' couples to work-linked in-flight projects and stays silent otherwise."""
+    from local_operator.harness.types import TextContent
+    from local_operator.projects import ProjectEdit, ProjectMilestone
+    from local_operator.tools import builtin
+
+    def _result_text(result: Any) -> str:
+        first = result.content[0]
+        assert isinstance(first, TextContent)
+        return first.text
+
+    sid = "1234567890ab"
+    builtin.TODO_STORE.pop(sid, None)
+    try:
+        # 1. No project_registry: receipt is plain, details still stamped.
+        plain_ctx = ToolContext(cwd=str(tmp_path), session_id=sid)
+        await builtin.execute_todo(
+            "t1", {"op": "init", "items": ["ship alpha"]}, None, None, plain_ctx
+        )
+        res_plain = await builtin.execute_todo(
+            "t2", {"op": "done", "items": ["ship alpha"]}, None, None, plain_ctx
+        )
+        plain_text = _result_text(res_plain)
+        assert "Linked project(s):" not in plain_text
+        assert plain_text.endswith("(1/1 resolved).")
+        assert res_plain.details == {"op": "done", "resolved": ["ship alpha"]}
+
+        # 2. Registry attached, but only coordination-linked or settled rows: still silent.
+        registry.create_project(ProjectEdit(name="filed-only"), coordination_sessions=[sid])
+        registry.create_project(ProjectEdit(name="done-row", status="done"), sessions=[sid])
+        linked_ctx = ToolContext(cwd=str(tmp_path), session_id=sid, project_registry=registry)
+        await builtin.execute_todo(
+            "t3", {"op": "add", "items": ["check filed"]}, None, None, linked_ctx
+        )
+        res_unlinked = await builtin.execute_todo(
+            "t4", {"op": "done", "items": ["check filed"]}, None, None, linked_ctx
+        )
+        assert "Linked project(s):" not in _result_text(res_unlinked)
+
+        # 3. Work-linked in-flight project: appends ONE compact hint line with M tally.
+        registry.create_project(
+            ProjectEdit(
+                name="alpha",
+                status="active",
+                milestones=[
+                    ProjectMilestone(name="m1", completed_at="2026-11-30"),
+                    ProjectMilestone(name="m2"),
+                ],
+            ),
+            sessions=[sid],
+        )
+        await builtin.execute_todo(
+            "t5", {"op": "add", "items": ["finish m2"]}, None, None, linked_ctx
+        )
+        res_linked = await builtin.execute_todo(
+            "t6", {"op": "done", "items": ["finish m2"]}, None, None, linked_ctx
+        )
+        linked_text = _result_text(res_linked)
+        assert "Linked project(s): alpha [active, M 1/2]" in linked_text
+        assert "status='done'" in linked_text
+        assert res_linked.details == {"op": "done", "resolved": ["finish m2"]}
+    finally:
+        builtin.TODO_STORE.pop(sid, None)

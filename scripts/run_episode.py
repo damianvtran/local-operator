@@ -352,6 +352,7 @@ def _budget(
     max_wall_ms: int,
     max_steps: int,
     session_arm: bool = False,
+    enforce_recorded_spend: bool = False,
 ) -> BudgetAuthorization:
     """Authorize only limits that the chosen arm actually enforces."""
 
@@ -359,17 +360,20 @@ def _budget(
     # Session does not use the reply runner's dispatch account. Its timer
     # bounds the turn, not episode wall time, and decision groups are not
     # guest actions or provider model cycles. Keep reporting and reservations
-    # for every resource without minting a false cap for any of them.
-    capped: dict[str, int] = (
-        {}
-        if session_arm
-        else {
+    # for every resource without minting a false cap for any of them -- only
+    # capping ``provider_usd_micros`` when ``--enforce-recorded-spend`` opts
+    # into logical-request spend admission.
+    if session_arm:
+        capped: dict[str, int] = (
+            {"provider_usd_micros": max_usd_micros} if enforce_recorded_spend else {}
+        )
+    else:
+        capped = {
             "provider_usd_micros": max_usd_micros,
             "wall_milliseconds": max_wall_ms,
             "guest_actions": max_steps * 8,
             "model_cycles": max_steps * 2,
         }
-    )
     allowances: list[Any] = []
     for resource in BUDGET_RESOURCES:
         if resource in capped:
@@ -579,6 +583,7 @@ def build_spec(
     max_steps: int,
     metadata: dict[str, Any],
     session_budget: dict[str, int | float | None] | None = None,
+    enforce_recorded_spend: bool = False,
 ) -> EpisodeSpec:
     """Pin everything the manifest identifies the run by.
 
@@ -611,6 +616,7 @@ def build_spec(
         max_wall_ms=max_wall_ms,
         max_steps=max_steps,
         session_arm=session_budget is not None,
+        enforce_recorded_spend=enforce_recorded_spend,
     )
     budget_stamp = {"session_budget": session_budget} if session_budget is not None else {}
     reservation = reserve_budget(
@@ -964,8 +970,8 @@ def build_parser(*, internal_test_support: bool = False) -> argparse.ArgumentPar
         "--max-usd",
         type=float,
         default=0.50,
-        help="provider spend cap for Reply; spend reference only for Session "
-        "(see --max-usd-at for scaling)",
+        help="provider spend cap for Reply; spend reference for Session unless "
+        "--enforce-recorded-spend is set (see --max-usd-at for scaling)",
     )
     parser.add_argument(
         "--max-usd-at",
@@ -1047,6 +1053,13 @@ def build_parser(*, internal_test_support: bool = False) -> argparse.ArgumentPar
         "runner's own no-progress guards fire (the same repeated-batch / no-change / "
         "ask-loop guards and thresholds the reply arm always runs). Off by default so "
         "existing session-arm runs stay comparable; stamped on the manifest either way",
+    )
+    parser.add_argument(
+        "--enforce-recorded-spend",
+        action="store_true",
+        help="session arm only: enforce --max-usd (scaled by --max-usd-at when given) "
+        "via fail-closed logical-request admission against recorded spend; off by default "
+        "so existing session-arm runs stay comparable",
     )
     parser.add_argument(
         "--model-client",
@@ -1405,6 +1418,7 @@ async def _run_session_arm(
         confinement_root=world,
         owner_status=owner_status,
         progress_guards=progress_guards() if getattr(args, "progress_guards", False) else None,
+        enforce_recorded_spend=bool(getattr(args, "enforce_recorded_spend", False)),
     )
     if owner_status is not None:
         # The TERMINAL phase is written only here, after the outcome exists
@@ -1988,11 +2002,15 @@ def _usd_micros(value: float, *, flag: str) -> int:
 
 
 def _session_budget_disclosure(
-    args: argparse.Namespace, *, configured_usd_micros: int, max_cycle_usd_micros: int | None
+    args: argparse.Namespace,
+    *,
+    configured_usd_micros: int,
+    max_cycle_usd_micros: int | None,
+    enforced_usd_micros: int | None = None,
 ) -> dict[str, int | float | None]:
     """Preflight record shared by the frontend and the Session episode spec."""
     return {
-        "provider_usd_cap_micros": None,
+        "provider_usd_cap_micros": enforced_usd_micros,
         "per_cycle_usd_cap_micros": None,
         "guest_actions_limit": None,
         "model_cycles_limit": None,
@@ -2021,6 +2039,15 @@ async def run(
         # The reply arm ALWAYS runs these guards (``default_guards``); accepting
         # the flag there would read as a switch it does not have.
         print("--progress-guards applies only to --engagement session", file=sys.stderr)
+        return EXIT_PREFLIGHT
+    enforce_recorded_spend = bool(getattr(args, "enforce_recorded_spend", False))
+    if enforce_recorded_spend and args.engagement != "session":
+        # The reply arm ALWAYS enforces --max-usd; accepting the opt-in flag
+        # there would misstate its semantics.
+        print(  # i18n: ignore benchmark CLI preflight error
+            "--enforce-recorded-spend applies only to --engagement session",
+            file=sys.stderr,
+        )
         return EXIT_PREFLIGHT
     if args.engagement == "session" and (args.owned_host or not args.in_process_host):
         refusal = _managed_input_refusal(args)
@@ -2057,12 +2084,22 @@ async def run(
         except (OSError, ValueError, SourcePinError) as error:
             print(str(error), file=sys.stderr)
             return EXIT_PREFLIGHT
+    usd_cap: _UsdCapScale | None = None
     session_budget = None
     if args.engagement == "session":
+        if enforce_recorded_spend:
+            try:
+                usd_cap = _scale_usd_cap(
+                    configured_usd_micros, route=args.route, basis=args.max_usd_at
+                )
+            except ValueError as error:
+                print(str(error), file=sys.stderr)
+                return EXIT_PREFLIGHT
         session_budget = _session_budget_disclosure(
             args,
             configured_usd_micros=configured_usd_micros,
             max_cycle_usd_micros=max_cycle_usd_micros,
+            enforced_usd_micros=usd_cap.effective_micros if usd_cap is not None else None,
         )
         # The frontend does not relay the owner's stderr, so disclose before
         # launching it as well as in the owner log. Stdout remains the outcome.
@@ -2142,15 +2179,16 @@ async def run(
     episode_id = args.episode_id or f"ep-{uuid.uuid4().hex[:12]}"
     ref_names = tuple(args.secret) if args.secret is not None else _DEFAULT_SECRET_REFS
     secret_refs = tuple(dict.fromkeys((*ref_names, *(ref.value for ref in infra_refs))))
-    try:
-        usd_cap = _scale_usd_cap(
-            configured_usd_micros, route=(provider, model), basis=args.max_usd_at
-        )
-    except ValueError as error:
-        print(str(error), file=sys.stderr)
-        return EXIT_PREFLIGHT
+    if usd_cap is None:
+        try:
+            usd_cap = _scale_usd_cap(
+                configured_usd_micros, route=(provider, model), basis=args.max_usd_at
+            )
+        except ValueError as error:
+            print(str(error), file=sys.stderr)
+            return EXIT_PREFLIGHT
     usd_metadata = _usd_cap_metadata(usd_cap)
-    if session_budget is not None:
+    if session_budget is not None and not enforce_recorded_spend:
         # Preserve the requested value and price-basis arithmetic, but do not
         # call the resulting reference figure an enforced limit on this arm.
         usd_metadata["usd_cap_reference_micros"] = usd_metadata.pop("usd_cap_effective_micros")
@@ -2193,11 +2231,13 @@ async def run(
         benchmark_release=args.benchmark_release,
         secret_refs=secret_refs,
         infra_values=infra_values,
-        # Price-basis-scaled cap for Reply; a reporting reference for Session.
+        # Price-basis-scaled cap for Reply (and Session with --enforce-recorded-spend);
+        # a reporting reference for Session otherwise.
         max_usd_micros=usd_cap.effective_micros,
         max_wall_ms=args.max_wall_s * 1000,
         max_steps=args.max_steps,
         session_budget=session_budget,
+        enforce_recorded_spend=enforce_recorded_spend,
         metadata={
             "harness_version": _harness_version(),
             # The unfolded route, verbatim, beside the folded identity the
@@ -2238,6 +2278,7 @@ async def run(
             # unconditionally for the same lost-stamp reason.
             "progress_guards": bool(getattr(args, "progress_guards", False))
             or args.engagement != "session",
+            **({"enforce_recorded_spend": True} if enforce_recorded_spend else {}),
             # The requested effort override, not an observation of any wire
             # request. A score is not comparable across effort levels, so the
             # bundle carries the flag when supplied without guessing defaults.

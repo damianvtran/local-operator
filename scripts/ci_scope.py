@@ -531,6 +531,12 @@ UNGATED_JOBS: dict[str, str] = {
         "or tiered PR run never combines zero shard artifacts, while nightly and "
         "release full-matrix runs combine coverage and enforce the 80% gate (D6)"
     ),
+    "update-test-cache": (
+        "gated on `main` test-recording runs (`needs: test`, no `always()`): merges "
+        "Python 3.13 shard dependency fragments into the shared default-branch "
+        "gzipped test cache so PRs and 6-hourly batches inherit warm results "
+        "read-only, and immediately prunes older generations"
+    ),
 }
 
 #: COST gates: jobs a heavy job `needs:` that are NOT scope flags. Scope flags
@@ -908,7 +914,10 @@ FLAG_REASONS: dict[str, str] = {
 #: Modelled here rather than left implicit because the `--summary` job list is
 #: the only place the ACTUAL per-run job set is written down (D13); a plan that
 #: listed a job as running when GitHub will skip it would be a false report.
-INHERITS_SKIP: dict[str, tuple[str, ...]] = {"coverage-report": ("test",)}
+INHERITS_SKIP: dict[str, tuple[str, ...]] = {
+    "coverage-report": ("test",),
+    "update-test-cache": ("test",),
+}
 
 
 class ScopeError(RuntimeError):

@@ -1379,6 +1379,44 @@ none to fall back on, so trimming the seed would silently truncate a child's
 history instead of letting the reader fetch the rest), which is why it is a
 follow-up rather than part of this op.
 
+### Messaging a child from its reader (`.../children/{child_id}/{messages,model,recall,pause,status}`)
+
+Capability: `features.subagent_messaging` (see the keys table). Design contract:
+`docs/SUBAGENT_COMPOSER.md` §3.6. The child reader's composer is the PARENT's
+composer, pointed at one subagent: the same `Prompt` body, the same attachment
+upload (`POST /v1/desktop/attachments` is content-addressed, not session-scoped),
+the same receipt journal keyed by `request_id`. Each route is one control op on
+the parent's runtime; the child is addressed by the job id the roster shows.
+
+| Route | Body | Answer |
+|---|---|---|
+| `POST …/children/{child_id}/messages` | `Prompt` verbatim (`text`, `images`, `files`, `audio`, `input_mode`, `input_path`, `inline_ui`) + `delivery?: steer\|queue\|both`, `resume?: bool`, `model?: "provider/model_id"\|"inherit"` (resume only). `mode` is ignored — a message to a child is always a steer. | `{status: "admitted", command_id, job_id, outcome: injected\|queued\|resumed, resumed_from?, detail}`. `job_id` is the CANONICAL id after the call: a resume returns the NEW child's id and the old id keeps resolving to it. |
+| `POST …/children/{child_id}/model` | `{request_id, provider?, model_id?, effort?}` — omit the pair to change effort alone | `{detail, model_label, effort, effort_choices}` |
+| `POST …/children/{child_id}/recall` | `{request_id, command_id}` — the id of a queued send | `{recalled: bool}` (`false` when the row already ran) |
+| `POST …/children/{child_id}/pause` | `{request_id, reason?}` | `{detail, job_id, outcome: "paused"}`; the child becomes resumable |
+| `GET …/children/{child_id}/status` | — | `{job_id, status, live, paused, resumable, streaming, queued_steers, input_ready, model{provider, model_id, label, requested_label}, effort, effort_choices, audio_capable, session_id, label}` — the composer's header facts, read once on open; the roster row's `streaming`/`queued_steers`/`input_ready`/`paused` fields keep it current between reads. |
+
+Refusals carry a `code` beside the ladder's `text`, and `resumable` on every
+child-op refusal, so the reader keys on the condition rather than the prose:
+
+| Status | `code` | Meaning / what the reader does |
+|---|---|---|
+| 404 | `unknown_job` | the id names no job of this conversation |
+| 404 | `foreign_job` | the id is a job here but not a subagent (a `bash`/`video` row has no composer) |
+| 409 | `child_not_live` (`resumable: true`) | the child settled or is paused: offer "send to resume" (repeat the send with `resume: true`); `model`/`pause` are refused the same way — pick the model ON the resume |
+| 409 | `attachment_missing` | a `files` digest is no longer in the store; nothing was sent — remove and re-attach |
+| 409 | `model_refused` | the owner refused the pair/effort (unknown model, no such level) |
+| 422 | — | an oversized body (`Prompt` bounds: 8 images, 8 files, 1 audio) |
+
+What lands in the child is a real user row, never a parent aside: the text is
+wrapped in `<operator-message>…</operator-message>` and the row's
+`provider_payload.hub_receipt` marker reads `{actor: "operator", surface:
+"desktop", steer: true, body}`, which the child reader renders as "You" rather
+than as a hub exchange. The parent is told once, as an aside coalesced per job,
+that the operator spoke to its child. Stopping a child from the reader is the
+existing `POST …/jobs/{job_id}/cancel`: a `task` row stopped there is attributed
+(`ended_by: operator-desktop`) exactly as one stopped from the TUI.
+
 ### A read never needs an answering owner
 
 Every route in the endpoint table marked **read envelope** answers from the
@@ -1691,6 +1729,8 @@ could not open. Rows are now bounded per row, and the bare page in total
 | --- | --- | --- | --- |
 | open frame (`open_frame=1`) | 1.5 MiB (`OPEN_FRAME_MAX_BYTES`) | 1.5 MiB (unchanged; the newest row is always admitted) | `"open_frame_cap"` |
 | bare `/history` | 1.5 MiB | 4 MiB, newest rows first; older rows go to the next page and `has_more` is `true`. With `around_id` the page grows outward from the anchor, which is always kept; rows left out on the newer side set `has_newer: true` | `"history_cap"` |
+| condensed snapshot (`condensed=1` on `GET .../{id}` or SSE `snapshot`) | 1.5 MiB (`OPEN_FRAME_MAX_BYTES`) | 1.5 MiB (`CONDENSED_SNAPSHOT_MAX_WIRE_BYTES`), measured in SSE wire bytes across `entries`, `collapsed_segments`, `journal_ordinals`, `inline_ui`, and page metadata; newest item is always admitted, older omitted items set `has_more: true` and anchor `next_before_id` on the earliest surviving item | `"open_frame_cap"` |
+| condensed `/history` (`condensed=1`) | 1.5 MiB (`OPEN_FRAME_MAX_BYTES`) | 4 MiB (`CONDENSED_HISTORY_MAX_WIRE_BYTES`), newest-first on tail/`before_id` or outward from anchor on `around_id`; omitted older items set `has_more: true` (anchoring `next_before_id` on the earliest surviving item), and omitted newer items on `around_id` set `has_newer: true` | `"open_frame_cap"` |
 
 **Every budget counts WIRE bytes**: the row's compact JSON with non-ASCII
 escaped (`\uXXXX`), i.e. exactly its bytes inside the SSE `data:` record the
@@ -2066,12 +2106,46 @@ surrounding condensed runs with the single collapsed segment containing
   (base64 inline media rows stay verbatim in `entries`).
 - `next_before_id: string | null` — earliest journal entry id covered by the
   page across runs, `entries`, and `collapsed_segments`, so backward
-  pagination never skips or duplicates rows.
+  pagination never skips or duplicates rows. When the wire-byte page budget
+  omits older items, `next_before_id` anchors strictly on the earliest
+  surviving item (`entries[0].id` or `collapsed_segments[0].span_start_id`) and
+  `has_more` is forced `true` so the next `before_id` page resumes immediately
+  before the trimmed boundary.
+
+**Wire-byte page budget & pagination.** Every condensed read (SQLite companion,
+append-prefix hybrid, resident index, and cold backward streaming) bounds the
+total serialized `HistoryPage` in SSE wire bytes (`row_clip.wire_size`, compact
+ASCII JSON with `\uXXXX` escaping) across `entries`, `collapsed_segments`,
+`journal_ordinals`, `inline_ui`, and page metadata:
+
+- Snapshot reads (`GET /v1/desktop/sessions/{id}` and initial/resync SSE
+  `snapshot` frames, `snapshot_budget=True`): **1.5 MiB**
+  (`CONDENSED_SNAPSHOT_MAX_WIRE_BYTES`, matching `OPEN_FRAME_MAX_BYTES`) so the
+  combined SSE `snapshot` record (`frontend <= 1 MiB` + `history <= 1.5 MiB`)
+  remains comfortably below the desktop renderer's 8 MiB per-record IPC limit.
+- Explicit history pages (`GET /v1/desktop/sessions/{id}/history?condensed=1`,
+  `snapshot_budget=False`): **4 MiB** (`CONDENSED_HISTORY_MAX_WIRE_BYTES`,
+  matching bare `/history`).
+
+`entries` and `collapsed_segments` are interleaved chronologically by sequence
+ordinal before trimming so capping never introduces transcript holes. On tail
+and `before_id` reads, the newest item is always admitted (so a page is never
+empty when paintable rows exist) and items are admitted newest-first until the
+budget is reached; any omitted older item forces `has_more: true` and sets
+`next_before_id` to the earliest surviving item's id (`id` or `span_start_id`).
+On `around_id` reads, the anchor item (exact `around_id` entry or nearest item
+to its ordinal) is always admitted and the window grows outward alternating
+older and newer, setting `has_more: true` / `has_newer: true` whenever items
+are omitted on that side. `journal_ordinals` is pruned to surviving items plus
+explicitly requested `order_ids`, and `inline_ui` is computed only over
+surviving entries. Backward `before_id` pagination is strictly exclusive
+(`< before_id`) inside both settled and unsettled runs.
 
 **Fail-safe & live tail invariants.** Unknown future entry types and legacy
 inline-base64 media rows stay verbatim in `entries`. Active or unsettled tail
 runs (including live streaming, waiting, or parked ask/approval sessions) are
-never collapsed.
+never collapsed, and large unsettled runs are bounded by the wire-byte page
+budget above (paginating backward via `before_id`).
 
 **Lazy bar expansion (`GET /v1/desktop/sessions/{id}/history/span`).** Behind
 the exact same desktop admission door as `/history` and `/history/rows/{ref}`,
@@ -2171,12 +2245,19 @@ cursor**, independent of the inner canonical frontend `{epoch,sequence}`.
    visibility boundary for the page: truncating the page at them silently dropped
    durable rows whenever a turn was mid-flight (the steer-drain case) or the
    viewer's state predated the rows, with no `cursor_missing` to signal it.
-   Because nothing is cut, the snapshot can no longer report
-   `cursor_missing: true` — an evicted or replaced cursor is not a state this
-   frame can be in. An EMPTY page still means "reconcile through `/history`":
-   that is now exactly the case where a LIVE owner's paired state carries no
-   `history_cursor` at all (no frontend refresh or checkpoint yet), and readers
-   depend on that signal, so it is preserved deliberately rather than inferred.
+   The initial read is cursorless, but the journal can advance or be replaced
+   after that read and before the frontend sequence is captured. When an
+   opted-in local open (`open_frame=1` or `condensed=1`) cannot confirm the
+   page against the current plain journal or canonical archive, the frontend
+   and sequence are still authoritative; history is `{entries: [], has_more:
+   false, cursor_missing: true}`. The bounded metadata check runs off the
+   serving loop after the atomic frontend capture. A change after that capture
+   can conservatively request recovery without changing the sequence or
+   discarding newer streamed events. Do not paint an incomplete page as the
+   current end or use it to infer exhaustion. Use the existing cursorless
+   `/history` recovery. A stable, proved open needs no extra history read.
+   An empty unflagged snapshot also calls for reconciliation, for example when
+   a live owner's state has no `history_cursor` yet.
    A COLD frame (`cold: true`) carries the filled page too — the same tail
    `/history` serves — so first paint of a conversation with no live runtime
    needs no second round trip. A non-empty page beside a `cold_reason` is how a
@@ -2189,10 +2270,9 @@ cursor**, independent of the inner canonical frontend `{epoch,sequence}`.
    the classification. `no-runtime` beside `attaching: true` therefore means
    "not classified yet", not "no pid holds this conversation". The
    `frontend.replace` that follows carries the classified token or `cold:
-   false`. A cold snapshot's `cursor_missing` is always `false`: the page is
-   the unanchored tail (no `before_id`, no `through_id`), and only an anchored
-   read can find its cursor missing. This holds whether the page is empty or
-   not.
+   false`. A cold snapshot normally reports `cursor_missing: false` because
+   it has no cursor to lose; the same incomplete-page recovery applies if a
+   negotiated local snapshot's read raced its capture.
    A read waits at most `READ_FIRST_FRAME_GRACE_S` (50 ms) for its attach to an
    existing owner; a busy owner is painted cold with `attaching: true` and the
    attach carries on behind the frame, ending in a `frontend.replace` whose
@@ -4003,7 +4083,14 @@ client supplied: it re-resolves every source itself.
 `GET /v1/desktop/team-bridge/holds?expected_account_id=…` lists every held
 conversation message on this machine, metadata only (no body, sender label or
 screener reason: the renderer joins those itself). `{enabled, key_protection,
-items: [...]}`, oldest hold first. Each item:
+items: [...]}`, oldest hold first. `key_protection` is `hardware` (a signature
+needs the device), `file_only` (any process running as this user can read the
+key), or `unavailable` (no operator anchor is set up, so no Deliver or Discard
+can be signed and verified until `lop operator init` runs). A refused signature
+answers `409 release_signing_unavailable` and logs one closed-code line at
+WARNING, `signing_unavailable word=<word> reason=<no_anchor|no_key|backend_unavailable>`;
+`no_anchor` wins over a broken key backend, since no signature could verify.
+Each item:
 
 | Field | Type | Meaning |
 |---|---|---|
@@ -4046,6 +4133,7 @@ no Discard for it, and never count it.
 | `tunnel` | 1 | `GET /v1/desktop/tunnel`, and `radient_login`/`tunnel_remedy` on `GET /v1/auth/status` | the app shows no tunnel state and no sign-in callout, and the account section keeps its current wording — it must not read the absent key as "the tunnel is fine" |
 | `tunnel_setup` | 1 | local-only setup GET; explicit fresh plan/run POST with owner/quote binding | no phone-setup block and no setup calls; existing health/sign-in behavior remains |
 | `subagent_trajectory` | 1 | `POST`/`DELETE /v1/desktop/sessions/{id}/children/{job}/trajectory` and the per-job `job_trajectory_appends`/`job_trajectory_replacements` fields they turn on | the child reader keeps its durable pager, opens no watch, and its session's frames carry the empty pair they always have (the opt-in is per session, so an app that opens no reader for ANY child gets exactly today's frames) |
+| `subagent_messaging` | 1 | `POST …/children/{child_id}/{messages,model,recall,pause}` and `GET …/children/{child_id}/status`, plus the roster row's `streaming`/`queued_steers`/`input_ready`/`paused` fields | the child reader shows no composer (read-only trajectory, as before); the roster rows carry the fields they always had |
 | `session_draft_warm` | 1 | `POST /v1/desktop/sessions/draft`, the `draft_id` field on `POST /v1/desktop/sessions`, and the five-door resolution of a registered draft id (`snapshot`, `history`, `watch`, `warm`, `events`) | the app never mints a draft and sends every create exactly as today (`draft_id` omitted), paying the cold engage on a new chat's first send; it must NOT gate any existing surface on this key — the warm is an optimisation on a send path that already works |
 | `session_catalogue_page` | 1 | `scope_kind`/`scope_name`/`cursor`/`with_counts` on `GET `/v1/desktop/sessions``, and `next_cursor`/`cursor_missing`/`scope`/`counts` in its answer | the app keeps today's exact behaviour: one unscoped `limit=500` request is the only shape it may send. It must NOT send a scope or a cursor to a daemon that does not advertise this key -- unknown query parameters are IGNORED rather than refused, so a scope would be answered with the unfiltered listing drawn under that group's name, and a cursor with page one again |
 | `ask_dismiss` | 1 | the optional `dismiss:true` + `reason` on `POST .../{id}/answers` (`{ask_id,dismiss:true,reason?}`), for putting an OPEN ask away from its card — accepted while the agent runs and boots nothing (see the answers row). The key is a BUILD fact; whether the OWNER can settle the ask is the queue's own verdict, answered in words rather than stripped | the card draws no Dismiss door and the row behaves exactly as today. A renderer that sent `dismiss` to an old backend gets a `422` (`Answer` forbids unknown keys) — never a silent drop |

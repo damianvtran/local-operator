@@ -639,6 +639,56 @@ class FakeSession:
             store = self._variables = VariableStore(cwd="/tmp", env={})
         return store
 
+    # -- operator -> subagent composer family (docs/SUBAGENT_COMPOSER.md §3) --
+    # ``SessionProtocol`` declares these five on BOTH session kinds, so a double
+    # without them no longer types as a session at all: every boot against it
+    # becomes a pyright error, which is the drift the declaration exists to
+    # catch. Mirror the owner (``Session._child_comms``) rather than invent an
+    # ack: delegate to ``_subagent_comms`` when a test installed one, otherwise
+    # refuse with ``unknown_job`` exactly as a session that never delegated does.
+
+    def _child_comms(self) -> Any:
+        from local_operator.session.errors import ChildInputRefused
+
+        comms = getattr(self, "_subagent_comms", None)
+        if comms is None or not callable(getattr(comms, "operator_input", None)):
+            raise ChildInputRefused("unknown_job", job_id="")
+        return comms
+
+    async def child_input(
+        self,
+        job_id: str,
+        message: Any,
+        *,
+        delivery: str | None = None,
+        resume: bool = False,
+        model: str | None = None,
+    ) -> dict[str, Any]:
+        return await self._child_comms().operator_input(
+            job_id, message, delivery=delivery, resume=resume, model=model
+        )
+
+    async def child_set_model(
+        self,
+        job_id: str,
+        *,
+        provider: str | None = None,
+        model_id: str | None = None,
+        effort: str | None = None,
+    ) -> dict[str, Any]:
+        return await self._child_comms().operator_set_model(
+            job_id, provider=provider, model_id=model_id, effort=effort
+        )
+
+    async def child_recall(self, job_id: str, command_id: str) -> bool:
+        return bool(self._child_comms().recall_steer(job_id, command_id))
+
+    async def child_pause(self, job_id: str, *, reason: str = "") -> dict[str, Any]:
+        return await self._child_comms().operator_pause(job_id, reason=reason)
+
+    async def child_status(self, job_id: str) -> dict[str, Any]:
+        return self._child_comms().child_status(job_id)
+
     async def variables_op(
         self, action: str, key: str = "", value: str = "", value_type: str = ""
     ) -> dict[str, Any]:
@@ -1113,6 +1163,100 @@ async def test_both_timers_stop_when_the_view_is_unmounted(animation_on: None) -
         assert welcome._timer is None
         assert pulse._task is None
         assert poll is None or poll._task is None
+
+
+@pytest.mark.asyncio
+async def test_pulse_and_tip_ticks_skip_repaint_while_covered_by_a_modal(
+    animation_on: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An obscured splash must not repaint a modal sitting on top of it.
+
+    In Textual, calling ``refresh()`` or ``refresh(layout=True)`` on a widget
+    belonging to a background screen forwards a full-screen dirty region onto
+    the active modal (``Screen._compositor_refresh``), repainting the modal at
+    12.5 FPS (``_pulse_tick``) or on background poll/prewarm updates
+    (``_poll`` / ``refresh_info``) and flaking modal frame-count tests.
+    """
+    from textual.screen import ModalScreen
+
+    class _CoverModal(ModalScreen[None]):
+        pass
+
+    # Unmounted widget safety: `_is_active_screen()` must return False without
+    # raising `ScreenStackError` / `NoActiveAppError`.
+    detached = WelcomeView(lambda: WelcomeInfo())
+    assert detached._is_active_screen() is False
+    detached._pulse_tick()
+    detached._tip_tick()
+
+    app = _make_app(FakeSession())
+    async with app.run_test(size=(100, 30)) as pilot:
+        welcome = await _settled_welcome(pilot)
+        assert welcome.screen is app.screen
+
+        refreshes: list[tuple[tuple[object, ...], dict[str, object]]] = []
+        block_resizes: list[object] = []
+        orig_refresh = welcome.refresh
+        orig_post = welcome.post_message
+
+        def counted_refresh(*args: object, **kwargs: object) -> object:
+            refreshes.append((args, kwargs))
+            return orig_refresh(*args, **kwargs)  # type: ignore[arg-type]
+
+        def counted_post(message: object) -> bool:
+            if isinstance(message, WelcomeView.BlockResized):
+                block_resizes.append(message)
+            return orig_post(message)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(welcome, "refresh", counted_refresh)
+        monkeypatch.setattr(welcome, "post_message", counted_post)
+
+        await app.push_screen(_CoverModal())
+        await pilot.pause()
+        assert welcome.screen is not app.screen
+
+        refreshes.clear()
+        block_resizes.clear()
+        tip_before = welcome._tip_index
+        color_before = welcome._mark_color
+        info_before = welcome._info
+        # Force the pulse clock into the active swell phase AND change the info
+        # source (simulating `_prewarm_quota_notice()` -> `refresh_info()` or
+        # `_poll()` landing while the modal is open).
+        updated_info = WelcomeInfo(
+            version=info_before.version,
+            model_label=info_before.model_label or "test/model",
+            cwd=info_before.cwd,
+            notice="quota updated behind modal",
+            notice_kind="info",
+        )
+        monkeypatch.setattr(welcome, "_info_source", lambda: updated_info)
+        welcome._pulse_origin = time.monotonic() - 3.6
+        welcome._pulse_tick()
+        welcome._tip_tick()
+        welcome.refresh_info()
+        welcome._poll()
+        assert refreshes == [], "obscured splash must not refresh behind a modal"
+        assert block_resizes == [], "obscured splash must not post BlockResized behind a modal"
+        assert welcome._mark_color == color_before
+        assert welcome._tip_index == tip_before
+        assert welcome._info == info_before
+        assert welcome._deferred_poll is True
+
+        # Dismissing the modal resumes `TranscriptScreen`, flushing the
+        # deferred info update immediately and restoring normal tick repaints.
+        app.pop_screen()
+        await pilot.pause()
+        assert welcome.screen is app.screen
+        assert welcome._deferred_poll is False
+        assert welcome._info == updated_info
+        assert len(block_resizes) == 1
+        refreshes.clear()
+        welcome._pulse_origin = time.monotonic() - 3.6
+        welcome._pulse_tick()
+        welcome._tip_tick()
+        assert len(refreshes) >= 1, "dismissed modal should allow splash ticks again"
+        assert welcome._tip_index != tip_before
 
 
 @pytest.mark.asyncio

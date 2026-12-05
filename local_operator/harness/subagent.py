@@ -148,6 +148,7 @@ from local_operator.harness.intent import (
     ACTIVITY_RESPONDING,
     ACTIVITY_THINKING,
     batch_activity,
+    delegated_input_from,
     tool_activity,
 )
 from local_operator.harness.jobs import TRAJECTORY_SEQ_KEY, effort_fallback_clause
@@ -155,6 +156,8 @@ from local_operator.harness.types import (
     AgentEndEvent,
     AgentEvent,
     AgentTool,
+    AudioContent,
+    DocumentContent,
     ImageContent,
     Message,
     MessageEndEvent,
@@ -2240,6 +2243,7 @@ def run_subagent(
     surface: ChildSurface | None = None,
     announce: bool = True,
     selection_notes: Iterable[str] = (),
+    launch_attachments: tuple[Any, ...] = (),
 ) -> str:
     """Register one child-session run as a background job; return the job id.
 
@@ -2285,6 +2289,13 @@ def run_subagent(
     the :class:`ChildSurface` bound. ``announce=False`` marks the job consumed
     at registration, so its result is never delivered into the parent's
     conversation: the launcher awaits it and decides what the parent sees.
+
+    ``launch_attachments`` are content blocks (image, document, audio) that
+    ride the child's launch row WITH the prompt — the operator composer's
+    resume-with-attachments (``comms._operator_resume``). Carried on the first
+    request rather than steered in after attach so the child's first provider
+    call sees text and attachment as ONE user row and no steer can interrupt
+    its first step (docs/SUBAGENT_COMPOSER.md §7). Empty for every other launch.
     """
     if target is None and profile_override is not None:
         # The harness verifier has a code-defined name and surface, not a
@@ -2327,6 +2338,7 @@ def run_subagent(
             inherited_model=inherited_model,
             target=target,
             surface=surface,
+            launch_attachments=launch_attachments,
         ),
         queued=queued,
     )
@@ -2574,12 +2586,15 @@ def _child_failure_cause(evidence: str) -> str:
     """
     from local_operator.providers.failover import (
         is_rendered_auth_error,
+        is_rendered_billing_error,
         is_rendered_out_of_credits_error,
     )
 
     return (
         "child-provider-error"
-        if is_rendered_auth_error(evidence) or is_rendered_out_of_credits_error(evidence)
+        if is_rendered_auth_error(evidence)
+        or is_rendered_out_of_credits_error(evidence)
+        or is_rendered_billing_error(evidence)
         else "child-failed"
     )
 
@@ -2760,6 +2775,31 @@ def _redact_child_result(parent_session: "Session", text: str) -> str:
         return "[subagent result withheld: the credential filter could not read it]"
 
 
+def _launch_media(
+    surface: "ChildSurface | None", launch_attachments: tuple[Any, ...]
+) -> dict[str, list[Any]]:
+    """The ``images``/``documents``/``audio`` keywords a launch row carries.
+
+    Sorted by block kind for ``Session.prompt``'s three named parameters;
+    ``surface.initial_images`` (the harness verifier's evidence) come first
+    and the operator's resume attachments follow. Empty when the launch has
+    no media, so the caller keeps the bare, byte-compatible ``prompt`` call.
+    An unknown block type is dropped rather than mis-filed under a kind the
+    row would then validate against.
+    """
+    media: dict[str, list[Any]] = {}
+    blocks: list[Any] = list(surface.initial_images) if surface is not None else []
+    blocks.extend(launch_attachments)
+    for block in blocks:
+        if isinstance(block, ImageContent):
+            media.setdefault("images", []).append(block)
+        elif isinstance(block, DocumentContent):
+            media.setdefault("documents", []).append(block)
+        elif isinstance(block, AudioContent):
+            media.setdefault("audio", []).append(block)
+    return media
+
+
 def _make_runner(
     *,
     label: str,
@@ -2775,6 +2815,7 @@ def _make_runner(
     inherited_model: ModelSpec | None = None,
     target: LaunchTarget | None = None,
     surface: ChildSurface | None = None,
+    launch_attachments: tuple[Any, ...] = (),
 ) -> Callable[[str, Any, Callable[[str], None]], Awaitable[str | None]]:
     """Build the JobRunFn for one child run (closure over its launch args)."""
     # The parent seam is private-attribute access on purpose: this module is
@@ -3058,11 +3099,32 @@ def _make_runner(
                 # The raw launch task and the role-expanded child prompt are two
                 # views of one turn. Persist the job-derived correlation id so
                 # projections render that durable row once without text matching.
-                if surface is not None and surface.initial_images:
+                media = _launch_media(surface, launch_attachments)
+                # The launch prompt is the PARENT's words, not a person's: say
+                # so before it is minted, and hand down the person stamp the
+                # parent holds right now (``intent.DelegatedInput``). Without
+                # this the child's first browser command claimed "a person
+                # spoke at launch time" (agent review round 2, R2-M1). Every
+                # launch takes this path, a resume included: an operator's
+                # resume text is relaunched as a prompt too and deliberately
+                # reads the same way (it fails towards "still paused"; the
+                # live composer row is the one that counts as the person).
+                # Probed, not required: the reduced child doubles have no
+                # epoch to protect.
+                announce = getattr(child, "expect_delegated_prompt", None)
+                if callable(announce):
+                    announce(f"subagent-launch:{job_id}", delegated_input_from(parent_session))
+                if media:
+                    # ``Session.prompt`` takes the three block kinds by name;
+                    # only the kinds present are passed (``None`` adds nothing)
+                    # so a launch carrying images alone keeps its historical
+                    # call shape.
                     await child.prompt(
                         effective_resume + effective_prompt,
                         message_id=f"subagent-launch:{job_id}",
-                        images=list(surface.initial_images),
+                        images=media.get("images"),
+                        documents=media.get("documents"),
+                        audio=media.get("audio"),
                     )
                 else:
                     # Keep ordinary child launches byte-for-byte compatible:

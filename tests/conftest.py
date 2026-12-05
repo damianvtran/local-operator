@@ -196,6 +196,12 @@ _AMBIENT_VARS = (
     # (``test_ask_queue_e2e.py``'s autouse pin, ``test_ask_gate_e2e.py``'s
     # kill-switch cell), which is where that reason is written down.
     "LOP_ASK_GATE",
+    # The warm-prefix project-sync check kill switch (``session/project_sync.py``,
+    # read from ``LOP_PROJECT_SYNC_CHECK``). Same ESCAPE-HATCH class as
+    # ``LOP_ASK_GATE`` beside it: the check is ON by default, so an inherited
+    # kill value from the developer's shell must not silently skip it in unit
+    # tests; kill-switch tests set it explicitly through ``monkeypatch``.
+    "LOP_PROJECT_SYNC_CHECK",
     # The quiet turn's kill switch (``tools/builtin.no_reply_enabled``, read
     # once at import from ``LOP_NO_REPLY``). Same ESCAPE-HATCH class as the two
     # above: silence is the shipped default, and an operator or a QA rig that
@@ -506,6 +512,12 @@ _AMBIENT_VARS = (
     # expects), and the watchdog writes it to the environ it is given, so it is
     # scrubbed rather than ``_HARMLESS``.
     "LOP_SERVE_WATCHDOG_RESTARTS",
+    # FastAPI native OpenTelemetry auto-configuration opt-in
+    # (``server/app.py._default_fastapi_telemetry_kwargs``). An ESCAPE HATCH
+    # that waives the default telemetry-disable guard; an inherited truthy value
+    # would re-enable FastAPI's auto-configuration across tests, so scrub it and
+    # let opt-in cells set it explicitly via ``monkeypatch``.
+    "FASTAPI_OTEL_AUTO_CONFIGURE",
     "LOP_MOBILE_CHILD_CWD",
     "LOP_MOBILE_PASSWORD",
     # The calling cmux workspace/surface. A headless fork e2e test inherited
@@ -541,6 +553,13 @@ _AMBIENT_VARS = (
     "LOCAL_OPERATOR_SKILL_MAX_DEPTH",
     "OPENAI_API_KEY",
     "ANTHROPIC_API_KEY",
+    # SDK base-URL overrides read by ``model/configure.py`` for Anthropic and
+    # OpenAI (including login flavours such as ``anthropic-key`` /
+    # ``openai-api-key``). Inherited from a developer's shell or an active
+    # matched-evaluation proxy, they would redirect unit-test specs away from
+    # the registry defaults; tests covering the overrides set them explicitly.
+    "ANTHROPIC_BASE_URL",
+    "OPENAI_BASE_URL",
     # The provider registry's ONLY callable ``env_keys`` resolver prefers this
     # over the API key, so leaving it ambient can flip both the value a test
     # resolves and the credential KIND reported for it.

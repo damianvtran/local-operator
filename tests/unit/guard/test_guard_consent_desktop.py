@@ -293,7 +293,7 @@ class _StatusAnswers:
     def guard_grant(self, envelope: Any) -> dict[str, Any]:
         raise AssertionError("a decline must never send a grant")
 
-    def guard_revoke(self, tenant_id: str) -> dict[str, Any]:
+    def guard_revoke(self, tenant_id: str, *, namespace_epoch: int | None = None) -> dict[str, Any]:
         raise AssertionError("a decline must never send a revoke")
 
 

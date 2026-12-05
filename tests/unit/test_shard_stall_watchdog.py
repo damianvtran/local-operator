@@ -274,6 +274,19 @@ def test_the_hard_bound_is_off_unless_asked_for(monkeypatch) -> None:
     assert watchdog.per_test_bound() is None, "a typo must not start killing workers"
 
 
+def _heaviest_manifest_item() -> str:
+    """Return a synthetic node id for the heaviest file in ``tests/durations.json``.
+
+    Selecting dynamically avoids coupling this test to a single hardcoded test
+    module that later slow-test optimizations shrink below ``BOUND_FLOOR_S``.
+    """
+    import json
+
+    durations = json.loads(watchdog.MANIFEST_PATH.read_text(encoding="utf-8"))["durations"]
+    heaviest_file = max(durations, key=durations.__getitem__)
+    return f"{heaviest_file}::test_one"
+
+
 def test_the_hard_bound_is_sized_from_the_manifest_and_floored(monkeypatch) -> None:
     """The bound comes from ``tests/durations.json``, never from taste or a clock.
 
@@ -285,7 +298,7 @@ def test_the_hard_bound_is_sized_from_the_manifest_and_floored(monkeypatch) -> N
     monkeypatch.setenv(watchdog.TEST_TIMEOUT_ENV, "1")
     assert watchdog.per_test_bound() == (None, True)
 
-    heavy = "tests/unit/tui/test_settings_view.py::test_one"
+    heavy = _heaviest_manifest_item()
     measured = watchdog._manifest_seconds(heavy)
     assert measured is not None and measured > watchdog.BOUND_FLOOR_S
     assert watchdog.sized_bound_seconds(heavy) == pytest.approx(measured * watchdog.BOUND_SLACK)
@@ -889,7 +902,7 @@ def test_the_worker_re_arms_per_item_and_sizes_the_sized_bound(monkeypatch) -> N
     """
     monkeypatch.setenv(watchdog.TEST_TIMEOUT_ENV, "1")
     fake = _install_worker(monkeypatch, bound="4")
-    heavy = "tests/unit/tui/test_settings_view.py::test_one"
+    heavy = _heaviest_manifest_item()
     light = "tests/unit/analytics/test_model.py::test_one"
 
     watchdog.note_start(heavy)

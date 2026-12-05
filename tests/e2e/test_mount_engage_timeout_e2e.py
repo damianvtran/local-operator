@@ -47,17 +47,36 @@ from tests.e2e.harness import NO_NOTIFY_ENV
 
 pytestmark = pytest.mark.e2e
 
-#: How long the wrapped candidate sleeps before it execs the real runtime entry
-#: point. Past the engage's own ``DEFAULT_DEADLINE_S`` (30 s) with margin,
-#: which is what makes the failure deterministic instead of a race: the
-#: engagement gives up while the candidate it spawned is still alive.
-CONSTRUCT_DELAY_S = 40.0
+#: Scaled engage deadline and patience threshold used by the live slow-candidate
+#: test below so the real engage loop, poll regime, candidate child, band clear,
+#: and transcript notice run end to end in ~4 s instead of waiting 30 s.
+#: Production's real ``launch.DEFAULT_DEADLINE_S`` (30.0 s) and
+#: ``app.START_ENGAGE_PATIENCE_S`` (10.0 s) are pinned explicitly below.
+TEST_ENGAGE_DEADLINE_S = 2.0
+TEST_ENGAGE_PATIENCE_S = 0.5
 
-#: The band must be clear by here. Above the deadline (measured 30.0-31.5 s on
-#: this host) plus the app's own dispatch and unwind, and well below the delay
-#: above — a band still up at 35 s is waiting on something other than the
-#: bounded engage, which is the class of bug this budget exists to catch.
-BAND_CLEAR_BUDGET_S = 35.0
+#: How long the wrapped candidate sleeps before it execs the real runtime entry
+#: point. Past ``TEST_ENGAGE_DEADLINE_S`` with wide margin, which makes the
+#: failure deterministic instead of a race: the engagement gives up while the
+#: candidate it spawned is still alive.
+CONSTRUCT_DELAY_S = 10.0
+
+#: The band must be clear by here. Above ``TEST_ENGAGE_DEADLINE_S`` plus the
+#: app's own dispatch and unwind, and well below ``CONSTRUCT_DELAY_S`` — a band
+#: still up at 6 s is waiting on something other than the bounded engage, which
+#: is the class of bug this budget exists to catch.
+BAND_CLEAR_BUDGET_S = 6.0
+
+
+def test_engage_default_deadline_is_unchanged() -> None:
+    """Pin production's real ``DEFAULT_DEADLINE_S`` and ``START_ENGAGE_PATIENCE_S``."""
+    from local_operator.session.runtime import launch
+    from local_operator.tui import app as tui_app
+
+    assert launch.DEFAULT_DEADLINE_S == 30.0
+    assert tui_app.START_ENGAGE_PATIENCE_S == 10.0
+    assert launch.DEFAULT_DEADLINE_S > tui_app.START_ENGAGE_PATIENCE_S
+
 
 #: How long to give the mount engage to appear at all. Not a performance
 #: claim: the engage is dispatched from adoption, and this only has to outlast
@@ -181,6 +200,22 @@ def slow_runtime_child(monkeypatch: pytest.MonkeyPatch) -> list[subprocess.Popen
         spawned.append(process)
         return process
 
+    from local_operator.tui import app as tui_app
+
+    orig_engage_runtime = launch.engage_runtime
+
+    async def engage_with_short_deadline(*args: Any, **kwargs: Any) -> Any:
+        # ``launch.engage_runtime`` binds ``deadline_s: float = DEFAULT_DEADLINE_S``
+        # as a default argument at import time, so monkeypatching
+        # ``DEFAULT_DEADLINE_S`` alone does not shorten callers that rely on the
+        # default (like ``LocalSessionOwner.engage``). Wrapping the function
+        # exercises the 100% real engage loop with the scaled test budget.
+        kwargs.setdefault("deadline_s", TEST_ENGAGE_DEADLINE_S)
+        return await orig_engage_runtime(*args, **kwargs)
+
+    monkeypatch.setattr(launch, "DEFAULT_DEADLINE_S", TEST_ENGAGE_DEADLINE_S)
+    monkeypatch.setattr(launch, "engage_runtime", engage_with_short_deadline)
+    monkeypatch.setattr(tui_app, "START_ENGAGE_PATIENCE_S", TEST_ENGAGE_PATIENCE_S)
     monkeypatch.setattr(launch, "_spawn_runtime", spawn)
     return spawned
 

@@ -19,6 +19,7 @@
   "wire.team_integrations.option.cancel.description": "कुछ नहीं बदलता; कोई क्रेडेंशियल नहीं बनता।",
   "wire.team_integrations.option.cancel_draft.description": "ड्राफ़्ट निष्क्रिय रहता है; कोई क्रेडेंशियल नहीं बनता।",
   "wire.team_integrations.scope.alerts_ingest": "ऐसे अलर्ट कार्ड पोस्ट करना जो रिस्पॉन्डर को जगा सकें",
+  "wire.team_integrations.scope.chat_history": "अपने चैनलों के हाल के संदेश पढ़ना (केवल पढ़ने के लिए; पोस्ट नहीं कर सकता)",
   "wire.team_integrations.scope.chat_write": "संदेश पोस्ट करना",
   "wire.team_integrations.scope.chat_write_thread": "अपने ही थ्रेड में जवाब देना"
 }

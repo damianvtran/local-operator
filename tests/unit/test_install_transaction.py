@@ -38,6 +38,7 @@ def isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         return artifact
 
     monkeypatch.setattr(update, "_download_candidate_artifact", download)
+    monkeypatch.setattr(update, "_verify_candidate_runtime", lambda _generation: None)
     return tmp_path
 
 
@@ -779,6 +780,33 @@ def test_actual_mesh_capture_cancel_reaps_owned_worker(
     assert record is not None and tx.owner_alive(record["worker"]) is False
     print(f"ACTUAL mesh cancellation worker={record['worker']['pid']} alive=False")
     update._discard_candidate(candidate, nonce)
+
+
+def test_run_installer_captures_tail_64kib_preserving_late_dependency_error() -> None:
+    """Verbose download output past 64 KiB must not hide a dependency error at the tail."""
+    from local_operator import install_health
+
+    chunks: list[str] = []
+    code = tx.run_installer(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys; "
+                "sys.stdout.write(('Downloading wheel line padding 0123456789\\n') * 2500); "
+                "sys.stderr.write("
+                "'error: ResolutionImpossible: opentelemetry-api 1.46.0 is unsatisfiable\\n'"
+                "); "
+                "sys.exit(1)"
+            ),
+        ],
+        on_output=chunks.append,
+    )
+    assert code == 1
+    captured = "".join(chunks)
+    assert len(captured.encode("utf-8")) <= 65536
+    assert "ResolutionImpossible: opentelemetry-api 1.46.0 is unsatisfiable" in captured
+    assert install_health.looks_like_dependency_failure(captured)
 
 
 def test_actual_mesh_capture_owner_crash_keeps_live_worker_candidate(isolated: Path) -> None:

@@ -245,6 +245,7 @@ class PageKey:
     after: int | None
     limit: int
     mtime: float = 0.0
+    archive_generation: compression.ArchiveGeneration | None = None
 
 
 def page_key(
@@ -267,7 +268,7 @@ def page_key(
     # plain name answers ``None`` for every compressed session, which turns
     # every page read into an uncached one rather than a wrong one — but the
     # archive carries the same inode/size/mtime identity the key needs.
-    path, _codec = compression.transcript_source(Path(directory))
+    path, codec = compression.transcript_source(Path(directory))
     try:
         stat = path.stat()
     except OSError:
@@ -283,6 +284,7 @@ def page_key(
         before=before,
         after=after,
         limit=limit,
+        archive_generation=(path.name, compression.journal_file_stamp(stat)) if codec else None,
     )
 
 
@@ -533,6 +535,10 @@ async def _read_and_publish(
     page, size = await asyncio.to_thread(read_and_size)
     if (
         key is not None
+        # A re-stat of an archive binds the key, not the decoded rows. A
+        # racing resolver must not publish a page under a different archive.
+        and key.archive_generation == page.archive_generation
+        and (key.archive_generation is not None or page.source_is_plain is not False)
         and page_key(
             directory,
             before_id=before_id,

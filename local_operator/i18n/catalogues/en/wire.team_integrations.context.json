@@ -102,6 +102,11 @@
     "role": "scope explanation",
     "tone": "plain"
   },
+  "wire.team_integrations.scope.chat_history": {
+    "note": "Plain words for the read-only chat:history permission: fetching the last 50 admitted messages of a channel the app is installed in, so a job can check for an open START/HOLD before posting. It never implies chat:write. The parenthetical must keep the 'cannot post' meaning: the card is a consent surface and the reader must not think this scope posts anything.",
+    "role": "scope explanation",
+    "tone": "plain"
+  },
   "wire.team_integrations.scope.chat_write": {
     "note": "Plain words for the chat:write permission.",
     "role": "scope explanation",

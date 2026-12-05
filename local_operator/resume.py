@@ -50,6 +50,7 @@ from local_operator.session.archived import archived_ids
 from local_operator.session.errors import SessionStoreUnavailable
 from local_operator.session.runtime.types import reported_subagent_count
 from local_operator.session_lease import LEASE_NAME, _read_claim
+from local_operator.stat_cache import StatFileCache
 
 logger = logging.getLogger(__name__)
 
@@ -927,19 +928,18 @@ class SessionAttachment(NamedTuple):
     skill_manifest_pinned: bool = False
 
 
-def read_session_attachment(session_dir: Path) -> SessionAttachment | None:
-    """Parse ``attachment.json``, or ``None`` when absent or unusable.
+_ATTACHMENT_CACHE: StatFileCache[SessionAttachment] = StatFileCache(maxsize=8192)
 
-    Tolerant on exactly the same terms as :func:`_read_title_sidecar`, and the
-    ``errors="replace"`` is load-bearing for the same reason: a process killed
-    mid-write can cut the file inside a multi-byte character, and a strict
-    decode raises ``UnicodeDecodeError`` — a ``ValueError``, which would sail
-    past an ``except OSError`` and take down not a picker row this time but the
-    whole RESUME. A session must always reopen; losing an attachment is a
-    notice, losing the conversation is not survivable.
-    """
+
+def _copy_session_attachment(att: SessionAttachment) -> SessionAttachment:
+    if att.skill_manifest is None:
+        return att
+    return att._replace(skill_manifest=dict(att.skill_manifest))
+
+
+def _load_session_attachment_file(path: Path) -> SessionAttachment | None:
     try:
-        raw = (session_dir / ATTACHMENT_SIDECAR_NAME).read_text(encoding="utf-8", errors="replace")
+        raw = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
     try:
@@ -962,6 +962,24 @@ def read_session_attachment(session_dir: Path) -> SessionAttachment | None:
         goal=_text("goal"),
         skill_manifest=manifest,
         skill_manifest_pinned=manifest is not None and payload.get("skill_manifest_pinned") is True,
+    )
+
+
+def read_session_attachment(session_dir: Path) -> SessionAttachment | None:
+    """Parse ``attachment.json``, or ``None`` when absent or unusable.
+
+    Tolerant on exactly the same terms as :func:`_read_title_sidecar`, and the
+    ``errors="replace"`` is load-bearing for the same reason: a process killed
+    mid-write can cut the file inside a multi-byte character, and a strict
+    decode raises ``UnicodeDecodeError`` — a ``ValueError``, which would sail
+    past an ``except OSError`` and take down not a picker row this time but the
+    whole RESUME. A session must always reopen; losing an attachment is a
+    notice, losing the conversation is not survivable.
+    """
+    return _ATTACHMENT_CACHE.get_or_load(
+        session_dir / ATTACHMENT_SIDECAR_NAME,
+        _load_session_attachment_file,
+        copy_fn=_copy_session_attachment,
     )
 
 
@@ -1199,6 +1217,16 @@ def write_goal_record(session_dir: Path, payload: dict[str, Any]) -> None:
             os.utime(session_dir, (previous, previous))
     except (OSError, TypeError, ValueError):
         return
+    # Best-effort mirror into ``<config_dir>/wakes/goals/<sid>.json`` so the
+    # wake supervisor scans O(active goals) instead of every session directory.
+    # Runs after ``session_dir`` mtime is restored and never fails the goal write.
+    if session_dir.parent.name == "sessions":
+        try:
+            from local_operator.wakes.goals import sync_goal_index_entry
+
+            sync_goal_index_entry(session_dir.parent.parent, session_dir.name, payload)
+        except Exception:  # noqa: BLE001 — derived index is strictly best-effort
+            pass
 
 
 def backfill_session_origins(
@@ -1856,6 +1884,40 @@ def origin_cache_path(config_dir: Path) -> Path:
     return config_dir / "cache" / ORIGIN_CACHE_NAME
 
 
+_ORIGIN_CACHE: StatFileCache[tuple[dict[str, Any], float | None]] = StatFileCache(maxsize=8)
+
+
+def _copy_origin_cache(
+    pair: tuple[dict[str, Any], float | None],
+) -> tuple[dict[str, Any], float | None]:
+    # Shallow copy of the top-level mapping protects cached state from callers
+    # adding/deleting keys without paying O(entries) deep-copy overhead on
+    # multi-MB origin caches (callers replace entry dicts rather than mutating
+    # them in place).
+    return (dict(pair[0]), pair[1])
+
+
+def _load_origin_cache_file(path: Path) -> tuple[dict[str, Any], float | None] | None:
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    try:
+        loaded = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(loaded, dict) or loaded.get("version") != ORIGIN_CACHE_VERSION:
+        return None
+    entries = loaded.get("entries")
+    stamp = loaded.get("revalidated_at")
+    if isinstance(stamp, bool) or not isinstance(stamp, (int, float)):
+        stamp = None
+    return (
+        entries if isinstance(entries, dict) else {},
+        float(stamp) if stamp is not None else None,
+    )
+
+
 def _load_origin_cache(path: Path) -> tuple[dict[str, Any], float | None]:
     """The cached verdicts AND their revalidation stamp; empties when unusable.
 
@@ -1869,24 +1931,12 @@ def _load_origin_cache(path: Path) -> tuple[dict[str, Any], float | None]:
     existed, or a stamp of the wrong type. ``None`` is the conservative answer
     every caller treats as "revalidate": see :func:`_revalidation_is_due`.
     """
-    try:
-        raw = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return {}, None
-    try:
-        loaded = json.loads(raw)
-    except ValueError:
-        return {}, None
-    if not isinstance(loaded, dict) or loaded.get("version") != ORIGIN_CACHE_VERSION:
-        return {}, None
-    entries = loaded.get("entries")
-    stamp = loaded.get("revalidated_at")
-    if isinstance(stamp, bool) or not isinstance(stamp, (int, float)):
-        stamp = None
-    return (
-        entries if isinstance(entries, dict) else {},
-        float(stamp) if stamp is not None else None,
+    cached = _ORIGIN_CACHE.get_or_load(
+        path,
+        _load_origin_cache_file,
+        copy_fn=_copy_origin_cache,
     )
+    return cached if cached is not None else ({}, None)
 
 
 def _revalidation_is_due(stamp: float | None, *, now: float | None = None) -> bool:
@@ -2211,7 +2261,7 @@ def _temporary_mark_present(path: str) -> bool:
     return is_marked_path(path)
 
 
-def _scan_sessions(
+def _scan_sessions_with_unlisted(
     config_dir: Path,
     limit: int | None = None,
     *,
@@ -2219,8 +2269,15 @@ def _scan_sessions(
     strict: bool = False,
     include_archived: bool = False,
     include_temporary: bool = False,
-) -> tuple[list[tuple[str, float, str, bool, bool]], set[str]]:
-    """The one store scan: ``(rows, hidden_names)``.
+) -> tuple[list[tuple[str, float, str, bool, bool]], set[str], list[str]]:
+    """The one store scan: ``(rows, hidden_names, unlisted_names)``.
+
+    ``unlisted_names`` holds every non-hidden directory whose activity check
+    returned ``None`` (for example, desktop-created drafts that carry
+    ``desktop.json`` before their first transcript line). Collecting them during
+    the single ``os.scandir(sessions)`` pass eliminates the second full-store
+    ``os.scandir`` that ``session.catalog._ranked_candidates`` previously paid
+    to probe for ``desktop.json``.
 
     ``revalidate=True`` forces this scan to re-read every marker instead of
     serving the armed fast path — the caller declaring that a stale verdict is
@@ -2354,6 +2411,9 @@ def _scan_sessions(
     # the docstring: ``load_catalog`` uses it to skip a second per-directory
     # stat.
     hidden_names: set[str] = set()
+    # Non-hidden, non-excluded entries with no transcript activity yet — the
+    # exact set that may hold a transcript-less ``desktop.json`` draft.
+    unlisted_names: list[str] = []
     try:
         scan = os.scandir(config_dir / "sessions")
     except FileNotFoundError:
@@ -2362,7 +2422,7 @@ def _scan_sessions(
         # config dir that does not exist all land here, and every one of them
         # must keep answering "no conversations" rather than an error. It stays
         # an empty answer under `strict` too, for that reason.
-        return [], set()
+        return [], set(), []
     except OSError as error:
         # ANY OTHER `OSError` IS A BROKEN READ, NOT AN EMPTY STORE -- `EMFILE`
         # under descriptor exhaustion, `EACCES`, `EIO`, and `ENOTDIR` (a
@@ -2380,7 +2440,7 @@ def _scan_sessions(
         logger.warning("session store could not be read", exc_info=True)
         if strict:
             raise SessionStoreUnavailable(_store_error_detail(error)) from error
-        return [], set()
+        return [], set(), []
     cache_path = origin_cache_path(config_dir)
     cached, revalidated_at = _load_origin_cache(cache_path)
     if cold_start:
@@ -2594,6 +2654,7 @@ def _scan_sessions(
                 continue
             activity = session_activity_path(entry.path)
             if activity is None:
+                unlisted_names.append(entry.name)
                 continue
             rows.append((entry.name, activity, origin, is_archived, is_temporary))
     merged = {
@@ -2634,7 +2695,28 @@ def _scan_sessions(
     # ``hidden_names`` is NEVER truncated by ``limit``: it describes the store,
     # not the page, and ``load_catalog`` consults it for directories that by
     # definition fell outside the listing.
-    return (rows if limit is None else rows[:limit]), hidden_names
+    return (rows if limit is None else rows[:limit]), hidden_names, unlisted_names
+
+
+def _scan_sessions(
+    config_dir: Path,
+    limit: int | None = None,
+    *,
+    revalidate: bool = False,
+    strict: bool = False,
+    include_archived: bool = False,
+    include_temporary: bool = False,
+) -> tuple[list[tuple[str, float, str, bool, bool]], set[str]]:
+    """The one store scan: ``(rows, hidden_names)``."""
+    rows, hidden_names, _unlisted = _scan_sessions_with_unlisted(
+        config_dir,
+        limit,
+        revalidate=revalidate,
+        strict=strict,
+        include_archived=include_archived,
+        include_temporary=include_temporary,
+    )
+    return rows, hidden_names
 
 
 def format_age(seconds: float) -> str:
@@ -4361,6 +4443,9 @@ def _text_from_fragment(fragment: str) -> str:
         return ""
 
 
+_PREVIEW_CACHE: StatFileCache[str] = StatFileCache(maxsize=4096)
+
+
 def session_preview(session_dir: Path, *, max_chars: int = PREVIEW_MAX_CHARS) -> str:
     """The session's most recent ASSISTANT reply, condensed for a list row.
 
@@ -4396,13 +4481,70 @@ def session_preview(session_dir: Path, *, max_chars: int = PREVIEW_MAX_CHARS) ->
     (:func:`_from_listing_sidecar`). An archive from a build that predates the
     sidecar falls back to the tail window once, which is what this function
     always cost.
+
+    Stat-cached via :data:`_PREVIEW_CACHE` keyed on the resolved physical file
+    (plain ``transcript.jsonl``, ``preview.json`` sidecar, or compressed
+    archive) plus ``max_chars`` so unchanged sidebar rows pay one ``stat`` and
+    zero 64 KB reads or JSON parses.
     """
-    sidecar = compression.read_listing_preview(session_dir)
-    if sidecar is not None:
-        stored = _from_listing_sidecar(sidecar, "preview", max_chars)
-        if stored is not None:
-            return stored
-    return _preview_from_entries(_tail_entries(session_dir), max_chars)
+    directory = Path(session_dir)
+    # 1. Plain transcript (authoritative whenever present — matches
+    # ``compression.read_listing_preview``, which ignores sidecars beside plain
+    # transcripts).
+    plain = compression.plain_path(directory)
+    try:
+        plain_stat = os.stat(plain)
+    except OSError:
+        plain_stat = None
+    if plain_stat is not None:
+        cached = _PREVIEW_CACHE.get_or_load(
+            plain,
+            lambda _path: _preview_from_entries(_tail_entries(directory), max_chars),
+            extra_key=max_chars,
+            stat_result=plain_stat,
+        )
+        return cached if cached is not None else ""
+
+    # 2. Compressed archive: prefer the listing sidecar when present and its cap
+    # covers ``max_chars``; otherwise key on the archive's own stat.
+    archive = compression.archive_path(directory)
+    if archive is None:
+        _PREVIEW_CACHE.invalidate(plain)
+        return ""
+
+    sidecar_path = directory / compression.PREVIEW_SIDECAR_NAME
+    try:
+        sidecar_stat = os.stat(sidecar_path)
+    except OSError:
+        sidecar_stat = None
+    if sidecar_stat is not None:
+
+        def _load_sidecar(_path: Path) -> str | None:
+            sidecar = compression.read_listing_preview(directory)
+            if sidecar is None:
+                return None
+            return _from_listing_sidecar(sidecar, "preview", max_chars)
+
+        from_sidecar = _PREVIEW_CACHE.get_or_load(
+            sidecar_path,
+            _load_sidecar,
+            extra_key=max_chars,
+            stat_result=sidecar_stat,
+        )
+        if from_sidecar is not None:
+            return from_sidecar
+
+    try:
+        archive_stat = os.stat(archive)
+    except OSError:
+        return ""
+    cached_archive = _PREVIEW_CACHE.get_or_load(
+        archive,
+        lambda _path: _preview_from_entries(_tail_entries(directory), max_chars),
+        extra_key=max_chars,
+        stat_result=archive_stat,
+    )
+    return cached_archive if cached_archive is not None else ""
 
 
 def session_failure_summary(session_dir: Path, *, max_chars: int = PREVIEW_MAX_CHARS) -> str:

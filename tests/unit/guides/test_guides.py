@@ -54,6 +54,7 @@ def test_packaged_catalog_is_small_and_descriptions_are_prompt_sized() -> None:
         "console",
         "credentials",
         "delivery",
+        "design",
         "extensions",
         "failover",
         "google-vertex",
@@ -86,6 +87,7 @@ def test_packaged_catalog_is_small_and_descriptions_are_prompt_sized() -> None:
         "teams",
         "tunnel",
         "video-generation",
+        "vpn",
     ]
     assert all(guide.resource_type == "guide" for guide in guides)
     assert all(40 <= len(guide.description) <= 180 for guide in guides)
@@ -197,6 +199,15 @@ def test_guide_listing_never_contains_guide_body() -> None:
         ("add three clips to my video editor timeline", "app-files"),
         ("build an image-editor document with two layers", "app-files"),
         ("hand-write the slide deck's office XML", "app-files"),
+        ("my AWS VPN Client keeps disconnecting on SAML SSO timeout", "vpn"),
+        (
+            "avoid vibe-coded UI with card overload and long scrolls using progressive disclosure",
+            "design",
+        ),
+        (
+            "UI/UX design review craft for clear layout rhythm and direct product copy",
+            "design",
+        ),
     ],
 )
 async def test_each_guide_routes_from_representative_task(
@@ -260,6 +271,52 @@ async def test_ordinary_file_and_project_turns_do_not_route_to_app_files(
     selected = await index.select(query)
 
     assert "app-files" not in {g.name for g in selected}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "query",
+    [
+        "update the project status to active",
+        "show my projects and their milestones",
+        "write a json file with these settings",
+        "summarise this spreadsheet into a table",
+        "fix this python unit test failure",
+    ],
+)
+async def test_non_ui_tasks_do_not_route_to_design(tmp_path: Path, query: str) -> None:
+    """The negative control for the design guide routing rows.
+
+    Ordinary project-management, data, JSON, and backend test tasks must not
+    spend a listing slot on the UI/UX design guide.
+    """
+    guides = discover_guides()
+    index = SkillIndex(cast(Any, guides), LocalEmbedder(), cache_dir=tmp_path / "cache")
+    await index.build()
+
+    selected = await index.select(query)
+
+    assert "design" not in {g.name for g in selected}
+
+
+def test_design_guide_routes_to_skills_and_stays_brand_agnostic() -> None:
+    """`guide://design` carries product-agnostic craft and links to design skills/roles."""
+    resolver = make_guide_resolver({guide.name: guide for guide in discover_guides()})
+    body = resolver("guide://design")
+    assert body is not None
+    for expected in (
+        "skill://frontend-design",
+        "skill://design-qa",
+        'task(agent="designer")',
+        "guide://browser",
+        "progressive disclosure",
+        "squint test",
+        "Verb + Noun",
+    ):
+        assert expected in body, expected
+    # Product-agnostic judgment, never Vercel-only brand lockups or CSS APIs.
+    for forbidden in ("vbg-", "Geist Sans", "vercel-brand.css"):
+        assert forbidden not in body, forbidden
 
 
 def test_guardrails_guide_rule_example_is_loadable(tmp_path: Path) -> None:
@@ -1251,11 +1308,15 @@ def test_credentials_guide_keeps_local_first_and_names_vault_only_for_teammates(
     assert "when you do not know, do not pitch it" in prose
     assert "goes in Radient Vault" not in prose
     assert "https://console.radienthq.com/dashboard/vaults" in prose
-    # Reading is conditional on the gated verb; creating stays the user's.
-    assert "You cannot create Vault items" in prose
-    # Ungated guide: the gated verb is not named to sessions without access.
-    assert "Vault reads are only possible when your tools offer them" in prose
+    # Reading and blind sharing are conditional on the gated verbs; never raw values.
+    assert (
+        "Vault reads and blind shares of existing credentials are only possible "
+        "when your tools offer them" in prose
+    )
+    assert "never via a raw value" in prose
+    # Ungated guide: gated verbs are not named to sessions without access.
     assert "vault_resolve" not in prose
+    assert "vault_share" not in prose
     assert "Team Bridge message" in prose
     assert "shared or committed file" in prose
     # Concise by requirement: a few lines, not a second guide.
@@ -1428,7 +1489,7 @@ def test_radient_vault_guide_is_gated_concise_and_keeps_local_first(monkeypatch,
     assert "stays the default" in prose
     assert "lop vault connect" in prose
     assert "session credential" in prose and "never shown to you" in prose
-    assert "cannot create or upload" in prose
+    assert "vault_share" in prose and "never pass a raw `value`" in prose
     assert len(body.splitlines()) <= 40
 
 

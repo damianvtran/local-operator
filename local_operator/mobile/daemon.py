@@ -122,6 +122,7 @@ from local_operator.mobile.transfer_receipts import (
     Unclaimed,
 )
 from local_operator.mobile.types import (
+    CHILD_OPS,
     PROJECTION_TRANSCRIPT_LIMIT,
     PROTOCOL_VERSION,
     SessionProjection,
@@ -2315,6 +2316,26 @@ def _slash_receipt(outcome: Any, command: str) -> tuple[str, str, bool]:
     if len(text) > _SLASH_RECEIPT_CHARS:
         text = text[: _SLASH_RECEIPT_CHARS - 1].rstrip() + "\u2026"
     return text, tone, refused
+
+
+def _child_job_owner(daemon: "MobileDaemon", job_id: str) -> str | None:
+    """The session id whose published roster lists ``job_id``, or ``None``.
+
+    POSITIVE evidence only (docs/SUBAGENT_COMPOSER.md §3.7 lineage): a job the
+    relay cannot place anywhere answers ``None`` and the runtime decides — a
+    just-launched child may not have reached a projection yet, and refusing
+    on that absence would be a false ``foreign_job``.
+    """
+    if not job_id:
+        return None
+    for entry in daemon.table.entries.values():
+        projection = entry.projection
+        if projection is None:
+            continue
+        for row in projection.subagents:
+            if row.job_id == job_id:
+                return entry.record.session_id
+    return None
 
 
 def _entry_for_session(daemon: "MobileDaemon", session_id: str) -> SessionEntry | None:
@@ -6603,6 +6624,11 @@ class MobileDaemon:
                 # comment above says so — and a silent divergence is exactly how
                 # one of them is forgotten.
                 reason=reply.get("error_reason"),
+                # The child-op family's token + resumable flag (contract §3.3),
+                # the same carriage ``attach_client`` performs.
+                child_code=reply.get("code"),
+                resumable=reply.get("resumable"),
+                job_id=reply.get("job_id"),
             )
             if known is not None:
                 raise known
@@ -10549,6 +10575,60 @@ def build_app(daemon: MobileDaemon):
             if op == "prompt" and entry is None and _durable_user_session_dir(session_id) is None:
                 raise KeyError(session_id)
             validate_control_frame({"op": op, "session_id": session_id, **body})
+            if op not in (
+                "child_status",
+                "interrupt",
+                "cancel",
+                "cancel_job",
+                "child_pause",
+                "child_recall",
+                "supplement_cancel",
+            ):
+                from local_operator.guard.session_scope import is_session_sealed
+
+                if is_session_sealed(relay_root, session_id):
+                    return JSONResponse(
+                        {
+                            "error": (
+                                "This Guard work session is finished and read-only. "
+                                "Start a new session to continue."
+                            ),
+                            "code": "session_guard_sealed",
+                        },
+                        status_code=409,
+                    )
+            if op in CHILD_OPS:
+                # THE OPERATOR→SUBAGENT FAMILY rides this route as its OWN ops
+                # (docs/SUBAGENT_COMPOSER.md §3.7), never as a ``job_id`` on
+                # ``prompt|steer``: the prompt branches below (cold wake, skill
+                # expansion, busy reconciliation) must not fire for a child,
+                # and an old runtime answers ``unknown op`` rather than
+                # silently steering the root. LINEAGE: the runtime's registry
+                # is the authority (``foreign_job``/``unknown_job``), but a job
+                # the relay can already place under ANOTHER session's roster is
+                # refused here, before a frame is spent on the wrong runtime.
+                foreign = _child_job_owner(daemon, str(body.get("job_id") or ""))
+                if foreign is not None and foreign != session_id:
+                    return JSONResponse(
+                        {
+                            "error": "that subagent belongs to another session",
+                            "code": "foreign_job",
+                        },
+                        status_code=404,
+                    )
+                if entry is None:
+                    raise KeyError(session_id)
+                reply = await daemon.request(entry.record.pid, op, **body)
+                if op == "child_status":
+                    return JSONResponse({"ok": True, "status": reply.get("data")})
+                answer = receipt(reply.get("detail", ""))
+                # The ack's additive fields are the contract's (§3.3):
+                # ``job_id`` is canonical AFTER the call, ``outcome`` says
+                # injected|queued|resumed, ``resumed_from`` the old id.
+                for key in ("job_id", "outcome", "resumed_from", "model_label", "effort"):
+                    if key in reply:
+                        answer[key] = reply[key]
+                return JSONResponse(answer)
             # HTTP is a reconnectable producer boundary, so prompt/steer identity
             # is mandatory even though protocol-v2 loopback clients remain valid.
             if op in ("prompt", "steer"):
@@ -10822,7 +10902,14 @@ def build_app(daemon: MobileDaemon):
             code = getattr(exc, "code", "")
             if isinstance(code, str) and code:
                 body["code"] = code
-            return JSONResponse(body, status_code=422)
+            # The child-op family's one extra fact (§3.3): a settled child's
+            # refusal says whether a ``resume: true`` resend would land.
+            if code in ("child_not_live",) and hasattr(exc, "resumable"):
+                body["resumable"] = bool(getattr(exc, "resumable", False))
+            status = 404 if code in ("unknown_job", "foreign_job") else 422
+            if code == "child_not_live":
+                status = 409
+            return JSONResponse(body, status_code=status)
         except RuntimeError as exc:
             return JSONResponse({"error": str(exc)}, status_code=422)
         if op == "slash_result" and reply.get("op") == "result":

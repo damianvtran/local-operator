@@ -164,6 +164,16 @@ _TWIN = (
     ("GET", f"{BASE}/consents/{{approval_id}}"),
     ("POST", f"{BASE}/consents/{{approval_id}}/accept"),
     ("POST", f"{BASE}/consents/{{approval_id}}/decline"),
+    # C4 work-only relay twin routes
+    ("GET", f"{BASE}/work-scope"),
+    ("PUT", f"{BASE}/work-scope"),
+    ("POST", f"{BASE}/work-scope/pause"),
+    ("POST", f"{BASE}/work-scope/resume"),
+    ("POST", f"{BASE}/reports/send"),
+    ("GET", f"{BASE}/sessions/{{session_id}}"),
+    ("POST", f"{BASE}/sessions/{{session_id}}/bind"),
+    ("POST", f"{BASE}/sessions/{{session_id}}/private"),
+    ("POST", f"{BASE}/sessions/{{session_id}}/finish"),
 )
 
 
@@ -183,9 +193,9 @@ def _mounted() -> set[tuple[str, str]]:
 def test_the_route_set_is_exactly_the_contract_and_has_no_grant_route() -> None:
     assert _mounted() == set(_TWIN)
     # A grant is answered ONLY by the typed accept of the pending guard_consent card; no path
-    # may be a generic approve, a scope setter, a report confirm or a notification.
+    # may be a generic approve, a consent-grant setter, a report confirm or a notification.
     for _method, path in _TWIN:
-        assert not any(word in path for word in ("approve", "grant", "confirm", "scope", "push"))
+        assert not any(word in path for word in ("approve", "grant", "confirm", "push"))
 
 
 def _features(client: TestClient) -> dict[str, Any]:
@@ -227,7 +237,7 @@ def test_every_route_needs_the_paired_cookie_and_reaches_no_engine(
     host, row = _queued(root, fixture_server)
     counters = _signer(monkeypatch)
     anonymous = _anonymous()
-    url = path.format(tenant=TENANT, approval_id=row.approval_id)
+    url = path.format(tenant=TENANT, approval_id=row.approval_id, session_id="sess_test")
     body = {"request_digest": ZERO, "disclosure_digest": ZERO}
     response = anonymous.request(method, url, json=body if "accept" in url else None)
     assert response.status_code == 401, (url, response.text)

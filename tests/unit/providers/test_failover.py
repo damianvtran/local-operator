@@ -55,10 +55,12 @@ from local_operator.providers.failover import (
     is_aggregator_upstream_stream_failure,
     is_auth_error,
     is_connectivity_loss,
+    is_context_overflow,
     is_direct_credential_rotation_error,
     is_fast_mode_refusal,
     is_fast_mode_refusal_for,
     is_image_rejection,
+    is_request_too_large,
     is_rotation_eligible,
     is_transient_error,
     is_usage_limit_error,
@@ -1627,6 +1629,75 @@ def test_model_routing_flap_predicate_is_narrow(monkeypatch) -> None:
         ProviderError(404, "No endpoints found that support tool use"), served
     )
     assert is_model_routing_flap(ProviderError(404, "No endpoints found for qwen/x"), served)
+    # Deterministic OpenRouter routing exhaustion, request-too-large, and image
+    # rejections must NEVER trigger flap retries on served selectors (MAJOR-3).
+    assert not is_model_routing_flap(
+        ProviderError(
+            404,
+            "No endpoints found for qwen/qwen3.8-max. Every candidate endpoint was "
+            "removed during routing: Filter by Image Support removed 1 endpoint; "
+            "Filter by Context Length removed 3 endpoints",
+        ),
+        served,
+    )
+    assert not is_model_routing_flap(
+        ProviderError(
+            404,
+            "No endpoints found for qwen/qwen3.8-max. Every candidate endpoint was "
+            "removed during routing: Filter by Context Length removed all",
+        ),
+        served,
+    )
+    assert not is_model_routing_flap(
+        ProviderError(400, "No endpoints found for qwen/qwen3.8-max: request too large"),
+        served,
+    )
+    assert not is_model_routing_flap(
+        ProviderError(400, "No endpoints found for qwen/qwen3.8-max: could not process image"),
+        served,
+    )
+
+
+async def test_openrouter_routing_size_404_fails_fast_without_flap_retries(monkeypatch) -> None:
+    """A served OpenRouter selector returning a 404 routing-size refusal must
+    fail fast on attempt 1 rather than burning MAX_MODEL_FLAP_RETRIES identical
+    oversized uploads before Session._recover_if_request_too_large runs."""
+    import local_operator.providers.failover as fo
+
+    served = ModelSpec(
+        provider="openrouter", model_id="anthropic/claude-sonnet-4-6", context_window=200_000
+    )
+    monkeypatch.setattr(fo, "MODEL_FLAP_RETRY_DELAY_MS", 1)
+    monkeypatch.setattr(fo, "_SERVED_SELECTORS", set())
+    fo.note_selector_served(served)
+
+    calls = {"n": 0}
+    routing_msg = (
+        "No endpoints found for anthropic/claude-sonnet-4-6. Every candidate endpoint was "
+        "removed during routing: Filter by Image Support removed 1 endpoint; "
+        "Filter by Context Length removed 3 endpoints"
+    )
+
+    def routed_404(
+        request: ChatRequest, api_key: str | None, oauth_access: Any = None
+    ) -> AsyncIterator[Any]:
+        calls["n"] += 1
+        raise ProviderError(404, routing_msg)
+
+    async def client_for(spec: ModelSpec) -> Any:
+        return _FnClient(routed_404)
+
+    req = ChatRequest(model=served, messages=[])
+    settings = {"retry": {"baseDelayMs": 1, "maxRetries": 2, "fallbackChains": {}}}
+    with pytest.raises(ProviderError) as exc_info:
+        async for _ in stream_with_failover(
+            req, FakeAuth({"openrouter": ["k"]}), settings, client_for
+        ):
+            pass
+
+    assert exc_info.value.status == 404
+    assert is_request_too_large(exc_info.value)
+    assert calls["n"] == 1
 
 
 async def test_relayed_transient_404_does_not_also_spend_the_flap_budget(monkeypatch) -> None:
@@ -3333,6 +3404,119 @@ def test_the_rendered_form_is_gated_on_the_kind_not_on_a_guessed_status() -> Non
     transient = ProviderError(503, "Could not process image")
     assert str(transient).startswith("transient provider error")
     assert not is_image_rejection(str(transient))
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "No endpoints found for anthropic/claude-sonnet-4-6. Every candidate endpoint was "
+        "removed during routing: Filter by Image Support removed 1 endpoint; "
+        "Filter by Context Length removed 3 endpoints",
+        "No endpoints found for google/gemini-2.5-pro. Every candidate endpoint was "
+        "removed during routing: Filter by Image Support removed 1 endpoint; "
+        "Filter by Max Prompt Tokens removed 2 endpoints",
+        "No endpoints found for anthropic/claude-sonnet-4-6. Every candidate endpoint was "
+        "removed during routing: Filter by Image Support removed 1 endpoint; "
+        "Filter by Max Context removed 2 endpoints",
+        "No endpoints found for anthropic/claude-sonnet-4-6. Every candidate endpoint was "
+        "removed during routing: Filter by Image Support removed 1 endpoint; "
+        "Filter by Max Tokens removed 2 endpoints",
+        "No endpoints found for openai/gpt-5. Every candidate endpoint was "
+        "removed during routing: Filter by Max Images removed all candidates",
+        "No endpoints found for openai/gpt-5. Every candidate endpoint was "
+        "removed during routing: Filter by Request Size removed all candidates",
+        "No endpoints found for qwen/qwen3. Every candidate endpoint was "
+        "removed during routing: Filter by Payload Size removed all candidates",
+    ],
+)
+def test_openrouter_routing_size_exhaustion_matches_is_request_too_large(message: str) -> None:
+    """OpenRouter HTTP 404 routing exhaustion for multimodal/payload size limits
+    must drive graduated wire-budget recovery in both exception and rendered forms."""
+    err = ProviderError(404, message)
+    assert err.kind == "request"
+    assert is_request_too_large(err)
+    rendered = str(err)
+    assert rendered.startswith("invalid request (HTTP 404):")
+    assert is_request_too_large(rendered)
+
+
+def test_rendered_http_413_matches_is_request_too_large() -> None:
+    """HTTP 413 must match ``is_request_too_large`` in both exception and rendered forms."""
+    err = ProviderError(413, "too big")
+    assert is_request_too_large(err)
+    assert is_request_too_large(str(err))
+    assert not is_request_too_large("rate limit or quota exceeded (HTTP 429): used 413000 tokens")
+
+
+def test_openrouter_routing_negative_controls_do_not_match_is_request_too_large() -> None:
+    """Pure modality refusals, pure text context-length routing 404s, non-size
+    filters (e.g. Max Price), and non-request statuses (429/5xx) must NOT match."""
+    for message in (
+        "No endpoints found for text/only-model. Every candidate endpoint was "
+        "removed during routing: Filter by Image Support removed all",
+        # Pure text+document context-length routing 404 (no Filter by Image) must
+        # fall through to Session._degrade_largest_document_for_context (MINOR-2).
+        "No endpoints found for m. Every candidate endpoint was removed during routing: "
+        "Filter by Context Length removed all",
+        # Price filters must never match request-too-large (MINOR-3).
+        "No endpoints found for m. Every candidate endpoint was removed during routing: "
+        "Filter by Max Price removed all",
+        "No endpoints found for m. Every candidate endpoint was removed during routing: "
+        "Filter by Image Support removed 1 endpoint; Filter by Max Price removed all",
+    ):
+        err = ProviderError(404, message)
+        assert not is_request_too_large(err), message
+        assert not is_request_too_large(str(err)), message
+
+    size_routing_msg = (
+        "No endpoints found for m. Every candidate endpoint was removed during routing: "
+        "Filter by Image Support removed 1 endpoint; Filter by Context Length removed all"
+    )
+    for status in (429, 500, 503):
+        err = ProviderError(status, size_routing_msg)
+        assert not is_request_too_large(err)
+        assert not is_request_too_large(str(err))
+
+
+def test_is_context_overflow_matches_request_context_errors_and_excludes_auth_billing() -> None:
+    """``is_context_overflow`` matches request-kind context limits (including pure
+    text OpenRouter Context Length routing 404s) while rejecting auth/billing/5xx."""
+    for err in (
+        ProviderError(400, "maximum context length is 128000; requested 150000"),
+        ProviderError(400, "prompt is too long: 210000 tokens > 200000 maximum"),
+        ProviderError(
+            404,
+            "No endpoints found for m. Every candidate endpoint was removed during routing: "
+            "Filter by Context Length removed all",
+        ),
+        ProviderError(
+            404,
+            "No endpoints found for m. Every candidate endpoint was removed during routing: "
+            "Filter by Max Prompt Tokens removed all",
+        ),
+    ):
+        assert is_context_overflow(err), str(err)
+        assert is_context_overflow(str(err)), str(err)
+
+    for err in (
+        ProviderError(401, "Invalid API key; context length unavailable"),
+        ProviderError(402, "Insufficient credits for context length"),
+        ProviderError(403, "Key limit exceeded for context length"),
+        ProviderError(429, "Rate limit exceeded on context window"),
+        ProviderError(500, "Internal server error checking context length"),
+        ProviderError(
+            404,
+            "No endpoints found for m. Every candidate endpoint was removed during routing: "
+            "Filter by Max Price removed all",
+        ),
+        ProviderError(
+            404,
+            "No endpoints found for m. Every candidate endpoint was removed during routing: "
+            "Filter by Image Support removed all",
+        ),
+    ):
+        assert not is_context_overflow(err), str(err)
+        assert not is_context_overflow(str(err)), str(err)
 
 
 class TestAnIsolatedRequestCannotDegradeTheTurnBesideIt:

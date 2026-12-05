@@ -26,6 +26,7 @@ the same error shape as every other Radient client.
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from typing import Any, Callable, Mapping
 
 #: Route-27 answer shapes for a ``resolve`` mint (VAULT.md §1a step 2). The local
@@ -36,6 +37,8 @@ AUTHORITY_CHALLENGE_RE = re.compile(r"^vch_[0-9a-f]{32}$")
 #: smuggle a path segment or a query into the request.
 VAULT_ID_RE = re.compile(r"^vlt_[0-9A-Za-z_-]{1,128}$")
 ITEM_ID_RE = re.compile(r"^vit_[0-9A-Za-z_-]{1,128}$")
+#: Closed identifier grammar for upstream Vault error codes (S-2).
+_SAFE_ERROR_CODE_RE = re.compile(r"^[a-z0-9_]{1,64}$")
 
 #: Route 29 pagination guard. The authority pages by a byte budget (VAULT.md
 #: §6.20: 16 live grants can take four pages at any limit), so "every page" is
@@ -92,11 +95,15 @@ class VaultClient:
         json_body: Mapping[str, Any] | None = None,
         headers: Mapping[str, str] | None = None,
         action: str,
+        extra_secrets: Sequence[str | None] | None = None,
     ) -> dict[str, Any]:
         import requests
 
         from local_operator.clients._http import APIError, api_error_from_response
 
+        scrub_secrets = list(self._secrets)
+        if extra_secrets:
+            scrub_secrets.extend(secret for secret in extra_secrets if secret)
         merged = dict(self._headers)
         if headers:
             merged.update(headers)
@@ -112,8 +119,11 @@ class VaultClient:
             )
         except requests.exceptions.RequestException as exc:
             # No response at all: status None, which every caller treats as
-            # "outcome unknown", never as a refusal.
-            raise APIError(f"Could not {action}", status_code=None) from exc
+            # "outcome unknown", never as a refusal. Suppress the chained
+            # exception when per-call secrets rode in the body so a traceback
+            # cannot retain request payloads.
+            cause = None if extra_secrets else exc
+            raise APIError(f"Could not {action}", status_code=None) from cause
         status = int(getattr(response, "status_code", 0) or 0)
         if 300 <= status < 400:
             raise APIError(
@@ -122,9 +132,20 @@ class VaultClient:
                 code="unexpected_redirect",
             )
         if status >= 400 or status < 200:
-            raise api_error_from_response(
-                response, fallback_message=f"Could not {action}", secrets=self._secrets
+            err = api_error_from_response(
+                response, fallback_message=f"Could not {action}", secrets=scrub_secrets
             )
+            # S-2: constrain upstream error ``code`` to a closed snake_case
+            # identifier grammar so a misbehaving proxy can never reflect raw
+            # request bytes or arbitrary prose through ``APIError.code``.
+            if err.code is not None and not _SAFE_ERROR_CODE_RE.fullmatch(err.code):
+                err = APIError(
+                    str(err),
+                    status_code=err.status_code,
+                    code="error",
+                    details=err.details,
+                )
+            raise err
         try:
             body = response.json()
         except ValueError:
@@ -216,4 +237,124 @@ class VaultClient:
                 "X-Vault-Agent-Proof": proof,
             },
             action="resolve a Vault item",
+        )
+
+    # -- item.create (blind agent share, S-10) -------------------------------
+
+    def mint_item_create(
+        self, *, tenant_id: str, vault_id: str, typed_params: Sequence[str]
+    ) -> dict[str, Any]:
+        """``POST /v1/vaults/challenges {op:"item.create", tenant_id, vault_id, typed_params}``."""
+
+        if not VAULT_ID_RE.fullmatch(vault_id):
+            raise ValueError("vault_id is not a Vault id")
+        return self._call(
+            "POST",
+            "/vaults/challenges",
+            json_body={
+                "op": "item.create",
+                "tenant_id": tenant_id,
+                "vault_id": vault_id,
+                "typed_params": list(typed_params),
+            },
+            action="start a Vault share",
+        )
+
+    def create_item_as_agent(
+        self,
+        *,
+        vault_id: str,
+        endpoint_id: str,
+        challenge_id: str,
+        delegation_id: str,
+        timestamp: int,
+        proof: str,
+        name: str,
+        kind: str,
+        value: str,
+        value_mac_key: str,
+        username: str | None = None,
+        ttl_seconds: int | None = None,
+    ) -> dict[str, Any]:
+        """``POST /v1/vaults/:vaultid/items?as=agent&endpoint_id=`` (single shot).
+
+        Never retries (the route-27 challenge is single-use), never logs the
+        body, disables redirects, and scrubs ``[value, username, value_mac_key]``
+        from any error returned by the server (S-10).
+        """
+
+        if not VAULT_ID_RE.fullmatch(vault_id):
+            raise ValueError("vault_id is not a Vault id")
+        body: dict[str, Any] = {
+            "name": name,
+            "kind": kind,
+            "value": value,
+            "value_mac_key": value_mac_key,
+        }
+        if username:
+            body["username"] = username
+        if ttl_seconds is not None and ttl_seconds > 0:
+            body["ttl_seconds"] = int(ttl_seconds)
+        return self._call(
+            "POST",
+            f"/vaults/{vault_id}/items",
+            params={"as": "agent", "endpoint_id": endpoint_id},
+            json_body=body,
+            headers={
+                "X-Vault-Challenge": challenge_id,
+                "X-Vault-Delegation": delegation_id,
+                "X-Vault-Agent-Ts": str(int(timestamp)),
+                "X-Vault-Agent-Proof": proof,
+            },
+            action="share a Vault item",
+            extra_secrets=[value, username, value_mac_key],
+        )
+
+    # -- metadata-only reads (desktop vault proxy, S-10) ---------------------
+
+    def item_status(self, *, vault_id: str, item_id: str) -> dict[str, Any]:
+        """``GET /v1/vaults/:vaultid/items/:itemid/status`` (metadata/state only)."""
+
+        if not VAULT_ID_RE.fullmatch(vault_id) or not ITEM_ID_RE.fullmatch(item_id):
+            raise ValueError("vault_id/item_id are not Vault ids")
+        return self._call(
+            "GET",
+            f"/vaults/{vault_id}/items/{item_id}/status",
+            action="read Vault item status",
+        )
+
+    def list_vaults(
+        self, *, tenant_id: str, cursor: str | None = None, limit: int | None = None
+    ) -> dict[str, Any]:
+        """``GET /v1/vaults?tenant_id=...`` (metadata only)."""
+
+        params: dict[str, str] = {"tenant_id": tenant_id}
+        if cursor:
+            params["cursor"] = cursor
+        if limit is not None:
+            params["limit"] = str(int(limit))
+        return self._call(
+            "GET",
+            "/vaults",
+            params=params,
+            action="list Vaults",
+        )
+
+    def list_items(
+        self, *, vault_id: str, cursor: str | None = None, limit: int | None = None
+    ) -> dict[str, Any]:
+        """``GET /v1/vaults/:vaultid/items`` (metadata only; never returns values)."""
+
+        if not VAULT_ID_RE.fullmatch(vault_id):
+            raise ValueError("vault_id is not a Vault id")
+        params: dict[str, str] = {}
+        if cursor:
+            params["cursor"] = cursor
+        if limit is not None:
+            params["limit"] = str(int(limit))
+        return self._call(
+            "GET",
+            f"/vaults/{vault_id}/items",
+            params=params or None,
+            action="list Vault items",
         )

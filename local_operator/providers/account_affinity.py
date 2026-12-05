@@ -14,6 +14,7 @@ import json
 import logging
 import math
 import os
+import re
 import tempfile
 import time
 from collections.abc import AsyncIterator, Callable
@@ -22,6 +23,8 @@ from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypeVar
+
+from local_operator.model.ids import is_gemini_model
 
 if TYPE_CHECKING:
     from local_operator.harness.types import ChatRequest
@@ -41,7 +44,56 @@ _LIFETIMES = {
     },
     "openai:chat": {(300_000, "bounded-heuristic")},
     "codex:responses": {(300_000, "bounded-heuristic")},
+    "google:content": {(300_000, "bounded-heuristic"), (3_600_000, "bounded-heuristic")},
+    "google-vertex:content": {(300_000, "bounded-heuristic"), (3_600_000, "bounded-heuristic")},
 }
+#: Vertex affinity receipts bind to a credential-free 16-hex digest of the
+#: effective route ``(host, auth_kind, project_id, location)`` so switching GCP
+#: project, region, host, or OAuth-vs-API-key auth never reuses an unrelated
+#: cache receipt while sharing ``google-vertex:content``'s lifetime envelope.
+_VERTEX_SCOPED_MODE_RE = re.compile(r"^google-vertex:content:[0-9a-f]{16}$")
+
+
+def _lifetime_key_for_endpoint_mode(mode: str) -> str | None:
+    """Resolve ``mode`` to its ``_LIFETIMES`` envelope key, or ``None``."""
+    if mode in _LIFETIMES:
+        return mode
+    if _VERTEX_SCOPED_MODE_RE.fullmatch(mode):
+        return "google-vertex:content"
+    return None
+
+
+def _effective_affinity_tool_choice(request: "ChatRequest") -> str:
+    """Wire-effective ``tool_choice`` for prefix-compatibility hashing.
+
+    Warm-prefix forks (``complete_aside``, ``_complete_warm_fork``,
+    ``advise_compaction``, ``_cache_keepalive_ping``) send the turn's live
+    non-empty ``tools`` with ``tool_choice="none"``, and the Google/Vertex,
+    Anthropic Messages, and Gemini-on-OpenAI-compat wires deliberately send
+    ``"auto"``/``"AUTO"`` on the wire so the fork reads the main turn's cached
+    prefix. Hashing literal ``"none"`` gave forks a different compatibility
+    signature, routing them to a different OAuth account and overwriting the
+    main turn's sole affinity receipt. Non-Gemini OpenAI-compatible models,
+    Ollama, and empty-tools requests keep literal ``request.tool_choice``.
+    """
+    if not request.tools or request.tool_choice != "none":
+        return request.tool_choice
+    spec = request.model
+    provider = spec.provider
+    if provider in (
+        "google",
+        "google-vertex",
+        "google-vertex-key",
+        "google-vertex-sa",
+        "anthropic",
+        "anthropic-key",
+    ):
+        return "auto"
+    if provider != "ollama" and spec.supports_tools and is_gemini_model(spec.model_id):
+        return "auto"
+    return request.tool_choice
+
+
 _MAX_RECEIPT_BYTES = 64 * 1024
 
 # Task-local selection context cannot leak an old request into inspection or a
@@ -102,7 +154,7 @@ def request_compatibility(request: "ChatRequest") -> str:
         "effort_ceiling": request.effort_ceiling,
         "system": request.system_blocks,
         "tools": [tool.model_dump(mode="json") for tool in request.tools],
-        "tool_choice": request.tool_choice,
+        "tool_choice": _effective_affinity_tool_choice(request),
         "first_message": (
             request.messages[0].model_dump(
                 mode="json", include={"role", "content", "tool_calls", "tool_call_id", "tool_name"}
@@ -221,7 +273,11 @@ def endpoint_mode_resolver(client: object, request: "ChatRequest") -> EndpointMo
     def resolve(access: "OAuthAccess") -> str | None:
         method = getattr(client, "account_cache_endpoint_mode", None)
         mode = method(request, access) if callable(method) else None
-        return mode if isinstance(mode, str) and mode in _LIFETIMES else None
+        return (
+            mode
+            if isinstance(mode, str) and _lifetime_key_for_endpoint_mode(mode) is not None
+            else None
+        )
 
     return resolve
 
@@ -360,7 +416,7 @@ class AccountAffinityReceipt:
             )
             and isinstance(self.ttl_source, str)
             and (self.expires_at_ms - self.sent_at_ms, self.ttl_source)
-            in _LIFETIMES.get(self.endpoint_mode, set())
+            in _LIFETIMES.get(_lifetime_key_for_endpoint_mode(self.endpoint_mode) or "", set())
             and self.ttl_source in ("explicit-wire", "documented-default", "bounded-heuristic")
         )
 

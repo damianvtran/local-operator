@@ -228,3 +228,4 @@ def test_guard_consent_gate_is_person_only_and_named_in_the_auto_receipt() -> No
     assert never_auto_approved(GUARD_CONSENT_GATE)
     assert "Radient Guard sharing consent" in AUTO_MODE_EFFECT
     assert "account profile saves" in AUTO_MODE_EFFECT and "community posts" in AUTO_MODE_EFFECT
+    assert "local-secret Vault shares" in AUTO_MODE_EFFECT

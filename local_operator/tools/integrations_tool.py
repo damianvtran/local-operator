@@ -100,7 +100,12 @@ class IntegrationsParams(BaseModel):
     )
     description: str | None = Field(default=None, description="draft_app: short description.")
     scopes: list[str] | None = Field(
-        default=None, description="alerts:ingest | chat:write | chat:write.thread."
+        default=None,
+        description=(
+            "alerts:ingest | chat:write | chat:write.thread | chat:history (read-only: the "
+            "last 50 messages of a channel the app is in; never implies chat:write). "
+            "Default chat:write."
+        ),
     )
     channel_ids: list[str] | None = Field(
         default=None,

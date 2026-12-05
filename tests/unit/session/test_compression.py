@@ -15,12 +15,15 @@ always executes; the zstd tests are ``importorskip``-ed and run in CI's 3.14 job
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import os
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 
 import pytest
 
@@ -915,13 +918,124 @@ def test_verified_cache_redecodes_without_a_held_descriptor_witness(
     assert compression.transcript_for_read(directory, read_only=True) == cached
     assert cached.stat().st_ino == previous.st_ino
 
-    assert compression.transcript_for_read(directory, read_only=True, verify_source=True) == cached
+    cold_receipts: list[compression.ArchiveReadProof] = []
+    assert (
+        compression.transcript_for_read(
+            directory, read_only=True, verify_source=True, archive_proof=cold_receipts
+        )
+        == cached
+    )
     verified = cached.stat()
     assert verified.st_ino != previous.st_ino and cached.read_bytes() == body
     assert compression.verify_archive_cache_source(directory, archive, stamp, verified)
+    # The stricter publication remains usable by desktop's generation check.
+    warm_receipts: list[compression.ArchiveReadProof] = []
+    assert (
+        compression.transcript_for_read(directory, read_only=True, archive_proof=warm_receipts)
+        == cached
+    )
+    assert cold_receipts == warm_receipts and len(warm_receipts) == 1
+    assert warm_receipts[0].for_descriptor(verified) == (
+        archive.name,
+        compression.journal_file_stamp(archive.stat()),
+    )
     assert compression.transcript_for_read(directory, read_only=True, verify_source=True) == cached
     assert cached.stat().st_ino == verified.st_ino
     assert archive.read_bytes() == packed and not compression.plain_path(directory).exists()
+
+
+@pytest.mark.parametrize("replace_archive", [True, False], ids=["archive", "decoded"])
+def test_cache_identity_survives_same_size_mtime_replacement(
+    tmp_path: Path, replace_archive: bool
+) -> None:
+    """The selected archive and the actual decoded file must both match the sidecar."""
+    directory = _session(_store(tmp_path), "cache-alias")
+    plain = directory / compression.PLAIN_FILENAME
+    archive = plain.with_suffix(plain.suffix + ".gz")
+    first, second = b"first archive body\n", b"other archive body\n"
+    # Stored DEFLATE blocks remove compressor-specific size differences.
+    archive.write_bytes(gzip.compress(first, compresslevel=0, mtime=0))
+    plain.unlink()
+    decoded = compression.transcript_for_read(directory, read_only=True)
+    assert decoded is not None and decoded.read_bytes() == first
+    cached_ino = decoded.stat().st_ino
+    assert compression.transcript_for_read(directory, read_only=True) == decoded
+    assert decoded.stat().st_ino == cached_ino
+
+    target = archive if replace_archive else decoded
+    replacement = target.with_name(target.name + ".replacement")
+    replacement.write_bytes(
+        gzip.compress(second, compresslevel=0, mtime=0) if replace_archive else second
+    )
+    prior = target.stat()
+    os.utime(replacement, ns=(prior.st_atime_ns, prior.st_mtime_ns))
+    os.replace(replacement, target)
+    current = target.stat()
+    assert (current.st_size, current.st_mtime_ns) == (prior.st_size, prior.st_mtime_ns)
+    assert current.st_ino != prior.st_ino
+
+    resolved = compression.transcript_for_read(directory, read_only=True)
+    assert resolved is not None and resolved == decoded
+    assert resolved.read_bytes() == (second if replace_archive else first)
+    proof: list[compression.ArchiveReadProof] = []
+    assert (
+        compression.transcript_for_read(directory, read_only=True, archive_proof=proof) == resolved
+    )
+    (receipt,) = proof
+    with resolved.open("rb") as handle:
+        assert receipt.for_descriptor(os.fstat(handle.fileno())) == (
+            archive.name,
+            compression.journal_file_stamp(archive.stat()),
+        )
+    assert not plain.exists()
+
+
+def test_cache_miss_does_not_remove_an_inflight_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """File and receipt publish separately; a third reader must not unlink the file."""
+    body = _transcript(2)
+    directory = _session(_store(tmp_path), "cache-publication", body=body)
+    assert compression.compress_session(directory, codec="gzip").status == "compressed"
+    archive = compression.archive_path(directory)
+    assert archive is not None
+    decoded = compression.transcript_for_read(directory, read_only=True)
+    assert decoded is not None and decoded.read_bytes() == body
+    new_file, allow_receipt, saw_miss, allow_replacement = (Event() for _ in range(4))
+    original_write = compression._write_json_atomic
+    original_decode = compression._materialise
+
+    def gate_receipt(path, value, **kwargs):
+        if path.name == ".meta.json" and not new_file.is_set():
+            # The second writer has replaced the file, but the sidecar still
+            # describes the first writer's inode. Keep that window open.
+            new_file.set()
+            assert allow_receipt.wait(5)
+        return original_write(path, value, **kwargs)
+
+    def gate_replacement(*args, **kwargs):
+        saw_miss.set()
+        assert allow_replacement.wait(5)
+        return original_decode(*args, **kwargs)
+
+    monkeypatch.setattr(compression, "_write_json_atomic", gate_receipt)
+    monkeypatch.setattr(compression, "_materialise", gate_replacement)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        writer = pool.submit(original_decode, directory, archive, "gzip")
+        try:
+            assert new_file.wait(5)
+            competing_reader = pool.submit(
+                compression.transcript_for_read, directory, read_only=True
+            )
+            assert saw_miss.wait(5)
+            allow_receipt.set()
+            assert writer.result(5).read_bytes() == body
+            allow_replacement.set()
+            later = competing_reader.result(5)
+            assert later is not None and later.read_bytes() == body
+        finally:
+            allow_receipt.set()
+            allow_replacement.set()
 
 
 def test_a_damaged_archive_is_reported_as_damage_not_as_a_full_disk(tmp_path: Path) -> None:

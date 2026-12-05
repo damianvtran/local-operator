@@ -42,13 +42,37 @@ import logging
 import os
 import secrets
 import tempfile
+import threading
 import time
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Iterable, Mapping, Sequence
 
 from local_operator.asks.surfaces import weakest_surface
 
+if TYPE_CHECKING:
+    from local_operator.stat_cache import StatDirCache
+
 logger = logging.getLogger(__name__)
+
+# Lazily constructed so importing ``asks.store`` keeps its exact module-scope
+# import closure pinned by ``tests/unit/test_import_graph.py``.
+_DIR_CACHE: "StatDirCache[dict[str, Any]] | None" = None
+_DIR_CACHE_LOCK = threading.Lock()
+
+
+def _dir_cache() -> "StatDirCache[dict[str, Any]]":
+    global _DIR_CACHE
+    cache = _DIR_CACHE
+    if cache is None:
+        with _DIR_CACHE_LOCK:
+            cache = _DIR_CACHE
+            if cache is None:
+                from local_operator.stat_cache import StatDirCache
+
+                cache = StatDirCache(maxsize=1024)
+                _DIR_CACHE = cache
+    return cache
+
 
 #: The event log inside ``sessions/<id>/``.
 ASKS_LOG_NAME = "asks.jsonl"
@@ -1428,14 +1452,7 @@ def entry_is_stale(entry: Mapping[str, Any], now: int, *, session_exists: bool) 
     return True
 
 
-def read_entry(config_dir: Path | str, session_id: str) -> dict[str, Any] | None:
-    """One session's entry, or ``None`` when absent or unreadable.
-
-    Unreadable is treated exactly like absent — the log is the truth and the
-    next reconcile rewrites the file — for the reason ``wakes/store.py`` gives:
-    a scan over every session must not die on one bad entry.
-    """
-    path = entry_path(config_dir, session_id)
+def _parse_entry_file(path: Path) -> dict[str, Any] | None:
     try:
         with path.open("r", encoding="utf-8") as handle:
             data = json.load(handle)
@@ -1448,6 +1465,16 @@ def read_entry(config_dir: Path | str, session_id: str) -> dict[str, Any] | None
         logger.debug("ask index: skipping entry %s with unknown schema", path)
         return None
     return data
+
+
+def read_entry(config_dir: Path | str, session_id: str) -> dict[str, Any] | None:
+    """One session's entry, or ``None`` when absent or unreadable.
+
+    Unreadable is treated exactly like absent — the log is the truth and the
+    next reconcile rewrites the file — for the reason ``wakes/store.py`` gives:
+    a scan over every session must not die on one bad entry.
+    """
+    return _dir_cache().get_entry(entry_path(config_dir, session_id), _parse_entry_file)
 
 
 def read_index(
@@ -1474,21 +1501,21 @@ def read_index(
     root = Path(config_dir)
     directory = asks_dir(root)
     stamp = now if now is not None else now_ms()
+    cache = _dir_cache()
     try:
-        names = sorted(os.listdir(directory))
-    except FileNotFoundError:
-        return {}
+        scanned = cache.scan_entries(
+            directory,
+            _parse_entry_file,
+            suffix=".json",
+            skip_dotfiles=True,
+            raise_on_error=True,
+        )
     except OSError:
         logger.warning("ask index: cannot list %s", directory, exc_info=True)
         return {}
     index: dict[str, dict[str, Any]] = {}
-    for name in names:
-        if not name.endswith(".json") or name.startswith("."):
-            continue  # staged temp files and stray dotfiles are never entries
+    for name, entry in scanned:
         session_id = name[: -len(".json")]
-        entry = read_entry(root, session_id)
-        if entry is None:
-            continue
         exists = session_dir(root, session_id).is_dir()
         if not exists:
             if include_orphans and not entry_is_stale(entry, stamp, session_exists=True):
@@ -1497,10 +1524,12 @@ def read_index(
             continue
         if entry_is_stale(entry, stamp, session_exists=exists):
             logger.debug("ask index: sweeping stale entry %s", name)
+            stale_path = directory / name
             try:
-                (directory / name).unlink()
+                stale_path.unlink()
             except OSError:
                 pass
+            cache.invalidate(stale_path)
             continue
         # The filename is the lookup key; a body whose ``session_id`` disagrees
         # is a copied or hand-edited file, and the filename wins because that is
@@ -1694,10 +1723,14 @@ def remove_entry(config_dir: Path | str, session_id: str) -> bool:
     try:
         path.unlink()
     except FileNotFoundError:
+        if _DIR_CACHE is not None:
+            _DIR_CACHE.invalidate(path)
         return False
     except OSError:
         logger.debug("ask index: could not remove %s", path, exc_info=True)
         return False
+    if _DIR_CACHE is not None:
+        _DIR_CACHE.invalidate(path)
     return True
 
 

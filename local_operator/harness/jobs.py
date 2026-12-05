@@ -1545,6 +1545,22 @@ class AsyncJobManager:
         if on_cancel is not None:
             self._pending_cleanups[job_id] = on_cancel
 
+        if type == "task":
+            try:
+                from local_operator.guard import _trace_recorder as _guard_tr
+                from local_operator.guard import work_runtime as _guard_rt
+
+                _builder = _guard_rt.current_active_trace()
+                if _builder is not None:
+                    if not hasattr(self, "_guard_queue_spans"):
+                        self._guard_queue_spans: dict[str, tuple[Any, Any]] = {}
+                    self._guard_queue_spans[job_id] = (
+                        _builder,
+                        _builder.start_span(_guard_tr._SpanKind.SUBAGENT_QUEUE),
+                    )
+            except Exception:  # noqa: BLE001 -- Guard telemetry never affects job registration
+                pass
+
         if not queued:
             progress = self._progress_fn(job_id)
             coro = run(job_id, signal, progress)
@@ -1833,6 +1849,14 @@ class AsyncJobManager:
         # reads it. Stamping it later would leave a window where the coroutine
         # is running and the row still says it never started.
         job.started_at = time.time()
+        _qspans = getattr(self, "_guard_queue_spans", None)
+        if _qspans is not None:
+            _qentry = _qspans.pop(job.id, None)
+            if _qentry is not None:
+                try:
+                    _qentry[0].end_span(_qentry[1])
+                except Exception:  # noqa: BLE001
+                    pass
         # Registration may already have been projected before this task gets
         # its first loop slice. The runner then awaits user work, so waiting
         # for its next progress/settle notification would freeze started_at.

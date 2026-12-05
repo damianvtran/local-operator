@@ -573,32 +573,47 @@ def scan_review_cycles(store: ActivityStore, config_dir: Path, *, today: str | N
                 "SELECT state FROM review_seen WHERE change_key = ?", (key,)
             ).fetchone()
             if row is None:
-                # First sight. Open: track it. Already terminal: it finished
-                # before collection could watch it -- never backfilled.
+                # First sight. Open: track it. Already terminal: never backfill.
+                # If two scans miss the row, keep the first committed mark.
                 seen = "tracking" if state in _OPEN else "skipped"
                 conn.execute(
-                    "INSERT INTO review_seen (change_key, state) VALUES (?, ?)", (key, seen)
+                    "INSERT INTO review_seen (change_key, state) VALUES (?, ?)"
+                    " ON CONFLICT (change_key) DO NOTHING",
+                    (key, seen),
                 )
                 continue
             if row["state"] != "tracking" or state not in REVIEW_OUTCOMES:
                 continue
             rounds = agent_rounds(entry)
-            conn.execute(
-                "UPDATE review_seen SET state = ? WHERE change_key = ?",
-                ("emitted" if rounds else "incomplete", key),
+            record = (
+                ReviewCycleRecord(
+                    terminal_outcome=state, rounds_band=rounds_band(rounds), day=today or _utc_day()
+                )
+                if rounds
+                else None
             )
-            if not rounds:
-                continue
-            record = ReviewCycleRecord(
-                terminal_outcome=state, rounds_band=rounds_band(rounds), day=today or _utc_day()
-            )
-            conn.execute("UPDATE meta SET high_water = high_water + 1 WHERE id = 1")
-            seq = conn.execute("SELECT high_water FROM meta WHERE id = 1").fetchone()[0]
-            conn.execute(
-                "INSERT INTO records (record_id, family, day, body, seq) VALUES (?, ?, ?, ?, ?)",
-                (record.record_id, FAMILY_REVIEW, record.day, json.dumps(record.wire()), seq),
-            )
-            appended += 1
+            # Another scan or a purge can invalidate the read above. Only the
+            # scan that claims the mark may emit, and a failed insert must leave
+            # both the mark and sequence available for a retry.
+            conn.execute("BEGIN IMMEDIATE")
+            claimed = conn.execute(
+                "UPDATE review_seen SET state = ? WHERE change_key = ? AND state = 'tracking'",
+                ("emitted" if record is not None else "incomplete", key),
+            ).rowcount
+            if claimed and record is not None:
+                conn.execute("UPDATE meta SET high_water = high_water + 1 WHERE id = 1")
+                seq = conn.execute("SELECT high_water FROM meta WHERE id = 1").fetchone()[0]
+                conn.execute(
+                    "INSERT INTO records (record_id, family, day, body, seq)"
+                    " VALUES (?, ?, ?, ?, ?)",
+                    (record.record_id, FAMILY_REVIEW, record.day, json.dumps(record.wire()), seq),
+                )
+                appended += 1
+            conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
     finally:
         conn.close()
     return appended

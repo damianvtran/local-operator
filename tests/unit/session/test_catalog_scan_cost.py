@@ -864,11 +864,32 @@ class TestThePollsPerDirectoryCostIsBounded:
         _recent_sessions_with_origin(tmp_path)
         _recent_sessions_with_origin(tmp_path)
 
-        with _counting() as counter:
-            _recent_sessions_with_origin(tmp_path)
+        # Warm poll pays 1 ``scandir`` + 1 constant ``os.stat(origin-verdicts.json)``
+        # (via ``_ORIGIN_CACHE``, eliminating multi-MB JSON open/read/parse) and
+        # 0 per-session stats.
+        import builtins
+        import io
+
+        cache_opens = 0
+        real_open = io.open
+
+        def counting_open(file: Any, *args: Any, **kwargs: Any) -> Any:
+            nonlocal cache_opens
+            if str(file).endswith("origin-verdicts.json"):
+                cache_opens += 1
+            return real_open(file, *args, **kwargs)
+
+        orig_open = builtins.open, io.open
+        builtins.open = io.open = counting_open  # type: ignore[assignment]
+        try:
+            with _counting() as counter:
+                _recent_sessions_with_origin(tmp_path)
+        finally:
+            builtins.open, io.open = orig_open  # type: ignore[assignment]
         assert counter.counts["scandir"] == 1
-        assert counter.counts["stat"] == 0
-        assert counter.total == 1
+        assert counter.counts["stat"] == 1
+        assert counter.total == 2
+        assert cache_opens == 0, "warm origin_cache hit must not open/re-parse the file"
 
     def test_the_scan_does_not_open_every_session_directory(self, tmp_path: Path) -> None:
         """``load_catalog`` located ``desktop.json`` with ``glob("*/desktop.json")``,
@@ -1463,8 +1484,10 @@ class TestTheRevalidationWindow:
             _recent_sessions_with_origin(tmp_path)
 
         assert armed.counts["scandir"] == revalidating.counts["scandir"] == 1
-        assert armed.counts["stat"] == 7
-        assert revalidating.counts["stat"] == 7 + 6 + 1
+        # +1 constant stat for ``_ORIGIN_CACHE`` validating ``origin-verdicts.json``
+        # before skipping JSON open/read/parse.
+        assert armed.counts["stat"] == 7 + 1
+        assert revalidating.counts["stat"] == 7 + 1 + 6 + 1
 
     def test_the_boundary_is_the_window_and_future_stamps_are_distrusted(
         self, tmp_path: Path
@@ -1568,12 +1591,13 @@ class TestTheRevalidationWindow:
         resume_mod._SCAN_COUNT.pop(str(tmp_path), None)
         with _counting() as armed:
             _recent_sessions_with_origin(tmp_path)
-        assert armed.counts["stat"] == 7, "the window is honoured: the skip stays armed"
+        # +1 constant stat for ``_ORIGIN_CACHE`` validating ``origin-verdicts.json``.
+        assert armed.counts["stat"] == 7 + 1, "the window is honoured: the skip stays armed"
 
         resume_mod._SCAN_COUNT.pop(str(tmp_path), None)
         with _counting() as forced:
             _recent_sessions_with_origin(tmp_path, None, revalidate=True)
-        assert forced.counts["stat"] == 7 + 6 + 1, "forced: the slow path regardless"
+        assert forced.counts["stat"] == 7 + 1 + 6 + 1, "forced: the slow path regardless"
 
         refreshed = json.loads(cache.read_text(encoding="utf-8"))["revalidated_at"]
         assert time.time() - refreshed < 5, "a completed revalidation moves the stamp"
@@ -1596,7 +1620,8 @@ class TestTheRevalidationWindow:
         resume_mod._SCAN_COUNT[str(tmp_path)] = resume_mod.REVALIDATE_EVERY
         with _counting() as epoch:
             _recent_sessions_with_origin(tmp_path)
-        assert epoch.counts["stat"] == 7 + 6 + 1
+        # +1 constant stat for ``_ORIGIN_CACHE`` validating ``origin-verdicts.json``.
+        assert epoch.counts["stat"] == 7 + 1 + 6 + 1
 
     def test_an_armed_write_preserves_the_stamp(self, tmp_path: Path) -> None:
         """A write an ARMED scan makes — the entry set moved, a new session
@@ -1969,6 +1994,7 @@ class TestTheSubagentLayerIsOptIn:
         """
         from local_operator.session.catalog import _ROW_CACHE
 
+        _ROW_CACHE.clear()
         for index in range(10):
             _session(tmp_path, f"user{index:08x}", transcript="{}\n", stamp=1000.0 + index)
         for index in range(10):
@@ -2189,6 +2215,7 @@ class TestAPinnedConversationSurvivesThePage:
         """
         from local_operator.session.catalog import _ROW_CACHE
 
+        _ROW_CACHE.clear()
         for index in range(4):
             _session(
                 tmp_path,
@@ -2202,6 +2229,33 @@ class TestAPinnedConversationSurvivesThePage:
 
         assert len(entries) == 3, "fixture: no extra was built"
         assert len(_ROW_CACHE) == 3, "the extras evicted the page rows from the cache"
+
+    def test_scoped_page_does_not_wipe_main_sidebar_rows_from_row_cache(
+        self, tmp_path: Path
+    ) -> None:
+        """Bounded LRU ``_ROW_CACHE`` retains main sidebar rows when a scoped view loads."""
+        from local_operator.resume import write_session_attachment
+        from local_operator.session.catalog import _ROW_CACHE
+
+        _ROW_CACHE.clear()
+        for index in range(6):
+            sid = f"main{index:08x}"
+            _session(tmp_path, sid, transcript="{}\n", stamp=1000.0 + index, created=1000.0 + index)
+        for index in range(2):
+            sid = f"team{index:08x}"
+            _session(tmp_path, sid, transcript="{}\n", stamp=2000.0 + index, created=2000.0 + index)
+            write_session_attachment(tmp_path / "sessions" / sid, team="lopdev", agent="", goal="")
+
+        main_page = catalogue_page(tmp_path, limit=6)
+        assert len(main_page.entries) == 6
+        root = (tmp_path / "sessions").resolve()
+        main_keys = {root / entry.id for entry in main_page.entries}
+        assert main_keys.issubset(_ROW_CACHE.keys())
+
+        scoped_page = catalogue_page(tmp_path, scope=CatalogueScope("team", "lopdev"), limit=2)
+        assert len(scoped_page.entries) == 2
+        # Main sidebar rows MUST remain cached after the scoped query!
+        assert main_keys.issubset(_ROW_CACHE.keys())
 
 
 class TestBirthDatesAreMemoizedNotBounded:
