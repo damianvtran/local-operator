@@ -32806,61 +32806,81 @@ class Session:
     async def _stale_flush_cache_ratio(self) -> float | None:
         """Serving-route ``cache_read / cache_write`` rate ratio, or ``None``.
 
-        Reuses :meth:`_economic_prices` (same serving route, full prompt size,
-        and tariff provenance) and fails closed to ``None`` whenever pricing or
-        provenance is unavailable. Uses ``max(p_write, p_input)`` as the rewrite
-        denominator because some router rows (e.g. OpenRouter Gemini) record
-        only an explicit-cache storage surcharge in ``cache_writes_price`` while
-        a prefix break actually pays at least the uncached input rate.
+        Computes unquantized float USD via :func:`cost_for_usage` (mirroring
+        :meth:`_economic_prices`'s serving route, full prompt size, TTL,
+        inclusive-input convention, and tariff provenance, without
+        :func:`price_call`'s integer micro-USD rounding that can nudge exact
+        ``0.10`` routes above threshold on non-round token counts). Fails
+        closed to ``None`` whenever pricing or provenance is unavailable.
+
+        Uses ``max(cost_write, cost_input)`` as the rewrite denominator because
+        some router rows (e.g. OpenRouter Gemini) record only an explicit-cache
+        storage surcharge in ``cache_writes_price`` while a prefix break
+        actually pays at least the uncached input rate.
 
         For first-party OpenAI, ``cost_for_usage`` rejects ``cache_write_tokens``
         when write TTL (30m vs 12h) is absent on ``Usage``; when the service
-        tier is verified (``default``/``fast``), falls back to ``p_read /
-        p_input``, a conservative upper bound on ``p_read / p_write`` since
+        tier is verified (``default``/``fast``), falls back to ``cost_read /
+        cost_input``, a conservative upper bound on ``p_read / p_write`` since
         cache writes are never cheaper than uncached input.
         """
-        prices = await self._economic_prices()
-        if prices is not None:
-            p_read, p_write, p_input = prices
-            write_ref = max(p_write, p_input)
-            if p_read > 0.0 and write_ref > 0.0:
-                return p_read / write_ref
-            return None
-
         provider, model_id = self._idle_cache_route or (
             self.effective_model.provider,
             self.effective_model.model_id,
         )
+        provider_id = str(provider or "")
+        model_name = str(model_id or "")
+        count = int(self._idle_gate_tokens() or 0)
+        provenance = self._economic_price_provenance(provider_id)
+        if not provider_id or not model_name or count <= 0 or provenance is None:
+            return None
+        from local_operator.compaction.idle import CACHE_TTL_1H_S
+        from local_operator.model.configure import (
+            _cache_tokens_are_inside_input,
+            cost_for_usage,
+            resolve_model_info,
+        )
         from local_operator.providers.registry import credential_provider_id
 
-        if credential_provider_id(str(provider)) != "openai":
-            return None
-        count = int(self._idle_gate_tokens() or 0)
-        provenance = self._economic_price_provenance(str(provider))
-        if count <= 0 or provenance is None:
-            return None
-        from local_operator.model.configure import _cache_tokens_are_inside_input
+        inclusive = _cache_tokens_are_inside_input(provider_id)
+        ttl = float(self._idle_cache_ttl_s or 0.0)
+        write_fields: dict[str, Any] = {"cache_write_tokens": count}
+        write_fields[
+            "cache_write_1h_tokens" if ttl >= CACHE_TTL_1H_S else "cache_write_5m_tokens"
+        ] = count
+        if inclusive:
+            write_fields["input_tokens"] = count
+        read_fields: dict[str, Any] = {"cache_read_tokens": count}
+        if inclusive:
+            read_fields["input_tokens"] = count
+        is_openai = credential_provider_id(provider_id) == "openai"
 
-        inclusive = _cache_tokens_are_inside_input(str(provider))
-
-        def lookup_read_to_input() -> float | None:
-            read_fields: dict[str, Any] = {"cache_read_tokens": count}
-            if inclusive:
-                read_fields["input_tokens"] = count
-            read_micro, read_known = price_call(
-                str(provider), str(model_id), Usage(**read_fields, **provenance)
-            )
-            input_micro, input_known = price_call(
-                str(provider), str(model_id), Usage(input_tokens=count, **provenance)
-            )
-            if not (read_known and input_known) or read_micro <= 0 or input_micro <= 0:
+        def lookup() -> float | None:
+            info = resolve_model_info(provider_id, model_name)
+            if not (info.input_price or info.output_price):
                 return None
-            return read_micro / input_micro
+            read_usd = cost_for_usage(provider_id, info, Usage(**read_fields, **provenance))
+            input_usd = cost_for_usage(provider_id, info, Usage(input_tokens=count, **provenance))
+            try:
+                write_usd = cost_for_usage(provider_id, info, Usage(**write_fields, **provenance))
+            except ValueError:
+                if not is_openai:
+                    return None
+                write_usd = input_usd
+            write_ref = max(write_usd, input_usd)
+            if (
+                math.isfinite(read_usd)
+                and math.isfinite(write_ref)
+                and read_usd > 0.0
+                and write_ref > 0.0
+            ):
+                return read_usd / write_ref
+            return None
 
         try:
-            return await asyncio.to_thread(lookup_read_to_input)
+            return await asyncio.to_thread(lookup)
         except Exception:  # noqa: BLE001 - an optimization never breaks a sweep
-            logger.debug("stale flush: OpenAI cache-ratio pricing failed", exc_info=True)
+            logger.debug("stale flush: cache-ratio pricing failed", exc_info=True)
             return None
 
     def _economic_price_provenance(self, provider: str) -> dict[str, Any] | None:
@@ -32871,8 +32891,10 @@ class Session:
             self.effective_model.model_id,
         ):
             return None
+        from local_operator.providers.registry import credential_provider_id
+
         usage = self._last_usage
-        if provider == "openai" and (
+        if credential_provider_id(str(provider)) == "openai" and (
             usage is None or usage.openai_service_tier not in ("default", "fast")
         ):
             return None
@@ -34430,34 +34452,46 @@ class Session:
                         due_extra["max_frames"] = max_frames
                     if _accepts_kwarg(due, "max_text_bytes"):
                         due_extra["max_text_bytes"] = max_text_bytes
-            flush = bool(
-                due(
+            reason_fn: Any = getattr(compaction_api, "stale_flush_reason", None)
+            use_reason = False
+            if callable(reason_fn):
+                try:
+                    from local_operator.compaction.pruning import (
+                        stale_flush_due as _default_stale_flush_due,
+                    )
+
+                    # Prefer a single ``stale_flush_reason`` pass on the
+                    # unpatched default hook to avoid running
+                    # ``_stale_flush_diagnosis`` and ``estimate_wire_bytes``
+                    # twice (and emitting duplicate DEBUG logs), while still
+                    # honoring monkeypatched ``stale_flush_due`` hooks.
+                    use_reason = due is _default_stale_flush_due
+                except Exception:  # noqa: BLE001 - optional pruning hook
+                    use_reason = False
+            if use_reason:
+                reason_extra = {
+                    key: value for key, value in due_extra.items() if _accepts_kwarg(reason_fn, key)
+                }
+                reason: Any = reason_fn(
                     swept,
                     context_window=self.effective_model.context_window,
                     wire_bytes_trigger=wire_trigger,
                     stale=stale,
-                    **due_extra,
+                    **reason_extra,
                 )
-            )
+                flush = reason is not None
+            else:
+                reason = None
+                flush = bool(
+                    due(
+                        swept,
+                        context_window=self.effective_model.context_window,
+                        wire_bytes_trigger=wire_trigger,
+                        stale=stale,
+                        **due_extra,
+                    )
+                )
             if flush and logger.isEnabledFor(logging.DEBUG):
-                reason_fn: Any = getattr(compaction_api, "stale_flush_reason", None)
-                reason: Any = None
-                if callable(reason_fn):
-                    reason_extra = {
-                        key: value
-                        for key, value in due_extra.items()
-                        if _accepts_kwarg(reason_fn, key)
-                    }
-                    try:
-                        reason = reason_fn(
-                            swept,
-                            context_window=self.effective_model.context_window,
-                            wire_bytes_trigger=wire_trigger,
-                            stale=stale,
-                            **reason_extra,
-                        )
-                    except Exception:  # noqa: BLE001 - diagnostic logging never fails a sweep
-                        reason = None
                 logger.debug(
                     "stale batch flush due: reason=%s cache_ratio=%s ceilings=%s",
                     reason,

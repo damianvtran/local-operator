@@ -273,6 +273,11 @@ GEMINI_4_STALE_FLUSH_MAX_TEXT_BYTES = 512_000
 #: Gemini 4.x (0.05), and DeepSeek V4.x (0.02-0.10).
 STALE_FLUSH_HIGH_DISCOUNT_RATIO = 0.10
 
+# Tight IEEE-754 double-precision tolerance at the exact 0.10 boundary so
+# exact-10x float divisions (e.g. 0.10000000000000002) qualify while any real
+# >10% ratio (e.g. 0.1001) stays strictly rejected.
+_STALE_FLUSH_RATIO_EPSILON = 1e-9
+
 #: Minimum context window required before raising stale-frame ceilings on
 #: high-discount prompt-cache routes. Smaller or unknown windows retain the
 #: conservative legacy ceilings.
@@ -371,7 +376,9 @@ def stale_flush_ceilings_for_route(
         and context_window >= STALE_FLUSH_HIGH_DISCOUNT_MIN_WINDOW
         and cache_read_to_write_ratio is not None
         and math.isfinite(cache_read_to_write_ratio)
-        and 0.0 < cache_read_to_write_ratio <= STALE_FLUSH_HIGH_DISCOUNT_RATIO
+        and 0.0
+        < cache_read_to_write_ratio
+        <= STALE_FLUSH_HIGH_DISCOUNT_RATIO + _STALE_FLUSH_RATIO_EPSILON
     ):
         safe_provider_cap = max(
             STALE_FLUSH_MAX_REQUEST_IMAGES,

@@ -1401,6 +1401,14 @@ def test_stale_flush_ceilings_for_route_high_discount_vs_legacy_defaults():
     assert stale_flush_ceilings_for_route(
         model=openai_gpt6, context_window=1_050_000, cache_read_to_write_ratio=0.10
     ) == (80, STALE_FLUSH_MAX_TEXT_BYTES, 90)
+    # Exact-10x IEEE-754 division drift (e.g. 0.10 + 1e-16 / 0.10000000000000002)
+    # still qualifies, while real >0.10 ratios (0.10 + 1e-8, 0.1001) stay rejected.
+    assert stale_flush_ceilings_for_route(
+        model=openai_gpt6, context_window=1_050_000, cache_read_to_write_ratio=0.10 + 1e-16
+    ) == (80, STALE_FLUSH_MAX_TEXT_BYTES, 90)
+    assert stale_flush_ceilings_for_route(
+        model=openai_gpt6, context_window=1_050_000, cache_read_to_write_ratio=0.10000000000000002
+    ) == (80, STALE_FLUSH_MAX_TEXT_BYTES, 90)
     assert stale_flush_ceilings_for_route(
         model=deepseek_v4, context_window=1_000_000, cache_read_to_write_ratio=0.02
     ) == (80, STALE_FLUSH_MAX_TEXT_BYTES, 90)
@@ -1410,7 +1418,7 @@ def test_stale_flush_ceilings_for_route_high_discount_vs_legacy_defaults():
     ) == (80, GEMINI_4_STALE_FLUSH_MAX_TEXT_BYTES, 90)
 
     # Unpriced, non-positive, non-finite, >0.10 ratio, or <200k window fail closed.
-    for bad_ratio in (None, 0.0, -0.05, 0.1001, 0.5, float("nan"), float("inf")):
+    for bad_ratio in (None, 0.0, -0.05, 0.10 + 1e-8, 0.1001, 0.5, float("nan"), float("inf")):
         assert stale_flush_ceilings_for_route(
             model=anthropic_opus, context_window=1_000_000, cache_read_to_write_ratio=bad_ratio
         ) == (STALE_FLUSH_MAX_FRAMES, STALE_FLUSH_MAX_TEXT_BYTES, STALE_FLUSH_MAX_REQUEST_IMAGES)

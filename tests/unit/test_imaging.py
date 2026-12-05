@@ -1213,3 +1213,25 @@ def test_maybe_compress_opaque_png_to_jpeg_guards_transparency_modes_exif_and_bo
     # Pixel bomb guard rejected.
     shot_png = _save_img(shot, "PNG")
     assert maybe_compress_opaque_png_to_jpeg(shot_png, max_pixels=100_000) is None
+
+
+def test_is_low_color_line_art_handles_bilevel_mode_1() -> None:
+    """Pillow mode ``"1"`` reports pixel values ``(0, 1)`` from ``getcolors()``;
+    crisp bilevel line art still qualifies as full contrast while dithered
+    halftones and solid single-color mode ``"1"`` images stay rejected."""
+    from PIL import ImageDraw
+
+    from local_operator.imaging import _is_low_color_line_art
+
+    crisp = Image.new("1", (320, 200), 1)
+    draw = ImageDraw.Draw(crisp)
+    for y in range(20, 180, 20):
+        draw.line([(16, y), (304, y)], fill=0, width=1)
+    assert crisp.getcolors(maxcolors=4) is not None
+    assert _is_low_color_line_art(crisp) is True
+
+    solid = Image.new("1", (64, 64), 1)
+    assert _is_low_color_line_art(solid) is False
+
+    dithered = Image.linear_gradient("L").resize((320, 200)).convert("1")
+    assert _is_low_color_line_art(dithered) is False

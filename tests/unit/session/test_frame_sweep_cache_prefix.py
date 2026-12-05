@@ -721,3 +721,198 @@ async def test_stale_flush_skips_pricing_on_text_only_and_handles_openai_and_ope
         assert ratio is not None and ratio == pytest.approx(0.05, rel=1e-3)
     finally:
         await or_gemini_session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_exact_ten_x_routes_never_flip_on_non_round_token_counts(tmp_path):
+    """Exact-0.10 routes must never flip to the 24-frame legacy ceiling due to
+    micro-USD rounding or IEEE-754 float division drift across arbitrary token
+    counts (PR #4838 review M1 / QA Q4)."""
+    from typing import Literal
+
+    from local_operator.compaction import api as compaction_api
+    from local_operator.compaction.pruning import (
+        SESSION_KEEP_RECENT_FRAMES,
+        STALE_FLUSH_HIGH_DISCOUNT_MAX_FRAMES,
+        STALE_FLUSH_MAX_FRAMES,
+        stale_flush_ceilings_for_route,
+    )
+    from local_operator.harness.types import CapturedFrame, Message
+
+    routes: list[tuple[str, str, Literal["default", "fast", "unknown"] | None, int, list[int]]] = [
+        ("openai", "gpt-6-sol", "default", 1_050_000, [5017, 20003, 20007]),
+        ("openai", "gpt-5.4", "default", 1_050_000, [5017, 20003, 20007]),
+        ("google", "gemini-2.5-pro", None, 1_048_576, [5017, 20003, 20007]),
+        ("google", "gemini-2.5-flash", None, 1_048_576, [5017, 20003, 20007]),
+    ]
+    sweep_counts = list(range(20_000, 20_200))
+
+    def _captured_frames(count: int) -> list[Message]:
+        return [
+            Message(
+                id=f"f-{i}",
+                role="tool",
+                tool_call_id=f"c-{i}",
+                tool_name="mcp__screen_capture",
+                content=[
+                    TextContent(text=f"shot {i}"),
+                    ImageContent(
+                        data="aGVsbG8=",
+                        mime_type="image/png",
+                        captured_frame=CapturedFrame(
+                            stream_id="screen",
+                            revision_id=f"obs-{i}",
+                            producer_scope="mcp:test:screen",
+                        ),
+                    ),
+                ],
+            )
+            for i in range(count)
+        ]
+
+    for provider, model_id, tier, window, spot_counts in routes:
+        model = ModelSpec(
+            provider=provider,
+            model_id=model_id,
+            context_window=window,
+            supports_images=True,
+        )
+        session = _session(tmp_path / f"{provider}-{model_id}", RecordingStream([]), model=model)
+        try:
+            for ctx in [*spot_counts, *sweep_counts]:
+                session._last_usage = Usage(
+                    input_tokens=ctx, context_tokens=ctx, openai_service_tier=tier
+                )
+                ratio = await session._stale_flush_cache_ratio()
+                assert ratio is not None, f"{provider}/{model_id} ctx={ctx} returned None"
+                max_frames, _, _ = stale_flush_ceilings_for_route(
+                    model=model, context_window=window, cache_read_to_write_ratio=ratio
+                )
+                assert max_frames == STALE_FLUSH_HIGH_DISCOUNT_MAX_FRAMES, (
+                    f"{provider}/{model_id} ctx={ctx} flipped to {max_frames} "
+                    f"with ratio={ratio!r}"
+                )
+
+            # Live sweep check at non-round token count: 24 stale frames (+2
+            # retained) must NOT flush prematurely, while 80 stale frames (+2
+            # retained) DO flush cleanly.
+            session._last_usage = Usage(
+                input_tokens=spot_counts[1],
+                context_tokens=spot_counts[1],
+                openai_service_tier=tier,
+            )
+            flushed_24 = await session._sweep_stale_outputs(
+                compaction_api,
+                CompactionSettings(),
+                _captured_frames(STALE_FLUSH_MAX_FRAMES + SESSION_KEEP_RECENT_FRAMES),
+                only_if_due=True,
+            )
+            assert flushed_24 is False, f"{provider}/{model_id} flushed prematurely at 24 frames"
+            flushed_80 = await session._sweep_stale_outputs(
+                compaction_api,
+                CompactionSettings(),
+                _captured_frames(STALE_FLUSH_HIGH_DISCOUNT_MAX_FRAMES + SESSION_KEEP_RECENT_FRAMES),
+                only_if_due=True,
+            )
+            assert flushed_80 is True, f"{provider}/{model_id} failed to flush at 80 frames"
+        finally:
+            await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_openai_login_flavour_provenance_and_single_diagnosis_debug_pass(
+    tmp_path, monkeypatch, caplog
+):
+    """Covers PR #4838 review m2 (canonical OpenAI provider check in
+    ``_economic_price_provenance``) and m3 (single ``stale_flush_reason`` pass
+    without duplicate diagnosis/DEBUG logs under ``DEBUG`` logging)."""
+    import logging
+
+    from local_operator.compaction import api as compaction_api
+    from local_operator.compaction import pruning as pruning_module
+    from local_operator.compaction.pruning import (
+        SESSION_KEEP_RECENT_FRAMES,
+        STALE_FLUSH_MAX_FRAMES,
+    )
+    from local_operator.harness.types import CapturedFrame, Message
+
+    # m2: login flavour ``openai-device`` canonicalizes to ``openai`` so an
+    # unverified service tier fails closed in ``_economic_price_provenance``.
+    device_model = ModelSpec(
+        provider="openai-device",
+        model_id="gpt-6.2-sol",
+        context_window=1_050_000,
+        supports_images=True,
+    )
+    device_session = _session(tmp_path / "openai-device", RecordingStream([]), model=device_model)
+    try:
+        device_session._last_usage = Usage(
+            input_tokens=50_000, context_tokens=50_000, openai_service_tier="unknown"
+        )
+        assert device_session._economic_price_provenance("openai-device") is None
+        assert await device_session._stale_flush_cache_ratio() is None
+
+        device_session._last_usage = Usage(
+            input_tokens=50_000, context_tokens=50_000, openai_service_tier="default"
+        )
+        assert device_session._economic_price_provenance("openai-device") is not None
+        ratio = await device_session._stale_flush_cache_ratio()
+        assert ratio is not None and ratio == pytest.approx(0.05, rel=1e-6)
+    finally:
+        await device_session.dispose()
+
+    # m3: under DEBUG logging, ``_sweep_stale_outputs`` runs
+    # ``_stale_flush_diagnosis`` exactly once and emits one flush debug record.
+    unpriced_model = ModelSpec(
+        provider="custom",
+        model_id="unpriced-vision",
+        context_window=1_000_000,
+        supports_images=True,
+    )
+    session = _session(tmp_path / "m3-debug", RecordingStream([]), model=unpriced_model)
+    try:
+        diagnosis_calls = 0
+        real_diagnosis = pruning_module._stale_flush_diagnosis
+
+        def counting_diagnosis(*args, **kwargs):
+            nonlocal diagnosis_calls
+            diagnosis_calls += 1
+            return real_diagnosis(*args, **kwargs)
+
+        monkeypatch.setattr(pruning_module, "_stale_flush_diagnosis", counting_diagnosis)
+        frames = [
+            Message(
+                id=f"m3-{i}",
+                role="tool",
+                tool_call_id=f"m3-c-{i}",
+                tool_name="mcp__screen_capture",
+                content=[
+                    TextContent(text=f"shot {i}"),
+                    ImageContent(
+                        data="aGVsbG8=",
+                        mime_type="image/png",
+                        captured_frame=CapturedFrame(
+                            stream_id="screen",
+                            revision_id=f"obs-{i}",
+                            producer_scope="mcp:test:screen",
+                        ),
+                    ),
+                ],
+            )
+            for i in range(STALE_FLUSH_MAX_FRAMES + SESSION_KEEP_RECENT_FRAMES)
+        ]
+        with caplog.at_level(logging.DEBUG):
+            flushed = await session._sweep_stale_outputs(
+                compaction_api, CompactionSettings(), frames, only_if_due=True
+            )
+        assert flushed is True
+        assert diagnosis_calls == 1, f"expected 1 diagnosis pass, got {diagnosis_calls}"
+        flush_logs = [
+            r.getMessage()
+            for r in caplog.records
+            if "stale batch flush due:" in r.getMessage() or "stale flush due:" in r.getMessage()
+        ]
+        assert len(flush_logs) == 1, f"expected 1 flush debug log, got {flush_logs}"
+        assert "reason=stale_frames" in flush_logs[0]
+    finally:
+        await session.dispose()

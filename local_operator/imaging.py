@@ -666,7 +666,7 @@ def _is_line_art(image: Any) -> bool:
 
 
 def _is_low_color_line_art(image: Any) -> bool:
-    """Whether an ``L`` or ``RGB`` image is low-color, high-contrast line art.
+    """Whether a ``1``, ``L``, or ``RGB`` image is low-color, high-contrast line art.
 
     Unlike :func:`_is_line_art` (which excludes ``RGB`` because it gates
     NEAREST-vs-LANCZOS downscaling), this guards same-dimension lossy JPEG
@@ -683,7 +683,11 @@ def _is_low_color_line_art(image: Any) -> bool:
         colors = image.getcolors(maxcolors=_LOW_COLOR_LINE_ART_MAX_COLORS)
         if colors is None or len(colors) < 2:
             return False
-        if image.mode in ("1", "L"):
+        if image.mode == "1":
+            # Pillow mode "1" reports pixel values as 0/1 rather than 0/255;
+            # two distinct bilevel values are full black-vs-white contrast.
+            contrast = 255
+        elif image.mode == "L":
             values = [int(value) for _count, value in colors]
             contrast = max(values) - min(values)
         else:
