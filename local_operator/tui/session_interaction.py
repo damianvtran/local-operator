@@ -219,6 +219,8 @@ class SessionDraft:
     #: default is the fail-closed decode: an undetermined scope is a session
     #: grant.
     approve_scope: str = "session"
+    #: A fresh inherited Auto is not an explicit machine or session choice.
+    approve_implicit_local: bool = False
     #: Whether THIS conversation's approval card ``G`` set the machine default
     #: to auto. In the issuing conversation that counts as a session grant, as
     #: the desktop's "All sessions" already does (review S-61): a later
