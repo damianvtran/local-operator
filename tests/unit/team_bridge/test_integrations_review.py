@@ -276,3 +276,42 @@ def test_unsafe_or_inconsistent_approved_enable_hook_card_cannot_execute(rig, le
     fresh = rig.call(**args, reask=True)
     assert fresh["state"] == "queued" and fresh["ask_id"] != old.ask_id
     assert rig.server.hooks[0]["status"] == "off"
+
+
+@pytest.mark.parametrize("visibility", ["member", "full"])
+def test_enable_hook_fails_closed_if_prepare_succeeds_without_hook_metadata(rig, visibility):
+    """If prepare: true unexpectedly returns 200 while GET /apps/:id omitted the hook
+    (redacted member view, race, or broken server), refuse fail-closed with zero ask cards.
+    """
+
+    original = rig.server.handle
+
+    def handle(method, path, body):
+        if method == "GET" and path.endswith(f"/apps/{APP}"):
+            if visibility == "member":
+                return 200, {
+                    "visibility": "member",
+                    "summary": {
+                        "id": APP,
+                        "name": "Alertmanager",
+                        "icon_preset": "bell",
+                        "status": "active",
+                    },
+                    "installations": [],
+                    "tokens": [],
+                    "hooks": [],
+                }
+            status, payload = original(method, path, body)
+            payload["hooks"] = []
+            return status, payload
+        if method == "PATCH" and path.endswith(f"/hooks/{HOOK}") and (body or {}).get("prepare"):
+            return 200, {"prepared": True, "commitment": rig.server._commit("patch_hook")}
+        return original(method, path, body)
+
+    rig.server.handle = handle
+    result = rig.call(op="enable_hook", app_id=APP, hook_id=HOOK)
+    assert result["ok"] is False
+    assert result["state"] == "refused", result
+    assert "automation details" in result["message"]
+    assert rig.queue.records() == []
+    assert rig.mutating_calls() == []

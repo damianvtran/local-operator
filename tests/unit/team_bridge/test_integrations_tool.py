@@ -838,13 +838,41 @@ def test_get_app_returns_sanitized_metadata_and_zero_secrets(rig: Rig) -> None:
             "token_hash": "sha256:deadbeef",
         }
     ]
+    route_sig_secret = "whsec_" + "nested_route_never_shown"
+    filter_sig_secret = "whsec_" + "nested_filter_never_shown"
+    webhook_secret = "rdi_whs_" + "nested_never_shown"
+    raw_secret = "rdi_hk_" + "raw_never_shown"
+    bearer_secret = "bearer_" + "never_shown"
+    access_token_secret = "tok_" + "never_shown"
+    client_secret = "cli_" + "never_shown"
     rig.server.hooks[0]["secret"] = hook_secret
     rig.server.hooks[0]["secret_hash"] = "sha256:cafebabe"
-    rig.server.hooks[0]["filters"] = {"min_severity": "warning", "secret": nested_secret}
+    rig.server.hooks[0]["secrets"] = [{"slot": "primary", "hash": "sha256:badfood"}]
+    rig.server.hooks[0]["routes"] = [
+        {
+            "match_labels": {"env": "prod"},
+            "target_conversation_id": CHANNEL,
+            "signing_secret": route_sig_secret,
+            "secret_hash": "sha256:routehash",
+        }
+    ]
+    rig.server.hooks[0]["filters"] = {
+        "min_severity": "warning",
+        "secret": nested_secret,
+        "signing_secret": filter_sig_secret,
+        "webhook_secret": webhook_secret,
+        "raw_secret": raw_secret,
+        "bearer": bearer_secret,
+        "access_token": access_token_secret,
+        "client_secret": client_secret,
+        "secret_name": "RADIENT_METADATA_KEPT",
+        "token_count": 2,
+    }
 
     assert integrations_tool._approval_tier({"op": "get_app", "app_id": APP}) == "read"
     out = rig.call(op="get_app", app_id=APP)
     assert out["ok"] is True and out["op"] == "get_app" and out["tenant_id"] == TENANT
+    assert out["visibility"] == "full"
     assert out["app"] == {
         "id": APP,
         "name": "Alertmanager",
@@ -869,9 +897,14 @@ def test_get_app_returns_sanitized_metadata_and_zero_secrets(rig: Rig) -> None:
     assert hook["status"] == "off"
     assert hook["auth_mode"] == "bearer"
     assert hook["revision"] == 2
+    assert hook["routes"] == [{"match_labels": {"env": "prod"}, "target_conversation_id": CHANNEL}]
     assert hook["canary_conversation_id"] == CHANNEL_CANARY
     assert hook["unmatched_action"] == "canary"
-    assert hook["filters"] == {"min_severity": "warning"}
+    assert hook["filters"] == {
+        "min_severity": "warning",
+        "secret_name": "RADIENT_METADATA_KEPT",
+        "token_count": 2,
+    }
     assert hook["ingest_path"] == f"/v1/integrations/hooks/{HOOK}"
     assert out["tokens"] == [
         {
@@ -890,12 +923,73 @@ def test_get_app_returns_sanitized_metadata_and_zero_secrets(rig: Rig) -> None:
         hook_secret,
         inst_secret,
         nested_secret,
+        route_sig_secret,
+        filter_sig_secret,
+        webhook_secret,
+        raw_secret,
+        bearer_secret,
+        access_token_secret,
+        client_secret,
         "deadbeef",
         "cafebabe",
+        "routehash",
+        "badfood",
         "token_hash",
         "secret_hash",
+        "signing_secret",
     ):
         assert forbidden not in transcript
+
+
+def test_get_app_preserves_member_visibility_and_summary_fallback(rig: Rig) -> None:
+    original = rig.server.handle
+
+    def handle(method: str, path: str, body: dict[str, Any] | None) -> tuple[int, Any]:
+        if method == "GET" and path.endswith(f"/apps/{APP}"):
+            return 200, {
+                "visibility": "member",
+                "summary": {
+                    "id": APP,
+                    "name": "Alertmanager",
+                    "icon_preset": "bell",
+                    "status": "active",
+                },
+                "installations": [],
+                "tokens": [],
+                "hooks": [],
+            }
+        return original(method, path, body)
+
+    rig.server.handle = handle
+    out = rig.call(op="get_app", app_id=APP)
+    assert out["ok"] is True
+    assert out["visibility"] == "member"
+    assert out["app"] == {
+        "id": APP,
+        "name": "Alertmanager",
+        "status": "active",
+        "scopes": None,
+        "revision": None,
+        "description": None,
+    }
+    assert out["installations"] == []
+    assert out["hooks"] == []
+    assert out["tokens"] == []
+
+    # When the server omits visibility, get_app omits the key rather than inventing one.
+    def handle_no_visibility(
+        method: str, path: str, body: dict[str, Any] | None
+    ) -> tuple[int, Any]:
+        status, payload = original(method, path, body)
+        if method == "GET" and path.endswith(f"/apps/{APP}") and isinstance(payload, dict):
+            payload = dict(payload)
+            payload.pop("visibility", None)
+        return status, payload
+
+    rig.server.handle = handle_no_visibility
+    no_vis = rig.call(op="get_app", app_id=APP)
+    assert no_vis["ok"] is True
+    assert "visibility" not in no_vis
 
 
 def test_get_app_refuses_invalid_app_id_before_request(rig: Rig) -> None:
@@ -1072,16 +1166,86 @@ def test_enable_hook_already_on_short_circuits_without_prepare_or_card(rig: Rig)
     assert [c for c in rig.server.calls if c[0] == "PATCH"] == []
 
 
-def test_enable_hook_refuses_unknown_or_invalid_hook_id_without_prepare(rig: Rig) -> None:
+def test_enable_hook_refuses_unknown_hook_via_server_and_invalid_hook_id_before_request(
+    rig: Rig,
+) -> None:
     _seed_hook(rig, status="off")
-    missing = rig.call(op="enable_hook", app_id=APP, hook_id="ihk_" + "9" * 32)
-    assert missing["state"] == "invalid"
+    missing_id = "ihk_" + "9" * 32
+    missing = rig.call(op="enable_hook", app_id=APP, hook_id=missing_id)
+    assert missing["ok"] is False
+    assert missing["state"] == "refused"
+    assert missing["code"] == "not_found"
     assert rig.queue.records() == []
-    assert [c for c in rig.server.calls if c[0] == "PATCH"] == []
+    assert [
+        (m, p, b) for (m, p, b) in rig.server.calls if m == "PATCH" and p.endswith(missing_id)
+    ] == [
+        (
+            "PATCH",
+            f"/tenants/{TENANT}/integrations/apps/{APP}/hooks/{missing_id}",
+            {"status": "on", "prepare": True},
+        )
+    ]
+    assert rig.mutating_calls() == []
 
     bad = rig.call(op="enable_hook", app_id=APP, hook_id="../../admin")
     assert bad["state"] == "invalid"
     assert all("admin" not in p for (_, p, _) in rig.server.calls)
+
+
+@pytest.mark.parametrize(
+    ("http_status", "server_code", "expected_state"),
+    [
+        (403, "insufficient_role", "insufficient_role"),
+        (402, "team_plan_required", "team_plan_required"),
+    ],
+)
+def test_enable_hook_member_visibility_surfaces_authoritative_server_refusal(
+    rig: Rig, http_status: int, server_code: str, expected_state: str
+) -> None:
+    """Redacted member GET (/apps/:id with visibility=member, hooks=[]) must still reach
+    PATCH .../hooks/:id (prepare: true) so agent-server returns 403 insufficient_role
+    (or 402/403 team_plan_required) mapped to RFC U5 with org name and zero ask cards.
+    """
+
+    original = rig.server.handle
+
+    def handle(method: str, path: str, body: dict[str, Any] | None) -> tuple[int, Any]:
+        if method == "GET" and path.endswith(f"/apps/{APP}"):
+            rig.server.calls.append((method, path, body))
+            return 200, {
+                "visibility": "member",
+                "summary": {
+                    "id": APP,
+                    "name": "Alertmanager",
+                    "icon_preset": "bell",
+                    "status": "active",
+                },
+                "installations": [],
+                "tokens": [],
+                "hooks": [],
+            }
+        if method == "PATCH" and path.endswith(f"/hooks/{HOOK}"):
+            rig.server.calls.append((method, path, body))
+            return http_status, {
+                "error": f"refused: {server_code}",
+                "code": server_code,
+            }
+        return original(method, path, body)
+
+    rig.server.handle = handle
+    out = rig.call(op="enable_hook", app_id=APP, hook_id=HOOK)
+    assert out["ok"] is False
+    assert out["state"] == expected_state
+    assert out["code"] == server_code
+    assert "Acme" in out["message"]
+    assert rig.queue.records() == []
+    assert [c for c in rig.server.calls if c[0] == "PATCH"] == [
+        (
+            "PATCH",
+            f"/tenants/{TENANT}/integrations/apps/{APP}/hooks/{HOOK}",
+            {"status": "on", "prepare": True},
+        )
+    ]
 
 
 def test_enable_hook_decline_timeout_and_not_human_refuse_without_mutating(rig: Rig) -> None:

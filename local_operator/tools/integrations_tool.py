@@ -243,11 +243,33 @@ def _app_name(detail: dict[str, Any]) -> str:
     return str(app.get("name") or "")
 
 
+#: Sensitive key names stripped recursively from read/patch responses before
+#: any allowlist or passthrough runs, hardening nested dicts/lists (such as
+#: hook ``routes``/``filters``) without dropping metadata keys like
+#: ``secret_name`` or ``token_count``.
+_SENSITIVE_KEYS = frozenset(
+    {
+        "secret",
+        "secrets",
+        "secret_hash",
+        "token_hash",
+        "signing_secret",
+        "webhook_secret",
+        "raw_secret",
+        "bearer",
+        "access_token",
+        "client_secret",
+    }
+)
+
+
 def _strip_secrets(value: Any) -> Any:
-    """Belt and braces for read results: drop any ``secret`` key before the model sees it."""
+    """Belt and braces for read results: drop sensitive keys before the model sees them."""
 
     if isinstance(value, dict):
-        return {k: _strip_secrets(v) for k, v in value.items() if k != "secret"}
+        return {
+            k: _strip_secrets(v) for k, v in value.items() if str(k).lower() not in _SENSITIVE_KEYS
+        }
     if isinstance(value, list):
         return [_strip_secrets(v) for v in value]
     return value
@@ -456,18 +478,19 @@ class _Run:
             for t in detail.get("tokens") or []
             if isinstance(t, dict)
         ]
-        return _result(
-            self.tool_call_id,
-            {
-                "ok": True,
-                "op": "get_app",
-                "tenant_id": self.tenant,
-                "app": app_out,
-                "installations": installations,
-                "hooks": hooks,
-                "tokens": tokens,
-            },
-        )
+        out: dict[str, Any] = {
+            "ok": True,
+            "op": "get_app",
+            "tenant_id": self.tenant,
+            "app": app_out,
+            "installations": installations,
+            "hooks": hooks,
+            "tokens": tokens,
+        }
+        visibility = detail.get("visibility")
+        if visibility:
+            out["visibility"] = visibility
+        return _result(self.tool_call_id, out)
 
     async def draft_app(self) -> ToolResult:
         from local_operator.team_bridge.integrations import (
@@ -753,12 +776,7 @@ class _Run:
                 ),
                 None,
             )
-            if hook_row is None:
-                raise IntegrationRefusal(
-                    "invalid",
-                    f"hook {target['hook_id']} was not found on app {target['app_id']}.",
-                )
-            if hook_row.get("status") == "on":
+            if hook_row is not None and hook_row.get("status") == "on":
                 already_out: dict[str, Any] = {
                     "ok": True,
                     "op": "enable_hook",
@@ -770,7 +788,19 @@ class _Run:
                 if hook_row.get("id"):
                     already_out["ingest_path"] = f"/v1/integrations/hooks/{hook_row['id']}"
                 return _result(self.tool_call_id, already_out)
+        # Defer missing-hook refusal until after prepare: true. GET /apps/:id
+        # authorizes any org member (visibility="member", hooks=[]) and skips
+        # the Team plan eligibility check, so calling prepare: true first lets
+        # agent-server return the authoritative 403 insufficient_role,
+        # 403 team_plan_required, or 404 not_found (matching rotate_token).
         prepared = await self.client.gated(self.tenant, p.op, target, {**payload, "prepare": True})
+        if p.op == "enable_hook" and hook_row is None:
+            # Fail closed: never file an enable_hook consent card without the
+            # automation's routes, vendor, and name from GET /apps/:app_id.
+            raise IntegrationRefusal(
+                "refused",
+                "Radient did not return the automation details required to review this action.",
+            )
         commitment = prepared.get("commitment") or {}
         subject = {
             "rotate_token": target.get("token_id", ""),
