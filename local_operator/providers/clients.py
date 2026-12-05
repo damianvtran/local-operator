@@ -6320,6 +6320,7 @@ class _AnthropicRenderedMessages(NamedTuple):
     continuation_ids: list[str]
     # (wire row offset, source message position, saved digest, portable)
     checkpoints: list[tuple[int, int, str, bool]]
+    unverified_from: int | None
     last_assistant_id: str | None
     epoch_block: dict[str, Any] | None
     static_prefix_block: dict[str, Any] | None
@@ -7104,6 +7105,7 @@ class AnthropicClient:
         *,
         can_continue: bool,
         unsafe_from: int | None = None,
+        recover_anchors: bool = True,
     ) -> _AnthropicRenderedMessages:
         # Request-time document policy for THIS wire (contract amendment 6).
         # The row is the Anthropic document-input form; a model reached through
@@ -7119,7 +7121,24 @@ class AnthropicClient:
         doc_budget = document_budget_for_request(doc_form, request)
         doc_text_cap = document_text_cap(request.model.context_window)
         messages: list[dict[str, Any]] = []
-        wire_messages = request.wire_messages()
+        wire_messages = _without_unrenderable_tool_calls(request.wire_messages())
+        recovery_claims: dict[str, int] = {}
+        if can_continue and recover_anchors:
+            for position, message in enumerate(wire_messages):
+                if unsafe_from is not None and position >= unsafe_from:
+                    break
+                replay = (message.provider_payload or {}).get("native_replay")
+                if (
+                    not isinstance(replay, dict)
+                    or not isinstance(replay.get(_CONTINUATION_PORTABLE_PREFIX), str)
+                    or not isinstance(expected := replay.get(_CONTINUATION_AFTER), list)
+                    or not _anthropic_native_blocks(message, request.model, self._base_url, scope)
+                    or not self._witnessed_native_replay(message, request.model)
+                ):
+                    continue
+                for anchor in expected:
+                    if isinstance(anchor, str):
+                        recovery_claims.setdefault(anchor, position)
         foreign_calls: dict[int, list[dict[str, Any]]] = {}
         # Radient Saver (contract §4): the rendered block that ENDS the frozen
         # prefix. The rendered list is not 1:1 with the request (tool rows merge
@@ -7133,9 +7152,10 @@ class AnthropicClient:
         continuation_ids: list[str] = []
         checkpoints: list[tuple[int, int, str, bool]] = []
         last_assistant_id: str | None = None
+        unverified_from: int | None = None
         native_rows: dict[int, Message] = {}
         prefix_mismatch = False
-        for position, message in enumerate(_without_unrenderable_tool_calls(wire_messages)):
+        for position, message in enumerate(wire_messages):
             # Anthropic 400s on an assistant message whose content array is
             # empty, which is exactly what an errored/aborted model turn
             # replays as. Same drop as the OpenAI paths; see
@@ -7153,6 +7173,20 @@ class AnthropicClient:
             if is_first_persistent_user:
                 seen_first_persistent_user = True
             native = _anthropic_native_blocks(message, request.model, self._base_url, scope)
+            if (
+                native is None
+                and message.role == "assistant"
+                and last_assistant_id is not None
+                and (claim := recovery_claims.get(last_assistant_id)) is not None
+                and claim > position
+            ):
+                # The next assistant lost its envelope, but a later witnessed
+                # turn still names this boundary. The candidate row can only
+                # be sent after a checkpoint confirms the resulting prefix.
+                ephemeral_indices.add(len(messages))
+                messages.append(_anthropic_continuation_row())
+                continuation_ids.append(last_assistant_id)
+                unverified_from = claim if unverified_from is None else min(claim, unverified_from)
             if native is not None:
                 original_native = native
                 replay = (message.provider_payload or {}).get("native_replay", {})
@@ -7173,6 +7207,8 @@ class AnthropicClient:
                         native = None
                     elif expected == continuation_ids and continuation_ids:
                         checkpoints.append((len(messages), position, digest, portable))
+                        if portable:
+                            unverified_from = None
                     elif last_assistant_id and expected == [*continuation_ids, last_assistant_id]:
                         # Reconstruct provisionally; only the rendered prefix
                         # after result grouping/ID aliasing can validate it.
@@ -7180,6 +7216,8 @@ class AnthropicClient:
                         messages.append(_anthropic_continuation_row())
                         continuation_ids.append(last_assistant_id)
                         checkpoints.append((len(messages), position, digest, portable))
+                        if portable:
+                            unverified_from = None
                     else:
                         native = None
                 elif continuation_ids:
@@ -7191,7 +7229,8 @@ class AnthropicClient:
                         # A rejected continuation cannot carry its signatures,
                         # but its already validated visible wire blocks can.
                         portable_blocks = [
-                            block for block in original_native
+                            block
+                            for block in original_native
                             if block["type"] not in ("thinking", "redacted_thinking")
                         ]
                         native = portable_blocks or None
@@ -7275,6 +7314,7 @@ class AnthropicClient:
             messages,
             continuation_ids,
             checkpoints,
+            unverified_from,
             last_assistant_id,
             epoch_block,
             static_prefix_block,
@@ -7305,25 +7345,43 @@ class AnthropicClient:
         )
         hint_at_head = hint_row is not None and thinking_binds_prefix(request.model)
         can_continue = self._rejects_assistant_prefill(request.model)
-        rendered = self._render_message_rows(request, scope, can_continue=can_continue)
-        if rendered.checkpoints:
-            # Verify only after native blocks, grouped results and aliased IDs
-            # are final. A rejected block or its marker changes later prefixes,
-            # so rebuild once from the first failure, keeping visible tool pairs.
-            rows = (
-                [hint_row, *rendered.rows]
-                if hint_at_head and hint_row is not None
-                else rendered.rows
-            )
+        head = hint_row if hint_at_head else None
+
+        def first_unproved(rendered: _AnthropicRenderedMessages) -> int | None:
+            # Independently validate the rendered wire after grouping results
+            # and aliasing IDs, including every provisionally restored row.
+            rows = [head, *rendered.rows] if head is not None else rendered.rows
             prefixes: dict[bool, _AnthropicWirePrefix] = {}
+            cutoff = rendered.unverified_from
             for offset, position, expected, portable in rendered.checkpoints:
+                if cutoff is not None and position >= cutoff:
+                    break
                 if portable not in prefixes:
                     prefixes[portable] = _AnthropicWirePrefix(system, portable=portable)
-                if prefixes[portable].through(rows, offset + int(hint_at_head)) != expected:
+                if prefixes[portable].through(rows, offset + int(head is not None)) != expected:
+                    return position
+            return cutoff
+
+        rendered = self._render_message_rows(request, scope, can_continue=can_continue)
+        if (cutoff := first_unproved(rendered)) is not None:
+            rendered = self._render_message_rows(
+                request, scope, can_continue=can_continue, unsafe_from=cutoff
+            )
+            if first_unproved(rendered) is not None:
+                # A failed later claim can also change an earlier provisional
+                # prefix. Fall back to adjacent, directly evidenced markers;
+                # the classic cutoff cannot change any prefix before itself.
+                rendered = self._render_message_rows(
+                    request, scope, can_continue=can_continue, recover_anchors=False
+                )
+                if (cutoff := first_unproved(rendered)) is not None:
                     rendered = self._render_message_rows(
-                        request, scope, can_continue=can_continue, unsafe_from=position
+                        request,
+                        scope,
+                        can_continue=can_continue,
+                        unsafe_from=cutoff,
+                        recover_anchors=False,
                     )
-                    break
         messages = rendered.rows
         # Inspect the final rendered role, not the saved tail: blank assistants
         # and invalid tool pairs may already be gone. Valid results are user
@@ -7370,7 +7428,12 @@ class AnthropicClient:
             # it here without moving upstream's cache targets or TTL estimate.
             body["messages"] = [hint_row, *messages]
             native_rows = {row + 1: message for row, message in native_rows.items()}
-        selected = self._select_native_replay(request, body, native_rows, scope)
+        exact_checkpoints = {
+            offset + int(head is not None): expected
+            for offset, _, expected, portable in rendered.checkpoints
+            if not portable
+        }
+        selected = self._select_native_replay(request, body, native_rows, scope, exact_checkpoints)
         body["messages"] = messages
         if selected is None and rendered.prefix_mismatch:
             native_by_id = {
@@ -7610,6 +7673,7 @@ class AnthropicClient:
         body: dict[str, Any],
         native_rows: dict[int, Message],
         scope: str | None,
+        exact_checkpoints: dict[int, str],
     ) -> list[Any] | None:
         """Optional transport proof; return the exact selection for admission."""
         return None

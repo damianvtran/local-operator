@@ -55,6 +55,7 @@ from local_operator.providers.clients import (
     STREAM_READ_TIMEOUT_S,
     USAGE_FILL_EVENT,
     AnthropicClient,
+    _AnthropicWirePrefix,
     _claude_rejects_assistant_prefill,
     _encode_json_body,
     _NativeCommit,
@@ -335,6 +336,7 @@ class BedrockAnthropicClient(AnthropicClient):
         body: dict[str, Any],
         native_rows: dict[int, Message],
         scope: str | None,
+        exact_checkpoints: dict[int, str],
     ) -> list[Any] | None:
         if self._region is None or not self._prefix_bound(request.model.model_id):
             return None
@@ -348,12 +350,22 @@ class BedrockAnthropicClient(AnthropicClient):
             route = self._binding_route(invoke_url(self._region, request.model.model_id))
             prefix = Prefix(route, scope, body)
             original: Prefix | None = None
-            last_proven = max(witnesses)
+            exact: _AnthropicWirePrefix | None = None
+            last_proven = max(max(witnesses), max(exact_checkpoints, default=-1))
             for row, message in enumerate(messages):
                 if row > last_proven:
                     break
-                row_proof = witnesses.get(row)
-                if not row_proof:
+                checkpoint = exact_checkpoints.get(row)
+                stale_checkpoint = False
+                if original is not None and checkpoint is not None:
+                    # The provisional check proved this synthetic row belongs
+                    # here, but an exact-only block must now prove the selected
+                    # prefix. Advance over rows already pruned, never the fork.
+                    if exact is None:
+                        exact = _AnthropicWirePrefix(body.get("system", []))
+                    stale_checkpoint = exact.through(messages, row) != checkpoint
+                row_proof = witnesses.get(row, {})
+                if not row_proof and not stale_checkpoint:
                     prefix.message(message)
                     if original is not None:
                         original.message(message)
@@ -364,10 +376,9 @@ class BedrockAnthropicClient(AnthropicClient):
                 kept = []
                 for index, block in enumerate(message["content"]):
                     expected = row_proof.get(str(index))
-                    drop = (
-                        expected is not None
-                        and block.get("type") in THINKING
-                        and prefix.invalidates(expected, original)
+                    drop = block.get("type") in THINKING and (
+                        stale_checkpoint
+                        or (expected is not None and prefix.invalidates(expected, original))
                     )
                     if drop and original is None:
                         original = prefix.fork()

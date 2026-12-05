@@ -30,7 +30,10 @@ from local_operator.providers.context import (
 )
 from local_operator.providers.failover import ProviderError
 from local_operator.providers.image_rejection import forget_rejected_images
-from local_operator.research_evidence import BedrockEvidenceBinding, bedrock_wire_identity
+from local_operator.research_evidence import (
+    BedrockEvidenceBinding,
+    bedrock_wire_identity,
+)
 from local_operator.session.session import Session
 from local_operator.session.transcript import Transcript
 from local_operator.tools.builtin import build_read_tool
@@ -586,6 +589,90 @@ async def test_synthetic_continuation_revalidates_without_erasing_native_suffix(
         changed = wire[-1][2]
         assert signatures(changed) == []
         assert _portable(changed) == [row for row in _portable(body) if row != synthetic]
+
+
+@pytest.mark.asyncio
+async def test_recovers_continuation_anchor_from_later_portable_checkpoint(wire):
+    def without_native(row):
+        return row.model_copy(update={"provider_payload": None})
+
+    def signatures(body):
+        return [block["signature"] for block in _native(body)]
+
+    async with _client(
+        wire, lambda n: _response(tag={1: "A", 2: "B", 3: "C"}.get(n, "later"))
+    ) as http:
+        client = bedrock.BedrockAnthropicClient(http_client=http)
+        first, second, third = (Message.user(text) for text in ("first", "second", "third"))
+        event = await _send(client, _request([first]))
+        a = Message.assistant("portable output", provider_payload=event.provider_payload)
+        event = await _send(client, _request([first, a]))
+        synthetic = _portable(wire[-1][2])[-1]
+        b = Message.assistant("portable output", provider_payload=event.provider_payload)
+        event = await _send(client, _request([first, a, b, second]))
+        mint = wire[-1][2]
+        assert signatures(mint) == ["A", "B"] and _portable(mint)[2] == synthetic
+        c = Message.assistant("portable output", provider_payload=event.provider_payload)
+        for earlier, expected in (
+            ((a, b), ["A", "B", "C"]),
+            ((without_native(a), b), ["B", "C"]),
+            ((without_native(a), without_native(b)), ["C"]),
+            ((a, without_native(b)), ["A"]),
+        ):
+            rows = [first, *earlier, second, c, third]
+            await _send(client, _request(rows))
+            body = wire[-1][2]
+            assert signatures(body) == expected
+            assert _portable(body) == _portable(mint) + [
+                ("assistant", [{"type": "text", "text": "portable output"}]),
+                ("user", [{"type": "text", "text": "third"}]),
+            ]
+        rows[0] = Message.user("edited first")
+        await _send(client, _request(rows))
+        assert not _native(wire[-1][2]) and synthetic not in _portable(wire[-1][2])
+
+
+@pytest.mark.asyncio
+async def test_exact_continuation_is_checked_after_prefix_splicing(wire):
+    def answer(n):
+        if n != 2:
+            return _response(tag={1: "A", 3: "C"}.get(n, "later"))
+        blank = [
+            {"type": "content_block_start", "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_stop"},
+        ]
+        events = es.anthropic_events(text="portable output", extra_blocks=[_thinking("B"), blank])
+        return httpx.Response(200, content=es.stream_bytes(events))
+
+    def signatures(body):
+        return [block["signature"] for block in _native(body)]
+
+    async with _client(wire, answer) as http:
+        client = bedrock.BedrockAnthropicClient(http_client=http)
+        first, second, third = (Message.user(text) for text in ("first", "second", "third"))
+        event = await _send(client, _request([first]))
+        a = Message.assistant("portable output", provider_payload=event.provider_payload)
+        event = await _send(client, _request([first, a]))
+        b = Message.assistant("portable output", provider_payload=event.provider_payload)
+        assert b.provider_payload is not None
+        replay = b.provider_payload["native_replay"]
+        assert FIELD not in replay and replay["continuation_prefix_sha256_v1"]
+        legacy = a.model_copy(deep=True)
+        assert legacy.provider_payload is not None
+        del legacy.provider_payload["native_replay"][FIELD]
+        tools = [build_read_tool()]
+        event = await _send(client, _request([first, legacy, b, second], tools=tools))
+        assert signatures(wire[-1][2]) == ["A", "B"]
+        c = Message.assistant("portable output", provider_payload=event.provider_payload)
+        rows = [first, legacy, b, second, c, third]
+        await _send(client, _request(rows, tools=tools))
+        unchanged = wire[-1][2]
+        assert signatures(unchanged) == ["A", "B", "C"]
+        rows[1] = a
+        await _send(client, _request(rows, tools=tools))
+        pruned = wire[-1][2]
+        assert not _native(pruned)
+        assert _portable(pruned) == _portable(unchanged)
 
 
 @pytest.mark.asyncio
