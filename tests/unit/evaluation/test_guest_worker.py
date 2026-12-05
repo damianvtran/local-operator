@@ -96,6 +96,7 @@ class FakeSession:
         self._event_handlers: list[Callable[[Any], Any]] = []
         self._request_handlers: list[Callable[[RequestFinalObservation], Any]] = []
         self._admission: Callable[[str], Any] | None = None
+        self._scoped_budgets: list[Any] = []
         self.prompts: list[tuple[str, Sequence[ImageContent] | None]] = []
         self.verify_calls: list[dict[str, Any]] = []
         self.aborted_reason: str | None = None
@@ -122,6 +123,16 @@ class FakeSession:
 
         def _uninstall() -> None:
             self._admission = None
+
+        return _uninstall
+
+    def install_scoped_request_budget(self, budget: Any) -> Callable[[], None]:
+        self._scoped_budgets.append(budget)
+
+        def _uninstall() -> None:
+            idx = next((i for i, item in enumerate(self._scoped_budgets) if item is budget), None)
+            if idx is not None:
+                self._scoped_budgets.pop(idx)
 
         return _uninstall
 
@@ -3082,3 +3093,99 @@ class TestMatchedEvaluationHooks:
         )
         assert cfg_none.verifier_repair_max_requests is None
         assert cfg_none.subagent_max_requests is None
+
+    @pytest.mark.asyncio
+    async def test_repair_budget_zero_remaining_skips_backoff_and_continuation_on_transient_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """R1-m2: when the final allowed repair request fails with a transient
+        upstream error (``remaining == 0``, ``exhausted == False``),
+        ``_prompt_with_recovery`` must NOT sleep backoff or append a futile
+        continuation prompt."""
+        import local_operator.evaluation.guest_worker as gw_mod
+
+        sleep_calls: list[float] = []
+        orig_sleep = gw_mod.asyncio.sleep
+
+        async def tracked_sleep(delay: float, *args: Any, **kwargs: Any) -> Any:
+            sleep_calls.append(delay)
+            return await orig_sleep(0.0, *args, **kwargs)
+
+        monkeypatch.setattr(gw_mod.asyncio, "sleep", tracked_sleep)
+
+        def on_prompt(sess: FakeSession, text: str, images: Sequence[ImageContent] | None) -> None:
+            del images
+            if len(sess.prompts) == 1:
+                sess.emit_request(
+                    RequestFinalObservation(
+                        request_id="req-init",
+                        usage=Usage(input_tokens=100, output_tokens=20, usd_cost=0.01),
+                        usage_reported=True,
+                    )
+                )
+                msg = Message(
+                    role="assistant",
+                    content=[TextContent(text="Initial done.")],
+                    stop_reason="stop",
+                )
+                sess.emit_event(MessageEndEvent(message=msg))
+                sess.emit_event(AgentEndEvent(messages=[msg]))
+                return
+            # Repair turn: admit against active repair_budget (uses the single
+            # allowed request so remaining == 0 while exhausted is still False),
+            # then fail with a transient 503 upstream error.
+            assert "Footer missing" in text
+            for budget in list(sess._scoped_budgets):
+                finish, _rollback = budget.admit("req-repair-1")
+                finish()
+            sess.emit_request(
+                RequestFinalObservation(
+                    request_id="req-repair-1",
+                    usage=Usage(input_tokens=100, output_tokens=0, usd_cost=0.01),
+                    usage_reported=True,
+                )
+            )
+            err_msg = Message(
+                role="assistant",
+                content=[],
+                stop_reason="error",
+            )
+            sess.emit_event(MessageEndEvent(message=err_msg))
+            sess.emit_event(AgentEndEvent(messages=[err_msg], error="HTTP 503 Service Unavailable"))
+
+        fake = FakeSession(
+            on_prompt=on_prompt,
+            on_verify=lambda **_: VerifierVerdict(
+                status="FAIL",
+                findings="UNMET: Footer missing.",
+                ended_by="verdict",
+                job_id="v-transient",
+            ),
+        )
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake
+
+        cfg = _base_config(
+            tmp_path / "transient_budget_zero",
+            verifier_rounds=1,
+            verifier_repair_max_requests=1,
+            recoverable_retry_backoff_s=30.0,
+        )
+        outcome = await run_guest_worker(
+            cfg,
+            session_opener=opener,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+
+        assert sleep_calls == [], f"unexpected transient backoff sleep: {sleep_calls}"
+        # Only kickoff + repair challenge (no futile continuation prompt appended).
+        assert len(fake.prompts) == 2
+        assert outcome["status"] == "completed"
+        assert outcome["terminal_reason"] == "repair-request-budget"
+        v0 = outcome["verifier_verdicts"][0]
+        assert v0["repair_attempted"] is True
+        assert v0["repair_requests"] == 1
+        assert v0["repair_budget_hit"] is True

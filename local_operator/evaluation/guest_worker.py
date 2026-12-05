@@ -1815,6 +1815,14 @@ async def run_guest_worker(
                         # admit() latches SpendStop and raises RequestAdmissionRefused.
                         admission.admit(f"recovery-preflight-{retries}")
                         return
+                    if repair_budget is not None and (
+                        repair_budget.exhausted or repair_budget.remaining <= 0
+                    ):
+                        # Zero repair requests remain for a retry: mark the
+                        # repair budget exhausted and exit without sleeping
+                        # backoff or appending a futile continuation prompt.
+                        repair_budget.exhausted = True
+                        return
                     if transient_upstream:
                         remaining_wall = max(0.0, deadline - time.monotonic())
                         backoff_s = min(float(config.recoverable_retry_backoff_s), remaining_wall)
@@ -1824,6 +1832,11 @@ async def run_guest_worker(
                             return
                         if admission is not None and admission.is_exhausted():
                             admission.admit(f"recovery-post-sleep-{retries}")
+                            return
+                        if repair_budget is not None and (
+                            repair_budget.exhausted or repair_budget.remaining <= 0
+                        ):
+                            repair_budget.exhausted = True
                             return
                         current_text = _TRANSIENT_ERROR_CONTINUATION_PROMPT
                     else:

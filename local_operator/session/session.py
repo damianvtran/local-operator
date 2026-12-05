@@ -18489,10 +18489,12 @@ class Session:
                 active = False
                 if stream_uninstall is not None:
                     stream_uninstall()
-                try:
-                    self._scoped_request_budgets.remove(budget)
-                except ValueError:
-                    pass
+                idx = next(
+                    (i for i, item in enumerate(self._scoped_request_budgets) if item is budget),
+                    None,
+                )
+                if idx is not None:
+                    self._scoped_request_budgets.pop(idx)
 
         return uninstall
 
@@ -27981,11 +27983,16 @@ class Session:
         parent = self._model
         levels = tuple(getattr(parent, "reasoning_efforts", ()) or ())
         default_effort = getattr(parent, "reasoning_default_effort", None)
+        used_fallback_ladder = False
         if not levels:
-            support = effort_support(parent.model_id)
+            # Pass ``provider=parent.provider`` so reseller routes with
+            # hosting-restricted effort tables (e.g. github-copilot/gemini-3-pro)
+            # stay unchanged instead of emitting an unsupported effort.
+            support = effort_support(parent.model_id, provider=parent.provider)
             if support is None:
                 return None
             levels = support.levels
+            used_fallback_ladder = True
             if default_effort is None:
                 default_effort = support.default
         resolved = resolve_effort_in(levels, default_effort, wanted)
@@ -28002,7 +28009,19 @@ class Session:
         ):
             # Parent is already at or below the requested ceiling; keep it.
             return None
-        return parent.model_copy(update={"reasoning_effort": resolved})
+        update: dict[str, Any] = {"reasoning_effort": resolved}
+        if used_fallback_ladder and levels:
+            # ``providers/clients.py:_reasoning_effort`` re-checks the effort
+            # against ``request.model.reasoning_efforts`` and silently drops it
+            # when the ladder is empty. Carry the validated fallback ladder onto
+            # the child spec so the lowered effort reaches the wire.
+            update["reasoning_efforts"] = levels
+            if (
+                default_effort is not None
+                and getattr(parent, "reasoning_default_effort", None) is None
+            ):
+                update["reasoning_default_effort"] = default_effort
+        return parent.model_copy(update=update)
 
     async def verify_completion(
         self,
@@ -28265,6 +28284,9 @@ class Session:
                     parent_session=self,
                     jobs_manager=self.jobs,
                     model_spec=verifier_model,
+                    # Verifier only lowers effort on the parent's same model;
+                    # keep inherit-child failover semantics (no launch pin).
+                    pin_model=False,
                     agent=VERIFIER_ROLE,
                     profile_override=verifier_profile(),
                     surface=surface,

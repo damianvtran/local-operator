@@ -2223,6 +2223,34 @@ def _requested_effort(spec: ModelSpec | None) -> str | None:
     return None if level == default else level
 
 
+def _first_exhausted_scoped_budget(child: Any) -> Any | None:
+    """Return the first exhausted ``ScopedRequestBudget`` attached to ``child``.
+
+    Inspects both the child's own subagent budget and any inherited outer
+    scoped budgets on ``child._stream_fn`` / ``child._scoped_request_budgets``
+    (e.g. a tighter ``verifier-repair`` cap inherited via ``fork()``).
+    """
+    candidates: list[Any] = []
+    stream_budgets = getattr(getattr(child, "_stream_fn", None), "_scoped_request_budgets", ())
+    if stream_budgets:
+        candidates.extend(stream_budgets)
+    session_budgets = getattr(child, "_scoped_request_budgets", ())
+    if session_budgets:
+        candidates.extend(session_budgets)
+    own_budget = getattr(child, "_subagent_request_budget", None)
+    if own_budget is not None:
+        candidates.append(own_budget)
+    seen: set[int] = set()
+    for budget in candidates:
+        ident = id(budget)
+        if ident in seen:
+            continue
+        seen.add(ident)
+        if getattr(budget, "exhausted", False):
+            return budget
+    return None
+
+
 def run_subagent(
     label: str,
     prompt: str,
@@ -2230,6 +2258,7 @@ def run_subagent(
     parent_session: "Session",
     jobs_manager: "AsyncJobManager",
     model_spec: ModelSpec | None = None,
+    pin_model: bool = True,
     resume_dir: "Path | None" = None,
     resume_facts: Mapping[str, Any] | None = None,
     agent: str = "task",
@@ -2321,6 +2350,7 @@ def run_subagent(
     else:
         effective_prompt, profile = _effective_prompt(prompt, agent, parent_session, target)
     queued = jobs_manager.at_capacity()
+    pinned = model_spec is not None and pin_model
     job_id = jobs_manager.register(
         "task",
         label,
@@ -2330,6 +2360,7 @@ def run_subagent(
             parent_session=parent_session,
             jobs_manager=jobs_manager,
             model_spec=model_spec,
+            pin_model=pinned,
             resume_dir=resume_dir,
             resume_facts=resume_facts,
             agent=agent,
@@ -2384,7 +2415,7 @@ def run_subagent(
         # comparing them — and it must, because "the child inherited" and "a pin
         # was accepted" are different facts about who spent the money. The
         # runner never rewrites this one (see ``AsyncJob.owns_model``).
-        job.owns_model = model_spec is not None
+        job.owns_model = pinned
         job.model_selector = model_selector
         # The caller's own answer wins when it has one, because only the caller
         # can see a ROSTER: a ``TeamMember`` override decides a child's model
@@ -2399,7 +2430,7 @@ def run_subagent(
             else (
                 "explicit_model"
                 if model_selector is not None
-                else "effort" if effort else "role" if model_spec is not None else "parent"
+                else "effort" if effort else "role" if pinned else "parent"
             )
         )
         # Roster-slot reasons ride the target (resolved before any model was
@@ -2417,7 +2448,9 @@ def run_subagent(
         # visible — cannot be rendered at all. Never rewritten, unlike the
         # effective label (see ``AsyncJob.requested_model_label``).
         job.requested_model_label = (
-            f"{model_spec.provider}/{model_spec.model_id}" if model_spec is not None else None
+            f"{model_spec.provider}/{model_spec.model_id}"
+            if pinned and model_spec is not None
+            else None
         )
         # The same rule for the LEVEL the pin asked for, and the same never-
         # rewritten guarantee: a fallback hop clamps the requested effort away
@@ -2427,7 +2460,7 @@ def run_subagent(
         # ``_requested_effort`` holds what "asked for" means and where PR A's
         # team-member source joins in; it reads the RESOLVED spec because the
         # caller has already applied the tier's ``{model, effort}`` (#2428).
-        job.requested_effort = _requested_effort(model_spec)
+        job.requested_effort = _requested_effort(model_spec) if pinned else None
         jobs_manager._notify_roster_change()
     # Same reason: the parent must be able to address a child that is parked
     # behind the capacity gate (messages to it buffer until it starts), so the
@@ -2807,6 +2840,7 @@ def _make_runner(
     parent_session: "Session",
     jobs_manager: "AsyncJobManager",
     model_spec: ModelSpec | None,
+    pin_model: bool = True,
     resume_dir: "Path | None" = None,
     resume_facts: Mapping[str, Any] | None = None,
     agent: str = "task",
@@ -2866,6 +2900,7 @@ def _make_runner(
                 # one (see ``run_subagent``); ``model_spec`` alone keeps its
                 # meaning of "a pin" for the failure text below.
                 model_spec=model_spec if model_spec is not None else inherited_model,
+                pin_model=bool(pin_model and model_spec is not None),
                 job_id=job_id,
                 resume_dir=resume_dir,
                 agent=agent,
@@ -3145,12 +3180,15 @@ def _make_runner(
                 # The child's loop reported a provider/turn error; the job
                 # must settle failed with it, not completed with the partial
                 # text.
-                raise RuntimeError(_describe_child_failure(str(final["error"]), model_spec))
-            # An opt-in subagent request budget stops runaway subtrees without
-            # crashing: if the hard cap was hit, return an honest partial
-            # handoff using whatever the child already produced.
-            subagent_budget = getattr(child, "_subagent_request_budget", None)
-            if subagent_budget is not None and getattr(subagent_budget, "exhausted", False):
+                raise RuntimeError(
+                    _describe_child_failure(str(final["error"]), model_spec if pin_model else None)
+                )
+            # An opt-in subagent request budget — or an inherited outer scoped
+            # budget such as ``verifier-repair`` — stops runaway subtrees
+            # without crashing: if any attached scoped cap was hit, return an
+            # honest partial handoff using whatever the child already produced.
+            exhausted_budget = _first_exhausted_scoped_budget(child)
+            if exhausted_budget is not None:
                 partial = final["text"].strip()
                 if not partial:
                     for msg in reversed(getattr(child._context, "messages", ()) or ()):
@@ -3159,9 +3197,15 @@ def _make_runner(
                             if candidate:
                                 partial = candidate
                                 break
+                scope_label = str(getattr(exhausted_budget, "scope", "") or "").strip()
+                scope_prefix = (
+                    f"{scope_label} request budget"
+                    if scope_label and scope_label != "subagent"
+                    else "request budget"
+                )
                 budget_note = (
-                    f"[Subagent stopped at request budget "
-                    f"({subagent_budget.used}/{subagent_budget.max_requests} requests); "
+                    f"[Subagent stopped at {scope_prefix} "
+                    f"({exhausted_budget.used}/{exhausted_budget.max_requests} requests); "
                     "partial handoff returned.]"
                 )
                 final["text"] = f"{partial}\n\n{budget_note}" if partial else budget_note
@@ -4679,6 +4723,7 @@ async def _build_child_session(
     profile_lineage: tuple[bool, bool] | None = None,
     surface: ChildSurface | None = None,
     apply_subagent_budget: bool = True,
+    pin_model: bool = True,
 ) -> "Session":
     """Transfer child resource ownership only after construction succeeds.
 
@@ -4703,6 +4748,7 @@ async def _build_child_session(
             profile_lineage=profile_lineage,
             surface=surface,
             apply_subagent_budget=apply_subagent_budget,
+            pin_model=pin_model,
         )
     except BaseException:
         await _settle_child_cleanup(asyncio.create_task(cleanup.aclose()))
@@ -4928,6 +4974,7 @@ async def _construct_child_session(
     profile_lineage: tuple[bool, bool] | None = None,
     surface: ChildSurface | None = None,
     apply_subagent_budget: bool = True,
+    pin_model: bool = True,
 ) -> "Session":
     """Compose the child Session directly (see module docstring for why the
     factory is not reused, and for the full inherit/do-not-inherit list).
@@ -5474,14 +5521,15 @@ async def _construct_child_session(
                 if callable(uninstall_raw):
                     uninstall_subagent_budget = cast("Callable[[], None]", uninstall_raw)
                     cleanup.callback(uninstall_subagent_budget)
-        if model_spec is not None:
+        if model_spec is not None and pin_model:
             # PIN the child's routing to the model the launch resolved (a role
             # tier, or a resumed child's recorded tier). Marked on the CHILD's
             # stream only — inside this guard, never on ``parent_stream``,
             # whose routing must stay untouched — and only when the launch
-            # resolved an explicit spec: an inherit-child runs the parent's
-            # model with no pin, and the failover policies are all gated on
-            # the marker (see ``local_operator/providers/failover.py``).
+            # resolved an explicit pin: an inherit-child (including an effort-
+            # downgraded verifier on the parent's model) runs with no launch
+            # pin so normal parent failover semantics apply (see
+            # ``local_operator/providers/failover.py``).
             mark_pin = getattr(child_stream, "mark_launch_pin", None)
             if callable(mark_pin):
                 mark_pin(f"{model_spec.provider}/{model_spec.model_id}")

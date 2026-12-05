@@ -5234,10 +5234,9 @@ class SessionStreamFn:
             nonlocal active
             if active:
                 active = False
-                try:
-                    budgets.remove(budget)
-                except ValueError:
-                    pass
+                idx = next((i for i, item in enumerate(budgets) if item is budget), None)
+                if idx is not None:
+                    budgets.pop(idx)
 
         return uninstall
 

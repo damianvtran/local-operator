@@ -6577,6 +6577,13 @@ class AgentLoop:
         forwarding_refusal = self._one_turn_forwarding_refusal(item, context, config)
         if forwarding_refusal is not None:
             return forwarding_refusal
+        if config.tool_gate is not None:
+            gate_refusal = config.tool_gate()
+            if gate_refusal is not None:
+                # Refuse BEFORE approvals, guardrails, file_provenance, and
+                # post-tool hooks so a budget-gated call never prompts the user
+                # or records an "executed" side effect for an unexecuted tool.
+                return self._synthetic_result(call, gate_refusal)
 
         tool_context = context.tool_context
         # A per-call tier override wins over the tool's static tier: a tool
@@ -7018,18 +7025,9 @@ class AgentLoop:
                     _guard_tr._SpanKind.TOOL_WORK,
                     tool_class=_guard_dec.tool_class_of(tool.name),
                 ):
-                    gate_refusal = config.tool_gate() if config.tool_gate is not None else None
-                    if gate_refusal is not None:
-                        result = ToolResult(
-                            tool_call_id=call.id,
-                            tool_name=tool.name,
-                            content=[TextContent(text=gate_refusal)],
-                            is_error=True,
-                        )
-                    else:
-                        result = await tool.execute(
-                            call.id, item.args, signal, on_update, execution_context
-                        )
+                    result = await tool.execute(
+                        call.id, item.args, signal, on_update, execution_context
+                    )
             finally:
                 native_source["executing"] = False
                 CURRENT_INPUT_EPOCH.reset(epoch_token)

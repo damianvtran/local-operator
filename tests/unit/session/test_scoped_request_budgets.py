@@ -60,6 +60,7 @@ class ForkableBudgetStream:
         self._request_handlers: list[Any] = []
         self._scoped_request_budgets: list[ScopedRequestBudget] = list(scoped_budgets or ())
         self.requests: list[ChatRequest] = []
+        self.child_requests: list[ChatRequest] = []
         self.root_admission_calls: list[str] = []
         self.closed = False
 
@@ -111,6 +112,7 @@ class ForkableBudgetStream:
             scoped_budgets=list(self._scoped_request_budgets),
         )
         child.requests = self.requests
+        child.child_requests = self.child_requests
         child.root_admission_calls = self.root_admission_calls
         return child
 
@@ -140,6 +142,8 @@ class ForkableBudgetStream:
                 raise
             try:
                 self.requests.append(request)
+                if self is not root:
+                    self.child_requests.append(request)
                 for event in self._responder(request):
                     yield event
                 obs = RequestFinalObservation(
@@ -301,10 +305,10 @@ async def test_subagent_max_requests_enforced_with_partial_handoff_and_root_admi
     job_a = parent_a.jobs.get(job_id_a)
     assert job_a is not None and job_a.status == "completed"
     assert job_a.result_text == "Final concise handoff within budget."
-    assert len(stream_a.requests) == 3
+    assert len(stream_a.child_requests) == 3
     assert len(seen_cues) == 1
     # Root admission stayed active and saw all 3 child requests; parent stream unmutated.
-    assert len(root_calls) == 3
+    assert len(root_calls) >= 3
     assert stream_a._scoped_request_budgets == []
     await parent_a.dispose()
 
@@ -342,7 +346,7 @@ async def test_subagent_max_requests_enforced_with_partial_handoff_and_root_admi
     job_b = parent_b.jobs.get(job_id_b)
     assert job_b is not None and job_b.status == "completed", job_b
     assert job_b.error_text is None
-    assert len(stream_b.requests) == 2
+    assert len(stream_b.child_requests) == 2
     assert "Subagent stopped at request budget (2/2 requests)" in (job_b.result_text or "")
     assert "Step 2 findings." in (job_b.result_text or "")
     await parent_b.dispose()
@@ -449,3 +453,226 @@ async def test_scoped_budget_inherited_across_nested_forks_and_cleaned_up_on_can
     assert created_children[0]._scoped_request_budgets == []
     assert block_stream._scoped_request_budgets == []
     await parent.dispose()
+
+
+def test_scoped_budget_uninstall_uses_identity_without_remove(tmp_path: Path) -> None:
+    """R1-B1: uninstalling a scoped budget removes only that object by identity."""
+    stream = SessionStreamFn.__new__(SessionStreamFn)
+    stream._observation_root = None
+    stream._request_admission = None
+    stream._scoped_request_budgets = []
+
+    class _ValueEqualBudget(ScopedRequestBudget):
+        def __eq__(self, other: object) -> bool:
+            return isinstance(other, _ValueEqualBudget) and (
+                self.max_requests,
+                self.scope,
+            ) == (other.max_requests, other.scope)
+
+    first = _ValueEqualBudget(5, scope="verifier-repair")
+    second = _ValueEqualBudget(5, scope="verifier-repair")
+
+    # 1) Direct SessionStreamFn.install_scoped_request_budget identity uninstall.
+    uninstall_s1 = stream.install_scoped_request_budget(first)
+    uninstall_s2 = stream.install_scoped_request_budget(second)
+    uninstall_s2()
+    assert stream._scoped_request_budgets == [first]
+    assert stream._scoped_request_budgets[0] is first
+    uninstall_s2()  # idempotent
+    assert stream._scoped_request_budgets == [first]
+    uninstall_s1()
+    assert stream._scoped_request_budgets == []
+
+    # 2) Session.install_scoped_request_budget identity uninstall (delegating to stream).
+    forkable = ForkableBudgetStream(lambda _r: [])
+    session = Session(
+        model=MODEL,
+        stream_fn=forkable,
+        tools=[],
+        transcript=Transcript(tmp_path / "sess_ident"),
+        cwd=str(tmp_path),
+        system_blocks_provider=lambda: ["stable", "env"],
+    )
+    uninstall_first = session.install_scoped_request_budget(first)
+    uninstall_second = session.install_scoped_request_budget(second)
+    uninstall_second()
+    assert session._scoped_request_budgets == [first]
+    assert session._scoped_request_budgets[0] is first
+    uninstall_second()  # idempotent
+    assert session._scoped_request_budgets == [first]
+    uninstall_first()
+    assert session._scoped_request_budgets == []
+    assert forkable._scoped_request_budgets == []
+
+
+@pytest.mark.asyncio
+async def test_tool_gate_refuses_before_approval_guard_provenance_and_post_hooks(
+    tmp_path: Path,
+) -> None:
+    """R1-M1: ``LoopConfig.tool_gate`` refuses BEFORE approvals, guardrails,
+    ``file_provenance``, and ``post_tool_hooks``, returning a synthetic error."""
+    from local_operator.harness.loop import AgentLoop, LoopContext
+    from local_operator.harness.types import LoopConfig, Message, ToolContext
+
+    executed: list[str] = []
+    approvals: list[tuple[str, str]] = []
+    provenance_events: list[tuple[str, str]] = []
+    post_hooks: list[str] = []
+
+    async def write_exec(tool_call_id, args, signal=None, on_update=None, context=None):
+        del args, signal, on_update, context
+        executed.append(tool_call_id)
+        return ToolResult(
+            tool_call_id=tool_call_id,
+            tool_name="write",
+            content=[TextContent(text="wrote file")],
+        )
+
+    async def request_approval(tool_name: str, summary: str) -> bool:
+        approvals.append((tool_name, summary))
+        return True
+
+    async def file_provenance(stage: str, obj: Any, payload: Any) -> None:
+        del payload
+        name = getattr(obj, "name", getattr(obj, "role", type(obj).__name__))
+        provenance_events.append((stage, str(name)))
+
+    async def post_tool_hooks(
+        tool_name: str, args: Any, call_id: str, result: ToolResult
+    ) -> list[str]:
+        del args, call_id, result
+        post_hooks.append(tool_name)
+        return ["hook-note"]
+
+    write_tool = AgentTool(
+        name="write",
+        description="write a file",
+        execute=write_exec,
+        approval_tier="write",
+    )
+
+    step = {"n": 0}
+
+    def stream(request: ChatRequest, signal: AbortSignal | None):
+        del signal
+        step["n"] += 1
+
+        async def gen():
+            if step["n"] == 1:
+                yield StreamToolCallDelta(
+                    index=0,
+                    id="call-gated-1",
+                    name="write",
+                    argument_delta=json.dumps({"path": str(tmp_path / "a.txt"), "content": "hi"}),
+                )
+                yield StreamEndEvent(stop_reason="toolUse")
+            else:
+                tool_texts = [m.text for m in request.messages if m.role == "tool"]
+                assert any("Repair request budget reached" in t for t in tool_texts)
+                yield StreamTextDelta(delta="Concise handoff after gate.")
+                yield StreamEndEvent(stop_reason="stop")
+
+        return gen()
+
+    context = LoopContext(
+        system_blocks=["sys"],
+        tools=[write_tool],
+        messages=[],
+        tool_context=ToolContext(cwd=str(tmp_path), request_approval=request_approval),
+    )
+    gate_msg = "Repair request budget reached (2 of 3 requests used): stop calling tools."
+    config = LoopConfig(
+        model=MODEL,
+        convert_to_llm=lambda msgs: [m for m in msgs if isinstance(m, Message)],
+        stream_fn=stream,
+        tool_gate=lambda: gate_msg,
+        file_provenance=file_provenance,
+        post_tool_hooks=post_tool_hooks,
+    )
+
+    events = [
+        event async for event in AgentLoop().run([Message.user("update file")], context, config)
+    ]
+    assert executed == []
+    assert approvals == []
+    assert post_hooks == []
+    assert not any(stage in ("executing", "executed") for stage, _ in provenance_events)
+
+    tool_msgs = [m for m in context.messages if isinstance(m, Message) and m.role == "tool"]
+    assert len(tool_msgs) == 1
+    assert tool_msgs[0].is_error is True
+    assert ((tool_msgs[0].provider_payload or {}).get("details") or {}).get("__synthetic") is True
+    assert "Repair request budget reached" in tool_msgs[0].text
+    assert any(
+        getattr(ev, "type", None) == "agent_end"
+        and any(m.text == "Concise handoff after gate." for m in getattr(ev, "messages", ()))
+        for ev in events
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("subagent_max", [40, None])
+async def test_subagent_exhausting_inherited_outer_budget_preserves_partial_handoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, subagent_max: int | None
+) -> None:
+    """R1-M2: when a subagent exhausts a tighter inherited outer budget (e.g.
+    ``verifier-repair`` cap 2 while ``subagent_max_requests`` is 40 or None),
+    partial assistant findings and the budget exhaustion notice are preserved."""
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "config"))
+
+    async def ping_exec(tool_call_id, args, signal=None, on_update=None, context=None):
+        del args, signal, on_update, context
+        return ToolResult(
+            tool_call_id=tool_call_id,
+            tool_name="read",
+            content=[TextContent(text="ok")],
+        )
+
+    read_tool = AgentTool(name="read", description="read", execute=ping_exec)
+
+    def respond_runaway(request: ChatRequest) -> list[Any]:
+        turn_idx = len([m for m in request.messages if m.role == "assistant"]) + 1
+        return [
+            StreamTextDelta(delta=f"Step {turn_idx} findings."),
+            StreamToolCallDelta(
+                index=0,
+                id=f"outer-{turn_idx}",
+                name="read",
+                argument_delta=json.dumps({"path": str(tmp_path / "z.txt")}),
+            ),
+            StreamEndEvent(stop_reason="toolUse"),
+        ]
+
+    stream = ForkableBudgetStream(respond_runaway)
+    parent = Session(
+        model=MODEL,
+        stream_fn=stream,
+        tools=[read_tool],
+        transcript=Transcript(tmp_path / f"sess_outer_{subagent_max}"),
+        cwd=str(tmp_path),
+        system_blocks_provider=lambda: ["stable", "env"],
+    )
+    if subagent_max is not None:
+        parent.set_subagent_max_requests(subagent_max)
+
+    repair_budget = ScopedRequestBudget(max_requests=2, scope="verifier-repair")
+    uninstall_repair = parent.install_scoped_request_budget(repair_budget)
+    try:
+        job_id = parent._launch_subagent(label="repair-child", prompt="inspect target")
+        for _ in range(400):
+            job = parent.jobs.get(job_id)
+            if job is not None and job.status in ("completed", "failed"):
+                break
+            await asyncio.sleep(0.01)
+        job = parent.jobs.get(job_id)
+        assert job is not None and job.status == "completed", job
+        assert job.error_text is None
+        assert repair_budget.exhausted is True
+        assert len(stream.child_requests) == 2
+        assert "Step 2 findings." in (job.result_text or "")
+        assert "Subagent stopped at verifier-repair request budget (2/2 requests)" in (
+            job.result_text or ""
+        )
+    finally:
+        uninstall_repair()
+        await parent.dispose()

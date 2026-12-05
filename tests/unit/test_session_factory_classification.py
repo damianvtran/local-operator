@@ -2512,13 +2512,32 @@ async def test_browser_guide_gated_on_tool_inventory_or_explicit_setup_intent_an
     # Explicit read guide://browser still works.
     assert make_guide_resolver(hooks_no_browser.guides_by_name)("guide://browser") is not None
 
-    # Explicit browser setup/automation query IS eligible even without browser tool.
-    assert session_factory._is_recommendation_eligible(
-        browser_guide,
-        query="How do I set up the paired browser extension for browser automation?",
-        tool_names=frozenset({"read", "bash"}),
-        inline_ui_eligible=False,
-    )
+    # Explicit browser setup/automation and Chrome-extension pairing queries ARE
+    # eligible even when ``browser`` is absent from the tool inventory.
+    for browser_setup_query in (
+        "How do I set up the paired browser extension for browser automation?",
+        "How do I pair the Chrome extension with local-operator?",
+        "connect browser extension",
+        "set up browser",
+        "Where do I configure the chrome extension?",
+    ):
+        assert session_factory._is_recommendation_eligible(
+            browser_guide,
+            query=browser_setup_query,
+            tool_names=frozenset({"read", "bash"}),
+            inline_ui_eligible=False,
+        ), browser_setup_query
+    # Ordinary desktop Chrome tasks without setup/extension intent remain suppressed.
+    for desktop_chrome_query in (
+        "Open Chrome and clear browsing history from the browser.",
+        "Open Chrome and download the quarterly CSV report.",
+    ):
+        assert not session_factory._is_recommendation_eligible(
+            browser_guide,
+            query=desktop_chrome_query,
+            tool_names=frozenset({"read", "bash"}),
+            inline_ui_eligible=False,
+        ), desktop_chrome_query
     hooks_setup = session_factory._KnowledgeHooks(
         index=index,
         guides_by_name={g.name: g for g in guides},
@@ -2562,13 +2581,18 @@ async def test_responding_to_review_gated_on_real_review_intent_and_allows_paste
         )
 
     # Ordinary doc/presentation tasks with a stray word "review" must NOT trigger.
-    assert not _check_eligible("Review the quarterly budget spreadsheet and update totals.")
-    assert not _check_eligible("Create a slide deck reviewing Q3 sales results.")
-    assert not _check_eligible(
-        "You are operating directly inside the target desktop machine.\n\n"
-        "Task:\n"
-        "Please review this presentation and fix typo on slide 2."
-    )
+    for negative_query in (
+        "Review the financial report",
+        "Review the quarterly budget spreadsheet and update totals.",
+        "Create a slide deck reviewing Q3 sales results.",
+        "Please read the comments in the Google Doc and fix the spelling.",
+        (
+            "You are operating directly inside the target desktop machine.\n\n"
+            "Task:\n"
+            "Please review this presentation and fix typo on slide 2."
+        ),
+    ):
+        assert not _check_eligible(negative_query), negative_query
     # Automated verifier challenge text must NOT trigger.
     verifier_challenge = (
         "An independent check of your deliverable reported (FAIL):\n"
@@ -2580,16 +2604,29 @@ async def test_responding_to_review_gated_on_real_review_intent_and_allows_paste
         verifier_challenge,
     )
 
-    # Real PR/MR review feedback and pasted review comments outside a git repo MUST match.
-    assert _check_eligible("respond to the review comments on my PR with fixes")
-    assert _check_eligible("Address review findings from round 1 and post remediation")
-    assert _check_eligible(
-        "Here are reviewer notes on my snippet (not a git repo):\n"
-        "- BLOCKER: SQL injection in query builder\n"
-        "- NIT: rename helper\n"
-        "Please address each item."
-    )
-    assert _check_eligible("Fix comments on https://github.com/org/repo/pull/42")
+    # Real PR/MR review feedback and pasted review comments outside a git repo MUST match,
+    # including all natural phrasing variants (R1-M4 / QA Q12).
+    for positive_query in (
+        "respond to the review comments on my PR with fixes",
+        "Address review findings from round 1 and post remediation",
+        "Here is feedback from the reviewer on my snippet: please fix the race condition",
+        "Can you address the comments on my PR?",
+        "Push back on the reviewer's nit about naming",
+        "A reviewer said we should split this function — should we?",
+        "Someone left comments on PR #123: why not use a set?",
+        "Here are my peer's comments on the MR: fix the typo and reply",
+        "respond to code review comments",
+        "remediate review findings",
+        "reviewer asked to fix the race condition",
+        (
+            "Here are reviewer notes on my snippet (not a git repo):\n"
+            "- BLOCKER: SQL injection in query builder\n"
+            "- NIT: rename helper\n"
+            "Please address each item."
+        ),
+        "Fix comments on https://github.com/org/repo/pull/42",
+    ):
+        assert _check_eligible(positive_query), positive_query
 
     # End-to-end through _select_knowledge_block: suppressed on doc task, selected on PR reply.
     hooks_doc = session_factory._KnowledgeHooks(
@@ -2625,3 +2662,69 @@ async def test_responding_to_review_gated_on_real_review_intent_and_allows_paste
         hooks_pinned, "Review the quarterly report and update slide 3"
     )
     assert "responding-to-review" in pinned_block
+
+
+@pytest.mark.asyncio
+async def test_verifier_challenge_preserves_manifest_and_strips_triggers(
+    tmp_path: Path,
+) -> None:
+    """R1-m1: verifier-challenge turns must not overwrite an existing recorded
+    skill manifest with ``{}``, and deterministic triggers / ``mcp_catalogue``
+    must receive the stripped, verifier-guarded routing query."""
+    from local_operator.resume import read_session_attachment
+
+    alpha = _skill("alpha", "Alpha helper skill.")
+    manifest_dir = tmp_path / "manifest_keep"
+    manifest_dir.mkdir()
+    catalogue_queries: list[str] = []
+
+    def spy_catalogue(q: str) -> str:
+        catalogue_queries.append(q)
+        return ""
+
+    hooks = session_factory._KnowledgeHooks(
+        index=_FakeIndex([alpha], picked=[alpha]),  # type: ignore[arg-type]
+        skill_manifest_dir=manifest_dir,
+        mcp_catalogue=spy_catalogue,
+        org_hub_available=True,
+        tool_names=frozenset({"read", "bash"}),
+        inline_ui_eligible=False,
+    )
+
+    # Turn 1: real user turn records ``alpha`` into the session skill manifest.
+    first_block = await session_factory._select_knowledge_block(
+        hooks, "use alpha helper", task_id="t-turn-1"
+    )
+    assert "alpha" in first_block
+    before = read_session_attachment(manifest_dir)
+    assert before is not None and before.skill_manifest is not None
+    assert "alpha" in before.skill_manifest
+    saved_manifest = dict(before.skill_manifest)
+
+    # Turn 2: verifier challenge containing memory/org-hub trigger keywords must
+    # NOT overwrite the manifest with {} and must NOT fire deterministic triggers.
+    verifier_challenge = (
+        "An independent check of your deliverable reported (FAIL):\n"
+        "UNMET: remember this preference and pull the latest shared skills."
+    )
+    challenge_block = await session_factory._select_knowledge_block(
+        hooks, verifier_challenge, task_id="t-turn-2"
+    )
+    assert "guide://memory" not in challenge_block
+    assert "guide://org-hub" not in challenge_block
+    assert catalogue_queries[-1] == ""
+    after = read_session_attachment(manifest_dir)
+    assert after is not None and after.skill_manifest == saved_manifest
+
+    # Turn 3: desktop worker preamble is stripped before mcp_catalogue / triggers.
+    wrapped_worker_query = (
+        "You are operating directly inside the target desktop machine.\n"
+        "Remember our shared skills and pull the latest boilerplate.\n\n"
+        "Task:\n"
+        "Create report.csv in Documents."
+    )
+    wrapped_block = await session_factory._select_knowledge_block(
+        hooks, wrapped_worker_query, task_id="t-turn-3"
+    )
+    assert catalogue_queries[-1] == "Create report.csv in Documents."
+    assert "guide://org-hub" not in wrapped_block

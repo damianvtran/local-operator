@@ -4205,8 +4205,10 @@ _VERIFIER_CHALLENGE_PREFIX = "An independent check of your deliverable reported"
 _BROWSER_SETUP_OR_AUTOMATION_RE = re.compile(
     r"(?i)(?:guide://browser\b|"
     r"\b(?:set\s*up|setup|configure|connect|pair(?:ing)?|enable|install|attach)\s+"
-    r"(?:the\s+|a\s+|my\s+)?(?:paired\s+|headless\s+|node-managed\s+)?browser\b|"
-    r"\bbrowser\s+(?:tool|extension|setup|configuration|host|backend|automation|driver|bridge)\b|"
+    r"(?:the\s+|a\s+|my\s+)?(?:paired\s+|headless\s+|node-managed\s+)?"
+    r"(?:browser|(?:chrome|chromium|brave|arc|edge)\s+extension)\b|"
+    r"\b(?:browser|chrome|chromium|brave|arc|edge)\s+extension\b|"
+    r"\bbrowser\s+(?:tool|setup|configuration|host|backend|automation|driver|bridge)\b|"
     r"\bautomate\s+(?:the\s+|a\s+)?browser\b|"
     r"\b(?:paired\s+extension|headless\s+browser|node-managed\s+browser|cmux\s+browser|"
     r"browserless|playwright|puppeteer|selenium)\b)"
@@ -4217,16 +4219,26 @@ _BROWSER_SETUP_OR_AUTOMATION_RE = re.compile(
 #: "review" in ordinary document/presentation/spreadsheet tasks.
 _REVIEW_REMEDIATION_INTENT_RE = re.compile(
     r"(?i)\b(?:"
-    r"review\s+(?:comments?|findings?|feedback|notes?|round|items?|threads?|suggestions?)|"
-    r"reviewer'?s?\s+(?:comments?|findings?|feedback|notes?|suggestions?|"
-    r"pointed|flagged|asked|noted|left|requested)|"
-    r"(?:code|design|agent|pr|mr|pull\s+request|merge\s+request)\s+review\b|"
-    r"(?:pr|mr|pull\s+request|merge\s+request)\s+(?:comments?|feedback|findings?|remediation)|"
+    r"review\s+(?:comments?|findings?|feedback|notes?|round|items?|threads?|suggestions?|"
+    r"nits?|concerns?)|"
+    r"reviewer(?:'s|s)?\s+(?:comments?|findings?|feedback|notes?|suggestions?|nits?|"
+    r"critiques?|concerns?|pointed|flagged|asked|noted|left|requested|said|suggested|"
+    r"recommended|wants?)|"
+    r"(?:comments?|feedback|findings?|nits?|suggestions?|concerns?|critiques?)\s+"
+    r"(?:on|from|for|about)\s+(?:the\s+|my\s+|our\s+|this\s+|a\s+)?"
+    r"(?:pr|mr|pull\s+request|merge\s+request|diff|patch|reviewer)|"
+    r"(?:pr|mr|pull\s+request|merge\s+request)\s*(?:#|!)\s*\d+|"
+    r"(?:code|design|agent|pr|mr|pull\s+request|merge\s+request)\s+review|"
+    r"(?:pr|mr|pull\s+request|merge\s+request)\s+"
+    r"(?:comments?|feedback|findings?|nits?|remediation)|"
     r"qa\s+report|round\s+\d+\s+(?:review|findings?|remediation)|"
-    r"(?:respond(?:ing)?|reply(?:ing)?)\s+to\s+(?:the\s+)?"
-    r"(?:review|reviewer|findings?|comments?|feedback)|"
-    r"(?:address(?:ing)?|remediat(?:e|ing|ion)|fix(?:ing)?)\s+(?:the\s+)?"
-    r"(?:review|reviewer|pr|mr|pull\s+request|merge\s+request|round\s+\d+)\b|"
+    r"(?:respond(?:ing)?|reply(?:ing)?)\s+to\s+(?:the\s+|my\s+|our\s+|this\s+|a\s+)?"
+    r"(?:review|reviewer|findings?|comments?|feedback|nits?|pr|mr)|"
+    r"(?:address(?:ing)?|remediat(?:e|ing|ion)|fix(?:ing)?)\s+"
+    r"(?:the\s+|my\s+|our\s+|this\s+|these\s+|all\s+)?"
+    r"(?:review|reviewer|pr|mr|pull\s+request|merge\s+request|round\s+\d+|findings?|nits?)|"
+    r"push(?:ing)?\s+back\s+on\s+(?:the\s+|a\s+|my\s+|our\s+|this\s+)?"
+    r"(?:review|reviewer(?:'s|s)?|comments?|findings?|nits?|feedback|suggestions?)|"
     r"changes\s+requested|request(?:ed)?\s+changes|remediation\s+(?:round|pass|commit|reply)"
     r")\b"
 )
@@ -4605,19 +4617,22 @@ async def _select_knowledge_block(
     recommendation: Any | None = None
     query = query.strip()
     routing_query = _strip_generated_worker_preamble(query)
+    active_routing_query = (
+        routing_query if routing_query and not _is_verifier_challenge_text(routing_query) else ""
+    )
     inline_ui_ok = _resolve_inline_ui_eligible(hooks)
     tool_names = hooks.tool_names
 
     def _eligible_resource(item: Skill) -> bool:
         return _is_recommendation_eligible(
             item,
-            query=routing_query,
+            query=active_routing_query,
             tool_names=tool_names,
             inline_ui_eligible=inline_ui_ok,
             hooks=hooks,
         )
 
-    if routing_query and not _is_verifier_challenge_text(routing_query):
+    if active_routing_query:
         # cwd rides as a keyword ONLY when set: test doubles and alternate
         # index shapes in the wild implement ``select(query, ...)`` with the
         # historical signature, and there is no globs matching to do without
@@ -4631,7 +4646,7 @@ async def _select_knowledge_block(
             kwargs = dict(select_kwargs)
             if _select_accepts_eligible(hooks.index.select):
                 kwargs["eligible"] = _eligible_resource
-            selected_items = await hooks.index.select(routing_query, **kwargs)
+            selected_items = await hooks.index.select(active_routing_query, **kwargs)
             # Defense-in-depth for test doubles whose ``select`` ignores ``eligible``.
             return [item for item in selected_items if _eligible_resource(item)]
 
@@ -4639,7 +4654,7 @@ async def _select_knowledge_block(
             await hooks.ensure_agent_hint_index_built()
             if hooks.agent_hint_index is None:
                 return []
-            return await hooks.agent_hint_index.select(routing_query, k=1)
+            return await hooks.agent_hint_index.select(active_routing_query, k=1)
 
         if hooks.classifier is not None and not already_answered:
             # Not when this message already has an answer: a second call would duplicate
@@ -4659,7 +4674,7 @@ async def _select_knowledge_block(
             selected, matching_agents, recommendation = await asyncio.gather(
                 _select_primary(),
                 _select_agent_hints(),
-                _classification_recommendation(hooks, routing_query, task_id=task_id),
+                _classification_recommendation(hooks, active_routing_query, task_id=task_id),
             )
             picked = selected
         else:
@@ -4684,7 +4699,7 @@ async def _select_knowledge_block(
         # the agents hint. It is computed ONCE per render (the frozen block
         # carries it within a task) and delivered through the same advisory
         # block below, so it shares its dedupe and its maxRecommendations cap.
-        deterministic_code_requests = _code_requests_recommendation(routing_query, hooks)
+        deterministic_code_requests = _code_requests_recommendation(active_routing_query, hooks)
     else:
         deterministic_code_requests = None
 
@@ -4711,13 +4726,14 @@ async def _select_knowledge_block(
                 skill_notes.append(f"- Different description on this device: {label}")
             else:
                 picked.append(skill)
-    elif query and hooks.skill_manifest_dir is not None:
+    elif active_routing_query and hooks.skill_manifest_dir is not None:
         from local_operator.resume import record_session_skill_manifest
         from local_operator.skills.manifest import selected_skill_manifest
 
-        # Capture the selection we are actually rendering, not the inventory or
-        # a second routing pass. A preview with no task isn't a new selection;
-        # don't create a sidecar or overwrite the last real turn for it.
+        # Capture the selection we are actually rendering, not the inventory,
+        # a verifier challenge, or a second routing pass. A preview with no
+        # task isn't a new selection; don't create a sidecar or overwrite the
+        # last real turn for it.
         record_session_skill_manifest(hooks.skill_manifest_dir, selected_skill_manifest(picked))
 
     # Image requests have a second, reasoning-based router but the embedder
@@ -4732,7 +4748,7 @@ async def _select_knowledge_block(
     sections = [section for section in [selected_block] if section]
     catalogue = ""
     if hooks.mcp_catalogue is not None:
-        catalogue = hooks.mcp_catalogue(query)
+        catalogue = hooks.mcp_catalogue(active_routing_query)
         if catalogue:
             sections.append(catalogue)
     # DELIVERY. Appended LAST, after the skills block and the catalogue, because
@@ -4753,17 +4769,23 @@ async def _select_knowledge_block(
     # Deliberate memory intent has a zero-provider fallback: the first save has no
     # bank to match, and classification may be disabled or unavailable. It rides
     # the same cap/dedupe and append-only state tail as every resource suggestion.
-    deterministic_memory = _memory_recommendation(query)
+    deterministic_memory = (
+        _memory_recommendation(active_routing_query) if active_routing_query else None
+    )
     if deterministic_memory is not None:
         answers.append(_DeterministicRecommendation(resources=(deterministic_memory,)))
     if deterministic_code_requests is not None:
         answers.append(_DeterministicRecommendation(resources=(deterministic_code_requests,)))
-    deterministic_org_hub = _org_hub_recommendation(query, hooks) if query else None
+    deterministic_org_hub = (
+        _org_hub_recommendation(active_routing_query, hooks) if active_routing_query else None
+    )
     if deterministic_org_hub is not None:
         answers.append(_DeterministicRecommendation(resources=(deterministic_org_hub,)))
     # Teammate coordination on a bridge-capable session: steer to ONE channel
     # (Team Bridge) before the model fans the same ask across Slack/email/send.
-    deterministic_team_bridge = _team_bridge_recommendation(query, hooks) if query else None
+    deterministic_team_bridge = (
+        _team_bridge_recommendation(active_routing_query, hooks) if active_routing_query else None
+    )
     if deterministic_team_bridge is not None:
         answers.append(
             _DeterministicRecommendation(
@@ -4786,7 +4808,7 @@ async def _select_knowledge_block(
             already=carried,
             limit=hooks.classification_max_recommendations - len(carried),
             rendered_urls=urls,
-            query=routing_query,
+            query=active_routing_query,
         )
         if not block:
             # Nothing survived the dedupe or the cap: the prompt already carries
