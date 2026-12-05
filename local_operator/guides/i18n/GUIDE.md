@@ -25,9 +25,10 @@ description: Contribute localized product copy, add message keys or locales, che
    UI settings: explicit config → `LOP_LANG` → OS → `en`, then shipped eligibility.
    Missing namespace/key uses English **source and formatting/plural rules**.
    Recognized `SUPPORTED` is not audited `SHIPPED`; a held locale is no exemption.
-5. Delegate translation only to an LLM translator and complete independent
-   `i18n-auditor`; record actual agent/model identities (including fallback),
-   source hash, native glossary/style choices and per-carried-namespace results.
+5. Delegate translation only to the LLM `i18n-translator` (not a machine
+   translation service/API), then to an independent `i18n-auditor`. Record actual
+   agent/model identities (including fallback), source hash, native glossary/style
+   choices and per-carried-namespace results.
    Require placeholder/CLDR/RTL/pseudo and rendered evidence; high-visibility
    copy needs a second independent audit. Routine PR deltas (≤ ~30 new/changed
    keys) batch that work: one translator pass across all changed locales, then
@@ -58,23 +59,15 @@ description: Contribute localized product copy, add message keys or locales, che
    and subagent spawn; context may override the reply language. Setting changes
    affect the next prefix/session, never mutate a cached prefix mid-turn.
 
-**Dated state (2026-10-29):** at core `8e1b54dad165`, the shipped set is
-`en`, `fr`, `es`, `zh-CN`, `ru`, `vi`, `ur` and `hi`;
-`SECURITY_HELD_LOCALES` is empty. The latest GitHub Release is `v0.91.7`
-(2026-10-29 08:33:47 UTC, cut at `9c83492a15f9`); its `publish.yml` run was
-still queued when this was measured, so PyPI still reports `0.91.6` as the
-latest and `0.91.7` has no files there. A GitHub Release is not a PyPI
-publication: the installed generation `20261029T083642Z-9c83492a15f9`
-(`lop --version` reports `v0.91.7`) is that release's commit, so the installed
-runtime matches the release rather than PyPI. Eligibility is not namespace
-completeness: translation and the required independent LLM audit are
-per-namespace, and native-speaker review is explicitly not a gate for any
-locale (operator decision, 2026-10-29). The current allowance debt is 326
-locale/namespace pairs and 7,881 missing keys: `fr` 27/965; `es` 60/1,386;
-`zh-CN` 4/52; `ru` 60/1,386; `vi` 60/1,386; `ur` 56/1,337; `hi` 59/1,369.
-English-pinned namespaces under caller contract remain unfinished, including
-`wire.errors.sdk_spec` / `wire.errors.sdk_startup` and the English-only
-`wire.errors.agents` / `wire.errors.desktop` lane recorded in
-`docs/design/backend-originated-strings.md`. Use the HOWTO's primary links and
-verify fresh repository, release and installed state; never treat this dated
-snapshot as proof that a namespace is translated, audited or contract-complete.
+**Verify current state, not a snapshot.** Read generated
+`local_operator/i18n/data/shipped.json`, `SECURITY_HELD_LOCALES` in
+`scripts/i18n/generate.py`, and exact missing keys in `i18n/coverage-allowance.json`
+at the source revision in question. Eligibility is not namespace completeness:
+translation and the independent LLM audit are per namespace; native-speaker
+review is not a gate for any locale (operator decision, 2026-10-29). Check
+caller contracts and any remaining English pins against current source and
+`docs/design/backend-originated-strings.md` (including `wire.errors.sdk_spec`,
+`wire.errors.sdk_startup`, `wire.errors.agents` and `wire.errors.desktop`).
+Use the HOWTO's primary links and verify the GitHub Release, PyPI publication and
+installed generation separately. None of those proves namespace coverage, audit,
+or caller-contract completion.
