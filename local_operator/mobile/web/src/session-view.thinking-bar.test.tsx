@@ -342,6 +342,91 @@ describe("the pending clock is handed to the ONE bar that replaced it", () => {
 	});
 });
 
+describe("a steer delivered over an active grouped bar", () => {
+	// The steer is a top-level `user` row with nothing after it, so the newest
+	// turn reads as "no carrier" even though the grouped bar above it is the live
+	// indicator. Connected, the bar is `active` and the pending bar yields. During
+	// an outage or an approval the plan stills the bar (`active: false`), which
+	// used to switch the yield off and mount a SECOND indicator under the steer,
+	// pushing the grouped bar up by the pending bar's height.
+	const steer = row({ id: "steer", kind: "user", text: "Also check Firebase" });
+	const transcript = [prompt, lead, tool("running"), steer];
+	const barOf = (view: ReturnType<typeof mount>) => view.groupedBars()[0].closest("[data-condensed-turn]") as HTMLElement;
+	const oneIndicator = (view: ReturnType<typeof mount>) => {
+		expect(view.pendingBar()).toHaveLength(0);
+		expect(view.groupedBars()).toHaveLength(1);
+		// The grouped bar's own `Thinking`/intent line is the only moving label.
+		expect(view.container.querySelectorAll("[data-condense-header]")).toHaveLength(1);
+	};
+
+	it("keeps ONE indicator through an outage, with the grouped bar in the same box", () => {
+		const view = mount({ transcript, activity: "Search advisories", activity_started_s: 3 });
+		oneIndicator(view);
+		const bar = barOf(view);
+		expect(bar.querySelector(".lo-intent-shimmer")?.getAttribute("data-active")).toBe("true");
+
+		view.next({ transcript, activity: "Search advisories", activity_started_s: 3 }, false);
+		oneIndicator(view);
+		// Same node (no remount) and stilled by the plan, not replaced.
+		expect(barOf(view)).toBe(bar);
+		expect(bar.querySelector(".lo-intent-shimmer")?.getAttribute("data-active")).toBeNull();
+
+		// Recovery is the connected state again, still one indicator.
+		view.next({ transcript, activity: "Search advisories", activity_started_s: 3 }, true);
+		oneIndicator(view);
+		expect(barOf(view)).toBe(bar);
+		expect(bar.querySelector(".lo-intent-shimmer")?.getAttribute("data-active")).toBe("true");
+	});
+
+	it("keeps ONE indicator while an approval is pending over the bar", () => {
+		const view = mount({ transcript, activity: "Search advisories", activity_started_s: 3 });
+		const bar = barOf(view);
+		view.next({ transcript, activity: "Search advisories", activity_started_s: 3, pending: approval(), pending_count: 1 });
+		oneIndicator(view);
+		expect(barOf(view)).toBe(bar);
+		expect(bar.querySelector(".lo-intent-shimmer")?.getAttribute("data-active")).toBeNull();
+		view.next({ transcript, activity: "Search advisories", activity_started_s: 3 });
+		oneIndicator(view);
+		expect(bar.querySelector(".lo-intent-shimmer")?.getAttribute("data-active")).toBe("true");
+	});
+
+	it("reads the same for a steer the live fold echoes as kind `steer`", () => {
+		// The echo keeps `kind: "steer"` (not a turn opener to the probe), a cold
+		// open of the same turn replays it as `user`: both must leave one indicator.
+		const echoed = [prompt, lead, tool("running"), row({ id: "steer", kind: "steer", text: "Also check Firebase" })];
+		const view = mount({ transcript: echoed, activity: "Search advisories", activity_started_s: 3 });
+		oneIndicator(view);
+		view.next({ transcript: echoed, activity: "Search advisories", activity_started_s: 3 }, false);
+		oneIndicator(view);
+		view.next({ transcript: echoed, activity: "Search advisories", activity_started_s: 3, pending: approval(), pending_count: 1 });
+		oneIndicator(view);
+	});
+
+	it("still shows the pending bar under a steer once the bar above has settled (connected)", () => {
+		// No tool is running and no phase is open: nothing is moving, so the steer
+		// needs its own first-token indicator. Not stilled, not blocked.
+		const view = mount({ transcript: [prompt, lead, tool("done"), steer], activity: "thinking", activity_started_s: 1 });
+		expect(view.groupedBars()).toHaveLength(1);
+		expect(view.pendingBar()).toHaveLength(1);
+	});
+
+	it("keeps that pending bar mounted and stilled through an outage (a settled bar is not a live one)", () => {
+		// `turnActive` is true of this settled bar too, so it cannot be what makes
+		// the pending bar yield: nothing in the column would be marking the turn live.
+		const settled = [prompt, lead, tool("done"), steer];
+		const view = mount({ transcript: settled, activity: "thinking", activity_started_s: 1 });
+		const pending = view.pendingBar()[0];
+		view.next({ transcript: settled, activity: "thinking", activity_started_s: 1 }, false);
+		expect(view.groupedBars()).toHaveLength(1);
+		expect(view.pendingBar()).toHaveLength(1);
+		expect(view.pendingBar()[0]).toBe(pending);
+		expect(pending.getAttribute("data-pending-turn-stilled")).toBe("true");
+		view.next({ transcript: settled, activity: "thinking", activity_started_s: 1 }, true);
+		expect(view.pendingBar()[0]).toBe(pending);
+		expect(pending.getAttribute("data-pending-turn-stilled")).toBeNull();
+	});
+});
+
 describe("the bar stays out of the surfaces that already have a working line", () => {
 	it("a subagent's read-only conversation (Transcript without the opt-in) never gets it", () => {
 		// `AgentScreen` mounts Transcript without `liveThinkingBar` and keeps its own

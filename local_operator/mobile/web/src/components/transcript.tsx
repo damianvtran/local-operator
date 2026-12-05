@@ -1348,13 +1348,15 @@ export function Transcript({
 	   nothing after it that can carry liveness shows the turn bar's own first
 	   state (`PendingTurnBar`); the moment a tool/text row exists the real bar (or
 	   the text) takes over in the same slot, and exactly one of them is mounted -
-	   never both. It yields to any active grouped bar (e.g. above a delivered
-	   steer row). It does NOT yield to an outage or a pending approval/ask: the
-	   grouped bar stays mounted and stilled there, so this one does too (same
-	   box, shimmer stopped, clock hidden). Unmounting it dropped 52 px out of the
-	   column and brought them back on reconnect, which moved the user's bubble. */
+	   never both. It yields to a live grouped bar (e.g. above a delivered steer
+	   row), pulsing OR stilled: `hasLiveToolGroup` keeps that answer through an
+	   outage or approval, when `hasActiveToolGroup` reads false. It does NOT yield
+	   to an outage or approval when there is no grouped bar: this bar stays
+	   mounted and stilled there, as the grouped bar would (same box, shimmer
+	   stopped, clock hidden). Unmounting it dropped 52 px out of the column and
+	   brought them back on reconnect, which moved the user's bubble. */
 	const newestTurn = liveThinkingBar ? probeNewestTurn(condensed.entries) : null;
-	const showThinkingBar = newestTurn !== null && !newestTurn.hasCarrier && streaming && !condensed.hasActiveToolGroup;
+	const showThinkingBar = newestTurn !== null && !newestTurn.hasCarrier && streaming && !condensed.hasLiveToolGroup;
 	/* The clock must survive the handoff, to the ONE bar that replaces the pending
 	   bar and to no other: see `stepPendingClock` for the latch and when it is
 	   spent. Idempotent writes only: a re-render or a strict double render cannot

@@ -68,6 +68,15 @@ export type CondenseView = {
 	watchedRunId: string | null;
 	/** True when at least one rendered tool-group bar is actively pulsing. */
 	hasActiveToolGroup: boolean;
+	/**
+	 * True when a rendered tool-group bar IS the live indicator of the running
+	 * turn, whether it is pulsing or held still by `activeBlocked` (an outage, a
+	 * pending approval/ask). `hasActiveToolGroup` cannot say this: the plan clears
+	 * `segment.active` while blocked, so it reads false exactly when a stilled bar
+	 * is still the one thing marking the turn as live. The pending Thinking bar
+	 * keys its yield on this, so a second indicator never mounts beside that bar.
+	 */
+	hasLiveToolGroup: boolean;
 };
 
 export type ComposeCondensedOptions = {
@@ -122,6 +131,7 @@ export function composeCondensedEntries(
 	});
 	const output: CondenseEntry[] = [];
 	let hasActiveToolGroup = false;
+	let hasLiveToolGroup = false;
 
 	for (const [runIndex, run] of plan.runs.entries()) {
 		const runRows = rows.slice(run.run.openingIndex, run.run.endIndex + 1);
@@ -182,6 +192,16 @@ export function composeCondensedEntries(
 					bars.set(segmentIndex, bar);
 					output.push(bar);
 					if (segment.active) hasActiveToolGroup = true;
+					/* `active` is the plan's decision AFTER the `activeBlocked` gate, so a
+					   bar stilled by an outage or an approval reads `active: false`. Rebuild
+					   the same decision from facts the gate cannot touch: the turn is in
+					   flight (`turnActive`) and a tool in this span is (`activeTool`) -
+					   which is what `activeHere` tests, minus the gate. `turnActive` alone
+					   is not enough: it is also true of a settled bar in a running turn,
+					   and that bar leaves a steer under it with nothing moving. */
+					if (segment.active || (segment.turnActive && segment.facts.activeTool !== null)) {
+						hasLiveToolGroup = true;
+					}
 				}
 				bar.children.push(rowFor(row, true));
 				continue;
@@ -201,6 +221,7 @@ export function composeCondensedEntries(
 		runs: plan.runs,
 		watchedRunId,
 		hasActiveToolGroup,
+		hasLiveToolGroup,
 	};
 }
 
