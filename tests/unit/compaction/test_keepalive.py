@@ -242,3 +242,90 @@ def test_count_purpose_calls_answers_none_when_unreadable(tmp_path) -> None:
         assert store.count_purpose_calls("s1", "cache_keepalive", 0) is None
     finally:
         store.close()
+
+
+def _in_turn(**overrides: Any) -> keepalive.KeepaliveDecision:
+    args: dict[str, Any] = {
+        "model_id": "gemini-4-neon",
+        "context_tokens": 100_000,
+        "cached_tokens": 90_000,
+        "saver_active": False,
+        "env_disabled": False,
+        "mode": keepalive.DEFAULT_KEEPALIVE_MODE,
+    }
+    args.update(overrides)
+    return keepalive.in_turn_keepalive_decision(**args)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "reason"),
+    [
+        ({}, "ok"),
+        ({"model_id": "google/gemini-4-neon"}, "ok"),
+        ({"model_id": "google/gemini-4-hydrogen:nitro"}, "ok"),
+        ({"model_id": "publishers/google/models/gemini-4@001"}, "ok"),
+        ({"model_id": "gemini-5-pro"}, "ok"),
+        ({"mode": "always_on"}, "ok"),
+        # Warm threshold boundary: 64k inclusive.
+        ({"context_tokens": 64_000, "cached_tokens": 1}, "ok"),
+        ({"context_tokens": 63_999, "cached_tokens": 60_000}, "below_min_context"),
+        # Cold threshold boundary: 128k inclusive when cached_tokens <= 0.
+        ({"context_tokens": 128_000, "cached_tokens": 0}, "ok"),
+        ({"context_tokens": 127_999, "cached_tokens": 0}, "not_warm"),
+        # Unsupported models (non-Gemini, Gemini <4, Gemma, empty).
+        ({"model_id": "claude-opus-4-6"}, "unsupported_model"),
+        ({"model_id": "gpt-5.4"}, "unsupported_model"),
+        ({"model_id": "gemini-3.8-flash"}, "unsupported_model"),
+        ({"model_id": "gemini-2.5-pro"}, "unsupported_model"),
+        ({"model_id": "google/gemma-4-27b-it"}, "unsupported_model"),
+        ({"model_id": ""}, "unsupported_model"),
+        # Rejection precedence: env_disabled > mode_off > saver_active > unsupported_model.
+        ({"env_disabled": True, "mode": "off", "saver_active": True}, "env_disabled"),
+        ({"mode": "off", "saver_active": True, "model_id": "claude-opus-4-6"}, "mode_off"),
+        ({"saver_active": True, "model_id": "claude-opus-4-6"}, "saver_active"),
+    ],
+)
+def test_in_turn_keepalive_decision_table(overrides: dict[str, Any], reason: str) -> None:
+    decision = _in_turn(**overrides)
+    assert decision.reason == reason
+    assert decision.ok is (reason == "ok")
+
+
+def test_keepalive_module_preserves_import_isolation() -> None:
+    """Importing keepalive and checking non-Gemini models must not pull in model/session."""
+    import json
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    repo = Path(__file__).resolve().parents[3]
+    probe = (
+        "import json, sys;"
+        "from local_operator.compaction import keepalive;"
+        "d = keepalive.in_turn_keepalive_decision("
+        "model_id='claude-opus-4-6', context_tokens=200_000, cached_tokens=180_000, "
+        "saver_active=False);"
+        "assert d == keepalive.KeepaliveDecision(False, 'unsupported_model');"
+        "print(json.dumps(sorted(sys.modules)))"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", probe],
+        capture_output=True,
+        text=True,
+        cwd=repo,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr[-3000:]
+    imported = set(json.loads(completed.stdout.strip().splitlines()[-1]))
+    forbidden = (
+        "local_operator.session",
+        "local_operator.model",
+        "local_operator.providers",
+        "local_operator.config",
+    )
+    leaked = {
+        name
+        for name in imported
+        if any(name == prefix or name.startswith(prefix + ".") for prefix in forbidden)
+    }
+    assert not leaked, sorted(leaked)
