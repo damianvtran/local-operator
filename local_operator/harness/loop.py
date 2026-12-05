@@ -26,8 +26,10 @@ import inspect
 import json
 import logging
 import os
+import posixpath
 import re
 import time
+import unicodedata
 import uuid
 from collections import Counter, deque
 from collections.abc import (
@@ -35,6 +37,7 @@ from collections.abc import (
     Awaitable,
     Callable,
     Iterable,
+    Iterator,
     Mapping,
     Sequence,
 )
@@ -1630,6 +1633,242 @@ def _batches_shared(item: _PlannedCall) -> bool:
         or item.tool.concurrency == "shared"
         or item.resources is not None
     )
+
+
+_WaveKind = Literal["read", "write", "exec", "orchestration", "mcp", "other"]
+
+# Pure read-only builtins whose execution never mutates workspace/external
+# state, so contiguous calls can always fan out in the same wave.
+_READ_ONLY_TOOL_NAMES: frozenset[str] = frozenset(
+    {"read", "glob", "grep", "read_variable", "list_variables", "jobs"}
+)
+_FILE_MUTATION_TOOL_NAMES: frozenset[str] = frozenset({"write", "edit"})
+_EXEC_TOOL_NAMES: frozenset[str] = frozenset({"bash", "eval"})
+_ORCHESTRATION_TOOL_NAMES: frozenset[str] = frozenset(
+    {
+        "task",
+        "todo",
+        "wait",
+        "hub",
+        "notify",
+        "ask",
+        "ask_withdraw",
+        "no_reply",
+        "wake",
+        "monitor",
+        "patience",
+        "send",
+    }
+)
+_WRITE_PATH_ARG_KEYS: tuple[str, ...] = ("path", "file_path", "target_path")
+
+
+@dataclass(frozen=True)
+class _ToolWaveClass:
+    """Dependency classification of one runnable call for intra-batch wave barriers."""
+
+    kind: _WaveKind
+    write_keys: frozenset[str] | None = None
+    mcp_server: str | None = None
+
+
+def _is_explicitly_read_only(tool: AgentTool | None) -> bool:
+    """Whether tool metadata explicitly declares read-only semantics.
+
+    Uses strict ``is True`` checks to match the MCP monitor read-only contract
+    (``annotations.readOnlyHint is True``) so truthy strings or absent hints
+    never bypass dependency barriers.
+    """
+    if tool is None:
+        return False
+    if getattr(tool, "read_only", False) is True:
+        return True
+    annotations = getattr(tool, "mcp_annotations", None)
+    if isinstance(annotations, Mapping):
+        if annotations.get("readOnlyHint") is True or annotations.get("read_only") is True:
+            return True
+    return False
+
+
+def _normalize_write_path(raw: str) -> str | None:
+    """Pure, I/O-free path normalization for WAW conflict detection.
+
+    Deliberately avoids ``Path.resolve()`` because wave partitioning runs on
+    the event loop and must remain pure/deterministic with zero filesystem
+    probes. Builtin ``write``/``edit`` calls that ran through ``_plan_call``
+    also carry off-thread canonical/inode keys in ``item.resources``.
+    """
+    text = raw.strip()
+    if not text:
+        return None
+    if "://" in text:
+        scheme, rest = text.split("://", 1)
+        scheme = scheme.strip().lower()
+        rest_clean = rest.strip().lstrip("/")
+        if not scheme or not rest_clean:
+            return None
+        norm_rest = posixpath.normpath(rest_clean)
+        if norm_rest in ("", "."):
+            return None
+        return "uri:" + unicodedata.normalize("NFC", f"{scheme}://{norm_rest}".casefold())
+    expanded = os.path.expanduser(text)
+    norm = os.path.normpath(expanded)
+    return "path:" + unicodedata.normalize("NFC", norm.casefold())
+
+
+def _extract_write_keys(item: _PlannedCall) -> frozenset[str] | None:
+    """Collect normalized conflict keys for a file-mutation call, or None if unkeyed."""
+    keys: set[str] = set()
+    if item.resources:
+        keys.update(item.resources)
+    raw_path: object = None
+    for mapping in (item.args, item.call.arguments):
+        if isinstance(mapping, Mapping):
+            for key in _WRITE_PATH_ARG_KEYS:
+                if key in mapping:
+                    raw_path = mapping[key]
+                    break
+            if raw_path is not None:
+                break
+    if isinstance(raw_path, str):
+        normalized = _normalize_write_path(raw_path)
+        if normalized is not None:
+            keys.add(normalized)
+    return frozenset(keys) if keys else None
+
+
+def _extract_mcp_server(name: str, tool: AgentTool | None) -> str:
+    """Identify the MCP server owning ``mcp__*`` so same-server writes serialize.
+
+    ``tool_bridge.py`` sets ``label="{server_name}/{raw_name}"``, which recovers
+    the exact server name even when it contains underscores (e.g.
+    ``desktop_actions/click``). When no slash label is present (e.g. synthetic
+    tools), fall back to parsing the ``mcp__<server>_<tool>`` prefix.
+    """
+    if tool is not None and isinstance(tool.label, str) and "/" in tool.label:
+        server = tool.label.split("/", 1)[0].strip().lower()
+        if server:
+            return server
+    rest = name[len("mcp__") :].strip().lower()
+    if "__" in rest:
+        server = rest.split("__", 1)[0]
+    elif "_" in rest:
+        server = rest.split("_", 1)[0]
+    else:
+        server = rest
+    return server or name.lower()
+
+
+def _classify_tool_for_wave(item: _PlannedCall) -> _ToolWaveClass:
+    """Classify a runnable tool call for intra-batch read/write/exec wave barriers."""
+    name = item.tool.name if item.tool is not None else item.call.name
+    if name in _READ_ONLY_TOOL_NAMES:
+        return _ToolWaveClass(kind="read")
+    if name in _FILE_MUTATION_TOOL_NAMES:
+        return _ToolWaveClass(kind="write", write_keys=_extract_write_keys(item))
+    if name in _EXEC_TOOL_NAMES:
+        return _ToolWaveClass(kind="exec")
+    if name in _ORCHESTRATION_TOOL_NAMES:
+        return _ToolWaveClass(kind="orchestration")
+    if _is_explicitly_read_only(item.tool):
+        return _ToolWaveClass(kind="read")
+    if name.startswith("mcp__"):
+        return _ToolWaveClass(kind="mcp", mcp_server=_extract_mcp_server(name, item.tool))
+    return _ToolWaveClass(kind="other")
+
+
+def _partition_tool_waves(
+    runnable: Sequence[tuple[int, _PlannedCall]],
+) -> list[list[tuple[int, _PlannedCall]]]:
+    """Partition runnable calls into sequential dependency-safe waves.
+
+    Preserves exact original slot order while keeping maximum safe concurrency:
+    - Contiguous pure read-only calls (including read-only MCP tools) share one wave.
+    - Contiguous orchestration calls (e.g. parallel ``task`` fan-out) share one wave.
+    - Contiguous ``bash`` / ``eval`` calls share one wave.
+    - Contiguous ``write`` / ``edit`` calls on distinct normalized paths share one
+      wave; duplicate or missing paths split into sequential waves (WAW barrier).
+    - Contiguous stateful ``mcp__*`` calls on distinct servers share one wave;
+      same-server calls split into sequential waves so GUI/stateful actions never
+      interleave.
+    - Transitions across read/write/exec/mcp/orchestration/other introduce a wave
+      barrier (enforcing RAW, WAR, exec-after-write, write-after-exec, and
+      MCP-vs-local hazards).
+    """
+    if not runnable:
+        return []
+
+    waves: list[list[tuple[int, _PlannedCall]]] = []
+    current_wave: list[tuple[int, _PlannedCall]] = []
+    wave_kind: _WaveKind | None = None
+    wave_write_keys: set[str] = set()
+    wave_has_unkeyed_write = False
+    wave_mcp_servers: set[str] = set()
+    wave_other_resources: set[str] = set()
+
+    def _start_wave(
+        entry: tuple[int, _PlannedCall],
+        cls: _ToolWaveClass,
+    ) -> None:
+        nonlocal current_wave, wave_kind, wave_write_keys, wave_has_unkeyed_write
+        nonlocal wave_mcp_servers, wave_other_resources
+        if current_wave:
+            waves.append(current_wave)
+        current_wave = [entry]
+        wave_kind = cls.kind
+        wave_write_keys = set(cls.write_keys) if cls.write_keys is not None else set()
+        wave_has_unkeyed_write = cls.kind == "write" and cls.write_keys is None
+        wave_mcp_servers = {cls.mcp_server} if cls.mcp_server is not None else set()
+        _, item = entry
+        wave_other_resources = (
+            set(item.resources) if cls.kind == "other" and item.resources else set()
+        )
+
+    for entry in runnable:
+        _, item = entry
+        cls = _classify_tool_for_wave(item)
+        if not current_wave:
+            _start_wave(entry, cls)
+            continue
+
+        if cls.kind != wave_kind:
+            _start_wave(entry, cls)
+            continue
+
+        if cls.kind == "write":
+            if (
+                wave_has_unkeyed_write
+                or cls.write_keys is None
+                or not wave_write_keys.isdisjoint(cls.write_keys)
+            ):
+                _start_wave(entry, cls)
+                continue
+            wave_write_keys.update(cls.write_keys)
+            current_wave.append(entry)
+            continue
+
+        if cls.kind == "mcp":
+            if cls.mcp_server is None or cls.mcp_server in wave_mcp_servers:
+                _start_wave(entry, cls)
+                continue
+            wave_mcp_servers.add(cls.mcp_server)
+            current_wave.append(entry)
+            continue
+
+        if cls.kind == "other" and item.resources:
+            if not wave_other_resources.isdisjoint(item.resources):
+                _start_wave(entry, cls)
+                continue
+            wave_other_resources.update(item.resources)
+            current_wave.append(entry)
+            continue
+
+        # "read", "exec", "orchestration", or non-conflicting "other".
+        current_wave.append(entry)
+
+    if current_wave:
+        waves.append(current_wave)
+    return waves
 
 
 def _limit_cut_arguments(call: ToolCall) -> bool:
@@ -7618,7 +7857,7 @@ class AgentLoop:
             # acknowledged it.
             aborted_at = time.monotonic()
             aborting = True
-            for task in tasks:
+            for task in list(tasks):
                 if not task.done():
                     task.cancel()
             # WAKE THE DRAIN. It is parked in ``queue.get()``, which the abort
@@ -7676,43 +7915,99 @@ class AgentLoop:
                     continue
                 runnable.append((slot, item))
 
-            pending = iter(enumerate(runnable))
+            waves = _partition_tool_waves(runnable)
+            coordinator_task: asyncio.Task[None] | None = None
 
-            async def worker() -> None:
-                # A fixed number of workers refill immediately after completion.
-                # Batch waves would leave seven idle slots behind one slow read;
-                # one task per queued call would instead make memory unbounded.
-                # next() has no await, so each slot has exactly one owner.
-                for position, (slot, item) in pending:
-                    if signal is not None and signal.aborted:
+            def _skip_for_steering(skipped: Sequence[tuple[int, _PlannedCall]]) -> None:
+                skipped_calls: list[ToolCall] = []
+                for slot, item in skipped:
+                    park(
+                        slot,
+                        item,
+                        self._synthetic_result(
+                            item.call,
+                            SKIPPED_RESULT_TEXT,
+                            details={FAULT_KEY: FAULT_SKIPPED},
+                        ),
+                    )
+                    skipped_calls.append(item.call)
+                for frame in self._not_run_frames(
+                    skipped_calls,
+                    (
+                        _ONE_TURN_SECRET_SCRUB_ERROR
+                        if context.one_turn_secret_leases
+                        else SKIPPED_RESULT_TEXT
+                    ),
+                    kind=FAULT_SKIPPED,
+                    secret_active=bool(context.one_turn_secret_leases),
+                ):
+                    queue.put_nowait(frame)
+
+            async def run_waves() -> None:
+                # Execute dependency-ordered waves sequentially while preserving
+                # full bounded worker-pool concurrency inside each wave.
+                for wave_index, wave in enumerate(waves):
+                    if aborting or (signal is not None and signal.aborted):
                         break
                     if (
-                        position >= config.max_parallel_tools
+                        wave_index > 0
                         and config.interrupt_mode == "immediate"
                         and self._peek_steering(config)
                     ):
-                        park(
-                            slot,
-                            item,
-                            self._synthetic_result(
-                                item.call,
-                                SKIPPED_RESULT_TEXT,
-                                details={FAULT_KEY: FAULT_SKIPPED},
-                            ),
+                        _skip_for_steering(
+                            [entry for rem_wave in waves[wave_index:] for entry in rem_wave]
                         )
-                        continue
-                    if item.tool is not None and item.tool.interruptible and poll_interruptible:
-                        await interruptible_runner(slot, item)
-                    else:
-                        await runner(slot, item)
+                        break
 
-            tasks.extend(
-                asyncio.ensure_future(worker())
-                for _ in range(min(config.max_parallel_tools, len(runnable)))
-            )
-            # Started AFTER the runner tasks exist, so it can see all of them,
-            # and only when there is a signal to watch. An already-aborted
-            # signal is handled by the same path: ``wait()`` returns at once.
+                    pending: Iterator[tuple[int, tuple[int, _PlannedCall]]] = iter(enumerate(wave))
+
+                    async def worker(
+                        _pending: Iterator[tuple[int, tuple[int, _PlannedCall]]] = pending,
+                        _wave_index: int = wave_index,
+                    ) -> None:
+                        # A fixed number of workers refill immediately after completion
+                        # within a wave (no idle slots behind a slow read), while
+                        # inter-wave barriers wait for the preceding wave to settle.
+                        # next() has no await, so each slot has exactly one owner.
+                        for position, (slot, item) in _pending:
+                            if aborting or (signal is not None and signal.aborted):
+                                break
+                            if (
+                                (_wave_index > 0 or position >= config.max_parallel_tools)
+                                and config.interrupt_mode == "immediate"
+                                and self._peek_steering(config)
+                            ):
+                                _skip_for_steering([(slot, item)])
+                                continue
+                            if (
+                                item.tool is not None
+                                and item.tool.interruptible
+                                and poll_interruptible
+                            ):
+                                await interruptible_runner(slot, item)
+                            else:
+                                await runner(slot, item)
+
+                    wave_tasks = [
+                        asyncio.ensure_future(worker())
+                        for _ in range(min(config.max_parallel_tools, len(wave)))
+                    ]
+                    tasks.extend(wave_tasks)
+                    try:
+                        await asyncio.gather(*wave_tasks, return_exceptions=True)
+                    except asyncio.CancelledError:
+                        for wt in wave_tasks:
+                            if not wt.done():
+                                wt.cancel()
+                        raise
+
+            if waves:
+                coordinator_task = asyncio.ensure_future(run_waves())
+                tasks.append(coordinator_task)
+            # Started AFTER the coordinator task exists, so it can see it (and
+            # any active wave workers appended to ``tasks``), and only when
+            # there is a signal to watch. An already-aborted signal is handled
+            # by the same path: ``wait()`` returns at once.
             if signal is not None and tasks:
                 watcher = asyncio.ensure_future(abort_watcher())
 
@@ -7726,7 +8021,10 @@ class AgentLoop:
             # settled; the queue is FIFO, so everything the runners emitted is
             # already ahead of it and still drains in order.
             async def closer() -> None:
-                await asyncio.gather(*tasks, return_exceptions=True)
+                if coordinator_task is not None:
+                    await asyncio.gather(coordinator_task, return_exceptions=True)
+                if tasks:
+                    await asyncio.gather(*list(tasks), return_exceptions=True)
                 queue.put_nowait(_BATCH_DONE)
 
             close_task = asyncio.ensure_future(closer()) if tasks else None
@@ -7975,7 +8273,7 @@ class AgentLoop:
             if watcher is not None and not watcher.done():
                 watcher.cancel()
             # GeneratorExit / abort: never leave runner tasks behind.
-            for task in tasks:
+            for task in list(tasks):
                 if not task.done():
                     task.cancel()
             if aborting:
@@ -7989,13 +8287,13 @@ class AgentLoop:
                 # retrieves their exceptions so a raising cleanup cannot
                 # surface as an unobserved-task warning.
                 if tasks:
-                    detached = asyncio.gather(*tasks, return_exceptions=True)
+                    detached = asyncio.gather(*list(tasks), return_exceptions=True)
                     detached.add_done_callback(lambda task: task.exception())
                 if close_task is not None and not close_task.done():
                     close_task.cancel()
             else:
                 if tasks:
-                    await asyncio.gather(*tasks, return_exceptions=True)
+                    await asyncio.gather(*list(tasks), return_exceptions=True)
                 if close_task is not None:
                     if not close_task.done():
                         close_task.cancel()
