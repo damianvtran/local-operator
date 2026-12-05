@@ -4011,7 +4011,11 @@ def _literal_case_pieces(
     bodies: list[list[str]] = []
     cases: list[_LiteralCase] = []
     found = complex_list = False
-    case_entry: int | None = None
+    independent = True
+    proven_end = 0
+    # The lexer loses some operator detail in these spellings. Without local
+    # ownership for that ambiguity, don't checkpoint any projected case.
+    lossy_syntax = ";&" in command or "\\\n" in command
 
     def add(text: str, piped: bool, op: str, heredocs: list[str]) -> None:
         if text:
@@ -4019,10 +4023,15 @@ def _literal_case_pieces(
             bodies.append(heredocs)
 
     def unsupported() -> tuple[list[tuple[str, bool, str]], list[list[str]], bool]:
-        end = case_entry if complete and case_entry is not None else 0
+        end = proven_end if complete else 0
         return result[:end], bodies[:end], False
 
     for index, ((text, piped, op), heredocs) in enumerate(zip(pieces, owned)):
+        # Checkpoint only at a serial boundary outside any open case/group.
+        # An unknown suffix cannot erase that prefix, or contribute argv facts
+        # of its own. The full rank walks still see the entire command.
+        if independent and not cases and not complex_list and (not found or not lossy_syntax):
+            proven_end = len(result)
         complex_list |= op not in _CASE_SERIAL_OPS
         while text:
             if cases and _CASE_END_RE.match(text):
@@ -4030,6 +4039,7 @@ def _literal_case_pieces(
                 tail = text[len("esac") :].strip()
                 if tail and not re.fullmatch(r"\)+", tail):
                     return unsupported()
+                independent &= not tail and (bool(cases) or op != ";;")
                 if case.parent_selected:
                     add(tail, piped, op, heredocs)
                 text = ""
@@ -4066,20 +4076,15 @@ def _literal_case_pieces(
                 # Conditional/loop lists don't prove assignments reaching a
                 # later command. Test commands, not reserved words in patterns.
                 complex_list |= _CASE_LIST_CONTROL.match(head) is not None
+                if independent:
+                    independent = not (definition or _may_nest(text) or (not cases and op == ";;"))
                 break
-            if not found and not complex_list:
-                # A preceding serial command can still have a provable argv
-                # even if this case cannot be projected. Do not take a prefix
-                # ending inside a compound or function declaration.
-                if all(item[2] in _CASE_SERIAL_OPS for item in result) and not any(
-                    _may_nest(item[0]) or _definition_start(item[0]) for item in result
-                ):
-                    case_entry = len(result)
             found = True
             header = _LITERAL_CASE_HEADER.search(text[:end])
             if header is None or (subject := _literal_case_word(header[1])) is None:
                 return unsupported()
             prefix = text[: header.start()].strip()
+            independent &= not prefix
             if prefix not in ("", "{", "("):
                 definition = _function_header(prefix)
                 if definition is None or definition[1] not in ("{", "("):
@@ -4099,7 +4104,7 @@ def _literal_case_pieces(
             cases[-1].selected = False
     # The shared lexer doesn't distinguish ;&/;;& from ;/;;. Veto their raw
     # spelling (and continuations that could hide one) rather than guessing.
-    if cases or (found and (not complete or complex_list or ";&" in command or "\\\n" in command)):
+    if cases or (found and (not complete or complex_list or lossy_syntax)):
         return unsupported()
     return result, bodies, True
 
@@ -5489,7 +5494,9 @@ class _Walker:
                 self._add(w, "delete", name)
                 if record_case_targets and w.text:
                     for target in self.result.targets[before:]:
-                        if target.raw_path is not None and not target.unpinned:
+                        # Recording can mark a literal spelling opaque (e.g. a
+                        # link created earlier in the command) without clearing raw_path.
+                        if target.raw_path is not None and not (target.opaque or target.unpinned):
                             self.case_argv_targets.append(target)
             return
         if name == "find":
@@ -5877,9 +5884,7 @@ class _Walker:
         """
         visible = self.functions
         proof = self.case_argv_selected
-        if self.case_argv and (
-            self.state.env != self.case_initial_env or self.functions_exported
-        ):
+        if self.case_argv and (self.state.env != self.case_initial_env or self.functions_exported):
             # No export-lifetime model in this projection. A child of a shell
             # with changed bindings can still contribute ordinary rank evidence.
             self.case_argv_selected = None

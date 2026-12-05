@@ -334,7 +334,7 @@ async def test_delete_operand_fact_follows_invocation_not_rank_fallbacks(
             id="unsupported-case-does-not-erase-independent-prior-proof",
         ),
         pytest.param(
-            'eval \'case "$SELECTOR" in x) DELETE_PATH=$PINNED;; esac\'; rm -rf $DELETE_PATH',
+            "eval 'case \"$SELECTOR\" in x) DELETE_PATH=$PINNED;; esac'; rm -rf $DELETE_PATH",
             False,
             "pass",
             id="unsupported-same-shell-case-does-not-use-stale-binding",
@@ -372,7 +372,7 @@ async def test_delete_operand_fact_follows_invocation_not_rank_fallbacks(
             id="dynamic-fallback-retains-ranked-target",
         ),
         pytest.param(
-            'case selected in selected) rm -rf $DELETE_PATH;; '
+            "case selected in selected) rm -rf $DELETE_PATH;; "
             'other) rm -rf "$STATE_SENTINEL";; esac',
             False,
             "refuse-critical",
