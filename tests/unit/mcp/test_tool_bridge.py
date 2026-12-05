@@ -1365,24 +1365,59 @@ class TestMcpPngCompression:
         assert block.mime_type == "image/png"
         assert block.data == payload
 
-    def test_small_png_at_or_below_threshold_stays_verbatim_png(self) -> None:
-        from local_operator.mcp.tool_bridge import _MCP_PNG_COMPRESS_MIN_BYTES
+    def test_small_png_below_threshold_stays_verbatim_and_midsize_compresses(self) -> None:
+        from PIL import Image
 
-        small = self._make_screenshot_like_rgb(320, 180)
-        png_bytes = self._save_bytes(small, "PNG")
-        assert len(png_bytes) <= _MCP_PNG_COMPRESS_MIN_BYTES
+        from local_operator.imaging import (
+            PNG_WIRE_COMPRESS_MIN_BYTES,
+            PNG_WIRE_JPEG_QUALITY,
+        )
+        from local_operator.mcp.tool_bridge import (
+            _MCP_JPEG_QUALITY,
+            _MCP_PNG_COMPRESS_MIN_BYTES,
+        )
 
-        payload = base64.b64encode(png_bytes).decode("ascii")
-        formatted = format_mcp_result(
+        assert _MCP_PNG_COMPRESS_MIN_BYTES == PNG_WIRE_COMPRESS_MIN_BYTES == 64 * 1024
+        assert _MCP_JPEG_QUALITY == PNG_WIRE_JPEG_QUALITY == 88
+
+        # Genuine < 64 KiB PNG stays verbatim.
+        tiny = self._make_screenshot_like_rgb(220, 124)
+        tiny_png = self._save_bytes(tiny, "PNG")
+        assert len(tiny_png) < _MCP_PNG_COMPRESS_MIN_BYTES
+
+        tiny_payload = base64.b64encode(tiny_png).decode("ascii")
+        tiny_formatted = format_mcp_result(
             CallToolResult(
-                content=[ImageContent(type="image", data=payload, mime_type="image/png")],
+                content=[ImageContent(type="image", data=tiny_payload, mime_type="image/png")],
                 is_error=False,
             )
         )
-        block = formatted.content[0]
-        assert isinstance(block, HarnessImageContent)
-        assert block.mime_type == "image/png"
-        assert block.data == payload
+        tiny_block = tiny_formatted.content[0]
+        assert isinstance(tiny_block, HarnessImageContent)
+        assert tiny_block.mime_type == "image/png"
+        assert tiny_block.data == tiny_payload
+
+        # Mid-size >= 64 KiB PNG (~103 KB 320x180) now compresses cleanly to
+        # same-dimension JPEG with >= 2x byte savings.
+        mid = self._make_screenshot_like_rgb(320, 180)
+        mid_png = self._save_bytes(mid, "PNG")
+        assert len(mid_png) >= _MCP_PNG_COMPRESS_MIN_BYTES
+
+        mid_payload = base64.b64encode(mid_png).decode("ascii")
+        mid_formatted = format_mcp_result(
+            CallToolResult(
+                content=[ImageContent(type="image", data=mid_payload, mime_type="image/png")],
+                is_error=False,
+            )
+        )
+        mid_block = mid_formatted.content[0]
+        assert isinstance(mid_block, HarnessImageContent)
+        assert mid_block.mime_type == "image/jpeg"
+        decoded_jpeg = base64.b64decode(mid_block.data)
+        assert len(decoded_jpeg) * 2 <= len(mid_png)
+        with Image.open(io.BytesIO(decoded_jpeg)) as out:
+            assert out.format == "JPEG"
+            assert out.size == (320, 180)
 
     def test_compact_sharp_png_without_2x_jpeg_savings_stays_verbatim_png(self) -> None:
         from PIL import Image
@@ -1533,3 +1568,62 @@ class TestMcpPngCompression:
         assert isinstance(block_err, HarnessImageContent)
         assert block_err.mime_type == "image/png"
         assert block_err.data == payload
+
+    def test_rgb_low_color_line_art_stays_lossless_png_even_with_large_jpeg_savings(self) -> None:
+        """RGB-expanded low-color diagrams/glyphs stay lossless PNG even when an
+        uncompressed PNG is >=64 KiB and JPEG would be >10x smaller."""
+        from PIL import Image, ImageDraw
+
+        from local_operator.imaging import IMAGE_MAX_BYTES
+        from local_operator.mcp.tool_bridge import (
+            _MCP_JPEG_QUALITY,
+            _MCP_PNG_COMPRESS_MIN_BYTES,
+        )
+
+        cad = Image.new("RGB", (600, 450), (255, 255, 255))
+        draw = ImageDraw.Draw(cad)
+        for y in range(16, 434, 18):
+            draw.line([(16, y), (584, y)], fill=(220, 225, 230), width=1)
+        for i in range(0, 360, 40):
+            draw.rectangle([24 + i, 24 + i // 2, 120 + i, 80 + i // 2], outline=(0, 0, 0), width=2)
+            draw.line([(24 + i, 24 + i // 2), (120 + i, 80 + i // 2)], fill=(180, 20, 20), width=1)
+        png_bytes = self._save_bytes(cad, "PNG", compress_level=0)
+        jpeg_bytes = self._save_bytes(cad, "JPEG", quality=_MCP_JPEG_QUALITY, optimize=True)
+        assert _MCP_PNG_COMPRESS_MIN_BYTES <= len(png_bytes) <= IMAGE_MAX_BYTES
+        assert len(jpeg_bytes) * 2 <= len(png_bytes)
+
+        payload = base64.b64encode(png_bytes).decode("ascii")
+        formatted = format_mcp_result(
+            CallToolResult(
+                content=[ImageContent(type="image", data=payload, mime_type="image/png")],
+                is_error=False,
+            )
+        )
+        block = formatted.content[0]
+        assert isinstance(block, HarnessImageContent)
+        assert block.mime_type == "image/png"
+        assert block.data == payload
+
+    def test_non_identity_exif_orientation_png_stays_verbatim_png(self) -> None:
+        from PIL import Image
+
+        from local_operator.imaging import IMAGE_MAX_BYTES
+        from local_operator.mcp.tool_bridge import _MCP_PNG_COMPRESS_MIN_BYTES
+
+        src = self._make_screenshot_like_rgb(640, 360)
+        exif = Image.Exif()
+        exif[274] = 6
+        png_bytes = self._save_bytes(src, "PNG", exif=exif)
+        assert _MCP_PNG_COMPRESS_MIN_BYTES <= len(png_bytes) <= IMAGE_MAX_BYTES
+
+        payload = base64.b64encode(png_bytes).decode("ascii")
+        formatted = format_mcp_result(
+            CallToolResult(
+                content=[ImageContent(type="image", data=payload, mime_type="image/png")],
+                is_error=False,
+            )
+        )
+        block = formatted.content[0]
+        assert isinstance(block, HarnessImageContent)
+        assert block.mime_type == "image/png"
+        assert block.data == payload

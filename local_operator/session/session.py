@@ -32803,6 +32803,66 @@ class Session:
             logger.debug("economic compaction: pricing failed", exc_info=True)
             return None
 
+    async def _stale_flush_cache_ratio(self) -> float | None:
+        """Serving-route ``cache_read / cache_write`` rate ratio, or ``None``.
+
+        Reuses :meth:`_economic_prices` (same serving route, full prompt size,
+        and tariff provenance) and fails closed to ``None`` whenever pricing or
+        provenance is unavailable. Uses ``max(p_write, p_input)`` as the rewrite
+        denominator because some router rows (e.g. OpenRouter Gemini) record
+        only an explicit-cache storage surcharge in ``cache_writes_price`` while
+        a prefix break actually pays at least the uncached input rate.
+
+        For first-party OpenAI, ``cost_for_usage`` rejects ``cache_write_tokens``
+        when write TTL (30m vs 12h) is absent on ``Usage``; when the service
+        tier is verified (``default``/``fast``), falls back to ``p_read /
+        p_input``, a conservative upper bound on ``p_read / p_write`` since
+        cache writes are never cheaper than uncached input.
+        """
+        prices = await self._economic_prices()
+        if prices is not None:
+            p_read, p_write, p_input = prices
+            write_ref = max(p_write, p_input)
+            if p_read > 0.0 and write_ref > 0.0:
+                return p_read / write_ref
+            return None
+
+        provider, model_id = self._idle_cache_route or (
+            self.effective_model.provider,
+            self.effective_model.model_id,
+        )
+        from local_operator.providers.registry import credential_provider_id
+
+        if credential_provider_id(str(provider)) != "openai":
+            return None
+        count = int(self._idle_gate_tokens() or 0)
+        provenance = self._economic_price_provenance(str(provider))
+        if count <= 0 or provenance is None:
+            return None
+        from local_operator.model.configure import _cache_tokens_are_inside_input
+
+        inclusive = _cache_tokens_are_inside_input(str(provider))
+
+        def lookup_read_to_input() -> float | None:
+            read_fields: dict[str, Any] = {"cache_read_tokens": count}
+            if inclusive:
+                read_fields["input_tokens"] = count
+            read_micro, read_known = price_call(
+                str(provider), str(model_id), Usage(**read_fields, **provenance)
+            )
+            input_micro, input_known = price_call(
+                str(provider), str(model_id), Usage(input_tokens=count, **provenance)
+            )
+            if not (read_known and input_known) or read_micro <= 0 or input_micro <= 0:
+                return None
+            return read_micro / input_micro
+
+        try:
+            return await asyncio.to_thread(lookup_read_to_input)
+        except Exception:  # noqa: BLE001 - an optimization never breaks a sweep
+            logger.debug("stale flush: OpenAI cache-ratio pricing failed", exc_info=True)
+            return None
+
     def _economic_price_provenance(self, provider: str) -> dict[str, Any] | None:
         """Only carry a tariff stamp from the route that actually served it."""
         route = self._idle_cache_route
@@ -34318,13 +34378,51 @@ class Session:
         due: Any = getattr(compaction_api, "stale_flush_due", None)
         if callable(compute) and callable(due):
             stale = compute(swept, frames=frames)
-            default_max_frames = int(getattr(compaction_api, "STALE_FLUSH_MAX_FRAMES", 8))
+            default_max_frames = int(getattr(compaction_api, "STALE_FLUSH_MAX_FRAMES", 24))
             default_max_text_bytes = int(
                 getattr(compaction_api, "STALE_FLUSH_MAX_TEXT_BYTES", 128_000)
             )
+            default_max_request_images = int(
+                getattr(compaction_api, "STALE_FLUSH_MAX_REQUEST_IMAGES", 50)
+            )
+            context_window = getattr(model, "context_window", None)
+            wire_trigger = self._wire_trigger_bytes(compaction_api, settings) or 0
+            route_resolver: Any = getattr(compaction_api, "stale_flush_ceilings_for_route", None)
             ceilings_resolver: Any = getattr(compaction_api, "stale_flush_ceilings_for_model", None)
             due_extra: dict[str, Any] = {}
-            if callable(ceilings_resolver):
+            cache_ratio: float | None = None
+            if callable(route_resolver):
+                # Skip price lookup on text-only boundaries (zero stale images):
+                # cache-economics extension only raises image-frame ceilings.
+                stale_reads: Any = getattr(stale, "reads", ())
+                has_stale_images = bool(getattr(stale, "frames", ())) or any(
+                    isinstance(block, ImageContent)
+                    for idx in stale_reads
+                    if isinstance(idx, int) and 0 <= idx < len(swept)
+                    for block in swept[idx].content
+                )
+                if has_stale_images:
+                    ratio_lookup: Any = getattr(self, "_stale_flush_cache_ratio", None)
+                    if callable(ratio_lookup):
+                        ratio_awaitable: Any = ratio_lookup()
+                        cache_ratio = await ratio_awaitable
+                resolved_route: Any = route_resolver(
+                    model=model,
+                    context_window=context_window,
+                    cache_read_to_write_ratio=cache_ratio,
+                )
+                max_frames, max_text_bytes, max_request_images = resolved_route
+                if max_frames != default_max_frames and _accepts_kwarg(due, "max_frames"):
+                    due_extra["max_frames"] = max_frames
+                if max_text_bytes != default_max_text_bytes and _accepts_kwarg(
+                    due, "max_text_bytes"
+                ):
+                    due_extra["max_text_bytes"] = max_text_bytes
+                if max_request_images != default_max_request_images and _accepts_kwarg(
+                    due, "max_request_images"
+                ):
+                    due_extra["max_request_images"] = max_request_images
+            elif callable(ceilings_resolver):
                 resolved_ceilings: Any = ceilings_resolver(model)
                 max_frames, max_text_bytes = resolved_ceilings
                 if (max_frames, max_text_bytes) != (default_max_frames, default_max_text_bytes):
@@ -34336,11 +34434,36 @@ class Session:
                 due(
                     swept,
                     context_window=self.effective_model.context_window,
-                    wire_bytes_trigger=self._wire_trigger_bytes(compaction_api, settings) or 0,
+                    wire_bytes_trigger=wire_trigger,
                     stale=stale,
                     **due_extra,
                 )
             )
+            if flush and logger.isEnabledFor(logging.DEBUG):
+                reason_fn: Any = getattr(compaction_api, "stale_flush_reason", None)
+                reason: Any = None
+                if callable(reason_fn):
+                    reason_extra = {
+                        key: value
+                        for key, value in due_extra.items()
+                        if _accepts_kwarg(reason_fn, key)
+                    }
+                    try:
+                        reason = reason_fn(
+                            swept,
+                            context_window=self.effective_model.context_window,
+                            wire_bytes_trigger=wire_trigger,
+                            stale=stale,
+                            **reason_extra,
+                        )
+                    except Exception:  # noqa: BLE001 - diagnostic logging never fails a sweep
+                        reason = None
+                logger.debug(
+                    "stale batch flush due: reason=%s cache_ratio=%s ceilings=%s",
+                    reason,
+                    f"{cache_ratio:.4f}" if cache_ratio is not None else "unknown",
+                    due_extra or "default",
+                )
         if only_if_due and not flush:
             return False
         pruned_before = _pruned_ids(llm_history)

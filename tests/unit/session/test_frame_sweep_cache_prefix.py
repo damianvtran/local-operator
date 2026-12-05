@@ -284,8 +284,9 @@ def _session(tmp_path, stream, model: ModelSpec = MODEL) -> Session:
 
 @pytest.mark.asyncio
 async def test_stale_frames_flush_in_one_batch_at_the_ceiling(tmp_path):
-    """Warm stale frames are carried until STALE_FLUSH_MAX_FRAMES, then ALL go
-    in one batch: exactly one prefix divergence, and byte-stable again after.
+    """On an unpriced/default route, warm stale frames are carried until
+    STALE_FLUSH_MAX_FRAMES, then ALL go in one batch: exactly one prefix
+    divergence, and byte-stable again after.
 
     Without the ceiling the guard let a screenshot loop climb to 58 resident
     frames and get summarized mid-task (PR #3004 review round 1, M1).
@@ -295,12 +296,18 @@ async def test_stale_frames_flush_in_one_batch_at_the_ceiling(tmp_path):
         STALE_FLUSH_MAX_FRAMES,
     )
 
+    unpriced_model = ModelSpec(
+        provider="custom",
+        model_id="unpriced-vision",
+        context_window=1_000_000,
+        supports_images=True,
+    )
     reads = [
         SCREENS[index % len(SCREENS)]
         for index in range(STALE_FLUSH_MAX_FRAMES + SESSION_KEEP_RECENT_FRAMES + 4)
     ]
     stream = RecordingStream(reads)
-    session = _session(tmp_path, stream)
+    session = _session(tmp_path, stream, model=unpriced_model)
     try:
         await session.prompt(BRIEF)
     finally:
@@ -322,6 +329,41 @@ async def test_stale_frames_flush_in_one_batch_at_the_ceiling(tmp_path):
         later >= earlier
         for earlier, later in zip(stream.frames_sent[flush_at:], stream.frames_sent[flush_at + 1 :])
     )
+
+
+@pytest.mark.asyncio
+async def test_high_discount_route_extends_stale_frame_ceiling_to_80(tmp_path):
+    """A verified >=10x cache-discount route (``anthropic/claude-opus-5-5``,
+    0.04 read/write ratio, 1M window) carries past the 24-frame legacy ceiling
+    without breaking the prefix, then flushes cleanly in one batch at 80."""
+    from local_operator.compaction.pruning import (
+        SESSION_KEEP_RECENT_FRAMES,
+        STALE_FLUSH_HIGH_DISCOUNT_MAX_FRAMES,
+    )
+
+    paths = [
+        f"/scratch/hd-{index}.png"
+        for index in range(STALE_FLUSH_HIGH_DISCOUNT_MAX_FRAMES + SESSION_KEEP_RECENT_FRAMES + 2)
+    ]
+    pixels = {path: base64.b64encode(f"png:{path}".encode() * 8).decode() for path in paths}
+    _PIXELS.update(pixels)
+    stream = RecordingStream(paths)
+    session = _session(tmp_path, stream, model=MODEL)
+    try:
+        await session.prompt(BRIEF)
+    finally:
+        await session.dispose()
+        for path in paths:
+            _PIXELS.pop(path, None)
+
+    broken = _divergences(stream.sent)
+    assert len(broken) == 1, f"expected one batch flush at 80 frames, got {broken}"
+    flush_at = broken[0]
+    assert (
+        max(stream.frames_sent[:flush_at])
+        == STALE_FLUSH_HIGH_DISCOUNT_MAX_FRAMES - 1 + SESSION_KEEP_RECENT_FRAMES
+    )
+    assert stream.frames_sent[flush_at] <= SESSION_KEEP_RECENT_FRAMES + 1
 
 
 @pytest.mark.asyncio
@@ -410,14 +452,17 @@ async def test_a_long_run_on_a_200k_model_stays_under_the_image_limit(tmp_path):
 
     from local_operator.compaction.pruning import (
         SESSION_KEEP_RECENT_FRAMES,
-        STALE_FLUSH_MAX_FRAMES,
+        STALE_FLUSH_HIGH_DISCOUNT_MAX_FRAMES,
     )
 
     assert len(stream.frames_sent) == len(paths) + 2
-    # 90 is the provider limit (100) less the margin; the frame ceiling holds
-    # the run well below it (STALE_FLUSH_MAX_FRAMES - 1 stale + retained at most).
+    # 90 is the provider limit (100) less the margin; on high-discount routes
+    # (claude-haiku-4-5 has a 0.08 read/write ratio), the extended 80-frame
+    # ceiling holds the run strictly below 90 (80 - 1 stale + 2 retained = 81).
     assert max(stream.frames_sent) <= 90
-    assert max(stream.frames_sent) <= STALE_FLUSH_MAX_FRAMES + SESSION_KEEP_RECENT_FRAMES
+    assert (
+        max(stream.frames_sent) <= STALE_FLUSH_HIGH_DISCOUNT_MAX_FRAMES + SESSION_KEEP_RECENT_FRAMES
+    )
 
 
 @pytest.mark.asyncio
@@ -584,3 +629,95 @@ async def test_mcp_screen_captures_batch_flush_without_premature_snapcompact_and
         if img.captured_frame is not None
     ]
     assert f"obs-{total_steps}" in final_screen_revs
+
+
+@pytest.mark.asyncio
+async def test_stale_flush_skips_pricing_on_text_only_and_handles_openai_and_openrouter(
+    tmp_path, monkeypatch
+):
+    """Pricing is skipped on text-only boundaries (zero stale images), OpenAI
+    with verified service tier uses the conservative read/input bound, unknown
+    service tiers fail closed, and OpenRouter Gemini uses max(write, input)."""
+    from local_operator.compaction import api as compaction_api
+    from local_operator.harness.types import Message
+
+    stream = RecordingStream([])
+    session = _session(tmp_path, stream, model=MODEL)
+    try:
+        price_calls: list[int] = []
+
+        async def spy_ratio() -> float | None:
+            price_calls.append(1)
+            return 0.04
+
+        monkeypatch.setattr(session, "_stale_flush_cache_ratio", spy_ratio)
+        text_only = [
+            Message(
+                id="r1",
+                role="tool",
+                tool_call_id="c1",
+                tool_name="read",
+                content=[TextContent(text="alpha " * 500)],
+                provider_payload={"details": {"path": "/repo/a.py"}},
+            ),
+            Message(id="a1", role="assistant", content=[TextContent(text="ok")]),
+            Message(
+                id="r2",
+                role="tool",
+                tool_call_id="c2",
+                tool_name="read",
+                content=[TextContent(text="beta")],
+                provider_payload={"details": {"path": "/repo/a.py"}},
+            ),
+        ]
+        await session._sweep_stale_outputs(
+            compaction_api, CompactionSettings(), text_only, only_if_due=True
+        )
+        assert price_calls == [], "text-only boundary must not run route price lookup"
+    finally:
+        await session.dispose()
+
+    # OpenAI verified tier falls back to conservative p_read / p_input bound;
+    # unknown tier fails closed to None.
+    openai_session = _session(
+        tmp_path / "openai",
+        RecordingStream([]),
+        model=ModelSpec(
+            provider="openai",
+            model_id="gpt-6.2-sol",
+            context_window=1_050_000,
+            supports_images=True,
+        ),
+    )
+    try:
+        openai_session._last_usage = Usage(
+            input_tokens=50_000, context_tokens=50_000, openai_service_tier="default"
+        )
+        ratio = await openai_session._stale_flush_cache_ratio()
+        assert ratio is not None and ratio == pytest.approx(0.05, rel=1e-3)
+
+        openai_session._last_usage = Usage(
+            input_tokens=50_000, context_tokens=50_000, openai_service_tier="unknown"
+        )
+        assert await openai_session._stale_flush_cache_ratio() is None
+    finally:
+        await openai_session.dispose()
+
+    # OpenRouter Gemini 4 has a tiny storage-surcharge cache_writes_price;
+    # max(p_write, p_input) keeps the true 0.05 read/write discount ratio.
+    or_gemini_session = _session(
+        tmp_path / "or-gemini",
+        RecordingStream([]),
+        model=ModelSpec(
+            provider="openrouter",
+            model_id="google/gemini-4-neon",
+            context_window=1_048_576,
+            supports_images=True,
+        ),
+    )
+    try:
+        or_gemini_session._last_usage = Usage(input_tokens=50_000, context_tokens=50_000)
+        ratio = await or_gemini_session._stale_flush_cache_ratio()
+        assert ratio is not None and ratio == pytest.approx(0.05, rel=1e-3)
+    finally:
+        await or_gemini_session.dispose()
