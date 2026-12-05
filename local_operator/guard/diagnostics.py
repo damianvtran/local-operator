@@ -762,20 +762,14 @@ def count_guardrail_decisions(decisions: Sequence[_dec.GuardDecisionRecord]) -> 
     }
 
 
-def _usage_cost(usage: Any) -> float | None:
-    for attr in ("usd_cost", "estimated_usd_cost"):
-        val = getattr(usage, attr, None)
-        if (
-            isinstance(val, (int, float))
-            and not isinstance(val, bool)
-            and math.isfinite(float(val))
-        ):
-            if float(val) >= 0.0:
-                return float(val)
+def _usage_amount(usage: Any, field: str) -> float | None:
+    val = getattr(usage, field, None)
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and 0 <= val < math.inf:
+        return float(val)
     return None
 
 
-def _classify_usage_billing_basis(raw_basis: Any, provider: str) -> str:
+def _classify_usage_billing_basis(raw_basis: Any, provider: str, receipt: float | None) -> str:
     """Map ``Usage.billing_basis`` (plus local-provider identity) onto Guard billing mode.
 
     Never guesses on unset/unknown cloud bases: returns ``"unknown"`` so costs remain
@@ -784,7 +778,6 @@ def _classify_usage_billing_basis(raw_basis: Any, provider: str) -> str:
 
     from local_operator.session.channel_spend import (
         BASIS_BILLED,
-        BASIS_ESTIMATED,
         BASIS_NOT_TRACKED,
         BASIS_SUBSCRIPTION,
         normalise_basis,
@@ -795,7 +788,9 @@ def _classify_usage_billing_basis(raw_basis: Any, provider: str) -> str:
         return "subscription"
     if isinstance(raw_basis, str) and raw_basis.strip().lower().replace("-", "_") == "subscription":
         return "subscription"
-    if norm in (BASIS_BILLED, BASIS_ESTIMATED):
+    # A PAYGO credential can be stamped billed without a provider receipt. Neither
+    # that catalogue price nor an explicit quote is evidence of a charge.
+    if norm == BASIS_BILLED and receipt is not None:
         return "billed"
     prov_key = provider.strip().lower() if isinstance(provider, str) else ""
     if prov_key in _LOCAL_PROVIDERS and (raw_basis is None or norm in (None, BASIS_NOT_TRACKED)):
@@ -879,12 +874,19 @@ def extract_turn_telemetry(
         msg_provider = (
             u_prov.strip() if isinstance(u_prov, str) and u_prov.strip() else session_provider
         )
+        receipt = _usage_amount(usage, "usd_cost")
+        estimate = _usage_amount(usage, "estimated_usd_cost")
         msg_basis = _classify_usage_billing_basis(
-            getattr(usage, "billing_basis", None), msg_provider
+            getattr(usage, "billing_basis", None), msg_provider, receipt
         )
         seen_billing_modes.add(msg_basis)
 
-        msg_cost = _usage_cost(usage)
+        # Subscription amounts are API-equivalent values, never a plan fee.
+        msg_cost = (
+            estimate
+            if receipt is None or (msg_basis == "subscription" and estimate is not None)
+            else receipt
+        )
         if msg_cost is not None:
             cost_sum += msg_cost
             has_cost = True

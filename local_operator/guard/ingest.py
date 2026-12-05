@@ -59,6 +59,7 @@ import re
 import secrets
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Any, Final, Protocol
 
 from . import activity as _act
@@ -256,6 +257,22 @@ _TRACE_RECORD_OPTIONAL_KEYS: Final = (
     | _TRACE_BOOL_FIELDS
 )
 _TRACE_RECORD_KEYS: Final = _TRACE_RECORD_REQUIRED_KEYS | _TRACE_RECORD_OPTIONAL_KEYS
+# Only keys added after agent-server 7c73938d; trace attribution, counters
+# and the estimated total already worked on that server.
+_TRACE_ENRICHMENT_KEYS: Final = frozenset(
+    {
+        "billing_mode",
+        "billed_usd_cost",
+        "subscription_usd_cost",
+        "cache_missed_tokens",
+        "error_breakdown",
+        "retry_breakdown",
+        "cache_break_breakdown",
+        "mcp_unhealthy_servers",
+        "stale_team_names",
+        "stale_skill_names",
+    }
+)
 _TRACE_SPAN_REQUIRED_KEYS: Final = frozenset({"span_id", "kind", "offset_ms", "duration_ms"})
 _TRACE_SPAN_ALLOWED_KEYS: Final = _TRACE_SPAN_REQUIRED_KEYS | {"parent_span_id"}
 
@@ -284,9 +301,13 @@ _SEGMENT_SECRET_PREFIXES: Final = (
 _HEADER_SECRET_PREFIXES: Final = ("bearer ", "basic ")
 _SECRET_PREFIXES: Final = _SEGMENT_SECRET_PREFIXES + _HEADER_SECRET_PREFIXES
 _SECRET_SEGMENT_SPLIT_RE: Final = re.compile(r"[\s/+:,=]+")
-_TOKEN_CANDIDATE_SPLIT_RE: Final = re.compile(r"[\s/:]+")
-_PURE_HEX_TOKEN_RE: Final = re.compile(r"^[0-9a-fA-F]{24,}$")
-_OPAQUE_TOKEN_RE: Final = re.compile(r"^[A-Za-z0-9_-]{32,}$")
+_VERTEX_OBSERVABILITY_ID_RE: Final = re.compile(
+    r"(?:(?:google(?:-vertex)?/)?models/|google(?:-vertex)?/|"
+    r"publishers/(?:google|anthropic)/models/)?"
+    r"((?:gemini|claude)-[A-Za-z0-9.-]+)(?:@(default|[0-9]{3}|[0-9]{8}))?"
+)
+_HEX_TOKEN_RUN_RE: Final = re.compile(r"[0-9a-fA-F]{24,}")
+_OPAQUE_TOKEN_RUN_RE: Final = re.compile(r"[A-Za-z0-9_-]{32,}")
 _URL_FORBIDDEN_SUBSTRINGS: Final = (
     "://",
     "http:",
@@ -437,7 +458,24 @@ def _valid_span_kind(kind: Any) -> bool:
 def _usd_to_microdollars(value: int | float) -> int:
     """Convert a validated non-negative USD cost into integer microdollars."""
 
-    return round(float(value) * 1_000_000)
+    scaled = float(value) * 1_000_000.0
+    whole = math.floor(scaled)
+    # Go math.Round rounds away from zero. Test the fraction before adding 0.5
+    # so the representable float immediately below 0.5 does not round up.
+    return whole + int(scaled - whole >= 0.5)
+
+
+def _valid_cost_split(record: Mapping[str, Any]) -> bool:
+    est = record.get("estimated_usd_cost", 0.0)
+    billed = record.get("billed_usd_cost", 0.0)
+    sub = record.get("subscription_usd_cost", 0.0)
+    if est == 0.0 and (billed > 0.0 or sub > 0.0):
+        return False
+    est_u = _usd_to_microdollars(est)
+    split_u = _usd_to_microdollars(billed) + _usd_to_microdollars(sub)
+    if est_u == 0:
+        return split_u == 0
+    return split_u <= est_u + _TRACE_COST_SPLIT_TOLERANCE_MICRODOLLARS
 
 
 def _looks_like_secret_token(s: str) -> bool:
@@ -462,20 +500,15 @@ def _looks_like_secret_token(s: str) -> bool:
     for segment in _SECRET_SEGMENT_SPLIT_RE.split(lower):
         if segment and any(segment.startswith(prefix) for prefix in _SEGMENT_SECRET_PREFIXES):
             return True
-    # Reject long uninterrupted hex (>= 24 hex chars) or opaque token-like strings
-    # (>= 32 [A-Za-z0-9_-] chars without spaces containing both letters and digits)
-    # on both the full string and whitespace/slash/colon-delimited segments.
-    candidates = [s]
-    if _TOKEN_CANDIDATE_SPLIT_RE.search(s) is not None:
-        candidates.extend(seg for seg in _TOKEN_CANDIDATE_SPLIT_RE.split(s) if seg)
-    for seg in candidates:
-        if _PURE_HEX_TOKEN_RE.fullmatch(seg) is not None:
-            return True
-        if (
-            _OPAQUE_TOKEN_RE.fullmatch(seg) is not None
-            and any(ch.isalpha() for ch in seg)
-            and any(ch.isdigit() for ch in seg)
-        ):
+    # Match agent-server's run boundaries, including dots, without mistaking
+    # normal long hyphenated slugs with one or two digits for opaque tokens.
+    if _HEX_TOKEN_RUN_RE.search(s):
+        return True
+    for match in _OPAQUE_TOKEN_RUN_RE.finditer(s):
+        seg = match[0]
+        digits = sum(ch.isdigit() for ch in seg)
+        letters = sum(ch.isalpha() for ch in seg)
+        if (letters >= 4 and digits >= 4) or (digits and not seg.islower() and not seg.isupper()):
             return True
     return False
 
@@ -599,6 +632,36 @@ def _valid_decision_optional_field(key: str, value: Any) -> bool:
     return False
 
 
+@lru_cache(maxsize=1)
+def _shipped_model_ids() -> frozenset[str]:
+    from local_operator.model.registry import STATIC_MODEL_HOSTINGS, static_models
+
+    return frozenset(
+        model for provider in STATIC_MODEL_HOSTINGS for model in static_models(provider)
+    )
+
+
+def canonical_observability_model(raw: Any) -> str | None:
+    """Only advertise model IDs we can match to the shipped public catalogue."""
+
+    if not isinstance(raw, str) or len(raw) > 192:
+        return None
+    candidate = raw.strip()
+    # Vertex resource/version spellings may resolve to a known bare model. Do
+    # not turn an arbitrary path or opaque deployment suffix into a trusted ID.
+    match = _VERTEX_OBSERVABILITY_ID_RE.fullmatch(candidate)
+    candidates = [candidate]
+    if match is not None:
+        base, version = match.groups()
+        if version is not None and len(version) == 8:
+            candidates.append(f"{base}-{version}")
+        candidates.append(base)
+    for candidate in candidates:
+        if candidate in _shipped_model_ids() and _valid_trace_optional_field("model_id", candidate):
+            return candidate
+    return None
+
+
 def _sanitize_model_id(raw: Any) -> str | None:
     """Normalize and validate one ``model_id`` slug, rejecting URLs, paths, and tokens."""
 
@@ -607,6 +670,9 @@ def _sanitize_model_id(raw: Any) -> str | None:
     norm = raw.strip()
     if norm and _valid_trace_optional_field("model_id", norm):
         return norm
+    match = _VERTEX_OBSERVABILITY_ID_RE.fullmatch(norm)
+    if match is not None and match.group(1) != norm:
+        return canonical_observability_model(norm)
     return None
 
 
@@ -851,7 +917,7 @@ def sanitize_trace_enrichment(raw: Mapping[str, Any] | None) -> dict[str, Any]:
             if isinstance(value, (int, float)) and not isinstance(value, bool):
                 val = float(value)
                 if math.isfinite(val) and val >= 0.0:
-                    clean[key] = round(min(val, _TRACE_MAX_USD_COST), 6)
+                    clean[key] = min(val, _TRACE_MAX_USD_COST)
             continue
         if key == "error_breakdown":
             bmap = _sanitize_breakdown_map(
@@ -939,29 +1005,14 @@ def sanitize_trace_enrichment(raw: Mapping[str, Any] | None) -> dict[str, Any]:
             if type(value) is bool:
                 clean[key] = value
             continue
-    # Cross-field billing invariant in integer microdollars (R1 + S-6, matching agent-server):
-    # - When estimated_usd_cost is omitted or rounds to 0 microdollars, both billed_usd_cost
-    #   and subscription_usd_cost MUST be 0 microdollars; drop any non-zero split so the
-    #   producer never signs an explicit-zero or unprovable positive split.
-    # - When est_u > 0, enforce billed_u + sub_u <= est_u + 10 ($0.00001 rounding tolerance),
-    #   clamping proportionally if caller arithmetic drifted above the bound.
-    est = clean.get("estimated_usd_cost")
-    est_u = _usd_to_microdollars(est) if isinstance(est, (int, float)) else 0
-    billed_u = _usd_to_microdollars(clean.get("billed_usd_cost", 0.0))
-    sub_u = _usd_to_microdollars(clean.get("subscription_usd_cost", 0.0))
-    if est is None or est_u == 0:
-        if billed_u != 0 or sub_u != 0:
-            clean.pop("billed_usd_cost", None)
-            clean.pop("subscription_usd_cost", None)
-    else:
-        total_u = billed_u + sub_u
-        if total_u > est_u + _TRACE_COST_SPLIT_TOLERANCE_MICRODOLLARS:
-            if "billed_usd_cost" in clean:
-                clean["billed_usd_cost"] = round(round(billed_u * est_u / total_u) / 1_000_000, 6)
-            if "subscription_usd_cost" in clean:
-                clean["subscription_usd_cost"] = round(
-                    round(sub_u * est_u / total_u) / 1_000_000, 6
-                )
+    # Check the same raw-zero and microdollar rules as Go *before* rounding
+    # erases evidence of a positive split. Never invent a smaller charge to fit.
+    if not _valid_cost_split(clean):
+        clean.pop("billed_usd_cost", None)
+        clean.pop("subscription_usd_cost", None)
+        clean.pop("billing_mode", None)
+    for key in _TRACE_USD_COST_FIELDS & clean.keys():
+        clean[key] = _usd_to_microdollars(clean[key]) / 1_000_000.0
     return clean
 
 
@@ -1043,21 +1094,7 @@ def validate_trace_record(record: Mapping[str, Any]) -> bool:
     for opt_key in keys - _TRACE_RECORD_REQUIRED_KEYS:
         if not _valid_trace_optional_field(opt_key, record[opt_key]):
             return False
-    # Cross-field cost split bound in integer microdollars (frozen wire contract, R1 + S-6):
-    # - When estimated_usd_cost is omitted or rounds to 0 microdollars, both billed_usd_cost
-    #   and subscription_usd_cost MUST be 0 microdollars.
-    # - When est_u > 0, require billed_u + sub_u <= est_u + 10 ($0.00001 rounding tolerance),
-    #   matching agent-server byte-for-byte. Legacy traces with no split remain valid.
-    has_est = "estimated_usd_cost" in record
-    est_u = _usd_to_microdollars(record["estimated_usd_cost"]) if has_est else 0
-    billed_u = _usd_to_microdollars(record.get("billed_usd_cost") or 0.0)
-    sub_u = _usd_to_microdollars(record.get("subscription_usd_cost") or 0.0)
-    if not has_est or est_u == 0:
-        if billed_u != 0 or sub_u != 0:
-            return False
-    elif billed_u + sub_u > est_u + _TRACE_COST_SPLIT_TOLERANCE_MICRODOLLARS:
-        return False
-    return True
+    return _valid_cost_split(record)
 
 
 def trace_batch_id_for(tenant: str, traces: Sequence[Mapping[str, Any]]) -> str:
@@ -1174,6 +1211,12 @@ def validate_record(family: str, record: Mapping[str, Any]) -> bool:
     return False
 
 
+def legacy_event(family: str, record: Mapping[str, Any]) -> dict[str, Any]:
+    if family == FAMILY_DECISIONS:
+        return {k: v for k, v in record.items() if k not in _DECISION_OPTIONAL_KEYS}
+    return dict(record)
+
+
 def build_payload(
     *,
     tenant: str,
@@ -1184,6 +1227,7 @@ def build_payload(
     ts: int,
     namespace_epoch: int | None = None,
     nonce: str | None = None,
+    observability_enrichment: bool = False,
 ) -> dict[str, Any]:
     """The signed v2 work-only payload. Refuses posture, unknown families, and bad values."""
 
@@ -1211,14 +1255,27 @@ def build_payload(
         for record in records:
             if not set(record) <= allowed:
                 raise ValueError("guard ingest record carries a field outside its family")
-            if not validate_record(family, record):
+            entry = dict(record)
+            if family == FAMILY_DECISIONS:
+                if observability_enrichment is True:
+                    # A selected local team is not evidence its display name is in
+                    # the tenant's Hub. Do not send it without a verified name match.
+                    entry.pop("team_label", None)
+                    entry.pop("model_id", None)
+                    if (model := canonical_observability_model(record.get("model_id"))) is not None:
+                        entry["model_id"] = model
+                else:
+                    entry = legacy_event(family, entry)
+            if not validate_record(family, entry):
                 # Never echo the value: it is exactly what must not travel.
                 raise ValueError("guard ingest record carries a value outside its closed grammar")
-            rows.append(dict(record))
+            rows.append(entry)
         if rows:
             clean[family] = rows
     payload.update(clean)
     payload["batch_id"] = batch_id_for(tenant, clean)
+    if carries_observability_enrichment(payload):
+        payload["batch_id"] = _enriched_batch_id(payload)
     return payload
 
 
@@ -1240,6 +1297,37 @@ def sign(key: Any, payload: Mapping[str, Any]) -> dict[str, Any]:
     return _sign_domain(key, BATCH_SIGNING_DOMAIN, payload)
 
 
+def trace_for_upload(trace: Mapping[str, Any]) -> dict[str, Any]:
+    """Repair newly invalid optional fields from old queued rows, without changing IDs."""
+    entry = dict(trace)
+    for key in (_TRACE_ENRICHMENT_KEYS | {"model_id", "team_label"}) & entry.keys():
+        if not _valid_trace_optional_field(key, entry[key]):
+            del entry[key]
+    if all(
+        _valid_trace_optional_field(key, entry[key])
+        for key in _TRACE_USD_COST_FIELDS & entry.keys()
+    ) and not _valid_cost_split(entry):
+        for key in ("billed_usd_cost", "subscription_usd_cost", "billing_mode"):
+            entry.pop(key, None)
+    return entry
+
+
+def legacy_trace(trace: Mapping[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in trace.items() if k not in _TRACE_ENRICHMENT_KEYS}
+
+
+def _enriched_trace(trace: Mapping[str, Any]) -> dict[str, Any]:
+    entry = dict(trace)
+    entry.pop("model_id", None)
+    if (model := canonical_observability_model(trace.get("model_id"))) is not None:
+        entry["model_id"] = model
+    # Local MCP configuration and Hub status labels aren't a trusted name
+    # catalogue. Keep their existing health/freshness counts, not the names.
+    for name_key in ("mcp_unhealthy_servers", "stale_team_names", "stale_skill_names"):
+        entry.pop(name_key, None)
+    return entry
+
+
 def build_trace_payload(
     *,
     tenant: str,
@@ -1250,6 +1338,7 @@ def build_trace_payload(
     ts: int,
     namespace_epoch: int | None = None,
     nonce: str | None = None,
+    observability_enrichment: bool = False,
 ) -> dict[str, Any]:
     """Build a signed ``guard_trace_v2`` payload for ``POST /v1/guard/traces``."""
 
@@ -1258,9 +1347,15 @@ def build_trace_payload(
             f"guard trace batch must contain between 1 and {MAX_TRACES_PER_BATCH} traces"
         )
     clean: list[dict[str, Any]] = []
-    for trace in traces:
+    projected_differently = False
+    for raw in traces:
+        legacy = legacy_trace(raw)
+        trace = raw if observability_enrichment is True else legacy
         if not validate_trace_record(trace):
             raise ValueError("guard trace record carries a value outside its closed grammar")
+        if observability_enrichment is True:
+            trace = _enriched_trace(trace)
+            projected_differently |= trace != legacy
         entry: dict[str, Any] = {
             "trace_id": trace["trace_id"],
             "day": trace["day"],
@@ -1296,6 +1391,8 @@ def build_trace_payload(
     epoch = _validate_epoch(namespace_epoch)
     if epoch is not None:
         payload["namespace_epoch"] = epoch
+    if projected_differently:
+        payload["batch_id"] = _enriched_batch_id(payload)
     return payload
 
 
@@ -1308,6 +1405,36 @@ def sign_trace(key: Any, payload: Mapping[str, Any]) -> dict[str, Any]:
     return _sign_domain(key, TRACE_SIGNING_DOMAIN, payload)
 
 
+def carries_observability_enrichment(payload: Mapping[str, Any]) -> bool:
+    """Whether the actual signed payload (not the queued copy) used additive keys."""
+
+    if payload.get("schema") == REPORT_ACTION_SCHEMA:
+        return "model_id" in payload or "team_label" in payload
+    return any(
+        _DECISION_OPTIONAL_KEYS.intersection(row) for row in payload.get("decisions", ())
+    ) or any(_TRACE_ENRICHMENT_KEYS.intersection(row) for row in payload.get("traces", ()))
+
+
+def _enriched_batch_id(payload: Mapping[str, Any]) -> str:
+    # Go receipts bind the batch ID to the record bytes (excluding nonce/ts).
+    # A lost response can be retried after a capability change. The two wire
+    # projections need distinct receipts but keep the same per-record identities.
+    stable = {k: v for k, v in payload.items() if k not in ("nonce", "ts", "batch_id")}
+    return hashlib.sha256(
+        b"guard-observability-enrichment-v1\x00" + canonical_json(stable)
+    ).hexdigest()[:32]
+
+
+def is_wire_rejection(status_code: int | None, code: str) -> bool:
+    # Both supported Go parsers return this pair before accepting a malformed write.
+    # Never use a timeout, generic 4xx/5xx, or permission error as a rollback signal.
+    return status_code == 400 and code == "guard_invalid_request"
+
+
+def _matches_batch_receipt(result: Any, envelope: Mapping[str, Any]) -> bool:
+    return isinstance(result, Mapping) and result.get("batch_id") == envelope["payload"]["batch_id"]
+
+
 def send_traces(transport: GuardTraceTransport, envelope: Mapping[str, Any]) -> IngestResult:
     """Send one trace batch; never raises (a failure is a classified result)."""
 
@@ -1315,7 +1442,9 @@ def send_traces(transport: GuardTraceTransport, envelope: Mapping[str, Any]) -> 
         result = transport.guard_ingest_traces(envelope)
     except Exception as exc:  # noqa: BLE001 -- classified, never propagated
         code = str(getattr(exc, "code", "") or "guard_trace_ingest_failed")
-        return IngestResult(classify(code), code)
+        return IngestResult(classify(code), code, status_code=getattr(exc, "status_code", None))
+    if not _matches_batch_receipt(result, envelope):
+        return IngestResult("retry", "guard_batch_receipt_missing")
     rejected = 0
     codes: list[tuple[str, str]] = []
     if isinstance(result, Mapping):
@@ -1349,6 +1478,7 @@ def build_report_action_payload(
     model_id: str | None = None,
     guardrails_enabled: bool | None = None,
     critical_override: bool | None = None,
+    observability_enrichment: bool = False,
 ) -> dict[str, Any]:
     """Build ``guard_report_action_v2`` payload for ``POST /v1/guard/report-actions``."""
 
@@ -1385,11 +1515,11 @@ def build_report_action_payload(
         if not _valid_trace_optional_field("client_version", client_version):
             raise ValueError("invalid guard report client_version")
         payload["client_version"] = client_version
-    if team_label is not None:
+    if observability_enrichment is True and team_label is not None:
         if not _valid_trace_optional_field("team_label", team_label):
             raise ValueError("invalid guard report team_label")
         payload["team_label"] = team_label
-    if model_id is not None:
+    if observability_enrichment is True and model_id is not None:
         if not _valid_trace_optional_field("model_id", model_id):
             raise ValueError("invalid guard report model_id")
         payload["model_id"] = model_id
@@ -1469,6 +1599,7 @@ class IngestResult:
     #: need the CODE for exactly one decision: a posture ``guard_day_closed`` is
     #: "too late", so that week is dropped rather than recorded as delivered.
     rejected_codes: tuple[tuple[str, str], ...] = field(default_factory=tuple)
+    status_code: int | None = None
 
 
 def classify(code: str) -> str:
@@ -1498,7 +1629,9 @@ def send(transport: GuardIngestTransport, envelope: Mapping[str, Any]) -> Ingest
         result = transport.guard_ingest(envelope)
     except Exception as exc:  # noqa: BLE001 -- classified, never propagated
         code = str(getattr(exc, "code", "") or "guard_ingest_failed")
-        return IngestResult(classify(code), code)
+        return IngestResult(classify(code), code, status_code=getattr(exc, "status_code", None))
+    if not _matches_batch_receipt(result, envelope):
+        return IngestResult("retry", "guard_batch_receipt_missing")
     refused: tuple[str, ...] = ()
     rejected = 0
     codes: list[tuple[str, str]] = []

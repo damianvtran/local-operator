@@ -116,7 +116,6 @@ _SECRET_DETAIL_KEYS = frozenset(
     {"webhook_url", "secret", "signing_secret", "token", "api_key", "password"}
 )
 _NOTIFICATION_RULE_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,63}$")
-_NOTIFICATION_GUARDRAIL_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,95}$")
 _NOTIFICATION_RULE_SEVERITIES = frozenset({"critical", "high", "medium", "low"})
 _NOTIFICATION_RULE_EVENT_TYPES = frozenset(
     {
@@ -606,6 +605,8 @@ def _fmt_cost_with_split(row: Mapping[str, Any]) -> str:
     if not any(
         k in row for k in ("billed_usd_cost", "subscription_usd_cost", "unattributed_usd_cost")
     ):
+        if row.get("billing_mode") == "unknown" and est > 0.0:
+            return f"{base} (estimated_or_unclassified={base})"
         return base
     billed = _finite_number(row.get("billed_usd_cost"))
     sub = _finite_number(row.get("subscription_usd_cost"))
@@ -614,12 +615,13 @@ def _fmt_cost_with_split(row: Mapping[str, Any]) -> str:
         return base
     billed_val = billed if billed is not None and billed >= 0.0 else 0.0
     sub_val = sub if sub is not None and sub >= 0.0 else 0.0
-    unattr_val = unattr if unattr is not None and unattr >= 0.0 else 0.0
+    # Trace detail can omit the remainder; aggregate reads carry it explicitly.
+    unattr_val = max(0.0, unattr) if unattr is not None else max(0.0, est - billed_val - sub_val)
     if est == 0.0 and billed_val == 0.0 and sub_val == 0.0 and unattr_val == 0.0:
         return base
-    split_parts = [f"api={_fmt_usd(billed_val)}", f"sub_equiv={_fmt_usd(sub_val)}"]
-    if unattr_val > 0.0:
-        split_parts.append(f"unattributed={_fmt_usd(unattr_val)}")
+    split_parts = [f"billed={_fmt_usd(billed_val)}", f"subscription_api_equiv={_fmt_usd(sub_val)}"]
+    if round(unattr_val, 6) > 0.0:
+        split_parts.append(f"estimated_or_unclassified={_fmt_usd(unattr_val)}")
     return f"{base} ({', '.join(split_parts)})"
 
 
@@ -1289,6 +1291,8 @@ def _project_one_notification_rule(rule: Mapping[str, Any]) -> dict[str, Any]:
     raw_scope = _safe_text(rule.get("recipient_scope") or "", cap=32).lower()
     recipient_scope = raw_scope if raw_scope in _NOTIFICATION_RULE_RECIPIENT_SCOPES else "unknown"
 
+    from local_operator.guard.decisions import RULE_CLASSES
+
     guardrail_ids: list[str] = []
     seen_gids: set[str] = set()
     raw_gids = rule.get("guardrail_ids")
@@ -1296,16 +1300,10 @@ def _project_one_notification_rule(rule: Mapping[str, Any]) -> dict[str, Any]:
         for gid in raw_gids:
             if not isinstance(gid, str):
                 continue
-            clean_gid = _safe_text(gid, cap=96)
-            if (
-                clean_gid
-                and "://" not in clean_gid
-                and _NOTIFICATION_GUARDRAIL_ID_RE.fullmatch(clean_gid) is not None
-                and clean_gid not in seen_gids
-            ):
-                seen_gids.add(clean_gid)
-                guardrail_ids.append(clean_gid)
-                if len(guardrail_ids) >= 50:
+            if gid in RULE_CLASSES and gid not in seen_gids:
+                seen_gids.add(gid)
+                guardrail_ids.append(gid)
+                if len(guardrail_ids) == len(RULE_CLASSES):
                     break
 
     raw_count = rule.get("recipient_count")
@@ -1317,7 +1315,7 @@ def _project_one_notification_rule(rule: Mapping[str, Any]) -> dict[str, Any]:
     else:
         recipient_count = 0
 
-    projected: dict[str, Any] = {
+    return {
         "id": rule_id,
         "enabled": enabled,
         "min_severity": min_severity,
@@ -1327,10 +1325,6 @@ def _project_one_notification_rule(rule: Mapping[str, Any]) -> dict[str, Any]:
         "guardrail_ids": guardrail_ids,
         "recipient_count": recipient_count,
     }
-    name = _safe_text(rule.get("name") or "", cap=120)
-    if name:
-        projected["name"] = name
-    return projected
 
 
 def _project_notification_rules(raw: Mapping[str, Any]) -> dict[str, Any]:
@@ -1391,14 +1385,7 @@ def _format_notification_rules(org_name: str, data: Mapping[str, Any]) -> str:
                 json.dumps(gid, ensure_ascii=False) for gid in rule["guardrail_ids"][:10]
             )
             bits.append(f"guardrails=[{gids_q}]")
-        name = rule.get("name")
-        rule_id = rule["id"] or "rule"
-        if name:
-            # Older servers may still send a free-text rule name; quote it as untrusted data.
-            quoted_name = json.dumps(name, ensure_ascii=False)
-            header = f"{rule_id} {quoted_name}" if rule["id"] else quoted_name
-        else:
-            header = rule_id
+        header = rule["id"] or "rule"
         lines.append(f"- [{status_tag}] {header} (" + ", ".join(bits) + ")")
     return "\n".join(lines)
 

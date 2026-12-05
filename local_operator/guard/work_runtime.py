@@ -45,7 +45,7 @@ from . import activity as _act
 from . import decisions as _dec
 from . import diagnostics as _diag
 from . import ingest, install_key
-from .consent import GuardConsentHost, guard_consent_path
+from .consent import GuardConsentHost, guard_consent_path, read_observability_enrichment
 from .local_checker import VERDICT_WORK_ONLY, check_session
 from .session_scope import (
     SHARE_STATE_CHECKING,
@@ -1309,6 +1309,9 @@ class WorkV2Uploader:
 
         today = _dt.datetime.fromtimestamp(self._clock(), _dt.UTC).date()
         min_day = (today - _dt.timedelta(days=V2_TTL_DAYS)).isoformat()
+        # One wire observation per live destination flush, never persisted. The same
+        # bearer makes the writes, and preparation below rechecks local authority.
+        enriched: bool | None = None
 
         # 1. Event families batches (`POST /v1/guard/ingest`, guard_batch_v2, NO posture).
         event_ceiling: int | None = None
@@ -1323,6 +1326,7 @@ class WorkV2Uploader:
                 install_id=install_id,
                 min_day=min_day,
                 ceiling=event_ceiling,
+                enriched=enriched is True,
             )
             if prep["status"] != "ready":
                 if not any_work_found and prep["status"] != "empty":
@@ -1332,6 +1336,11 @@ class WorkV2Uploader:
                     return report
                 break
             any_work_found = True
+            if enriched is None:
+                # Only read status for an eligible, nonempty upload. The next
+                # preparation rechecks local authority after this round trip.
+                enriched = read_observability_enrichment(client, tenant_id, install_id) is True
+                continue
             chunk: dict[str, list[QueuedV2Row]] = prep["chunk"]
             all_rows: list[QueuedV2Row] = prep["all_rows"]
             envelope: dict[str, Any] = prep["envelope"]
@@ -1339,6 +1348,15 @@ class WorkV2Uploader:
 
             # HTTP send runs strictly OUTSIDE handoff_lock (S-5 / MINOR-4).
             res = ingest.send(client, envelope)
+            if self._enriched_invalid(res, envelope):
+                if ingest.is_wire_rejection(res.status_code, res.code) and (
+                    read_observability_enrichment(client, tenant_id, install_id) is False
+                ):
+                    # Re-prepare under the handoff lock and sign the deterministic legacy
+                    # projection; queue rows and per-record IDs stay unchanged.
+                    enriched = False
+                    continue
+                res = ingest.IngestResult("retry", res.code)
             if res.kind == "resign":
                 if event_resigns_left > 0:
                     event_resigns_left -= 1
@@ -1393,6 +1411,7 @@ class WorkV2Uploader:
                 install_id=install_id,
                 min_day=min_day,
                 ceiling=trace_ceiling,
+                enriched=enriched is True,
             )
             if prep["status"] != "ready":
                 if not any_work_found and prep["status"] != "empty":
@@ -1402,12 +1421,22 @@ class WorkV2Uploader:
                     return report
                 break
             any_work_found = True
+            if enriched is None:
+                enriched = read_observability_enrichment(client, tenant_id, install_id) is True
+                continue
             chunk_traces: list[QueuedV2Row] = prep["rows"]
             envelope = prep["envelope"]
             namespace_epoch = prep["namespace_epoch"]
 
             # HTTP send runs strictly OUTSIDE handoff_lock (S-5 / MINOR-4).
             tres = ingest.send_traces(client, envelope)
+            if self._enriched_invalid(tres, envelope):
+                if ingest.is_wire_rejection(tres.status_code, tres.code) and (
+                    read_observability_enrichment(client, tenant_id, install_id) is False
+                ):
+                    enriched = False
+                    continue
+                tres = ingest.IngestResult("retry", tres.code)
             if tres.kind == "resign":
                 if trace_resigns_left > 0:
                     trace_resigns_left -= 1
@@ -1454,6 +1483,13 @@ class WorkV2Uploader:
             report.skipped = "nothing_to_send"
         return report
 
+    @staticmethod
+    def _enriched_invalid(result: ingest.IngestResult, envelope: Mapping[str, Any]) -> bool:
+        # Do not retire queued data when a mixed-version server refused only the wire.
+        return result.code == "guard_invalid_request" and ingest.carries_observability_enrichment(
+            envelope["payload"]
+        )
+
     def _gate_destination_locked(
         self,
         *,
@@ -1498,6 +1534,7 @@ class WorkV2Uploader:
         install_id: str,
         min_day: str,
         ceiling: int | None,
+        enriched: bool,
     ) -> dict[str, Any]:
         with handoff_lock(self._config_dir):
             skip, consent, scope_store, live_gen, key = self._gate_destination_locked(
@@ -1549,6 +1586,7 @@ class WorkV2Uploader:
                 namespace_epoch=namespace_epoch,
                 families=families,
                 ts=int(self._clock()),
+                observability_enrichment=enriched,
             )
             envelope = ingest.sign(key, payload)
             return {
@@ -1569,6 +1607,7 @@ class WorkV2Uploader:
         install_id: str,
         min_day: str,
         ceiling: int | None,
+        enriched: bool,
     ) -> dict[str, Any]:
         with handoff_lock(self._config_dir):
             skip, consent, scope_store, live_gen, key = self._gate_destination_locked(
@@ -1613,8 +1652,9 @@ class WorkV2Uploader:
                 collection_rev=int(consent["collection_rev"]),
                 revocation_gen=int(consent["revocation_gen"]),
                 namespace_epoch=namespace_epoch,
-                traces=[r.body for r in valid_traces],
+                traces=[ingest.trace_for_upload(r.body) for r in valid_traces],
                 ts=int(self._clock()),
+                observability_enrichment=enriched,
             )
             envelope = ingest.sign_trace(key, payload)
             return {
@@ -1665,10 +1705,17 @@ class WorkV2Uploader:
             # Re-validate every stored JSON body against its closed grammar before signing
             # so a hand-edited SQLite row is retired alone without blocking valid rows.
             if row.family == FAMILY_TRACES:
-                if not ingest.validate_trace_record(row.body):
+                # A row queued by an earlier build may have enrichment this
+                # build would no longer sign. Validate the still-usable core.
+                if not ingest.validate_trace_record(
+                    ingest.legacy_trace(ingest.trace_for_upload(row.body))
+                ):
                     discard.append(row.id)
                     continue
-            elif not ingest.validate_record(row.family, row.body):
+            elif not ingest.validate_record(
+                row.family,
+                ingest.legacy_event(row.family, row.body),
+            ):
                 discard.append(row.id)
                 continue
             ok_session = session_ok_cache.get(row.session_id)

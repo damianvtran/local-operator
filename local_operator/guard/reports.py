@@ -475,14 +475,44 @@ def send_settings_report(
         diag = {}
     resolved_harness = harness if harness is not None else diag.get("harness")
     resolved_version = client_version if client_version is not None else diag.get("client_version")
-    resolved_team = team_label if team_label is not None else diag.get("team_label")
-    resolved_model = model_id if model_id is not None else diag.get("model_id")
+    # The session can prove its tenant, but not that a display name is in
+    # that tenant's Hub catalogue. Do not send a locally named team on a report.
+    resolved_model = ingest.canonical_observability_model(
+        model_id if model_id is not None else diag.get("model_id")
+    )
     resolved_enabled = (
         guardrails_enabled if guardrails_enabled is not None else diag.get("guardrails_enabled")
     )
     resolved_override = (
         critical_override if critical_override is not None else diag.get("critical_override")
     )
+
+    enriched = _consent.read_observability_enrichment(client, tenant, install_id) is True
+
+    def check_live_before_write() -> None:
+        # Status is a wire observation, and the read can outlive the consent or
+        # account which admitted this settings gesture. Recheck before writing.
+        current = next((c for c in host.live_consents() if c["tenant"] == tenant), None)
+        if (
+            host.namespace_reset_pending()
+            or host.enrolled_install_id() != install_id
+            or current is None
+            or int(current["revocation_gen"]) != revocation_gen
+            or current.get("namespace_epoch") != observed_epoch
+            or "reports" not in set(current["scopes"])
+        ):
+            raise GuardReportRefused(
+                "guard_not_sharing", "Guard sharing stopped before the report could be sent."
+            )
+        if used_person_client:
+            resolved_now = eligibility.person_client(root)
+            if resolved_now is None or (
+                step1_account is not None and resolved_now[1] != step1_account
+            ):
+                raise GuardReportRefused(
+                    "guard_account_changed",
+                    "Signed-in Radient account changed; report was not sent.",
+                )
 
     try:
         action_payload = ingest.build_report_action_payload(
@@ -496,19 +526,33 @@ def send_settings_report(
             rule_source=rule_source,
             harness=resolved_harness,
             client_version=resolved_version,
-            team_label=resolved_team,
             model_id=resolved_model,
             guardrails_enabled=resolved_enabled,
             critical_override=resolved_override,
+            observability_enrichment=enriched,
         )
     except ValueError as exc:
         raise GuardReportRefused("report_metadata_invalid", str(exc)) from None
-    action_envelope = ingest.sign_report_action(key, action_payload)
-    try:
-        action_res = client.guard_create_report_action_v2(action_envelope)
-    except Exception as exc:  # noqa: BLE001
-        code = str(getattr(exc, "code", "") or "guard_report_action_failed")
-        raise GuardReportRefused(code, "Could not create Guard report action.") from None
+    while True:
+        check_live_before_write()
+        action_envelope = ingest.sign_report_action(key, action_payload)
+        try:
+            action_res = client.guard_create_report_action_v2(action_envelope)
+        except Exception as exc:  # noqa: BLE001
+            code = str(getattr(exc, "code", "") or "guard_report_action_failed")
+            if (
+                ingest.carries_observability_enrichment(action_payload)
+                and ingest.is_wire_rejection(getattr(exc, "status_code", None), code)
+                and _consent.read_observability_enrichment(client, tenant, install_id) is False
+            ):
+                # A specific 400 means no action was created. Keep the original
+                # nonce and binding; do not retry a possibly-created action.
+                action_payload = {
+                    k: v for k, v in action_payload.items() if k not in ("team_label", "model_id")
+                }
+                continue
+            raise GuardReportRefused(code, "Could not create Guard report action.") from None
+        break
 
     if not isinstance(action_res, Mapping):
         raise GuardReportRefused(

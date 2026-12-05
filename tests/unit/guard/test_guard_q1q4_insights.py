@@ -19,7 +19,7 @@ import json
 import sqlite3
 import threading
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -127,6 +127,13 @@ class _GuardQ1Q4Server:
         self.get_requests: list[tuple[str, dict[str, list[str]], str]] = []
         self.get_responses: dict[str, tuple[int, dict[str, Any]]] = {}
         self._action_seq = 0
+        self.write_hook: (
+            Callable[[str, dict[str, Any]], tuple[int, dict[str, Any]] | None] | None
+        ) = None
+        self.get_responses["/v1/guard/status"] = (
+            200,
+            {"result": {"status": "sharing", "observability_enrichment_v1": True}},
+        )
         self.flush_event = threading.Event()
 
         owner = self
@@ -160,6 +167,17 @@ class _GuardQ1Q4Server:
                     return
                 self._send(reply[0], reply[1])
 
+            def _override_write(self, path: str, body: dict[str, Any]) -> bool:
+                reply = owner.write_hook(path, body) if owner.write_hook is not None else None
+                if reply is None:
+                    return False
+                if reply[0] == 0:
+                    # The write can have committed without a transport receipt.
+                    self.close_connection = True
+                else:
+                    self._send(*reply)
+                return True
+
             def do_POST(self) -> None:  # noqa: N802
                 parsed = urlsplit(self.path)
                 body = self._read_json()
@@ -184,6 +202,8 @@ class _GuardQ1Q4Server:
                         pub = owner.enrolled_keys[payload["install_id"]]
                         _verify_envelope(pub, ingest.BATCH_SIGNING_DOMAIN, body)
                         owner.ingests.append(body)
+                    if self._override_write(parsed.path, body):
+                        return
                     self._send(
                         200,
                         {
@@ -204,6 +224,8 @@ class _GuardQ1Q4Server:
                         _verify_envelope(pub, ingest.TRACE_SIGNING_DOMAIN, body)
                         owner.traces.append(body)
                         owner.flush_event.set()
+                    if self._override_write(parsed.path, body):
+                        return
                     self._send(
                         200,
                         {
@@ -227,6 +249,8 @@ class _GuardQ1Q4Server:
                         owner._action_seq += 1
                         aid = f"act_{owner._action_seq:04d}"
                         digest = f"sha256:{owner._action_seq:064x}"
+                    if self._override_write(parsed.path, body):
+                        return
                     self._send(
                         200,
                         {
@@ -913,7 +937,9 @@ def test_seamless_auto_selected_team_emits_enriched_trace_and_batch_without_star
     assert promoted2 == 1
     assert guard_server.flush_event.wait(timeout=5.0)
     assert len(guard_server.traces) == 2
-    assert guard_server.traces[1]["payload"]["traces"][0]["model_id"] == "gpt-5.4"
+    # The upload remains actionable without a public catalogue match.
+    assert "model_id" not in guard_server.traces[1]["payload"]["traces"][0]
+    assert guard_server.traces[1]["payload"]["traces"][0]["provider"] == "openai"
 
     # Switching mid-session to an unselected team stops collection cleanly!
     WR.on_session_team_changed(tmp_path, sid, unselected_team_id)
@@ -3520,7 +3546,7 @@ def test_decision_record_attribution_enrichment_auto_and_finish_gated_plus_sanit
     assert promoted == 2
     auto_dec = guard_server.ingests[-1]["payload"]["decisions"][0]
     assert auto_dec["harness"] == "local-operator"
-    assert auto_dec["team_label"] == "Local Operator Development"
+    assert "team_label" not in auto_dec  # local display label is not a Hub registry value
     assert auto_dec["model_id"] == "gemini-4-neon"
     assert auto_dec["guardrails_enabled"] is True
     assert auto_dec["critical_override"] is True
@@ -3580,10 +3606,10 @@ def test_decision_record_attribution_enrichment_auto_and_finish_gated_plus_sanit
     fin_decisions = guard_server.ingests[-1]["payload"]["decisions"]
     assert len(fin_decisions) == 2
     assert fin_decisions[0]["model_id"] == "claude-opus-4-6"
-    assert fin_decisions[1]["model_id"] == "gpt-5.4"
+    assert "model_id" not in fin_decisions[1]  # no shipped catalogue entry
     for row in fin_decisions:
         assert row["harness"] == "local-operator"
-        assert row["team_label"] == "Local Operator Development"
+        assert "team_label" not in row
         assert row["guardrails_enabled"] is True
         assert row["critical_override"] is True
 
@@ -3628,6 +3654,7 @@ def test_report_v2_optional_team_label_and_model_id_plus_legacy_digest_preservat
         kind="excessive_guardrail",
         ts=1_764_900_000,
         nonce="0" * 32,
+        observability_enrichment=True,
         team_label="Local Operator Development",
         model_id="gemini-4-neon",
     )
@@ -3640,6 +3667,7 @@ def test_report_v2_optional_team_label_and_model_id_plus_legacy_digest_preservat
             revocation_gen=0,
             kind="other",
             ts=1_764_900_000,
+            observability_enrichment=True,
             team_label="team " + _SYNTH_RAD,
         )
     with pytest.raises(ValueError):
@@ -3649,6 +3677,7 @@ def test_report_v2_optional_team_label_and_model_id_plus_legacy_digest_preservat
             revocation_gen=0,
             kind="other",
             ts=1_764_900_000,
+            observability_enrichment=True,
             model_id="/Users/alice/.ssh/id_rsa",
         )
 
@@ -3667,7 +3696,7 @@ def test_report_v2_optional_team_label_and_model_id_plus_legacy_digest_preservat
     with WR.active_work_session(tmp_path, sid_a, team_id=team_a):
         assert WR.begin_active_trace(team_id=team_a) is not None
         WR.set_turn_context(tmp_path, sid_a, model_id="gemini-4-neon", team_label="Acme Eng")
-        # Same tenant -> auto-populates team_label & model_id!
+        # Same tenant -> auto-populates the known model; local team label stays local.
         reports.send_settings_report(
             tmp_path,
             ORG_A,
@@ -3679,7 +3708,7 @@ def test_report_v2_optional_team_label_and_model_id_plus_legacy_digest_preservat
             key_store=key_store,
         )
         same_org_payload = guard_server.report_actions[-1]["payload"]
-        assert same_org_payload["team_label"] == "Acme Eng"
+        assert "team_label" not in same_org_payload
         assert same_org_payload["model_id"] == "gemini-4-neon"
 
         # Different tenant (ORG_B) while ORG_A session active -> MUST NOT leak ORG_A context!
@@ -3723,7 +3752,7 @@ def test_report_v2_optional_team_label_and_model_id_plus_legacy_digest_preservat
     assert res["receipt_id"].startswith("rcpt_")
     assert captured_call["team_label"] == "Acme Eng"
     assert captured_call["model_id"] == "claude-opus-4-6"
-    assert guard_server.report_actions[-1]["payload"]["team_label"] == "Acme Eng"
+    assert "team_label" not in guard_server.report_actions[-1]["payload"]
     assert guard_server.report_actions[-1]["payload"]["model_id"] == "claude-opus-4-6"
 
 
@@ -3756,6 +3785,7 @@ def test_trace_v2_new_enrichment_fields_validation_and_sanitization() -> None:
         revocation_gen=0,
         ts=1_764_900_000,
         traces=[full_trace],
+        observability_enrichment=True,
     )
     wire = batch["traces"][0]
     assert wire["billing_mode"] == "mixed"
@@ -3765,12 +3795,7 @@ def test_trace_v2_new_enrichment_fields_validation_and_sanitization() -> None:
     assert wire["retry_breakdown"] == {"rate_limit": 2, "timeout": 1}
     assert wire["cache_break_breakdown"] == {"tools_changed": 2, "compaction": 1}
     assert wire["cache_missed_tokens"] == 42_000
-    assert wire["mcp_unhealthy_servers"] == [
-        {"name": "google-workspace", "status": "auth-required"},
-        {"name": "launchdarkly", "status": "disconnected"},
-    ]
-    assert wire["stale_team_names"] == ["Local Operator Development"]
-    assert wire["stale_skill_names"] == ["minerva-admin-apis", "minerva-doctor"]
+    assert {"mcp_unhealthy_servers", "stale_team_names", "stale_skill_names"}.isdisjoint(wire)
 
     # Negative controls rejected by validate_trace_record.
     bad_cases: list[dict[str, Any]] = [
@@ -3857,8 +3882,8 @@ def test_trace_v2_new_enrichment_fields_validation_and_sanitization() -> None:
             "stale_skill_names": ["Minerva-Doctor", "/etc/passwd", "minerva-doctor"],
         }
     )
-    assert cleaned["billing_mode"] == "mixed"
-    assert cleaned["billed_usd_cost"] + cleaned["subscription_usd_cost"] <= 1.0 + 0.00001
+    assert {"billing_mode", "billed_usd_cost", "subscription_usd_cost"}.isdisjoint(cleaned)
+    assert cleaned["estimated_usd_cost"] == 1.0
     assert cleaned["error_breakdown"] == {"provider_rate_limit": 2}
     assert cleaned["retry_breakdown"] == {"rate_limit": 3}
     assert cleaned["cache_break_breakdown"] == {"tools_changed": 4}
@@ -3905,7 +3930,7 @@ def test_extract_turn_telemetry_billing_basis_split() -> None:
     assert sub_turn["subscription_usd_cost"] == pytest.approx(0.20)
     assert "billed_usd_cost" not in sub_turn
 
-    # 2. Billed (billed + estimated)
+    # 2. Only the confirmed receipt is billed, even if PAYGO had a catalogue price.
     billed_turn = diag.extract_turn_telemetry(
         session=cloud_session,
         new_messages=[
@@ -3916,14 +3941,17 @@ def test_extract_turn_telemetry_billing_basis_split() -> None:
             ),
             SimpleNamespace(
                 usage=Usage(
-                    input_tokens=500, output_tokens=100, usd_cost=0.05, billing_basis="estimated"
+                    input_tokens=500,
+                    output_tokens=100,
+                    estimated_usd_cost=0.05,
+                    billing_basis="estimated",
                 )
             ),
         ],
     )
-    assert billed_turn["billing_mode"] == "billed"
+    assert billed_turn["billing_mode"] == "mixed"
     assert billed_turn["estimated_usd_cost"] == pytest.approx(0.20)
-    assert billed_turn["billed_usd_cost"] == pytest.approx(0.20)
+    assert billed_turn["billed_usd_cost"] == pytest.approx(0.15)
     assert "subscription_usd_cost" not in billed_turn
 
     # 3. Mixed (billed + subscription_api_equivalent)
@@ -4425,9 +4453,12 @@ def test_guard_tool_cost_split_structured_advisories_diagnostics_and_notificatio
     usage_res = _run_tool({"action": "usage_adoption"})
     assert not usage_res.is_error
     usage_txt = _text(usage_res)
-    assert "est_cost=$1221.00 (api=$420.00, sub_equiv=$801.00)" in usage_txt
-    assert "est_cost=$1271.00 (api=$420.00, sub_equiv=$801.00, unattributed=$50.00)" in usage_txt
-    assert "est_cost=$801.00 (api=$0.00, sub_equiv=$801.00)" in usage_txt
+    assert "est_cost=$1221.00 (billed=$420.00, subscription_api_equiv=$801.00)" in usage_txt
+    assert (
+        "est_cost=$1271.00 (billed=$420.00, subscription_api_equiv=$801.00, "
+        "estimated_or_unclassified=$50.00)" in usage_txt
+    )
+    assert "est_cost=$801.00 (billed=$0.00, subscription_api_equiv=$801.00)" in usage_txt
     assert "Cache breaks: tools_changed=14, compaction=3 (missed_tokens=245000)" in usage_txt
 
     # 2. my_insights: cost split + cache breaks.
@@ -4463,7 +4494,7 @@ def test_guard_tool_cost_split_structured_advisories_diagnostics_and_notificatio
     me_res = _run_tool({"action": "my_insights"})
     assert not me_res.is_error
     me_txt = _text(me_res)
-    assert "est_cost=$55.00 (api=$15.00, sub_equiv=$40.00)" in me_txt
+    assert "est_cost=$55.00 (billed=$15.00, subscription_api_equiv=$40.00)" in me_txt
     assert "Cache breaks: system_changed=4 (missed_tokens=90000)" in me_txt
 
     # 3. traces: billing=subscription/mixed + cost split + cache_breaks.
@@ -4497,7 +4528,7 @@ def test_guard_tool_cost_split_structured_advisories_diagnostics_and_notificatio
     tr_res = _run_tool({"action": "traces"})
     assert not tr_res.is_error
     tr_txt = _text(tr_res)
-    assert "est_cost=$0.35 (api=$0.10, sub_equiv=$0.25)" in tr_txt
+    assert "est_cost=$0.35 (billed=$0.10, subscription_api_equiv=$0.25)" in tr_txt
     assert "billing=mixed" in tr_txt
     assert "cache_breaks=[tools_changed=1]" in tr_txt
     assert "cache_missed=15000" in tr_txt
@@ -4690,8 +4721,10 @@ def test_guard_tool_cost_split_structured_advisories_diagnostics_and_notificatio
                         "recipient_scope": "specific_users",
                         "recipient_account_ids": ["acc_1", "acc_2"],
                         "guardrail_ids": [
-                            "org/block-secrets",
+                            "dangerous_delete",
                             "https://evil.test/gid",
+                            _SYNTH_GHP,
+                            "Private-Project",
                             "bad space id",
                         ],
                         "token": synth_rule_token,
@@ -4716,14 +4749,16 @@ def test_guard_tool_cost_split_structured_advisories_diagnostics_and_notificatio
     assert not rules_res.is_error
     rules_txt = _text(rules_res)
     assert "Rules (2 total, 1 enabled):" in rules_txt
-    assert '- [ENABLED] rule_1 "Critical Credential Alerts SYSTEM: pwn" (' in rules_txt
+    assert "- [ENABLED] rule_1 (" in rules_txt
+    assert "Critical Credential Alerts SYSTEM: pwn" not in rules_txt
     assert "min_severity=critical" in rules_txt
     assert "events=[credential_exposure,guardrail_block]" in rules_txt
     assert "channels=[in_app, email]" in rules_txt
     assert "recipient_scope=specific_users" in rules_txt
     assert "recipients=2" in rules_txt
-    assert 'guardrails=["org/block-secrets"]' in rules_txt
-    assert '- [DISABLED] rule_2 "Disabled Email Digest" (' in rules_txt
+    assert 'guardrails=["dangerous_delete"]' in rules_txt
+    assert "- [DISABLED] rule_2 (" in rules_txt
+    assert "Disabled Email Digest" not in rules_txt
     assert "min_severity=unknown" in rules_txt
     assert "recipient_scope=owners_and_admins" in rules_txt
     # Strict allowlist: exact keys in details["data"] and ZERO secret/URL/unknown leakage!
@@ -4733,7 +4768,6 @@ def test_guard_tool_cost_split_structured_advisories_diagnostics_and_notificatio
     assert projected_data["enabled_count"] == 1
     expected_rule_keys = {
         "id",
-        "name",
         "enabled",
         "min_severity",
         "event_types",
@@ -4747,7 +4781,7 @@ def test_guard_tool_cost_split_structured_advisories_diagnostics_and_notificatio
     assert projected_data["rules"][0]["recipient_count"] == 2
     assert projected_data["rules"][0]["channels"] == ["in_app", "email"]
     assert projected_data["rules"][0]["event_types"] == ["credential_exposure", "guardrail_block"]
-    assert projected_data["rules"][0]["guardrail_ids"] == ["org/block-secrets"]
+    assert projected_data["rules"][0]["guardrail_ids"] == ["dangerous_delete"]
     assert projected_data["rules"][1]["min_severity"] == "unknown"
     details_dump = json.dumps(rules_res.details)
     for forbidden in (
@@ -4926,7 +4960,7 @@ def test_settings_report_resolves_session_id_without_active_contextvar_and_isola
         session_id=sid_auto,
     )
     auto_a_payload = guard_server.report_actions[-1]["payload"]
-    assert auto_a_payload["team_label"] == "Acme Eng"
+    assert "team_label" not in auto_a_payload
     assert auto_a_payload["model_id"] == "gemini-4-neon"
 
     # Same sid_auto sent against ORG_B -> different tenant MUST omit team_label & model_id!
@@ -4976,7 +5010,7 @@ def test_settings_report_resolves_session_id_without_active_contextvar_and_isola
         session_id=sid_explicit_b,
     )
     exp_b_payload = guard_server.report_actions[-1]["payload"]
-    assert exp_b_payload["team_label"] == "Beta Ops"
+    assert "team_label" not in exp_b_payload
     assert exp_b_payload["model_id"] == "claude-opus-4-6"
 
     # Same ORG_B explicit session passed when reporting to ORG_A -> MUST omit context!
@@ -5027,7 +5061,7 @@ def test_settings_report_resolves_session_id_without_active_contextvar_and_isola
         session_id=sid_auto,
     )
     assert captured_kwargs["session_id"] == sid_auto
-    assert guard_server.report_actions[-1]["payload"]["team_label"] == "Acme Eng"
+    assert "team_label" not in guard_server.report_actions[-1]["payload"]
     assert guard_server.report_actions[-1]["payload"]["model_id"] == "gemini-4-neon"
 
 
@@ -5194,7 +5228,7 @@ def test_trace_cost_split_microdollar_bound_parity() -> None:
     over_micro = {"estimated_usd_cost": 0.000001, "billed_usd_cost": 0.01}
     assert ingest.validate_trace_record(_sample_trace(over_micro)) is False
     clamped = ingest.sanitize_trace_enrichment(over_micro)
-    assert clamped == {"estimated_usd_cost": 0.000001, "billed_usd_cost": 0.000001}
+    assert clamped == {"estimated_usd_cost": 0.000001}
     assert ingest.validate_trace_record(_sample_trace(clamped)) is True
 
     # Exact +10 microdollar boundary accepted; +11 microdollars rejected.
@@ -5347,7 +5381,7 @@ def test_guard_tool_notification_rules_s1_allowlisted_summary_without_name(
                         "channels": ["in_app", "email"],
                         "recipient_scope": "specific_users",
                         "recipient_count": 3,
-                        "guardrail_ids": ["org/block-secrets"],
+                        "guardrail_ids": ["dangerous_delete"],
                     },
                     {
                         "id": "rule_2",
@@ -5375,7 +5409,7 @@ def test_guard_tool_notification_rules_s1_allowlisted_summary_without_name(
     assert (
         "- [ENABLED] rule_1 (min_severity=high, events=[credential_exposure,guardrail_block], "
         "channels=[in_app, email], recipient_scope=specific_users, recipients=3, "
-        'guardrails=["org/block-secrets"])'
+        'guardrails=["dangerous_delete"])'
     ) in txt
     assert (
         "- [DISABLED] rule_2 (min_severity=low, events=[excessive_guardrail], "
@@ -5402,3 +5436,331 @@ def test_guard_tool_notification_rules_s1_allowlisted_summary_without_name(
         assert "name" not in rule_obj
     assert data["rules"][0]["recipient_count"] == 3
     assert data["rules"][1]["recipient_count"] == 0
+
+
+# Strict legacy fields transcribed from agent-server@7c73938d's signed DTOs.
+_LEGACY_DECISION = {"record_id", "schema", "day", "outcome", "rule_class", "tool_class"}
+_LEGACY_TRACE_FIXTURE = {
+    "trace_id",
+    "day",
+    "workflow_class",
+    "outcome",
+    "spans",
+    "model_id",
+    "provider",
+    "team_label",
+    "harness",
+    "guardrails_enabled",
+    "estimated_usd_cost",
+    "mcp_unhealthy_count",
+    "stale_teams_count",
+    "stale_skills_count",
+}
+
+
+@pytest.mark.parametrize(
+    "family,path,id_key",
+    [
+        ("decisions", "/v1/guard/ingest", "record_id"),
+        ("traces", "/v1/guard/traces", "trace_id"),
+    ],
+)
+@pytest.mark.parametrize(
+    "scenario", ["rollback", "mixed", "lost", "no_receipt", "legacy", "untyped"]
+)
+def test_signed_writer_negotiates_without_losing_records(
+    tmp_path: Path,
+    guard_server: _GuardQ1Q4Server,
+    family: str,
+    path: str,
+    id_key: str,
+    scenario: str,
+) -> None:
+    key_store = _MemoryKeyStore()
+    install_id = _bootstrap_org_consent(tmp_path, guard_server, key_store)
+    team_id = _create_team(tmp_path, "release-team")
+    pol = WS.WorkScopeStore(tmp_path).set_selected_teams(ACCOUNT, ORG_A, [team_id])
+    sid = "guard_wire_upgrade"
+    _make_session_dir(tmp_path, sid)
+    day = datetime.now(UTC).date().isoformat()
+    record = (
+        dict(
+            record_id="f" * 32,
+            schema=gd.DECISION_SCHEMA,
+            day=day,
+            outcome="block",
+            rule_class="dangerous_delete",
+            tool_class="shell",
+            model_id="gemini-4-neon",
+            team_label="Private Project",
+            harness="local-operator",
+            guardrails_enabled=False,
+        )
+        if family == "decisions"
+        else _sample_trace(
+            {
+                "day": day,
+                "provider": "google-vertex",
+                "model_id": "gemini-4-neon",
+                "harness": "local-operator",
+                "team_label": "Release Team",
+                "guardrails_enabled": False,
+                "estimated_usd_cost": 0.30,
+                "billed_usd_cost": 0.10,
+                "subscription_usd_cost": 0.10,
+                "billing_mode": "mixed",
+                "mcp_unhealthy_count": 1,
+                "stale_teams_count": 1,
+                "stale_skills_count": 1,
+                "mcp_unhealthy_servers": [{"name": "private-project", "status": "disconnected"}],
+                "stale_team_names": ["Private Project"],
+                "stale_skill_names": ["private-project"],
+            }
+        )
+    )
+    queue = V2Q.GuardV2Queue(tmp_path)
+    assert (
+        queue.promote(
+            account_id=ACCOUNT,
+            tenant_id=ORG_A,
+            install_id=install_id,
+            team_id=team_id,
+            session_id=sid,
+            policy_gen=pol.policy_gen,
+            **{family: [record]},
+        )
+        == 1
+    )
+    uploader = WR.WorkV2Uploader(
+        tmp_path, transport_factory=lambda: (guard_server.client(), ACCOUNT), key_store=key_store
+    )
+    keys = _LEGACY_DECISION if family == "decisions" else _LEGACY_TRACE_FIXTURE
+    status_path = "/v1/guard/status"
+    legacy = (200, {"result": {"status": "sharing"}})
+    modern = guard_server.get_responses[status_path]
+    if scenario in ("lost", "no_receipt", "legacy"):
+        guard_server.get_responses[status_path] = legacy
+    elif scenario == "untyped":
+        guard_server.get_responses[status_path] = (
+            200,
+            {"result": {"status": "sharing", "observability_enrichment_v1": 1}},
+        )
+    server_accepts_enrichment = scenario in ("lost", "no_receipt")
+    attempts: list[dict[str, Any]] = []
+    receipts: dict[str, bytes] = {}
+    stored: set[str] = set()
+    duplicate_count = 0
+
+    def write(request_path: str, envelope: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        nonlocal duplicate_count
+        assert request_path == path
+        payload = envelope["payload"]
+        attempts.append(payload)
+        row = payload[family][0]
+        if set(row) - keys and not server_accepts_enrichment:
+            if scenario == "rollback":
+                guard_server.get_responses[status_path] = legacy
+            return 400, {"code": "guard_invalid_request"}
+        batch_id = payload["batch_id"]
+        # Same shape as Go EventsDigest/RecordsDigest (no posture on this batch).
+        digest = C.canonical_json({k: v for k, v in payload.items() if k not in ("nonce", "ts")})
+        if batch_id in receipts and receipts[batch_id] != digest:
+            return 409, {"code": "guard_replay"}
+        receipts[batch_id] = digest
+        duplicate_count += int(row[id_key] in stored)
+        stored.add(row[id_key])
+        if len(attempts) == 1 and scenario in ("lost", "no_receipt"):
+            guard_server.get_responses[status_path] = modern
+            return (0 if scenario == "lost" else 200), {}
+        return 200, {"result": {"batch_id": batch_id, "replayed": False}}
+
+    guard_server.write_hook = write
+    first = uploader.flush_destination(ACCOUNT, ORG_A, install_id)
+    if scenario in ("mixed", "lost", "no_receipt"):
+        assert first.results == ["retry"]
+        assert len(attempts) == 1
+        pending = queue.pending_for_destination(ACCOUNT, ORG_A, install_id, family)
+        assert [r.body for r in pending] == [record]
+        server_accepts_enrichment = True
+        assert uploader.flush_destination(ACCOUNT, ORG_A, install_id).results == ["accepted"]
+    else:
+        assert first.results == ["accepted"]
+    assert queue.pending_count_for_session(sid) == 0
+    assert stored == {record[id_key]}
+    assert duplicate_count == (1 if scenario in ("lost", "no_receipt") else 0)
+    assert all(a[family][0][id_key] == record[id_key] for a in attempts)
+    legacy_index = -1 if scenario == "rollback" else 0
+    if scenario != "mixed":
+        legacy_payload = attempts[legacy_index]
+        assert legacy_payload[family] == [{k: v for k, v in record.items() if k in keys}]
+        expected_id = (
+            ingest.batch_id_for(ORG_A, {family: legacy_payload[family]})
+            if family == "decisions"
+            else ingest.trace_batch_id_for(ORG_A, legacy_payload[family])
+        )
+        assert legacy_payload["batch_id"] == expected_id
+    if scenario in ("rollback", "mixed", "lost", "no_receipt"):
+        assert len(attempts) == 2
+        assert (attempts[0]["batch_id"] == attempts[1]["batch_id"]) == (scenario == "mixed")
+        modern_payload = attempts[0] if scenario in ("rollback", "mixed") else attempts[1]
+        assert set(modern_payload[family][0]) - keys
+        assert "Private Project" not in json.dumps(modern_payload)
+        assert "private-project" not in json.dumps(modern_payload)
+    else:
+        assert len(attempts) == 1
+    assert all(
+        q == {"tenant": [ORG_A], "install_id": [install_id]} and auth == "Bearer test-jwt-q1q4"
+        for p, q, auth in guard_server.get_requests
+        if p == status_path
+    )
+
+
+@pytest.mark.parametrize(
+    "scenario", ["legacy", "rollover", "ambiguous", "still_capable", "status_failed"]
+)
+def test_signed_report_only_retries_definitive_rollback(
+    tmp_path: Path,
+    guard_server: _GuardQ1Q4Server,
+    scenario: str,
+) -> None:
+    key_store = _MemoryKeyStore()
+    _bootstrap_org_consent(tmp_path, guard_server, key_store)
+    path = "/v1/guard/status"
+    legacy = 200, {"result": {"status": "sharing"}}
+    if scenario == "legacy":
+        guard_server.get_responses[path] = legacy
+
+    def write(_path: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]] | None:
+        if "model_id" not in body["payload"]:
+            return None
+        if scenario == "ambiguous":
+            return 0, {}
+        if scenario == "rollover":
+            guard_server.get_responses[path] = legacy
+        elif scenario == "status_failed":
+            guard_server.get_responses[path] = 503, {"code": "unavailable"}
+        return 400, {"code": "guard_invalid_request"}
+
+    guard_server.write_hook = write
+
+    def send() -> reports.ReportReceipt:
+        return reports.send_settings_report(
+            tmp_path,
+            ORG_A,
+            "other",
+            capability=True,
+            signature=None,
+            transport=guard_server.client(),
+            key_store=key_store,
+            surface="tui",
+            model_id="publishers/google/models/gemini-4-neon@default",
+            team_label="Private Project",
+        )
+
+    if scenario in ("legacy", "rollover"):
+        send()
+        assert len(guard_server.report_consumes) == 1
+    else:
+        with pytest.raises(reports.GuardReportRefused):
+            send()
+        assert not guard_server.report_consumes
+    attempts = [a["payload"] for a in guard_server.report_actions]
+    assert len(attempts) == (2 if scenario == "rollover" else 1)
+    assert ("model_id" in attempts[0]) == (scenario != "legacy")
+    if scenario == "rollover":
+        assert attempts[0]["model_id"] == "gemini-4-neon"
+        assert {k: v for k, v in attempts[0].items() if k != "model_id"} == attempts[1]
+    assert all("team_label" not in attempt for attempt in attempts)
+
+
+@pytest.mark.parametrize(
+    "amounts,valid",
+    [
+        ({"billed_usd_cost": 0.0000004}, False),
+        ({"estimated_usd_cost": 0.0, "subscription_usd_cost": 0.0000004}, False),
+        ({"estimated_usd_cost": 0.0000004, "billed_usd_cost": 0.0000005}, False),
+        ({"estimated_usd_cost": 0.0000004, "billed_usd_cost": 0.0000004}, True),
+        ({"estimated_usd_cost": 0.0000015, "billed_usd_cost": 0.0000125}, False),
+        (
+            {
+                "estimated_usd_cost": 0.000001,
+                "billed_usd_cost": 0.0000065,
+                "subscription_usd_cost": 0.0000045,
+            },
+            False,
+        ),
+        ({"estimated_usd_cost": 0.0000005, "billed_usd_cost": 0.0000005}, True),
+    ],
+)
+def test_go_microdollar_boundaries(amounts: dict[str, float], valid: bool) -> None:
+    assert ingest.validate_trace_record(_sample_trace(amounts)) is valid
+    scrubbed = ingest.sanitize_trace_enrichment(amounts)
+    assert ingest.validate_trace_record(_sample_trace(scrubbed))
+    if not valid:
+        assert {"billed_usd_cost", "subscription_usd_cost"}.isdisjoint(scrubbed)
+    if amounts.get("estimated_usd_cost") == 0.0000005:
+        assert scrubbed == {"estimated_usd_cost": 0.000001, "billed_usd_cost": 0.000001}
+
+
+@pytest.mark.parametrize(
+    "raw,canonical",
+    [
+        ("gemini-4@001", None),
+        ("gemini-4-neon@default", "gemini-4-neon"),
+        ("gemini-2.5-pro@default", None),
+        ("claude-sonnet-4-5@20250929", "claude-sonnet-4-5-20250929"),
+        ("claude-opus-4-1@20250805", None),
+        ("claude-3-7-sonnet@20250219", "claude-3-7-sonnet-20250219"),
+        ("publishers/google/models/gemini-4-neon", "gemini-4-neon"),
+        ("Unregistered-Private-Model", None),
+    ],
+)
+def test_enriched_model_wire_uses_registered_vertex_aliases(
+    raw: str, canonical: str | None
+) -> None:
+    assert ingest.canonical_observability_model(raw) == canonical
+
+
+def test_trace_label_grammar_keeps_normal_legacy_slugs() -> None:
+    safe = _sample_trace(
+        {
+            "model_id": "gemini-3-flash-preview-customtools",
+            "team_label": "ml-infrastructure-production-v2-team",
+        }
+    )
+    payload = ingest.build_trace_payload(
+        tenant=ORG_A,
+        install_id="inst_1",
+        collection_rev=1,
+        revocation_gen=0,
+        ts=1_764_900_000,
+        nonce="0" * 32,
+        traces=[safe],
+    )
+    assert payload["traces"] == [safe]
+    for key in ("model_id", "team_label"):
+        assert not ingest.validate_trace_record(
+            _sample_trace({key: "label.0123456789abcdef01234567"})
+        )
+
+
+@pytest.mark.parametrize(
+    "basis,receipt", [("billed", None), ("estimated", 0.5), ("estimated", None)]
+)
+def test_guard_estimates_do_not_become_confirmed_charges(basis: str, receipt: float | None) -> None:
+    telemetry = diag.extract_turn_telemetry(
+        new_messages=[
+            SimpleNamespace(
+                usage=Usage(
+                    billing_basis=basis,
+                    usd_cost=receipt,
+                    estimated_usd_cost=0.5,
+                )
+            )
+        ]
+    )
+    assert telemetry["estimated_usd_cost"] == 0.5
+    assert telemetry["billing_mode"] == "unknown"
+    assert "billed_usd_cost" not in telemetry
+    assert "subscription_usd_cost" not in telemetry
+    assert guard_tool._fmt_cost_with_split(telemetry) == "$0.50 (estimated_or_unclassified=$0.50)"
