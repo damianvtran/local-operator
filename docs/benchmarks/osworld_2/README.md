@@ -18,10 +18,14 @@ The [OSWorld 2.1 benchmark catalog](../../../benchmarks/osworld_2_1/README.md) i
 
 Local Operator completed one more task in each pair, but **accuracy was inconclusive and Local Operator spent more**. This is an exploratory matched pilot with native product tools, not a leaderboard submission or full-split confirmation.
 
-| Model · comparator | Strict completion (Local Operator vs. comparator) | Paired completion difference (95% CI; exact McNemar p) | Total wire spend (Local Operator vs. comparator) | Pooled spend ratio (95% CI) |
-| --- | ---: | ---: | ---: | ---: |
-| Claude Sonnet 5.5 · Claude Code 2.1.337 | 3/20 vs. 2/20 | +5 pp [−15, +25]; p = 1.000 | $31.37 vs. $21.95 | 1.43× [1.09, 1.77] |
-| GPT-6.2 Sol · Codex CLI 0.174.0 | 7/20 vs. 6/20 | +5 pp [−10, +20]; p = 1.000 | $48.77 vs. $16.54 | 2.95× [2.27, 3.82] |
+| Model · comparator | Strict completion (Local Operator vs. comparator) | Paired completion difference (95% CI; exact McNemar p) | Total wire spend (Local Operator vs. comparator) | Spend ratio (95% CI) |
+| :--- | ---: | ---: | ---: | ---: |
+| Claude Sonnet 5.5 · Claude Code 2.1.337 | 3/20 vs. 2/20 | +5 pp [−15, +25]; p = 1.000 | $31.37 vs. $21.95 | 1.43× [1.09,&nbsp;1.77] |
+| GPT-6.2 Sol · Codex CLI 0.174.0 | 7/20 vs. 6/20 | +5 pp [−10, +20]; p = 1.000 | $48.77 vs. $16.54 | 2.95× [2.27,&nbsp;3.82] |
+
+Strict completion requires an evaluator score of exactly `1.0`. The paired task-bootstrap confidence intervals for the completion difference and pooled spend ratio reflect variation across tasks, not repeat-run variability. Neither pair met the [preregistered joint accuracy-and-cost gate](../../../benchmarks/osworld_2_1/v2.1/matched-offline82/PROTOCOL.md#pilot-and-confirmatory-analysis).
+
+The exploratory, unadjusted exact Wilcoxon tests on paired task costs in USD gave p = 0.0042 (\*\*) for Sonnet and p < 0.0001 (\*\*\*) for Sol. The stars indicate **higher Local Operator spend** (\*\* p < 0.01; \*\*\* p < 0.001) and apply to the paired USD tests, not the pooled ratios.
 
 [Full pilot report and credential-free replay](../../../benchmarks/osworld_2_1/v2.1/matched-offline20/README.md) · [82-task confirmation protocol (pending)](../../../benchmarks/osworld_2_1/v2.1/matched-offline82/PROTOCOL.md)
 
@@ -31,7 +35,7 @@ Local Operator completed one more task in each pair, but **accuracy was inconclu
 
 ### Cache ablation (16 deterministic tasks)
 
-After PR #4826, mid-episode prefix-cache wipes fell from **87 to 25** on Sonnet 5.5 and **104 to 37** on Sol. Total wire spend on this subset fell **26.8%** on Sonnet and rose **9.0%** on Sol; both total-spend ratio intervals include 1.
+The [ablation](../../../benchmarks/osworld_2_1/v2.1/matched-offline20/README.md#31-controlled-16-task-deterministic-pr-4826-ablation-post-4826-vs-pre-4826) for [PR #4826](https://github.com/damianvtran/local-operator/pull/4826) observed fewer mid-episode prefix-cache wipes after enabling image compression and raising the stale-image flush threshold: **87 → 25** on Sonnet 5.5 and **104 → 37** on Sol. On this subset, observed total wire spend fell **26.8%** on Sonnet and rose **9.0%** on Sol; both spend-ratio intervals include 1. This before/after comparison within Local Operator is separate from the 20-task pilot and does not establish a general spend reduction.
 
 ![PR #4826 ablation: mid-episode prefix-cache wipes and spend before and after the change on 16 non-judge tasks.](../../../benchmarks/osworld_2_1/v2.1/matched-offline20/figures/fig5_pr4826_cache_ablation.svg)
 
@@ -50,6 +54,8 @@ Each of three Local Operator configurations scored all 82 IDs: Kimi K3.1 Pro **3
 
 ![Recorded model cost and strict binary accuracy for the three descriptive offline-82 Local Operator configurations.](../../../benchmarks/osworld_2_1/figures/osworld21-pareto-cost-accuracy.svg)
 
+## Earlier OSWorld 2.0 and 2.1 campaign records
+
 **Historical baseline (2026-09-02):** one paid episode had failed on its first
 decision and no score existed at that point. The dated observations under
 [Status and honest limitations](#8-status-and-honest-limitations) preserve that
@@ -66,6 +72,8 @@ It preserves the historical v2.0 baseline here and distinguishes the measured
 main16 diagnostic from proposed, not-yet-run main17 work. See the
 [2026-11-20 o37 baseline](BASELINE_V21_O37_2026_11_20.md) for the completed
 77-attempt offline wave, its exact denominator and limits on comparison.
+
+For figures, data and replay files at their previous paths, see the [legacy tree before the catalog move](https://github.com/damianvtran/local-operator/tree/cb0be77a5d1111d12097d86bfcfcf66e38348113/docs/benchmarks/osworld_2).
 
 ## 1. The benchmark
 
