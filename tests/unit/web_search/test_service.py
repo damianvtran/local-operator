@@ -541,3 +541,44 @@ def test_an_absent_excluded_key_is_an_empty_exclusion_list() -> None:
     """No migration: absence IS the new default (an old config keeps working)."""
     assert coerce_search_settings({}).excluded_providers == []
     assert "excluded_providers" not in {"providers": ["duckduckgo"]}
+
+
+# -- Keenable: explicit-only, PR #4832 review ------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_keenable_stored_key_alone_and_forced_pin_do_not_dispatch(
+    tmp_path, monkeypatch
+) -> None:
+    """Neither a stored key nor a forced pin reaches Keenable without opt-in."""
+    from local_operator.providers.registry import store_provider_key
+
+    calls: list[str] = []
+
+    async def fake_keenable(*_args, **_kwargs):
+        calls.append("keenable")
+        raise AssertionError("Keenable must not be dispatched without opt-in")
+
+    monkeypatch.setitem(PROVIDERS, "keenable", replace(PROVIDERS["keenable"], search=fake_keenable))
+    store_provider_key("KEENABLE_API_KEY", "stored", base=_credentials(tmp_path))
+    settings = WebSearchSettings(
+        providers=["duckduckgo"],
+        excluded_providers=[v for v in PROVIDER_IDS if v not in ("duckduckgo", "keenable")],
+    )
+    service = WebSearchService(settings, _credentials(tmp_path))
+
+    assert "keenable" not in service.candidates()
+    with pytest.raises(RuntimeError, match=r"opt-in only.*search order <providers\.\.\.> keenable"):
+        await service.search("query", forced_provider="keenable")
+    assert calls == []
+
+
+def test_keenable_named_in_order_joins_the_chain_and_can_be_forced(tmp_path) -> None:
+    settings = WebSearchSettings(
+        providers=["duckduckgo", "keenable"],
+        excluded_providers=[v for v in PROVIDER_IDS if v not in ("duckduckgo", "keenable")],
+    )
+    service = WebSearchService(settings, _credentials(tmp_path))
+
+    assert service.candidates() == ["duckduckgo", "keenable"]
+    assert service.candidates(forced_provider="keenable") == ["keenable"]
