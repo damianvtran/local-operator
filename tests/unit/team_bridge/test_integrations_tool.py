@@ -39,6 +39,8 @@ from local_operator.tools.integrations_tool import (
 TENANT = "ten_acme"
 APP = "iap_" + "a" * 32
 CHANNEL = "bcv_" + "c" * 32
+CHANNEL_CANARY = "bcv_" + "d" * 32
+HOOK = "ihk_" + "3" * 32
 BASE = 1_700_000_000_000
 
 
@@ -53,6 +55,15 @@ class FakeServer:
         self.commitments: dict[str, dict[str, Any]] = {}
         self.minted: list[str] = []
         self.app_status = "draft"
+        self.app_scopes: list[str] = ["chat:write"]
+        self.app_revision = 1
+        self.channels: list[dict[str, Any]] = [
+            {"id": CHANNEL, "name": "alerts-prod", "installed_app_ids": []}
+        ]
+        self.installations: list[dict[str, Any]] = []
+        self.tokens: list[dict[str, Any]] = []
+        self.hooks: list[dict[str, Any]] = []
+        self.draft_credential: dict[str, Any] = {"kind": "token"}
         self.refuse: tuple[int, dict[str, Any]] | None = None
         self.dark = False
 
@@ -63,7 +74,7 @@ class FakeServer:
             "action": action,
             "confirmation_commitment": digest,
             "expires_at": "2026-11-18T12:15:00Z",
-            "revision": 1,
+            "revision": self.app_revision,
         }
 
     def _consume(self, body: dict[str, Any], action: str) -> tuple[int, dict[str, Any]] | None:
@@ -103,18 +114,20 @@ class FakeServer:
         body = body or {}
         if path == f"{root}/channels":
             return 200, {
-                "channels": [{"id": CHANNEL, "name": "alerts-prod", "installed_app_ids": []}],
+                "channels": list(self.channels),
                 "can_manage_integrations": True,
             }
         if path == f"{root}/apps" and method == "GET":
             return 200, {"apps": [], "app_summaries": [], "visibility": "full"}
         if path == f"{root}/apps" and method == "POST":
+            self.draft_credential = dict(body.get("initial_credential") or {"kind": "none"})
+            self.app_scopes = list(body["scopes"])
             return 201, {
                 "app": {
                     "id": APP,
                     "name": body["name"],
                     "status": "draft",
-                    "revision": 1,
+                    "revision": self.app_revision,
                     "scopes": body["scopes"],
                 },
                 "commitment": self._commit("publish"),
@@ -125,15 +138,16 @@ class FakeServer:
                 "app": {
                     "id": APP,
                     "name": "Alertmanager",
+                    "description": "Prod alert ingestion",
                     "status": self.app_status,
-                    "revision": 1,
-                    "scopes": ["chat:write"],
+                    "revision": self.app_revision,
+                    "scopes": list(self.app_scopes),
                     "proposed_channel_ids": [CHANNEL],
-                    "initial_credential": {"kind": "token"},
+                    "initial_credential": dict(self.draft_credential),
                 },
-                "installations": [],
-                "tokens": [],
-                "hooks": [],
+                "installations": list(self.installations),
+                "tokens": list(self.tokens),
+                "hooks": [dict(h) for h in self.hooks],
             }
         if path == f"{root}/apps/{APP}/publish":
             if body.get("prepare"):
@@ -142,6 +156,23 @@ class FakeServer:
             if refused:
                 return refused
             self.app_status = "active"
+            if self.draft_credential.get("kind") == "hook":
+                created = {
+                    "id": HOOK,
+                    "name": self.draft_credential.get("name", "Alertmanager"),
+                    "vendor": self.draft_credential.get("vendor", "alertmanager"),
+                    "status": "off",
+                    "revision": 1,
+                    "routes": list(self.draft_credential.get("destinations") or []),
+                }
+                self.hooks = [created]
+                self.installations = [{"id": "ins_1", "conversation_id": CHANNEL}]
+                return 200, {
+                    "app": {"id": APP, "name": "Alertmanager", "status": "active"},
+                    "installations": [{"conversation_id": CHANNEL}],
+                    "hook": dict(created),
+                    "secret": self._secret("rdi_hk_"),
+                }
             return 200, {
                 "app": {"id": APP, "name": "Alertmanager", "status": "active"},
                 "installations": [{"conversation_id": CHANNEL}],
@@ -166,17 +197,48 @@ class FakeServer:
                 },
                 "secret": self._secret("rdi_at_"),
             }
-        if path == f"{root}/apps/{APP}/hooks":
+        if path == f"{root}/apps/{APP}/hooks" and method == "POST":
             if body.get("prepare"):
                 return 200, {"prepared": True, "commitment": self._commit("create_hook")}
             refused = self._consume(body, "create_hook")
             if refused:
                 return refused
+            created = {
+                "id": HOOK,
+                "name": body.get("name", "Alerts"),
+                "vendor": body["vendor"],
+                "status": "off",
+                "revision": 1,
+                "routes": list(body.get("destinations") or []),
+            }
+            self.hooks.append(created)
             return 201, {
-                "hook": {"id": "ihk_" + "3" * 32, "vendor": body["vendor"], "status": "off"},
-                "ingest_path": "/v1/integrations/hooks/ihk_" + "3" * 32,
+                "hook": dict(created),
+                "ingest_path": f"/v1/integrations/hooks/{HOOK}",
                 "secret": self._secret("rdi_hk_"),
             }
+        if method == "PATCH" and path.startswith(f"{root}/apps/{APP}/hooks/"):
+            hook_id = path.rsplit("/", 1)[-1]
+            hook = next((h for h in self.hooks if h.get("id") == hook_id), None)
+            if hook is None:
+                return 404, {
+                    "error": "The integration resource was not found.",
+                    "code": "not_found",
+                }
+            if body.get("status") == "on":
+                if body.get("prepare"):
+                    return 200, {"prepared": True, "commitment": self._commit("patch_hook")}
+                refused = self._consume(body, "patch_hook")
+                if refused:
+                    return refused
+                hook["status"] = "on"
+                hook["revision"] = int(hook.get("revision") or 1) + 1
+                return 200, {"hook": dict(hook)}
+            if body.get("status") == "off":
+                hook["status"] = "off"
+                hook["revision"] = int(hook.get("revision") or 1) + 1
+                return 200, {"hook": dict(hook)}
+            return 400, {"error": "unsupported hook patch", "code": "invalid_request"}
         if path == f"{root}/apps/{APP}/installations":
             if body.get("prepare"):
                 return 200, {"prepared": True, "commitment": self._commit("install")}
@@ -688,3 +750,417 @@ def test_the_card_explains_chat_history_in_plain_words_as_read_only(rig: Rig) ->
         assert record is not None
         question = record["questions"][0]["question"]
         assert f"chat:history ({expected})" in question, (locale, question)
+
+
+# ---------------------------------------------------------------------------
+# get_app, enable_hook, and disable_hook (console-free hook lifecycle)
+# ---------------------------------------------------------------------------
+
+
+def _seed_hook(
+    rig: Rig,
+    *,
+    hook_id: str = HOOK,
+    status: str = "off",
+    name: str = "Prod alerts",
+    vendor: str = "alertmanager",
+    revision: int = 2,
+    routes: list[dict[str, Any]] | None = None,
+    canary: str | None = CHANNEL_CANARY,
+) -> dict[str, Any]:
+    rig.server.app_status = "active"
+    rig.server.app_scopes = ["alerts:ingest", "chat:write"]
+    rig.server.channels = [
+        {"id": CHANNEL, "name": "alerts-prod", "installed_app_ids": [APP]},
+        {"id": CHANNEL_CANARY, "name": "alerts-canary", "installed_app_ids": [APP]},
+    ]
+    hook = {
+        "id": hook_id,
+        "name": name,
+        "vendor": vendor,
+        "status": status,
+        "auth_mode": "bearer",
+        "revision": revision,
+        "routes": (
+            routes
+            if routes is not None
+            else [
+                {"match_labels": {"env": "prod"}, "target_conversation_id": CHANNEL},
+                {"match_labels": {"sev": "p1"}, "target_conversation_id": CHANNEL},
+            ]
+        ),
+        "canary_conversation_id": canary,
+        "unmatched_action": "canary",
+        "filters": {"min_severity": "warning"},
+    }
+    rig.server.hooks = [hook]
+    return hook
+
+
+def test_gated_method_and_path_support_enable_hook_and_refuse_unknown() -> None:
+    assert integ.gated_method("enable_hook") == "PATCH"
+    for op in ("publish_app", "mint_token", "rotate_token", "create_hook", "add_to_channel"):
+        assert integ.gated_method(op) == "POST"
+    assert (
+        integ.gated_path(TENANT, "enable_hook", {"app_id": APP, "hook_id": HOOK})
+        == f"/tenants/{TENANT}/integrations/apps/{APP}/hooks/{HOOK}"
+    )
+    with pytest.raises(integ.IntegrationRefusal) as exc:
+        integ.gated_method("disable_hook")
+    assert exc.value.state == "invalid"
+
+
+def test_get_app_returns_sanitized_metadata_and_zero_secrets(rig: Rig) -> None:
+    _seed_hook(rig, status="off")
+    inst_secret = "synth_inst_" + "never_shown"
+    token_secret = "rdi_at_" + "synthetic_token_never_shown"
+    hook_secret = "rdi_hk_" + "synthetic_hook_never_shown"
+    nested_secret = "synth_nested_" + "never_shown"
+    rig.server.installations = [
+        {
+            "id": "ins_1",
+            "conversation_id": CHANNEL,
+            "wake_min_severity": "critical",
+            "allow_deterministic_runbooks": True,
+            "secret": inst_secret,
+        }
+    ]
+    rig.server.tokens = [
+        {
+            "id": "itk_" + "5" * 32,
+            "label": "ci-deploy",
+            "prefix_hint": "AbCdEf",
+            "scopes": ["chat:write"],
+            "state": "active",
+            "expires_at": "2027-01-01T00:00:00Z",
+            "last_used_at": "2026-12-01T00:00:00Z",
+            "secret": token_secret,
+            "token_hash": "sha256:deadbeef",
+        }
+    ]
+    rig.server.hooks[0]["secret"] = hook_secret
+    rig.server.hooks[0]["secret_hash"] = "sha256:cafebabe"
+    rig.server.hooks[0]["filters"] = {"min_severity": "warning", "secret": nested_secret}
+
+    assert integrations_tool._approval_tier({"op": "get_app", "app_id": APP}) == "read"
+    out = rig.call(op="get_app", app_id=APP)
+    assert out["ok"] is True and out["op"] == "get_app" and out["tenant_id"] == TENANT
+    assert out["app"] == {
+        "id": APP,
+        "name": "Alertmanager",
+        "status": "active",
+        "scopes": ["alerts:ingest", "chat:write"],
+        "revision": 1,
+        "description": "Prod alert ingestion",
+    }
+    assert out["installations"] == [
+        {
+            "id": "ins_1",
+            "conversation_id": CHANNEL,
+            "wake_min_severity": "critical",
+            "allow_deterministic_runbooks": True,
+        }
+    ]
+    assert len(out["hooks"]) == 1
+    hook = out["hooks"][0]
+    assert hook["id"] == HOOK
+    assert hook["name"] == "Prod alerts"
+    assert hook["vendor"] == "alertmanager"
+    assert hook["status"] == "off"
+    assert hook["auth_mode"] == "bearer"
+    assert hook["revision"] == 2
+    assert hook["canary_conversation_id"] == CHANNEL_CANARY
+    assert hook["unmatched_action"] == "canary"
+    assert hook["filters"] == {"min_severity": "warning"}
+    assert hook["ingest_path"] == f"/v1/integrations/hooks/{HOOK}"
+    assert out["tokens"] == [
+        {
+            "id": "itk_" + "5" * 32,
+            "label": "ci-deploy",
+            "prefix_hint": "AbCdEf",
+            "scopes": ["chat:write"],
+            "state": "active",
+            "expires_at": "2027-01-01T00:00:00Z",
+            "last_used_at": "2026-12-01T00:00:00Z",
+        }
+    ]
+    transcript = rig.transcript_text()
+    for forbidden in (
+        token_secret,
+        hook_secret,
+        inst_secret,
+        nested_secret,
+        "deadbeef",
+        "cafebabe",
+        "token_hash",
+        "secret_hash",
+    ):
+        assert forbidden not in transcript
+
+
+def test_get_app_refuses_invalid_app_id_before_request(rig: Rig) -> None:
+    out = rig.call(op="get_app", app_id="../../admin")
+    assert out["state"] == "invalid"
+    assert all("admin" not in p for (_, p, _) in rig.server.calls)
+
+
+def test_create_hook_summary_notes_starts_off_and_enable_hook_op(rig: Rig) -> None:
+    rig.server.app_status = "active"
+    args = {
+        "op": "create_hook",
+        "app_id": APP,
+        "name": "Prod alerts",
+        "vendor": "alertmanager",
+        "channel_ids": [CHANNEL],
+        "secret_name": "RADIENT_AM_HOOK",
+    }
+    first = rig.call(**args)
+    assert first["state"] == "queued"
+    rig.answer(first["ask_id"], "Approve")
+    done = rig.call(**args)
+    assert done["state"] == "done"
+    assert done["hook"] == {
+        "id": HOOK,
+        "vendor": "alertmanager",
+        "status": "off",
+        "name": "Prod alerts",
+        "revision": 1,
+    }
+    assert done["ingest_path"] == f"/v1/integrations/hooks/{HOOK}"
+    assert "integrations op=enable_hook" in done["message"]
+    assert "RADIENT_AM_HOOK" in done["message"]
+
+
+def test_publish_app_with_initial_hook_supports_full_console_free_lifecycle(rig: Rig) -> None:
+    draft = _draft(
+        rig,
+        scopes=["alerts:ingest"],
+        credential="hook",
+        vendor="alertmanager",
+        secret_name="RADIENT_AM_INIT_HOOK",
+    )
+    assert draft["state"] == "queued"
+    rig.answer(draft["ask_id"], "Approve and publish")
+
+    published = rig.call(op="publish_app", app_id=APP)
+    assert published["state"] == "done"
+    assert published["hook"] == {
+        "id": HOOK,
+        "vendor": "alertmanager",
+        "status": "off",
+        "name": "Alertmanager",
+        "revision": 1,
+    }
+    assert published["ingest_path"] == f"/v1/integrations/hooks/{HOOK}"
+    assert "integrations op=enable_hook" in published["message"]
+    assert rig.store.get("RADIENT_AM_INIT_HOOK") == rig.server.minted[0].encode()
+
+    inspected = rig.call(op="get_app", app_id=APP)
+    assert inspected["hooks"][0]["status"] == "off"
+    assert inspected["hooks"][0]["ingest_path"] == f"/v1/integrations/hooks/{HOOK}"
+
+    queued_on = rig.call(op="enable_hook", app_id=APP, hook_id=HOOK)
+    assert queued_on["state"] == "queued"
+    rig.answer(queued_on["ask_id"], "Approve")
+    enabled = rig.call(op="enable_hook", app_id=APP, hook_id=HOOK)
+    assert enabled["state"] == "done" and enabled["hook"]["status"] == "on"
+
+    disabled = rig.call(op="disable_hook", app_id=APP, hook_id=HOOK)
+    assert disabled["state"] == "done" and disabled["hook"]["status"] == "off"
+    assert rig.server.minted[0] not in rig.transcript_text()
+
+
+def test_enable_hook_full_two_step_consent_lifecycle(rig: Rig) -> None:
+    _seed_hook(rig, status="off")
+    first = rig.call(op="enable_hook", app_id=APP, hook_id=HOOK)
+    assert first["state"] == "queued"
+    assert first["app_id"] == APP and first["hook_id"] == HOOK
+
+    # Prepare used PATCH on /hooks/{hook_id} with status=on + prepare=True.
+    prepare_calls = [
+        (m, p, b)
+        for (m, p, b) in rig.server.calls
+        if p.endswith(f"/hooks/{HOOK}") and (b or {}).get("prepare")
+    ]
+    assert prepare_calls == [
+        (
+            "PATCH",
+            f"/tenants/{TENANT}/integrations/apps/{APP}/hooks/{HOOK}",
+            {"status": "on", "prepare": True},
+        )
+    ]
+    assert rig.mutating_calls() == []
+
+    # Ask card names source, hook_name, app_name, org_name, deduplicated
+    # routes + canary channels, app scopes, and Credential: none.
+    record = rig.queue.find(first["ask_id"])
+    assert record is not None and record["status"] == "open"
+    question = record["questions"][0]
+    text_body = question["question"]
+    assert "Turn on alertmanager automation “Prod alerts” for “Alertmanager” in Acme?" in text_body
+    assert "Channels: #alerts-prod, #alerts-canary" in text_body
+    assert "alerts:ingest" in text_body and "chat:write" in text_body
+    assert "Credential: none." in text_body
+    assert [o["label"] for o in question["options"]] == ["Cancel", "Approve"]
+    assert question.get("recommended") is None
+
+    consent = rig.consent(first["ask_id"])
+    assert consent["integration_op"] == "enable_hook"
+    assert consent["credential"] == "" and consent["secret_name"] == ""
+    assert consent["review_snapshot"] == {
+        "revision": 1,
+        "channel_ids": [CHANNEL, CHANNEL_CANARY],
+        "scopes": ["alerts:ingest", "chat:write"],
+        "hook_id": HOOK,
+        "hook_revision": 2,
+    }
+
+    # Calling again before answer reuses the open card without hitting prepare.
+    before = len(rig.server.calls)
+    reused = rig.call(op="enable_hook", app_id=APP, hook_id=HOOK)
+    assert reused["state"] == "queued" and reused["ask_id"] == first["ask_id"]
+    assert [c for c in rig.server.calls[before:] if c[1] != "/messaging/status"] == []
+
+    # Human approves -> PATCH with frozen commitment and ask_ref flips status to "on".
+    frozen = consent["commitment"]
+    rig.answer(first["ask_id"], "Approve")
+    done = rig.call(op="enable_hook", app_id=APP, hook_id=HOOK)
+    assert done["ok"] is True and done["op"] == "enable_hook" and done["state"] == "done"
+    assert done["hook"] == {
+        "id": HOOK,
+        "vendor": "alertmanager",
+        "status": "on",
+        "name": "Prod alerts",
+        "revision": 3,
+    }
+    assert done["ingest_path"] == f"/v1/integrations/hooks/{HOOK}"
+    confirmed = [
+        (m, p, b)
+        for (m, p, b) in rig.server.calls
+        if p.endswith(f"/hooks/{HOOK}") and not (b or {}).get("prepare")
+    ]
+    assert confirmed == [
+        (
+            "PATCH",
+            f"/tenants/{TENANT}/integrations/apps/{APP}/hooks/{HOOK}",
+            {
+                "status": "on",
+                "confirmation_commitment": frozen,
+                "ask_ref": f"lop:s1:{first['ask_id']}",
+            },
+        )
+    ]
+
+    # Spent consent cannot be reused after disabling the hook: must queue a fresh ask.
+    off = rig.call(op="disable_hook", app_id=APP, hook_id=HOOK)
+    assert off["state"] == "done" and off["hook"]["status"] == "off"
+    re_enable = rig.call(op="enable_hook", app_id=APP, hook_id=HOOK)
+    assert re_enable["state"] == "queued" and re_enable["ask_id"] != first["ask_id"]
+    assert rig.server.hooks[0]["status"] == "off"
+
+
+def test_enable_hook_already_on_short_circuits_without_prepare_or_card(rig: Rig) -> None:
+    _seed_hook(rig, status="on")
+    out = rig.call(op="enable_hook", app_id=APP, hook_id=HOOK)
+    assert out["ok"] is True
+    assert out["op"] == "enable_hook"
+    assert out["state"] == "done"
+    assert out["already_on"] is True
+    assert out["hook"]["id"] == HOOK and out["hook"]["status"] == "on"
+    assert out["message"] == "This automation is already on."
+    assert rig.queue.records() == []
+    assert [c for c in rig.server.calls if c[0] == "PATCH"] == []
+
+
+def test_enable_hook_refuses_unknown_or_invalid_hook_id_without_prepare(rig: Rig) -> None:
+    _seed_hook(rig, status="off")
+    missing = rig.call(op="enable_hook", app_id=APP, hook_id="ihk_" + "9" * 32)
+    assert missing["state"] == "invalid"
+    assert rig.queue.records() == []
+    assert [c for c in rig.server.calls if c[0] == "PATCH"] == []
+
+    bad = rig.call(op="enable_hook", app_id=APP, hook_id="../../admin")
+    assert bad["state"] == "invalid"
+    assert all("admin" not in p for (_, p, _) in rig.server.calls)
+
+
+def test_enable_hook_decline_timeout_and_not_human_refuse_without_mutating(rig: Rig) -> None:
+    _seed_hook(rig, status="off")
+    # 1. Cancel -> declined, no retry without reask=True
+    first = rig.call(op="enable_hook", app_id=APP, hook_id=HOOK)
+    rig.answer(first["ask_id"], "Cancel")
+    assert rig.call(op="enable_hook", app_id=APP, hook_id=HOOK)["state"] == "declined"
+    assert rig.mutating_calls() == []
+
+    # 2. Timeout -> timed_out, reask=True files fresh card
+    rig.now[0] += 1
+    second = rig.call(op="enable_hook", app_id=APP, hook_id=HOOK, reask=True)
+    assert second["state"] == "queued" and second["ask_id"] != first["ask_id"]
+    rig.now[0] += (integ.ASK_TIMEOUT_S + 5) * 1000
+    assert rig.call(op="enable_hook", app_id=APP, hook_id=HOOK)["state"] == "timed_out"
+    assert rig.mutating_calls() == []
+
+    # 3. Withdrawn answered_in_chat -> not_human or timed_out, never mutates
+    rig.now[0] += 1
+    third = rig.call(op="enable_hook", app_id=APP, hook_id=HOOK, reask=True)
+    assert third["state"] == "queued"
+    rig.queue.withdraw(
+        third["ask_id"],
+        reason="answered_in_chat",
+        answers={integ.QUESTION_ID: ["Approve"]},
+    )
+    assert rig.call(op="enable_hook", app_id=APP, hook_id=HOOK)["state"] in (
+        "not_human",
+        "timed_out",
+    )
+    assert rig.mutating_calls() == []
+
+    # 3b. Withdrawn moot -> not_human, never mutates
+    rig.now[0] += 1
+    moot = rig.call(op="enable_hook", app_id=APP, hook_id=HOOK, reask=True)
+    assert moot["state"] == "queued"
+    rig.queue.withdraw(moot["ask_id"], reason="moot")
+    assert rig.call(op="enable_hook", app_id=APP, hook_id=HOOK)["state"] == "not_human"
+    assert rig.mutating_calls() == []
+
+    # 4. Typed text answer -> not_human, never mutates
+    rig.now[0] += 1
+    fourth = rig.call(op="enable_hook", app_id=APP, hook_id=HOOK, reask=True)
+    rig.answer(fourth["ask_id"], "go ahead")
+    assert rig.call(op="enable_hook", app_id=APP, hook_id=HOOK)["state"] == "not_human"
+    assert rig.mutating_calls() == []
+
+
+def test_disable_hook_runs_ungated_patch_and_refuses_invalid_ids(rig: Rig) -> None:
+    _seed_hook(rig, status="on")
+    assert integrations_tool._approval_tier({"op": "disable_hook", "app_id": APP}) == "write"
+    assert (
+        integrations_tool._describe_approval(
+            {"op": "disable_hook", "app_id": APP, "hook_id": HOOK}, "/"
+        )
+        == f"integrations disable_hook {APP} {HOOK}"
+    )
+
+    out = rig.call(op="disable_hook", app_id=APP, hook_id=HOOK)
+    assert out["ok"] is True
+    assert out["op"] == "disable_hook"
+    assert out["state"] == "done"
+    assert out["hook"] == {
+        "id": HOOK,
+        "vendor": "alertmanager",
+        "status": "off",
+        "name": "Prod alerts",
+        "revision": 3,
+    }
+    assert out["message"] == "Automation turned off on Radient."
+    assert rig.queue.records() == []
+    assert [(m, p, b) for (m, p, b) in rig.server.calls if m == "PATCH"] == [
+        ("PATCH", f"/tenants/{TENANT}/integrations/apps/{APP}/hooks/{HOOK}", {"status": "off"})
+    ]
+
+    before = len(rig.server.calls)
+    bad_hook = rig.call(op="disable_hook", app_id=APP, hook_id="not-a-hook")
+    assert bad_hook["state"] == "invalid"
+    bad_app = rig.call(op="disable_hook", app_id="../bad", hook_id=HOOK)
+    assert bad_app["state"] == "invalid"
+    assert [c for c in rig.server.calls[before:] if c[0] == "PATCH"] == []
