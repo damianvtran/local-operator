@@ -609,9 +609,9 @@ async def test_an_abandoned_proof_read_failure_is_logged_not_left_unretrieved(
                 if read_ref is not None:
                     await asyncio.wait_for(completed.wait(), timeout=30)
             gc.collect()
-            assert read_ref is not None and read_ref() is None, (
-                "the abandoned task must be collected"
-            )
+            assert (
+                read_ref is not None and read_ref() is None
+            ), "the abandoned task must be collected"
         finally:
             loop.set_exception_handler(previous_handler)
 
