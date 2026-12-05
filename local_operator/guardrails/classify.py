@@ -125,6 +125,8 @@ class Verdict:
     #: Steering notes a LOW verdict carries to the agent (``GuardOutcome.warnings``):
     #: today the facts behind a finished-foreign-worktree LOW (item A).
     warnings: list[str] = field(default_factory=list)
+    #: A pathless refusal, not a ranked path a judge or an ask could clear.
+    vanished_delete_operands: bool = False
 
     @property
     def critical_targets(self) -> list[RankedTarget]:
@@ -4421,7 +4423,7 @@ def classify_bash(
         env=env,
         home=home,
     )
-    return classify_targets(
+    verdict = classify_targets(
         resolution.targets,
         resolution.opaque_reasons,
         env=env,
@@ -4433,4 +4435,15 @@ def classify_bash(
         globstar=resolution.globstar,
         # ``or``: a test that stubs the helper with ``lambda *_: False`` means none.
         exact_cleanup=_literal_worktree_remove(command, resolution.targets) or frozenset(),
+    )
+    if not resolution.vanished_delete_operands:
+        return verdict
+    # Rank all real paths first: a critical target elsewhere in the shell
+    # call still wins. No path or LOW cleanup notice should be invented here.
+    return dataclasses.replace(
+        verdict,
+        risk=max(verdict.risk, Risk.HIGH),
+        reasons=[*verdict.reasons, "all deletion operands of an rm/grm invocation expanded away"],
+        warnings=[],
+        vanished_delete_operands=True,
     )
