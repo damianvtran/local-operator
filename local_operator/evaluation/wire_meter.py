@@ -8,9 +8,9 @@ Key guarantees:
 
 * **Loopback-only binding.** Strictly binds ``127.0.0.1`` (never ``0.0.0.0``),
   defaulting to ephemeral ``port=0``.
-* **True SSE pass-through streaming.** Relays response chunks as they arrive
-  over HTTP/1.1 chunked transfer encoding with per-chunk flushing so streaming
-  clients never stall waiting for buffered completion.
+* **SSE pass-through streaming.** Relays upstream chunks as they arrive,
+  including keepalives and semantic completion. Only the HTTP zero chunk
+  waits for ledger commit.
 * **Authoritative wire telemetry.** Records one JSONL ledger entry per HTTP
   attempt (success, 4xx/5xx, transport failure, or controller-side budget cap),
   extracting ``wire_served_model`` strictly from wire frames (never falling
@@ -19,6 +19,9 @@ Key guarantees:
   per-request list rate-card USD.
 * **Controller-side spend stop.** Checks ``cumulative_usd >= max_usd`` under
   lock before contacting upstream and returns HTTP ``402`` locally once tripped.
+  With a cap, admission waits for any SSE stream that has relayed (or is
+  about to relay) semantic completion to settle, or returns HTTP ``503`` if
+  still pending. This does not reserve spend for other in-flight requests.
 * **Secret hygiene.** Resolves ``upstream_api_key_env`` strictly from process
   environment, strips client auth headers when substituting upstream auth, and
   scrubs all secret values and credential shapes before writing any ledger
@@ -28,7 +31,6 @@ Key guarantees:
 from __future__ import annotations
 
 import argparse
-import codecs
 import email.message
 import gzip
 import hashlib
@@ -40,7 +42,6 @@ import math
 import os
 import re
 import signal
-import socket
 import sys
 import threading
 import time
@@ -135,6 +136,11 @@ _BUDGET_CAP_BODY: bytes = json.dumps(
     },
     separators=(",", ":"),
 ).encode("utf-8")
+
+_BUDGET_PENDING_BODY = (
+    b'{"type":"error","error":{"type":"budget_pending",'
+    b'"message":"Previous SSE usage has not settled"}}'
+)
 
 
 def _validate_finite_nonneg_float(value: float, *, field_name: str) -> float:
@@ -873,48 +879,41 @@ class _WireUsageAccumulator:
 
 
 class _IncrementalSseParser:
-    """Line-buffered UTF-8 SSE event decoder safe across arbitrary TCP chunk splits."""
+    """Observe usage and completion independently of SSE byte relay."""
+
+    _LINE_END = re.compile(rb"\r\n|[\r\n]")
 
     def __init__(self, accumulator: _WireUsageAccumulator) -> None:
         self._accumulator = accumulator
-        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-        self._buffer = ""
+        self._buffer = b""
+        self._after_cr = False
         self._data_lines: list[str] = []
         self._event_name: str | None = None
         self._first_line: bool = True
+        self.completion_seen = False
 
     def feed(self, chunk: bytes) -> None:
         if not chunk:
             return
-        self._buffer += self._decoder.decode(chunk, final=False)
-        self._drain_lines()
+        # CR ends a line immediately: a client can dispatch on it before a
+        # possible LF arrives. Skip that LF for parsing only, not for relay.
+        if self._after_cr:
+            chunk = chunk.removeprefix(b"\n")
+        self._after_cr = chunk.endswith(b"\r")
+        # Line breaks cannot occur inside a UTF-8 codepoint, so split lines
+        # (and an initial BOM) can be decoded once their bytes are complete.
+        data = self._buffer + chunk
+        offset = 0
+        for end in self._LINE_END.finditer(data):
+            self._handle_line(data[offset : end.start()].decode("utf-8", errors="replace"))
+            offset = end.end()
+        self._buffer = data[offset:]
 
     def finish(self) -> None:
-        self._buffer += self._decoder.decode(b"", final=True)
         if self._buffer:
-            self._handle_line(self._buffer)
-            self._buffer = ""
+            self._handle_line(self._buffer.decode("utf-8", errors="replace"))
+            self._buffer = b""
         self._flush_event()
-
-    def _drain_lines(self) -> None:
-        while True:
-            idx_n = self._buffer.find("\n")
-            idx_r = self._buffer.find("\r")
-            if idx_n == -1 and idx_r == -1:
-                return
-            if idx_r != -1 and (idx_n == -1 or idx_r < idx_n):
-                if idx_r + 1 == len(self._buffer):
-                    # Wait for the next chunk in case \r\n is split across chunks.
-                    return
-                line = self._buffer[:idx_r]
-                if self._buffer[idx_r + 1] == "\n":
-                    self._buffer = self._buffer[idx_r + 2 :]
-                else:
-                    self._buffer = self._buffer[idx_r + 1 :]
-            else:
-                line = self._buffer[:idx_n]
-                self._buffer = self._buffer[idx_n + 1 :]
-            self._handle_line(line)
 
     def _handle_line(self, line: str) -> None:
         if self._first_line:
@@ -924,18 +923,11 @@ class _IncrementalSseParser:
         if not line:
             self._flush_event()
             return
-        if line.startswith(":"):
-            return
-        if line.startswith("event:"):
-            value = line[6:]
-            if value.startswith(" "):
-                value = value[1:]
+        field, _, value = line.partition(":")
+        value = value.removeprefix(" ")
+        if field == "event":
             self._event_name = value.strip() or None
-            return
-        if line.startswith("data:"):
-            value = line[5:]
-            if value.startswith(" "):
-                value = value[1:]
+        elif field == "data":
             self._data_lines.append(value)
 
     def _flush_event(self) -> None:
@@ -945,6 +937,16 @@ class _IncrementalSseParser:
             return
         raw = "\n".join(self._data_lines).strip()
         self._data_lines.clear()
+        if raw == "[DONE]" or event_name in {
+            "message_stop",
+            "response.completed",
+            "response.incomplete",
+            "response.failed",
+            "error",
+        }:
+            # A client can stop on the SSE event name or a sentinel even when
+            # the payload doesn't establish a successful provider completion.
+            self.completion_seen = True
         if not raw or raw == "[DONE]":
             return
         try:
@@ -955,6 +957,14 @@ class _IncrementalSseParser:
             return
         if isinstance(parsed, Mapping):
             self._accumulator.observe_sse_event(parsed, event_name=event_name)
+            self.completion_seen |= (
+                self._accumulator.saw_terminal_event or self._accumulator.stream_error is not None
+            )
+
+
+def _write_sse_chunk(handler: _WireMeterRequestHandler, data: bytes) -> None:
+    handler.wfile.write(f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n")
+    handler.wfile.flush()
 
 
 # ---------------------------------------------------------------------------
@@ -1096,6 +1106,11 @@ class WireMeterProxy:
     def __init__(self, config: WireMeterConfig) -> None:
         self._config = config
         self._lock = threading.Lock()
+        self._budget_cond = threading.Condition(self._lock)
+        self._settling_sse = 0
+        # Reuse the upstream connection-pool admission budget rather than
+        # holding a follow-up indefinitely behind a provider's SSE tail.
+        self._pool_timeout_s = min(30.0, config.upstream_timeout_s)
         self._inflight_lock = threading.Lock()
         self._inflight_cond = threading.Condition(self._inflight_lock)
         self._inflight_requests: int = 0
@@ -1175,7 +1190,7 @@ class WireMeterProxy:
             connect=min(30.0, self._config.upstream_timeout_s),
             read=self._config.upstream_timeout_s,
             write=min(120.0, self._config.upstream_timeout_s),
-            pool=min(30.0, self._config.upstream_timeout_s),
+            pool=self._pool_timeout_s,
         )
         # Disable ambient HTTP_PROXY env vars for loopback mock/local upstreams
         # so local tests are never hijacked by host proxy settings, and disable
@@ -1317,6 +1332,7 @@ class WireMeterProxy:
         refused_by_cap: bool,
         error: str | None,
         secrets: Sequence[str],
+        settling_sse: bool = False,
     ) -> None:
         cost_basis: Literal["provider_reported", "rate_card_list", "unknown"]
         if provider_reported_usd is not None:
@@ -1374,8 +1390,14 @@ class WireMeterProxy:
             with self._config.ledger_path.open("a", encoding="utf-8") as handle:
                 handle.write(line)
                 handle.flush()
+            if self._settling_sse:
+                # A failed ledger append must not open admission. On success,
+                # settle and notify on the same lock that guards the cap check.
+                if settling_sse:
+                    self._settling_sse -= 1
+                self._budget_cond.notify_all()
 
-    def _check_and_record_cap_refusal(
+    def _check_and_record_budget_refusal(
         self,
         *,
         ts_start: float,
@@ -1386,15 +1408,25 @@ class WireMeterProxy:
         outgoing_tools: list[str],
         outgoing_tools_sha256: str,
         secrets: Sequence[str],
-    ) -> bool:
-        """Atomically check ``max_usd`` and record a 402 cap refusal if reached."""
+    ) -> Literal[402, 503] | None:
+        """Check settled spend or fail closed without contacting the upstream."""
         max_usd = self._config.max_usd
         if max_usd is None:
-            return False
+            return None
         cap_fraction = Fraction(str(max_usd))
-        with self._lock:
-            if self._cumulative_usd < cap_fraction:
-                return False
+        with self._budget_cond:
+            self._budget_cond.wait_for(
+                lambda: not self._settling_sse or self._cumulative_usd >= cap_fraction,
+                timeout=self._pool_timeout_s,
+            )
+            if self._cumulative_usd >= cap_fraction:
+                status: Literal[402, 503] = 402
+                error = "budget_cap: Matched evaluation USD budget cap reached"
+            elif self._settling_sse:
+                status = 503
+                error = "budget_pending: Previous SSE usage has not settled"
+            else:
+                return None
             ts_end = time.time()
             latency_s = time.monotonic() - mono_start
             self._seq += 1
@@ -1406,7 +1438,7 @@ class WireMeterProxy:
                 "ts_end": round(ts_end, 6),
                 "latency_s": round(max(0.0, latency_s), 6),
                 "path": scrub_secrets(path, secrets),
-                "http_status": 402,
+                "http_status": status,
                 "ok": False,
                 "request_model": _scrubbed_bounded_model(request_model, secrets),
                 "upstream_model": _scrubbed_bounded_model(upstream_model, secrets),
@@ -1424,14 +1456,14 @@ class WireMeterProxy:
                 "cost_basis": "unknown",
                 "effective_usd": 0.0,
                 "cumulative_usd": cumulative,
-                "refused_by_cap": True,
-                "error": "budget_cap: Matched evaluation USD budget cap reached",
+                "refused_by_cap": status == 402,
+                "error": error,
             }
             line = json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n"
             with self._config.ledger_path.open("a", encoding="utf-8") as handle:
                 handle.write(line)
                 handle.flush()
-            return True
+            return status
 
     def _compute_rate_card_usd(
         self,
@@ -1481,13 +1513,6 @@ class WireMeterProxy:
             decoded_body, was_decompressed = _decompress_request_body(raw_body, handler.headers)
         except ValueError as exc:
             err_msg = _bounded_scrubbed_error(str(exc), secrets)
-            handler._send_json_response(
-                400,
-                json.dumps(
-                    {"type": "error", "error": {"type": "invalid_request", "message": err_msg}},
-                    separators=(",", ":"),
-                ).encode("utf-8"),
-            )
             self._record_ledger_row(
                 ts_start=ts_start,
                 ts_end=time.time(),
@@ -1510,6 +1535,13 @@ class WireMeterProxy:
                 refused_by_cap=False,
                 error=err_msg,
                 secrets=secrets,
+            )
+            handler._send_json_response(
+                400,
+                json.dumps(
+                    {"type": "error", "error": {"type": "invalid_request", "message": err_msg}},
+                    separators=(",", ":"),
+                ).encode("utf-8"),
             )
             return
 
@@ -1553,7 +1585,7 @@ class WireMeterProxy:
                 strip_content_encoding = True
 
         # Controller-side USD spend stop checked under lock BEFORE upstream I/O.
-        if self._check_and_record_cap_refusal(
+        refusal_status = self._check_and_record_budget_refusal(
             ts_start=ts_start,
             mono_start=mono_start,
             path=display_path,
@@ -1562,8 +1594,10 @@ class WireMeterProxy:
             outgoing_tools=outgoing_tools,
             outgoing_tools_sha256=outgoing_tools_sha256,
             secrets=secrets,
-        ):
-            handler._send_json_response(402, _BUDGET_CAP_BODY)
+        )
+        if refusal_status is not None:
+            body = _BUDGET_CAP_BODY if refusal_status == 402 else _BUDGET_PENDING_BODY
+            handler._send_json_response(refusal_status, body)
             return
 
         wire_family: Literal["anthropic", "responses"] = (
@@ -1580,15 +1614,16 @@ class WireMeterProxy:
         )
         http_status = 0
         error_text: str | None = None
-        response_headers_sent = False
+        sse_headers_started = False
+        sse_http_complete = False
+        settling_sse = False
+        downstream_error: OSError | None = None
+        buffered_reply: tuple[list[tuple[str, str]], bytes] | None = None
+        transport_error_body: bytes | None = None
 
         client = self._http_client
         if client is None:
             error_text = "WireMeterProxy HTTP client is closed"
-            handler._send_json_response(
-                503,
-                b'{"type":"error","error":{"type":"proxy_closed","message":"Proxy shutting down"}}',
-            )
             self._record_ledger_row(
                 ts_start=ts_start,
                 ts_end=time.time(),
@@ -1611,6 +1646,10 @@ class WireMeterProxy:
                 refused_by_cap=False,
                 error=error_text,
                 secrets=secrets,
+            )
+            handler._send_json_response(
+                503,
+                b'{"type":"error","error":{"type":"proxy_closed","message":"Proxy shutting down"}}',
             )
             return
 
@@ -1644,28 +1683,41 @@ class WireMeterProxy:
                     downstream_headers.append((name, value))
 
                 if is_sse and 200 <= http_status < 300:
-                    # Stream chunk-by-chunk over HTTP/1.1 chunked encoding so
-                    # clients receive every SSE event immediately.
                     handler.close_connection = True
+                    sse_headers_started = True
                     handler.send_response(http_status)
                     for name, value in downstream_headers:
                         handler.send_header(name, value)
                     handler.send_header("Transfer-Encoding", "chunked")
                     handler.send_header("Connection", "close")
                     handler.end_headers()
-                    response_headers_sent = True
 
                     sse_parser = _IncrementalSseParser(accumulator)
                     for chunk in upstream_resp.iter_bytes():
                         if not chunk:
                             continue
+                        # Account for the entire read before any downstream write
+                        # can fail. Mark completion before the client can act on
+                        # it, without holding back terminal or keepalive bytes.
                         sse_parser.feed(chunk)
-                        frame = f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n"
-                        handler.wfile.write(frame)
-                        handler.wfile.flush()
+                        if (
+                            self._config.max_usd is not None
+                            and sse_parser.completion_seen
+                            and not settling_sse
+                        ):
+                            with self._lock:
+                                self._settling_sse += 1
+                                settling_sse = True
+                        if downstream_error is None:
+                            try:
+                                _write_sse_chunk(handler, chunk)
+                            except OSError as exc:
+                                if not sse_parser.completion_seen:
+                                    raise
+                                # A client may close as soon as it sees semantic
+                                # completion. Read late usage without writing to it.
+                                downstream_error = exc
                     sse_parser.finish()
-                    handler.wfile.write(b"0\r\n\r\n")
-                    handler.wfile.flush()
 
                     if accumulator.stream_error is not None:
                         error_text = accumulator.stream_error
@@ -1690,9 +1742,9 @@ class WireMeterProxy:
                     body_bytes = b"".join(body_chunks)
 
                     if is_sse:
-                        sse_parser = _IncrementalSseParser(accumulator)
-                        sse_parser.feed(body_bytes[:_MAX_JSON_INSPECT_BYTES])
-                        sse_parser.finish()
+                        body_parser = _IncrementalSseParser(accumulator)
+                        body_parser.feed(body_bytes[:_MAX_JSON_INSPECT_BYTES])
+                        body_parser.finish()
                     elif total_bytes <= _MAX_JSON_INSPECT_BYTES:
                         try:
                             parsed_body = json.loads(body_bytes.decode("utf-8"))
@@ -1711,21 +1763,14 @@ class WireMeterProxy:
                     elif accumulator.stream_error is not None:
                         error_text = accumulator.stream_error
 
-                    handler.close_connection = True
-                    handler.send_response(http_status)
-                    for name, value in downstream_headers:
-                        handler.send_header(name, value)
-                    handler.send_header("Content-Length", str(len(body_bytes)))
-                    handler.send_header("Connection", "close")
-                    handler.end_headers()
-                    response_headers_sent = True
-                    if body_bytes:
-                        handler.wfile.write(body_bytes)
-                    handler.wfile.flush()
-        except (httpx.HTTPError, OSError, socket.error, RuntimeError) as exc:
+                    buffered_reply = downstream_headers, body_bytes
+            sse_http_complete = sse_headers_started and downstream_error is None
+            if downstream_error is not None and error_text is None:
+                error_text = f"{type(downstream_error).__name__}: {downstream_error}"
+        except (httpx.HTTPError, OSError, RuntimeError) as exc:
             error_text = f"{type(exc).__name__}: {exc}"
-            if not response_headers_sent:
-                err_payload = json.dumps(
+            if not sse_headers_started:
+                transport_error_body = json.dumps(
                     {
                         "type": "error",
                         "error": {
@@ -1735,10 +1780,6 @@ class WireMeterProxy:
                     },
                     separators=(",", ":"),
                 ).encode("utf-8")
-                try:
-                    handler._send_json_response(502, err_payload)
-                except OSError:
-                    pass
         finally:
             ts_end = time.time()
             latency_s = time.monotonic() - mono_start
@@ -1765,7 +1806,33 @@ class WireMeterProxy:
                 refused_by_cap=False,
                 error=error_text,
                 secrets=secrets,
+                settling_sse=settling_sse,
             )
+
+        # HTTP completion follows the ledger commit even for an empty body.
+        # Socket I/O stays outside the budget lock; a final write failure
+        # cannot undo the upstream result or cause a second charge.
+        try:
+            if transport_error_body is not None:
+                handler._send_json_response(502, transport_error_body)
+            elif sse_http_complete:
+                handler.wfile.write(b"0\r\n\r\n")
+                handler.wfile.flush()
+            elif buffered_reply is not None:
+                downstream_headers, buffered_body = buffered_reply
+                handler.close_connection = True
+                handler.send_response(http_status)
+                for name, value in downstream_headers:
+                    handler.send_header(name, value)
+                handler.send_header("Content-Length", str(len(buffered_body)))
+                handler.send_header("Connection", "close")
+                handler.end_headers()
+                if buffered_body:
+                    handler.wfile.write(buffered_body)
+                handler.wfile.flush()
+        except OSError:
+            # The upstream result (including its spend) is already committed.
+            pass
 
 
 # ---------------------------------------------------------------------------

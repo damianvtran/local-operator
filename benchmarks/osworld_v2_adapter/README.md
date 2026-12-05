@@ -1,12 +1,15 @@
-# OSWorld 2.0 adapter for local-operator
+# OSWorld adapter for local-operator
 
-A separately-distributed evaluation adapter that runs OSWorld 2.0
-(`osworld-v2-2026.08.08`) episodes behind local-operator's verified adapter
-boundary. The cloud-free slice — the complete adapter plus a `FakeProvider`,
+A separately distributed evaluation adapter behind local-operator's verified
+adapter boundary. The checked-in default manifest pins OSWorld 2.0
+(`osworld-v2-2026.08.08`); the runner also supports [explicit OSWorld 2.1 release selection](#action-pacing-and-protocol-comparison).
+The cloud-free slice — the complete adapter plus a `FakeProvider`,
 proved end to end through the real `EpisodeRunner` with zero AWS spend — is
 what CI exercises. `providers/aws.py` is the production backend: it launches
 the guest on EC2 with boto3, leases it with an EventBridge TTL schedule, and
-hands the instance to upstream's `DesktopEnv`.
+hands the instance to upstream's `DesktopEnv`. The published
+[OSWorld 2.1 results and replay kit](../osworld_2_1/README.md) is separate from
+this runnable adapter.
 
 **This wheel drives no model and opens no sessions.** It is the environment
 side of an episode — VM/guest plumbing, the providers, observation capture,

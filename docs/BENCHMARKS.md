@@ -3,17 +3,13 @@
 Measurable evidence for the harness's fixed cost and its per-task workload.
 Run these with a real provider key; they hit the live API.
 
-This document measures the *harness*. For the external computer-use benchmark
-— the OSWorld 2.0/2.1 apparatus, its sandbox, and its evidence rules — see
-[`docs/benchmarks/osworld_2/README.md`](benchmarks/osworld_2/README.md). For
-the **82/82** OSWorld 2.1 multi-model offline descriptive baseline (recorded
-model spend vs. accuracy summary, split-disclosed XLANG leaderboard context,
-and full per-task data — not a same-model controlled comparison), see
-[`docs/benchmarks/osworld_2/RESULTS_V21_OFFLINE82_2026_12.md`](benchmarks/osworld_2/RESULTS_V21_OFFLINE82_2026_12.md).
-For the preregistration protocol governing future matched same-model
-comparisons (`local-operator` vs. Claude Code and Codex on OSWorld 2.1
-offline-82; not yet executed), see
-[`docs/benchmarks/osworld_2/v2.1/matched-offline82/PROTOCOL.md`](benchmarks/osworld_2/v2.1/matched-offline82/PROTOCOL.md).
+This document measures the *harness*. For the external computer-use benchmark,
+see the [OSWorld 2.1 results catalog](../benchmarks/osworld_2_1/README.md): the
+20-task same-model matched pilot vs. Claude Code and Codex, a separate 82-task
+multi-model descriptive baseline, and a
+[full-split matched confirmation protocol](../benchmarks/osworld_2_1/v2.1/matched-offline82/PROTOCOL.md)
+(not yet executed). The [OSWorld apparatus documentation](benchmarks/osworld_2/README.md)
+covers the sandbox, methods, and historical 2.0 work.
 
 ## Automation pipeline cost (`benchmarks/automation_pipeline`)
 
