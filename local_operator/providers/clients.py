@@ -4530,31 +4530,61 @@ class OpenAICompatClient:
         self, request: ChatRequest, oauth_access: "OAuthAccess | None"
     ) -> bool:
         """Whether an ordinary OpenAI API key should use public Responses."""
+        endpoint = f"{self._base_url}/responses"
         return (
             not self._codex_responses_mode(oauth_access)
             and self._openai_api == "responses"
             and (
                 request.model.supports_responses_api
                 # Discovery can omit the capability for newer GPT-6 models.
-                # Keep this exception on the built-in public route; automatic
-                # caching there does not require changing cache-key eligibility.
-                or self._uses_developer_instructions(request.model, f"{self._base_url}/responses")
+                # Keep this exception strictly on the built-in public OpenAI
+                # route; automatic caching there does not require changing
+                # cache-key eligibility or auto-routing custom/loopback bases.
+                or (
+                    endpoint == "https://api.openai.com/v1/responses"
+                    and self._uses_developer_instructions(request.model, endpoint)
+                )
             )
         )
 
     def _uses_developer_instructions(self, model: ModelSpec, endpoint: str) -> bool:
-        if not openai_developer_instructions_model(model.model_id):
-            return False
+        is_openai_dev_model = model.provider == "openai" and openai_developer_instructions_model(
+            model.model_id
+        )
+        is_openrouter_openai_dev_model = (
+            model.provider == "openrouter"
+            and model.model_id.startswith("openai/")
+            and openai_developer_instructions_model(model.model_id.removeprefix("openai/"))
+        )
         if endpoint == "https://api.openai.com/v1/responses":
-            return model.provider == "openai"
+            return is_openai_dev_model
         # Codex's standard HTTP client also moved its base instructions into
         # input (openai/codex#51156). Restrict that contract to the built-in
         # subscription route, not a compatible client with a custom base.
-        return (
-            endpoint == CODEX_RESPONSES_URL
-            and self._base_url == "https://api.openai.com/v1"
-            and model.provider in {"openai", "openai-device"}
-        )
+        if endpoint == CODEX_RESPONSES_URL:
+            return (
+                self._base_url == "https://api.openai.com/v1"
+                and model.provider in {"openai", "openai-device"}
+                and openai_developer_instructions_model(model.model_id)
+            )
+        # OpenRouter forwards OpenAI Responses requests upstream to OpenAI,
+        # where GPT-6.2+ places top-level `instructions` after the last
+        # eligible cache breakpoint (billing the system prompt uncached every
+        # turn).
+        if endpoint == "https://openrouter.ai/api/v1/responses":
+            return is_openrouter_openai_dev_model
+        # Loopback `/responses` proxies (local wire-metering or evaluation
+        # relays forwarding to OpenAI/OpenRouter) preserve the Responses schema
+        # and need the same developer-role prefix placement so prefix caching
+        # stays warm.
+        parsed = urllib.parse.urlsplit(endpoint)
+        if (
+            parsed.scheme in {"http", "https"}
+            and parsed.hostname in {"127.0.0.1", "localhost", "::1"}
+            and parsed.path.rstrip("/").endswith("/responses")
+        ):
+            return is_openai_dev_model or is_openrouter_openai_dev_model
+        return False
 
     def _build_responses_body(
         self, request: ChatRequest, *, endpoint: str | None = None, scope: str | None = None

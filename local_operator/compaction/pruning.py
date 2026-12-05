@@ -196,11 +196,15 @@ GEMINI_4_VERTEX_DURABLE_IDLE_FLUSH_MS = 24 * 3_600_000
 #: summary compactions mid-task) and, on the replayed 0d598f9ee38e, at 338
 #: images per request.
 #:
-#: Stale-frame count. Eight frames at ~1.6k tokens each is ~13k tokens re-read
-#: per call; one break on a ~150k context costs ~150k at the write premium, so
-#: eight keeps breaks rare (one per ~6 new frames after the first flush)
-#: while bounding the dead weight to a few percent of a typical context.
-STALE_FLUSH_MAX_FRAMES = 8
+#: Stale-frame count. On 90-95% prompt-cache discounts (12.5x-25x write-to-read
+#: cost ratio), carrying 8 stale frames costs <$0.001/turn in cache reads while
+#: a single full-prefix break rewrites the entire conversation at the write
+#: rate ($0.04-$0.06, requiring 50+ turns to break even). Raising the frame
+#: ceiling to 24 eliminates mid-task full-prefix invalidations in typical
+#: 20-30 turn visual sessions while keeping ``STALE_FLUSH_MAX_REQUEST_IMAGES``
+#: (50), ``PROVIDER_IMAGE_LIMIT_SMALL_WINDOW`` (100 - margin 10), and
+#: ``STALE_FLUSH_WIRE_TRIGGER_SHARE`` (0.65) as hard guardrails.
+STALE_FLUSH_MAX_FRAMES = 24
 
 #: Absolute cap on images in one request, below every provider's limit. The
 #: per-model limit below is lower for small-window models.

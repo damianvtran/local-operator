@@ -5,6 +5,8 @@ from typing import Any
 
 from local_operator.compaction.pruning import (
     MIN_PRUNE_TOKENS,
+    SESSION_KEEP_RECENT_FRAMES,
+    STALE_FLUSH_MAX_FRAMES,
     STALE_FLUSH_WIRE_TRIGGER_SHARE,
     STALE_FRAME_NOTICE,
     SUPERSEDED_NOTICE,
@@ -561,9 +563,13 @@ def test_image_ceiling_does_not_fire_with_nothing_to_flush():
 
 
 def test_stale_frame_count_ceiling():
-    frames = [_frame(f"/shots/{i}.png") for i in range(9)]  # 7 stale
+    assert STALE_FLUSH_MAX_FRAMES == 24
+    # (STALE_FLUSH_MAX_FRAMES - 1) stale + retained window stays below the ceiling.
+    below_count = STALE_FLUSH_MAX_FRAMES - 1 + SESSION_KEEP_RECENT_FRAMES
+    frames = [_frame(f"/shots/{i}.png") for i in range(below_count)]
     assert stale_flush_due(frames, context_window=1_000_000) is False
-    frames.append(_frame("/shots/9.png"))  # 8 stale
+    # One more stale frame reaches STALE_FLUSH_MAX_FRAMES and triggers the batch flush.
+    frames.append(_frame(f"/shots/{below_count}.png"))
     assert stale_flush_due(frames, context_window=1_000_000) is True
 
 
@@ -590,7 +596,7 @@ def test_stale_wire_bytes_ceiling():
 
     # On a 16 MB wire trigger (65% = 10.4 MB), 4 stale ~1 MB frames stay below
     # the share (no premature flush); 5 stale ~2 MB frames (~10 MB) still stay
-    # below, and 6 stale ~2 MB frames (~12 MB) cross it before hitting max_frames=8.
+    # below, and 6 stale ~2 MB frames (~12 MB) cross it before hitting STALE_FLUSH_MAX_FRAMES.
     four_stale_1mb = [_frame(f"/shots/m1-{i}.png") for i in range(6)]
     for message in four_stale_1mb:
         message.content[1] = ImageContent(data="A" * 1_000_000, mime_type="image/png")
@@ -1304,12 +1310,13 @@ def test_mixed_message_blanks_only_reclaimable_capture_and_protects_sibling_imag
 def test_stale_flush_due_counts_only_reclaimable_captures_not_protected_images():
     """Protected unstamped images neither pad the stale-frame count nor wire bytes."""
     unstamped = [_frame(f"/docs/doc-{i}.png") for i in range(5)]
-    # 7 superseded captures + 2 kept = 9 captures (under STALE_FLUSH_MAX_FRAMES = 8).
-    captures = [_mcp_capture(f"s-{i}", revision_id=f"obs-{i}") for i in range(9)]
+    # (STALE_FLUSH_MAX_FRAMES - 1) superseded captures + retained window stays below ceiling.
+    below_count = STALE_FLUSH_MAX_FRAMES - 1 + SESSION_KEEP_RECENT_FRAMES
+    captures = [_mcp_capture(f"s-{i}", revision_id=f"obs-{i}") for i in range(below_count)]
     assert stale_flush_due(unstamped + captures, context_window=1_000_000) is False
 
-    # Adding an 8th superseded capture crosses STALE_FLUSH_MAX_FRAMES.
-    captures.append(_mcp_capture("s-9", revision_id="obs-9"))
+    # Adding one more superseded capture crosses STALE_FLUSH_MAX_FRAMES.
+    captures.append(_mcp_capture(f"s-{below_count}", revision_id=f"obs-{below_count}"))
     assert stale_flush_due(unstamped + captures, context_window=1_000_000) is True
 
     # A mixed message with a huge protected unstamped sibling and a tiny reclaimable capture
