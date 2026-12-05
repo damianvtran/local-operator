@@ -75,6 +75,7 @@ ADMIN_ACTIONS = (
     "usage_adoption",
     "diagnostics",
     "traces",
+    "notification_rules",
 )
 
 _ADMIN_ONLY_FIELDS = (
@@ -85,6 +86,7 @@ _ADMIN_ONLY_FIELDS = (
     "team",
     "event_type",
     "severity",
+    "guardrail_id",
     "account_id",
     "limit",
 )
@@ -94,11 +96,28 @@ _PROVIDER_HARNESS_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
 _MODEL_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,95}$")
 _TEAM_RE = re.compile(r"^[a-zA-Z0-9 _.-]{1,64}$")
 _EVENT_TYPE_RE = re.compile(r"^[a-z0-9_.-]{1,64}$")
+_GUARDRAIL_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,95}$")
 _ACCOUNT_ID_RE = re.compile(r"^[a-zA-Z0-9_.:-]{1,128}$")
+_SAFE_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 
 # Matches agent-server ``guardTraceMaxLimit = 50`` and user-console ``MAX_TRACES_LIMIT = 50``;
 # higher limits fail with HTTP 400 ``guard_invalid_request``.
 _MAX_TRACES_LIMIT = 50
+
+_SAFE_BILLING_MODES = frozenset({"billed", "subscription", "mixed", "local", "unknown"})
+_TIER_TAGS = {
+    "CRITICAL": "CRITICAL",
+    "HIGH": "HIGH",
+    "MEDIUM": "MED",
+    "MED": "MED",
+    "LOW": "LOW",
+}
+_SECRET_RULE_KEYS = frozenset(
+    {"url", "webhook_url", "secret", "signing_secret", "token", "api_key", "password"}
+)
+_SECRET_DETAIL_KEYS = frozenset(
+    {"webhook_url", "secret", "signing_secret", "api_key", "password"}
+)
 
 DetectionCategoryLiteral = Literal[
     "api_key",
@@ -125,6 +144,9 @@ RuleSourceLiteral = Literal[
 
 EffortLiteral = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
 SeverityLiteral = Literal["critical", "high", "medium", "low"]
+WorkflowClassLiteral = Literal[
+    "general", "coder", "reviewer", "architect", "manager", "designer", "scout", "other"
+]
 
 
 class GuardParams(BaseModel):
@@ -139,10 +161,12 @@ class GuardParams(BaseModel):
         "usage_adoption",
         "diagnostics",
         "traces",
+        "notification_rules",
     ] = Field(
         description=(
             "status | report_draft (a person sends it in /guard) | my_insights | "
-            "open_insights | security_events | usage_adoption | diagnostics | traces"
+            "open_insights | security_events | usage_adoption | diagnostics | traces | "
+            "notification_rules"
         )
     )
     kind: Literal["credential_exposure", "excessive_guardrail", "other"] | None = Field(
@@ -165,13 +189,17 @@ class GuardParams(BaseModel):
     to_day: str | None = Field(
         default=None, description="Inclusive end UTC day (YYYY-MM-DD) for insight queries."
     )
+    workflow_class: WorkflowClassLiteral | None = Field(
+        default=None,
+        description="Filter (my_insights, usage_adoption, traces): workflow class.",
+    )
     model: str | None = Field(default=None, description="Admin filter: model id slug.")
     provider: str | None = Field(default=None, description="Admin filter: provider slug.")
     harness: str | None = Field(
         default=None,
         description=(
-            "Admin filter (usage_adoption, diagnostics, traces): harness slug "
-            "(e.g. local-operator, claude-code)."
+            "Admin filter (security_events, usage_adoption, diagnostics, traces): "
+            "harness slug (e.g. local-operator, claude-code)."
         ),
     )
     effort: EffortLiteral | None = Field(
@@ -183,6 +211,9 @@ class GuardParams(BaseModel):
     )
     severity: SeverityLiteral | None = Field(
         default=None, description="Admin filter (security_events): severity."
+    )
+    guardrail_id: str | None = Field(
+        default=None, description="Admin filter (security_events): guardrail rule id."
     )
     account_id: str | None = Field(default=None, description="Admin filter: member account id.")
     limit: int | None = Field(
@@ -243,6 +274,16 @@ class GuardParams(BaseModel):
             raise ValueError("must be a valid event_type slug")
         return norm
 
+    @field_validator("guardrail_id")
+    @classmethod
+    def _check_guardrail_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        trimmed = value.strip()
+        if not _GUARDRAIL_ID_RE.fullmatch(trimmed):
+            raise ValueError("must be a valid guardrail id slug (max 96 chars)")
+        return trimmed
+
     @field_validator("account_id")
     @classmethod
     def _check_account_id(cls, value: str | None) -> str | None:
@@ -265,11 +306,6 @@ class GuardParams(BaseModel):
         # receive an actionable validation error instead of an opaque HTTP 400.
         if self.action == "traces" and self.limit is not None and self.limit > _MAX_TRACES_LIMIT:
             raise ValueError(f"limit for traces must be between 1 and {_MAX_TRACES_LIMIT}")
-        if self.action == "security_events" and self.harness is not None:
-            raise ValueError(
-                "harness filter is not supported for security_events "
-                "(supported: from_day, to_day, event_type, severity, account_id, limit)"
-            )
         return self
 
 
@@ -293,7 +329,8 @@ _ADMIN_CLAUSE = (
     " Admin actions (org owners/admins): security_events (Q1 credential leaks, guardrail "
     "issues, advisories), usage_adoption (Q2 models, harnesses, team adoption), "
     "diagnostics (Q3 member harness health, stale teams/skills, guardrail posture, "
-    "advisories), traces (work-session latency & usage traces), and open_insights "
+    "advisories), traces (work-session latency & usage traces), notification_rules "
+    "(configured security alert broadcast rules), and open_insights "
     "(mint a short-lived Console handoff link)."
 )
 
@@ -401,7 +438,9 @@ def _pick_tenant(requested: str | None, candidates: list[tuple[str, str]]) -> tu
 def _sanitize_data(value: Any, *, depth: int = 0) -> Any:
     """Recursively sanitize untrusted server values before placing them in tool details."""
 
-    if depth > 6:
+    # Depth 10 preserves advisories[].analysis.dimensions[].items[].<field> (depth 8)
+    # while still strictly bounding arbitrary nested server payloads.
+    if depth > 10:
         return None
     if isinstance(value, str):
         return _safe_text(value, cap=_TEXT_CAP)
@@ -413,6 +452,7 @@ def _sanitize_data(value: Any, *, depth: int = 0) -> Any:
         return {
             _safe_text(k, cap=64): _sanitize_data(v, depth=depth + 1)
             for k, v in list(value.items())[:100]
+            if str(k).strip().lower() not in _SECRET_DETAIL_KEYS
         }
     if isinstance(value, list):
         return [_sanitize_data(v, depth=depth + 1) for v in value[:100]]
@@ -527,10 +567,145 @@ def _member_label_from_row(row: Mapping[str, Any], *, fallback: str = "member") 
     return _quoted_member_label(name, email, fallback=fallback)
 
 
-def _format_advisories(advisories: Any) -> list[str]:
+def _fmt_cost_with_split(row: Mapping[str, Any]) -> str:
+    """Format estimated USD cost plus optional API vs subscription-equivalent breakdown."""
+
+    est = _finite_number(row.get("estimated_usd_cost"))
+    if est is None:
+        return "n/a"
+    base = _fmt_usd(est)
+    if not any(
+        k in row for k in ("billed_usd_cost", "subscription_usd_cost", "unattributed_usd_cost")
+    ):
+        return base
+    billed = _finite_number(row.get("billed_usd_cost"))
+    sub = _finite_number(row.get("subscription_usd_cost"))
+    unattr = _finite_number(row.get("unattributed_usd_cost"))
+    if billed is None and sub is None and unattr is None:
+        return base
+    billed_val = billed if billed is not None and billed >= 0.0 else 0.0
+    sub_val = sub if sub is not None and sub >= 0.0 else 0.0
+    unattr_val = unattr if unattr is not None and unattr >= 0.0 else 0.0
+    if est == 0.0 and billed_val == 0.0 and sub_val == 0.0 and unattr_val == 0.0:
+        return base
+    split_parts = [f"api={_fmt_usd(billed_val)}", f"sub_equiv={_fmt_usd(sub_val)}"]
+    if unattr_val > 0.0:
+        split_parts.append(f"unattributed={_fmt_usd(unattr_val)}")
+    return f"{base} ({', '.join(split_parts)})"
+
+
+def _fmt_breakdown_pairs(raw: Any, *, max_items: int = 8) -> str:
+    """Format a closed-enum counter map or ``[{key, count}]`` list safely and deterministically."""
+
+    pairs: list[tuple[str, float, str]] = []
+    if isinstance(raw, Mapping):
+        for k, v in raw.items():
+            key_text = _safe_text(k, cap=48)
+            if not key_text:
+                continue
+            num = _finite_number(v)
+            if num is None or num <= 0:
+                continue
+            pairs.append((key_text, num, _safe_count(v)))
+    elif isinstance(raw, list):
+        for entry in raw[: max_items * 2]:
+            if not isinstance(entry, Mapping):
+                continue
+            key_text = _safe_text(entry.get("key") or entry.get("label") or "", cap=48)
+            if not key_text:
+                continue
+            raw_count = entry.get("count")
+            num = _finite_number(raw_count)
+            if num is None or num <= 0:
+                continue
+            pairs.append((key_text, num, _safe_count(raw_count)))
+    if not pairs:
+        return ""
+    pairs.sort(key=lambda item: (-item[1], item[0]))
+    rendered: list[str] = []
+    for key_text, _num, count_str in pairs[:max_items]:
+        label = (
+            key_text
+            if _SAFE_SLUG_RE.fullmatch(key_text) is not None
+            else json.dumps(key_text, ensure_ascii=False)
+        )
+        rendered.append(f"{label}={count_str}")
+    return ", ".join(rendered)
+
+
+def _format_cache_breaks_line(
+    data: Mapping[str, Any], summary: Mapping[str, Any] | None = None
+) -> str | None:
+    """Format cache-breaking causes and missed tokens if present on payload or summary."""
+
+    raw_map = data.get("cache_break_breakdown")
+    if not raw_map and isinstance(summary, Mapping):
+        raw_map = summary.get("cache_break_breakdown")
+    raw_missed = data.get("cache_missed_tokens")
+    if raw_missed is None and isinstance(summary, Mapping):
+        raw_missed = summary.get("cache_missed_tokens")
+
+    breakdown_str = _fmt_breakdown_pairs(raw_map, max_items=10)
+    missed_num = _finite_number(raw_missed)
+    missed_int = int(round(missed_num)) if missed_num is not None and missed_num > 0 else 0
+    if not breakdown_str and missed_int <= 0:
+        return None
+    if breakdown_str and missed_int > 0:
+        return f"Cache breaks: {breakdown_str} (missed_tokens={missed_int})"
+    if breakdown_str:
+        return f"Cache breaks: {breakdown_str}"
+    return f"Cache breaks: missed_tokens={missed_int}"
+
+
+def _format_tier_prefix(raw_tier: Any) -> str:
+    tier_text = _safe_text(raw_tier or "", cap=16).upper()
+    if not tier_text:
+        return ""
+    mapped = _TIER_TAGS.get(tier_text)
+    if mapped:
+        return f"[{mapped}] "
+    return f"[{json.dumps(tier_text, ensure_ascii=False)}] "
+
+
+def _format_mcp_unhealthy_servers(raw: Any) -> str:
+    """Format bounded unhealthy MCP servers with criticality tier & status (all quoted safely)."""
+
+    if not isinstance(raw, list) or not raw:
+        return ""
+    bits: list[str] = []
+    for item in raw[:12]:
+        if isinstance(item, Mapping):
+            name = _safe_text(item.get("name") or item.get("key") or "", cap=48)
+            if not name:
+                continue
+            tier_prefix = _format_tier_prefix(item.get("tier") or item.get("criticality"))
+            status = _safe_text(item.get("status") or item.get("category") or "", cap=32)
+            rendered = f"{tier_prefix}{json.dumps(name, ensure_ascii=False)}"
+            if status:
+                rendered += f" ({json.dumps(status, ensure_ascii=False)})"
+            bits.append(rendered)
+        elif isinstance(item, str):
+            name = _safe_text(item, cap=48)
+            if name:
+                bits.append(json.dumps(name, ensure_ascii=False))
+    return ", ".join(bits)
+
+
+def _format_quoted_name_list(raw: Any, *, max_items: int = 12, cap: int = 64) -> str:
+    if not isinstance(raw, list) or not raw:
+        return ""
+    bits: list[str] = []
+    for item in raw[:max_items]:
+        text = _safe_text(item, cap=cap)
+        if text:
+            bits.append(json.dumps(text, ensure_ascii=False))
+    return ", ".join(bits)
+
+
+def _format_advisories(advisories: Any, *, indent: str = "") -> list[str]:
     if not isinstance(advisories, list) or not advisories:
         return []
-    lines = ["Advisories (server-supplied data):"]
+    lines = [f"{indent}Advisories (server-supplied data):"]
     for item in advisories[:_MAX_DISPLAY_ROWS]:
         if not isinstance(item, Mapping):
             continue
@@ -541,7 +716,7 @@ def _format_advisories(advisories: Any) -> list[str]:
         detail = _safe_text(item.get("detail") or "", cap=_TEXT_CAP)
         rec = _safe_text(item.get("recommended_action") or "", cap=_TEXT_CAP)
         header = (
-            f"- [{sev}]"
+            f"{indent}- [{sev}]"
             + (f" ({cat})" if cat else "")
             + f" {json.dumps(title, ensure_ascii=False)}"
         )
@@ -549,9 +724,100 @@ def _format_advisories(advisories: Any) -> list[str]:
             header += f" [{code}]"
         lines.append(header)
         if detail:
-            lines.append(f"  Detail (server-supplied): {json.dumps(detail, ensure_ascii=False)}")
+            lines.append(
+                f"{indent}  Detail (server-supplied): {json.dumps(detail, ensure_ascii=False)}"
+            )
         if rec:
-            lines.append(f"  Recommended (server-supplied): {json.dumps(rec, ensure_ascii=False)}")
+            lines.append(
+                f"{indent}  Recommended (server-supplied): {json.dumps(rec, ensure_ascii=False)}"
+            )
+        analysis = item.get("analysis")
+        if isinstance(analysis, Mapping):
+            an_summary = _safe_text(analysis.get("summary") or "", cap=_TEXT_CAP)
+            if an_summary:
+                lines.append(
+                    f"{indent}  Analysis (server-supplied): "
+                    f"{json.dumps(an_summary, ensure_ascii=False)}"
+                )
+            dimensions = analysis.get("dimensions")
+            if isinstance(dimensions, list):
+                for dim in dimensions[:8]:
+                    if not isinstance(dim, Mapping):
+                        continue
+                    dim_items = dim.get("items")
+                    if not isinstance(dim_items, list) or not dim_items:
+                        continue
+                    dim_kind = _safe_text(dim.get("kind") or "", cap=32)
+                    dim_title = _safe_text(dim.get("title") or dim_kind or "Breakdown", cap=80)
+                    dim_hdr = f"{indent}  {json.dumps(dim_title, ensure_ascii=False)}"
+                    if dim_kind and dim_kind != dim_title:
+                        dim_hdr += f" [{dim_kind}]"
+                    lines.append(dim_hdr + ":")
+                    for entry in dim_items[:10]:
+                        if not isinstance(entry, Mapping):
+                            continue
+                        label_raw = _safe_text(
+                            entry.get("label") or entry.get("key") or "", cap=96
+                        )
+                        key_raw = _safe_text(entry.get("key") or "", cap=64)
+                        if not label_raw:
+                            continue
+                        tier_prefix = _format_tier_prefix(entry.get("tier"))
+                        label_q = json.dumps(label_raw, ensure_ascii=False)
+                        bullet = f"{indent}    * {tier_prefix}{label_q}"
+                        if key_raw and key_raw != label_raw:
+                            bullet += f" ({json.dumps(key_raw, ensure_ascii=False)})"
+                        meta_bits: list[str] = []
+                        cat_raw = _safe_text(entry.get("category") or "", cap=32)
+                        status_raw = _safe_text(entry.get("status") or "", cap=32)
+                        if status_raw:
+                            meta_bits.append(f"status={json.dumps(status_raw, ensure_ascii=False)}")
+                        elif cat_raw:
+                            key_name = "status" if dim_kind == "mcp_servers" else "category"
+                            meta_bits.append(
+                                f"{key_name}={json.dumps(cat_raw, ensure_ascii=False)}"
+                            )
+                        if _finite_number(entry.get("count")) is not None:
+                            meta_bits.append(f"count={_safe_count(entry.get('count'))}")
+                        share_num = _finite_number(entry.get("share_pct"))
+                        if share_num is not None:
+                            meta_bits.append(f"share={_fmt_pct_value(share_num)}")
+                        if _finite_number(entry.get("affected_members")) is not None:
+                            meta_bits.append(
+                                f"members={_safe_count(entry.get('affected_members'))}"
+                            )
+                        missed_num = _finite_number(entry.get("missed_tokens"))
+                        if missed_num is not None and missed_num > 0:
+                            meta_bits.append(f"missed_tokens={_safe_count(missed_num)}")
+                        item_detail = _safe_text(entry.get("detail") or "", cap=160)
+                        if item_detail:
+                            meta_bits.append(
+                                f"detail={json.dumps(item_detail, ensure_ascii=False)}"
+                            )
+                        if meta_bits:
+                            bullet += ": " + ", ".join(meta_bits)
+                        lines.append(bullet)
+            an_members = analysis.get("members")
+            if isinstance(an_members, list) and an_members:
+                lines.append(f"{indent}  Affected members (server-supplied):")
+                for mem in an_members[:10]:
+                    if not isinstance(mem, Mapping):
+                        continue
+                    who = _member_label_from_row(
+                        mem,
+                        fallback=_safe_text(mem.get("account_id") or "member", cap=64),
+                    )
+                    metric = _safe_text(mem.get("metric_label") or "", cap=120)
+                    mdetail = _safe_text(mem.get("detail") or "", cap=160)
+                    mbits: list[str] = []
+                    if metric:
+                        mbits.append(json.dumps(metric, ensure_ascii=False))
+                    if mdetail:
+                        mbits.append(f"detail={json.dumps(mdetail, ensure_ascii=False)}")
+                    mline = f"{indent}    * {who}"
+                    if mbits:
+                        mline += ": " + ", ".join(mbits)
+                    lines.append(mline)
     return lines
 
 
@@ -577,13 +843,17 @@ def _format_my_insights(org_name: str, data: Mapping[str, Any]) -> str:
         if "cache_hit_rate" in summary:
             parts.append(f"cache_hit_rate={_fmt_ratio_pct(summary['cache_hit_rate'])}")
         if "estimated_usd_cost" in summary:
-            parts.append(f"est_cost={_fmt_usd(summary['estimated_usd_cost'])}")
+            parts.append(f"est_cost={_fmt_cost_with_split(summary)}")
         if "median_duration_ms" in summary:
             parts.append(f"p50={_fmt_ms(summary['median_duration_ms'])}")
         if "p95_duration_ms" in summary:
             parts.append(f"p95={_fmt_ms(summary['p95_duration_ms'])}")
         if parts:
             lines.append("Summary: " + ", ".join(parts))
+
+    cache_line = _format_cache_breaks_line(data, summary if isinstance(summary, Mapping) else None)
+    if cache_line:
+        lines.append(cache_line)
 
     by_model = data.get("by_model")
     if isinstance(by_model, list) and by_model:
@@ -597,7 +867,7 @@ def _format_my_insights(org_name: str, data: Mapping[str, Any]) -> str:
             lines.append(
                 f"- {label}: sessions={row.get('sessions', 0)}, "
                 f"cache_hit={_fmt_ratio_pct(row.get('cache_hit_rate'))}, "
-                f"est_cost={_fmt_usd(row.get('estimated_usd_cost'))}"
+                f"est_cost={_fmt_cost_with_split(row)}"
             )
 
     by_harness = data.get("by_harness")
@@ -613,11 +883,14 @@ def _format_my_insights(org_name: str, data: Mapping[str, Any]) -> str:
                 if isinstance(versions, list) and versions
                 else "n/a"
             )
-            lines.append(
+            harness_line = (
                 f"- {harness}: sessions={row.get('sessions', 0)}, versions=[{ver_str}], "
                 f"p50={_fmt_ms(row.get('median_duration_ms'))}, "
                 f"p95={_fmt_ms(row.get('p95_duration_ms'))}"
             )
+            if row.get("estimated_usd_cost") is not None:
+                harness_line += f", est_cost={_fmt_cost_with_split(row)}"
+            lines.append(harness_line)
 
     health = data.get("health")
     if isinstance(health, Mapping):
@@ -634,6 +907,26 @@ def _format_my_insights(org_name: str, data: Mapping[str, Any]) -> str:
             f"retries={health.get('total_retries', 0)}, "
             f"mcp_unhealthy={health.get('mcp_unhealthy_count', 0)}"
         )
+        h_mcp = _format_mcp_unhealthy_servers(
+            health.get("mcp_unhealthy_servers") or health.get("unhealthy_mcp_servers")
+        )
+        if h_mcp:
+            lines.append(f"  MCP unhealthy: {h_mcp}")
+        h_err = _fmt_breakdown_pairs(health.get("error_breakdown") or health.get("top_errors"))
+        if h_err:
+            lines.append(f"  Errors: {h_err}")
+        h_ret = _fmt_breakdown_pairs(health.get("retry_breakdown") or health.get("top_retries"))
+        if h_ret:
+            lines.append(f"  Retries: {h_ret}")
+        h_cache = _format_cache_breaks_line(health)
+        if h_cache and not cache_line:
+            lines.append(f"  {h_cache}")
+        h_stale_teams = _format_quoted_name_list(health.get("stale_team_names"))
+        if h_stale_teams:
+            lines.append(f"  Stale teams: {h_stale_teams}")
+        h_stale_skills = _format_quoted_name_list(health.get("stale_skill_names"))
+        if h_stale_skills:
+            lines.append(f"  Stale skills: {h_stale_skills}")
 
     lines.extend(_format_advisories(data.get("advisories")))
     return "\n".join(lines)
@@ -743,15 +1036,28 @@ def _format_usage_adoption(org_name: str, data: Mapping[str, Any]) -> str:
     summary = data.get("summary")
     if isinstance(summary, Mapping):
         parts: list[str] = []
-        for k, v in list(summary.items())[:12]:
+        skip_summary_keys = {
+            "billed_usd_cost",
+            "subscription_usd_cost",
+            "unattributed_usd_cost",
+            "cache_break_breakdown",
+            "cache_missed_tokens",
+        }
+        for k, v in list(summary.items())[:24]:
+            if k in skip_summary_keys or isinstance(v, (Mapping, list)):
+                continue
             if k == "cache_hit_rate":
                 parts.append(f"{k}={_fmt_ratio_pct(v)}")
             elif k == "estimated_usd_cost":
-                parts.append(f"{k}={_fmt_usd(v)}")
+                parts.append(f"est_cost={_fmt_cost_with_split(summary)}")
             else:
                 parts.append(f"{_safe_text(k, cap=48)}={_safe_text(v, cap=48)}")
         if parts:
             lines.append("Summary: " + ", ".join(parts))
+
+    cache_line = _format_cache_breaks_line(data, summary if isinstance(summary, Mapping) else None)
+    if cache_line:
+        lines.append(cache_line)
 
     by_harness = data.get("by_harness")
     if isinstance(by_harness, list) and by_harness:
@@ -767,7 +1073,7 @@ def _format_usage_adoption(org_name: str, data: Mapping[str, Any]) -> str:
                 f"adoption={_fmt_pct_value(row.get('adoption_pct'))}, "
                 f"top_model={top_model}, "
                 f"cache_hit={_fmt_ratio_pct(row.get('cache_hit_rate'))}, "
-                f"est_cost={_fmt_usd(row.get('estimated_usd_cost'))}, "
+                f"est_cost={_fmt_cost_with_split(row)}, "
                 f"p50={_fmt_ms(row.get('median_duration_ms'))}"
             )
 
@@ -795,7 +1101,7 @@ def _format_usage_adoption(org_name: str, data: Mapping[str, Any]) -> str:
                 f"members={_safe_count(row.get('members'))}, "
                 f"adoption={adoption_str}, "
                 f"cache_hit={_fmt_ratio_pct(row.get('cache_hit_rate'))}, "
-                f"est_cost={_fmt_usd(row.get('estimated_usd_cost'))}"
+                f"est_cost={_fmt_cost_with_split(row)}"
             )
             if row.get("median_duration_ms") is not None:
                 p50 = _fmt_ms(row.get("median_duration_ms"))
@@ -867,10 +1173,113 @@ def _format_diagnostics(org_name: str, data: Mapping[str, Any]) -> str:
                 f"errors={m.get('total_errors', 0)}, "
                 f"exposures={m.get('credential_exposures', 0)}"
             )
+            m_mcp = _format_mcp_unhealthy_servers(
+                m.get("mcp_unhealthy_servers") or m.get("unhealthy_mcp_servers")
+            )
+            if m_mcp:
+                lines.append(f"  MCP unhealthy: {m_mcp}")
+            m_err = _fmt_breakdown_pairs(m.get("error_breakdown") or m.get("top_errors"))
+            if m_err:
+                lines.append(f"  Errors: {m_err}")
+            m_ret = _fmt_breakdown_pairs(m.get("retry_breakdown") or m.get("top_retries"))
+            if m_ret:
+                lines.append(f"  Retries: {m_ret}")
+            m_cache = _format_cache_breaks_line(m)
+            if m_cache:
+                lines.append(f"  {m_cache}")
+            m_stale_teams = _format_quoted_name_list(m.get("stale_team_names"))
+            if m_stale_teams:
+                lines.append(f"  Stale teams: {m_stale_teams}")
+            m_stale_skills = _format_quoted_name_list(m.get("stale_skill_names"))
+            if m_stale_skills:
+                lines.append(f"  Stale skills: {m_stale_skills}")
+            lines.extend(_format_advisories(m.get("advisories"), indent="  "))
     else:
         lines.append("Members: none assessed in this window.")
 
     lines.extend(_format_advisories(data.get("advisories")))
+    return "\n".join(lines)
+
+
+def _format_notification_rules(org_name: str, data: Mapping[str, Any]) -> str:
+    """Format configured Guard security alert broadcast rules without exposing secrets/URLs."""
+
+    lines = [f"Guard notification rules for {_org_label(org_name)}:"]
+    summary = data.get("summary")
+    if isinstance(summary, Mapping):
+        parts = [
+            f"{_safe_text(k, cap=48)}={_safe_text(v, cap=48)}"
+            for k, v in list(summary.items())[:12]
+            if not isinstance(v, (Mapping, list)) and str(k).lower() not in _SECRET_RULE_KEYS
+        ]
+        if parts:
+            lines.append("Summary: " + ", ".join(parts))
+
+    rules = data.get("rules")
+    if isinstance(rules, list) and rules:
+        enabled_count = sum(1 for r in rules if isinstance(r, Mapping) and bool(r.get("enabled")))
+        lines.append(f"Rules ({len(rules)} total, {enabled_count} enabled):")
+        for rule in rules[:_MAX_DISPLAY_ROWS]:
+            if not isinstance(rule, Mapping):
+                continue
+            name_raw = _safe_text(
+                rule.get("name") or rule.get("title") or rule.get("id") or "rule", cap=80
+            )
+            status = "enabled" if bool(rule.get("enabled")) else "disabled"
+            bits: list[str] = [f"status={status}"]
+
+            sev = _safe_text(rule.get("min_severity") or rule.get("severity") or "", cap=24)
+            if sev:
+                bits.append(f"min_severity={sev}")
+
+            raw_events = rule.get("event_types")
+            if isinstance(raw_events, list) and raw_events:
+                ev_str = ",".join(
+                    _safe_text(e, cap=48) for e in raw_events[:8] if _safe_text(e, cap=48)
+                )
+                if ev_str:
+                    bits.append(f"events=[{ev_str}]")
+            elif rule.get("event_type"):
+                ev_one = _safe_text(rule.get("event_type"), cap=48)
+                if ev_one:
+                    bits.append(f"events=[{ev_one}]")
+
+            raw_channels = rule.get("channels")
+            channel_bits: list[str] = []
+            if isinstance(raw_channels, list):
+                for ch in raw_channels[:6]:
+                    if isinstance(ch, Mapping):
+                        ch_type = _safe_text(ch.get("type") or ch.get("channel_type") or "", cap=32)
+                        ch_name = _safe_text(ch.get("name") or ch.get("target") or "", cap=48)
+                        if ch_type and ch_name and "://" not in ch_name:
+                            channel_bits.append(
+                                f"{ch_type}:{json.dumps(ch_name, ensure_ascii=False)}"
+                            )
+                        elif ch_type:
+                            channel_bits.append(ch_type)
+                    elif isinstance(ch, str):
+                        ch_text = _safe_text(ch, cap=32)
+                        if ch_text and "://" not in ch_text:
+                            channel_bits.append(ch_text)
+            elif rule.get("channel_type") or rule.get("channel"):
+                ch_one = _safe_text(rule.get("channel_type") or rule.get("channel"), cap=32)
+                if ch_one and "://" not in ch_one:
+                    channel_bits.append(ch_one)
+            if channel_bits:
+                bits.append("channels=[" + ", ".join(channel_bits) + "]")
+
+            for num_key in ("throttle_minutes", "cooldown_minutes"):
+                num_val = _finite_number(rule.get(num_key))
+                if num_val is not None:
+                    bits.append(f"{num_key}={_safe_count(num_val)}")
+
+            last_trig = _safe_text(rule.get("last_triggered_at") or "", cap=32)
+            if last_trig:
+                bits.append(f"last_triggered={last_trig}")
+
+            lines.append(f"- {json.dumps(name_raw, ensure_ascii=False)}: " + ", ".join(bits))
+    else:
+        lines.append("Rules: none configured.")
     return "\n".join(lines)
 
 
@@ -920,9 +1329,23 @@ def _format_traces(org_name: str, data: Mapping[str, Any]) -> str:
                     parts.append(f"cache_hit={cache_hit}")
             est_cost_val = tr.get("estimated_usd_cost")
             if est_cost_val is not None:
-                est_cost = _fmt_usd(est_cost_val)
+                est_cost = _fmt_cost_with_split(tr)
                 if est_cost != "n/a":
                     parts.append(f"est_cost={est_cost}")
+            raw_billing = _safe_text(tr.get("billing_mode") or "", cap=24)
+            if raw_billing:
+                billing_disp = (
+                    raw_billing
+                    if raw_billing in _SAFE_BILLING_MODES
+                    else json.dumps(raw_billing, ensure_ascii=False)
+                )
+                parts.append(f"billing={billing_disp}")
+            tr_cache = _fmt_breakdown_pairs(tr.get("cache_break_breakdown"), max_items=4)
+            if tr_cache:
+                parts.append(f"cache_breaks=[{tr_cache}]")
+            tr_missed = _finite_number(tr.get("cache_missed_tokens"))
+            if tr_missed is not None and tr_missed > 0:
+                parts.append(f"cache_missed={_safe_count(tr_missed)}")
             parts.append(f"errors={_safe_count(tr.get('error_count'))}")
             blocks_num = _finite_number(tr.get("guardrail_blocks"))
             if blocks_num is not None and blocks_num > 0:
@@ -1094,10 +1517,25 @@ def _execute(tool_call_id: str, params: GuardParams, root: Path) -> ToolResult:
                     to_day=params.to_day,
                     event_type=params.event_type,
                     severity=params.severity,
+                    guardrail_id=params.guardrail_id,
                     account_id=params.account_id,
+                    harness=params.harness,
+                    team=params.team,
+                    model=params.model,
                     limit=params.limit,
                 ),
                 formatter=_format_security_events,
+            )
+
+        if params.action == "notification_rules":
+            return _call_insights_api(
+                tool_call_id,
+                action="notification_rules",
+                tenant=tenant,
+                org_name=name,
+                root=root,
+                caller=lambda client: client.get_guard_insights_notification_rules(tenant),
+                formatter=_format_notification_rules,
             )
 
         if params.action == "usage_adoption":
@@ -1117,6 +1555,7 @@ def _execute(tool_call_id: str, params: GuardParams, root: Path) -> ToolResult:
                     harness=params.harness,
                     effort=params.effort,
                     team=params.team,
+                    workflow_class=params.workflow_class,
                 ),
                 formatter=_format_usage_adoption,
             )
@@ -1156,6 +1595,7 @@ def _execute(tool_call_id: str, params: GuardParams, root: Path) -> ToolResult:
                 harness=params.harness,
                 effort=params.effort,
                 team=params.team,
+                workflow_class=params.workflow_class,
                 limit=params.limit,
             ),
             formatter=_format_traces,
@@ -1196,6 +1636,7 @@ def _execute(tool_call_id: str, params: GuardParams, root: Path) -> ToolResult:
                 tenant,
                 from_day=params.from_day,
                 to_day=params.to_day,
+                workflow_class=params.workflow_class,
             ),
             formatter=_format_my_insights,
         )

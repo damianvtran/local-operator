@@ -147,6 +147,7 @@ from local_operator.harness.types import (
     one_turn_container_has_secret,
     one_turn_public_text,
     one_turn_secret_value_is_present,
+    stamp_cache_diagnosis,
 )
 from local_operator.i18n.keys import tui_notices as _nt
 from local_operator.i18n.messages import Msg
@@ -5135,6 +5136,8 @@ class AgentLoop:
                 if _guard_model_builder is not None
                 else None
             )
+            stream_cache_miss_type: str | None = None
+            stream_cache_missed_tokens = 0
             provider_stream = config.stream_fn(request, signal)
             stream = _abortable_stream(provider_stream, signal, degeneration_cut)
             from local_operator.providers.failover import _one_turn_scrub_stream_event
@@ -5163,6 +5166,11 @@ class AgentLoop:
                     # retry with a hint-free body must clear the previous mark.
                     assistant._inline_ui_source_version = event.inline_ui_source_version
                 elif isinstance(event, StreamStartEvent):
+                    # Capture Anthropic cache diagnosis from the start frame (authoritative
+                    # over StreamEndEvent when both exist).
+                    if event.cache_miss_type:
+                        stream_cache_miss_type = event.cache_miss_type
+                        stream_cache_missed_tokens = max(0, int(event.cache_missed_tokens or 0))
                     # The provider is generating for THIS request. Republish it
                     # as a harness event so supervisors get a boundary that
                     # means "on the wire" — ``MessageStartEvent`` above is
@@ -5452,6 +5460,11 @@ class AgentLoop:
                     stop_reason = event.stop_reason
                     if event.usage is not None:
                         usage = event.usage
+                    # Capture Google cache diagnosis from the end frame without overriding
+                    # an Anthropic start-frame diagnosis.
+                    if not stream_cache_miss_type and event.cache_miss_type:
+                        stream_cache_miss_type = event.cache_miss_type
+                        stream_cache_missed_tokens = max(0, int(event.cache_missed_tokens or 0))
                     provider_payload = event.provider_payload
                     error = event.error
                     retryable_interruption = bool(getattr(event, "retryable_interruption", False))
@@ -5711,6 +5724,8 @@ class AgentLoop:
             assembled_calls.append(self._assemble_tool_call(state))
         assistant.tool_calls = assembled_calls
         assistant.stop_reason = stop_reason
+        if usage is not None and stream_cache_miss_type is not None:
+            stamp_cache_diagnosis(usage, stream_cache_miss_type, stream_cache_missed_tokens)
         assistant.usage = usage
         if stop_reason == "refusal" and error:
             # The refusal message otherwise lives only in the run's AgentEndEvent

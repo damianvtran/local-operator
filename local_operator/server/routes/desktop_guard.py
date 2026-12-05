@@ -251,6 +251,8 @@ async def guard_send_report(request: Request, body: GuardReportSendRequest):
                 body.kind,
                 can_answer=_can_answer(request),
                 surface_name=guard.SURFACE,
+                team_label=body.team_label,
+                model_id=body.model_id,
             ),
         )
     )

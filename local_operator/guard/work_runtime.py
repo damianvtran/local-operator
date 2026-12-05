@@ -305,6 +305,9 @@ class WorkSessionBuffer:
     auto_bound: bool = False
     _review_salt: str = field(default_factory=lambda: secrets.token_hex(16))
     _review_seen: dict[str, str] = field(default_factory=dict)
+    _decision_context: dict[str, dict[str, Any]] = field(default_factory=dict)
+    _active_context: dict[str, Any] = field(default_factory=dict)
+    _trace_decision_start_idx: int = 0
     _active_trace: ActiveTraceBuilder | None = None
 
     def clear(self) -> None:
@@ -313,7 +316,31 @@ class WorkSessionBuffer:
         self.review_cycles.clear()
         self.traces.clear()
         self._review_seen.clear()
+        self._decision_context.clear()
+        self._active_context.clear()
+        self._trace_decision_start_idx = 0
         self._active_trace = None
+
+    def set_active_context(
+        self,
+        *,
+        model_id: str | None = None,
+        team_label: str | None = None,
+    ) -> None:
+        """Stash sanitized active turn metadata so decisions capture exact context when firing."""
+
+        raw: dict[str, Any] = {}
+        if model_id is not None:
+            raw["model_id"] = model_id
+        if team_label is not None:
+            raw["team_label"] = team_label
+        if raw:
+            self._active_context.update(ingest.sanitize_decision_metadata(raw))
+
+    def snapshot_decision_contexts(self) -> dict[str, dict[str, Any]]:
+        """Return a shallow copy of per-decision captured attribution contexts."""
+
+        return {rid: dict(ctx) for rid, ctx in self._decision_context.items()}
 
     def drain_records(
         self,
@@ -333,12 +360,27 @@ class WorkSessionBuffer:
         self.task_time.clear()
         self.review_cycles.clear()
         self.traces.clear()
+        self._decision_context.clear()
+        self._trace_decision_start_idx = 0
         return decisions, tasks, reviews, traces
 
-    def add_decision(self, record: _dec.GuardDecisionRecord) -> bool:
+    def add_decision(
+        self,
+        record: _dec.GuardDecisionRecord,
+        *,
+        context: Mapping[str, Any] | None = None,
+    ) -> bool:
         if len(self.decisions) >= _MAX_BUFFER_DECISIONS:
             return False
         self.decisions.append(record)
+        captured: dict[str, Any] = dict(self._active_context)
+        if self.team_name and "team_label" not in captured:
+            captured["team_label"] = self.team_name
+        if context:
+            captured.update(context)
+        clean_ctx = ingest.sanitize_decision_metadata(captured)
+        if clean_ctx:
+            self._decision_context[record.record_id] = clean_ctx
         return True
 
     def add_task_time(self, record: _act.TaskTimeRecord) -> bool:
@@ -402,6 +444,7 @@ class WorkSessionBuffer:
         return record
 
     def begin_trace(self, *, workflow_class: str = _act.WORKFLOW_GENERAL) -> ActiveTraceBuilder:
+        self._trace_decision_start_idx = len(self.decisions)
         self._active_trace = ActiveTraceBuilder(workflow_class=workflow_class)
         return self._active_trace
 
@@ -422,6 +465,15 @@ class WorkSessionBuffer:
         merged: dict[str, Any] = dict(enrichment) if enrichment else {}
         if self.team_name and "team_label" not in merged:
             merged["team_label"] = self.team_name
+        # Backfill per-turn attribution (e.g. model_id, team_label) onto decisions captured
+        # during this trace without overwriting any exact context already captured at emit time.
+        turn_meta = ingest.sanitize_decision_metadata(merged)
+        if turn_meta:
+            start_idx = min(self._trace_decision_start_idx, len(self.decisions))
+            for rec in self.decisions[start_idx:]:
+                existing = self._decision_context.setdefault(rec.record_id, {})
+                for k, v in turn_meta.items():
+                    existing.setdefault(k, v)
         if self.decisions:
             counts = _diag.count_guardrail_decisions(self.decisions)
             for key, val in counts.items():
@@ -728,6 +780,52 @@ def get_session_buffer(config_dir: Path | str, session_id: str) -> WorkSessionBu
 
     with _BUFFERS_LOCK:
         return _BUFFERS.get(_buffer_key(config_dir, session_id))
+
+
+def set_turn_context(
+    config_dir: Path | str,
+    session_id: str,
+    *,
+    model_id: str | None = None,
+    team_label: str | None = None,
+) -> None:
+    """Stash sanitized active turn context on an existing work buffer (O(1) no-op otherwise)."""
+
+    buf = get_session_buffer(config_dir, session_id)
+    if buf is not None:
+        buf.set_active_context(model_id=model_id, team_label=team_label)
+
+
+def active_report_context(config_dir: Path | str, tenant_id: str) -> dict[str, str]:
+    """Return scrubbed active-session ``team_label``/``model_id`` strictly for ``tenant_id``."""
+
+    active = current_work_session()
+    if active is None:
+        return {}
+    active_root, active_sid = active
+    try:
+        if Path(active_root).resolve() != Path(config_dir).resolve():
+            return {}
+    except OSError:
+        return {}
+    buf = get_session_buffer(active_root, active_sid)
+    if buf is None or buf.tenant_id != tenant_id:
+        return {}
+    raw: dict[str, Any] = {}
+    team_label = buf._active_context.get("team_label") or buf.team_name
+    if isinstance(team_label, str) and team_label.strip():
+        raw["team_label"] = team_label.strip()
+    model_id = buf._active_context.get("model_id")
+    if not model_id and buf.traces:
+        for tr_rec in reversed(buf.traces):
+            cand = tr_rec.get("model_id")
+            if isinstance(cand, str) and cand.strip():
+                model_id = cand.strip()
+                break
+    if isinstance(model_id, str) and model_id.strip():
+        raw["model_id"] = model_id.strip()
+    cleaned = ingest.sanitize_decision_metadata(raw)
+    return {k: v for k, v in cleaned.items() if k in ("team_label", "model_id")}
 
 
 def discard_session_buffer(config_dir: Path | str, session_id: str) -> None:
@@ -1554,6 +1652,7 @@ def _serialize_buffer_records(
     *,
     live_scopes: set[str] | frozenset[str],
     env_enrichment: Mapping[str, Any] | None = None,
+    decision_contexts: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> tuple[
     list[dict[str, Any]],
     list[dict[str, Any]],
@@ -1565,8 +1664,11 @@ def _serialize_buffer_records(
     reviews_payload: list[dict[str, Any]] = []
     traces_payload: list[dict[str, Any]] = []
     if FAMILY_DECISIONS in live_scopes:
-        decisions_payload = [
-            {
+        # Enrich every decision record with scrubbed optional attribution metadata,
+        # preferring per-decision captured context over session-wide env_enrichment.
+        base_meta = ingest.sanitize_decision_metadata(env_enrichment)
+        for r in decisions:
+            base_entry: dict[str, Any] = {
                 "record_id": r.record_id,
                 "schema": r.schema,
                 "day": r.day,
@@ -1574,8 +1676,16 @@ def _serialize_buffer_records(
                 "rule_class": r.rule_class,
                 "tool_class": r.tool_class,
             }
-            for r in decisions
-        ]
+            merged_meta = dict(base_meta)
+            if decision_contexts and r.record_id in decision_contexts:
+                merged_meta.update(
+                    ingest.sanitize_decision_metadata(decision_contexts[r.record_id])
+                )
+            enriched_entry = {**base_entry, **merged_meta}
+            if ingest.validate_record(FAMILY_DECISIONS, enriched_entry):
+                decisions_payload.append(enriched_entry)
+            else:
+                decisions_payload.append(base_entry)
     if FAMILY_TASK_TIME in live_scopes:
         tasks_payload = [r.wire() for r in task_time]
     if FAMILY_REVIEW_CYCLES in live_scopes:
@@ -1689,6 +1799,7 @@ def settle_auto_work_turn(
         if buf.current_trace() is not None:
             buf.end_trace(outcome=outcome, day=day, enrichment=merged_enrichment)
 
+        decision_contexts = buf.snapshot_decision_contexts()
         decisions, task_time, review_cycles, traces = buf.drain_records()
         decisions_payload, tasks_payload, reviews_payload, traces_payload = (
             _serialize_buffer_records(
@@ -1698,6 +1809,7 @@ def settle_auto_work_turn(
                 traces,
                 live_scopes=dest.live_scopes,
                 env_enrichment=merged_enrichment,
+                decision_contexts=decision_contexts,
             )
         )
         if decisions_payload or tasks_payload or reviews_payload or traces_payload:
@@ -1902,6 +2014,16 @@ def finish_work_session(
             # Finalize any still-open trace on Finish.
             if buf.current_trace() is not None:
                 buf.end_trace(outcome=_act.TERMINAL_DONE, enrichment=finish_enrichment)
+            if "model_id" not in finish_enrichment:
+                active_model = buf._active_context.get("model_id")
+                if isinstance(active_model, str) and active_model.strip():
+                    finish_enrichment["model_id"] = active_model.strip()
+                else:
+                    for tr_rec in reversed(buf.traces):
+                        cand = tr_rec.get("model_id")
+                        if isinstance(cand, str) and cand.strip():
+                            finish_enrichment["model_id"] = cand.strip()
+                            break
             decisions_payload, tasks_payload, reviews_payload, traces_payload = (
                 _serialize_buffer_records(
                     buf.decisions,
@@ -1910,6 +2032,7 @@ def finish_work_session(
                     buf.traces,
                     live_scopes=live_scopes,
                     env_enrichment=finish_enrichment,
+                    decision_contexts=buf.snapshot_decision_contexts(),
                 )
             )
             discard_session_buffer(root, session_id)
@@ -1950,6 +2073,7 @@ __all__ = [
     "WorkSessionDecisionSink",
     "WorkSessionTaskSink",
     "WorkV2Uploader",
+    "active_report_context",
     "active_work_session",
     "begin_active_trace",
     "clear_session_team",
@@ -1971,6 +2095,7 @@ __all__ = [
     "record_attributed_review_cycle",
     "resolve_auto_work_destination",
     "set_session_team",
+    "set_turn_context",
     "settle_auto_work_turn",
     "trace_span",
     "trigger_background_v2_flush",

@@ -210,6 +210,7 @@ from local_operator.harness.types import (
     PeerMessageDeliveredEvent,
     ReasoningDeltaEvent,
     RetryEndEvent,
+    RetryStartEvent,
     SteeringDeliveredEvent,
     StreamEndEvent,
     StreamEvent,
@@ -26081,6 +26082,7 @@ class Session:
 
             # Install process-boundary C4 work-session sinks (O(1) no-op for
             # non-Team/unshared sessions) and bind this turn's ContextVar + trace.
+            from local_operator.guard import diagnostics as _guard_diag
             from local_operator.guard import work_runtime as _guard_rt
 
             _guard_active_team = getattr(self, "active_team", None)
@@ -26101,6 +26103,11 @@ class Session:
             _guard_turn_tool_calls = 0
             _guard_turn_errors = 0
             _guard_turn_retries = 0
+            _guard_turn_error_breakdown: dict[str, int] = {}
+            _guard_turn_retry_breakdown: dict[str, int] = {}
+            _guard_last_retry_error = ""
+            _guard_turn_cache_break_breakdown: dict[str, int] = {}
+            _guard_turn_cache_missed_tokens = 0
             _guard_provider_error = False
             _guard_user_aborted = False
             _guard_compaction_before = self._system_state_compaction_id
@@ -26117,16 +26124,60 @@ class Session:
                 ),
                 team_id=_guard_team_id or None,
             )
+            try:
+                _guard_eff_model = getattr(self, "effective_model", None) or getattr(
+                    self, "_model", None
+                )
+                _guard_rt.set_turn_context(
+                    self._config_dir,
+                    self._session_id,
+                    model_id=(
+                        getattr(_guard_eff_model, "model_id", None)
+                        if _guard_eff_model is not None
+                        else None
+                    ),
+                    team_label=_guard_team_label or None,
+                )
+            except Exception:  # noqa: BLE001 -- Guard telemetry never fails turn setup
+                pass
             new_messages = []
             async for event in self._loop.run(
                 initial, self._context, config, signal, generation=self._generation
             ):
-                if isinstance(event, RetryEndEvent):
+                if isinstance(event, RetryStartEvent):
+                    _guard_last_retry_error = str(getattr(event, "error", "") or "")
+                elif isinstance(event, RetryEndEvent):
                     _guard_turn_retries += 1
-                elif isinstance(event, ModelChangeEvent) and bool(
-                    getattr(event, "is_fallback", False)
-                ):
-                    _guard_turn_retries += 1
+                    _rcat = _guard_diag.classify_guard_retry(error=_guard_last_retry_error)
+                    _guard_turn_retry_breakdown[_rcat] = (
+                        _guard_turn_retry_breakdown.get(_rcat, 0) + 1
+                    )
+                    _guard_last_retry_error = ""
+                elif isinstance(event, ModelChangeEvent):
+                    if bool(getattr(event, "is_fallback", False)):
+                        _guard_turn_retries += 1
+                        _rcat = _guard_diag.classify_guard_retry(
+                            reason=getattr(event, "reason", "")
+                        )
+                        _guard_turn_retry_breakdown[_rcat] = (
+                            _guard_turn_retry_breakdown.get(_rcat, 0) + 1
+                        )
+                    _mc_model = getattr(event, "model_id", None)
+                    if isinstance(_mc_model, str) and _mc_model.strip():
+                        _guard_rt.set_turn_context(
+                            self._config_dir, self._session_id, model_id=_mc_model.strip()
+                        )
+                elif isinstance(event, (StreamStartEvent, StreamEndEvent)):
+                    _cm_cat = _guard_diag.classify_guard_cache_break(
+                        getattr(event, "cache_miss_type", None)
+                    )
+                    if _cm_cat is not None:
+                        _guard_turn_cache_break_breakdown[_cm_cat] = (
+                            _guard_turn_cache_break_breakdown.get(_cm_cat, 0) + 1
+                        )
+                        _guard_turn_cache_missed_tokens += max(
+                            0, int(getattr(event, "cache_missed_tokens", 0) or 0)
+                        )
                 if isinstance(event, AgentStartEvent):
                     if self._logical_generation is None:
                         # First run of the pipeline: this start opens the run
@@ -26188,6 +26239,13 @@ class Session:
                         if event.error is not None:
                             _guard_turn_errors += 1
                             _guard_provider_error = True
+                            _ecat = _guard_diag.classify_guard_error(
+                                error=event.error,
+                                cut_off_cause=getattr(event, "cut_off_cause", None),
+                            )
+                            _guard_turn_error_breakdown[_ecat] = (
+                                _guard_turn_error_breakdown.get(_ecat, 0) + 1
+                            )
                         if event.aborted:
                             _guard_user_aborted = True
                         if event.error is not None:
@@ -26255,6 +26313,14 @@ class Session:
                         # excluding them here avoids double-counting blocks as provider/tool
                         # failures and inflating high_error_or_retry_rate advisories.
                         _guard_turn_errors += 1
+                        _ecat = _guard_diag.classify_guard_error(
+                            tool_name=event.tool_name,
+                            fault=details.get(FAULT_KEY),
+                            error=details.get("error") or details.get("code"),
+                        )
+                        _guard_turn_error_breakdown[_ecat] = (
+                            _guard_turn_error_breakdown.get(_ecat, 0) + 1
+                        )
                     if details.get(FAULT_KEY) == FAULT_DENIED:
                         # The terminal producer must not ask the model to find a
                         # different route around a gate that refused this work.
@@ -26409,6 +26475,11 @@ class Session:
                         _guard_compactions = int(
                             self._system_state_compaction_id != _guard_compaction_before
                         )
+                        if _guard_compactions > 0:
+                            _guard_turn_cache_break_breakdown["compaction"] = (
+                                _guard_turn_cache_break_breakdown.get("compaction", 0)
+                                + _guard_compactions
+                            )
                         _turn_enrichment = _guard_diag.extract_turn_telemetry(
                             session=self,
                             new_messages=new_messages,
@@ -26416,6 +26487,10 @@ class Session:
                             error_count=_guard_turn_errors,
                             retry_count=_guard_turn_retries,
                             compaction_count=_guard_compactions,
+                            error_breakdown=_guard_turn_error_breakdown or None,
+                            retry_breakdown=_guard_turn_retry_breakdown or None,
+                            cache_break_breakdown=_guard_turn_cache_break_breakdown or None,
+                            cache_missed_tokens=_guard_turn_cache_missed_tokens or None,
                             team_label=_guard_team_label or None,
                         )
                         _guard_rt.settle_auto_work_turn(
