@@ -11,6 +11,7 @@ import threading
 import time
 import zlib
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +26,7 @@ from local_operator.evaluation.wire_meter import (
     TierRate,
     WireMeterConfig,
     WireMeterProxy,
+    _WireMeterRequestHandler,
     _build_upstream_url,
     _has_zstd_decoder,
     check_parity,
@@ -586,6 +588,116 @@ class TestBudgetCapAndSecretScrubbing:
             assert summary["ok_requests"] == 1
             assert summary["cap_refusals"] == 2
             assert summary["unknown_cost_requests"] == 0
+
+    @pytest.mark.parametrize("mode", ["json", "responses_sse", "anthropic_sse"])
+    def test_cap_commits_before_terminal_response(
+        self, mode: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        ledger = tmp_path / "terminal.jsonl"
+        commit_entered = threading.Event()
+        release_commit = threading.Event()
+        early_received = threading.Event()
+        writes: list[bytes] = []
+        model = "openai/gpt-6.2-sol"
+        usage = {"input_tokens": 100, "output_tokens": 50, "cost": 0.30}
+        json_body = {"model": model, "usage": usage}
+        prefix = ": keepalive\r\n\r\n"
+        if mode == "anthropic_sse":
+            endpoint = "/v1/messages"
+            prefix += f'data: {json.dumps({"type": "message_delta", "usage": usage})}\r\n\r\n'
+            terminal = 'event: message_stop\r\ndata: {"type":"message_stop"}\r\n\r\n'
+        else:
+            endpoint = "/v1/responses"
+            # A keepalive needn't include a blank line or any data field.
+            prefix = ": keepalive\r"
+            event = {"type": "response.completed", "response": json_body}
+            terminal = f'event: response.completed\r\ndata: {json.dumps(event)}\r\n\r\n'
+
+        def handle_upstream(handler: _MockUpstreamHandler, _body: bytes) -> None:
+            if mode == "json":
+                handler.send_json(200, json_body)
+                return
+            handler.start_sse()
+            # Coalesce the early event with the start of the terminal one, then
+            # split the terminal event and its CRLF across HTTP chunks.
+            handler.write_sse_chunk(prefix + terminal[:7])
+            assert early_received.wait(timeout=10.0), "SSE delta was buffered"
+            handler.write_sse_chunk(terminal[7:-1])
+            handler.write_sse_chunk(terminal[-1:])
+            handler.finish_sse()
+
+        original_setup = _WireMeterRequestHandler.setup
+
+        def observe_proxy_writes(handler: _WireMeterRequestHandler) -> None:
+            original_setup(handler)
+            original_write = handler.wfile.write
+
+            def write(data: bytes) -> int:
+                written = original_write(data)
+                writes.append(data)
+                return written
+
+            monkeypatch.setattr(handler.wfile, "write", write)
+
+        monkeypatch.setattr(_WireMeterRequestHandler, "setup", observe_proxy_writes)
+        with _MockUpstreamServer(handle_upstream) as upstream:
+            config = WireMeterConfig(
+                upstream_base_url=upstream.base_url, ledger_path=ledger, max_usd=0.25
+            )
+            with WireMeterProxy(config) as proxy:
+                original_record = proxy._record_ledger_row
+
+                def gated_record(**row: Any) -> None:
+                    commit_entered.set()
+                    assert release_commit.wait(timeout=10.0), "test never released ledger commit"
+                    original_record(**row)
+
+                monkeypatch.setattr(proxy, "_record_ledger_row", gated_record)
+
+                def exercise_client() -> tuple[bytes, int]:
+                    url = proxy.base_url + endpoint
+                    with httpx.Client(timeout=10.0, trust_env=False) as client:
+                        with client.stream("POST", url, json={"model": model}) as response:
+                            assert response.status_code == 200
+                            received = b""
+                            refused = None
+                            for chunk in response.iter_raw():
+                                received += chunk
+                                if mode != "json" and received.startswith(prefix.encode()):
+                                    early_received.set()
+                                if terminal.encode() in received and refused is None:
+                                    # A stream consumer may start its next turn on the semantic
+                                    # completion event without waiting for HTTP's zero chunk.
+                                    refused = client.post(url, json={"model": model})
+                        if refused is None:
+                            refused = client.post(url, json={"model": model})
+                    return received, refused.status_code
+
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    future = pool.submit(exercise_client)
+                    try:
+                        assert commit_entered.wait(timeout=10.0), "ledger commit was not reached"
+                        assert not ledger.exists()
+                        # Observe the real socket writes at a synchronized barrier,
+                        # not a timed negative read or a thread scheduling assumption.
+                        if mode == "json":
+                            assert not writes, "JSON response escaped before ledger commit"
+                        else:
+                            sent = b"".join(writes)
+                            assert early_received.is_set()
+                            assert b"event: " not in sent, "SSE terminal escaped before commit"
+                            assert not sent.endswith(b"0\r\n\r\n"), "early HTTP chunk terminator"
+                    finally:
+                        release_commit.set()
+                    received, status = future.result(timeout=10.0)
+                    expected = json.dumps(json_body) if mode == "json" else prefix + terminal
+                    assert received == expected.encode()
+                    assert status == 402
+
+            assert len(upstream.requests) == 1
+            rows = _read_ledger(ledger)
+            assert [row["http_status"] for row in rows] == [200, 402]
+            assert [row["effective_usd"] for row in rows] == [0.30, 0.0]
 
     def test_secret_scrubbing_in_error_responses_and_ledger(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
