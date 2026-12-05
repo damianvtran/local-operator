@@ -122,7 +122,9 @@ def _recall_after_approving_cwd_disclosure(
     """Approve the preview without turning a legacy wire cwd into discovery authority."""
     server_a, server_b, _host, _port = pair
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(server_b.root))
-    preview = mobility.request_move(SESSION, root=server_b.root, to="local", dry_run=True)
+    preview: dict[str, Any] = dict(
+        mobility.request_move(SESSION, root=server_b.root, to="local", dry_run=True)
+    )
     assert preview["ok"] is True and preview["confirmation_required"] is True, preview
     scope = preview["working_set"]
     # These legacy cwd values still reach the arrival mapper, but discovery can
@@ -135,15 +137,17 @@ def _recall_after_approving_cwd_disclosure(
     destination = server_b.root / "sessions" / SESSION
     assert _holders(server_a.root, server_b.root, SESSION) == [source]
 
-    moved = mobility.request_move(
-        SESSION, root=server_b.root, to="local", confirm_working_set=scope["scope_digest"]
+    moved: dict[str, Any] = dict(
+        mobility.request_move(
+            SESSION, root=server_b.root, to="local", confirm_working_set=scope["scope_digest"]
+        )
     )
 
     assert moved["ok"] is True and moved["state"] == "completed", moved
     assert moved["working_set"]["transferred"] is False, moved
     assert _holders(server_a.root, server_b.root, SESSION) == [destination]
     assert not source.exists()
-    return dict(moved)
+    return moved
 
 
 def _losing_ready_ask(
