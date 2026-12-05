@@ -293,9 +293,9 @@ async def _booted_ask_gate(
     pilot: Any, app: OperatorApp, session: SteerableSession
 ) -> Callable[[str, str], Awaitable[bool]]:
     gate = await _booted_gate(pilot, session)
-    assert app._approvals_default_auto is False and app._approve_all is False, (
-        "the app did not boot on saved global Ask"
-    )
+    assert (
+        app._approvals_default_auto is False and app._approve_all is False
+    ), "the app did not boot on saved global Ask"
     return gate
 
 
