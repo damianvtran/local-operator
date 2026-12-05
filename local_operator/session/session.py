@@ -4908,6 +4908,13 @@ class Session:
         self._turn_items: list[TurnItem] = []
         self._turn_text_budget: int = TURN_TEXT_BUDGET
         self._last_run_provenance: RunProvenance | None = None
+        # Opt-in per-subtree request ceiling for delegated children (default None
+        # keeps ordinary interactive/lopdev sessions untouched).
+        self._subagent_max_requests: int | None = None
+        self._subagent_request_budget: Any | None = None
+        # Local mirror of active scoped budgets for reduced test doubles whose
+        # stream_fn does not expose ``_scoped_request_budgets``.
+        self._scoped_request_budgets: list[Any] = []
         #: Bumped in the pipeline ``finally`` AFTER ``on_turn_settled``; the supplement job
         #: waits for it to pass the mark frozen on its provenance, so the answer, the
         #: attention marker and the banner always precede any supplement work. A counter
@@ -17769,6 +17776,12 @@ class Session:
         from local_operator.session_factory import _tool_roster_rows
 
         hooks.tool_roster = _tool_roster_rows(self._tools)
+        # Live tool membership (including deferred/activatable tools) and
+        # inline-UI advertisement eligibility for recommendation gating.
+        hooks.tool_names = frozenset(
+            name for tool in self._tools if (name := str(getattr(tool, "name", "") or ""))
+        )
+        hooks.inline_ui_eligible = self._inline_ui_advertised
         # The code-requests recommendation's ledger probe rides the same attach
         # point (it is session-owned state the factory's construction-time object
         # cannot read): a CALLABLE because the answer moves — the first open
@@ -17801,6 +17814,10 @@ class Session:
             return str(getattr(runtime, "admission", "") or "") in ("pending", "admitted")
         except Exception:  # noqa: BLE001 - a probe never breaks a prompt build
             return False
+
+    def _inline_ui_advertised(self) -> bool:
+        """Whether inline UI widgets are advertised on this session right now."""
+        return bool(self._live_inline_ui_hint() or self._inline_ui_head_latch)
 
     def _code_requests_ledger_nonempty(self) -> bool:
         """Whether this session's derived code-request index has any rows.
@@ -18436,6 +18453,64 @@ class Session:
             raise ValueError("timeout_s must be a finite number >= 0")
         self._first_turn_mcp_wait = "all"
         self._first_turn_mcp_timeout_s = float(timeout_s)
+
+    def set_subagent_max_requests(self, max_requests: int | None) -> None:
+        """Opt in to a per-subtree model-request ceiling for forked subagents.
+
+        ``None`` (the default) leaves interactive and ``lopdev`` subagents
+        unbounded. Applied to forked child streams inside ``harness/subagent.py``
+        and inherited by descendants without installing a second root admission
+        policy.
+        """
+        if max_requests is None:
+            self._subagent_max_requests = None
+            return
+        if isinstance(max_requests, bool) or not isinstance(max_requests, int) or max_requests < 1:
+            raise ValueError("subagent_max_requests must be a positive integer or None")
+        self._subagent_max_requests = max_requests
+
+    def install_scoped_request_budget(self, budget: Any) -> Callable[[], None]:
+        """Install an opt-in scoped request budget on this session's stream.
+
+        Composes *underneath* the single root ``install_request_admission``
+        policy so wall-clock and USD spend limits remain dominant. Returns an
+        idempotent uninstall callback.
+        """
+        stream_uninstall: Callable[[], None] | None = None
+        installer = getattr(self._stream_fn, "install_scoped_request_budget", None)
+        if callable(installer):
+            stream_uninstall = cast("Callable[[], None]", installer(budget))
+        self._scoped_request_budgets.append(budget)
+        active = True
+
+        def uninstall() -> None:
+            nonlocal active
+            if active:
+                active = False
+                if stream_uninstall is not None:
+                    stream_uninstall()
+                try:
+                    self._scoped_request_budgets.remove(budget)
+                except ValueError:
+                    pass
+
+        return uninstall
+
+    def _active_scoped_tool_gate(self) -> str | None:
+        """Gate tool execution when any active scoped budget reaches its reserve."""
+        stream_budgets = getattr(self._stream_fn, "_scoped_request_budgets", ()) or ()
+        seen: set[int] = set()
+        for budget in (*stream_budgets, *self._scoped_request_budgets):
+            ident = id(budget)
+            if ident in seen:
+                continue
+            seen.add(ident)
+            msg_fn = getattr(budget, "tool_refusal_message", None)
+            if callable(msg_fn):
+                refusal = msg_fn()
+                if refusal is not None:
+                    return str(refusal)
+        return None
 
     def materialize_declared_tools(self) -> tuple[str, ...]:
         """Grant the SCHEMAS of this session's declared tools that are lazy.
@@ -26013,6 +26088,7 @@ class Session:
                 # batch's remaining calls; see LoopConfig.has_pending_fork.
                 has_pending_fork=self.has_pending_fork,
                 get_aside_messages=self._drain_asides,
+                tool_gate=self._active_scoped_tool_gate,
                 # ONE follow-up hook for BOTH continuation guardrails (todos and
                 # projects). LoopConfig carries a single follow-up slot and the
                 # loop's charging rule is written against it: a batch holding
@@ -27875,6 +27951,59 @@ class Session:
             model_selector=model,
         )
 
+    def _resolve_verifier_model(self, reasoning_effort: str | None) -> ModelSpec | None:
+        """Build a child ``ModelSpec`` capped at ``reasoning_effort``, or ``None``.
+
+        WHY A REAL ``ModelSpec`` AND NEVER ``run_subagent(effort=...)``:
+        ``run_subagent``'s ``effort`` argument is display metadata only — the
+        runner never applies it to requests. Returning a fresh ``ModelSpec``
+        copy puts the resolved rung on every verifier provider request without
+        mutating ``self._model``.
+
+        NEVER RAISES AN ALREADY-LOWER PARENT EFFORT. If the parent is already
+        running at or below the requested rung (e.g. parent ``low``, verifier
+        ``medium``), return ``None`` so the verifier inherits the parent's model
+        and effort unchanged.
+        """
+        if reasoning_effort is None:
+            return None
+        wanted = str(reasoning_effort).strip().lower()
+        if not wanted:
+            return None
+        from local_operator.model.effort import (
+            EFFORT_ORDER,
+            effort_support,
+            resolve_effort_in,
+        )
+
+        if wanted not in EFFORT_ORDER:
+            return None
+        parent = self._model
+        levels = tuple(getattr(parent, "reasoning_efforts", ()) or ())
+        default_effort = getattr(parent, "reasoning_default_effort", None)
+        if not levels:
+            support = effort_support(parent.model_id)
+            if support is None:
+                return None
+            levels = support.levels
+            if default_effort is None:
+                default_effort = support.default
+        resolved = resolve_effort_in(levels, default_effort, wanted)
+        if resolved is None or resolved not in EFFORT_ORDER:
+            return None
+        parent_current = getattr(parent, "reasoning_effort", None)
+        if not parent_current or parent_current not in EFFORT_ORDER:
+            if default_effort in levels and default_effort in EFFORT_ORDER:
+                parent_current = default_effort
+            else:
+                parent_current = None
+        if parent_current is not None and EFFORT_ORDER.index(parent_current) <= EFFORT_ORDER.index(
+            resolved
+        ):
+            # Parent is already at or below the requested ceiling; keep it.
+            return None
+        return parent.model_copy(update={"reasoning_effort": resolved})
+
     async def verify_completion(
         self,
         *,
@@ -27887,6 +28016,7 @@ class Session:
         label: str = "Verify completion",
         evidence: str | None = None,
         typed_evidence: "VerifierEvidence | None" = None,
+        reasoning_effort: str | None = None,
     ) -> "VerifierVerdict":
         """Run the harness completion verifier against a claimed-finished task.
 
@@ -28126,6 +28256,7 @@ class Session:
         )
         if typed_evidence is not None:
             prompt += "\n" + typed_evidence.prompt()
+        verifier_model = self._resolve_verifier_model(reasoning_effort)
         try:
             try:
                 job_id = run_subagent(
@@ -28133,6 +28264,7 @@ class Session:
                     prompt,
                     parent_session=self,
                     jobs_manager=self.jobs,
+                    model_spec=verifier_model,
                     agent=VERIFIER_ROLE,
                     profile_override=verifier_profile(),
                     surface=surface,

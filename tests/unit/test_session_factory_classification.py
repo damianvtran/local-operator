@@ -2396,3 +2396,232 @@ async def test_first_chat_dispatch_does_not_wait_for_vertex(tmp_path, monkeypatc
         f"range={min(cold):.1f}–{max(cold):.1f}; warm ms median={statistics.median(warm):.1f} "
         f"range={min(warm):.1f}–{max(warm):.1f}"
     )
+
+
+# ---------------------------------------------------------------------------
+# Eligibility-gated automatic <guides>/<skills> recommendations
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_inline_ui_guide_suppressed_unless_advertised_while_direct_read_works(
+    tmp_path: Path,
+) -> None:
+    from local_operator.guides.discovery import (
+        discover_guides,
+        guides_available,
+        make_guide_resolver,
+    )
+    from local_operator.resume import read_session_attachment
+    from local_operator.skills.embeddings import LocalEmbedder
+    from local_operator.skills.index import SkillIndex
+
+    guides = guides_available(discover_guides(), tmp_path)
+    inline_ui_guide = next(g for g in guides if g.name == "inline-ui")
+    other_guide = _skill("alpha", "Render charts and tables in reports.", kind="guide")
+    index = SkillIndex([inline_ui_guide, other_guide], LocalEmbedder(), cache_dir=tmp_path / "c")
+    classifier = _FakeClassifier(
+        _Recommendation(
+            resources=(
+                _Candidate("guide", "inline-ui", inline_ui_guide.description, "guide://inline-ui"),
+            )
+        )
+    )
+    manifest_dir = tmp_path / "manifest_inline"
+    manifest_dir.mkdir()
+    hooks = session_factory._KnowledgeHooks(
+        index=index,
+        classifier=classifier,
+        guides_by_name={g.name: g for g in guides},
+        skill_manifest_dir=manifest_dir,
+        tool_names=frozenset({"read", "bash"}),
+        inline_ui_eligible=lambda: False,
+    )
+    block = await session_factory._select_knowledge_block(
+        hooks, "render an inline chart lop-ui data grid"
+    )
+    assert "inline-ui" not in block
+    attachment = read_session_attachment(manifest_dir)
+    assert "inline-ui" not in (
+        attachment.skill_manifest if attachment and attachment.skill_manifest else {}
+    )
+    # Classifier candidate roster also dropped inline-ui before vendor call.
+    assert all(row.name != "inline-ui" for req in classifier.requests for row in req.candidates)
+    # Direct guide:// read remains completely untouched.
+    direct = make_guide_resolver(hooks.guides_by_name)("guide://inline-ui")
+    assert direct is not None and "lop-ui" in direct
+
+    # Once inline UI IS advertised, automatic recommendation succeeds.
+    hooks_enabled = session_factory._KnowledgeHooks(
+        index=index,
+        guides_by_name={g.name: g for g in guides},
+        tool_names=frozenset({"read", "bash"}),
+        inline_ui_eligible=lambda: True,
+    )
+    enabled_block = await session_factory._select_knowledge_block(
+        hooks_enabled, "render an inline chart lop-ui data grid"
+    )
+    assert "inline-ui" in enabled_block
+
+
+@pytest.mark.asyncio
+async def test_browser_guide_gated_on_tool_inventory_or_explicit_setup_intent_and_credentials_kept(
+    tmp_path: Path,
+) -> None:
+    from local_operator.guides.discovery import (
+        discover_guides,
+        guides_available,
+        make_guide_resolver,
+    )
+    from local_operator.resume import read_session_attachment
+    from local_operator.skills.embeddings import LocalEmbedder
+    from local_operator.skills.index import SkillIndex
+
+    guides = guides_available(discover_guides(), tmp_path)
+    browser_guide = next(g for g in guides if g.name == "browser")
+    creds_guide = next(g for g in guides if g.name == "credentials")
+    index = SkillIndex(
+        [browser_guide, creds_guide],
+        LocalEmbedder(),
+        cache_dir=tmp_path / "cache",
+    )
+
+    # Without ``browser`` tool, ordinary desktop/Chrome task suppresses guide://browser,
+    # while ``guide://credentials`` stays eligible even without ``secret`` tool.
+    manifest_dir = tmp_path / "manifest_browser"
+    manifest_dir.mkdir()
+    hooks_no_browser = session_factory._KnowledgeHooks(
+        index=index,
+        guides_by_name={g.name: g for g in guides},
+        skill_manifest_dir=manifest_dir,
+        tool_names=frozenset({"read", "bash"}),
+        inline_ui_eligible=False,
+    )
+    desktop_block = await session_factory._select_knowledge_block(
+        hooks_no_browser,
+        "You are operating directly inside the target desktop machine.\n"
+        "You have your full native tools.\n\n"
+        "Task:\n"
+        "Open Chrome and clear browsing history from the browser.",
+    )
+    assert "browser:" not in desktop_block
+    attachment = read_session_attachment(manifest_dir)
+    assert "browser" not in (
+        attachment.skill_manifest if attachment and attachment.skill_manifest else {}
+    )
+    # Explicit read guide://browser still works.
+    assert make_guide_resolver(hooks_no_browser.guides_by_name)("guide://browser") is not None
+
+    # Explicit browser setup/automation query IS eligible even without browser tool.
+    assert session_factory._is_recommendation_eligible(
+        browser_guide,
+        query="How do I set up the paired browser extension for browser automation?",
+        tool_names=frozenset({"read", "bash"}),
+        inline_ui_eligible=False,
+    )
+    hooks_setup = session_factory._KnowledgeHooks(
+        index=index,
+        guides_by_name={g.name: g for g in guides},
+        tool_names=frozenset({"read", "bash"}),
+        inline_ui_eligible=False,
+    )
+    setup_block = await session_factory._select_knowledge_block(
+        hooks_setup,
+        "How do I set up and pair the browser extension tab for browser automation?",
+    )
+    assert "browser" in setup_block
+
+    # Credentials guide remains eligible without the ``secret`` tool.
+    assert session_factory._is_recommendation_eligible(
+        creds_guide,
+        query="store an API token safely for bash",
+        tool_names=frozenset({"read", "bash"}),
+        inline_ui_eligible=False,
+    )
+
+
+@pytest.mark.asyncio
+async def test_responding_to_review_gated_on_real_review_intent_and_allows_pasted_feedback(
+    tmp_path: Path,
+) -> None:
+    from local_operator.skills.api import PACKAGED_SKILL_ROOT
+    from local_operator.skills.discovery import discover_skills
+    from local_operator.skills.embeddings import LocalEmbedder
+    from local_operator.skills.index import SkillIndex
+
+    skills, _ = discover_skills([PACKAGED_SKILL_ROOT])
+    respond_skill = next(s for s in skills if s.name == "responding-to-review")
+    index = SkillIndex([respond_skill], LocalEmbedder(), cache_dir=tmp_path / "cache")
+
+    def _check_eligible(query: str) -> bool:
+        return session_factory._is_recommendation_eligible(
+            respond_skill,
+            query=query,
+            tool_names=frozenset({"read", "bash"}),
+            inline_ui_eligible=False,
+        )
+
+    # Ordinary doc/presentation tasks with a stray word "review" must NOT trigger.
+    assert not _check_eligible("Review the quarterly budget spreadsheet and update totals.")
+    assert not _check_eligible("Create a slide deck reviewing Q3 sales results.")
+    assert not _check_eligible(
+        "You are operating directly inside the target desktop machine.\n\n"
+        "Task:\n"
+        "Please review this presentation and fix typo on slide 2."
+    )
+    # Automated verifier challenge text must NOT trigger.
+    verifier_challenge = (
+        "An independent check of your deliverable reported (FAIL):\n"
+        "UNMET: review summary slide missing total"
+    )
+    assert not _check_eligible(verifier_challenge)
+    assert session_factory._is_routing_chrome(
+        {"role": "user", "content": [{"type": "text", "text": verifier_challenge}]},
+        verifier_challenge,
+    )
+
+    # Real PR/MR review feedback and pasted review comments outside a git repo MUST match.
+    assert _check_eligible("respond to the review comments on my PR with fixes")
+    assert _check_eligible("Address review findings from round 1 and post remediation")
+    assert _check_eligible(
+        "Here are reviewer notes on my snippet (not a git repo):\n"
+        "- BLOCKER: SQL injection in query builder\n"
+        "- NIT: rename helper\n"
+        "Please address each item."
+    )
+    assert _check_eligible("Fix comments on https://github.com/org/repo/pull/42")
+
+    # End-to-end through _select_knowledge_block: suppressed on doc task, selected on PR reply.
+    hooks_doc = session_factory._KnowledgeHooks(
+        index=index,
+        tool_names=frozenset({"read", "bash"}),
+        inline_ui_eligible=False,
+    )
+    doc_block = await session_factory._select_knowledge_block(
+        hooks_doc, "Review the quarterly report and update slide 3"
+    )
+    assert "responding-to-review" not in doc_block
+
+    hooks_pr = session_factory._KnowledgeHooks(
+        index=index,
+        tool_names=frozenset({"read", "bash"}),
+        inline_ui_eligible=False,
+    )
+    pr_block = await session_factory._select_knowledge_block(
+        hooks_pr, "respond to the review comments on my PR with fixes"
+    )
+    assert "responding-to-review" in pr_block
+
+    # Explicit skill pins remain unaffected even on a doc task.
+    from local_operator.skills.manifest import description_fingerprint
+
+    hooks_pinned = session_factory._KnowledgeHooks(
+        index=index,
+        pinned_skill_manifest={"responding-to-review": description_fingerprint(respond_skill)},
+        tool_names=frozenset({"read", "bash"}),
+        inline_ui_eligible=False,
+    )
+    pinned_block = await session_factory._select_knowledge_block(
+        hooks_pinned, "Review the quarterly report and update slide 3"
+    )
+    assert "responding-to-review" in pinned_block

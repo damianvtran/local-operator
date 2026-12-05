@@ -867,6 +867,8 @@ async def _build_session(
     session.set_first_turn_mcp_wait(spec.mcp_ready_timeout_s)
     if spec.public_research is not None:
         session.set_public_research(spec.public_research)
+    if spec.subagent_max_requests is not None:
+        session.set_subagent_max_requests(spec.subagent_max_requests)
     _install_approval_policy(session, spec.approvals)
     return session
 
@@ -1144,6 +1146,7 @@ def _refuse_attach_extras(spec: SessionSpec) -> None:
             ("birth_effort", spec.birth_effort),
             ("world_root", spec.world_root),
             ("public_research", spec.public_research),
+            ("subagent_max_requests", spec.subagent_max_requests),
         )
         if value is not None
     ]
@@ -1212,6 +1215,7 @@ def _refuse_spawn_extras(spec: SessionSpec) -> None:
             ("goal", spec.goal),
             ("world_root", spec.world_root),
             ("public_research", spec.public_research),
+            ("subagent_max_requests", spec.subagent_max_requests),
         )
         if value not in (None, False)
     ]

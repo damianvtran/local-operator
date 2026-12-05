@@ -1263,7 +1263,13 @@ def _is_routing_chrome(payload: dict[str, Any], text: str) -> bool:
         return is_harness_injection(payload)
     # Missing or unknown provenance still needs to recognize older notices and
     # continuations, so replay doesn't hand the harness its own text to route.
-    return is_harness_notice_row(payload) or is_harness_chrome(text)
+    # Verifier verdict challenges also arrive as un-surfaced user rows on
+    # automated workers and must not hijack guide/skill routing from the task.
+    return (
+        is_harness_notice_row(payload)
+        or is_harness_chrome(text)
+        or _is_verifier_challenge_text(text)
+    )
 
 
 def _knowledge_task_id(transcript: Any, indexed_user: Any) -> str | None:
@@ -2190,6 +2196,14 @@ class _KnowledgeHooks:
     #: hooks object that never attaches carries ``()`` and behaves exactly as
     #: before the kind existed.
     tool_roster: tuple[Any, ...] = ()
+    #: Live held/activatable tool names (including deferred tools), updated by
+    #: ``Session._refresh_tool_roster`` and ``_make_system_blocks_provider``.
+    #: ``None`` means tool inventory was not supplied (bare unit tests).
+    tool_names: frozenset[str] | None = None
+    #: Whether inline UI widgets are advertised on this session right now
+    #: (``Session._inline_ui_advertised``). ``None``/False suppresses automatic
+    #: ``guide://inline-ui`` recommendations while keeping direct reads intact.
+    inline_ui_eligible: Callable[[], bool] | bool | None = None
     #: Whether THIS session's code-request ledger has any rows, as a CALLABLE
     #: because the answer moves during the session (the first PR opens it).
     #: WRITTEN BY THE SESSION beside ``tool_roster`` (``set_knowledge_hooks`` /
@@ -3493,10 +3507,13 @@ def _classification_request(hooks: _KnowledgeHooks, query: str) -> _Recommendati
                 )
             ),
         )
+    # Apply recommendation eligibility before calling the vendor classifier,
+    # preserving the cached tuple object identity when every candidate passes.
+    eligible_candidates = _filter_eligible_candidates(candidates, hooks=hooks, query=query)
     return _RecommendationRequest(
         user_message=query,
         context=hooks.image_routing_context,
-        candidates=candidates,
+        candidates=eligible_candidates,
         max_recommendations=hooks.classification_max_recommendations,
     )
 
@@ -4173,6 +4190,199 @@ def _org_hub_recommendation(query: str, hooks: _KnowledgeHooks) -> _Classificati
     return _ClassificationCandidate("guide", "org-hub", _ORG_HUB_RULE, "guide://org-hub")
 
 
+#: Generated desktop-worker kickoff prefix (``evaluation/guest_worker.py``).
+#: Stripped before eligibility and semantic routing so boilerplate naming tools
+#: or GUI MCP servers never steers automatic guide/skill recommendations.
+_WORKER_KICKOFF_PREFIX = "You are operating directly inside the target desktop machine."
+_WORKER_TASK_MARKER = "\nTask:\n"
+#: Verifier verdict challenge head (``harness/verifier.py``). Kept as a literal
+#: to avoid pulling the verifier module onto the factory import graph.
+_VERIFIER_CHALLENGE_PREFIX = "An independent check of your deliverable reported"
+
+#: Explicit browser setup / pairing / automation intent. Deliberately narrower
+#: than mentioning "Chrome" or "webpage" so ordinary desktop tasks on a
+#: browserless worker do not pull in ``guide://browser``.
+_BROWSER_SETUP_OR_AUTOMATION_RE = re.compile(
+    r"(?i)(?:guide://browser\b|"
+    r"\b(?:set\s*up|setup|configure|connect|pair(?:ing)?|enable|install|attach)\s+"
+    r"(?:the\s+|a\s+|my\s+)?(?:paired\s+|headless\s+|node-managed\s+)?browser\b|"
+    r"\bbrowser\s+(?:tool|extension|setup|configuration|host|backend|automation|driver|bridge)\b|"
+    r"\bautomate\s+(?:the\s+|a\s+)?browser\b|"
+    r"\b(?:paired\s+extension|headless\s+browser|node-managed\s+browser|cmux\s+browser|"
+    r"browserless|playwright|puppeteer|selenium)\b)"
+)
+
+#: Real PR/MR/code/design review feedback or remediation intent, including
+#: pasted review comments outside a git checkout. Does NOT match a stray word
+#: "review" in ordinary document/presentation/spreadsheet tasks.
+_REVIEW_REMEDIATION_INTENT_RE = re.compile(
+    r"(?i)\b(?:"
+    r"review\s+(?:comments?|findings?|feedback|notes?|round|items?|threads?|suggestions?)|"
+    r"reviewer'?s?\s+(?:comments?|findings?|feedback|notes?|suggestions?|"
+    r"pointed|flagged|asked|noted|left|requested)|"
+    r"(?:code|design|agent|pr|mr|pull\s+request|merge\s+request)\s+review\b|"
+    r"(?:pr|mr|pull\s+request|merge\s+request)\s+(?:comments?|feedback|findings?|remediation)|"
+    r"qa\s+report|round\s+\d+\s+(?:review|findings?|remediation)|"
+    r"(?:respond(?:ing)?|reply(?:ing)?)\s+to\s+(?:the\s+)?"
+    r"(?:review|reviewer|findings?|comments?|feedback)|"
+    r"(?:address(?:ing)?|remediat(?:e|ing|ion)|fix(?:ing)?)\s+(?:the\s+)?"
+    r"(?:review|reviewer|pr|mr|pull\s+request|merge\s+request|round\s+\d+)\b|"
+    r"changes\s+requested|request(?:ed)?\s+changes|remediation\s+(?:round|pass|commit|reply)"
+    r")\b"
+)
+
+#: Structured pasted review findings (e.g. ``BLOCKER: ...``, ``MAJOR: ...``,
+#: ``NIT: ...``, ``R1-M1: ...``, ``### Agent review``, ``Reviewer: ...``), so
+#: pasted review feedback outside a git repo still routes to
+#: ``skill://responding-to-review``.
+_PASTED_REVIEW_COMMENT_RE = re.compile(
+    r"(?m)(?:^\s*(?:[-*]\s*)?(?:\*\*|`)?"
+    r"(?:BLOCKER|MAJOR|MINOR|NIT|SUGGESTION|P0|P1|P2|R\d+[-_][A-Za-z]?\d+|F\d+|B\d+|M\d+)"
+    r"(?:\*\*|`)?\s*[:\-]\s+\S|"
+    r"^\s*#{1,4}\s*Agent\s+review\b|"
+    r"^\s*Reviewer\s*:\s*\S|"
+    r"^\s*Verdict\s*:\s*(?:REQUEST_CHANGES|NEEDS_CHANGES|CHANGES_REQUESTED|BLOCKED)\b)",
+    re.I,
+)
+
+#: Quoted review feedback paired with remediation action words (e.g. pasted
+#: ``> `` comments asking to address/fix/reject/defer).
+_QUOTED_REVIEW_ACTION_RE = re.compile(
+    r"(?is)(?:^|\n)\s*>\s*\S.*\b"
+    r"(?:fix|address|respond|reply|reject|defer|remediat\w*|push\s+back|reviewer)\b"
+)
+
+
+def _is_verifier_challenge_text(text: str) -> bool:
+    """Whether ``text`` is a harness verifier challenge rather than user intent."""
+    return (text or "").lstrip().startswith(_VERIFIER_CHALLENGE_PREFIX)
+
+
+def _strip_generated_worker_preamble(query: str) -> str:
+    """Extract the user's own task intent when wrapped in generated worker boilerplate."""
+    text = (query or "").strip()
+    if text.startswith(_WORKER_KICKOFF_PREFIX) and _WORKER_TASK_MARKER in text:
+        _, _, task_body = text.partition(_WORKER_TASK_MARKER)
+        stripped = task_body.strip()
+        if stripped:
+            return stripped
+    return text
+
+
+def _resolve_inline_ui_eligible(hooks: _KnowledgeHooks) -> bool:
+    """Whether inline UI widgets are advertised for this session."""
+    probe = getattr(hooks, "inline_ui_eligible", None)
+    if callable(probe):
+        try:
+            return bool(probe())
+        except Exception:  # noqa: BLE001 — fail closed on probe fault
+            return False
+    return bool(probe)
+
+
+def _query_asks_browser_setup_or_automation(user_intent: str) -> bool:
+    """Whether the user's own query explicitly asks about browser setup/automation."""
+    return bool(_BROWSER_SETUP_OR_AUTOMATION_RE.search(user_intent))
+
+
+def _query_has_review_remediation_intent(
+    user_intent: str, hooks: _KnowledgeHooks | None = None
+) -> bool:
+    """Whether ``user_intent`` carries real PR/MR/review feedback or remediation intent."""
+    if not user_intent or _is_verifier_challenge_text(user_intent):
+        return False
+    if (
+        _REVIEW_REMEDIATION_INTENT_RE.search(user_intent) is not None
+        or _PASTED_REVIEW_COMMENT_RE.search(user_intent) is not None
+        or _QUOTED_REVIEW_ACTION_RE.search(user_intent) is not None
+    ):
+        return True
+    from local_operator.code_requests import refs as code_request_refs
+
+    if next(iter(code_request_refs.iter_refs(user_intent)), None) is not None:
+        return True
+    if hooks is not None and (
+        _CODE_REVIEW_VOCAB.search(user_intent) is not None or _ambiguous_vocab_fires(user_intent)
+    ):
+        probe = hooks.code_requests_ledger
+        if probe is not None and probe():
+            return True
+    return False
+
+
+def _is_recommendation_eligible(
+    resource: Any,
+    *,
+    query: str,
+    tool_names: frozenset[str] | None,
+    inline_ui_eligible: bool,
+    hooks: _KnowledgeHooks | None = None,
+) -> bool:
+    """Eligibility gate for automatic ``<guides>``/``<skills>`` recommendations.
+
+    Applied BEFORE top-k selection, manifest recording, and vendor classifier
+    rendering so suppressed resources neither steal top-k slots nor pollute
+    prompt context. Never restricts explicit ``read guide://...`` /
+    ``read skill://...``, explicit skill pins, or ``guides_available``.
+    """
+    kind = str(getattr(resource, "resource_type", None) or getattr(resource, "kind", "") or "")
+    name = str(getattr(resource, "name", "") or "")
+    if not name:
+        return True
+    user_intent = _strip_generated_worker_preamble(query)
+    if kind == "guide":
+        if name == "inline-ui":
+            return inline_ui_eligible
+        if name == "browser":
+            if tool_names is None or "browser" in tool_names:
+                return True
+            return _query_asks_browser_setup_or_automation(user_intent)
+        if name == "credentials":
+            # Safety guide covers bash/eval secret hygiene even without ``secret``.
+            return True
+    elif kind == "skill" and name == "responding-to-review":
+        return _query_has_review_remediation_intent(user_intent, hooks=hooks)
+    return True
+
+
+def _filter_eligible_candidates(
+    candidates: tuple[_ClassificationCandidate, ...],
+    *,
+    hooks: _KnowledgeHooks,
+    query: str,
+) -> tuple[_ClassificationCandidate, ...]:
+    """Filter classification candidates by eligibility, preserving tuple identity if unchanged."""
+    if not candidates:
+        return candidates
+    inline_ui_ok = _resolve_inline_ui_eligible(hooks)
+    tool_names = hooks.tool_names
+    filtered = [
+        row
+        for row in candidates
+        if _is_recommendation_eligible(
+            row,
+            query=query,
+            tool_names=tool_names,
+            inline_ui_eligible=inline_ui_ok,
+            hooks=hooks,
+        )
+    ]
+    if len(filtered) == len(candidates):
+        return candidates
+    return tuple(filtered)
+
+
+def _select_accepts_eligible(select_fn: Any) -> bool:
+    """Whether ``index.select`` accepts the ``eligible`` keyword argument."""
+    try:
+        params = inspect.signature(select_fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if "eligible" in params:
+        return True
+    return any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values())
+
+
 def _classification_block(
     hooks: _KnowledgeHooks,
     recommendation: Any,
@@ -4182,6 +4392,7 @@ def _classification_block(
     already: set[str] | None = None,
     limit: int | None = None,
     rendered_urls: list[str] | None = None,
+    query: str = "",
 ) -> str:
     """Render §7's advisory block for ONE recommendation, or ``""``.
 
@@ -4222,9 +4433,19 @@ def _classification_block(
         return ""
     urls: list[str] = []
     body: list[str] = []
+    inline_ui_ok = _resolve_inline_ui_eligible(hooks)
+    tool_names = hooks.tool_names
     for resource in getattr(recommendation, "resources", ()) or ():
         url = str(getattr(resource, "resource_url", "") or "")
         if not url or url in rendered or url in urls:
+            continue
+        if not _is_recommendation_eligible(
+            resource,
+            query=query,
+            tool_names=tool_names,
+            inline_ui_eligible=inline_ui_ok,
+            hooks=hooks,
+        ):
             continue
         # The catalogue advertises at most one server, by exactly this URL, so a
         # recommendation repeating it would spend a line on something the same
@@ -4383,7 +4604,20 @@ async def _select_knowledge_block(
     picked: list[Skill] = []
     recommendation: Any | None = None
     query = query.strip()
-    if query:
+    routing_query = _strip_generated_worker_preamble(query)
+    inline_ui_ok = _resolve_inline_ui_eligible(hooks)
+    tool_names = hooks.tool_names
+
+    def _eligible_resource(item: Skill) -> bool:
+        return _is_recommendation_eligible(
+            item,
+            query=routing_query,
+            tool_names=tool_names,
+            inline_ui_eligible=inline_ui_ok,
+            hooks=hooks,
+        )
+
+    if routing_query and not _is_verifier_challenge_text(routing_query):
         # cwd rides as a keyword ONLY when set: test doubles and alternate
         # index shapes in the wild implement ``select(query, ...)`` with the
         # historical signature, and there is no globs matching to do without
@@ -4394,13 +4628,18 @@ async def _select_knowledge_block(
             await hooks.ensure_index_built()
             if hooks.index is None:
                 return []
-            return await hooks.index.select(query, **select_kwargs)
+            kwargs = dict(select_kwargs)
+            if _select_accepts_eligible(hooks.index.select):
+                kwargs["eligible"] = _eligible_resource
+            selected_items = await hooks.index.select(routing_query, **kwargs)
+            # Defense-in-depth for test doubles whose ``select`` ignores ``eligible``.
+            return [item for item in selected_items if _eligible_resource(item)]
 
         async def _select_agent_hints() -> list[Skill]:
             await hooks.ensure_agent_hint_index_built()
             if hooks.agent_hint_index is None:
                 return []
-            return await hooks.agent_hint_index.select(query, k=1)
+            return await hooks.agent_hint_index.select(routing_query, k=1)
 
         if hooks.classifier is not None and not already_answered:
             # Not when this message already has an answer: a second call would duplicate
@@ -4420,7 +4659,7 @@ async def _select_knowledge_block(
             selected, matching_agents, recommendation = await asyncio.gather(
                 _select_primary(),
                 _select_agent_hints(),
-                _classification_recommendation(hooks, query, task_id=task_id),
+                _classification_recommendation(hooks, routing_query, task_id=task_id),
             )
             picked = selected
         else:
@@ -4445,7 +4684,7 @@ async def _select_knowledge_block(
         # the agents hint. It is computed ONCE per render (the frozen block
         # carries it within a task) and delivered through the same advisory
         # block below, so it shares its dedupe and its maxRecommendations cap.
-        deterministic_code_requests = _code_requests_recommendation(query, hooks)
+        deterministic_code_requests = _code_requests_recommendation(routing_query, hooks)
     else:
         deterministic_code_requests = None
 
@@ -4547,6 +4786,7 @@ async def _select_knowledge_block(
             already=carried,
             limit=hooks.classification_max_recommendations - len(carried),
             rendered_urls=urls,
+            query=routing_query,
         )
         if not block:
             # Nothing survived the dedupe or the cap: the prompt already carries
@@ -4796,6 +5036,12 @@ def _make_system_blocks_provider(
         query = "" if unchanged else _latest_user_query(transcript)
         if not unchanged:
             hooks.image_routing_context = _image_routing_context(transcript)
+        # Keep held/activatable tool inventory synced with live session tools so
+        # eligibility gating sees the actual tool surface even before/without
+        # ``set_knowledge_hooks``.
+        hooks.tool_names = frozenset(
+            name for tool in current_tools if (name := str(getattr(tool, "name", "") or ""))
+        )
         try:
             knowledge_block = await _select_knowledge_block(
                 hooks,

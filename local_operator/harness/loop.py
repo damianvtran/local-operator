@@ -7018,9 +7018,18 @@ class AgentLoop:
                     _guard_tr._SpanKind.TOOL_WORK,
                     tool_class=_guard_dec.tool_class_of(tool.name),
                 ):
-                    result = await tool.execute(
-                        call.id, item.args, signal, on_update, execution_context
-                    )
+                    gate_refusal = config.tool_gate() if config.tool_gate is not None else None
+                    if gate_refusal is not None:
+                        result = ToolResult(
+                            tool_call_id=call.id,
+                            tool_name=tool.name,
+                            content=[TextContent(text=gate_refusal)],
+                            is_error=True,
+                        )
+                    else:
+                        result = await tool.execute(
+                            call.id, item.args, signal, on_update, execution_context
+                        )
             finally:
                 native_source["executing"] = False
                 CURRENT_INPUT_EPOCH.reset(epoch_token)

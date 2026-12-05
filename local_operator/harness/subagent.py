@@ -2874,6 +2874,7 @@ def _make_runner(
                 target=target,
                 profile_lineage=profile_lineage,
                 surface=surface,
+                apply_subagent_budget=(surface is None),
             )
             if surface is not None and surface.require_images:
                 child._required_image_evidence = True
@@ -3145,6 +3146,25 @@ def _make_runner(
                 # must settle failed with it, not completed with the partial
                 # text.
                 raise RuntimeError(_describe_child_failure(str(final["error"]), model_spec))
+            # An opt-in subagent request budget stops runaway subtrees without
+            # crashing: if the hard cap was hit, return an honest partial
+            # handoff using whatever the child already produced.
+            subagent_budget = getattr(child, "_subagent_request_budget", None)
+            if subagent_budget is not None and getattr(subagent_budget, "exhausted", False):
+                partial = final["text"].strip()
+                if not partial:
+                    for msg in reversed(getattr(child._context, "messages", ()) or ()):
+                        if getattr(msg, "role", None) == "assistant":
+                            candidate = str(getattr(msg, "text", "") or "").strip()
+                            if candidate:
+                                partial = candidate
+                                break
+                budget_note = (
+                    f"[Subagent stopped at request budget "
+                    f"({subagent_budget.used}/{subagent_budget.max_requests} requests); "
+                    "partial handoff returned.]"
+                )
+                final["text"] = f"{partial}\n\n{budget_note}" if partial else budget_note
             # Scrubbed HERE, once, because this one string becomes the comms
             # record, the job row (the checkpoint's ``result_text``) and the
             # parent's ``job_result`` message — all persisted history (PR
@@ -4658,6 +4678,7 @@ async def _build_child_session(
     target: LaunchTarget | None = None,
     profile_lineage: tuple[bool, bool] | None = None,
     surface: ChildSurface | None = None,
+    apply_subagent_budget: bool = True,
 ) -> "Session":
     """Transfer child resource ownership only after construction succeeds.
 
@@ -4681,6 +4702,7 @@ async def _build_child_session(
             cleanup=cleanup,
             profile_lineage=profile_lineage,
             surface=surface,
+            apply_subagent_budget=apply_subagent_budget,
         )
     except BaseException:
         await _settle_child_cleanup(asyncio.create_task(cleanup.aclose()))
@@ -4905,6 +4927,7 @@ async def _construct_child_session(
     target: LaunchTarget | None = None,
     profile_lineage: tuple[bool, bool] | None = None,
     surface: ChildSurface | None = None,
+    apply_subagent_budget: bool = True,
 ) -> "Session":
     """Compose the child Session directly (see module docstring for why the
     factory is not reused, and for the full inherit/do-not-inherit list).
@@ -5403,6 +5426,9 @@ async def _construct_child_session(
     child_stream: Any = (
         fork_stream(transcript.directory.name) if callable(fork_stream) else parent_stream
     )
+    subagent_budget: Any | None = None
+    uninstall_subagent_budget: Callable[[], None] | None = None
+    parent_subagent_max = getattr(parent_session, "_subagent_max_requests", None)
     if child_stream is not parent_stream:
         # Register before Session.__init__, which can itself fail. close() is
         # idempotent: this fallback also runs if a later child dispose hook fails.
@@ -5417,6 +5443,37 @@ async def _construct_child_session(
         bind_actor = getattr(child_stream, "bind_request_actor", None)
         if callable(bind_actor):
             bind_actor(job_id=job_id, actor_role=agent)
+        # Opt-in subtree request allowance for bounded workloads: bound inside
+        # this fork guard so parent_stream is never mutated, inherited by
+        # grandchildren through ``fork()``, and cleaned up on cancellation via
+        # both ``cleanup`` (construction failure) and ``child.add_dispose_hook``
+        # (normal lifetime). Harness-launched surfaces (e.g. verifier) keep
+        # their own ``VerifierLimits`` and pass ``apply_subagent_budget=False``.
+        existing_subagent_budget = next(
+            (
+                budget
+                for budget in (getattr(child_stream, "_scoped_request_budgets", ()) or ())
+                if getattr(budget, "scope", None) == "subagent"
+            ),
+            None,
+        )
+        if existing_subagent_budget is not None:
+            subagent_budget = existing_subagent_budget
+        elif (
+            apply_subagent_budget
+            and isinstance(parent_subagent_max, int)
+            and not isinstance(parent_subagent_max, bool)
+            and parent_subagent_max >= 1
+        ):
+            install_budget = getattr(child_stream, "install_scoped_request_budget", None)
+            if callable(install_budget):
+                from local_operator.harness.request_admission import ScopedRequestBudget
+
+                subagent_budget = ScopedRequestBudget(parent_subagent_max, scope="subagent")
+                uninstall_raw = install_budget(subagent_budget)
+                if callable(uninstall_raw):
+                    uninstall_subagent_budget = cast("Callable[[], None]", uninstall_raw)
+                    cleanup.callback(uninstall_subagent_budget)
         if model_spec is not None:
             # PIN the child's routing to the model the launch resolved (a role
             # tier, or a resumed child's recorded tier). Marked on the CHILD's
@@ -5805,6 +5862,12 @@ async def _construct_child_session(
     except Exception:  # noqa: BLE001 — a child must build without the watcher
         logger.warning("config watcher could not be attached to the child", exc_info=True)
     child._saver_agent_pin_value = agent_pin
+    if subagent_budget is not None:
+        child._subagent_request_budget = subagent_budget
+    if uninstall_subagent_budget is not None:
+        child.add_dispose_hook(uninstall_subagent_budget)
+    if parent_subagent_max is not None and apply_subagent_budget:
+        child._subagent_max_requests = parent_subagent_max
     if child_stream is not parent_stream:
         child_stream._saver_parent_value = saver_on(parent_session)
     await child.async_init()

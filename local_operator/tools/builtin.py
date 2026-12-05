@@ -36170,10 +36170,9 @@ def _task_tool_description(model_choice: bool) -> str:
     # (scripts/bench_context_budget.py) and why this wording is compressed
     # rather than merely complete.
     return (
-        "Launch background subagents — one, or a concurrent batch "
-        "('tasks' + shared 'context') in one call. 'agent' names a "
-        "vetted-guidance role (reviewer, coder, architect, manager, "
-        "designer, scout — see the `agent` tool). "
+        "Launch background subagents ('tasks'+'context' batches) when "
+        "independent work justifies fresh-context cost or team policy requires it. "
+        "Roles: reviewer, coder, architect, manager, designer, scout. "
         f"{effort}"
     )
 

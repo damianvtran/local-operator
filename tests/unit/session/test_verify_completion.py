@@ -1416,3 +1416,94 @@ async def test_usage_line_is_never_registered_as_typed_evidence() -> None:
         "\n[1 of 2 commands used]",
     ]
     assert set(typed.registry) == {"inspection-1"}
+
+
+def test_role_text_instructs_command_batching_and_early_stop() -> None:
+    flat = " ".join(VERIFIER_INSTRUCTIONS.split())
+    assert "Batch independent read-only checks into 1-2 commands" in flat
+    assert (
+        "stop inspecting as soon as every requirement is evidenced or a decisive "
+        "unmet requirement is proven."
+    ) in flat
+    from local_operator.harness.verifier import build_verdict_challenge
+
+    challenge = build_verdict_challenge("FAIL", "UNMET: B2 holds 42")
+    assert (
+        "Fix only these listed unmet requirements directly without rebuilding unrelated work."
+        in challenge
+    )
+
+
+def test_host_inspector_only_local_tool_allowance_zero_caps_at_10_requests() -> None:
+    from local_operator.harness.verifier import DEFAULT_LOCAL_TOOL_ALLOWANCE
+
+    assert DEFAULT_LOCAL_TOOL_ALLOWANCE == 4
+    assert VerifierLimits(max_commands=8, local_tool_allowance=0).max_requests == 10
+    assert VerifierLimits(max_commands=8).max_requests == 14
+
+
+@pytest.mark.asyncio
+async def test_verifier_reasoning_effort_lowers_child_model_without_mutating_parent(
+    tmp_path, config_dir
+) -> None:
+    """``Session.verify_completion(reasoning_effort=...)`` resolves through a real
+    child ``ModelSpec`` via the model's validated ladder, never mutates the
+    parent ``ModelSpec``, and never raises an already-lower parent effort."""
+    from local_operator.harness.types import ModelSpec
+
+    high_model = ModelSpec(
+        provider="anthropic",
+        model_id="claude-sonnet-4-6",
+        context_window=200_000,
+        reasoning_efforts=("low", "medium", "high"),
+        reasoning_effort="high",
+    )
+    stream = TreeStream(lambda request: text_turn("VERDICT: PASS"))
+    parent = Session(
+        model=high_model,
+        stream_fn=stream,
+        tools=[],
+        transcript=Transcript(tmp_path / "sess_high"),
+        cwd=str(tmp_path),
+        system_blocks_provider=lambda: ["stable", "env"],
+    )
+    verdict = await parent.verify_completion(
+        request="r",
+        claim="c",
+        reasoning_effort="medium",
+    )
+    assert verdict.status == "PASS" and verdict.job_id is not None
+    child_req = stream.by_job[verdict.job_id][0]
+    assert child_req.model.reasoning_effort == "medium"
+    assert parent.model.reasoning_effort == "high"
+
+    # None inherits parent effort unchanged.
+    verdict_inherit = await parent.verify_completion(
+        request="r",
+        claim="c",
+        reasoning_effort=None,
+    )
+    assert verdict_inherit.job_id is not None
+    assert stream.by_job[verdict_inherit.job_id][0].model.reasoning_effort == "high"
+    await parent.dispose()
+
+    # Already-lower parent effort ("low") is NEVER raised to "medium".
+    low_model = high_model.model_copy(update={"reasoning_effort": "low"})
+    stream_low = TreeStream(lambda request: text_turn("VERDICT: PASS"))
+    parent_low = Session(
+        model=low_model,
+        stream_fn=stream_low,
+        tools=[],
+        transcript=Transcript(tmp_path / "sess_low"),
+        cwd=str(tmp_path),
+        system_blocks_provider=lambda: ["stable", "env"],
+    )
+    verdict_low = await parent_low.verify_completion(
+        request="r",
+        claim="c",
+        reasoning_effort="medium",
+    )
+    assert verdict_low.status == "PASS" and verdict_low.job_id is not None
+    assert stream_low.by_job[verdict_low.job_id][0].model.reasoning_effort == "low"
+    assert parent_low.model.reasoning_effort == "low"
+    await parent_low.dispose()

@@ -290,6 +290,11 @@ def test_spec_field_surface_is_pinned() -> None:
         # ``Session.set_public_research`` in ``open_session(mode="own")``,
         # never the namespace; attach and spawn refuse a non-None value.
         "public_research",
+        # Opt-in per-subtree request cap for delegated subagents (additive,
+        # ``None`` keeps interactive/lopdev subagents unbounded). Applied
+        # post-open through ``Session.set_subagent_max_requests`` in
+        # ``open_session(mode="own")``; attach and spawn refuse a non-None value.
+        "subagent_max_requests",
     }
 
 
