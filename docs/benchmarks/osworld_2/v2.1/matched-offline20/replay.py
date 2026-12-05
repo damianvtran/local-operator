@@ -38,11 +38,22 @@ import matplotlib
 import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.figure import Figure
+from matplotlib.lines import Line2D
+from matplotlib.patches import Patch
 
 SEED = 20261205
 N_BOOT = 10_000
 SVG_HASH_SALT = "osworld21-matched20-v1"
 JUDGE_TASK_IDS = frozenset({"031", "077", "082", "092"})
+LOP_V2_LABEL = "local-operator (v0.118.0 + #4825)"
+EXPECTED_ARM_MODELS: dict[str, str] = {
+    "sonnet55_lop_v1": "anthropic/claude-sonnet-5.5",
+    "sonnet55_lop_v2": "anthropic/claude-sonnet-5.5",
+    "sonnet55_claude_code": "anthropic/claude-sonnet-5.5",
+    "sol62_lop_v1": "openai/gpt-6.2-sol",
+    "sol62_lop_v2": "openai/gpt-6.2-sol",
+    "sol62_codex_cli": "openai/gpt-6.2-sol",
+}
 HERE = Path(__file__).resolve().parent
 
 
@@ -117,17 +128,40 @@ def paired_bootstrap_ci(
     n_boot: int = N_BOOT,
     seed: int = SEED,
 ) -> tuple[float, float]:
-    """Return seeded percentile 95% CI from paired task resamples."""
+    """Return seeded linear-interpolated percentile 95% CI from paired task resamples."""
     n = len(xs)
     rng = random.Random(seed)
     vals: list[float] = []
     for _ in range(n_boot):
         idxs = [rng.randrange(n) for _ in range(n)]
         vals.append(fn([xs[i] for i in idxs], [ys[i] for i in idxs]))
-    vals.sort()
-    lo = vals[int(0.025 * n_boot)]
-    hi = vals[int(0.975 * n_boot)]
-    return lo, hi
+    arr = np.asarray(vals, dtype=float)
+    finite = arr[np.isfinite(arr)]
+    if finite.size == 0:
+        return float("nan"), float("nan")
+    q = np.quantile(finite, [0.025, 0.975])
+    return float(q[0]), float(q[1])
+
+
+def bootstrap_ci_1d(
+    xs: list[float],
+    n_boot: int = N_BOOT,
+    seed: int = SEED,
+) -> tuple[float, float]:
+    """Return seeded 10,000-draw percentile 95% bootstrap CI for a single-arm sample mean."""
+    n = len(xs)
+    if n == 0:
+        return 0.0, 0.0
+    rng = random.Random(seed)
+    vals = [mean([xs[rng.randrange(n)] for _ in range(n)]) for _ in range(n_boot)]
+    q = np.quantile(np.asarray(vals, dtype=float), [0.025, 0.975])
+    return float(q[0]), float(q[1])
+
+
+def _pooled_cost_ratio(xs: list[float], ys: list[float]) -> float:
+    """Pooled matched-arm cost ratio per PROTOCOL.md §4 (NaN if comparator cost sums to 0)."""
+    denom = sum(ys)
+    return sum(xs) / denom if denom > 0.0 else float("nan")
 
 
 def wilson_ci(k: int, n: int, z: float = 1.959963984540054) -> tuple[float, float]:
@@ -159,6 +193,7 @@ def verify_and_load_episodes(
             continue
         row = json.loads(line)
         arm = row["arm_id"]
+        assert arm in EXPECTED_ARM_MODELS, f"Unexpected arm_id {arm!r}"
         tid = str(row["task_id"]).zfill(3)
         assert tid in task_ids, f"Unexpected task_id {tid} in arm {arm}"
         partial = float(row["partial"])
@@ -167,7 +202,39 @@ def verify_and_load_episodes(
         assert binary == strict_binary(
             partial
         ), f"Binary threshold mismatch for {arm}/{tid}: partial={partial}, binary={binary}"
-        # Billing reconciliation check across ALL archived + primary paid rows.
+
+        # Wire-billing, token-accounting, served-model, and prefix-wipe invariants.
+        assert (
+            int(row.get("unknown_cost_requests", 0)) == 0
+        ), f"Non-zero unknown_cost_requests on {arm}/{tid}"
+        assert (
+            int(row.get("missing_wire_model_requests", 0)) == 0
+        ), f"Non-zero missing_wire_model_requests on {arm}/{tid}"
+        expected_model = EXPECTED_ARM_MODELS[arm]
+        served_models = list(row.get("wire_served_models") or [])
+        assert served_models == [expected_model], (
+            f"Unexpected wire_served_models {served_models!r} on {arm}/{tid} "
+            f"(expected {[expected_model]!r})"
+        )
+
+        eff = float(row["effective_usd"])
+        provider_plus_rc = float(row["provider_reported_usd"]) + float(row["rate_card_usd"])
+        assert abs(provider_plus_rc - eff) <= 1e-4, (
+            f"provider_reported_usd + rate_card_usd mismatch on {arm}/{tid}: "
+            f"{provider_plus_rc:.6f} vs eff={eff:.6f}"
+        )
+
+        token_sum = (
+            int(row["fresh_input_tokens"])
+            + int(row["cached_input_tokens"])
+            + int(row["cache_write_5m_tokens"])
+            + int(row["cache_write_1h_tokens"])
+        )
+        assert int(row["total_input_tokens"]) == token_sum, (
+            f"total_input_tokens mismatch on {arm}/{tid}: "
+            f"{row['total_input_tokens']} vs component sum {token_sum}"
+        )
+
         comp = row["cost_components"]
         comp_sum = (
             float(comp["fresh_input_usd"])
@@ -175,17 +242,28 @@ def verify_and_load_episodes(
             + float(comp["cache_write_usd"])
             + float(comp["output_usd"])
         )
-        eff = float(row["effective_usd"])
-        assert abs(comp_sum - eff) <= 0.005, (
+        assert abs(comp_sum - eff) <= 1e-5, (
             f"Billing component sum mismatch on {arm}/{tid}: "
             f"sum={comp_sum:.6f} vs eff={eff:.6f}"
         )
+
+        wipe_usd = float((row.get("forensics") or {}).get("true_prefix_wipe_usd", 0.0))
+        cw_usd = float(comp["cache_write_usd"])
+        assert wipe_usd <= cw_usd + 1e-4, (
+            f"true_prefix_wipe_usd ({wipe_usd:.6f}) exceeds cache_write_usd ({cw_usd:.6f}) "
+            f"on {arm}/{tid}"
+        )
+
         if int(row.get("attempt", 1)) != 1:
             continue
         by_arm.setdefault(arm, {})
         assert tid not in by_arm[arm], f"Duplicate primary (arm={arm}, task_id={tid})"
         by_arm[arm][tid] = row
 
+    assert set(by_arm.keys()) == set(EXPECTED_ARM_MODELS.keys()), (
+        f"Expected exact 6 arms {sorted(EXPECTED_ARM_MODELS.keys())}, "
+        f"got {sorted(by_arm.keys())}"
+    )
     for arm, mapping in by_arm.items():
         missing = sorted(set(task_ids) - set(mapping.keys()))
         assert not missing, f"Arm {arm} missing tasks: {missing}"
@@ -200,6 +278,10 @@ def summarize_arm(task_ids: list[str], arm_rows: dict[str, dict[str, Any]]) -> d
     parts = [float(r["partial"]) for r in rows]
     usds = [float(r["effective_usd"]) for r in rows]
     reqs = [int(r["requests"]) for r in rows]
+    ok_reqs = [int(r.get("ok_requests", r["requests"])) for r in rows]
+    failed_reqs = [int(r.get("failed_requests", 0)) for r in rows]
+    cap_refs = [int(r.get("cap_refusals", 0)) for r in rows]
+    infra_retries = [int(r.get("prior_infra_retries", 0)) for r in rows]
     walls = [float(r["elapsed_s"]) for r in rows]
     wipes = [int((r.get("forensics") or {}).get("true_prefix_wipes", 0)) for r in rows]
     wipe_usds = [float((r.get("forensics") or {}).get("true_prefix_wipe_usd", 0.0)) for r in rows]
@@ -207,7 +289,11 @@ def summarize_arm(task_ids: list[str], arm_rows: dict[str, dict[str, Any]]) -> d
     tot_cr = sum(int(r.get("cached_input_tokens", 0)) for r in rows)
     b_sum = sum(bins)
     u_sum = sum(usds)
+    tot_reqs = sum(reqs)
+    tot_ok = sum(ok_reqs)
+    tot_failed = sum(failed_reqs)
     lo_b, hi_b = wilson_ci(b_sum, n)
+    lo_p, hi_p = bootstrap_ci_1d(parts)
     return {
         "n": n,
         "binary_passes": b_sum,
@@ -215,11 +301,19 @@ def summarize_arm(task_ids: list[str], arm_rows: dict[str, dict[str, Any]]) -> d
         "binary_wilson_ci95": [round(lo_b, 4), round(hi_b, 4)],
         "partial_mean": round(mean(parts), 4),
         "partial_median": round(median(parts), 4),
+        "partial_boot_ci95": [round(lo_p, 4), round(hi_p, 4)],
         "total_usd": round(u_sum, 4),
         "mean_usd": round(mean(usds), 4),
         "median_usd": round(median(usds), 4),
         "usd_per_solved": round(u_sum / b_sum, 4) if b_sum > 0 else None,
+        "total_requests": tot_reqs,
+        "ok_requests": tot_ok,
+        "failed_requests": tot_failed,
+        "failed_request_rate": round(tot_failed / tot_reqs, 4) if tot_reqs > 0 else 0.0,
+        "cap_refusals": sum(cap_refs),
+        "prior_infra_retries": sum(infra_retries),
         "mean_requests": round(mean(reqs), 2),
+        "mean_ok_requests": round(mean(ok_reqs), 2),
         "median_requests": round(median(reqs), 2),
         "mean_wall_s": round(mean(walls), 1),
         "median_wall_s": round(median(walls), 1),
@@ -251,6 +345,8 @@ def paired_comparison(
     pb = [float(rows_b[t]["partial"]) for t in task_ids]
     ua = [float(rows_a[t]["effective_usd"]) for t in task_ids]
     ub = [float(rows_b[t]["effective_usd"]) for t in task_ids]
+    wa = [float(rows_a[t]["elapsed_s"]) for t in task_ids]
+    wb = [float(rows_b[t]["elapsed_s"]) for t in task_ids]
 
     both_pass = sum(1 for x, y in zip(ba, bb) if x == 1.0 and y == 1.0)
     a_only = sum(1 for x, y in zip(ba, bb) if x == 1.0 and y == 0.0)
@@ -260,12 +356,18 @@ def paired_comparison(
     db_lo, db_hi = paired_bootstrap_ci(ba, bb, lambda x, y: mean(x) - mean(y))
     dp_lo, dp_hi = paired_bootstrap_ci(pa, pb, lambda x, y: mean(x) - mean(y))
     du_lo, du_hi = paired_bootstrap_ci(ua, ub, lambda x, y: mean(x) - mean(y))
-    rc_lo, rc_hi = paired_bootstrap_ci(
-        ua, ub, lambda x, y: sum(x) / sum(y) if sum(y) > 0 else float("inf")
-    )
+    dw_lo, dw_hi = paired_bootstrap_ci(wa, wb, lambda x, y: mean(x) - mean(y))
+    rc_lo, rc_hi = paired_bootstrap_ci(ua, ub, _pooled_cost_ratio)
 
     w_p_part, nz_part = exact_wilcoxon_p([x - y for x, y in zip(pa, pb)])
     w_p_usd, nz_usd = exact_wilcoxon_p([x - y for x, y in zip(ua, ub)])
+    w_p_wall, nz_wall = exact_wilcoxon_p([x - y for x, y in zip(wa, wb)])
+
+    rc_ci = (
+        [round(rc_lo, 4), round(rc_hi, 4)]
+        if math.isfinite(rc_lo) and math.isfinite(rc_hi)
+        else None
+    )
 
     return {
         "n": len(task_ids),
@@ -296,9 +398,15 @@ def paired_comparison(
             "wilcoxon_exact_p": round(w_p_usd, 6),
             "n_nonzero": nz_usd,
         },
+        "delta_wall_s": {
+            "mean": round(mean(wa) - mean(wb), 1),
+            "ci95": [round(dw_lo, 1), round(dw_hi, 1)],
+            "wilcoxon_exact_p": round(w_p_wall, 6),
+            "n_nonzero": nz_wall,
+        },
         "pooled_cost_ratio": {
             "ratio_a_over_b": round(sum(ua) / sum(ub), 4) if sum(ub) > 0 else None,
-            "ci95": [round(rc_lo, 4), round(rc_hi, 4)],
+            "ci95": rc_ci,
         },
     }
 
@@ -370,12 +478,13 @@ def _save_fig(
 def _short_term(row: dict[str, Any]) -> str:
     """Compact termination tag shown beside each task in Figure 3."""
     r = str(row.get("terminal_reason") or row.get("status") or "")
+    status = str(row.get("status") or "")
     if r == "completed":
         return "ok"
     if "wall" in r:
         return "wall"
-    if float(row.get("effective_usd") or 0.0) >= 5.95:
-        return "cap"
+    if status == "failed" and float(row.get("effective_usd") or 0.0) >= 5.95:
+        return "err/$6"
     if "exit_code" in r:
         return "exit"
     return r[:4]
@@ -420,7 +529,7 @@ def render_all_figures(
     ]
 
     # --- Fig 1: Primary 20/20 Same-Model Matched Accuracy ---
-    fig, axes = plt.subplots(2, 2, figsize=(11.6, 8.2))
+    fig, axes = plt.subplots(2, 2, figsize=(11.6, 8.6))
     for col, (model_label, _a_v2, _a_v1, _b_comp, comp_label, rep_key) in enumerate(pairs):
         comp = report["comparisons"][rep_key]
         arm_a = comp["arm_a"]
@@ -428,7 +537,7 @@ def render_all_figures(
         ct = comp["contingency"]
 
         ax = axes[0, col]
-        labels = ["local-operator\n(v0.118 / #4825+#4826)", comp_label]
+        labels = ["local-operator\n(v0.118.0 + #4825)", comp_label]
         rates = [100 * arm_a["binary_rate"], 100 * arm_b["binary_rate"]]
         cis = [arm_a["binary_wilson_ci95"], arm_b["binary_wilson_ci95"]]
         yerr_lo = [r - 100 * ci[0] for r, ci in zip(rates, cis)]
@@ -446,57 +555,69 @@ def render_all_figures(
             linewidth=1.25,
         )
         for idx, (bar, r, arm_obj) in enumerate(zip(bars, rates, (arm_a, arm_b))):
+            ups = f"${arm_obj['usd_per_solved']:.2f}/solved" if arm_obj["usd_per_solved"] else "N/A"
             ax.text(
                 bar.get_x() + bar.get_width() / 2,
-                r + yerr_hi[idx] + 2.2,
-                f"{arm_obj['binary_passes']}/20\n({r:.1f}%)",
+                r + yerr_hi[idx] + 1.8,
+                f"{arm_obj['binary_passes']}/20 ({r:.1f}%)\n({ups})",
+                ha="center",
+                va="bottom",
+                fontsize=9.1,
+                fontweight="bold",
+            )
+        ax.set_xticks(range(2))
+        ax.set_xticklabels(labels, fontsize=9.2)
+        ax.set_ylim(0, 70)
+        ax.set_ylabel("Exact Binary Pass Rate (%)")
+        db = comp["delta_binary"]
+        ax.set_title(
+            f"{model_label} — Exact Binary Completion & Cost per Solved Task\n"
+            f"Paired Δ = {100 * db['mean']:+.1f} pp "
+            f"(95% CI [{100 * db['ci95'][0]:+.1f}, {100 * db['ci95'][1]:+.1f}], "
+            f"McNemar p {_fmt_p(db['mcnemar_exact_p'])})\n"
+            f"Discordant: lop-only={ct['a_only']}, comp-only={ct['b_only']}, "
+            f"both={ct['both_pass']}",
+            fontsize=9.3,
+        )
+
+        ax2 = axes[1, col]
+        p_vals = [100 * arm_a["partial_mean"], 100 * arm_b["partial_mean"]]
+        p_cis = [arm_a["partial_boot_ci95"], arm_b["partial_boot_ci95"]]
+        p_err_lo = [pv - 100 * ci[0] for pv, ci in zip(p_vals, p_cis)]
+        p_err_hi = [100 * ci[1] - pv for pv, ci in zip(p_vals, p_cis)]
+        bars2 = ax2.bar(
+            range(2), p_vals, color=[c_lop, c_comp], width=0.46, edgecolor="#222", linewidth=0.6
+        )
+        ax2.errorbar(
+            range(2),
+            p_vals,
+            yerr=[p_err_lo, p_err_hi],
+            fmt="none",
+            ecolor="#222",
+            capsize=5,
+            linewidth=1.25,
+        )
+        for idx, (bar, pv) in enumerate(zip(bars2, p_vals)):
+            ax2.text(
+                bar.get_x() + bar.get_width() / 2,
+                pv + p_err_hi[idx] + 2.0,
+                f"{pv:.1f}%",
                 ha="center",
                 va="bottom",
                 fontsize=9.5,
                 fontweight="bold",
             )
-        ax.set_xticks(range(2))
-        ax.set_xticklabels(labels, fontsize=9.2)
-        ax.set_ylim(0, max(56, max(r + h for r, h in zip(rates, yerr_hi)) + 15))
-        ax.set_ylabel("Exact Binary Pass Rate (%)")
-        db = comp["delta_binary"]
-        ax.set_title(
-            f"{model_label} — Exact Binary Completion\n"
-            f"Paired Δ = {100 * db['mean']:+.1f} pp "
-            f"(95% CI [{100 * db['ci95'][0]:+.1f}, {100 * db['ci95'][1]:+.1f}], "
-            f"McNemar p={db['mcnemar_exact_p']:.3f})\n"
-            f"Discordant: lop-only={ct['a_only']}, comp-only={ct['b_only']}, "
-            f"both={ct['both_pass']}",
-            fontsize=9.5,
-        )
-
-        ax2 = axes[1, col]
-        p_vals = [100 * arm_a["partial_mean"], 100 * arm_b["partial_mean"]]
-        bars2 = ax2.bar(
-            range(2), p_vals, color=[c_lop, c_comp], width=0.46, edgecolor="#222", linewidth=0.6
-        )
-        for bar, pv, arm_obj in zip(bars2, p_vals, (arm_a, arm_b)):
-            ups = f"${arm_obj['usd_per_solved']:.2f}/solved" if arm_obj["usd_per_solved"] else "N/A"
-            ax2.text(
-                bar.get_x() + bar.get_width() / 2,
-                pv + 2.0,
-                f"{pv:.1f}%\n({ups})",
-                ha="center",
-                va="bottom",
-                fontsize=9.3,
-                fontweight="bold",
-            )
         ax2.set_xticks(range(2))
         ax2.set_xticklabels(labels, fontsize=9.2)
-        ax2.set_ylim(0, 92)
+        ax2.set_ylim(0, 104)
         ax2.set_ylabel("Mean Partial Score (%)")
         dp = comp["delta_partial"]
         ax2.set_title(
-            f"{model_label} — Mean Partial Score & Cost per Solved Task\n"
+            f"{model_label} — Mean Partial Score (95% Bootstrap CI)\n"
             f"Paired Δ = {100 * dp['mean']:+.1f} pp "
             f"(95% CI [{100 * dp['ci95'][0]:+.1f}, {100 * dp['ci95'][1]:+.1f}], "
-            f"Wilcoxon p={dp['wilcoxon_exact_p']:.3f})",
-            fontsize=9.5,
+            f"Wilcoxon p {_fmt_p(dp['wilcoxon_exact_p'])})",
+            fontsize=9.3,
         )
 
     fig.suptitle(
@@ -505,24 +626,60 @@ def render_all_figures(
         fontweight="bold",
         y=1.01,
     )
+    fig.text(
+        0.5,
+        -0.015,
+        "Note: At n = 20 with skewed task deltas (e.g. Sonnet 5.5), the mean-based paired "
+        "bootstrap 95% CI can exclude 0 while the rank-based Wilcoxon test stays p > 0.05.",
+        ha="center",
+        va="top",
+        fontsize=8.5,
+        color="#444",
+        style="italic",
+    )
     fig.tight_layout()
     saved["fig1_binary_and_partial_paired"] = _save_fig(
         fig, fig_dir, "fig1_binary_and_partial_paired", rel_base=rel_base, also_png=also_png
     )
 
-    # --- Fig 2: Paired Cost Scatter with Identity Line & Pooled Cost Ratio ---
-    fig, axes = plt.subplots(1, 2, figsize=(12.0, 5.4))
-    for col, (model_label, a_v2, a_v1, b_comp, comp_label, rep_key) in enumerate(pairs):
+    # --- Fig 2: Paired Cost Scatter with Identity Line & Pooled Cost Ratio (Primary 20/20) ---
+    fig2_offsets: dict[str, dict[str, tuple[float, float, str, bool]]] = {
+        "sonnet55_v2_vs_cc": {
+            "058": (-7.0, 4.0, "right", False),
+            "056": (-7.0, -6.0, "right", False),
+            "029": (7.0, 2.0, "left", False),
+            "077": (7.0, -3.0, "left", False),
+            "106": (-7.0, 3.0, "right", False),
+            "065": (-7.0, 4.0, "right", False),
+            "042": (7.0, -3.0, "left", False),
+            "072": (7.0, 3.0, "left", False),
+            "043": (0.0, 8.0, "center", False),
+        },
+        "sol62_v2_vs_codex": {
+            "056": (7.0, -2.0, "left", False),
+            "048": (7.0, 2.0, "left", False),
+            "106": (7.0, 3.0, "left", False),
+            "104": (-7.0, -3.0, "right", False),
+            "058": (7.0, 2.0, "left", False),
+            "042": (7.0, 2.0, "left", False),
+            "054": (7.0, 2.0, "left", False),
+            "065": (7.0, 4.0, "left", False),
+            "026": (7.0, -4.0, "left", False),
+            "077": (7.0, 7.0, "left", False),
+            "092": (-5.0, 9.0, "right", False),
+            "029": (4.0, -16.0, "center", True),
+            "002": (7.0, -4.0, "left", False),
+            "031": (-2.0, 10.0, "center", False),
+        },
+    }
+    fig, axes = plt.subplots(1, 2, figsize=(11.8, 5.5))
+    for col, (model_label, a_v2, _a_v1, b_comp, comp_label, rep_key) in enumerate(pairs):
         ax = axes[col]
         comp = report["comparisons"][rep_key]
         x_comp = [float(by_arm[b_comp][t]["effective_usd"]) for t in task_ids]
         y_v2 = [float(by_arm[a_v2][t]["effective_usd"]) for t in task_ids]
-        y_v1 = [float(by_arm[a_v1][t]["effective_usd"]) for t in task_ids]
-        lim = max(max(x_comp), max(y_v2), max(y_v1)) * 1.08
+        lim = max(max(x_comp), max(y_v2)) * 1.10
         ax.plot([0, lim], [0, lim], linestyle="--", color="#555", lw=1.1, label="Identity (y = x)")
-        ax.scatter(
-            x_comp, y_v1, color=c_lop_v1, alpha=0.55, s=42, marker="s", label="lop v1 (pre-#4826)"
-        )
         ax.scatter(
             x_comp,
             y_v2,
@@ -531,36 +688,47 @@ def render_all_figures(
             s=58,
             edgecolor="#111",
             linewidth=0.5,
-            label="lop v2 (post-#4826)",
+            label=LOP_V2_LABEL,
+            zorder=4,
         )
-        for xc, y1, y2, tid in zip(x_comp, y_v1, y_v2, task_ids):
-            if y1 - y2 >= 0.50:
-                ax.annotate(
-                    "",
-                    xy=(xc, y2),
-                    xytext=(xc, y1),
-                    arrowprops={"arrowstyle": "->", "color": c_pos, "lw": 1.1, "alpha": 0.75},
+        panel_offsets = fig2_offsets.get(rep_key, {})
+        for xc, y2, tid in zip(x_comp, y_v2, task_ids):
+            if max(xc, y2) > 1.50 or abs(y2 - xc) >= 0.80:
+                dx, dy, ha, use_leader = panel_offsets.get(tid, (7.0, 2.0, "left", False))
+                arrowprops = (
+                    {"arrowstyle": "-", "color": "#888", "lw": 0.65, "shrinkA": 1, "shrinkB": 3}
+                    if use_leader
+                    else None
                 )
-            if max(xc, y2) >= lim * 0.42 or abs(y2 - xc) >= 1.2:
-                ax.text(xc + 0.06, y2 + 0.06, tid, fontsize=7.5, color="#222")
+                ax.annotate(
+                    tid,
+                    xy=(xc, y2),
+                    xytext=(dx, dy),
+                    textcoords="offset points",
+                    ha=ha,
+                    va="center",
+                    fontsize=7.8,
+                    color="#222",
+                    arrowprops=arrowprops,
+                )
         rc = comp["pooled_cost_ratio"]
         du = comp["delta_usd"]
         ax.set_xlim(0, lim)
         ax.set_ylim(0, lim)
+        ax.set_aspect("equal", adjustable="box")
         ax.set_xlabel(f"{comp_label} Wire Cost per Task (USD)")
-        ax.set_ylabel("local-operator Wire Cost per Task (USD)")
+        ax.set_ylabel("local-operator (v0.118.0 + #4825) Wire Cost (USD)")
         ax.set_title(
             f"{model_label}: Paired Task Cost\n"
-            f"Pooled ratio (v2/comp) = {rc['ratio_a_over_b']:.2f}× "
+            f"Pooled ratio (lop/comp) = {rc['ratio_a_over_b']:.2f}× "
             f"(95% CI [{rc['ci95'][0]:.2f}, {rc['ci95'][1]:.2f}])\n"
             f"Mean Δ = {_fmt_signed_usd(du['mean'])}/task "
             f"(Wilcoxon p {_fmt_p(du['wilcoxon_exact_p'])})",
             fontsize=9.5,
         )
-        ax.legend(loc="lower right", fontsize=8.5, frameon=True)
+        ax.legend(loc="lower right", fontsize=8.4, frameon=True)
     fig.suptitle(
-        "OSWorld 2.1 Paired Wire Cost per Task "
-        "(All 20 Tasks; Green Arrows = PR #4826 Savings ≥ $0.50)",
+        "OSWorld 2.1 Matched-Pair Wire Cost per Task (n = 20 per Arm)",
         fontsize=12.5,
         fontweight="bold",
         y=1.02,
@@ -571,7 +739,7 @@ def render_all_figures(
     )
 
     # --- Fig 3: Per-Task Paired Partial-Score Delta with Termination Reasons ---
-    fig, axes = plt.subplots(1, 2, figsize=(13.2, 6.4), sharey=False)
+    fig, axes = plt.subplots(1, 2, figsize=(13.4, 6.6), sharey=False)
     for col, (model_label, a_v2, _a_v1, b_comp, comp_label, _rep_key) in enumerate(pairs):
         ax = axes[col]
         items = []
@@ -589,14 +757,28 @@ def render_all_figures(
         ax.axvline(0, color="#222", linewidth=0.9)
         ax.set_yticks(ys)
         ax.set_yticklabels([f"task_{x[1]} ({x[4]}/{x[5]})" for x in items], fontsize=8)
-        ax.set_xlabel(f"Paired Partial Score Δ: local-operator v2 − {comp_label} (pp)")
+        ax.set_xlabel(f"Paired Partial Score Δ: {LOP_V2_LABEL} − {comp_label} (pp)")
         ax.set_title(f"{model_label} (20 tasks; labels show lop/comp termination)", fontsize=10)
         for y_i, (delta, _t, _da, _db, _ra, _rb) in enumerate(items):
             pp = 100 * delta
-            if abs(pp) >= 0.5:
-                off = 1.8 if pp > 0 else -1.8
+            if abs(pp) >= 0.1:
+                if abs(pp) < 1.5:
+                    ax.scatter(
+                        [pp],
+                        [y_i],
+                        marker="D",
+                        s=24,
+                        color=c_pos if pp > 0 else c_neg,
+                        edgecolor="#222",
+                        linewidth=0.45,
+                        zorder=5,
+                    )
+                off = 3.0 if abs(pp) < 1.5 else (1.8 if pp > 0 else -1.8)
+                if pp < 0 and abs(pp) < 1.5:
+                    off = -3.0
                 ha = "left" if pp > 0 else "right"
-                ax.text(pp + off, y_i, f"{pp:+.0f}", va="center", ha=ha, fontsize=7.5)
+                lbl_txt = f"{pp:+.1f}" if abs(pp) < 1.0 else f"{pp:+.0f}"
+                ax.text(pp + off, y_i, lbl_txt, va="center", ha=ha, fontsize=7.5)
         ax.set_xlim(-120, 120)
     fig.suptitle(
         "Per-Task Paired Partial-Score Differences Across All 20 Stratified Tasks "
@@ -605,18 +787,30 @@ def render_all_figures(
         fontweight="bold",
         y=1.01,
     )
+    fig.text(
+        0.5,
+        -0.015,
+        "Termination key (lop/comp): ok = completed · wall = wall timeout · "
+        "err/$6 = failed at $6 spend cap · exit = nonzero exit",
+        ha="center",
+        va="top",
+        fontsize=8.5,
+        color="#444",
+        style="italic",
+        parse_math=False,
+    )
     fig.tight_layout()
     saved["fig3_partial_delta_and_termination"] = _save_fig(
         fig, fig_dir, "fig3_partial_delta_and_termination", rel_base=rel_base, also_png=also_png
     )
 
     # --- Fig 4: Cost Split (Fresh / Cache Read / Cache Write / Output) + Wall + Requests ---
-    fig, axes = plt.subplots(1, 3, figsize=(14.0, 5.2))
+    fig, axes = plt.subplots(1, 3, figsize=(14.0, 5.4))
     arm_order = [
-        ("sonnet55_lop_v1", "S5.5\nlop v1"),
+        ("sonnet55_lop_v1", "S5.5\nlop v1*"),
         ("sonnet55_lop_v2", "S5.5\nlop v2"),
         ("sonnet55_claude_code", "S5.5\nClaude Code"),
-        ("sol62_lop_v1", "Sol6.2\nlop v1"),
+        ("sol62_lop_v1", "Sol6.2\nlop v1*"),
         ("sol62_lop_v2", "Sol6.2\nlop v2"),
         ("sol62_codex_cli", "Sol6.2\nCodex CLI"),
     ]
@@ -624,11 +818,12 @@ def render_all_figures(
     xlabels = [lbl for _, lbl in arm_order]
 
     ax = axes[0]
+    # Colorblind-safe Okabe-Ito/Tol billing palette (distinct from comparator orange & error red).
     comp_keys = [
-        ("fresh_input_usd", "Fresh Input", "#4c78a8"),
-        ("cache_read_usd", "Cache Read", "#72b7b2"),
-        ("cache_write_usd", "Cache Write", "#f58518"),
-        ("output_usd", "Output + Reasoning", "#e45756"),
+        ("fresh_input_usd", "Fresh Input", "#332288"),
+        ("cache_read_usd", "Cache Read", "#44AA99"),
+        ("cache_write_usd", "Cache Write", "#DDCC77"),
+        ("output_usd", "Output + Reasoning", "#AA4499"),
     ]
     bottom = np.zeros(len(arm_order))
     for k, lbl, color in comp_keys:
@@ -648,12 +843,25 @@ def render_all_figures(
     ax.set_title("Wire Cost Split by Billing Component")
     ax.legend(fontsize=7.8, loc="upper left", ncol=2, frameon=True)
 
+    stat_handles = [
+        Patch(facecolor=c_neu, edgecolor="#222", linewidth=0.4, label="Mean"),
+        Line2D(
+            [],
+            [],
+            marker="o",
+            linestyle="None",
+            color="#111",
+            markersize=5.5,
+            label="Median",
+        ),
+    ]
+
     ax = axes[1]
     means_w = [report["arms"][aid]["mean_wall_s"] / 60.0 for aid, _ in arm_order]
     meds_w = [report["arms"][aid]["median_wall_s"] / 60.0 for aid, _ in arm_order]
     w_colors = [c_lop_v1, c_lop, c_comp, c_lop_v1, c_lop, c_comp]
-    ax.bar(xs, means_w, color=w_colors, width=0.6, edgecolor="#222", linewidth=0.4, label="Mean")
-    ax.scatter(xs, meds_w, color="#111", zorder=5, s=36, label="Median")
+    ax.bar(xs, means_w, color=w_colors, width=0.6, edgecolor="#222", linewidth=0.4)
+    ax.scatter(xs, meds_w, color="#111", zorder=5, s=36)
     for i, mw in enumerate(means_w):
         ax.text(i, mw + 0.5, f"{mw:.1f}m", ha="center", va="bottom", fontsize=8.5, weight="bold")
     ax.set_xticks(xs)
@@ -661,13 +869,13 @@ def render_all_figures(
     ax.set_ylim(0, max(means_w) * 1.18)
     ax.set_ylabel("Wall-Clock Time per Task (min)")
     ax.set_title("Elapsed Wall-Clock Time (Mean Bar, Median Dot)")
-    ax.legend(fontsize=8, loc="upper right")
+    ax.legend(handles=stat_handles, fontsize=8, loc="upper right", frameon=True)
 
     ax = axes[2]
     means_r = [report["arms"][aid]["mean_requests"] for aid, _ in arm_order]
     meds_r = [report["arms"][aid]["median_requests"] for aid, _ in arm_order]
-    ax.bar(xs, means_r, color=w_colors, width=0.6, edgecolor="#222", linewidth=0.4, label="Mean")
-    ax.scatter(xs, meds_r, color="#111", zorder=5, s=36, label="Median")
+    ax.bar(xs, means_r, color=w_colors, width=0.6, edgecolor="#222", linewidth=0.4)
+    ax.scatter(xs, meds_r, color="#111", zorder=5, s=36)
     for i, mr in enumerate(means_r):
         ax.text(i, mr + 3.0, f"{mr:.0f}", ha="center", va="bottom", fontsize=8.5, weight="bold")
     ax.set_xticks(xs)
@@ -675,13 +883,25 @@ def render_all_figures(
     ax.set_ylim(0, max(means_r) * 1.16)
     ax.set_ylabel("Wire API Requests per Task")
     ax.set_title("Wire API Requests (Mean Bar, Median Dot)")
-    ax.legend(fontsize=8, loc="upper left")
+    ax.legend(handles=stat_handles, fontsize=8, loc="upper left", frameon=True)
 
     fig.suptitle(
         "Billing Composition, Elapsed Wall-Clock Time, and API Request Volume (n = 20 per arm)",
         fontsize=12.5,
         fontweight="bold",
         y=1.02,
+    )
+    fig.text(
+        0.5,
+        -0.02,
+        "*Pre-#4826 v1 arms did not undergo the 4-task EvalModel judge repair "
+        "(tasks 031, 077, 082, 092); controlled #4826 ablation is isolated to "
+        "16 deterministic tasks in Fig 5.",
+        ha="center",
+        va="top",
+        fontsize=8.4,
+        color="#444",
+        style="italic",
     )
     fig.tight_layout()
     saved["fig4_cost_composition_and_latency"] = _save_fig(
@@ -783,7 +1003,7 @@ def render_all_figures(
         )
         ax.set_xticks(x)
         ax.set_xticklabels(cats, fontsize=8.8)
-        ax.set_ylabel("Wire USD ($)")
+        ax.set_ylabel("Wire Spend (USD)")
         ax.set_ylim(0, ymax * 1.28)
         ax.set_title(
             f"{mlbl}: PR #4826 Spend Ablation (16 det. tasks)\n"
@@ -900,7 +1120,7 @@ def main() -> None:
                 task_ids,
                 by_arm["sonnet55_lop_v2"],
                 by_arm["sonnet55_claude_code"],
-                "local-operator (v0.118 / PR #4825+#4826)",
+                LOP_V2_LABEL,
                 "Claude Code 2.1.337",
             ),
             "sonnet55_ablation_det16": paired_comparison(
@@ -914,7 +1134,7 @@ def main() -> None:
                 task_ids,
                 by_arm["sol62_lop_v2"],
                 by_arm["sol62_codex_cli"],
-                "local-operator (v0.118 / PR #4825+#4826)",
+                LOP_V2_LABEL,
                 "Codex CLI 0.174.0",
             ),
             "sol62_ablation_det16": paired_comparison(
@@ -949,13 +1169,15 @@ def main() -> None:
             f"  {key:24s} (n={nt:2d}): bin {c['arm_a']['binary_passes']}/{nt} vs "
             f"{c['arm_b']['binary_passes']}/{nt} "
             f"(Δ={100 * c['delta_binary']['mean']:+.1f}pp, "
-            f"p={c['delta_binary']['mcnemar_exact_p']:.3f}) | "
+            f"p {_fmt_p(c['delta_binary']['mcnemar_exact_p'])}) | "
             f"part {c['arm_a']['partial_mean']:.3f} vs {c['arm_b']['partial_mean']:.3f} "
             f"(Δ={100 * c['delta_partial']['mean']:+.1f}pp, "
-            f"p={c['delta_partial']['wilcoxon_exact_p']:.3f}) | "
+            f"p {_fmt_p(c['delta_partial']['wilcoxon_exact_p'])}) | "
             f"usd ${c['arm_a']['total_usd']:.2f} vs ${c['arm_b']['total_usd']:.2f} "
             f"(ratio={c['pooled_cost_ratio']['ratio_a_over_b']:.2f}x, "
-            f"p={c['delta_usd']['wilcoxon_exact_p']:.4f}) | "
+            f"p {_fmt_p(c['delta_usd']['wilcoxon_exact_p'])}) | "
+            f"wall Δ={c['delta_wall_s']['mean']:+.1f}s "
+            f"(p {_fmt_p(c['delta_wall_s']['wilcoxon_exact_p'])}) | "
             f"wipes {c['arm_a']['total_true_prefix_wipes']} vs "
             f"{c['arm_b']['total_true_prefix_wipes']}"
         )
