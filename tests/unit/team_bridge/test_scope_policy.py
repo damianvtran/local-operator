@@ -328,7 +328,10 @@ async def test_inbox_handling_carries_the_response_scope(
         *,
         owner_turn: Any = None,
         session_agent_display: str | None = None,
+        allow_channels_admission_retry: bool,
     ) -> dict[str, Any]:
+        # Ack is not a channel list; the wrapper passes the executor's default.
+        assert allow_channels_admission_retry is True
         # Host attribution and rename authority are independent. This advisory
         # inbox path only forwards them; it must not consult the witness.
         seen_context.append((owner_turn, session_agent_display))
