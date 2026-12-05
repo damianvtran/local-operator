@@ -217,11 +217,15 @@ def greeting_message(config_dir: Path | str, *, surface: str = "") -> str:
 
     ``signed_in_with=radient`` + ``identity=<name> <email>`` is what tells her
     NOT to ask for an email the Radient sign-in already recorded (audit A6);
-    with no Radient identity she asks for it herself.
+    with no Radient identity she asks for it herself. The readiness tokens
+    (``providers``, ``teams``, ``mcp``, ``mobile``, ``browser_ext``) let her
+    tailor the walkthrough to what is actually missing rather than suggesting
+    setup steps the user already finished.
     """
-    surface_word = surface or _ledger_surface(config_dir) or "unknown"
+    root = Path(config_dir)
+    surface_word = surface or _ledger_surface(root) or "unknown"
     parts = [f"surface={surface_word}"]
-    identity = radient_identity(config_dir)
+    identity = radient_identity(root)
     if identity:
         parts.append("signed_in_with=radient")
         label = " ".join(
@@ -236,8 +240,88 @@ def greeting_message(config_dir: Path | str, *, surface: str = "") -> str:
             parts.append(f"identity={label}")
     else:
         parts.append("signed_in_with=none")
-    parts.append(f"assistant_name={naming.display_name(config_dir)}")
+    parts.append(f"assistant_name={naming.display_name(root)}")
+    providers = _configured_providers(root)
+    if providers:
+        parts.append(f"providers={','.join(providers)}")
+    parts.append(f"teams={_team_count(root)}")
+    parts.append(f"mcp={_mcp_count(root)}")
+    parts.append(f"mobile={'configured' if _mobile_configured(root) else 'not_configured'}")
+    parts.append(f"browser_ext={'paired' if _browser_extension_paired(root) else 'not_paired'}")
     return "[first-run] " + "; ".join(parts)
+
+
+def _configured_providers(config_dir: Path) -> list[str]:
+    """Non-secret IDs of connected providers scoped to ``config_dir``.
+
+    Reads this root's auth store and configured default hosting — never secret
+    values and never ambient process environment variables, so isolated tests
+    and fresh installs stay deterministic. Never raises.
+    """
+    found: set[str] = set()
+    try:
+        from contextlib import closing
+
+        from local_operator.providers.auth_store import AuthStore
+
+        db_path = config_dir / "auth.db"
+        if db_path.exists():
+            with closing(AuthStore(db_path, config_dir=config_dir)) as store:
+                for row in store.list_credentials():
+                    provider = str(getattr(row, "provider", "") or "").strip()
+                    if provider:
+                        found.add(provider)
+    except Exception:  # noqa: BLE001 — readiness hint is best-effort
+        logger.debug("aida: could not read connected providers from auth store", exc_info=True)
+    try:
+        from local_operator.config import ConfigManager
+
+        hosting = ConfigManager(config_dir=config_dir).get_config_value("hosting")
+        if isinstance(hosting, str) and hosting.strip():
+            found.add(hosting.strip())
+    except Exception:  # noqa: BLE001 — readiness hint is best-effort
+        logger.debug("aida: could not read default hosting for greeting", exc_info=True)
+    return sorted(found)
+
+
+def _team_count(config_dir: Path) -> int:
+    try:
+        teams_dir = config_dir / "teams"
+        if not teams_dir.is_dir():
+            return 0
+        return sum(1 for entry in teams_dir.iterdir() if entry.is_dir())
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _mcp_count(config_dir: Path) -> int:
+    try:
+        mcp_path = config_dir / "mcp.json"
+        if not mcp_path.exists():
+            return 0
+        raw = json.loads(mcp_path.read_text(encoding="utf-8"))
+        servers = raw.get("mcpServers") if isinstance(raw, dict) else None
+        return len(servers) if isinstance(servers, dict) else 0
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _mobile_configured(config_dir: Path) -> bool:
+    try:
+        return (config_dir / "tunnel" / "config.json").exists()
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _browser_extension_paired(config_dir: Path) -> bool:
+    try:
+        bridge_path = config_dir / "run" / "browser" / "bridge.json"
+        if not bridge_path.exists():
+            return False
+        raw = json.loads(bridge_path.read_text(encoding="utf-8"))
+        return isinstance(raw, dict) and bool(raw.get("paired") or raw.get("extension_connected"))
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _ledger_surface(config_dir: Path | str) -> str:
@@ -888,6 +972,7 @@ TIP_MOBILE_RADIENT = "mobile-radient"
 TIP_MOBILE_SIGNIN = "mobile-signin"
 TIP_FIRST_TEAM = "first-team"
 TIP_INTEGRATIONS = "integrations"
+TIP_BROWSER_EXT = "browser-ext"
 TIP_PAUSE = "pause"
 
 _TIP_TEXT: dict[str, str] = {
@@ -906,12 +991,19 @@ _TIP_TEXT: dict[str, str] = {
     TIP_FIRST_TEAM: (
         "They have no team yet. A team owns one domain of work and is reused for "
         "every request in it; offer to set up their first one around what they "
-        "work on."
+        "work on — branching off a public Agent Hub team (`lop teams search`) or "
+        "tailoring it to their own workflow docs."
     ),
     TIP_INTEGRATIONS: (
         "You can connect their tools — Google Workspace, Linear, Slack and other "
         "MCP integrations — so check-ins and delegated work can see them. Mention it "
         "once; offer to set one up."
+    ),
+    TIP_BROWSER_EXT: (
+        "The Local Operator browser extension is not paired yet. Pairing it lets "
+        "agents work in their real Chrome/Chromium profile alongside extensions "
+        "like 1Password and existing logins, in background tabs without stealing "
+        "focus (guide: browser). Offer to walk them through pairing it."
     ),
     TIP_PAUSE: (
         "Remind them, once, that `/aida pause` stops these check-ins and "
@@ -954,6 +1046,8 @@ def _tip_applicable(config_dir: Path, tip_id: str) -> bool:
 
             servers = _json.loads(mcp.read_text(encoding="utf-8")).get("mcpServers") or {}
             return not servers
+        if tip_id == TIP_BROWSER_EXT:
+            return not _browser_extension_paired(config_dir)
         return tip_id == TIP_PAUSE
     except Exception:  # noqa: BLE001 — fail closed: skip the tip
         logger.debug("aida: tip predicate %s failed", tip_id, exc_info=True)
