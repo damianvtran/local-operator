@@ -29,6 +29,7 @@ from rich.cells import cell_len
 from textual.binding import Binding
 from textual.document._document import Selection
 
+from local_operator.config import ConfigManager
 from local_operator.harness.types import (
     ToolCallComposeEvent,
     ToolExecutionEndEvent,
@@ -77,6 +78,13 @@ from tests.e2e.harness import settle_on
 
 from .test_app_pilot import FakeSession, _factory
 from .test_transcript_selection import _cell, _composer_copy
+
+
+@pytest.fixture
+def saved_global_ask(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Start gesture tests in Ask even if a fresh app can park an Auto prompt."""
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(tmp_path))
+    ConfigManager(tmp_path).set_config_value("tool_approval_mode", "ask")
 
 
 @pytest.fixture
@@ -279,6 +287,16 @@ async def _booted_gate(
             return _approval_gate(session)
         await pilot.pause()
     raise AssertionError("the app never installed its approval handler")
+
+
+async def _booted_ask_gate(
+    pilot: Any, app: OperatorApp, session: SteerableSession
+) -> Callable[[str, str], Awaitable[bool]]:
+    gate = await _booted_gate(pilot, session)
+    assert (
+        app._approvals_default_auto is False and app._approve_all is False
+    ), "the app did not boot on saved global Ask"
+    return gate
 
 
 def rows(app: OperatorApp) -> list[str]:
@@ -748,6 +766,7 @@ async def test_allow_all_is_seen_by_an_already_queued_ask() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("saved_global_ask")
 async def test_lowercase_a_does_not_disarm_the_gate() -> None:
     """ "Auto-approve" needs Shift: the card holds focus, and ``a`` is a letter.
 
@@ -759,7 +778,7 @@ async def test_lowercase_a_does_not_disarm_the_gate() -> None:
     app = OperatorApp(lambda: _factory(session))
     async with app.run_test(size=(100, 30)) as pilot:
         await _boot(pilot, app)
-        ask = await _booted_gate(pilot, session)
+        ask = await _booted_ask_gate(pilot, app, session)
         pending = asyncio.ensure_future(ask("bash", "run: one"))
         for _ in range(100):
             if isinstance(app.screen.focused, ApprovalPrompt):
@@ -1898,6 +1917,7 @@ async def test_the_answer_keys_work_from_the_composer() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("saved_global_ask")
 async def test_typing_a_steer_at_a_live_prompt_never_answers_it(
     unraceable_answer_hold: None,
 ) -> None:
@@ -1917,7 +1937,7 @@ async def test_typing_a_steer_at_a_live_prompt_never_answers_it(
         session = SteerableSession()
         app = OperatorApp(lambda: _factory(session))
         async with app.run_test(size=(100, 30)) as pilot:
-            ask = await _booted_gate(pilot, session)
+            ask = await _booted_ask_gate(pilot, app, session)
             pending = asyncio.ensure_future(ask("bash", "run: rm -rf /Users/x/project/data"))
             for _ in range(100):
                 if app.query(ApprovalPrompt):
@@ -2036,6 +2056,7 @@ async def test_the_card_advertises_only_keys_that_do_something() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("saved_global_ask")
 async def test_a_card_that_shows_no_options_cannot_approve() -> None:
     """An affirmative answer must never come from a card that offered nothing.
 
@@ -2052,7 +2073,7 @@ async def test_a_card_that_shows_no_options_cannot_approve() -> None:
     session = SteerableSession()
     app = OperatorApp(lambda: _factory(session))
     async with app.run_test(size=(100, 13)) as pilot:
-        ask = await _booted_gate(pilot, session)
+        ask = await _booted_ask_gate(pilot, app, session)
         pending = asyncio.ensure_future(ask("bash", "run: rm -rf /Users/x/project/data"))
         for _ in range(100):
             if app.query(ApprovalPrompt):
@@ -2193,6 +2214,7 @@ async def test_a_held_answer_key_resolves_cleanly_on_every_second_key(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("saved_global_ask")
 async def test_a_held_key_never_answers_a_question_it_was_not_meant_for(
     unraceable_answer_hold: None,
 ) -> None:
@@ -2205,7 +2227,7 @@ async def test_a_held_key_never_answers_a_question_it_was_not_meant_for(
     session = SteerableSession()
     app = OperatorApp(lambda: _factory(session))
     async with app.run_test(size=(100, 30)) as pilot:
-        ask = await _booted_gate(pilot, session)
+        ask = await _booted_ask_gate(pilot, app, session)
         first = asyncio.ensure_future(ask("bash", "run: one"))
         for _ in range(100):
             if app.query(ApprovalPrompt):
@@ -2228,6 +2250,7 @@ async def test_a_held_key_never_answers_a_question_it_was_not_meant_for(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("saved_global_ask")
 async def test_a_prompt_arriving_mid_sentence_does_not_take_the_caret() -> None:
     """A question can land while the user is typing, and must not hijack it.
 
@@ -2246,7 +2269,7 @@ async def test_a_prompt_arriving_mid_sentence_does_not_take_the_caret() -> None:
     session = SteerableSession()
     app = OperatorApp(lambda: _factory(session))
     async with app.run_test(size=(100, 30)) as pilot:
-        ask = await _booted_gate(pilot, session)
+        ask = await _booted_ask_gate(pilot, app, session)
         editor = app.query_one(Editor)
         editor.focus()
         for character in "please ":
@@ -2275,6 +2298,7 @@ async def test_a_prompt_arriving_mid_sentence_does_not_take_the_caret() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("saved_global_ask")
 async def test_a_resize_while_typing_never_moves_the_keyboard() -> None:
     """A resize is not an instruction to answer the question.
 
@@ -2293,7 +2317,7 @@ async def test_a_resize_while_typing_never_moves_the_keyboard() -> None:
     session = SteerableSession()
     app = OperatorApp(lambda: _factory(session))
     async with app.run_test(size=(100, 30)) as pilot:
-        ask = await _booted_gate(pilot, session)
+        ask = await _booted_ask_gate(pilot, app, session)
         editor = app.query_one(Editor)
         editor.focus()
         for character in "wait a":
