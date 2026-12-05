@@ -59,15 +59,21 @@ description: Contribute localized product copy, add message keys or locales, che
    and subagent spawn; context may override the reply language. Setting changes
    affect the next prefix/session, never mutate a cached prefix mid-turn.
 
-**Verify current state, not a snapshot.** Read generated
-`local_operator/i18n/data/shipped.json`, `SECURITY_HELD_LOCALES` in
-`scripts/i18n/generate.py`, and exact missing keys in `i18n/coverage-allowance.json`
-at the source revision in question. Eligibility is not namespace completeness:
-translation and the independent LLM audit are per namespace; native-speaker
-review is not a gate for any locale (operator decision, 2026-10-29). Check
-caller contracts and any remaining English pins against current source and
-`docs/design/backend-originated-strings.md` (including `wire.errors.sdk_spec`,
-`wire.errors.sdk_startup`, `wire.errors.agents` and `wire.errors.desktop`).
+**Verify current state, not a snapshot.** At the source revision in question,
+read generated `local_operator/i18n/data/shipped.json` and `SECURITY_HELD_LOCALES`
+in `scripts/i18n/generate.py` for eligibility. `i18n/coverage-allowance.json`
+records reviewed coverage exceptions, not a live census of missing keys. For
+actual coverage, run `test_every_missing_key_is_covered_by_the_shrink_only_allowance`
+in `tests/unit/i18n/test_language_manifest.py` at that revision. It compares the
+catalogues with recorded debt and rejects unlisted missing keys, stale entries,
+and unknown pairs. A pass can coexist with recorded exceptions.
+
+Eligibility is not namespace completeness: translation and the independent LLM
+audit are per namespace; native-speaker review is not a gate for any locale
+(operator decision, 2026-10-29). Check caller contracts and any remaining English
+pins against current source and `docs/design/backend-originated-strings.md`
+(including `wire.errors.sdk_spec`, `wire.errors.sdk_startup`,
+`wire.errors.agents` and `wire.errors.desktop`).
 Use the HOWTO's primary links and verify the GitHub Release, PyPI publication and
 installed generation separately. None of those proves namespace coverage, audit,
 or caller-contract completion.
