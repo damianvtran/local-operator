@@ -2586,12 +2586,15 @@ def _child_failure_cause(evidence: str) -> str:
     """
     from local_operator.providers.failover import (
         is_rendered_auth_error,
+        is_rendered_billing_error,
         is_rendered_out_of_credits_error,
     )
 
     return (
         "child-provider-error"
-        if is_rendered_auth_error(evidence) or is_rendered_out_of_credits_error(evidence)
+        if is_rendered_auth_error(evidence)
+        or is_rendered_out_of_credits_error(evidence)
+        or is_rendered_billing_error(evidence)
         else "child-failed"
     )
 
