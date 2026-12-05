@@ -27462,8 +27462,9 @@ class Session:
         self._community_taint = CommunityTaint(entries=journal)
         self._community_taint_row_task: asyncio.Task[None] | None = None
         subscribe = getattr(transcript, "subscribe_commits", None)
-        if subscribe is not None:
-            subscribe(self._on_community_taint_commit)
+        self._unsubscribe_community_taint: Callable[[], None] | None = (
+            subscribe(self._on_community_taint_commit) if subscribe is not None else None
+        )
 
     @property
     def community_tainted(self) -> bool:
@@ -43912,14 +43913,16 @@ class Session:
                     # exactly what the receipt must not round up to success.
                     self._disposal_hook_failures.append(_dispose_hook_failure_label(hook, exc))
                     logger.warning("session dispose hook failed", exc_info=True)
-            # Cut the Transcript -> Session edge LAST, after every hook has had
-            # its chance to append a row the taint latch should still observe.
-            # Without it a late reference to the transcript (a lingering
-            # executor work item, see ``_init_bridge_taint``) retains this
-            # disposed session; the latch is dead state once disposed, so
-            # nothing observes commits after this point. ``getattr``: hosts
+            # Cut both Transcript -> Session edges LAST, so final hooks can
+            # still append rows the taint observers need to see. Otherwise a
+            # lingering reference to the transcript (e.g. an executor work
+            # item) keeps the disposed session alive. ``getattr``: hosts
             # that borrow ``Session`` methods may never have subscribed.
             unsubscribe_taint = getattr(self, "_unsubscribe_bridge_taint", None)
             if unsubscribe_taint is not None:
                 self._unsubscribe_bridge_taint = None
                 unsubscribe_taint()
+            unsubscribe_community = getattr(self, "_unsubscribe_community_taint", None)
+            if unsubscribe_community is not None:
+                self._unsubscribe_community_taint = None
+                unsubscribe_community()

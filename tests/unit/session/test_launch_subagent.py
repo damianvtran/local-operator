@@ -1102,9 +1102,9 @@ async def test_disposed_child_transcript_does_not_retain_its_session(tmp_path, m
     a default-executor worker that has delivered a ``Transcript._commit``
     write's result but has not yet reached ``del work_item`` (a thread
     descheduled under load) still holds the write closure, hence the
-    Transcript. The bridge-taint commit subscription made that Transcript hold
-    the Session through a bound method, so the child outlived ``gc.collect()``.
-    Holding the transcript here is that lingering work item, made deterministic.
+    Transcript. Either bound taint observer (Team Bridge or Community) would
+    let that Transcript pin the Session. Holding the transcript here makes
+    the executor's lingering reference deterministic without keeping the child.
     """
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "config"))
     parent = make_session(tmp_path, OneShotStream())
