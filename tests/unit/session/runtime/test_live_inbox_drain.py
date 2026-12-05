@@ -16,10 +16,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
+from local_operator.session.inline_ui import INSTRUCTIONS
 from local_operator.session.runtime import process as child_mod
 from local_operator.session.runtime.inbox import (
     SOURCE_PEER,
@@ -79,6 +81,65 @@ async def test_a_spooled_copy_of_an_admitted_prompt_is_not_run_twice(tmp_path: P
         assert _user_rows(tmp_path / "sess", "hello twice") == 1
         assert len(stream.requests) == calls_after_first_turn, "a turn ran for the duplicate"
     finally:
+        await handle.dispose()
+
+
+@pytest.mark.asyncio
+async def test_the_signal_yield_never_consumes_a_row_an_in_flight_prompt_still_reserves(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """QA round 2 on #4355, Q3: the yield's drain must not eat a reserved row.
+
+    The race: a socket ``prompt`` arriving during an unattended signal drain is
+    inside ``_spool_for_successor`` — its inbox row is written, its reservation
+    is not yet released — when the yield releases the latch and drains. The
+    yield's pass used to skip the reservation guard (it was live-only), so
+    ``prompt`` answered "already admitted", the row counted as delivered and was
+    deleted, and the operator's prompt never ran anywhere (1 in 13 QA runs).
+    Held deterministically here: the reservation is taken by hand, exactly as
+    the in-flight admission holds it, and released as the spool's return does.
+    """
+    directory = tmp_path / "sess"
+    stream = ScriptedStream([text_turn(f"reply {i}") for i in range(4)])
+    session = build_session(directory, stream)
+    handle = ServingSessionHandle(session, asyncio.get_running_loop(), cwd=str(tmp_path))
+    stop = asyncio.Event()
+    watcher: asyncio.Future[None] | None = None
+    try:
+        assert handle.begin_drain("signal", "SIGTERM"), "the signal drain latched"
+        # The in-flight socket prompt: reserved, and its spool row already written.
+        assert handle._command_reservations.reserve("q3-1", kind="prompt")
+        append_inbox(directory, _owner_row("are you there?", "q3-1"))
+
+        assert await asyncio.wait_for(child_mod._yield_signal_drain_to_owner(handle, "SIGTERM"), 10)
+        await asyncio.wait_for(_idle(session, handle), 10)
+        assert [r.command_id for r in peek_inbox(directory)] == [
+            "q3-1"
+        ], "the yield consumed a row whose prompt it did not run"
+        assert not _landed(directory, "q3-1"), "nothing ran it yet either"
+
+        # The spool returns: the leaving-path admission drops its reservation
+        # (``serving.prompt`` rejects it once ``_spool_for_successor`` lands).
+        handle._command_reservations.reject("q3-1")
+        # The live watcher (which resumes once ``end_drain`` cleared the cause)
+        # is what retries the row; a short poll keeps the test fast.
+        monkeypatch.setattr(child_mod, "LIVE_INBOX_POLL_S", 0.05)
+        watcher = asyncio.ensure_future(child_mod._watch_live_inbox(handle, stop))
+
+        async def _ran() -> None:
+            while not _landed(directory, "q3-1"):
+                await asyncio.sleep(0.02)
+
+        await asyncio.wait_for(_ran(), 10)
+        await asyncio.wait_for(_idle(session, handle), 10)
+        # Let a few more ticks pass: a second delivery would show up as a second row.
+        await asyncio.sleep(0.3)
+        assert peek_inbox(directory) == [], "the row is consumed once it has run"
+        assert _user_rows(directory, "are you there?") == 1, "ran exactly once"
+    finally:
+        stop.set()
+        if watcher is not None:
+            await asyncio.wait_for(watcher, 5)
         await handle.dispose()
 
 
@@ -189,13 +250,21 @@ async def test_the_live_drain_keeps_a_queued_steers_insurance_row(tmp_path: Path
 
 
 @pytest.mark.asyncio
-async def test_a_queued_steer_joins_the_turn_in_flight(tmp_path: Path) -> None:
+@pytest.mark.parametrize("inline_ui", [False, True])
+async def test_a_queued_steer_joins_the_turn_in_flight(tmp_path: Path, inline_ui: bool) -> None:
     """A row the user sent as a STEER joins the running turn, once."""
     session, handle, stream = await _deliver_a_job_result_and_hold_it(tmp_path)
     try:
-        append_inbox(tmp_path / "sess", _owner_row("steer me", "s-1", mode="steer"))
+        row = replace(
+            _owner_row("steer me", "s-1", mode="steer"),
+            sender={"input_surface": "desktop", "inline_ui": not inline_ui},
+            inline_ui=inline_ui,
+        )
+        append_inbox(tmp_path / "sess", row)
         assert await asyncio.wait_for(child_mod._drain_inbox_into(handle, live=True), 5) == 1
-        assert [getattr(m, "id", None) for m in session.queued_steering()] == ["s-1"]
+        [steer] = session.queued_steering()
+        assert steer.id == "s-1"
+        assert getattr(steer, "_inline_ui_viewer_capable", False) is inline_ui
         # The same steer again (a retried sender): answered as already admitted.
         append_inbox(tmp_path / "sess", _owner_row("steer me", "s-1", mode="steer"))
         await asyncio.wait_for(child_mod._drain_inbox_into(handle, live=True), 5)
@@ -548,3 +617,31 @@ def test_owner_row_removal_waits_out_an_open_read_batch(tmp_path: Path) -> None:
     append_inbox(tmp_path, _owner_row("third", "row-3"))
     assert remove_owner_row(tmp_path, "row-3") is True
     assert peek_inbox(tmp_path) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("inline_ui", [False, True])
+async def test_successor_replays_the_persisted_owner_opt_in(
+    tmp_path: Path, inline_ui: bool
+) -> None:
+    directory = tmp_path / "sess"
+    stream = ScriptedStream([text_turn("settled") for _ in range(4)])
+    session = build_session(directory, stream)
+    handle = ServingSessionHandle(session, asyncio.get_running_loop(), cwd=str(tmp_path))
+    try:
+        row = replace(
+            _owner_row("replay after restart", "successor-id"),
+            sender={"input_surface": "tui", "inline_ui": not inline_ui},
+            inline_ui=inline_ui,
+        )
+        assert append_inbox(directory, row)
+        assert await asyncio.wait_for(child_mod._drain_inbox_into(handle), 10) == 1
+        await asyncio.wait_for(_idle(session, handle), 10)
+        assert _user_rows(directory, row.text) == 1
+        assert peek_inbox(directory) == []
+        [turn] = [request for request in stream.requests if request.purpose == "turn"]
+        assert INSTRUCTIONS not in turn.system_blocks
+        assert turn.inline_ui_hint == (INSTRUCTIONS if inline_ui else None)
+        assert turn.messages[-1].text == row.text
+    finally:
+        await handle.dispose()

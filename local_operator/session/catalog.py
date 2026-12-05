@@ -12,12 +12,15 @@ import json
 import logging
 import os
 import sqlite3
+import threading
+from collections import OrderedDict
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from local_operator.info.model import format_duration
+from local_operator.i18n.duration_message import format_duration as _format_duration
+from local_operator.i18n.messages import Msg
 from local_operator.resume import UNTITLED_CONVERSATION, SessionRow
 from local_operator.session import temporary
 from local_operator.session.archived import archived_ids
@@ -30,16 +33,27 @@ from local_operator.session.creation import (
 
 logger = logging.getLogger(__name__)
 
-#: The words for a row whose owner has stopped reporting (``live_state ==
-#: "wedged"``), optionally followed by the measured age.
-#:
-#: A constant rather than a literal in :meth:`CatalogEntry.status` because a
-#: SECOND home for it already exists: the sidebar's glyph/description pairing
-#: tests name every phrase the glyphs may carry, and a copy of this string there
-#: is a copy that drifts. ``/info`` and the wake surfaces paraphrase the same
-#: fact in their own sentences — those are sentences, not labels, and they are
-#: asserted where they are built.
-WEDGED_STATUS = "Not answering · process alive"
+
+def wedged_status() -> str:
+    """The words for a row whose owner has stopped reporting (``live_state ==
+    "wedged"``), without the measured age.
+
+    A named function rather than an inline render in :meth:`CatalogEntry.status`
+    because a SECOND home for it already exists: the sidebar's glyph/description
+    pairing tests name every phrase the glyphs may carry, and a copy of this
+    string there is a copy that drifts. ``/info`` and the wake surfaces
+    paraphrase the same fact in their own sentences — those are sentences, not
+    labels, and they are asserted where they are built.
+
+    A FUNCTION, not the former ``WEDGED_STATUS`` constant: the words live in the
+    ``wire.session_status`` catalogue and must be rendered in the product
+    language at read time, so a module-level English string would pin every
+    locale to English (the operator's "no English anywhere" requirement).
+    """
+    from local_operator.i18n.keys import wire_session_status
+
+    return _terminal_label(wire_session_status.wedged())
+
 
 #: The status codes whose sessions are RUNNING: work in progress, and therefore
 #: the rows no listing may hide behind its own expander.
@@ -82,12 +96,10 @@ class CatalogEntry:
     #: that build entries positionally, keep working unchanged.
     completion_token: str = ""
     anchor_id: str = ""
-    #: WHY the outcome is an error, when the store carries a reason — the
-    #: harness-authored cause sentence for a cut-off, or the provider's own
-    #: message for a provider error. Appended to the sidebar's two error
-    #: spellings so a row reports a cause instead of only a class. Additive and
-    #: defaulted, so every existing construction site (including the positional
-    #: ones in the sidebar tests) keeps working unchanged.
+    #: Original diagnostic, unchanged from attention storage. Known harness
+    #: causes select localized summaries; arbitrary provider prose is NOT a
+    #: translation parameter. Unknown provider diagnostics retain their legacy
+    #: English row pending a separate, useful-detail-preserving UI contract.
     completion_reason: str = ""
     #: Set ONLY on rows from the hidden subagent population.
     #:
@@ -232,7 +244,7 @@ class CatalogEntry:
 
     @property
     def activity_key(self) -> tuple[int, float, str]:
-        """``(active_first, -mtime, id)`` -- the SIDEBAR HEAD's own order.
+        """``(running_first, -mtime, id)`` -- the SIDEBAR HEAD's own order.
 
         WHY A SECOND KEY, and its scope. The desktop sidebar's contract is a
         time-binned list: its sections partition by the ACTIVITY clock, its
@@ -243,9 +255,38 @@ class CatalogEntry:
         scheduled conversations the two disagree in a way a reader feels: the
         wake band fills the first page, and the conversation the reader JUST
         USED falls outside it entirely. This key keeps the membership rule the
-        sidebar actually needs: a row that needs the reader (``active`` --
-        pending, unseen, or holding a live runtime) always fits, and everything
-        else is as recent as its own last movement.
+        sidebar actually needs: work in progress (:attr:`running`) always
+        fits, and everything else -- unread completions and attached terminals
+        included -- is as recent as its own last movement.
+
+        WHY ONLY ``running`` LEADS, not ``active`` (v3; local-operator-ui#2069
+        QA finding Q3). The v2 key led with every ``active`` row -- pending,
+        UNREAD, or holding ANY live runtime -- and paged in that order. On a
+        store with more active rows than ``limit`` (the operator's: mostly
+        unread completions, some days old) page 1 held no idle row at all, so
+        the sidebar drew week-old unread chats while today's idle chats were
+        still unloaded, and "Show more" then inserted NEWER rows ABOVE the
+        ones already drawn -- local and remote rows looked un-intercalated
+        because one population had been pushed past the page edge. Narrowing
+        the lead to ``running`` loses nothing, and that is the constraint any
+        future edit here must keep:
+
+        * every running row is ALREADY appended to the first page as an extra
+          for every order (``catalogue_page``'s below-the-window extras read
+          ``entry.running``, never the key), so leading with it is about
+          drawn order, not membership;
+        * the renderer has no Active section -- it lifts running rows and
+          bins everything else by the activity clock -- so an unread or
+          attached row is drawn in its time bin wherever the page puts it,
+          and only the page CUT was ever decided by ``active``;
+        * the census (``counts.active``) is taken BEFORE the sort, so badge
+          counts are identical under either key.
+
+        ``running`` (status code OR live background work) rather than the
+        bare :data:`RUNNING_STATUS_CODES` test, so the key and the extras rule
+        can never disagree about which rows are running. The cursor version
+        moved 2 -> 3 with this change (:data:`CURSOR_VERSIONS`): a v2 position
+        is not a position in this order.
 
         A PROPERTY beside ``rank`` rather than a second ordering authority:
         both keys live on the catalogue entry, ``catalogue_page`` picks one per
@@ -256,7 +297,7 @@ class CatalogEntry:
         ``-created_at`` does in ``rank`` above (#800: the immutable ordering
         fact stays readable in the token, and the negation happens here).
         """
-        return (0 if self.active else 1, -self.row.mtime, self.id)
+        return (0 if self.running else 1, -self.row.mtime, self.id)
 
     @property
     def active(self) -> bool:
@@ -429,7 +470,17 @@ class CatalogEntry:
         # Mirror status_code's defensive suppression of a phantom gate. New
         # producers clear pending, but readers also consume older peer records.
         if self.row.pending and self.row.live_state != "wedged":
-            return "Approval needed" if self.row.pending == "approval" else "Answer needed"
+            # Rendered from ``wire.session_status`` like every rung below: the
+            # client prints this label verbatim (it may not re-derive status),
+            # so English here is English in every locale. ``status_code`` keeps
+            # the stable machine spelling clients branch on.
+            from local_operator.i18n.keys import wire_session_status
+
+            return _terminal_label(
+                wire_session_status.approval_needed()
+                if self.row.pending == "approval"
+                else wire_session_status.answer_needed()
+            )
         # BEFORE the unseen branch, and mirrored by `shows_completion_mark`,
         # which is what the sidebar suppresses the mark on. A row that is
         # wedged or busy describes itself by what it is doing now.
@@ -444,9 +495,16 @@ class CatalogEntry:
         # the desktop catalogue's ``status.label``, so the same sentence
         # travels to the app unchanged.
         if self.row.live_state == "wedged":
+            # Two whole messages, not a base plus an English suffix: a
+            # translator must be able to move the age inside the sentence.
             age = self.row.heartbeat_age_s
-            measured = f" (last heartbeat {format_duration(age)} ago)" if age is not None else ""
-            return f"{WEDGED_STATUS}{measured}"
+            if age is None:
+                return wedged_status()
+            from local_operator.i18n.keys import wire_session_status
+
+            return _terminal_label(
+                wire_session_status.wedged_heartbeat(duration=status_duration(age))
+            )
         # THE DRAIN OUTRANKS "Working", and says it in the record's own words.
         # A draining runtime IS working, so "Working" was true and useless: the
         # one thing a reader needs off this row is that the runtime has already
@@ -461,15 +519,17 @@ class CatalogEntry:
         if self.row.waiting_on > 0:
             return waiting_label(self.row.waiting_on, self.row.subagents_running or 0)
         if self.row.live_state == "busy":
-            return "Working"
+            from local_operator.i18n.keys import wire_session_status
+
+            return _terminal_label(wire_session_status.working())
         if self.shows_completion_mark:
             if self.completion_kind == "error":
-                return self._error_label("Unseen error")
+                return self._error_label(unseen=True)
             if self.completion_kind in {"interrupted", "retired"}:
-                return self._stop_label("Unseen interruption")
-            return {"interrupted": "Unseen interruption"}.get(
-                self.completion_kind, "Unseen completion"
-            )
+                return self._stop_label(unseen=True)
+            from local_operator.i18n.keys import wire_session_status
+
+            return _terminal_label(wire_session_status.unseen_completion())
         # Follows ``row_state_mark``'s precedence EXACTLY, so the tooltip can
         # never name a different state from the glyph beside it. The glyph is a
         # single character and the description is where a user finds out what it
@@ -481,7 +541,11 @@ class CatalogEntry:
         # it must still be the words (round 1, D1: a cold row with a stopped
         # schedule drew the wake mark while the tooltip said "Recent").
         if self.row.live_state == "attached":
-            return "Open"
+            from local_operator.i18n.keys import wire_session_status
+
+            # Key is ``attached`` (the live_state it names), not ``open``,
+            # which would shadow the builtin in the generated key module.
+            return _terminal_label(wire_session_status.attached())
         # The rung's words. Same position as the arm in :attr:`status_code`, and
         # the same predicate: the COUNT is spelled into the label because that is
         # what the transport already carries — no new payload field is needed for
@@ -514,7 +578,13 @@ class CatalogEntry:
             # says so above, because what it is doing outranks what kind it is —
             # the same precedence ``row_state_mark`` follows, so the words and
             # the glyph still cannot disagree.
-            return "Running headless (exec)" if self.row.kind == "exec" else "Ready"
+            from local_operator.i18n.keys import wire_session_status
+
+            return _terminal_label(
+                wire_session_status.exec_headless()
+                if self.row.kind == "exec"
+                else wire_session_status.ready()
+            )
         if self.row.wakes:
             # Dormant: the schedule exists but the session was stopped, so it is
             # not going to fire. Named rather than hidden — a user who sees the
@@ -527,93 +597,149 @@ class CatalogEntry:
             # the vocabulary for one fact across two surfaces; the receipt's
             # word is the established one, so this follows it rather than
             # asking the receipt to move.
-            count = self.row.wakes
-            return f"Stopped ({count} wake{'s' if count != 1 else ''} dormant)"
+            from local_operator.i18n.keys import wire_session_status
+
+            return _terminal_label(wire_session_status.dormant(count=self.row.wakes))
         if self.completion_token:
             if self.completion_kind == "error":
-                return self._error_label("Error")
+                return self._error_label()
             if self.completion_kind in {"interrupted", "retired"}:
-                return self._stop_label("Interrupted")
-            return {"interrupted": "Interrupted"}.get(self.completion_kind, "Complete")
-        return "Recent"
+                return self._stop_label()
+            from local_operator.i18n.keys import wire_session_status
 
-    def _stop_label(self, base: str) -> str:
-        """``Interrupted``/``Unseen interruption`` plus the rung, when it escalated.
+            return _terminal_label(wire_session_status.complete())
+        from local_operator.i18n.keys import wire_session_status
 
-        The half of design round 1's D1 that the classification change left
-        open. The kind was already right — a stop the operator asked for paints
-        ``⊘`` in the interrupted ink rather than ``✗`` — but the reason reached
-        no surface, so a rung-3 SIGKILL and a rung-1 request produced
-        byte-identical rows and the tooltip said nothing the operator could act
-        on. :func:`incidents.stop_rung_phrase` is the phrase and it is empty for
-        the plain request rung, deliberately: this row's own word already says
-        the user stopped it, and ``/stop`` is exactly what rung 1 is.
+        return _terminal_label(wire_session_status.recent())
 
-        The same budget rule as :meth:`_error_label` — one logical line, no
-        parenthetical stack — and the same tolerance: an empty reason returns
-        the spelling BYTE-IDENTICAL to today's, so every pre-taxonomy record and
-        every plain stop renders exactly as it always has.
+    def _stop_label(self, *, unseen: bool = False) -> str:
+        """Select complete messages by state, never interpolate an English base.
 
-        THE RETIRED ARM (design round 2, D3) suffixes with the cause that
-        actually produced the row, not a stop rung: in this app ``Interrupted``
-        means the OPERATOR stopped the thing (the rung phrases read "killed by
-        /stop"), and a build drain has no operator act behind it — the label
-        must not misattribute agency. Same suffix pattern, same warning ink and
-        status code; only the words gain the cause.
+        Retirement is an update action, not an operator stop. Legacy attribution
+        is decoded only at incidents' existing stored-English boundary; unknown
+        provenance stays a truthful generic interruption. Raw reasons remain on
+        the completion record, independent of the localized label.
         """
-        from local_operator.incidents import stop_rung_phrase
+        from local_operator.i18n.keys import wire_session_status as keys
+        from local_operator.incidents import stop_rung_from_reason
 
         if self.completion_kind == "retired":
-            # Backend-composed and printed verbatim by every client (the sidebar
-            # contract forbids re-deriving status), so the cause is keyed like
-            # ``scheduled_label``. ``base`` is the row's already-composed word.
-            from local_operator.i18n.keys import wire_session_status
-            from local_operator.i18n.messages import render
+            return _terminal_label(keys.unseen_retirement() if unseen else keys.retired())
+        rung, command = stop_rung_from_reason(self.completion_reason or "")
+        if rung == "sigterm":
+            message = (
+                keys.unseen_signal_stop(command=command or "none")
+                if unseen
+                else keys.signal_stop(command=command or "none")
+            )
+        elif rung == "sigkill":
+            message = (
+                keys.unseen_forced_kill(command=command or "none")
+                if unseen
+                else keys.forced_kill(command=command or "none")
+            )
+        else:
+            message = keys.unseen_interruption() if unseen else keys.interrupted()
+        return _terminal_label(message)
 
-            message = wire_session_status.retired_label(base=base)
-            return render(message.code, dict(message.params), locale=_label_locale())
-        phrase = stop_rung_phrase(self.completion_reason or "")
-        return f"{base} — {phrase}" if phrase else base
+    def _error_label(self, *, unseen: bool = False) -> str:
+        """Localize known harness causes without losing external diagnostics.
 
-    def _error_label(self, base: str) -> str:
-        """``Error``/``Unseen error`` plus the reason, when there is one.
-
-        The ONE-LINE BUDGET IS THE ROW, not the tooltip, and the earlier wording
-        here said the opposite (design round 1, D6, which measured it): the
-        ``Tooltip`` widget WRAPS — an error row renders 36×5 and 36×6 cells and
-        the longest sentence winds over four rows above the id line — so a
-        claim that the tooltip truncates was the justification for dropping a
-        parenthetical that would in fact fit. What the sidebar cannot afford is
-        the ROW's single description cell, and what the reason is trimmed to is
-        therefore its first SENTENCE: the parenthetical DETAIL
-        (``runtime-retired`` carries a build pair — ``(0.54.11@b133eba →
-        0.54.12@402af7f)`` — which is useful in the incident card the model
-        reads and noise in a list of sessions) is dropped for brevity, not for
-        clipping. An empty reason leaves the spelling BYTE-IDENTICAL to today's,
-        which is what keeps every pre-taxonomy record and every completion
-        unchanged.
+        Unknown provider prose retains the entire legacy English row, rather
+        than mixing a translated prefix with an untranslated reason or silently
+        dropping the desktop's only diagnostic. That path is unresolved i18n
+        programme work, NOT a fully localized message or accepted exception.
+        CLI WHY (incidents.outcome_summary) keeps its separate contract.
         """
-        reason = (
-            self.completion_reason.strip().splitlines()[0].strip()
-            if self.completion_reason.strip()
-            else ""
-        )
-        if not reason:
-            return base
-        sentence = reason.split(" (", 1)[0].rstrip()
-        if len(sentence) > 160:
-            # A provider's own message can be a paragraph; the tooltip cannot
-            # grow a second line for it.
-            sentence = sentence[:157].rstrip() + "…"
-        return f"{base} — {sentence}"
+        from local_operator.i18n.keys import wire_session_status as keys
+        from local_operator.incidents import cause_from_reason
+
+        cause = cause_from_reason(self.completion_reason or "")
+        if cause:
+            message = (
+                keys.unseen_error_cause(cause=cause.replace("-", "_"))
+                if unseen
+                else keys.error_cause(cause=cause.replace("-", "_"))
+            )
+        elif self.completion_reason.strip():
+            return _legacy_external_error_label(self.completion_reason, unseen=unseen)
+        else:
+            message = keys.unseen_error() if unseen else keys.error()
+        return _terminal_label(message)
+
+
+def _legacy_external_error_label(reason: str, *, unseen: bool) -> str:
+    """Retain the pre-extraction external-detail contract byte for byte.
+
+    The desktop list/feed have no separate reason field. Localizing this path
+    needs a reviewed diagnostic-access contract, outside this bounded slice;
+    generic replacement would erase useful information from those interfaces.
+    Do not pass this raw prose as a supposedly translated message parameter.
+    """
+    base = "Unseen error" if unseen else "Error"
+    sentence = reason.strip().splitlines()[0].strip().split(" (", 1)[0].rstrip()
+    if len(sentence) > 160:
+        sentence = sentence[:157].rstrip() + "…"
+    return f"{base} — {sentence}"
+
+
+def _terminal_label(message: Msg) -> str:
+    """Use the catalogue's config-owned locale for backend labels, not UI state."""
+    from local_operator.i18n.messages import render
+
+    return render(message.code, dict(message.params), locale=_label_locale())
+
+
+def status_duration(seconds: float) -> str:
+    """A compact elapsed time (``42s`` / ``4m`` / ``3h 12m`` / ``2d 4h``) in the
+    row-label language, for insertion into a ``wire.session_status`` sentence.
+
+    WHY a catalogue render rather than :func:`local_operator.info.model.format_duration`:
+    the unit letters are product copy inside a localized label, so an ASCII
+    ``4m`` inside a French sentence was English leaking into a translated row
+    (the operator's "no English anywhere" requirement). ``info.model`` stays
+    stdlib-only by contract and keeps its ASCII spelling for machine/CLI users.
+    The shared lightweight duration leaf owns the branch arithmetic; Info uses
+    its own callback and active locale without importing this heavy catalogue.
+
+    CONSTRAINTS:
+
+    * The four branches and their thresholds are ``info.model.format_duration``'s
+      exactly, so English output is byte-identical to what the row printed
+      before (pinned by ``tests/unit/session/test_catalog_status_duration.py``).
+    * Locale comes from :func:`_label_locale` via :func:`_terminal_label` — the
+      same config-owned language as the enclosing sentence, never the TUI's
+      active-locale seam — so the duration cannot disagree with its sentence.
+    * ``days`` is passed as a pre-rendered ASCII digit string, not an ICU
+      ``number``: the renderer supports no ``::group-off`` skeleton (only
+      ``integer|percent|decimal``), and a number argument would turn a
+      1000-day age into ``1,000d`` where English printed ``1000d``. No shipped
+      locale transliterates digits (``i18n.format`` emits ASCII digits for all),
+      so the string loses nothing. The other arms are bounded below 1000
+      (seconds/minutes < 60, hours < 24), so their ``number`` arguments never
+      group.
+    * Negative ages clamp to zero like the original; callers handle ``None``
+      ("not measured") themselves — this never renders ``unknown``.
+    """
+    return _format_duration(seconds, render=_terminal_label)
 
 
 def waiting_label(jobs: int, subagents: int = 0) -> str:
-    """Shared sentence-case label for a foreground wait, not generic busy."""
-    head = f"Waiting on {jobs} {'job' if jobs == 1 else 'jobs'}"
+    """Shared sentence-case label for a foreground wait, not generic busy.
+
+    Two WHOLE ICU messages (with and without the subagent count) rather than a
+    head plus an appended clause: English pluralised by hand (``== 1``) is wrong
+    for locales with more than two plural forms, and a translator must be free
+    to reorder the clauses. Only the ``subagents > 0`` choice stays here,
+    because "0 subagents running" is noise the row never printed.
+    """
+    from local_operator.i18n.keys import wire_session_status
+
     if subagents > 0:
-        head += f" · {subagents} {'subagent' if subagents == 1 else 'subagents'} running"
-    return head
+        return _terminal_label(
+            wire_session_status.waiting_subagents(jobs=jobs, subagents=subagents)
+        )
+    return _terminal_label(wire_session_status.waiting(jobs=jobs))
 
 
 def delegating_label(running: int, queued: int, jobs: int = 0) -> str:
@@ -647,16 +773,26 @@ def delegating_label(running: int, queued: int, jobs: int = 0) -> str:
     and ``sr-only`` carry verbatim, and naming it lets any surface that wants the
     same sentence ask for it instead of assembling a second vocabulary (U11).
     """
+    # Each addend is its own catalogue message (seven present/absent shapes
+    # would otherwise be seven near-duplicate sentences per locale); every
+    # segment is a complete phrase with locale plural rules, and only the
+    # language-neutral `` · `` separator is joined here. The queued addend
+    # drops its noun when it follows the running segment, so it is a distinct
+    # key rather than the same message with a stripped word.
+    from local_operator.i18n.keys import wire_session_status as keys
+
     parts = []
     if jobs > 0:
-        parts.append(f"{jobs} {'job' if jobs == 1 else 'jobs'} running")
+        parts.append(_terminal_label(keys.delegating_jobs(count=jobs)))
     if running > 0:
-        parts.append(f"{running} {'subagent' if running == 1 else 'subagents'} running")
+        parts.append(_terminal_label(keys.delegating_running(count=running)))
     if queued > 0:
         parts.append(
-            f"{queued} queued"
-            if running > 0
-            else f"{queued} {'subagent' if queued == 1 else 'subagents'} queued"
+            _terminal_label(
+                keys.delegating_queued_addend(count=queued)
+                if running > 0
+                else keys.delegating_queued(count=queued)
+            )
         )
     return " · ".join(parts)
 
@@ -788,7 +924,7 @@ def status_dedupe_key(row: SessionRow, attention: Mapping[str, Any] | None) -> S
     """``status_of``'s pair with the CLOCK term removed — the edge channel's key.
 
     WHY THE PAIR IS NOT ENOUGH (review round 1, MINOR 2). One label carries a
-    live clock: the ``wedged`` arm embeds ``format_duration(heartbeat_age_s)``
+    live clock: the ``wedged`` arm embeds ``status_duration(heartbeat_age_s)``
     (``46s`` -> ``47s`` -> ``1m``), so a wedged session's pair changes with the
     clock alone, with no write and no event behind it — roughly one change per
     second for the 45-59 s window after the beat crosses
@@ -943,9 +1079,10 @@ CURSOR_VERSION = 1
 #: minted under. ``rank`` is :attr:`CatalogEntry.rank` -- the default, and the
 #: only order that existed before the activity head. ``activity`` is
 #: :attr:`CatalogEntry.activity_key`, the desktop sidebar's membership rule
-#: (``sort=activity``): active rows first, then everything else
-#: newest-activity-first. The order rides the token because a position in one
-#: order is meaningless in the other, and the documented remedy for a token
+#: (``sort=activity``): running rows first, then everything else -- unread and
+#: attached rows included -- newest-activity-first. The order rides the token
+#: because a position in one order is meaningless in the other, and the
+#: documented remedy for a token
 #: that cannot be used -- a first page -- is exactly what a cross-order replay
 #: must get.
 CURSOR_ORDER_RANK = "rank"
@@ -960,12 +1097,19 @@ CATALOGUE_SORTS: tuple[str, ...] = (CATALOGUE_SORT_ACTIVITY,)
 
 #: The token version per order. v1 is the shipped rank shape, kept
 #: byte-for-byte because a token an older build minted must keep resuming for a
-#: newer one; the activity key mints v2, which an older decoder -- refusing any
+#: newer one; the activity key mints v3, which an older decoder -- refusing any
 #: ``v`` it does not know -- answers as a first page instead of resuming the
 #: wrong order.
+#:
+#: v2 was the activity key that led with every ``active`` row; v3 leads with
+#: ``running`` rows only (local-operator-ui#2069, Q3). The two orders place
+#: unread and attached rows differently, so a v2 position resumed under v3
+#: would skip or repeat rows at the page edge. Retiring v2 makes the decoder
+#: answer it as ``cursor_missing`` -- the scope's first page, the documented
+#: remedy -- and the client re-reads from the top once after the upgrade.
 CURSOR_VERSIONS: dict[str, int] = {
     CURSOR_ORDER_RANK: CURSOR_VERSION,
-    CURSOR_ORDER_ACTIVITY: 2,
+    CURSOR_ORDER_ACTIVITY: 3,
 }
 
 #: The route refuses a longer token by name; stated here too, where it is minted.
@@ -1209,6 +1353,11 @@ class CatalogPage:
     next_cursor: str | None
     cursor_missing: bool
     counts: ScopeCensus | None
+    #: Per-session attention dicts already fetched by ``_ranked_candidates``'s
+    #: single ``AttentionStore.state_many`` call, keyed by ``session_id`` for
+    #: entries in ``entries``. Lets callers such as ``DesktopSessions.list``
+    #: reuse the exact snapshot without a second SQLite query.
+    attention_by_id: dict[str, Any] = field(default_factory=dict)
 
 
 def session_directory_name(session_id: str) -> bool:
@@ -1610,7 +1759,12 @@ SUBAGENT_LAYER_CAP = 40
 #: DURABLE fields are cached: `live_state`, `pending`, `wakes` and `unseen` are
 #: layered on afterwards by `decorate_rows`/attention on every poll, because
 #: caching a live fact would freeze the list.
-_ROW_CACHE: dict[Path, tuple[tuple[float, int], SessionRow]] = {}
+_ROW_CACHE_MAXSIZE = 4096
+_ROW_CACHE_LOCK = threading.Lock()
+_ROW_CACHE: OrderedDict[Path, tuple[tuple[float, int], SessionRow]] = OrderedDict()
+
+_MEMO_LOCK = threading.Lock()
+_MEMO_PER_ROOT_MAXSIZE = 16384
 
 #: ``sessions root -> {session_id: ((st_ino, st_mtime_ns, st_size), birth)}`` for
 #: ``created_at.json``. WHY: ``load_catalog`` must stamp EVERY candidate's birth
@@ -1653,7 +1807,8 @@ _BIRTH_MEMO_ROOTS = 4
 
 def _memo_root(sessions: Path) -> dict[str, tuple[tuple[int, int, int], float]]:
     """This store's birth memo, created (and the oldest root evicted) on first use."""
-    return _memo_for(_BIRTH_MEMO, sessions)
+    with _MEMO_LOCK:
+        return _memo_for_locked(_BIRTH_MEMO, sessions)
 
 
 def _memoized_birth(sessions: Path, session_id: str) -> float:
@@ -1663,25 +1818,32 @@ def _memoized_birth(sessions: Path, session_id: str) -> float:
     NEW value under the OLD key, so the next call's stat misses and re-reads --
     the race resolves toward a re-read, never toward serving a stale birth.
     """
-    memo = _memo_root(sessions)
     session_dir = os.path.join(sessions, session_id)
     try:
         info = os.stat(os.path.join(session_dir, CREATED_AT_NAME))
     except OSError:
-        memo.pop(session_id, None)
+        with _MEMO_LOCK:
+            _memo_for_locked(_BIRTH_MEMO, sessions).pop(session_id, None)
         return session_created_at(Path(session_dir))
     key = (info.st_ino, info.st_mtime_ns, info.st_size)
-    cached = memo.get(session_id)
-    if cached is not None and cached[0] == key:
-        return cached[1]
+    with _MEMO_LOCK:
+        memo = _memo_for_locked(_BIRTH_MEMO, sessions)
+        cached = memo.get(session_id)
+        if cached is not None and cached[0] == key:
+            return cached[1]
     # ``_stored`` is the sidecar half of ``session_created_at``'s own rule, so
     # a parsed value is exactly what that function would have returned. When
     # it does not parse, the answer is the fallback's, which is not cached.
     born = _stored(Path(session_dir))
     if born is None:
-        memo.pop(session_id, None)
+        with _MEMO_LOCK:
+            _memo_for_locked(_BIRTH_MEMO, sessions).pop(session_id, None)
         return session_created_at(Path(session_dir))
-    memo[session_id] = (key, born)
+    with _MEMO_LOCK:
+        memo = _memo_for_locked(_BIRTH_MEMO, sessions)
+        memo[session_id] = (key, born)
+        while len(memo) > _MEMO_PER_ROOT_MAXSIZE:
+            memo.pop(next(iter(memo)), None)
     return born
 
 
@@ -1725,6 +1887,17 @@ def _memoized_birth(sessions: Path, session_id: str) -> float:
 _BINDING_MEMO: dict[str, dict[str, tuple[tuple[int, int, int], tuple[str, str]]]] = {}
 
 
+def _memo_for_locked(memo: dict[str, dict[str, Any]], sessions: Path) -> dict[str, Any]:
+    """Caller must hold :data:`_MEMO_LOCK`."""
+    key = str(sessions)
+    entry = memo.get(key)
+    if entry is None:
+        while len(memo) >= _BIRTH_MEMO_ROOTS:
+            memo.pop(next(iter(memo), ""), None)
+        entry = memo.setdefault(key, {})
+    return entry
+
+
 def _memo_for(memo: dict[str, dict[str, Any]], sessions: Path) -> dict[str, Any]:
     """One memo's map for this store, created (and the oldest root evicted) on first use.
 
@@ -1732,15 +1905,16 @@ def _memo_for(memo: dict[str, dict[str, Any]], sessions: Path) -> dict[str, Any]
     stores may be remembered" -- shared by the birth memo and the binding memo so
     the two cannot disagree about the bound or about the eviction order.
     """
-    key = str(sessions)
-    entry = memo.get(key)
-    if entry is None:
-        # ``pop(..., None)``: the desktop lists from worker threads, so two
-        # calls can evict the same root; losing a memo only costs a re-read.
-        while len(memo) >= _BIRTH_MEMO_ROOTS:
-            memo.pop(next(iter(memo), ""), None)
-        entry = memo.setdefault(key, {})
-    return entry
+    with _MEMO_LOCK:
+        return _memo_for_locked(memo, sessions)
+
+
+def _prune_memo(memo_table: dict[str, dict[str, Any]], sessions: Path, keep_ids: set[str]) -> None:
+    """Drop stale session ids from ``memo_table[str(sessions)]`` under :data:`_MEMO_LOCK`."""
+    with _MEMO_LOCK:
+        memo = _memo_for_locked(memo_table, sessions)
+        for stale in list(memo.keys() - keep_ids):
+            memo.pop(stale, None)
 
 
 def _memoized_binding(sessions: Path, session_id: str) -> tuple[str, str]:
@@ -1751,25 +1925,40 @@ def _memoized_binding(sessions: Path, session_id: str) -> tuple[str, str]:
     call's stat misses and re-reads -- the race resolves toward a re-read, never
     toward serving a stale attachment.
     """
-    from local_operator.resume import ATTACHMENT_SIDECAR_NAME, read_session_attachment
+    from local_operator.resume import (
+        ATTACHMENT_SIDECAR_NAME,
+        _load_session_attachment_file,
+    )
 
-    memo = _memo_for(_BINDING_MEMO, sessions)
     session_dir = os.path.join(sessions, session_id)
+    attachment_path = os.path.join(session_dir, ATTACHMENT_SIDECAR_NAME)
     try:
-        info = os.stat(os.path.join(session_dir, ATTACHMENT_SIDECAR_NAME))
+        info = os.stat(attachment_path)
     except OSError:
-        memo.pop(session_id, None)
+        with _MEMO_LOCK:
+            _memo_for_locked(_BINDING_MEMO, sessions).pop(session_id, None)
         return ("", "")
     key = (info.st_ino, info.st_mtime_ns, info.st_size)
-    cached = memo.get(session_id)
-    if cached is not None and cached[0] == key:
-        return cached[1]
-    stored = read_session_attachment(Path(session_dir))
+    with _MEMO_LOCK:
+        memo = _memo_for_locked(_BINDING_MEMO, sessions)
+        cached = memo.get(session_id)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+    # Parse directly on a ``_BINDING_MEMO`` miss: ``_BINDING_MEMO`` already
+    # validated ``os.stat(attachment_path)``, so routing through
+    # ``read_session_attachment``'s ``StatFileCache`` would pay a redundant
+    # second ``os.stat`` and mask ``_BINDING_MEMO.clear()`` in census cost tests.
+    stored = _load_session_attachment_file(Path(attachment_path))
     if stored is None:
-        memo.pop(session_id, None)
+        with _MEMO_LOCK:
+            _memo_for_locked(_BINDING_MEMO, sessions).pop(session_id, None)
         return ("", "")
     value = (stored.team, stored.agent)
-    memo[session_id] = (key, value)
+    with _MEMO_LOCK:
+        memo = _memo_for_locked(_BINDING_MEMO, sessions)
+        memo[session_id] = (key, value)
+        while len(memo) > _MEMO_PER_ROOT_MAXSIZE:
+            memo.pop(next(iter(memo)), None)
     return value
 
 
@@ -1857,8 +2046,14 @@ def cached_session_rows(
     for session_id, mtime, origin, archived, is_temporary in selected:
         session_dir = directory / "sessions" / session_id
         key = _row_stat_key(session_dir)
-        cached = _ROW_CACHE.get(root / session_id)
-        if key is not None and cached is not None and cached[0] == key:
+        cache_key = root / session_id
+        with _ROW_CACHE_LOCK:
+            cached = _ROW_CACHE.get(cache_key)
+            if key is not None and cached is not None and cached[0] == key:
+                _ROW_CACHE.move_to_end(cache_key)
+            else:
+                cached = None
+        if cached is not None:
             # Same transcript bytes as last poll: the name and the fork mark
             # cannot have changed, so neither read is repeated. `mtime` is
             # taken fresh from the scan regardless — it also tracks the inbox
@@ -1897,9 +2092,16 @@ def cached_session_rows(
             )
         rows.append(row)
         if key is not None:
-            fresh[root / session_id] = (key, row)
-    _ROW_CACHE.clear()
-    _ROW_CACHE.update(fresh)
+            fresh[cache_key] = (key, row)
+    # Bounded LRU update (never ``.clear()``): expanding a scoped view (team,
+    # agent, or project) updates/promotes its rows without wiping the main
+    # sidebar's cached rows, and concurrent listings cannot race on dict writes.
+    with _ROW_CACHE_LOCK:
+        for cache_key, entry_val in fresh.items():
+            _ROW_CACHE[cache_key] = entry_val
+            _ROW_CACHE.move_to_end(cache_key)
+        while len(_ROW_CACHE) > _ROW_CACHE_MAXSIZE:
+            _ROW_CACHE.popitem(last=False)
     return rows
 
 
@@ -1943,7 +2145,12 @@ def _ranked_candidates(
     include_archived: bool = False,
     include_temporary: bool = False,
     pinned_hidden_ids: Sequence[str] = (),
-) -> tuple[list[CatalogEntry], dict[str, tuple[str, float, str, bool, bool]], set[str]]:
+) -> tuple[
+    list[CatalogEntry],
+    dict[str, tuple[str, float, str, bool, bool]],
+    set[str],
+    dict[str, dict[str, Any]],
+]:
     """Scan, decorate and rank: the catalogue's MIDDLE, and its only implementation.
 
     Extracted from :func:`load_catalog` WITHOUT a behaviour change -- the proof is
@@ -1958,32 +2165,27 @@ def _ranked_candidates(
     Returns the ranked entries (the order is TOTAL and UNIQUE -- the id term
     breaks every tie -- which is what makes a rank-key cursor a position rather
     than a guess), the ``source`` mapping the caller hydrates its page through,
-    and the scan's own set of hidden (subagent) names.
+    the scan's own set of hidden (subagent) names, and the per-session attention
+    map fetched by the single ``AttentionStore.state_many`` call.
 
     STRICT ABOUT THE STORE, TOLERANT ABOUT THE DECORATION, exactly as
     :func:`load_catalog` documents: a store that exists but cannot be walked
     raises, while a decoration that could not be read is named on each row.
     """
-    from local_operator.resume import (
-        _scan_sessions,
-        _scanned_entries,
-        _store_error_detail,
-    )
+    from local_operator.resume import _scan_sessions_with_unlisted
     from local_operator.session import compression
     from local_operator.session.attention import AttentionStore, conversation_identity
-    from local_operator.session.errors import SessionStoreUnavailable
     from local_operator.session.retention import DESKTOP_MARKER_NAME
 
-    # The scan's second return value is every directory it established is not
-    # the user's own session. Taken here rather than recomputed because it is
-    # what removes this function's own O(store) stat; see the desktop-probe loop
-    # below for why a hidden directory cannot carry a desktop marker.
+    # The scan returns (candidates, hidden, unlisted_names) from a single
+    # ``os.scandir(sessions)`` pass, eliminating a second full-store directory
+    # walk for the ``desktop.json`` draft probe below.
     #
     # ``strict=True`` is this function's own declaration, not a global policy:
     # see the docstring above, and ``_scan_sessions`` for the boundary it draws
     # between a store that is not there (an empty listing, still) and a store
     # that cannot be read (an unavailable one).
-    candidates, hidden = _scan_sessions(
+    candidates, hidden, unlisted_names = _scan_sessions_with_unlisted(
         directory,
         strict=True,
         include_archived=include_archived,
@@ -2078,9 +2280,7 @@ def _ranked_candidates(
     # EVERY candidate, before ranking: see `_BIRTH_MEMO` for why no cheaper
     # bound is sound, and why a warm call pays one stat here instead of a read.
     sessions_root = directory / "sessions"
-    birth_memo = _memo_root(sessions_root)
-    for stale in birth_memo.keys() - {candidate[0] for candidate in candidates}:
-        birth_memo.pop(stale, None)
+    _prune_memo(_BIRTH_MEMO, sessions_root, {candidate[0] for candidate in candidates})
     rows = [
         SessionRow(
             session_id,
@@ -2095,41 +2295,9 @@ def _ranked_candidates(
         )
         for session_id, mtime, _origin, archived, is_temporary in candidates
     ]
-    # One directory read plus a stat per unlisted candidate, NOT
-    # ``glob("*/desktop.json")``. The glob looks equivalent and is not: a
-    # pattern whose wildcard is a DIRECTORY component makes pathlib open and
-    # enumerate every session directory to learn one filename, so this line
-    # alone issued 1,946 ``scandir`` calls per poll on the reporting machine
-    # — 1.20 s of a 6.47 s profile, the single largest term in it — to find
-    # the ONE marker that store actually contains. Asking about the file
-    # directly answers the same question with a stat.
-    #
-    # Cheaper still, the ``in source`` test now runs BEFORE the filesystem is
-    # touched rather than after the glob has already paid for the directory:
-    # every session that is already listed costs nothing here at all.
-    try:
-        entries = os.scandir(directory / "sessions")
-    except FileNotFoundError:
-        # No store to probe, which the scan above has already answered as an
-        # empty listing. NOT a failure, for the same reason a failed OPEN is
-        # not: a fresh install must list its (zero) conversations, not 503.
-        entries = None
-    except OSError as error:
-        # Same boundary as the scan's own open, and a sharper reason to surface
-        # it than "the store is unreadable": the rows this loop contributes are
-        # the desktop-created sessions that have no transcript YET — the newest
-        # thing in the store, and the row a person is most likely to be looking
-        # for. Answering "those rows do not exist" for a directory that could
-        # not be read is the defect this whole change is about, one layer down.
-        #
-        # The per-entry ``except OSError`` INSIDE the loop is a different
-        # question and keeps its answer: "no desktop.json here" is the common
-        # expected reply to that stat, not a broken read.
-        logger.warning("session catalogue could not probe for desktop records", exc_info=True)
-        raise SessionStoreUnavailable(_store_error_detail(error)) from error
     #: Did the desktop-marker loop contribute any row? Only that loop can
     #: produce a row the scan's archive predicate never saw (see the filter
-    #: below it), and it runs only when the directory walk succeeded.
+    #: below it).
     marker_rows_added = False
     #: The archive index, read LAZILY by that loop — only when it actually
     #: appends a row — and used for BOTH halves of the answer: which marker rows
@@ -2137,77 +2305,64 @@ def _ranked_candidates(
     #: desktop drafts therefore pays nothing for a case it does not have, and the
     #: one read serves the filter and the flag so the two cannot disagree.
     archived_marker_rows: frozenset[str] | None = None
-    if entries is not None:
-        with entries:
-            for entry in _scanned_entries(entries):
-                if entry.name in source:
-                    continue
-                # A directory the scan established is a subagent/hidden session
-                # cannot carry a desktop marker, so the stat below asks a
-                # question whose answer is already known. ``desktop.json`` has
-                # exactly ONE WRITER FUNCTION — ``write_desktop_marker`` in
-                # ``server/utils/desktop_sessions.py`` — reached by two CALLERS:
-                # ``DesktopSessions.create``, which mints a fresh ``uuid4``
-                # directory, and the move route, which rewrites the marker of an
-                # EXISTING user session. Neither ever adds a marker to a
-                # directory that is hidden or a child of one, which is the
-                # property this skip relies on: a move can only touch a
-                # directory the catalogue already shows as a session.
-                # Skipping these is HALF the saving of the inode-qualified scan,
-                # because the hidden population is ~91% of the store and every
-                # one of them landed here.
-                if entry.name in hidden:
-                    continue
-                try:
-                    # No ``is_dir()`` guard: a successful stat of a file INSIDE
-                    # the entry already proves it is a directory, so asking
-                    # first would spend a stat per entry to learn what this one
-                    # tells us for free. The common answer here is ENOENT.
-                    marker_mtime = os.stat(os.path.join(entry.path, DESKTOP_MARKER_NAME)).st_mtime
-                    # A marker is a draft fallback, never a competing source of
-                    # historical title/mtime for a transcript that fell beyond a
-                    # previous page bound.
-                    # Both forms: a compressed session has a transcript, it is
-                    # just not at the plain name, and treating it as absent here
-                    # let the desktop marker's draft fallback claim a real
-                    # conversation's row.
-                    if compression.has_transcript(Path(entry.path)):
-                        continue
-                except OSError:
-                    # Includes the common case: no ``desktop.json`` here, which
-                    # the glob expressed as a non-match rather than an error.
-                    continue
-                # Checked only for an entry that actually carries a marker.
-                # It is a containment guard on names that may come from
-                # discovery metadata, not a filter this loop needs per entry,
-                # and it is pure-Python per-character work worth keeping off
-                # the path taken by every directory in the store.
-                if not session_directory_name(entry.name):
-                    continue
-                if archived_marker_rows is None:
-                    archived_marker_rows = archived_ids(directory)
-                # A desktop draft marked temporary (the create writes the mark
-                # before the desktop marker) follows the scan's predicate.
-                marker_temporary = temporary.is_marked_path(entry.path)
-                if marker_temporary and not include_temporary:
-                    continue
-                rows.append(
-                    SessionRow(
-                        entry.name,
-                        marker_mtime,
-                        "",
-                        created_at=session_created_at(Path(entry.path)),
-                        # Stamped from THIS listing's read, the same one the
-                        # filter below uses. Without it an archived draft would
-                        # be revealed by ``include_archived`` while claiming to
-                        # be unarchived — the flag is what the renderer paints
-                        # the mark from, so the row would be indistinguishable
-                        # from an ordinary one.
-                        archived=entry.name in archived_marker_rows,
-                        temporary=marker_temporary,
-                    )
-                )
-                marker_rows_added = True
+    # Probe ONLY the non-hidden, transcript-less directory names captured by
+    # ``_scan_sessions_with_unlisted`` during its single ``os.scandir`` pass,
+    # avoiding a second O(store) ``os.scandir(sessions)`` walk.
+    sessions_root_str = os.fspath(sessions_root)
+    for name in unlisted_names:
+        if name in source or name in hidden:
+            continue
+        entry_path = os.path.join(sessions_root_str, name)
+        try:
+            # No ``is_dir()`` guard: a successful stat of a file INSIDE
+            # the entry already proves it is a directory, so asking
+            # first would spend a stat per entry to learn what this one
+            # tells us for free. The common answer here is ENOENT.
+            marker_mtime = os.stat(os.path.join(entry_path, DESKTOP_MARKER_NAME)).st_mtime
+            # A marker is a draft fallback, never a competing source of
+            # historical title/mtime for a transcript that fell beyond a
+            # previous page bound.
+            # Both forms: a compressed session has a transcript, it is
+            # just not at the plain name, and treating it as absent here
+            # let the desktop marker's draft fallback claim a real
+            # conversation's row.
+            if compression.has_transcript(Path(entry_path)):
+                continue
+        except OSError:
+            # Includes the common case: no ``desktop.json`` here, which
+            # the glob expressed as a non-match rather than an error.
+            continue
+        # Checked only for an entry that actually carries a marker.
+        # It is a containment guard on names that may come from
+        # discovery metadata, not a filter this loop needs per entry,
+        # and it is pure-Python per-character work worth keeping off
+        # the path taken by every directory in the store.
+        if not session_directory_name(name):
+            continue
+        if archived_marker_rows is None:
+            archived_marker_rows = archived_ids(directory)
+        # A desktop draft marked temporary (the create writes the mark
+        # before the desktop marker) follows the scan's predicate.
+        marker_temporary = temporary.is_marked_path(entry_path)
+        if marker_temporary and not include_temporary:
+            continue
+        rows.append(
+            SessionRow(
+                name,
+                marker_mtime,
+                "",
+                created_at=session_created_at(Path(entry_path)),
+                # Stamped from THIS listing's read, the same one the
+                # filter below uses. Without it an archived draft would
+                # be revealed by ``include_archived`` while claiming to
+                # be unarchived — the flag is what the renderer paints
+                # the mark from, so the row would be indistinguishable
+                # from an ordinary one.
+                archived=name in archived_marker_rows,
+                temporary=marker_temporary,
+            )
+        )
+        marker_rows_added = True
     # A TRANSCRIPT-LESS DRAFT IS THE ONE POPULATION THE SCAN CANNOT HAVE
     # FILTERED, and this is why the filter is repeated for it rather than
     # assumed: these directories have no activity, so ``_scan_sessions`` never
@@ -2247,6 +2402,9 @@ def _ranked_candidates(
         # is the only read of that store, and it happens after the decoration.
         logger.warning("session catalogue could not read attention state", exc_info=True)
         rows = [row._replace(degraded=row.degraded + (DECORATION_ATTENTION,)) for row in rows]
+    attention_by_id = {
+        row.id: attention[identities[row.id]] for row in rows if identities[row.id] in attention
+    }
     ranked = list(
         rank_entries(
             [entry_for(row, attention.get(identities[row.id])) for row in rows]
@@ -2257,7 +2415,7 @@ def _ranked_candidates(
             + subagent_entries
         )
     )
-    return ranked, source, hidden
+    return ranked, source, hidden, attention_by_id
 
 
 def load_catalog(
@@ -2324,7 +2482,7 @@ def load_catalog(
     # unchanged, so every caller that does not want a scope keeps getting exactly
     # the listing it got before.
 
-    ranked, source, _hidden = _ranked_candidates(
+    ranked, source, _hidden, _attention_by_id = _ranked_candidates(
         directory,
         include_subagents=include_subagents,
         include_archived=include_archived,
@@ -2508,8 +2666,9 @@ def catalogue_page(
     ``sort`` NAMES THE ORDER THE PAGE IS TAKEN IN. ``""`` is ``rank`` --
     byte-for-byte the listing every caller read before this parameter existed --
     and ``"activity"`` is :attr:`CatalogEntry.activity_key`, the desktop
-    sidebar's head order: rows that need the reader first (``active``), then
-    everything else newest-activity-first, so the conversations a reader has
+    sidebar's head order: work in progress first (``running``), then
+    everything else -- unread completions and attached terminals included --
+    newest-activity-first, so the conversations a reader has
     just used stay inside the page on a store whose cold population a wake band
     would otherwise fill. IT IS DELIBERATELY NOT A SECOND AUTHORITY over the
     rank: both keys live on the entry (one property each), this function picks
@@ -2533,7 +2692,7 @@ def catalogue_page(
     ``next_cursor`` is non-null exactly when ``truncated`` is true, which is the
     invariant the route's model documents and its tests pin.
     """
-    ranked, source, _hidden = _ranked_candidates(
+    ranked, source, _hidden, attention_all = _ranked_candidates(
         directory,
         include_archived=include_archived,
         include_temporary=include_temporary,
@@ -2561,9 +2720,7 @@ def catalogue_page(
         bindings = {entry.id: _memoized_binding(sessions_root, entry.id) for entry in ranked}
         # Pruned to THIS call's candidates, exactly as the birth memo is: a bound
         # on the map rather than a cache that grows with the store's history.
-        memo = _memo_for(_BINDING_MEMO, sessions_root)
-        for stale in memo.keys() - set(bindings):
-            memo.pop(stale, None)
+        _prune_memo(_BINDING_MEMO, sessions_root, set(bindings))
         if with_counts:
             # BEFORE the scope and cursor filters: the census describes the whole
             # listing, which is what a collapsed group's badge is drawn from.
@@ -2653,8 +2810,9 @@ def catalogue_page(
         # running row exists to fetch. Appended here instead, below the page and
         # in the page's own order, so the guarantee holds for whatever order
         # ``ranked`` is in force -- this rule reads the rows, never the sort key
-        # (see #2527, the complementary activity-sort change, which still cuts
-        # when the active set alone exceeds ``limit``).
+        # (see #2527, the complementary activity-sort change; since its v3 key
+        # leads with running rows only, these extras are what keep a running
+        # row on page 1 when the running set alone exceeds ``limit``).
         #
         # THE PINS ARE STILL THE HEAD ANSWER'S ALONE. A scoped answer cannot
         # speak for the pinned set -- the client gates its pin facts on the head
@@ -2671,9 +2829,14 @@ def catalogue_page(
         # in the head".
         wanted = set(pinned_off_page) if scope is None else set()
         entries += [entry for entry in ranked[limit:] if entry.id in wanted or entry.running]
+    hydrated = _hydrate(directory, source, entries)
+    page_attention = {
+        entry.id: attention_all[entry.id] for entry in hydrated if entry.id in attention_all
+    }
     return CatalogPage(
-        entries=_hydrate(directory, source, entries),
+        entries=hydrated,
         next_cursor=next_cursor,
         cursor_missing=cursor_missing,
         counts=counts,
+        attention_by_id=page_attention,
     )

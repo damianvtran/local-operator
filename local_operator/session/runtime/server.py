@@ -96,7 +96,8 @@ from local_operator.harness.approval import (
     signature_target,
 )
 from local_operator.mobile.projection import ProjectionFold
-from local_operator.mobile.types import SessionProjection
+from local_operator.mobile.types import PROJECTION_TRANSCRIPT_LIMIT, SessionProjection
+from local_operator.network import origin as mesh_origin
 from local_operator.operator import report_operator_authority
 from local_operator.operator import verify as operator_verify
 from local_operator.operator.trust import (
@@ -114,7 +115,13 @@ from local_operator.session.attachments import AttachmentStore
 # subscriber fold; it lives in a zero-import leaf so neither side re-spells it.
 from local_operator.session.delta_merge import mergeable_frame_key
 from local_operator.session.frontend_state import FRONTEND_CAPABILITY
+from local_operator.session.inline_ui_text import INLINE_UI_V1
 from local_operator.session.runtime import stall_watchdog
+from local_operator.session.runtime.inline_ui_egress import (
+    inline_ui_retractions,
+    without_inline_ui,
+    without_live_inline_ui,
+)
 from local_operator.session.runtime.publication import PublicationGate
 from local_operator.session.runtime.registry import RecordPublisher
 from local_operator.session.runtime.types import (
@@ -122,6 +129,7 @@ from local_operator.session.runtime.types import (
     ASK_ATTACHMENTS_UNSUPPORTED,
     ATTACH_ACTIVITY_CAPABILITY,
     ATTACH_MAX_CLIENTS,
+    BUSY_DELIVERY_CAPABILITY,
     DESKTOP_WATCH_CAPABILITY,
     DESKTOP_WATCH_LEASE_S,
     DOCUMENT_ATTACHMENTS_CAPABILITY,
@@ -139,6 +147,7 @@ from local_operator.session.runtime.types import (
     PEER_MESSAGE_ID_CAPABILITY,
     QUEUED_MOVE_CAPABILITY,
     RUNTIME_RECORD_KIND,
+    TEAM_BRIDGE_ROUTED_INBOX_CAPABILITY,
     VIEWED_MOVE_REFUSAL,
     ClientKind,
     ClientLocality,
@@ -432,9 +441,14 @@ def document_blocks(
     supports_images = bool(getattr(model, "supports_images", True))
     form = document_form(
         provider,
-        admission_wire(provider, supports_responses_api=supports_responses),
+        admission_wire(
+            provider,
+            supports_responses_api=supports_responses,
+            model_id=getattr(model, "model_id", None),
+        ),
         supports_images=supports_images,
         context_window=getattr(model, "context_window", None),
+        model_id=getattr(model, "model_id", None),
     )
     store = AttachmentStore()
     out: list[DocumentContent] = []
@@ -729,6 +743,15 @@ def _strip_input_from_relay_frame(frame: dict[str, Any]) -> dict[str, Any]:
     return frame
 
 
+def _without_sync_inline_ui(payload: dict[str, Any]) -> dict[str, Any]:
+    snapshot = payload.get("snapshot")
+    if isinstance(snapshot, dict):
+        clean = without_live_inline_ui(snapshot)
+        if clean is not snapshot:
+            return {**payload, "snapshot": clean}
+    return payload
+
+
 def _map_tool_results(
     value: Any, transform: Callable[[dict[str, Any]], dict[str, Any]]
 ) -> tuple[Any, int]:
@@ -864,6 +887,28 @@ def fit_frame_for_wire(frame: dict[str, Any], cap_bytes: int) -> dict[str, Any]:
     if original <= cap_bytes:
         return frame
     op = frame.get("op", "frame")
+    data = frame.get("data")
+    if isinstance(data, dict):
+        if op == "event" and isinstance(sidecar := data.get("inline_ui"), dict):
+            # Exact text and widget offsets are all-or-nothing. Try the base
+            # frame before externalizing attachments or degrading an event.
+            # Prefer tiny explicit retractions if there is even that much room.
+            base = {**frame, "data": without_inline_ui(data)}
+            retracted = {
+                **base,
+                "data": {**base["data"], "inline_ui": inline_ui_retractions(sidecar)},
+            }
+            if _frame_line_bytes(retracted) <= cap_bytes:
+                return retracted
+            frame = base
+            if _frame_line_bytes(frame) <= cap_bytes:
+                return frame
+        elif op == "frontend_update" and isinstance(changes := data.get("changes"), dict):
+            clean = without_live_inline_ui(changes)
+            if clean is not changes:
+                frame = {**frame, "data": {**data, "changes": clean}}
+                if _frame_line_bytes(frame) <= cap_bytes:
+                    return frame
     referenced, moved = _reference_image_payloads(
         frame, AttachmentStore(), key=ATTACHMENT_KEY, floor=_ATTACHMENT_FLOOR_BYTES
     )
@@ -1168,6 +1213,10 @@ _PAYLOAD_OPS = {
     "register_secret_redaction",
     "history_page",
     "frontend_sync",
+    # The subagent composer's on-demand snapshot (docs/SUBAGENT_COMPOSER.md
+    # §3.5): its answer IS data (model, effort rungs, liveness), like
+    # ``job_trajectory``. Additive: an older runtime answers ``unknown op``.
+    "child_status",
     "record_shell",
 }
 
@@ -1294,10 +1343,37 @@ def _idle_refusal_reason(handle: Any) -> str:
 #: ever sends it on a shared connection. The cut is pinned by test so widening
 #: it is a visible choice.
 #:
+#: Advertised on both ``SessionRecord.capabilities`` and the welcome frame's
+#: ``capabilities`` map so attached clients know this runtime routes queued-ask
+#: mutations onto :attr:`_ClientConn.ask_chain` and live gate answers off
+#: :attr:`_ClientConn.op_chain`, making live-client reuse HOL-safe.
+ASK_LANE_CAPABILITY = "ask-lane-v1"
+
+#: Live gate answers (``approval_answer``, ``ask_answer``) resolve an in-memory
+#: pending waiter in O(1), and ``operator_challenge`` mints a single-use
+#: connection-local nonce before operator-signed ``approval_answer`` /
+#: ``bridge_decide`` / authority-increasing requests. None of them touch the
+#: session turn loop, and none may stall behind a parked prompt or slow slash
+#: command on ``conn.op_chain`` (``_MAX_CHALLENGES_PER_CONN``,
+#: ``_MAX_LIVE_CHALLENGES``, single-use ``pop``, and ``site_card_verified``
+#: checks inside the ``operator_challenge`` handler remain unchanged).
+#:
 #: Everything else keeps its place in the chain, because ordering is what stops
 #: two mutations interleaving. An exempt op never becomes the chain head — see
 #: :meth:`RuntimeServer._dispatch_frame`.
-_UNCHAINED_OPS = frozenset({"ping", "abort"})
+_UNCHAINED_OPS = frozenset({"ping", "abort", "approval_answer", "ask_answer", "operator_challenge"})
+
+#: Queued-ask control mutations routed onto :attr:`_ClientConn.ask_chain`.
+#:
+#: Why a dedicated chain rather than unchained: preserves strict FIFO ordering
+#: *among* queued-ask mutations from the same client (e.g. ``ask_respond``
+#: followed immediately by ``ask_revise`` on the same ask id) while completely
+#: decoupling them from ``conn.op_chain`` (turns, prompts, steals, slash
+#: commands) and ``conn.switch_chain``. ``stop`` and ``cancel`` stay on
+#: ``conn.op_chain`` (pinned by test).
+_ASK_QUEUE_OPS = frozenset(
+    {"ask_respond", "ask_revise", "ask_decline", "ask_dismiss", "bridge_decide"}
+)
 
 #: The error frame's message bound. A refusal's prose is unbounded in principle
 #: (provider text, nested causes), and every reader prints it on one receipt.
@@ -2037,6 +2113,31 @@ def _takes_input_mode(handle: Any) -> bool:
     return True
 
 
+def _takes_delivery(handle: Any) -> bool:
+    """Whether ``handle``'s ``prompt`` AND ``steer`` take the ``delivery`` keyword.
+
+    Same literal-parameter rule as :func:`_takes_input_mode` and for the same
+    reason: the dispatch passes the keyword only when the literal parameter
+    name is present, so a ``**kwargs``-only method would silently DROP the
+    mode and must not be advertised. BOTH OPS ARE PROBED because the prompt
+    arm is the busy-session fallback that steers under the same command id:
+    a handle that took ``delivery`` on ``steer`` alone would advertise a
+    ``prompt`` that hands the mode to a fallback which ignores it. An
+    unreadable or missing method answers no, the conservative side.
+    """
+    for name in ("prompt", "steer"):
+        method = getattr(handle, name, None)
+        if method is None:
+            return False
+        try:
+            parameters = inspect.signature(method).parameters
+        except (TypeError, ValueError):
+            return False
+        if "delivery" not in parameters:
+            return False
+    return True
+
+
 def _takes_ask_attachments(handle: Any) -> bool:
     """Whether ``handle``'s ``ask_respond`` takes the ``attachments`` keyword.
 
@@ -2132,6 +2233,42 @@ def receives_bridge_meta(target: Any) -> bool:
     return "bridge_meta" in parameters
 
 
+#: The receipt half of the operator→subagent family (docs/SUBAGENT_COMPOSER.md
+#: §3.3); ``child_status`` is its payload op and rides ``_PAYLOAD_OPS``.
+_CHILD_RECEIPT_OPS: frozenset[str] = frozenset(
+    {"child_input", "child_set_model", "child_recall", "child_pause"}
+)
+
+
+def _child_ack(outcome: Any) -> Any:
+    """Fold a child op's dict answer into an :class:`AckDetail`.
+
+    The handle answers ``{detail, job_id, outcome, ...}``; the ack frame needs
+    ``detail`` as its sentence and the rest as additive frame fields (the
+    contract's ``job_id``/``outcome``/``resumed_from``). A bare string passes
+    through unchanged.
+    """
+    if not isinstance(outcome, dict):
+        return outcome
+    rest = {key: value for key, value in outcome.items() if key != "detail"}
+    return AckDetail(detail=str(outcome.get("detail", "") or ""), attention={}, fields=rest)
+
+
+def _operator_actor_for(authority: "_ConnectionAuthority") -> str:
+    """The ``by=`` token a composer-issued stop/pause stamps on the record.
+
+    ``operator-<surface>`` so the record and the stop receipt name WHICH
+    surface pressed Stop (``tools/builtin._ACTOR_LABELS`` renders the family
+    as "you"); a connection with no origin reads plain ``operator``.
+    """
+    return _operator_actor_for_surface(getattr(authority, "input_surface", "") or "")
+
+
+def _operator_actor_for_surface(surface: str) -> str:
+    """:func:`_operator_actor_for` from the resolved input surface alone."""
+    return f"operator-{surface}" if surface and surface != "unknown" else "operator"
+
+
 def _ack_frame_parts(outcome: Any) -> tuple[str, dict[str, Any]]:
     """The ``(detail, extra)`` an op's answer contributes to its ack frame.
 
@@ -2195,11 +2332,54 @@ class _ConnectionAuthority:
     #: how an unproven one is told apart (``asks/surfaces.stamp_answer_surface``).
     surface: str = ""
     kind: str = ""
+    #: G6 (mesh-origin-stamp): whether the owner's relay PROVED, on this
+    #: connection, that it holds ``K_relay`` over the peer block it declared
+    #: (``RuntimeServer._relay_attest_reply``). False for every connection that
+    #: sent no valid ``relay_attest`` as its first post-welcome frame.
+    mesh_verified: bool = False
+    #: The PROVED block's ``peer_verified``: whether the relay's link to the peer
+    #: device proved that device's identity in its handshake. Meaningful only with
+    #: ``mesh_verified``; ``verified`` on a stamp is the AND of the two.
+    peer_verified: bool = False
+    #: This runtime's own mesh ``device_id`` (``identity.load().device_id``): who
+    #: MINTED a stamp, so a stamp imported from another device never counts here
+    #: (``origin.mesh_origin_counts``). Empty when this install has no identity.
+    stamped_by: str = ""
     #: ADR 0009 origin of human input on this connection
     #: (:func:`_input_surface_for`), decided once at auth time from the
     #: connection's facts. ``""`` is no connection at all (a direct
     #: ``_dispatch``), which leaves the handle's in-process default.
     input_surface: str = ""
+    #: Presentation negotiation only; never grants permission to run an op.
+    inline_ui: bool = False
+
+    def mesh_origin(self) -> dict[str, Any] | None:
+        """The G5 stamp for a row or answer this connection writes, or ``None``.
+
+        ``None`` for a LOCAL connection: rule 2 writes no stamp there. Every
+        non-local connection gets one — ``verified`` only when the relay proved
+        itself AND its link proved the peer (§2 rule 3); otherwise the claimed
+        identity is kept for audit with ``verified: false``. Built from these
+        connection facts alone, never from a frame (rule 1).
+        """
+        if self.locality == "local":
+            return None
+        return mesh_origin.build_stamp(
+            self.peer,
+            self.capabilities,
+            verified=self.mesh_verified and self.peer_verified,
+            stamped_by=self.stamped_by,
+        )
+
+
+def _strip_frame_origin(frame: Mapping[str, Any]) -> dict[str, Any]:
+    """``frame`` without any frame-supplied mesh origin stamp (G5 rule 1).
+
+    A stamp is minted by THIS runtime from the connection; a copy in a frame is
+    at best noise and at worst a forgery, so it is dropped before any op reads
+    the frame — for every connection, local ones included.
+    """
+    return {key: value for key, value in frame.items() if key not in mesh_origin.FRAME_ORIGIN_KEYS}
 
 
 #: The auth-frame key the mobile daemon declares on every dial that carries the
@@ -2355,6 +2535,11 @@ def _stamp_peer_sender(raw: Any, authority: "_ConnectionAuthority") -> dict[str,
     sender = dict(raw) if isinstance(raw, Mapping) else {}
     sender.pop(MESH_SENDER_DEVICE_ID_KEY, None)
     sender.pop(MESH_SENDER_DEVICE_NAME_KEY, None)
+    # A sender dict rides peer rows (and their spool lines), which are PEER-
+    # controlled: a stamp smuggled here would sit beside the provenance the owner
+    # trusts. Both spellings go, for every locality (mesh-origin-stamp M-2).
+    for key in mesh_origin.FRAME_ORIGIN_KEYS:
+        sender.pop(key, None)
     if authority.locality == "local":
         return sender
     sender.pop("pid", None)
@@ -2552,6 +2737,20 @@ class _ClientConn:
     #: holds no capability for this runtime — which is the fail-closed state.
     operator_nonce: str = ""
     operator_salt: str = ""
+    #: G6 relay proof material (mesh-origin-stamp §3.1). The owner's relay offers
+    #: ``relay_nonce`` in its auth frame; this runtime mints ``relay_salt`` per
+    #: connection and returns it in the welcome, and the relay then proves itself
+    #: with ``relay_attest`` as its FIRST post-welcome frame. Neither is secret;
+    #: both die with the connection, so a proof is worthless on another one.
+    relay_nonce: str = ""
+    relay_salt: str = ""
+    #: True until the first post-welcome frame has been read: the ONE position a
+    #: ``relay_attest`` is accepted in (M-9). Cleared by that frame, whatever it is.
+    awaiting_first_frame: bool = True
+    #: Set by a valid ``relay_attest``: the relay proved the peer block on this
+    #: connection (``mesh_verified``), and that block's ``peer_verified``.
+    mesh_verified: bool = False
+    peer_verified: bool = False
     #: The operator-signed device certificate this connection declared in its
     #: auth frame, or "" when it declared none. NOT yet verified at the point it
     #: is stored — ``_device_cert_point`` is what resolves it under the anchor,
@@ -2595,6 +2794,12 @@ class _ClientConn:
     #: message (nulls included) and a pre-carriage viewer's ``Message`` forbids
     #: extras, so an unstripped frame is a failed attach, not a degrade.
     input_metadata: bool = False
+    #: This socket opted into live inline widgets; absence keeps the legacy shape.
+    inline_ui: bool = False
+    # Optional daemon sidecars are latest-by-row, not append-only events. Keep
+    # tombstones here too: filling the base FIFO cannot strand a stale card.
+    pending_inline_ui: dict[str, Any] = field(default_factory=dict)
+    pending_inline_ui_reset: bool = False
     #: This viewer negotiated ``supplements-v1`` (``contract.negotiated``): the owner
     #: advertised it AND the viewer declared ``supplements`` on its auth frame. Only
     #: then may the runtime send it ``supplement_progress`` events or project
@@ -2681,6 +2886,16 @@ class _ClientConn:
     #: hold them, while still running in order among themselves — see
     #: :data:`_SWITCH_OPS`.
     switch_chain: asyncio.Task[None] | None = None
+    #: The last queued-ask mutation admitted on this connection. Queued-ask ops
+    #: wait on THIS rather than on ``op_chain`` so a parked prompt/turn/command
+    #: cannot head-of-line block ask answers, while preserving FIFO ordering
+    #: among ask mutations — see :data:`_ASK_QUEUE_OPS`.
+    ask_chain: asyncio.Task[None] | None = None
+    #: The last ``steer`` admitted on this connection. Steers wait only on this
+    #: chain and any in-flight ``switch_chain`` (never on a parked prompt or
+    #: slow command on ``op_chain``), preserving FIFO among steers and switch
+    #: ordering while eliminating head-of-line stalls on busy sessions.
+    steer_chain: asyncio.Task[None] | None = None
     #: Set once the most recently admitted ``defer_ok`` switch on this
     #: connection has written its ``queued`` ack. A later deferred switch
     #: acks only after it, so acks stay in send order even though each ack
@@ -2883,7 +3098,7 @@ def _accepts_keyword(fn: Any, name: str) -> bool:
         return False
 
 
-def _serve_peer_bounded_history(payload: dict[str, Any], sync: Any, locality: str) -> None:
+def _serve_peer_bounded_history(payload: dict[str, Any], sync: Any, locality: str) -> Any:
     """Swap in the bounded page for a NON-LOCAL viewer whose exact page escalated.
 
     ``full_required`` means "replay the transcript locally": exact for a viewer
@@ -2895,12 +3110,25 @@ def _serve_peer_bounded_history(payload: dict[str, Any], sync: Any, locality: st
     so a local viewer's frame is byte-for-byte what it was. The caller's strip
     helpers run after this, so capability gating applies to the swapped page too.
     """
-    if locality == "local":
-        return
     bounded = getattr(sync, "_peer_display_history", None)
-    if bounded is None:
+    if locality != "local" and bounded is not None:
+        payload["display_history"] = bounded.model_dump(mode="json")
+        return bounded
+    return sync.display_history
+
+
+def _fit_sync_history_inline_ui(frame: dict[str, Any], window: Any) -> None:
+    sidecar = getattr(window, "_sync_inline_ui", None)
+    if not sidecar:
         return
-    payload["display_history"] = bounded.model_dump(mode="json")
+    page = frame["data"].get("display_history")
+    if not isinstance(page, dict) or page.get("status") != "ok":
+        return
+    # Optional widgets must not cause loss of a page that fits without them.
+    # Measure the actual push or RPC envelope, after all capability strips.
+    page["inline_ui"] = sidecar
+    if _frame_line_bytes(frame) > _MAX_LINE_BYTES:
+        del page["inline_ui"]
 
 
 def _is_site_decide_target(request_id: str) -> bool:
@@ -3050,6 +3278,7 @@ class RuntimeServer:
                 logger.debug("could not install the interactivity probe", exc_info=True)
         seed = handle.session_projection_seed
         seed.kind = kind
+        self._goal_recovery_enabled = kind != "exec"
         # The projection fold is an OPTIONAL, injected collaborator. A caller
         # that already owns a fold may hand it in and the runtime uses it
         # as-is — only tests do today; every production constructor call
@@ -3164,6 +3393,14 @@ class RuntimeServer:
                 # and the viewer must see the string before it sends the op,
                 # because an unknown op costs it the whole stream.
                 + [ATTACH_ACTIVITY_CAPABILITY]
+                # Unconditional: the routed-inbox lookup is this runtime's own
+                # code (see the constant), and the connector reads the string
+                # to decide whether it may route a Team Bridge message here.
+                + [TEAM_BRIDGE_ROUTED_INBOX_CAPABILITY]
+                # Unconditional: the dedicated ask control lane is a property
+                # of this server's frame dispatcher, not of the handle.
+                + [ASK_LANE_CAPABILITY]
+                + [INLINE_UI_V1]
                 + ([FRONTEND_CAPABILITY] if hasattr(handle, "subscribe_frontend") else [])
                 + (["completion-ack-v1"] if hasattr(handle, "acknowledge_attention") else [])
                 + (["display-history-window-v1"] if hasattr(handle, "history_page") else [])
@@ -3236,6 +3473,13 @@ class RuntimeServer:
                 # asks both methods — see ``_takes_input_mode``, which mirrors
                 # the dispatch's own check exactly.
                 + ([INPUT_MODE_CAPABILITY] if _takes_input_mode(handle) else [])
+                # BUSY-SEND DELIVERY MODES, gated on the handle that would HONOUR
+                # the mode rather than advertised unconditionally: the reader of
+                # this string (the mobile stream, the desktop admit path) must
+                # never send `queue`/`both` to an owner whose prompt/steer would
+                # silently drop them — that is a silent downgrade to an urgent
+                # steer. See ``_takes_delivery``.
+                + ([BUSY_DELIVERY_CAPABILITY] if _takes_delivery(handle) else [])
                 # DOCUMENTS, on the same gated-on-the-handle rule: the string
                 # is the sender's licence to send ``Prompt.files``, and an
                 # owner whose dispatch would drop the key must not advertise
@@ -4423,53 +4667,67 @@ class RuntimeServer:
             # serving plane would be up, the record published, and the beat
             # stale. Measured: that is a `wedged` reading at t=46 s with no
             # client attached, i.e. the defect this change exists to remove.
-            self._unsubscribe = await self._handle_call_on_session_loop(
-                self._handle.subscribe, self._schedule_push
-            )
-            # ONE RE-ARM PROBE PER BOOT, immediately after the fold subscription
-            # is live and inside the same guarded prologue. The judged goal's
-            # active-ness is durable state and its judge is edge-triggered, so a
-            # restart has to ask the restored record ONCE whether a continuation
-            # was actually in flight (a `waiting`/`stalled` goal is deliberately
-            # left alone — see RULINGS R3). Hopped rather than called directly
-            # for the reason the two registrations above are: the record is read
-            # and the probe scheduled on the loop that owns the session.
-            #
-            # Probed, not required — a handle without the capability (a third-
-            # party or reduced host) simply has no goal judge to re-arm.
-            rearm_goal_judge = getattr(self._handle, "rearm_goal_judge", None)
-            if callable(rearm_goal_judge):
+            # Coalesce the four boot registrations into ONE cross-thread hop on
+            # the session loop (preserving exact order and per-step isolation)
+            # instead of paying four sequential round-trips before publication.
+            # Assign ``self._unsubscribe`` immediately once ``subscribe`` lands
+            # (and clean it up on ``BaseException``) so cancellation during
+            # steps 2-4 cannot leak the subscription.
+
+            async def _register_on_session_loop() -> None:
+                unsubscribe = await _maybe_await(self._handle.subscribe(self._schedule_push))
+                self._unsubscribe = unsubscribe
                 try:
-                    await self._handle_call_on_session_loop(rearm_goal_judge)
-                except Exception:  # noqa: BLE001 — additive, never a boot gate
-                    logger.debug("goal judge re-arm probe failed", exc_info=True)
-            # AIDA'S SERVING-START TRIGGER DRAIN, probed like the judge above
-            # and hopped for the same reason. A pending wake-trigger check-in
-            # is consumed into her schedule list here, so the row the record
-            # exists for fires inside THIS engagement rather than waiting for
-            # her next persist, config change or turn (see
-            # ``ServingSessionHandle.aida_reconcile_on_serve``).
-            aida_drain = getattr(self._handle, "aida_reconcile_on_serve", None)
-            if callable(aida_drain):
-                try:
-                    await self._handle_call_on_session_loop(aida_drain)
-                except Exception:  # noqa: BLE001 — additive, never a boot gate
-                    logger.debug("aida serving-start reconcile failed", exc_info=True)
-            # v4: hosts that can serialize their event stream feed the relay.
-            # Probed, not required — a handle without the capability leaves
-            # attach clients on v3 projection-only behaviour, never broken.
-            subscribe_events = getattr(self._handle, "subscribe_events", None)
-            if callable(subscribe_events):
-                try:
-                    subscribe = cast(
-                        Callable[[Callable[[dict[str, Any]], None]], Callable[[], None]],
-                        subscribe_events,
-                    )
-                    self._unsubscribe_events = await self._handle_call_on_session_loop(
-                        subscribe, self._relay_event
-                    )
-                except Exception:  # noqa: BLE001 — relay is additive, never a gate
-                    logger.debug("event relay subscribe failed", exc_info=True)
+                    # ONE RE-ARM PROBE PER BOOT, immediately after the fold
+                    # subscription is live and inside the same guarded prologue.
+                    # Probed, not required — a handle without the capability
+                    # simply has no goal judge to re-arm.
+                    rearm_goal_judge = getattr(self._handle, "rearm_goal_judge", None)
+                    if self._goal_recovery_enabled and callable(rearm_goal_judge):
+                        try:
+                            await _maybe_await(rearm_goal_judge())
+                        except Exception:  # noqa: BLE001 — additive, never a boot gate
+                            logger.debug("goal judge re-arm probe failed", exc_info=True)
+                    # AIDA'S SERVING-START TRIGGER DRAIN, probed like the judge
+                    # above (see ``ServingSessionHandle.aida_reconcile_on_serve``).
+                    aida_drain = getattr(self._handle, "aida_reconcile_on_serve", None)
+                    if callable(aida_drain):
+                        try:
+                            await _maybe_await(aida_drain())
+                        except Exception:  # noqa: BLE001 — additive, never a boot gate
+                            logger.debug("aida serving-start reconcile failed", exc_info=True)
+                    # v4: hosts that can serialize their event stream feed the
+                    # relay. Probed, not required — a handle without the
+                    # capability leaves attach clients on v3 projection-only
+                    # behaviour, never broken.
+                    subscribe_events = getattr(self._handle, "subscribe_events", None)
+                    if callable(subscribe_events):
+                        try:
+                            subscribe = cast(
+                                Callable[[Callable[[dict[str, Any]], None]], Callable[[], None]],
+                                subscribe_events,
+                            )
+                            self._unsubscribe_events = await _maybe_await(
+                                subscribe(
+                                    self._relay_event,
+                                    **(
+                                        {"inline_ui_sidecars": True}
+                                        if _accepts_kw(subscribe, "inline_ui_sidecars")
+                                        else {}
+                                    ),
+                                )
+                            )
+                        except Exception:  # noqa: BLE001 — relay is additive, never a gate
+                            logger.debug("event relay subscribe failed", exc_info=True)
+                except BaseException:
+                    self._unsubscribe = None
+                    try:
+                        unsubscribe()
+                    except Exception:  # noqa: BLE001 — best-effort cleanup on unwind
+                        logger.debug("subscribe cleanup on boot cancel failed", exc_info=True)
+                    raise
+
+            await self._handle_call_on_session_loop(_register_on_session_loop)
             heartbeat = asyncio.ensure_future(self._heartbeat_loop())
             self._heartbeat_task = heartbeat
             if hasattr(self._handle, "refresh_attention"):
@@ -4819,6 +5077,12 @@ class RuntimeServer:
                     logger.debug("could not record the serving tick's death", exc_info=True)
                 continue
             try:
+                tick_goal_recovery = getattr(self._handle, "tick_goal_recovery", None)
+                if self._goal_recovery_enabled and callable(tick_goal_recovery):
+                    tick_goal_recovery()
+                tick_aida_triggers = getattr(self._handle, "tick_aida_triggers", None)
+                if callable(tick_aida_triggers):
+                    tick_aida_triggers()
                 # The FLOOR for the record's ``busy`` bit, not its fix: the
                 # handle republishes at every turn boundary (the session's
                 # ``on_turn_settled`` hook), and this only bounds how stale a
@@ -5087,11 +5351,14 @@ class RuntimeServer:
             # ``_handle_call_on_session_loop``, so the TUI kind keeps the hop it
             # already had rather than gaining a second.
             async def bind(on_update: Callable[[Any], None]) -> Any:
-                outcome = (
-                    subscribe_frontend(on_update, display_window=True)
-                    if window_requested
-                    else subscribe_frontend(on_update)
-                )
+                options = {}
+                if window_requested:
+                    options["display_window"] = True
+                    if conn.inline_ui and _accepts_keyword(
+                        subscribe_frontend, "inline_ui_sidecars"
+                    ):
+                        options["inline_ui_sidecars"] = True
+                outcome = subscribe_frontend(on_update, **options)
                 if inspect.isawaitable(outcome):
                     outcome = await outcome
                 return outcome
@@ -5194,8 +5461,10 @@ class RuntimeServer:
             # Trajectories are stripped here and re-fetched per job through
             # ``job_trajectory``; see ``sync_wire_payload`` for why the frame
             # cannot carry them.
-            sync_payload = sync_wire_payload(sync)
-            _serve_peer_bounded_history(sync_payload, sync, conn.locality)
+            sync_payload = sync_wire_payload(sync, inline_ui_capable=conn.inline_ui)
+            if not conn.inline_ui:
+                sync_payload = _without_sync_inline_ui(sync_payload)
+            served_window = _serve_peer_bounded_history(sync_payload, sync, conn.locality)
             # The sync frame carries the FIRST display page, so it is one of
             # the THREE places the audit fields reach the wire (the others are
             # the ``history_page`` and ``frontend_sync`` RPCs). All three strip
@@ -5279,6 +5548,8 @@ class RuntimeServer:
                     "replaced by an error frame at the write",
                     oversize,
                 )
+            if oversize is None and conn.inline_ui:
+                _fit_sync_history_inline_ui(sync_frame, served_window)
             await self._send_to(conn, sync_frame)
             conn.frontend_ready = True
             for pending in conn.frontend_pending:
@@ -5589,6 +5860,17 @@ class RuntimeServer:
         # bind it to: a connection that will never be offered a proof does not
         # need one minted.
         server_salt = operator_nonce() if client_nonce else ""
+        # G6: only a RELAYED attach connection can be offered the relay proof —
+        # the owner's relay is the only dialer that writes ``relay_nonce`` (and
+        # always with ``locality: remote``). Same shape check as the operator
+        # nonce; an ill-shaped one degrades to "no proof offered", i.e. unverified.
+        raw_relay_nonce = frame.get("relay_nonce")
+        relay_nonce = (
+            raw_relay_nonce
+            if kind == "attach" and locality == "remote" and is_wire_hex(raw_relay_nonce)
+            else ""
+        )
+        relay_salt = mesh_origin.relay_nonce() if relay_nonce else ""
         # THE PAIRED-DEVICE DECLARATION (stage D). A relay says here that a phone
         # has been paired with THIS machine, and the runtime verifies the
         # certificate under the pinned anchor before it means anything — an
@@ -5653,9 +5935,17 @@ class RuntimeServer:
             slash_consumers=slash_consumers,
             wants_events=wants_events,
             wants_frontend=wants_frontend,
+            # Do not inherit a request or relay's truthy substitute for the viewer's opt-in.
+            inline_ui=(
+                kind in {"attach", "daemon"}
+                and frame.get("inline_ui") is True
+                and INLINE_UI_V1 in self._record.capabilities
+            ),
             cwd_adoption=cwd_adoption,
             operator_nonce=client_nonce,
             operator_salt=server_salt,
+            relay_nonce=relay_nonce,
+            relay_salt=relay_salt,
             device_certificate=device_certificate,
         )
         self._clients[id(writer)] = conn
@@ -5710,6 +6000,10 @@ class RuntimeServer:
             # are untouched. What moved is only the moment this gate opens, because
             # that is the part that has to be ordered after the sync frame: a
             # joiner receiving events first would fail its own gap check.
+            conn.events_ready = True
+        elif conn.kind == "daemon" and conn.inline_ui:
+            # Sidecars are supplemental to the welcome projection, never a
+            # replacement for it or an opt-in to the raw attach event stream.
             conn.events_ready = True
         # A FLOOR on the bytes discarded by the CURRENT oversized line, not the
         # exact figure — see where it is incremented. Doubles as the "already
@@ -5837,6 +6131,10 @@ class RuntimeServer:
                 except ValueError:
                     continue
                 conn.last_seen = time.monotonic()
+                attest_reply = self._relay_attest_reply(conn, frame)
+                if attest_reply is not None:
+                    await self._send_to(conn, attest_reply)
+                    continue
                 self._dispatch_frame(conn, frame)
         except (ConnectionResetError, BrokenPipeError):
             self._drop_client(conn, reason="reader reset")
@@ -5905,18 +6203,41 @@ class RuntimeServer:
         # ``_on_request``. This check must therefore never become a second,
         # crashing gate in front of it: a non-dict frame is chained like any
         # other and left to the dispatch to reject.
-        chained = not (isinstance(frame, dict) and frame.get("op") in _UNCHAINED_OPS)
+        op = frame.get("op") if isinstance(frame, dict) else None
+        chained = op not in _UNCHAINED_OPS
         # A switch waits only on the switch before it, never on the main chain:
         # see :data:`_SWITCH_OPS` for the measured stall and what ordering is kept.
         switch = chained and _is_switch_frame(frame)
+        # Queued-ask mutations wait only on the ask mutation before them, never
+        # on ``op_chain`` or ``switch_chain``: see :data:`_ASK_QUEUE_OPS`.
+        ask_queue = chained and not switch and op in _ASK_QUEUE_OPS
+        # Steers inject into the running turn and must never head-of-line block
+        # behind a parked prompt, slow non-switch slash command, or watch op on
+        # ``op_chain``. They still wait on earlier steers (FIFO) and any active
+        # model/effort switch on ``switch_chain``.
+        steer = chained and not switch and not ask_queue and op == "steer"
+        previous: asyncio.Task[None] | None = None
+        wait_set: set[asyncio.Task[None]] = set()
         if switch:
             previous = conn.switch_chain
-        else:
-            previous = conn.op_chain if chained else None
+            if previous is not None:
+                wait_set.add(previous)
+        elif ask_queue:
+            previous = conn.ask_chain
+            if previous is not None:
+                wait_set.add(previous)
+        elif steer:
+            for dep in (conn.steer_chain, conn.switch_chain):
+                if dep is not None and not dep.done():
+                    wait_set.add(dep)
+        elif chained:
+            previous = conn.op_chain
+            if previous is not None:
+                wait_set.add(previous)
 
         async def run() -> None:
-            if previous is not None:
-                await asyncio.wait({previous})
+            if wait_set:
+                await asyncio.wait(wait_set)
             # ADMITTED BEFORE IT RUNS, and released when it settles however it
             # settles: this span is what ``_shutdown_impl`` waits on so the
             # reply to an admitted request is written before the socket it
@@ -5931,11 +6252,15 @@ class RuntimeServer:
             task = asyncio.create_task(self._run_deferrable_switch(conn, frame, previous))
         else:
             task = asyncio.create_task(run())
-        if switch:
-            conn.switch_chain = task
+        if switch or steer:
+            if switch:
+                conn.switch_chain = task
+            else:
+                conn.steer_chain = task
             # The head becomes the JOIN of everything admitted so far, so an op
-            # admitted after this switch still waits for it AND for whatever
-            # the switch overtook — the chain stays transitive.
+            # admitted after this switch/steer (e.g. ``stop``, ``cancel``, or a
+            # later ``prompt``) still waits for it AND for whatever it overtook
+            # — the chain stays transitive.
             head = conn.op_chain
             if head is None or head.done():
                 conn.op_chain = task
@@ -5949,6 +6274,11 @@ class RuntimeServer:
                 conn.op_chain = join_task
                 conn.op_tasks.add(join_task)
                 join_task.add_done_callback(conn.op_tasks.discard)
+        elif ask_queue:
+            # Completely decoupled from ``op_chain``: later turns/prompts/commands
+            # do not stall behind ask mutations, and ``stop``/``cancel`` keep
+            # their exact chaining on ``op_chain``.
+            conn.ask_chain = task
         elif chained:
             conn.op_chain = task
         conn.op_tasks.add(task)
@@ -7974,6 +8304,7 @@ class RuntimeServer:
                     entry_times_capable=conn.entry_times,
                     peer_cycle_capable=conn.peer_cycle_records,
                     input_capable=conn.input_metadata,
+                    inline_ui_capable=conn.inline_ui,
                     capabilities=conn.capabilities,
                     # Whether THIS connection PROVED it may loosen the gate,
                     # or ``None`` for "it has not said" (design round 2 D10, UX
@@ -7982,6 +8313,14 @@ class RuntimeServer:
                     # this connection would be refused, and must not deny one it
                     # could carry.
                     may_loosen=self._connection_may_loosen(frame, conn),
+                    actor=_operator_actor_for_surface(
+                        _input_surface_for(
+                            declared_origin=conn.origin,
+                            kind=conn.kind,
+                            locality=conn.locality,
+                            surface=conn.surface,
+                        )
+                    ),
                 )
                 if _is_switch_frame(frame):
                     self._switch_revision += 1
@@ -8116,6 +8455,23 @@ class RuntimeServer:
 
             frame = {"op": "error", "req": req, "message": bounded_error_message(str(exc))}
             from local_operator.model.configure import ModelSelectionRefused
+            from local_operator.session.errors import ChildInputRefused
+
+            if isinstance(exc, ChildInputRefused):
+                # The child-op family (docs/SUBAGENT_COMPOSER.md §3.3): ``code``
+                # is the contract's additive token field and ``resumable`` the
+                # one fact the composer needs to offer "send to resume".
+                # ``error_code`` rides too so an attach client's generic decoder
+                # (``admission_error``) rebuilds the typed exception.
+                frame["error_code"] = exc.error_code
+                frame["code"] = exc.code
+                frame["resumable"] = exc.resumable
+                if exc.job_id:
+                    frame["job_id"] = exc.job_id
+            elif isinstance(exc, AttachmentMissing):
+                # The same family's ``attachment_missing`` arm, on the class the
+                # parent's prompt/steer already raise.
+                frame["code"] = exc.code
 
             if isinstance(exc, ModelSelectionRefused):
                 # WHICH selection refusal, as the validator's own stable code
@@ -9193,12 +9549,20 @@ class RuntimeServer:
                 operator_proved=proved,
                 surface=conn.surface,
                 kind=conn.kind,
+                # ``getattr``: a reader test may hand in a reduced connection
+                # double; absent reads as the fail-closed "not proved".
+                mesh_verified=bool(getattr(conn, "mesh_verified", False)),
+                peer_verified=bool(getattr(conn, "peer_verified", False)),
+                # Loaded only for a non-local connection: a local one writes no
+                # stamp, so it never pays for the identity read.
+                stamped_by=self._mesh_device_id() if conn.locality != "local" else "",
                 input_surface=_input_surface_for(
                     declared_origin=conn.origin,
                     kind=conn.kind,
                     locality=conn.locality,
                     surface=conn.surface,
                 ),
+                inline_ui=conn.inline_ui,
             )
         if deliver is not None and _accepts_kw(self._dispatch, "deliver"):
             kwargs["deliver"] = deliver
@@ -9228,6 +9592,8 @@ class RuntimeServer:
         """
         from local_operator.mobile.types import validate_control_frame
 
+        # G5 rule 1: no op ever reads a frame-supplied mesh origin stamp.
+        frame = _strip_frame_origin(frame)
         validate_control_frame(frame)
         h = self._handle
         if op == "acknowledge_attention":
@@ -9294,6 +9660,13 @@ class RuntimeServer:
                 fields["input_mode"] = frame.get("input_mode")
             if "input_path" in parameters:
                 fields["input_path"] = frame.get("input_path")
+            # The busy-send delivery mode rides the same probe: absent is the
+            # legacy steer, and a handle that predates the keyword keeps its
+            # exact old call shape (the client that sent a mode has already
+            # refused against this owner on the capability, so nothing the
+            # dispatch drops can downgrade a queued send).
+            if "delivery" in parameters:
+                fields["delivery"] = frame.get("delivery")
             # The audio door rides the same probe. A frame that omits the key
             # answers ``None`` (no recording), so every legacy send stays
             # byte-identical, and a handle that predates this keyword never
@@ -9322,6 +9695,11 @@ class RuntimeServer:
                 # the operator's own devices can still answer with their
                 # capability. Local attaches keep the default.
                 fields["owner_typed"] = False
+            # G5: the receiver-built stamp rides beside ``owner_typed``. Probed, so
+            # a handle from before the carriage keeps its exact call shape.
+            stamp = authority.mesh_origin()
+            if stamp is not None and "mesh_origin" in parameters:
+                fields["mesh_origin"] = stamp
             if "_file_admission" in parameters:
                 from local_operator.session.file_provenance import user_admission
 
@@ -9331,6 +9709,14 @@ class RuntimeServer:
                 # connection, probed like ``owner_typed``; a handle without the
                 # keyword keeps its exact old call shape.
                 fields["input_surface"] = authority.input_surface
+            # A terminal behind a socket isn't the in-process TUI. Pass an
+            # explicit False for a legacy attach to suppress the local default.
+            if "inline_ui" in parameters and authority.input_surface in {
+                "desktop",
+                "mobile",
+                "tui",
+            }:
+                fields["inline_ui"] = authority.inline_ui and frame.get("inline_ui") is True
             receipt = await h.prompt(frame["text"], **fields)
             if not honours_wait:
                 return receipt
@@ -9353,6 +9739,11 @@ class RuntimeServer:
                 fields["input_mode"] = frame.get("input_mode")
             if "input_path" in parameters:
                 fields["input_path"] = frame.get("input_path")
+            # The busy-send delivery mode rides the same probe: absent is the
+            # legacy steer, and a handle that predates the keyword keeps its
+            # exact old call shape.
+            if "delivery" in parameters:
+                fields["delivery"] = frame.get("delivery")
             # ...and the recording rides it like an image does: a mid-turn
             # audio send lands its blocks on the queued row rather than
             # dropping them at a handle that cannot take the keyword.
@@ -9373,6 +9764,9 @@ class RuntimeServer:
             if authority.locality != "local" and "owner_typed" in parameters:
                 # Same rule as the prompt op above.
                 fields["owner_typed"] = False
+            stamp = authority.mesh_origin()
+            if stamp is not None and "mesh_origin" in parameters:
+                fields["mesh_origin"] = stamp
             if "_file_admission" in parameters:
                 from local_operator.session.file_provenance import user_admission
 
@@ -9381,6 +9775,12 @@ class RuntimeServer:
                 # Same rule as the prompt op above: a phone steer into a
                 # desk-started run makes that run mobile-origin.
                 fields["input_surface"] = authority.input_surface
+            if "inline_ui" in parameters and authority.input_surface in {
+                "desktop",
+                "mobile",
+                "tui",
+            }:
+                fields["inline_ui"] = authority.inline_ui and frame.get("inline_ui") is True
             return await h.steer(frame["text"], **fields)
         if op == "abort":
             return await h.abort()
@@ -9669,6 +10069,12 @@ class RuntimeServer:
                     ask_kwargs.update(
                         await _answer_attachment_kwargs(op, method, wire_images, answers)
                     )
+                # G5: the answer's mesh origin, minted here from the connection
+                # and stored as ``answered_by.mesh_origin``; the store folds a
+                # revision's stamp into it (design §2 rule 4).
+                answer_stamp = authority.mesh_origin()
+                if answer_stamp is not None and _accepts_kw(method, "mesh_origin"):
+                    ask_kwargs["mesh_origin"] = answer_stamp
                 outcome = method(
                     str(frame.get("ask_id", "")),
                     answers,
@@ -9757,6 +10163,9 @@ class RuntimeServer:
                         or (callable(minted_probe) and bool(minted_probe(mirrored_id[0])))
                     ),
                 )
+            mirror_stamp = authority.mesh_origin()
+            if mirror_stamp is not None and _accepts_kw(h.ask_answer, "mesh_origin"):
+                answer_kwargs["mesh_origin"] = mirror_stamp
             # ADR 0009 R10: a legacy mirrored id names a QUEUED ask (its answer
             # reaches a later run as an ``ask_response`` row); any other id is a
             # live picker in the run in flight.
@@ -10008,8 +10417,84 @@ class RuntimeServer:
             job_id = str(frame.get("job_id") or "")
             if not job_id:
                 raise ValueError("job_id must be a non-empty string")
-            typed_cancel = cast(Callable[[str], Awaitable[str]], cancel_job)
-            return await typed_cancel(job_id)
+            cancel_fields: dict[str, Any] = {}
+            if "by" in inspect.signature(cancel_job).parameters:
+                # Stop attribution for task rows (docs/SUBAGENT_COMPOSER.md
+                # §3.3): the connection's surface is the actor the record and
+                # the stop receipt name. Probed, so a reduced handle keeps its
+                # one-argument shape.
+                cancel_fields["by"] = _operator_actor_for(authority)
+            return await cast(Callable[..., Awaitable[Any]], cancel_job)(job_id, **cancel_fields)
+        if op in _CHILD_RECEIPT_OPS:
+            # THE OPERATOR→SUBAGENT FAMILY (docs/SUBAGENT_COMPOSER.md §3.3).
+            # Job-addressed ops on the parent runtime, implemented once in
+            # ``SubagentComms`` and reached here by every surface (TUI attach,
+            # desktop bridge, phone relay, mesh peer). getattr-probed like
+            # ``job_cancel``: an older owner answers ``unknown op`` and each
+            # client renders "this runtime predates subagent messaging".
+            # Additive — no ``PROTOCOL_VERSION`` move. ``child_status`` is the
+            # family's payload op and lives in ``_dispatch_payload``.
+            probe = getattr(h, op, None)
+            if not callable(probe):
+                raise ValueError("this session cannot message subagents; update the owner")
+            # ``callable()`` narrows to ``(...) -> object``; every handle method
+            # in this family is a coroutine (``ServingSessionHandle``), so the
+            # cast states the awaitable shape the arms below rely on.
+            method = cast(Callable[..., Awaitable[Any]], probe)
+            job_id = str(frame.get("job_id") or "")
+            if not job_id:
+                raise ValueError("job_id must be a non-empty string")
+            if op == "child_recall":
+                return await method(job_id, str(frame.get("command_id") or ""))
+            if op == "child_pause":
+                return _child_ack(
+                    await method(
+                        job_id,
+                        reason=str(frame.get("reason") or ""),
+                        by=_operator_actor_for(authority),
+                    )
+                )
+            if op == "child_set_model":
+                return _child_ack(
+                    await method(
+                        job_id,
+                        provider=frame.get("provider"),
+                        model_id=frame.get("model_id"),
+                        effort=frame.get("effort"),
+                    )
+                )
+            # child_input: the connection's facts ride exactly as ``prompt``'s
+            # do — ``input_surface`` (ADR 0009), ``owner_typed`` (a remote
+            # connection is the user's turn but not the owner typing here),
+            # ``mesh_origin`` (the receiver-minted stamp). The bridge taint on
+            # the row is the CONNECTION's, never the parent's (§8); see the
+            # handle for why a composer connection is always clean.
+            parameters = inspect.signature(method).parameters
+            fields: dict[str, Any] = {
+                "command_id": frame.get("command_id"),
+                "images": frame.get("images"),
+                "audio": frame.get("audio"),
+                "files": frame.get("files"),
+                "input_mode": frame.get("input_mode") or None,
+                "input_path": frame.get("input_path") or None,
+                "delivery": frame.get("delivery") or None,
+                "resume": frame.get("resume") is True,
+                "model": frame.get("model") or None,
+            }
+            if authority.locality != "local" and "owner_typed" in parameters:
+                fields["owner_typed"] = False
+            stamp = authority.mesh_origin()
+            if stamp is not None and "mesh_origin" in parameters:
+                fields["mesh_origin"] = stamp
+            if authority.input_surface and "input_surface" in parameters:
+                fields["input_surface"] = authority.input_surface
+            if "inline_ui" in parameters and authority.input_surface in {
+                "desktop",
+                "mobile",
+                "tui",
+            }:
+                fields["inline_ui"] = authority.inline_ui and frame.get("inline_ui") is True
+            return _child_ack(await method(job_id, str(frame.get("text") or ""), **fields))
         raise ValueError(f"unknown op: {op!r}")
 
     async def _dispatch_payload(
@@ -10021,11 +10506,18 @@ class RuntimeServer:
         audit_capable: bool = False,
         entry_times_capable: bool = False,
         input_capable: bool = False,
+        inline_ui_capable: bool = False,
         capabilities: frozenset[str] = frozenset(),
         may_loosen: bool | None = None,
         peer_cycle_capable: bool = False,
+        actor: str | None = None,
     ) -> Any:
         """Structured-answer ops: the return value becomes the ``result`` data.
+
+        ``actor`` is the connection's ``operator-<surface>`` token (the one
+        ``job_cancel`` stamps as ``by=``), read off the connection by the reader
+        loop for the same reason ``locality`` is; a routed ``/jobs cancel`` on a
+        task row stamps it as the record's ``ended_by``.
 
         ``consumers`` is the calling connection's declared
         ``slash_consumers`` set (``None`` when the auth frame omitted it),
@@ -10117,6 +10609,12 @@ class RuntimeServer:
                 # when literally ``true``. Absent means "not acknowledged",
                 # which refuses a loosening for a latched conversation.
                 kwargs["bridge_ack"] = True
+            if actor is not None and _accepts_kw(run, "actor"):
+                # Stop attribution for ``/jobs cancel`` on a task row: the
+                # same ``operator-<surface>`` token ``job_cancel`` stamps, read
+                # off the connection because only the connection knows which
+                # composer pressed Stop (docs/SUBAGENT_COMPOSER.md §3.4).
+                kwargs["actor"] = actor
             # The settings switch's identity, so the owner can publish its
             # outcome as ``settings_result`` (a ``defer_ok`` ack may have
             # answered before it landed). Same optional probe as above.
@@ -10315,13 +10813,18 @@ class RuntimeServer:
             capture = getattr(h, "subscribe_frontend", None)
             if not callable(capture):
                 raise ValueError("canonical history refresh is unavailable")
-            outcome = capture(lambda _update: None, display_window=True)
+            options = {"display_window": True}
+            if inline_ui_capable and _accepts_keyword(capture, "inline_ui_sidecars"):
+                options["inline_ui_sidecars"] = True
+            outcome = capture(lambda _update: None, **options)
             subscription = cast(
                 FrontendSubscription, await outcome if inspect.isawaitable(outcome) else outcome
             )
             try:
-                payload = sync_wire_payload(subscription.sync)
-                _serve_peer_bounded_history(payload, subscription.sync, locality)
+                payload = sync_wire_payload(subscription.sync, inline_ui_capable=inline_ui_capable)
+                if not inline_ui_capable:
+                    payload = _without_sync_inline_ui(payload)
+                served_window = _serve_peer_bounded_history(payload, subscription.sync, locality)
                 # The THIRD wire route, and the one an old viewer uses most:
                 # ``AttachedSession._refresh_display_history`` calls this op on
                 # every history refresh, which fires whenever the frontend's
@@ -10386,6 +10889,8 @@ class RuntimeServer:
                         )
                     if oversized_frame_report(response, _MAX_LINE_BYTES) is not None:
                         raise ValueError("canonical refresh exceeds the transport frame limit")
+                elif inline_ui_capable:
+                    _fit_sync_history_inline_ui(response, served_window)
                 return payload
             finally:
                 subscription.unsubscribe()
@@ -10397,14 +10902,16 @@ class RuntimeServer:
                 raise ValueError("invalid history page request")
             if len(before) > 4096 or len(anchor) > 512:
                 raise ValueError("invalid history page request")
+            options = {}
             if locality != "local" and _accepts_keyword(fetch, "bound_oversized"):
                 # A NON-LOCAL VIEWER cannot perform the local replay a
                 # ``full_required`` page asks for, so an oversized older group
                 # rides bounded and marked instead (see
                 # ``_serve_peer_bounded_history``).
-                result = fetch(before, anchor, bound_oversized=True)
-            else:
-                result = fetch(before, anchor)
+                options["bound_oversized"] = True
+            if inline_ui_capable and _accepts_keyword(fetch, "inline_ui_sidecars"):
+                options["inline_ui_sidecars"] = True
+            result = fetch(before, anchor, **options)
             payload = await result if inspect.isawaitable(result) else result
             # Same contract as the sync frame: a viewer that did not negotiate
             # the audit capability must not be handed fields its page model
@@ -10417,6 +10924,8 @@ class RuntimeServer:
                     strip_peer_cycle_fields,
                 )
 
+                if not inline_ui_capable:
+                    payload.pop("inline_ui", None)
                 strip_audit_fields(payload, audit_capable=audit_capable)
                 strip_entry_time_fields(payload, entry_times_capable=entry_times_capable)
                 strip_peer_cycle_fields(payload, peer_cycle_capable=peer_cycle_capable)
@@ -10438,6 +10947,19 @@ class RuntimeServer:
             requested = int(frame.get("limit") or _TRAJECTORY_PAGE_MAX)
             limit = max(1, min(requested, _TRAJECTORY_PAGE_MAX))
             result = fetch(job_id, offset, limit)
+            if inspect.isawaitable(result):
+                result = await result
+            return result
+        if op == "child_status":
+            # The subagent composer's snapshot (docs/SUBAGENT_COMPOSER.md §3.5),
+            # probed like ``job_trajectory`` so an older owner answers unknown-op.
+            status: Any = getattr(h, "child_status", None)
+            if not callable(status):
+                raise ValueError("this session cannot message subagents; update the owner")
+            job_id = str(frame.get("job_id") or "")
+            if not job_id:
+                raise ValueError("job_id must be a non-empty string")
+            result = status(job_id)
             if inspect.isawaitable(result):
                 result = await result
             return result
@@ -10502,9 +11024,8 @@ class RuntimeServer:
         frame with it, so the caller must NOT write it anywhere else either
         way. ``False`` is reachable only with ``drop_on_overflow=False`` and
         means the FIFO stayed full even after a lossless fold: the frame was
-        NOT queued and the caller owns delivering it another way. That switch
-        exists for the one receipt that must not be lost — a chunk is cosmetic,
-        a receipt is the answer — and no other caller wants it.
+        NOT queued. The aside receipt must then be sent another way; a daemon
+        sidecar can be skipped without disrupting its ordinary projections.
         """
         # THE chokepoint for both relay frame types: ``frontend_update`` and
         # ``event`` both arrive here, so guarding once covers both and no
@@ -10520,6 +11041,18 @@ class RuntimeServer:
         # ``_strip_input_from_relay_frame``.
         if not conn.input_metadata:
             frame = _strip_input_from_relay_frame(frame)
+        if not conn.inline_ui:
+            data = frame.get("data")
+            if isinstance(data, dict):
+                op = frame.get("op")
+                if op == "event":
+                    clean_data = without_inline_ui(data)
+                    if clean_data is not data:
+                        frame = {**frame, "data": clean_data}
+                elif op == "frontend_update" and isinstance(changes := data.get("changes"), dict):
+                    clean_changes = without_live_inline_ui(changes)
+                    if clean_changes is not changes:
+                        frame = {**frame, "data": {**data, "changes": clean_changes}}
         # The fit pass sits in front of the guard so the guard is the last
         # resort rather than the normal path for a payload-bearing frame.
         frame = fit_frame_for_wire(frame, _MAX_LINE_BYTES)
@@ -10694,8 +11227,8 @@ class RuntimeServer:
         follower cannot delay healthy peers or accumulate tasks indefinitely,
         while a healthy follower receives every frame in emission order.
 
-        Daemon connections are never in the recipient set: the phone's
-        projection path is byte-identical to v3 by construction.
+        A daemon can opt in to the validated sidecar alone; it never receives
+        raw events and its existing projection stream is unchanged.
         """
         if self._closed.is_set():
             return
@@ -10714,9 +11247,14 @@ class RuntimeServer:
         # about the VIEWER; a runtime with no negotiated viewer still journals every row,
         # which is the half that must never depend on who is watching.
         supplement_event = event_type == "supplement_progress"
+        clients = list(self._clients.values())
+        if isinstance(sidecar := data.get("inline_ui"), dict):
+            for conn in clients:
+                if conn.kind == "daemon" and conn.inline_ui and conn.events_ready:
+                    self._enqueue_inline_ui(conn, sidecar["messages"])
         recipients = [
             conn
-            for conn in list(self._clients.values())
+            for conn in clients
             if conn.kind == "attach"
             and conn.wants_events
             and conn.events_ready
@@ -10947,6 +11485,8 @@ class RuntimeServer:
                     json.dumps(str(data.get("delta", ""))).encode()
                 )
                 if frame_bytes + prior_delta_bytes <= _MAX_LINE_BYTES:
+                    # The new head owns cumulative fields (including inline_ui);
+                    # only delta is append-only, so never copy the prior sidecar.
                     merged = dict(data)
                     merged["delta"] = str(prior.get("delta", "")) + str(data.get("delta", ""))
                     compacted[-1] = _merged_frame_head(frame, merged)
@@ -10972,13 +11512,60 @@ class RuntimeServer:
             conn.event_queue.put_nowait(frame)
         return len(compacted) < len(frames)
 
+    def _enqueue_inline_ui(self, conn: _ClientConn, messages: dict[str, Any]) -> None:
+        pending = conn.pending_inline_ui
+        for message_id, row in messages.items():
+            pending.pop(message_id, None)
+            pending[message_id] = row
+        # Bound the side state to the daemon's display window plus one row.
+        # A catch-up event can touch older rows out of order, so eviction is
+        # not proof an old tombstone is irrelevant. In that extreme case reset
+        # the receiving overlay cache, then restore the retained latest rows.
+        while len(pending) > PROJECTION_TRANSCRIPT_LIMIT + 1:
+            pending.pop(next(iter(pending)))
+            conn.pending_inline_ui_reset = True
+        if conn.event_queue.empty():
+            # Only a wake signal, never a wire frame. If the FIFO isn't empty,
+            # its existing work already guarantees the writer a wakeup.
+            self._enqueue_client_frame(conn, {"op": "inline_ui_tick"})
+
+    async def _flush_inline_ui(self, conn: _ClientConn) -> None:
+        pending, conn.pending_inline_ui = conn.pending_inline_ui, {}
+        if conn.pending_inline_ui_reset:
+            conn.pending_inline_ui_reset = False
+            await self._send_to(
+                conn,
+                {
+                    "op": "inline_ui",
+                    "data": {"version": 1, "messages": {}, "reset": True},
+                },
+            )
+        # Each admitted row was already bounded to the sidecar budget. Send
+        # rows separately rather than building an unbounded combined frame if
+        # a busy provider has completed several since the last socket drain.
+        for message_id, row in pending.items():
+            if id(conn.writer) not in self._clients:
+                return
+            if message_id in conn.pending_inline_ui:
+                continue  # A newer revision arrived during a previous socket await.
+            await self._send_to(
+                conn,
+                {
+                    "op": "inline_ui",
+                    "data": {"version": 1, "messages": {message_id: row}},
+                },
+            )
+
     async def _drain_event_queue(self, conn: _ClientConn) -> None:
         """Drain one follower's raw event FIFO until it is dropped."""
         try:
             while id(conn.writer) in self._clients and not self._closed.is_set():
                 frame = await conn.event_queue.get()
                 try:
-                    await self._send_to(conn, frame)
+                    if frame.get("op") != "inline_ui_tick":
+                        await self._send_to(conn, frame)
+                    if conn.pending_inline_ui:
+                        await self._flush_inline_ui(conn)
                 finally:
                     conn.event_queue.task_done()
                 if id(conn.writer) not in self._clients:
@@ -11191,7 +11778,13 @@ class RuntimeServer:
         """
         conn.sending_welcome = True
         try:
-            frame = self._welcome_frame(conn)
+            frame = dict(self._welcome_frame(conn))
+            # Advertise the dedicated ask lane on the welcome handshake so
+            # attached clients can verify HOL-safe reuse directly from welcome.
+            raw_caps = frame.get("capabilities")
+            caps = dict(raw_caps) if isinstance(raw_caps, Mapping) else {}
+            caps["ask_lane"] = True
+            frame["capabilities"] = caps
             proof = self._welcome_operator_proof(conn)
             if proof is not None:
                 # Salt alongside the proof, because the client needs both
@@ -11200,6 +11793,10 @@ class RuntimeServer:
                 # connection that will not outlive this list.
                 frame["operator_salt"] = conn.operator_salt
                 frame["operator_proof"] = proof
+            if conn.relay_salt:
+                # G6: the salt the relay's proof must bind. Not a credential;
+                # ``dial.dial_owner`` pops it before the welcome reaches a viewer.
+                frame["relay_salt"] = conn.relay_salt
             await self._send_to(conn, frame)
         finally:
             conn.sending_welcome = False
@@ -11251,6 +11848,98 @@ class RuntimeServer:
         if getattr(self._handle, "session_projection_seed", None) is None:
             return None
         return {"op": "welcome", "data": self._identity_projection()}
+
+    def _relay_key_material(self) -> tuple[bytes, str] | None:
+        """``(K_relay, device_id)``, derived ONCE per runtime and cached (M-10).
+
+        The device seed is read, derived from and discarded inside
+        ``origin.relay_key_for``: this runtime only ever holds the purpose-bound
+        key. Only a SUCCESS is cached — an install paired after this runtime
+        started is picked up on the next relayed connection — and a rotation after
+        caching leaves the old key here, so the relay's new proof fails and the
+        stamp reads unverified (fail-closed, never stale-true). The root is this
+        runtime's own ``config_dir()``, the root its relay shares.
+        """
+        cached = getattr(self, "_relay_key_cache", None)
+        if cached is not None:
+            return cast("tuple[bytes, str]", cached)
+        from local_operator.paths import config_dir
+
+        try:
+            material = mesh_origin.relay_key_for(config_dir())
+        except Exception:  # noqa: BLE001 — no key means no proof: unverified
+            logger.debug("mesh origin: this install's device key is unreadable", exc_info=True)
+            return None
+        if material is not None:
+            self._relay_key_cache = material
+        return material
+
+    def _mesh_device_id(self) -> str:
+        """This install's mesh ``device_id`` for ``stamped_by``, or "" with none."""
+        material = self._relay_key_material()
+        return material[1] if material is not None else ""
+
+    def _relay_attest_reply(self, conn: _ClientConn, frame: Any) -> dict[str, Any] | None:
+        """Handle a ``relay_attest`` on the reader loop; ``None`` for any other frame.
+
+        G6 (mesh-origin-stamp §3.1). Runs on the connection's READER, before the
+        frame is scheduled, because it mutates per-connection state and the
+        dispatcher deliberately holds no ``conn`` (the ``event_mute`` rule).
+
+        POSITION IS PINNED (M-9): accepted ONLY as the first frame after the
+        welcome, on a connection that was offered a salt. Anywhere else it is
+        REFUSED with no state change — so a viewer's frame pumped through the
+        owner's relay after its attest, or a second attempt, can neither verify
+        nor un-verify a connection. One attempt per connection, pass or fail.
+
+        ``verified`` on the stamp is ``proof_ok AND block.peer_verified``: the
+        block is recomputed from the auth frame's ``peer`` and ``capabilities``
+        exactly as the relay built it (``origin.canonical_block``), so a proof over
+        any other identity, link or ``peer_verified`` fails. Logged as facts only,
+        never the proof.
+        """
+        first = conn.awaiting_first_frame
+        conn.awaiting_first_frame = False
+        if not isinstance(frame, dict) or frame.get("op") != mesh_origin.RELAY_ATTEST_OP:
+            return None
+        req = frame.get("req")
+        if not first or not conn.relay_salt:
+            logger.info(
+                "relay attest refused: not the first post-welcome frame of a relayed "
+                "connection (kind=%s locality=%s)",
+                conn.kind,
+                conn.locality,
+            )
+            return {
+                "op": "error",
+                "req": req,
+                "message": "relay_attest is accepted only as the first frame of a relayed dial",
+            }
+        material = self._relay_key_material()
+        block = mesh_origin.canonical_block(conn.peer, conn.capabilities)
+        ok = material is not None and mesh_origin.relay_proof_ok(
+            frame.get("proof"),
+            key=material[0],
+            relay_nonce=conn.relay_nonce,
+            relay_salt=conn.relay_salt,
+            block=block,
+        )
+        if ok:
+            conn.mesh_verified = True
+            conn.peer_verified = block["peer_verified"] is True
+        logger.info(
+            "relay attest: proof_ok=%s peer_verified=%s device=%r network=%r",
+            ok,
+            block["peer_verified"],
+            block["device_id"],
+            block["network_id"],
+        )
+        return {
+            "op": "ack",
+            "req": req,
+            "detail": "relay attested" if ok else "relay not attested",
+            "verified": bool(ok),
+        }
 
     def _welcome_operator_proof(self, conn: _ClientConn) -> str | None:
         """This connection's handshake proof, or ``None`` when there is none to give.

@@ -706,13 +706,24 @@ def test_the_migration_has_exactly_one_caller_and_marking_has_two():
     that decided where the conversation lives, not a reader guessing.
     """
     import ast
+    import unicodedata
 
     package = Path(__file__).resolve().parents[2] / "local_operator"
     migration_callers: set[str] = set()
     mark_callers: set[str] = set()
+    needles = ("run_startup_migrations", "migrate_session_cleanup", "mark_store")
     for path in sorted(package.rglob("*.py")):
+        source = path.read_text(encoding="utf-8")
+        # Sound prefilter: every matched call site names one of `needles` as an
+        # AST Name/Attribute identifier (checked against NFKC for non-ASCII).
+        if not any(tok in source for tok in needles):
+            if source.isascii():
+                continue
+            normalized = unicodedata.normalize("NFKC", source)
+            if not any(tok in normalized for tok in needles):
+                continue
         rel = path.relative_to(package.parent).as_posix()
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+        tree = ast.parse(source, filename=rel)
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call):
                 continue

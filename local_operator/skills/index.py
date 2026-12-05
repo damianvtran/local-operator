@@ -21,21 +21,37 @@ readable but never appear in semantic results.
 
 from __future__ import annotations
 
+import asyncio
 import fnmatch
 import hashlib
+import inspect
 import json
 import logging
 import os
 import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import Any
 
 from local_operator.skills.discovery import Skill
-from local_operator.skills.embeddings import EmbeddingBackend, LocalEmbedder
+from local_operator.skills.embeddings import (
+    EmbeddingBackend,
+    EmbeddingTimeoutError,
+    LocalEmbedder,
+)
 from local_operator.skills.protocol import resource_url
 from local_operator.skills.vectors import VectorMatrix, deserialize
 
 logger = logging.getLogger(__name__)
+
+#: Interactive budget for a single per-turn query embedding call on a remote
+#: backend. ``ApiEmbedder``'s default 60 s x 3 retries makes sense for batch
+#: index builds, but on turn 1 it turns a slow or stalled endpoint into a
+#: multi-minute hang before the first token. Exceeding this budget falls back to
+#: :class:`LocalEmbedder` for that query without permanently disabling the
+#: remote backend for later turns.
+QUERY_EMBED_TIMEOUT_S = 0.8
+QUERY_EMBED_MAX_ATTEMPTS = 1
 
 #: Word tokenizer for the lexical half of the hybrid score. Deliberately the
 #: same shape as the local embedder's (``[a-z0-9]+`` on lowercased text) so
@@ -310,7 +326,9 @@ def short_description(description: str, limit: int = SKILL_LISTING_MAX_CHARS) ->
     return clipped.rstrip(" ,;:—-") + "…"
 
 
-def render_block(skills: list[Skill], *, conditional_skills: bool = False) -> str:
+def render_block(
+    skills: list[Skill], *, conditional_skills: bool = False, skill_notes: tuple[str, ...] = ()
+) -> str:
     """Render selected guides and skills without rendering private hints.
 
     The stable base prompt still owns the ``guide://`` protocol rule in full;
@@ -322,16 +340,12 @@ def render_block(skills: list[Skill], *, conditional_skills: bool = False) -> st
     user_skills = [item for item in skills if item.resource_type == "skill"]
     sections: list[str] = []
     if guides:
-        # The imperative mirrors the skills branch below. Without it this
-        # section was bare name/description lines and the only instruction to
-        # act on them lived far away in the base prompt, phrased as a
-        # conditional about questions on Local Operator itself - which a model
-        # asked to DO something (rather than answer a question) does not
-        # classify as a match. Costs its tokens only when a guide is selected.
+        # Keep the local cue beside the selection, without making a persistent
+        # catalogue sound like a new read request on every tool continuation.
         lines = [
-            "Guides are procedures for this harness. If one matches your task, you MUST "
-            "read `guide://<name>` before acting, even if you think you already know the "
-            "answer.",
+            "Guides are procedures for this harness. Before acting, you MUST read an "
+            "applicable guide via `guide://<name>` unless its current, relevant "
+            "instructions are already available in context.",
             "<guides>",
         ]
         lines.extend(f"- {guide.name}: {guide.description}" for guide in guides)
@@ -345,10 +359,14 @@ def render_block(skills: list[Skill], *, conditional_skills: bool = False) -> st
         # Multimodal routing only embeds text: a candidate is not proof of a
         # domain match. Keep direct virtual-resource reads, not mandatory noise.
         skill_instruction = (
-            "Read the selected skills that actually fit this request; "
-            f"ignore unrelated matches: {selected_urls}. "
+            "Ignore unrelated matches. Before proceeding, read the selected skills that fit "
+            "this request unless their current, relevant instructions are already available "
+            f"in context: {selected_urls}. "
             if conditional_skills
-            else f"Read these selected skills immediately before proceeding: {selected_urls}. "
+            else (
+                "Before proceeding, read these selected skills unless their current, "
+                f"relevant instructions are already available in context: {selected_urls}. "
+            )
         )
         lines = [
             (
@@ -365,8 +383,20 @@ def render_block(skills: list[Skill], *, conditional_skills: bool = False) -> st
         lines.extend(
             f"- {skill.name}: {short_description(skill.description)}" for skill in user_skills
         )
+        lines.extend(skill_notes)
         lines.append("</skills>")
         sections.append("\n".join(lines))
+    elif skill_notes:
+        # An entirely missing carried selection must still be visible.
+        sections.append("\n".join(("<skills>", *skill_notes, "</skills>")))
+    # Pay for the read-result caveats only when a resource is selected, once
+    # even when both catalogues are present.
+    if sections:
+        sections.append(
+            "Use direct `read` to bring instructions into context. A listing, partial "
+            "index, spill handle or nested call's status alone does not supply omitted "
+            "content; use the indicated range or spill handle for needed sections."
+        )
     return "\n\n".join(sections)
 
 
@@ -396,6 +426,10 @@ class SkillIndex:
         )
         self._matrix: VectorMatrix | None = None
         self._matrix_backend: EmbeddingBackend | None = None  # who embedded it
+        #: Cached local-fallback matrix kept separate from ``_matrix`` so a
+        #: single-query timeout fallback does not evict the primary backend's
+        #: cached vectors on the next turn.
+        self._fallback_matrix: VectorMatrix | None = None
         self._warnings: list[str] = []
         self._degraded = False
         self._backend_failed = False  # memoize primary-backend failure
@@ -406,6 +440,10 @@ class SkillIndex:
         #: log instead of the user when the cause is the credential problem the
         #: app already reports — see the fallback branch in :meth:`select`.
         self._last_backend_auth_failure = False
+        #: Whether the most recent backend failure was a transient interactive
+        #: query timeout (falls back for that turn without poisoning the whole
+        #: session's backend).
+        self._last_backend_timed_out = False
 
     @property
     def warnings(self) -> list[str]:
@@ -577,6 +615,7 @@ class SkillIndex:
             return []
 
         if not self._backend_failed:
+            self._last_backend_timed_out = False
             picked = await self._select_with_backend(self.backend, query, k, threshold, cwd)
             if picked is not None:
                 return picked
@@ -585,7 +624,15 @@ class SkillIndex:
         # a worse backend beats no selection, and full listing is exactly
         # what blows the start-of-session token budget.
         if not isinstance(self.backend, LocalEmbedder):
-            if not self._backend_failed:
+            if self._last_backend_timed_out:
+                # A single slow interactive query falls back to the local
+                # embedder for THIS turn without poisoning the remote backend
+                # for the rest of the session.
+                logger.info(
+                    "Embedding query exceeded %.2fs budget; using local embedder for this turn",
+                    QUERY_EMBED_TIMEOUT_S,
+                )
+            elif not self._backend_failed:
                 self._backend_failed = True
                 self.backend_failures += 1
                 note = (
@@ -606,7 +653,9 @@ class SkillIndex:
                     self._warnings.append(note)
             if self._local_fallback is None:
                 self._local_fallback = LocalEmbedder()
-            picked = await self._select_with_backend(self._local_fallback, query, k, threshold, cwd)
+            picked = await self._select_with_backend(
+                self._local_fallback, query, k, threshold, cwd, use_fallback_matrix=True
+            )
             if picked is not None:
                 return picked
 
@@ -616,6 +665,39 @@ class SkillIndex:
             self._warnings.append("Skill selection degraded to static listing")
         return [skill for skill in self.skills if not skill.hide]
 
+    @staticmethod
+    def _query_embed_kwargs(backend: EmbeddingBackend) -> dict[str, Any]:
+        """Interactive timeout/retry kwargs accepted by ``backend.embed``."""
+        if isinstance(backend, LocalEmbedder):
+            return {}
+        try:
+            params = inspect.signature(backend.embed).parameters
+        except (TypeError, ValueError):
+            return {}
+        kwargs: dict[str, Any] = {}
+        if "timeout_s" in params:
+            kwargs["timeout_s"] = QUERY_EMBED_TIMEOUT_S
+        if "max_attempts" in params:
+            kwargs["max_attempts"] = QUERY_EMBED_MAX_ATTEMPTS
+        return kwargs
+
+    async def _build_fallback_matrix(self, backend: EmbeddingBackend) -> VectorMatrix:
+        """Build and memoize the offline fallback matrix without clobbering ``_matrix``."""
+        if self._fallback_matrix is not None:
+            return self._fallback_matrix
+        texts = [f"{skill.name}: {skill.description}" for skill in self.skills]
+        vectors = await backend.embed(texts)
+        if len(vectors) != len(self.skills):
+            raise RuntimeError(
+                f"Embedding backend returned {len(vectors)} vectors for "
+                f"{len(self.skills)} resources"
+            )
+        matrix = VectorMatrix.from_vectors(vectors)
+        if matrix.dim == 0:
+            matrix = VectorMatrix.zeros(len(self.skills), backend.dim)
+        self._fallback_matrix = matrix
+        return matrix
+
     async def _select_with_backend(
         self,
         backend: EmbeddingBackend,
@@ -623,25 +705,33 @@ class SkillIndex:
         k: int,
         threshold: float | None,
         cwd: Path | None = None,
+        *,
+        use_fallback_matrix: bool = False,
     ) -> list[Skill] | None:
         """Score with ``backend``; None on any failure (caller degrades)."""
         if threshold is None:
             threshold = backend.default_threshold
         try:
-            if self._matrix is None or self._matrix_backend is not backend:
-                await self.build(backend)
-            query_vec = (await backend.embed([query]))[0]
-            scores = self._scores(query_vec)
+            if use_fallback_matrix:
+                matrix = await self._build_fallback_matrix(backend)
+            else:
+                if self._matrix is None or self._matrix_backend is not backend:
+                    await self.build(backend)
+                matrix = self._matrix
+            embed_kwargs = self._query_embed_kwargs(backend)
+            query_vec = (await backend.embed([query], **embed_kwargs))[0]
+            scores = self._scores(query_vec, matrix=matrix)
             scores = _hybrid_scores(query, self.skills, scores, cwd)
         except Exception as exc:  # noqa: BLE001 — degradation is the contract
-            # Remember whether THIS failure was an auth error, so the caller can
-            # decide the "backend failed" warning belongs in the log rather than
-            # in front of the user (see the fallback branch in select). Read
-            # best-effort — the embedding backends raise their own exception
-            # types, so classify from status/text markers without importing the
-            # provider stack onto this path.
+            # Remember whether THIS failure was an auth error or a transient
+            # query timeout, so the caller can decide whether to log/degrade
+            # permanently or fall back for this single turn.
+            self._last_backend_timed_out = isinstance(
+                exc, (EmbeddingTimeoutError, asyncio.TimeoutError)
+            )
             self._last_backend_auth_failure = _looks_like_auth_failure(exc)
-            logger.warning("Skill selection failed: %s", exc)
+            if not self._last_backend_timed_out:
+                logger.warning("Skill selection failed: %s", exc)
             return None
 
         ranked = sorted(range(len(self.skills)), key=lambda i: scores[i], reverse=True)
@@ -658,7 +748,7 @@ class SkillIndex:
         picked.sort(key=lambda s: (s.name.lower(), s.name, str(s.file_path)))
         return picked
 
-    def _scores(self, query_vec: list[float]) -> list[float]:
+    def _scores(self, query_vec: list[float], *, matrix: VectorMatrix | None = None) -> list[float]:
         """Cosine similarities of the query against every indexed skill.
 
         One exhaustive inner-product scan of the cached matrix, returned in
@@ -667,9 +757,9 @@ class SkillIndex:
         absolute, so every row has to be scored anyway (see
         :mod:`local_operator.skills.vectors`).
         """
-        matrix = self._matrix
-        assert matrix is not None
+        target = matrix if matrix is not None else self._matrix
+        assert target is not None
         # build() and _try_load_cache() both refuse a matrix whose row count
         # disagrees with the skill list, so positions line up by construction.
-        assert len(matrix) == len(self.skills)
-        return matrix.scores(query_vec)
+        assert len(target) == len(self.skills)
+        return target.scores(query_vec)

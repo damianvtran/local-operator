@@ -46,14 +46,36 @@ import json
 import logging
 import os
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
 if TYPE_CHECKING:
     from local_operator.harness.wake import WakeSchedule
+    from local_operator.stat_cache import StatDirCache
 
 logger = logging.getLogger(__name__)
+
+# Lazily constructed so importing ``wakes.store`` keeps its exact module-scope
+# import closure pinned by ``tests/unit/test_import_graph.py``.
+_DIR_CACHE: "StatDirCache[dict[str, Any]] | None" = None
+_DIR_CACHE_LOCK = threading.Lock()
+
+
+def _dir_cache() -> "StatDirCache[dict[str, Any]]":
+    global _DIR_CACHE
+    cache = _DIR_CACHE
+    if cache is None:
+        with _DIR_CACHE_LOCK:
+            cache = _DIR_CACHE
+            if cache is None:
+                from local_operator.stat_cache import StatDirCache
+
+                cache = StatDirCache(maxsize=1024)
+                _DIR_CACHE = cache
+    return cache
+
 
 #: Subdirectory of the config dir holding one ``<session_id>.json`` per
 #: wake-carrying session. Flat, not nested under ``sessions/``: see the module
@@ -129,15 +151,7 @@ def next_due_at(entry: Mapping[str, Any]) -> int | None:
     return earliest
 
 
-def read_entry(config_dir: Path, session_id: str) -> dict[str, Any] | None:
-    """One session's entry, or ``None`` when absent or unreadable.
-
-    Unreadable is treated exactly like absent — "no wakes known" — because
-    the transcript is the truth and the next open rewrites the file. A
-    reader that raised on a half-written file would take down a scan over
-    every other session for one bad entry.
-    """
-    path = entry_path(config_dir, session_id)
+def _parse_entry_file(path: Path) -> dict[str, Any] | None:
     try:
         with path.open("r", encoding="utf-8") as handle:
             data = json.load(handle)
@@ -150,6 +164,17 @@ def read_entry(config_dir: Path, session_id: str) -> dict[str, Any] | None:
         logger.warning("wake index: skipping entry %s with unknown schema", path)
         return None
     return data
+
+
+def read_entry(config_dir: Path, session_id: str) -> dict[str, Any] | None:
+    """One session's entry, or ``None`` when absent or unreadable.
+
+    Unreadable is treated exactly like absent — "no wakes known" — because
+    the transcript is the truth and the next open rewrites the file. A
+    reader that raised on a half-written file would take down a scan over
+    every other session for one bad entry.
+    """
+    return _dir_cache().get_entry(entry_path(config_dir, session_id), _parse_entry_file)
 
 
 def read_index(config_dir: Path) -> dict[str, dict[str, Any]]:
@@ -187,9 +212,20 @@ def is_ask_timeout_row(row: Any) -> bool:
     return str(kind or "") == "ask_timeout"
 
 
+def is_cache_keepalive_row(row: Any) -> bool:
+    """Whether ``row`` is a HIDDEN prompt-cache keep-alive (model or dumped dict).
+
+    Armed by the session at turn end (``compaction/keepalive.py``) so the
+    supervisor relaunches a runtime to re-read the cached prefix before it
+    expires. A mechanism, like ``ask_timeout``: no human surface may show it.
+    """
+    kind = row.get("kind") if isinstance(row, Mapping) else getattr(row, "kind", None)
+    return str(kind or "") == "cache_keepalive"
+
+
 def is_internal_wake_row(row: Any) -> bool:
     """Whether ``row`` is one of the HIDDEN internal timers (patience ∪
-    ask_timeout).
+    ask_timeout ∪ cache_keepalive).
 
     ONE predicate for every HUMAN-SURFACE subtraction — the picker's armed-wake
     count, the CLI listing, the desktop listing and feed, the wake tool's own
@@ -202,7 +238,7 @@ def is_internal_wake_row(row: Any) -> bool:
     ``is_patience_row`` directly. Only the question "may a human see this?"
     takes the union.
     """
-    return is_patience_row(row) or is_ask_timeout_row(row)
+    return is_patience_row(row) or is_ask_timeout_row(row) or is_cache_keepalive_row(row)
 
 
 def scheduled_rows(rows: Sequence[Any]) -> list[Any]:
@@ -230,20 +266,19 @@ def read_index_report(config_dir: Path) -> tuple[dict[str, dict[str, Any]], bool
     """
     directory = wakes_dir(config_dir)
     try:
-        names = sorted(os.listdir(directory))
-    except FileNotFoundError:
-        return {}, False
+        scanned = _dir_cache().scan_entries(
+            directory,
+            _parse_entry_file,
+            suffix=".json",
+            skip_dotfiles=True,
+            raise_on_error=True,
+        )
     except OSError:
         logger.warning("wake index: cannot list %s", directory, exc_info=True)
         return {}, True
     index: dict[str, dict[str, Any]] = {}
-    for name in names:
-        if not name.endswith(".json") or name.startswith("."):
-            continue  # staged temp files and stray dotfiles are never entries
+    for name, entry in scanned:
         session_id = name[: -len(".json")]
-        entry = read_entry(config_dir, session_id)
-        if entry is None:
-            continue
         # The filename is the lookup key; a body whose ``session_id`` disagrees
         # is a copied or hand-edited file, and the filename wins because that
         # is what the owning session will overwrite.
@@ -262,8 +297,7 @@ def write_entry(
     clear: tuple[str, ...] = (),
 ) -> Path | None:
     """Write (replace) one session's entry. Returns the path, or ``None``
-    when ``schedules`` is empty — an empty list means *remove* the entry, so
-    "no file" and "no wakes" stay the same statement.
+    when no schedules or goal-only park/stop marker remain.
 
     ``preserve`` is an existing entry whose unknown keys should survive the
     rewrite (today: ``stopped_at``, which a later change uses to keep a
@@ -278,15 +312,17 @@ def write_entry(
     """
     rows = [_schedule_dict(s) for s in schedules]
     path = entry_path(config_dir, session_id)
-    if not rows:
-        remove_entry(config_dir, session_id)
-        return None
     entry: dict[str, Any] = {}
     if preserve:
         # Unknown keys ride along untouched; the fields below are rewritten
         # from the caller's (authoritative) values regardless of what the
         # old file said.
         entry.update({k: v for k, v in preserve.items() if k not in clear})
+    if not (entry.get("stopped_at") or entry.get("parked_at")):
+        entry.pop("goal_only", None)
+    if not rows and not entry.get("goal_only"):
+        remove_entry(config_dir, session_id)
+        return None
     entry.update(
         {
             "schema": INDEX_SCHEMA,
@@ -318,5 +354,9 @@ def remove_entry(config_dir: Path, session_id: str) -> bool:
     try:
         path.unlink()
     except FileNotFoundError:
+        if _DIR_CACHE is not None:
+            _DIR_CACHE.invalidate(path)
         return False
+    if _DIR_CACHE is not None:
+        _DIR_CACHE.invalidate(path)
     return True

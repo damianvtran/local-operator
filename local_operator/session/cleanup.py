@@ -79,6 +79,7 @@ runs. That pass is gated by ``enabled`` alone (QA round 1, Q4).
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
@@ -1360,12 +1361,15 @@ def _drop_session_sidecars(config_dir: Path, session_id: str) -> None:
 
     Called once the directory is GONE, by both removers that take an established
     session out of the store: :func:`remove_session_dir` and the source half of a
-    committed mesh move (:func:`hand_off_session_dir`). Three files, each keyed by
+    committed mesh move (:func:`hand_off_session_dir`). Four files, each keyed by
     session id and each recreated from scratch if a session with that id is ever
     built again:
 
     * ``<config>/cache/session_files/<id>.json`` — a cache of what the directory's
       transcript contained; past the directory it caches a scan of nothing;
+    * ``<config>/cache/prewarm_settled/<id>.json`` — the boot prewarm's "this
+      journal needs no tail anchor" pin (``index_prewarm.SETTLED_DIRNAME``); it
+      pins an inode that no longer exists;
     * ``<config>/wakes/spooled/<id>.json`` — an obligation to deliver a spooled
       turn to a conversation nobody can open any more;
     * ``<config>/wakes/spooled/.<id>.lock`` — the mutex around writing that row.
@@ -1396,6 +1400,16 @@ def _drop_session_sidecars(config_dir: Path, session_id: str) -> None:
         pass
     except Exception:  # noqa: BLE001 — best effort, see the docstring
         logger.debug("session cleanup: could not drop the file-scan cache entry", exc_info=True)
+    try:
+        from local_operator.session import index_prewarm
+
+        settled = index_prewarm.settled_record_path(config_dir, session_id)
+        if settled is not None:
+            settled.unlink()
+    except FileNotFoundError:
+        pass
+    except Exception:  # noqa: BLE001 — best effort, see the docstring
+        logger.debug("session cleanup: could not drop the prewarm settlement", exc_info=True)
     try:
         from local_operator.wakes import spooled as spooled_store
         from local_operator.wakes.lock import (
@@ -1625,6 +1639,200 @@ def sweep_handed_away(config_dir: Path, *, max_age_s: float = HANDED_AWAY_MAX_AG
             continue
         swept.append(child.name)
     return swept
+
+
+#: Where a REFUSED mesh recovery's partial copy is parked
+#: (``<config>/network/quarantine/``) by :func:`quarantine_claimed_session_dir`.
+#: Kept, never swept: the tree is evidence of what a peer sent. Spelled here AND
+#: as ``network.sync.QUARANTINE_DIRNAME`` (sync's readers predate this helper);
+#: ``test_mesh_origin_relay`` asserts the two agree.
+QUARANTINE_DIRNAME = "quarantine"
+
+#: ``renameat2(2)``'s RENAME_NOREPLACE (Linux) and ``renamex_np(2)``'s
+#: RENAME_EXCL (macOS): the kernel refuses the rename if the destination exists,
+#: atomically. Plain ``rename(2)`` silently REPLACES an empty destination
+#: directory, so an exists-check alone leaves a window.
+_AT_FDCWD = -100
+_RENAME_NOREPLACE = 1
+_RENAME_EXCL = 0x4
+
+
+def _noreplace_rename_call() -> Callable[[bytes, bytes], int] | None:
+    """The platform's atomic no-replace rename, or ``None`` where it has none."""
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL(None, use_errno=True)
+    except (OSError, ImportError, AttributeError):
+        return None
+    if sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
+        fn = libc.renameat2
+        return lambda src, dst: fn(_AT_FDCWD, src, _AT_FDCWD, dst, _RENAME_NOREPLACE)
+    if sys.platform == "darwin" and hasattr(libc, "renamex_np"):
+        fn = libc.renamex_np
+        return lambda src, dst: fn(src, dst, _RENAME_EXCL)
+    return None
+
+
+def _rename_noreplace(src: Path, dst: Path) -> None:
+    """Rename ``src`` to ``dst``, refusing (``FileExistsError``) if ``dst`` exists.
+
+    A RENAME, never a copy-and-delete: nothing is removed. Atomic no-replace via
+    the kernel where available. Where it is not (another OS, an old libc, or a
+    filesystem answering ENOSYS/EINVAL/ENOTSUP), it falls back to an
+    ``lexists`` check then ``os.rename``. That is safe enough HERE because the
+    only caller holds the source's claim and the destination is a fresh name in
+    a config-private directory nothing else writes to.
+    """
+    call = _noreplace_rename_call()
+    if call is not None:
+        import ctypes
+
+        if call(os.fsencode(src), os.fsencode(dst)) == 0:
+            return
+        err = ctypes.get_errno()
+        if err not in (errno.ENOSYS, errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP):
+            raise OSError(err, os.strerror(err), os.fspath(src), None, os.fspath(dst))
+    if os.path.lexists(dst):
+        raise FileExistsError(errno.EEXIST, "destination exists", os.fspath(dst))
+    os.rename(src, dst)
+
+
+def quarantine_claimed_session_dir(
+    target: Path,
+    *,
+    config_dir: Path,
+    created: tuple[int, int] | None,
+    reason: str,
+    actor: str,
+) -> Path | None:
+    """Rename a session directory THIS CALL created, and still claims, out of the store.
+
+    WHY THIS EXISTS. ``sync.promote_replica`` creates and claims
+    ``sessions/<new_id>``, then copies a peer's replica into it. When the import
+    door refuses that copy (origin-stamp downgrade failure, a mismatched content
+    digest), the partial tree must leave ``sessions/``: it may still hold stamps
+    reading ``verified: true``, and every listing would offer it as a
+    conversation. It is NOT deleted: the mesh layer never deletes, and the tree is
+    evidence of what a peer sent. That is why neither :func:`hand_off_session_dir`
+    (renames, then deletes) nor :func:`remove_fresh_session_dir` (deletes) fits.
+
+    THE SECURITY BAR (guardrails owner, PR #4169). Every point is checked here,
+    and ANY mismatch refuses, leaving the tree exactly where it is and still
+    claimed:
+
+    1. A rename only (:func:`_rename_noreplace`). Nothing is ever removed except
+       the claim FILE, and only once the tree has landed.
+    2. The source is the directory this call created, still claimed:
+       - ``created`` is the ``(st_dev, st_ino)`` the caller recorded right after
+         creating it, and the ``lstat`` of ``target`` must match it (a name alone
+         proves nothing);
+       - ``target/.session.pid`` must name ``os.getpid()``;
+       - there must be no ``.execution-lease``;
+       - ``target`` must be a real, direct child of ``<config>/sessions``.
+    3. The destination is ``<config>/network/quarantine/<name>``, with no
+       overwrite:
+       - the holding dir must resolve to exactly that path (no symlinked
+         detour);
+       - a destination that already exists is refused, atomically where the
+         kernel allows it.
+       After the rename, the landing's inode is checked against ``created``. A
+       mismatch (something swapped the source between check and rename) is
+       renamed back and reported as a refusal.
+
+    The move happens WHILE CLAIMED (review R2-2): the claim travels with the
+    tree, so no unclaimed copy is ever visible under ``sessions/``.
+
+    Returns:
+    - the landing path once the tree has left ``sessions/``;
+    - ``target`` itself when nothing is there (the desired post-state);
+    - ``None`` on any refusal or rename failure. This is logged, never raised:
+      the caller is already propagating its own refusal and only needs to know
+      whether the claim stays.
+    """
+    target = Path(target)
+    if not os.path.lexists(target):
+        return target
+    config_root = Path(config_dir)
+    holding = config_root / "network" / QUARANTINE_DIRNAME
+    landing = holding / target.name
+    try:
+        if created is None:
+            raise OSError("no creation identity was recorded")
+        st = os.lstat(target)
+        if not stat.S_ISDIR(st.st_mode):
+            raise OSError("not a real directory")
+        if (st.st_dev, st.st_ino) != tuple(created):
+            raise OSError("not the directory this call created (inode mismatch)")
+        store = (config_root / SESSIONS_DIRNAME).resolve(strict=True)
+        if target.resolve(strict=True).parent != store:
+            raise OSError("not a direct child of the session store")
+        if os.path.lexists(target / ".execution-lease"):
+            raise OSError("a lease owns it")
+        claimant = (target / LIVE_MARKER_NAME).read_text(encoding="utf-8").strip()
+        if claimant != str(os.getpid()):
+            raise OSError(f"claimed by {claimant or 'nobody'}, not this process")
+        holding.mkdir(parents=True, exist_ok=True)
+        expected_holding = config_root.resolve(strict=True) / "network" / QUARANTINE_DIRNAME
+        if holding.is_symlink() or holding.resolve(strict=True) != expected_holding:
+            raise OSError("the quarantine directory is not where it should be")
+        if os.path.lexists(landing):
+            raise FileExistsError(errno.EEXIST, "destination exists", os.fspath(landing))
+    except OSError as exc:
+        logger.warning(
+            "session cleanup: REFUSED to quarantine %s (%s); reason=%s actor=%s",
+            target,
+            exc,
+            reason,
+            actor,
+        )
+        return None
+    try:
+        _rename_noreplace(target, landing)
+    except OSError as exc:
+        logger.error(
+            "session cleanup: could not quarantine %s (%s); its claim is kept; reason=%s actor=%s",
+            target,
+            exc,
+            reason,
+            actor,
+        )
+        return None
+    try:
+        moved = os.lstat(landing)
+        swapped = (moved.st_dev, moved.st_ino) != tuple(created)
+    except OSError:
+        swapped = True
+    if swapped:
+        # Something replaced the source between the checks and the rename. Put
+        # back whatever was moved (no-replace, so nothing is clobbered) and refuse.
+        try:
+            _rename_noreplace(landing, target)
+        except OSError:
+            logger.exception("session cleanup: could not restore %s after a swap", target)
+        logger.error(
+            "session cleanup: REFUSED to quarantine %s (it changed during the move); "
+            "reason=%s actor=%s",
+            target,
+            reason,
+            actor,
+        )
+        return None
+    logger.warning(
+        "session cleanup: quarantined %s to %s; reason=%s actor=%s",
+        target.name,
+        landing,
+        reason,
+        actor,
+    )
+    # ``retention.release_session`` only acts under ``sessions/``, so the claim
+    # that travelled with the tree is dropped here, at its landing. Best-effort:
+    # a stale claim outside the store protects nothing and harms nothing.
+    try:
+        (landing / LIVE_MARKER_NAME).unlink()
+    except OSError:
+        pass
+    return landing
 
 
 def remove_fresh_session_dir(
@@ -2175,6 +2383,12 @@ _GUARD_REFUSAL_FALLBACK = (
 #: than an empty answer.
 _DELETE_REFUSAL_FALLBACK = "That conversation could not be deleted, so nothing was removed."
 
+#: ``_guard``'s reason for a session holding a still-answerable ask. Named once
+#: because ``delete_session`` treats it differently from every other guard (it
+#: withdraws the asks rather than refusing); the policy passes still keep it.
+_OPEN_ASK_GUARD = "has an open ask"
+_ARMED_WAKE_GUARD = "has an armed wake"
+
 
 @dataclass(frozen=True)
 class DeleteOutcome:
@@ -2362,6 +2576,7 @@ def delete_session(
 
     children = _subagent_child_count(directory)
     clock = time.time() if now is None else now
+    rehearsed_owner_gone = False
     reason = _guard(directory, config_dir, clock)
     if reason is not None and reason in _KEEP_ALIVE_PREEMPTABLE_GUARDS:
         from local_operator.session.runtime import registry
@@ -2401,6 +2616,7 @@ def delete_session(
         resident = _keep_alive_resident(directory, config_dir)
         if resident is not None:
             if dry_run:
+                rehearsed_owner_gone = True
                 reason = _guard(directory, config_dir, clock, live_owner_gone=True)
             elif _ask_keep_alive_to_leave(resident, directory, actor=actor):
                 reason = _guard(directory, config_dir, clock)
@@ -2414,6 +2630,64 @@ def delete_session(
                     # request's own freshness window, and still not a thing to
                     # leave behind (see ``registry.EXIT_REQUEST_NAME``).
                     registry.remove_exit_request(directory)
+    if reason in (_ARMED_WAKE_GUARD, _OPEN_ASK_GUARD):
+        # SETTLE THE ASKS ONLY WHEN THE DELETE WILL PROCEED (review round 1,
+        # R1/Q1). ``_guard`` stops at its FIRST refusal, and the armed-wake probe
+        # sits before the monitor and spooled-mail probes, so "has an armed wake"
+        # (the asks' own deadline rows) or "has an open ask" says nothing about
+        # the guards behind it. Withdrawing on that alone wrote withdrawals for a
+        # delete that then refused on unread mail -- a kept conversation whose
+        # live question was gone. So every guard EXCEPT the asks' own is
+        # evaluated first (``settling_asks``), with the same owner-gone premise
+        # the rehearsal used above, and a remaining obstacle is the refusal --
+        # for the rehearsal too, so both report one verdict.
+        remaining = _guard(
+            directory,
+            config_dir,
+            clock,
+            live_owner_gone=rehearsed_owner_gone,
+            settling_asks=True,
+        )
+        reason = remaining if remaining is not None else _OPEN_ASK_GUARD
+    if reason == _OPEN_ASK_GUARD:
+        # AN EXPLICIT DELETE SETTLES ITS OWN OPEN QUESTIONS (operator report
+        # 2026-11-24). The guard exists so an AUTOMATIC pass never destroys a
+        # question the user can still answer -- and the policy keeps it. A person
+        # who names this conversation and confirms the delete has decided about
+        # the question too, and refusing them left only a misleading fallback
+        # sentence ("whether that conversation is in use could not be checked":
+        # this reason has no entry in ``_GUARD_REFUSALS``) and a conversation
+        # that could never be removed until the agent's deadline lapsed. So the
+        # asks are WITHDRAWN first (``reason: conversation_deleted`` in the
+        # session's own log, the same event the queue's withdraw writes) and the
+        # guard is re-evaluated: only a withdrawal that did not land keeps the
+        # refusal. A rehearsal writes nothing and reports the delete it would do.
+        if dry_run:
+            reason = None
+        else:
+            from local_operator.asks.orphans import (
+                drop_ask_deadline_wakes,
+                withdraw_open_asks,
+            )
+
+            # THE LAST MOMENT A RUNTIME COULD HAVE CLAIMED IT (review round 1,
+            # R3). A runtime engaging between the guard read above and the
+            # appends below (a phone answer, a wake firing) would otherwise get
+            # withdrawals written behind it and the delete refused afterwards.
+            # There is no engage lock to take from here, so the claim and lease
+            # probes are read once more as close to the write as possible; this
+            # narrows the window to the appends themselves.
+            if _claimed(directory, clock):
+                reason = "claimed by a live process"
+            elif _lease_runtime_alive(directory):
+                reason = "leased by a live process"
+            else:
+                try:
+                    withdraw_open_asks(directory, by=actor or "delete")
+                    drop_ask_deadline_wakes(config_dir, session_id)
+                except Exception:  # noqa: BLE001 -- the re-check below decides
+                    logger.warning("session delete: could not withdraw open asks", exc_info=True)
+                reason = _guard(directory, config_dir, clock)
     if reason is not None:
         return DeleteOutcome(
             session_id=session_id,
@@ -2689,6 +2963,21 @@ def _lease_runtime_alive(directory: Path) -> bool | None:
     return _process_alive(pid)
 
 
+def _only_ask_deadline_wakes(config_dir: Path, session: str) -> bool:
+    """Whether the armed wake is nothing but open asks' deadline rows.
+
+    Imported lazily because ``asks.orphans`` sits above this module; any failure
+    answers ``False`` so the armed-wake refusal stands (unprovable keeps).
+    """
+    from local_operator.asks.orphans import only_ask_deadline_wakes
+
+    try:
+        return only_ask_deadline_wakes(config_dir, session)
+    except Exception:  # noqa: BLE001 -- unprovable keeps the refusal
+        logger.debug("session delete: wake probe failed", exc_info=True)
+        return False
+
+
 def _has_armed_wake(config_dir: Path, session: str) -> bool:
     """Whether a wake for this session can still FIRE (U2).
 
@@ -2847,7 +3136,12 @@ def _has_open_asks(directory: Path) -> bool:
 
 
 def _transcript_write_guard(
-    directory: Path, config_dir: Path, now: float, *, live_owner_gone: bool = False
+    directory: Path,
+    config_dir: Path,
+    now: float,
+    *,
+    live_owner_gone: bool = False,
+    settling_asks: bool = False,
 ) -> str | None:
     """The hazards that make REWRITING this session's transcript unsafe.
     Returns the hazard's name, ``None`` when a writer may proceed.
@@ -2897,7 +3191,9 @@ def _transcript_write_guard(
                 return "claimed by a live process"
             if _lease_runtime_alive(directory):
                 return "leased by a live process"
-        if _has_armed_wake(config_dir, directory.name):
+        if _has_armed_wake(config_dir, directory.name) and not (
+            settling_asks and _only_ask_deadline_wakes(config_dir, directory.name)
+        ):
             return "has an armed wake"
         if _has_armed_monitor(config_dir, directory.name):
             return "has an armed monitor"
@@ -2908,7 +3204,12 @@ def _transcript_write_guard(
 
 
 def _guard(
-    directory: Path, config_dir: Path, now: float, *, live_owner_gone: bool = False
+    directory: Path,
+    config_dir: Path,
+    now: float,
+    *,
+    live_owner_gone: bool = False,
+    settling_asks: bool = False,
 ) -> str | None:
     """The hard guards for DELETION, in one place. Returns the guard's name
     when the directory must be kept, ``None`` when the policy may consider it.
@@ -2931,15 +3232,27 @@ def _guard(
     Everything above the content probes is :func:`_transcript_write_guard`; the
     composition keeps one definition per probe and keeps ``live_owner_gone``
     meaning the same thing to both callers.
+
+    ``settling_asks`` answers "what ELSE refuses?" for the one caller about to
+    withdraw this session's asks itself (``delete_session``'s explicit delete):
+    it skips the open-ask probe and an armed wake made only of those asks'
+    hidden deadline rows, and reads every other guard as it stands. No policy
+    pass passes it; they keep a session with an answerable question.
     """
-    reason = _transcript_write_guard(directory, config_dir, now, live_owner_gone=live_owner_gone)
+    reason = _transcript_write_guard(
+        directory,
+        config_dir,
+        now,
+        live_owner_gone=live_owner_gone,
+        settling_asks=settling_asks,
+    )
     if reason is not None:
         return reason
     try:
         if _has_spooled_mail(directory):
             return "has unread spooled mail"
-        if _has_open_asks(directory):
-            return "has an open ask"
+        if not settling_asks and _has_open_asks(directory):
+            return _OPEN_ASK_GUARD
     except Exception as exc:  # noqa: BLE001 — a guard that cannot answer keeps
         logger.warning("session cleanup: guard failed for %s (%r); keeping it", directory.name, exc)
         return f"guard failed: {type(exc).__name__}"

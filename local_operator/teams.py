@@ -91,7 +91,33 @@ from local_operator.display_labels import validate_label
 from local_operator.model.effort import CANONICAL_EFFORT_TIERS, TIER_EFFORTS
 from local_operator.model.suggestion import ModelNotice, resolve_model_suggestion
 from local_operator.procstate import O_BINARY
+from local_operator.stat_cache import StatFileCache
 from local_operator.types import TeamRegistryLockTimeout, TeamRegistryRecoveryError
+
+# Stat-validated YAML parse cache keyed by ``(path, st_dev, st_ino, st_size,
+# st_mtime_ns)``. Always returns a deep copy so in-place brief hydration
+# (``instructions`` / ``project``) never corrupts the cached metadata row.
+_TEAM_YAML_CACHE: StatFileCache["Team"] = StatFileCache(maxsize=1024)
+
+
+def _clone_team(team: "Team") -> "Team":
+    return team.model_copy(deep=True)
+
+
+def _load_team_yaml(path: Path) -> "Team | None":
+    with path.open("r", encoding="utf-8") as handle:
+        data = yaml.safe_load(handle) or {}
+    if not isinstance(data, dict):
+        return None
+    # Lenient on the member overrides: a hand-edited ``tier``/``effort`` word
+    # degrades to "unset" with a warning instead of raising, because a raising
+    # row is SKIPPED below and the whole team would disappear from every
+    # listing. The id rides along so the warning is emitted once per
+    # (team, field, value) rather than on every refresh.
+    return Team.model_validate(
+        data, context={"team_load": True, "team_id": str(data.get("id") or "")}
+    )
+
 
 logger = logging.getLogger(__name__)
 
@@ -679,6 +705,22 @@ class Team(BaseModel):
             "session ID owner and durable receipt; status on material deltas. Collect "
             "initial review streams before one remediation commit. Read "
             "guide://delivery for preflight and convergence detail."
+        )
+        # Custom managers do not read the seed. Preserve the first escalation
+        # here too, without making the status restate a question the operator
+        # already sees in the conversation.
+        parts.append(
+            "Keep todo `block` reasons as `operator:`, `external:` or `deliberate:`; "
+            "external waits still record who to chase and when/how, and deliberate holds "
+            "still record why work was not started. If a decision only the operator can make "
+            "has not been raised with the operator (a child-only report does not count), ask "
+            "once now if you hold `ask` (exact question, options with consequences, "
+            "recommendation marked, long timeout if appropriate); otherwise state the "
+            "question and your recommendation in your first closing on that gate. Never "
+            "proceed past required approval. Do not repeat an unchanged decision already "
+            "raised with the operator, but do not imply no decision is needed while one is "
+            "still open. On a wake, re-check the gate; a wake never replaces the first ask. "
+            "Do not remind the operator about settled decisions."
         )
         parts.append(
             "Delegate with task(agent='<role>') using the roster below. "
@@ -1557,22 +1599,21 @@ class TeamRegistry:
             # where the files actually live, so it is skipped as invalid
             # rather than trusted.
             path = child / "team.yml"
-            if path.is_symlink() or not path.is_file():
+            try:
+                linfo = os.lstat(path)
+            except OSError:
+                continue
+            if stat.S_ISLNK(linfo.st_mode) or not stat.S_ISREG(linfo.st_mode):
                 continue
             try:
-                with path.open("r", encoding="utf-8") as handle:
-                    data = yaml.safe_load(handle) or {}
-                if not isinstance(data, dict):
-                    continue
-                # Lenient on the member overrides: a hand-edited ``tier``/
-                # ``effort`` word degrades to "unset" with a warning instead of
-                # raising, because a raising row is SKIPPED below and the whole
-                # team would disappear from every listing. The id rides along so
-                # the warning is emitted once per (team, field, value) rather
-                # than on every refresh.
-                team = Team.model_validate(
-                    data, context={"team_load": True, "team_id": str(data.get("id") or "")}
+                team = _TEAM_YAML_CACHE.get_or_load(
+                    path,
+                    _load_team_yaml,
+                    copy_fn=_clone_team,
+                    stat_result=linfo,
                 )
+                if team is None:
+                    continue
                 if team.id != child.name:
                     logger.warning(
                         "ignoring team directory %s: metadata id %s does not match",
@@ -1995,7 +2036,9 @@ class TeamRegistry:
         """
         return self._find_cached_team_by_name(name) or self._find_cached_team_by_alias(name)
 
-    def get_team_by_name(self, name: str, *, recovery_wait: float | None = None) -> Team | None:
+    def get_team_by_name(
+        self, name: str, *, recovery_wait: float | None = None, require_loaded: bool = False
+    ) -> Team | None:
         """Resolve a team by its KEY: casefold name first, alias fallback.
 
         Writers keep the two namespaces disjoint casefolded --
@@ -2003,13 +2046,22 @@ class TeamRegistry:
         team's name or alias, and an alias that equals any team's name or
         another team's alias -- so whichever kind matches, the answer is
         unambiguous. The name-first order makes resolution deterministic even
-        for a hand-edited row the writers' rule predates.
+        for a hand-edited row the writers' rule predates. Identity checks use
+        ``require_loaded``: the metadata-only fallback during a concurrent
+        publish cannot distinguish unread briefs from deliberately empty ones.
         """
         self._refresh_if_needed(wait=recovery_wait)
         team = self._find_cached_team_by_name(name)
         if team is None:
             team = self._find_cached_team_by_alias(name)
-        return self._load_briefs(team) if team is not None else None
+        if team is None:
+            return None
+        team = self._load_briefs(team)
+        if require_loaded and (
+            team.id not in self._briefs_loaded or team is not self._teams.get(team.id)
+        ):
+            return None
+        return team
 
     def _assert_keys_available(
         self,
@@ -2405,6 +2457,7 @@ class TeamRegistry:
                 raise
         except Exception as exc:
             raise Exception(f"Failed to save team metadata: {exc}") from exc
+        _TEAM_YAML_CACHE.invalidate(team_dir / "team.yml")
         self._teams[team_id] = team
         self._briefs_loaded.add(team_id)
         return team
@@ -2533,6 +2586,7 @@ class TeamRegistry:
                 raise ValueError("refusing to delete a symlinked team row")
             if team_dir.exists():
                 shutil.rmtree(team_dir)
+            _TEAM_YAML_CACHE.invalidate(team_dir / "team.yml")
             self._teams.pop(team_id)
             self._briefs_loaded.discard(team_id)
 

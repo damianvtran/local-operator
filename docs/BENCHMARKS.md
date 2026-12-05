@@ -4,9 +4,30 @@ Measurable evidence for the harness's fixed cost and its per-task workload.
 Run these with a real provider key; they hit the live API.
 
 This document measures the *harness*. For the external computer-use benchmark
-— the OSWorld 2.0 apparatus, its sandbox, its evidence rules, and what has and
-has not been measured there — see
-[`docs/benchmarks/osworld_2/README.md`](benchmarks/osworld_2/README.md).
+— the OSWorld 2.0/2.1 apparatus, its sandbox, and its evidence rules — see
+[`docs/benchmarks/osworld_2/README.md`](benchmarks/osworld_2/README.md). For
+the **82/82** OSWorld 2.1 multi-model offline descriptive baseline (recorded
+model spend vs. accuracy summary, split-disclosed XLANG leaderboard context,
+and full per-task data — not a same-model controlled comparison), see
+[`docs/benchmarks/osworld_2/RESULTS_V21_OFFLINE82_2026_12.md`](benchmarks/osworld_2/RESULTS_V21_OFFLINE82_2026_12.md).
+For the preregistration protocol governing future matched same-model
+comparisons (`local-operator` vs. Claude Code and Codex on OSWorld 2.1
+offline-82; not yet executed), see
+[`docs/benchmarks/osworld_2/v2.1/matched-offline82/PROTOCOL.md`](benchmarks/osworld_2/v2.1/matched-offline82/PROTOCOL.md).
+
+## Automation pipeline cost (`benchmarks/automation_pipeline`)
+
+On a 36-record warm catalog batch, local-operator cost less on every paired extraction. The measured cost ratio was **0.4864×** (one-sided 95% upper bounds: Fieller **0.4969×**; bootstrap **0.4960×**).
+
+![Paired catalog extraction: cost composition and ratio bounds.](../benchmarks/automation_pipeline/figures/cost-overview.svg)
+
+| Warmup excluded | local-operator 0.117.5 | Claude Code 2.1.329 |
+|---|---:|---:|
+| Repriced model-token cost | $0.80597 | $1.65697 |
+| Accuracy / grounded fill | 100% / 100% | 100% / 100% |
+| Median wall time | 9.33 s | 7.33 s |
+
+Both ran `ca.anthropic.claude-sonnet-5-5` on Bedrock in `ca-central-1` at medium effort, with the same two tools and no native structured output. The [benchmark kit](../benchmarks/automation_pipeline/README.md) contains the checksummed receipts, scope and caveats, and a zero-spend verification command.
 
 ## Complex-task cost (`scripts/bench_task_cost.py`)
 

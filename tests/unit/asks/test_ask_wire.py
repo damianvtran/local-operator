@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
+from starlette.testclient import TestClient
 
 from local_operator.asks import policy, store
 from local_operator.asks.queue import AskQueue
@@ -685,6 +686,8 @@ def test_the_timeout_row_carries_the_frozen_details() -> None:
             "status": "timed_out",
             "waited_s": 600,
             "urgent": True,
+            "lapsed_while_stopped": True,
+            "questions": _questions(text="Which region?"),
             "text": "the model's own notice",
         },
     )
@@ -695,7 +698,186 @@ def test_the_timeout_row_carries_the_frozen_details() -> None:
     assert rows[0].details["status"] == "timed_out"
     assert rows[0].details["waited_s"] == 600
     assert rows[0].details["urgent"] is True
+    assert rows[0].details["lapsed_while_stopped"] is True
+    assert rows[0].details["questions"] == [{"question": "Which region?"}]
+    assert rows[0].details["severity"] == "warning"
     assert rows[0].details["text"] == "the model's own notice"
+
+    # Legacy timeout rows without `questions` or `lapsed_while_stopped` default cleanly.
+    legacy = CustomMessage(
+        custom_type=ASK_TIMEOUT_MESSAGE_TYPE,
+        id="ask-timeout-a-2",
+        details={
+            "ask_id": "a-2",
+            "status": "timed_out",
+            "waited_s": 300,
+            "urgent": False,
+            "text": "legacy timeout",
+        },
+    )
+    legacy_rows = fold_messages_to_entries([legacy])
+    assert len(legacy_rows) == 1
+    assert legacy_rows[0].details["questions"] == []
+    assert legacy_rows[0].details["lapsed_while_stopped"] is False
+
+
+@pytest.mark.parametrize("case", ["public", "secret-first", "secret-last", "bridge", "site"])
+def test_the_real_deadline_projects_only_display_safe_questions(case: str) -> None:
+    from local_operator.browser_bridge.site_approval import site_ask_question
+    from local_operator.harness.rows import is_bridge_ask_question
+    from local_operator.harness.types import (
+        Content,
+        Message,
+        TextContent,
+        ToolCall,
+        ToolExecutionEndEvent,
+        ToolExecutionStartEvent,
+        ToolResult,
+    )
+    from local_operator.mobile.daemon import MobileDaemon, build_app
+    from local_operator.paths import config_dir
+    from local_operator.session.transcript import TRANSCRIPT_FILENAME, Transcript
+    from local_operator.team_bridge.asks_bridge import enqueue_bridge_request_ask
+
+    # The queue, durable journal and authenticated Relay read are real. Only
+    # delivery to a provider is doubled; the timeout content comes from reconcile.
+    root = config_dir()
+    session, queue = _live_session(root)
+    call_id = "call-test-deadline"
+    public = _questions(text="Which QA region?")[0]
+    hidden_markers: list[str] = []
+    if case == "bridge":
+        hidden_markers = ["Synthetic external words", "test-scope-generation"]
+        result = enqueue_bridge_request_ask(
+            queue,
+            message_id="test-bridge-request",
+            sender="Synthetic reviewer (Fixture Org)",
+            excerpt=hidden_markers[0],
+            scope={"generation": hidden_markers[1]},
+            timeout_raw="2m",
+        )
+    else:
+        questions = [public]
+        if case.startswith("secret-"):
+            secret = _questions(text="Synthetic secret prompt", secret=True)[0]
+            questions.insert(0 if case == "secret-first" else 1, secret)
+            hidden_markers = [public["question"], secret["question"]]
+        elif case == "site":
+            questions = [
+                site_ask_question(
+                    origin="https://fixture.example",
+                    node_name="Synthetic runner",
+                    node_device_id="test-node",
+                    entry_id="test-site-entry",
+                )
+            ]
+        result = queue.enqueue(questions, "2m", tool_call_id=call_id)
+    assert result["ok"]
+    ask_id = result["details"]["ask_id"]
+    record = queue.find(ask_id)
+    assert record is not None
+    clock = getattr(queue, "_test_clock")
+    clock["now"] = record["expires_at"] + 1
+
+    directory = root / "sessions" / "s1"
+    transcript = Transcript(directory)
+    # Exercise the matching receipt projection too, including when an older
+    # producer put a structured Bridge or site question on an Ask tool call.
+    call_args = {
+        "questions": [
+            {key: q[key] for key in ("id", "question", "secret", "question_id") if q.get(key)}
+            for q in record["questions"]
+        ]
+    }
+    output: list[Content] = [TextContent(text="Queued QA ask.")]
+
+    async def persist() -> None:
+        assert await queue.reconcile() == [store.timeout_row_id(ask_id)]
+        assert await queue.reconcile() == []
+        (batch,) = session.batches
+        await transcript.append_messages(
+            [
+                Message.user("Synthetic request"),
+                Message.assistant(
+                    tool_calls=[ToolCall(id=call_id, name="ask", arguments=call_args)],
+                    stop_reason="toolUse",
+                ),
+                Message(role="tool", tool_call_id=call_id, tool_name="ask", content=output),
+            ]
+        )
+        await transcript.append_messages(batch)
+        await transcript.append_message(Message.assistant("Moving on.", stop_reason="stop"))
+
+    try:
+        asyncio.run(persist())
+    finally:
+        transcript.close()
+
+    (timeout,) = session.batches[0]
+    journal = [
+        json.loads(line) for line in (directory / TRANSCRIPT_FILENAME).read_text().splitlines()
+    ]
+    (saved,) = [entry["payload"]["details"] for entry in journal if entry["id"] == timeout.id]
+    assert saved["questions"] == record["questions"] and saved["questions"]
+    assert is_bridge_ask_question(saved["questions"][0]) is (case == "bridge")
+    if case == "site":
+        assert saved["questions"][0]["site"]["origin"] == "https://fixture.example"
+    if case == "bridge":
+        assert saved["questions"][0]["bridge"]["generation"] == hidden_markers[1]
+
+    app = build_app(MobileDaemon(port=0, password="test-only"))
+    with TestClient(app, follow_redirects=False) as client:
+        route = "/api/sessions/s1/history"
+        assert client.get(route).status_code == 401
+        assert client.post("/login", data={"password": "test-only"}).status_code in (200, 303)
+        response = client.get(route)
+        assert response.status_code == 200
+    entries = response.json()["entries"]
+    (wire,) = [entry for entry in entries if entry["id"] == timeout.id]
+    assert wire["kind"] == "ask_timeout"
+    assert wire["details"]["severity"] == "warning"
+    assert wire["details"]["text"] == saved["text"]
+    assert wire["details"]["lapsed_while_stopped"] is False
+    assert all(marker not in json.dumps(wire) for marker in hidden_markers)
+    expected = [] if hidden_markers else [{"question": saved["questions"][0]["question"]}]
+    assert wire["details"]["questions"] == expected
+    fold = ProjectionFold(SessionProjection(session_id="s1", pid=1))
+    fold.fold_history([timeout])
+    assert fold.projection.transcript[0].to_json() == wire
+    assert [entry["kind"] for entry in entries] == ["user", "tool", "ask_timeout", "assistant"]
+    call = entries[1]
+    assert call["tool_state"] == "done"
+    summary = "ask" if hidden_markers else "Which QA region?"
+    if case == "site":
+        summary = "Allow https://fixture.example on Synthetic runner? An agent there asked to open…"
+    assert call["summary"] == summary
+    assert call["ask_caption_safe"] is (not hidden_markers)
+    if case == "public":
+        assert (
+            call["details"]["args"]["questions"] == "[{'id': 'q0', 'question': 'Which QA region?'}]"
+        )
+    for queued in (False, True):
+        live = ProjectionFold(SessionProjection(session_id="s1", pid=1), queued_engine=queued)
+        live.fold_event(
+            ToolExecutionStartEvent(tool_call_id=call_id, tool_name="ask", args=call_args)
+        )
+        if queued:
+            assert live.projection.transcript == []
+        else:
+            (running,) = live.projection.transcript
+            assert running.summary == summary
+            assert running.ask_caption_safe is (not hidden_markers)
+        live.fold_event(
+            ToolExecutionEndEvent(
+                tool_call_id=call_id,
+                tool_name="ask",
+                result=ToolResult(tool_call_id=call_id, tool_name="ask", content=output),
+            )
+        )
+        (settled,) = live.projection.transcript
+        assert settled.summary == summary
+        assert settled.ask_caption_safe is (not hidden_markers)
+        assert settled.details["args"] == call["details"]["args"]
 
 
 def test_the_response_row_carries_the_answer_payload() -> None:
@@ -1341,13 +1523,120 @@ def test_the_yield_measures_the_real_payload_not_a_rebuilt_envelope() -> None:
     assert snapshot.get("asks"), "an under-line frame keeps its asks"
 
     # ...then push it over, by less than the envelope delta the old measurement
-    # got wrong: the asks must give way (the old shape would have kept them).
+    # got wrong: the row must give way (the old shape would have kept it). The
+    # overage is smaller than the row, so the yield stops at step 2 and the
+    # tally — the capability signal — rides (it used to be dropped with the
+    # rows even when the row alone paid for the overage).
     snapshot = payload["snapshot"]
     snapshot["cwd"] += "x" * 200
     assert fs._frame_line_bytes(payload) > limit
     fs._yield_asks_when_the_frame_has_no_room(snapshot, payload)
-    assert "asks" not in snapshot and "asks_open" not in snapshot
+    assert "asks" not in snapshot and snapshot.get("asks_open") == 1
     assert "asks_truncated" not in snapshot, "the flag goes with the rows it describes"
+    assert fs._frame_line_bytes(payload) <= limit
+
+
+def test_the_tally_yields_only_when_the_rows_alone_cannot_pay() -> None:
+    """Step 3, the documented residual: a frame still over once every row is
+    gone drops ``asks_open`` too, and still never claims a clip."""
+    from local_operator.session import frontend_state as fs
+
+    state = FrontendSessionState(
+        session_id="s1",
+        epoch="e",
+        asks=[PendingAskState(**_ask_row(0))],  # type: ignore[arg-type]
+        asks_open=1,
+    )
+    payload = fs.sync_wire_payload(fs.FrontendStateStore(state).subscribe(lambda _u: None).sync)
+    snapshot = payload["snapshot"]
+    limit = fs._MODEL_CATALOGUE_LINE_LIMIT
+    # Over by more than the row AND the tally together.
+    snapshot["cwd"] = "x" * (limit - fs._frame_line_bytes(payload) + 4_000)
+    fs._yield_asks_when_the_frame_has_no_room(snapshot, payload)
+    assert not {"asks", "asks_open", "asks_truncated"} & set(snapshot)
+
+
+def test_the_head_ask_outlives_the_tail_when_the_frame_is_full() -> None:
+    """Step 1: an overage the tail can pay for keeps the HEAD row whole, flags
+    the prefix, and keeps the tally — rather than dropping every ask at once."""
+    from local_operator.session import frontend_state as fs
+
+    rows = [_ask_row(i, questions=2, text="q" * 300) for i in range(3)]
+    state = FrontendSessionState(
+        session_id="s1",
+        epoch="e",
+        asks=[PendingAskState(**row) for row in rows],  # type: ignore[arg-type]
+        asks_open=3,
+    )
+    payload = fs.sync_wire_payload(fs.FrontendStateStore(state).subscribe(lambda _u: None).sync)
+    snapshot = payload["snapshot"]
+    assert len(snapshot["asks"]) == 3
+    limit = fs._MODEL_CATALOGUE_LINE_LIMIT
+    snapshot["cwd"] = "x" * (limit - fs._frame_line_bytes(payload) + 200)
+    fs._yield_asks_when_the_frame_has_no_room(snapshot, payload)
+    assert [row["ask_id"] for row in snapshot["asks"]] == ["a-0000"]
+    assert len(snapshot["asks"][0]["questions"]) == 2, "the head row is never cut inside"
+    assert snapshot["asks_truncated"] is True and snapshot["asks_open"] == 3
+    assert fs._frame_line_bytes(payload) <= limit
+
+
+def _crowded_mirror_state(*, receipts: int, cwd: int = 0) -> FrontendSessionState:
+    """One open ask, its legacy ``pending_gate`` mirror, and a receipt tail."""
+    from local_operator.asks.render import mirror_card
+    from local_operator.session.frontend_state import FrontendUsage, PendingGateState
+
+    row = _ask_row(0, text="Ship the release?")
+    card = mirror_card([row])
+    assert card is not None
+    return FrontendSessionState(
+        session_id="s1",
+        epoch="e",
+        cwd="x" * cwd,
+        asks=[PendingAskState(**row)],  # type: ignore[arg-type]
+        asks_open=1,
+        pending_gate=PendingGateState(
+            kind="ask",
+            request_id=card["request_id"],
+            title=card["title"],
+            options=card["options"],
+        ),
+        usage_components=[FrontendUsage(input_tokens=index + 1) for index in range(receipts)],
+    )
+
+
+def test_the_receipt_tail_gives_way_before_the_ask_the_user_must_answer() -> None:
+    """The remote-ask regression: a busy owner's frame over the line by less
+    than its diagnostic receipt tail shipped with ``asks``/``asks_open``
+    yielded beside the ask-kind ``pending_gate`` mirror, so the desktop drew
+    the legacy dock for a remote ask instead of the Asks panel. The receipt
+    trim ran AFTER the ask yield (#3251), so the ask was dropped to save bytes
+    the tail then gave up anyway. The invariant: while a frame carries an
+    ask-kind mirror and the receipts can still pay, the ask rows ride."""
+    from local_operator.session import frontend_state as fs
+
+    limit = fs._MODEL_CATALOGUE_LINE_LIMIT
+    probe = fs.sync_wire_payload(
+        fs.FrontendStateStore(_crowded_mirror_state(receipts=150)).subscribe(lambda _u: None).sync
+    )
+    receipt_bytes = len(json.dumps(probe["snapshot"]["usage_components"]))
+    # Over the line by ~4 KB: far less than the 150-receipt tail, more than
+    # the one ask row.
+    filler = limit - fs._frame_line_bytes(probe) + 4_000
+    assert 4_000 < receipt_bytes // 2
+    payload = fs.sync_wire_payload(
+        fs.FrontendStateStore(_crowded_mirror_state(receipts=150, cwd=filler))
+        .subscribe(lambda _u: None)
+        .sync
+    )
+    snapshot = payload["snapshot"]
+    assert fs._frame_line_bytes(payload) <= limit
+    assert snapshot["pending_gate"]["kind"] == "ask"
+    assert [row["ask_id"] for row in snapshot["asks"]] == ["a-0000"]
+    assert snapshot["asks_open"] == 1
+    assert "asks_truncated" not in snapshot
+    # The receipts paid instead, oldest first.
+    assert 0 < len(snapshot["usage_components"]) < 150
+    assert snapshot["usage_components"][-1]["input_tokens"] == 150
 
 
 # ---------------------------------------------------------------------------

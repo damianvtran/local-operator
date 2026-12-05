@@ -1,0 +1,1290 @@
+"""The ``guard`` agent tool: Radient Guard status, report drafts, and Q1-Q4 insights.
+
+Guard RFC v0.9 §5.2.4 / §9.2' / §5.6 + Q1-Q4 Observability & Diagnostics.
+
+GATE (rung 3, createIf; AGENTS.md "tool-surface footprint ladder"). Built only
+where :func:`guard.surface.guard_available` holds: the account is on Radient Team
+(the cached, zero-network membership record) AND an org has turned Guard on for
+this member. Everyone else -- signed out, a non-Team account, a Team org that
+never turned Guard on -- gets ``None``: no schema, no description, zero
+``/v1/guard/*`` calls, no file. DEFERRED (``tools/deferral.py``): even where it
+exists, the schema costs only the inventory phrase until ``read tool://guard`` or
+a first call.
+
+WHAT THE MODEL CAN DO, AND WHAT IT CANNOT.
+
+* Member actions (ALL Guard members):
+  - ``status`` -- the passive indicator per org ("sharing", "waiting for your
+    choice", "paused"), from local facts only.
+  - ``report_draft`` -- DRAFT a one-shot report of a closed ``kind``
+    (``credential_exposure``, ``excessive_guardrail``, ``other``) plus optional
+    closed-enum ``detection_category`` / ``rule_source``. No free-text field
+    exists, so a secret cannot ride a report even by mistake. The person sends
+    or discards it in ``/guard``; the tool never sends.
+  - ``my_insights`` -- read ONLY the caller's own models, harnesses, cache hit
+    rate, latency, client version, team/skill freshness, guardrail health, and
+    personal advisories (``GET /v1/guard/me/insights``).
+* Admin actions (ONLY in the schema of an owner/admin of a Team org, and
+  re-checked at call time):
+  - ``open_insights`` -- mint a short-lived Console handoff link.
+  - ``security_events`` -- Q1: credential exposures, guardrail blocks, guardrail
+    posture, attributed live-``admin_share`` members, and advisories.
+  - ``usage_adoption`` -- Q2: model, harness, effort, and team adoption stats.
+  - ``diagnostics`` -- Q3: per-member harness version, stale teams/skills,
+    guardrail posture, cache hit, errors, and advisories.
+  - ``traces`` -- normalized work-session traces and latency breakdowns.
+
+There is NO consent verb: consent, work-team selection, pause/resume, and report
+sending are always person-only choices in ``/guard`` or ``/guard work``.
+
+OUTPUT is model-facing and therefore English by design (AGENTS.md i18n
+exceptions); person-facing strings live in the ``tui.guard`` catalogue.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import datetime as _dt
+import json
+import logging
+import math
+import re
+import unicodedata
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
+
+from local_operator.harness.types import AbortSignal, AgentTool, ToolContext, ToolResult
+
+logger = logging.getLogger(__name__)
+
+TOOL_NAME = "guard"
+
+ADMIN_ACTIONS = (
+    "open_insights",
+    "security_events",
+    "usage_adoption",
+    "diagnostics",
+    "traces",
+)
+
+_ADMIN_ONLY_FIELDS = (
+    "model",
+    "provider",
+    "harness",
+    "effort",
+    "team",
+    "event_type",
+    "severity",
+    "account_id",
+    "limit",
+)
+
+_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_PROVIDER_HARNESS_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
+_MODEL_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,95}$")
+_TEAM_RE = re.compile(r"^[a-zA-Z0-9 _.-]{1,64}$")
+_EVENT_TYPE_RE = re.compile(r"^[a-z0-9_.-]{1,64}$")
+_ACCOUNT_ID_RE = re.compile(r"^[a-zA-Z0-9_.:-]{1,128}$")
+
+# Matches agent-server ``guardTraceMaxLimit = 50`` and user-console ``MAX_TRACES_LIMIT = 50``;
+# higher limits fail with HTTP 400 ``guard_invalid_request``.
+_MAX_TRACES_LIMIT = 50
+
+DetectionCategoryLiteral = Literal[
+    "api_key",
+    "oauth_token",
+    "private_key",
+    "password",
+    "cloud_credential",
+    "database_url",
+    "webhook_secret",
+    "jwt_or_session",
+    "env_secret",
+    "other",
+]
+
+RuleSourceLiteral = Literal[
+    "builtin_dangerous_delete",
+    "builtin_policy_write",
+    "builtin_credential",
+    "user_rule",
+    "org_rule",
+    "model_self_report",
+    "unknown",
+]
+
+EffortLiteral = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+SeverityLiteral = Literal["critical", "high", "medium", "low"]
+
+
+class GuardParams(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal[
+        "status",
+        "report_draft",
+        "my_insights",
+        "open_insights",
+        "security_events",
+        "usage_adoption",
+        "diagnostics",
+        "traces",
+    ] = Field(
+        description=(
+            "status | report_draft (a person sends it in /guard) | my_insights | "
+            "open_insights | security_events | usage_adoption | diagnostics | traces"
+        )
+    )
+    kind: Literal["credential_exposure", "excessive_guardrail", "other"] | None = Field(
+        default=None, description="report_draft: what you observed. No secret or detail is sent."
+    )
+    detection_category: DetectionCategoryLiteral | None = Field(
+        default=None,
+        description="report_draft: optional closed-enum credential category (never secret text).",
+    )
+    rule_source: RuleSourceLiteral | None = Field(
+        default=None,
+        description="report_draft: optional closed-enum guardrail rule source.",
+    )
+    tenant: str | None = Field(
+        default=None, description="Org tenant id; omit when there is one Guard org."
+    )
+    from_day: str | None = Field(
+        default=None, description="Inclusive start UTC day (YYYY-MM-DD) for insight queries."
+    )
+    to_day: str | None = Field(
+        default=None, description="Inclusive end UTC day (YYYY-MM-DD) for insight queries."
+    )
+    model: str | None = Field(default=None, description="Admin filter: model id slug.")
+    provider: str | None = Field(default=None, description="Admin filter: provider slug.")
+    harness: str | None = Field(
+        default=None,
+        description=(
+            "Admin filter (usage_adoption, diagnostics, traces): harness slug "
+            "(e.g. local-operator, claude-code)."
+        ),
+    )
+    effort: EffortLiteral | None = Field(
+        default=None, description="Admin filter: reasoning effort."
+    )
+    team: str | None = Field(default=None, description="Admin filter: team label.")
+    event_type: str | None = Field(
+        default=None, description="Admin filter (security_events): event type slug."
+    )
+    severity: SeverityLiteral | None = Field(
+        default=None, description="Admin filter (security_events): severity."
+    )
+    account_id: str | None = Field(default=None, description="Admin filter: member account id.")
+    limit: int | None = Field(
+        default=None,
+        ge=1,
+        le=200,
+        description="Admin filter: maximum rows to return (security_events: 1-200, traces: 1-50).",
+    )
+
+    @field_validator("from_day", "to_day")
+    @classmethod
+    def _check_day(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        trimmed = value.strip()
+        if not _DAY_RE.fullmatch(trimmed):
+            raise ValueError("must be YYYY-MM-DD")
+        _dt.date.fromisoformat(trimmed)
+        return trimmed
+
+    @field_validator("provider", "harness")
+    @classmethod
+    def _check_slug(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        norm = value.strip().lower()
+        if not _PROVIDER_HARNESS_RE.fullmatch(norm):
+            raise ValueError("must be a lowercase slug (max 32 chars)")
+        return norm
+
+    @field_validator("model")
+    @classmethod
+    def _check_model(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        trimmed = value.strip()
+        if not _MODEL_RE.fullmatch(trimmed):
+            raise ValueError("must be a valid model id slug (max 96 chars)")
+        return trimmed
+
+    @field_validator("team")
+    @classmethod
+    def _check_team(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        trimmed = value.strip()
+        if not _TEAM_RE.fullmatch(trimmed):
+            raise ValueError("must be a bounded team label (max 64 chars)")
+        return trimmed
+
+    @field_validator("event_type")
+    @classmethod
+    def _check_event_type(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        norm = value.strip().lower()
+        if not _EVENT_TYPE_RE.fullmatch(norm):
+            raise ValueError("must be a valid event_type slug")
+        return norm
+
+    @field_validator("account_id")
+    @classmethod
+    def _check_account_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        trimmed = value.strip()
+        if not _ACCOUNT_ID_RE.fullmatch(trimmed):
+            raise ValueError("must be a valid account id")
+        return trimmed
+
+    @model_validator(mode="after")
+    def _check_day_order(self) -> GuardParams:
+        if self.from_day and self.to_day and self.from_day > self.to_day:
+            raise ValueError("from_day must be on or before to_day")
+        return self
+
+    @model_validator(mode="after")
+    def _check_action_filters(self) -> GuardParams:
+        # Enforce agent-server's closed per-endpoint query contract locally so callers
+        # receive an actionable validation error instead of an opaque HTTP 400.
+        if self.action == "traces" and self.limit is not None and self.limit > _MAX_TRACES_LIMIT:
+            raise ValueError(f"limit for traces must be between 1 and {_MAX_TRACES_LIMIT}")
+        if self.action == "security_events" and self.harness is not None:
+            raise ValueError(
+                "harness filter is not supported for security_events "
+                "(supported: from_day, to_day, event_type, severity, account_id, limit)"
+            )
+        return self
+
+
+#: Recommends self-reporting (operator ask 2): every clause changes behaviour.
+#: "Never put the value anywhere" matters because the natural next step after
+#: spotting a leaked key is quoting it; the report needs only the closed enums.
+_DESCRIPTION = (
+    "Radient Guard for this member's Team org. When you notice a credential exposed "
+    "in your work (a key in output, a file, a log) or a guardrail blocking legitimate "
+    "work, draft a report with report_draft: closed kind (and optional bounded "
+    "detection_category/rule_source) only, never the value or any file path. "
+    "A person sends or discards it in /guard; you cannot send it. status shows whether "
+    "this computer shares Guard stats. my_insights returns your own models, harnesses, "
+    "cache hit rate, latency, harness version, teams/skills freshness, guardrail health, "
+    "and personal advisories. See guide://guard."
+)
+
+#: Added only for an owner/admin: exposes org-wide Q1-Q4 read-only insight queries
+#: and Console handoff links. Hidden from regular members' tool schemas.
+_ADMIN_CLAUSE = (
+    " Admin actions (org owners/admins): security_events (Q1 credential leaks, guardrail "
+    "issues, advisories), usage_adoption (Q2 models, harnesses, team adoption), "
+    "diagnostics (Q3 member harness health, stale teams/skills, guardrail posture, "
+    "advisories), traces (work-session latency & usage traces), and open_insights "
+    "(mint a short-lived Console handoff link)."
+)
+
+#: Cap on an org-supplied name in model-facing text (security round 1, S-3).
+_NAME_CAP = 80
+_TEXT_CAP = 240
+_MAX_DISPLAY_ROWS = 25
+
+
+def _safe_text(value: Any, *, cap: int = _TEXT_CAP) -> str:
+    """Flatten arbitrary server/org text to one safe bounded line with no control chars."""
+
+    raw = "" if value is None else str(value)
+    flat = "".join(" " if unicodedata.category(ch)[0] == "C" else ch for ch in raw)
+    flat = " ".join(flat.split())
+    if len(flat) > cap:
+        return flat[: cap - 1] + "…"
+    return flat
+
+
+def _org_label(name: str) -> str:
+    """An org-SUPPLIED name, made inert for model context (security round 1, S-3)."""
+
+    flat = _safe_text(name, cap=_NAME_CAP)
+    return f"org-supplied name {json.dumps(flat, ensure_ascii=False)}"
+
+
+def _tenant_label(tenant: str) -> str:
+    """A tenant id, server-issued but still org-adjacent: quoted and capped too."""
+
+    flat = "".join(ch for ch in str(tenant or "") if unicodedata.category(ch)[0] != "C")
+    return json.dumps(flat[:128], ensure_ascii=False)
+
+
+def _config_dir() -> Path | None:
+    try:
+        from local_operator.paths import config_dir
+
+        return Path(config_dir())
+    except Exception:  # noqa: BLE001 - no config root, no tool
+        return None
+
+
+def _schema(admin: bool) -> dict[str, Any]:
+    schema = GuardParams.model_json_schema()
+    props = schema.get("properties")
+    if not admin and isinstance(props, dict):
+        action = props.get("action") or {}
+        if isinstance(action.get("enum"), list):
+            action["enum"] = [a for a in action["enum"] if a not in ADMIN_ACTIONS]
+        action["description"] = "status | report_draft (a person sends it in /guard) | my_insights"
+        for field_name in _ADMIN_ONLY_FIELDS:
+            props.pop(field_name, None)
+    return schema
+
+
+def _gate() -> tuple[bool, bool]:
+    """``(guard available, owner/admin on a Team org)`` for this machine. Never raises."""
+
+    from local_operator.guard import surface
+
+    root = _config_dir()
+    if not surface.guard_available(root):
+        return False, False
+    return True, bool(surface.guard_insights_tenants(root))
+
+
+def build_guard_tool(context: ToolContext) -> AgentTool | None:
+    """createIf: Guard is on for this member (Team + an org-raised prompt)."""
+
+    del context  # the gate is the machine's membership record, not session state
+    available, admin = _gate()
+    if not available:
+        return None
+    return AgentTool(
+        name=TOOL_NAME,
+        label="Guard",
+        description=_DESCRIPTION + (_ADMIN_CLAUSE if admin else ""),
+        parameters=_schema(admin),
+        approval_tier="read",
+        concurrency="exclusive",
+        interruptible=False,
+        execute=execute_guard,
+    )
+
+
+def _pick_tenant(requested: str | None, candidates: list[tuple[str, str]]) -> tuple[str, str] | str:
+    """The (tenant, name) to act on, or a refusal sentence."""
+
+    if requested:
+        for tenant, name in candidates:
+            if tenant == requested:
+                return tenant, name
+        return f"tenant {_tenant_label(requested)} is not one of this member's Guard orgs."
+    if len(candidates) == 1:
+        return candidates[0]
+    if not candidates:
+        return "no Team org has turned on Radient Guard for this member."
+    names = ", ".join(
+        f"{_tenant_label(tenant)} ({_org_label(name)})" for tenant, name in candidates
+    )
+    return f"several Guard orgs; pass tenant= one of: {names}."
+
+
+def _sanitize_data(value: Any, *, depth: int = 0) -> Any:
+    """Recursively sanitize untrusted server values before placing them in tool details."""
+
+    if depth > 6:
+        return None
+    if isinstance(value, str):
+        return _safe_text(value, cap=_TEXT_CAP)
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, (bool, int)) or value is None:
+        return value
+    if isinstance(value, Mapping):
+        return {
+            _safe_text(k, cap=64): _sanitize_data(v, depth=depth + 1)
+            for k, v in list(value.items())[:100]
+        }
+    if isinstance(value, list):
+        return [_sanitize_data(v, depth=depth + 1) for v in value[:100]]
+    return _safe_text(value, cap=_TEXT_CAP)
+
+
+def _fmt_ratio_pct(value: Any) -> str:
+    """Format a 0..1 ratio (such as ``cache_hit_rate``) as a percentage."""
+
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        val = float(value)
+        if not math.isfinite(val):
+            return "n/a"
+        pct = val * 100.0 if 0.0 <= val <= 1.0 else val
+        return f"{pct:.1f}%"
+    return "n/a"
+
+
+def _fmt_pct_value(value: Any) -> str:
+    """Format a 0..100 percentage value (such as ``adoption_pct``) without rescaling."""
+
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        val = float(value)
+        if not math.isfinite(val):
+            return "n/a"
+        return f"{val:.1f}%"
+    return "n/a"
+
+
+def _fmt_ms(value: Any) -> str:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        val = float(value)
+        if not math.isfinite(val):
+            return "n/a"
+        return f"{int(round(val))}ms"
+    return "n/a"
+
+
+def _fmt_usd(value: Any) -> str:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        val = float(value)
+        if not math.isfinite(val):
+            return "n/a"
+        return f"${val:.2f}"
+    return "n/a"
+
+
+def _finite_number(value: Any) -> float | None:
+    """Return a finite float for non-bool numeric values, else ``None``."""
+
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        val = float(value)
+        if math.isfinite(val):
+            return val
+    return None
+
+
+def _safe_count(value: Any) -> str:
+    """Format a count: ``None`` -> ``'0'``, finite non-bool numeric -> int, else ``'n/a'``."""
+
+    # None preserves Go `omitempty` zero-value semantics on insight/trace payloads.
+    if value is None:
+        return "0"
+    if isinstance(value, bool):
+        return "n/a"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        return str(int(round(value))) if math.isfinite(value) else "n/a"
+    return "n/a"
+
+
+def _compute_member_adoption_pct(members: Any, active_members: float | None) -> str:
+    """Derive 0..100% member adoption for rows that omit ``adoption_pct`` (e.g. ``by_model``)."""
+
+    if active_members is None or active_members <= 0:
+        return "n/a"
+    row_members = _finite_number(members)
+    if row_members is None:
+        return "n/a"
+    pct = min(100.0, max(0.0, 100.0 * row_members / active_members))
+    return _fmt_pct_value(pct)
+
+
+def _quoted_member_label(display_name: Any, email: Any, *, fallback: str = "member") -> str:
+    """Quote untrusted member display_name as data while preserving bounded email."""
+
+    parts: list[str] = []
+    if display_name:
+        name_text = _safe_text(display_name, cap=64)
+        if name_text:
+            parts.append(json.dumps(name_text, ensure_ascii=False))
+    if email:
+        email_text = _safe_text(email, cap=80)
+        if email_text:
+            parts.append(email_text)
+    return " / ".join(parts) if parts else fallback
+
+
+def _member_label_from_row(row: Mapping[str, Any], *, fallback: str = "member") -> str:
+    """Resolve member attribution across ``member_*`` and ``display_name``/``email`` keys."""
+
+    # GuardSecurityEventView and GuardTraceView emit member_name/member_email,
+    # while summary/member rows emit display_name/email. Check both so live
+    # events never fall through to "unattributed" and legacy payloads still work.
+    name = row.get("member_name") or row.get("display_name")
+    if name and not _safe_text(name, cap=64):
+        name = row.get("display_name")
+    email = row.get("member_email") or row.get("email")
+    if email and not _safe_text(email, cap=80):
+        email = row.get("email")
+    return _quoted_member_label(name, email, fallback=fallback)
+
+
+def _format_advisories(advisories: Any) -> list[str]:
+    if not isinstance(advisories, list) or not advisories:
+        return []
+    lines = ["Advisories (server-supplied data):"]
+    for item in advisories[:_MAX_DISPLAY_ROWS]:
+        if not isinstance(item, Mapping):
+            continue
+        sev = _safe_text(item.get("severity") or "info", cap=16).upper()
+        cat = _safe_text(item.get("category") or "", cap=24)
+        code = _safe_text(item.get("code") or "", cap=64)
+        title = _safe_text(item.get("title") or code, cap=120)
+        detail = _safe_text(item.get("detail") or "", cap=_TEXT_CAP)
+        rec = _safe_text(item.get("recommended_action") or "", cap=_TEXT_CAP)
+        header = (
+            f"- [{sev}]"
+            + (f" ({cat})" if cat else "")
+            + f" {json.dumps(title, ensure_ascii=False)}"
+        )
+        if code and code != title:
+            header += f" [{code}]"
+        lines.append(header)
+        if detail:
+            lines.append(f"  Detail (server-supplied): {json.dumps(detail, ensure_ascii=False)}")
+        if rec:
+            lines.append(f"  Recommended (server-supplied): {json.dumps(rec, ensure_ascii=False)}")
+    return lines
+
+
+def _format_my_insights(org_name: str, data: Mapping[str, Any]) -> str:
+    lines = [f"Personal Guard insights for {_org_label(org_name)}:"]
+    window_from = _safe_text(data.get("from") or "", cap=32)
+    window_to = _safe_text(data.get("to") or "", cap=32)
+    latest = _safe_text(data.get("latest_client_version") or "", cap=32)
+    meta: list[str] = []
+    if window_from or window_to:
+        meta.append(f"window={window_from or '?'}..{window_to or '?'}")
+    if latest:
+        meta.append(f"latest_client_version={latest}")
+    if meta:
+        lines.append("Metadata: " + ", ".join(meta))
+
+    summary = data.get("summary")
+    if isinstance(summary, Mapping):
+        parts: list[str] = []
+        for key in ("sessions", "total_sessions", "turns", "input_tokens", "output_tokens"):
+            if key in summary:
+                parts.append(f"{key}={summary[key]}")
+        if "cache_hit_rate" in summary:
+            parts.append(f"cache_hit_rate={_fmt_ratio_pct(summary['cache_hit_rate'])}")
+        if "estimated_usd_cost" in summary:
+            parts.append(f"est_cost={_fmt_usd(summary['estimated_usd_cost'])}")
+        if "median_duration_ms" in summary:
+            parts.append(f"p50={_fmt_ms(summary['median_duration_ms'])}")
+        if "p95_duration_ms" in summary:
+            parts.append(f"p95={_fmt_ms(summary['p95_duration_ms'])}")
+        if parts:
+            lines.append("Summary: " + ", ".join(parts))
+
+    by_model = data.get("by_model")
+    if isinstance(by_model, list) and by_model:
+        lines.append("Models:")
+        for row in by_model[:_MAX_DISPLAY_ROWS]:
+            if not isinstance(row, Mapping):
+                continue
+            prov = _safe_text(row.get("provider") or "", cap=32)
+            model = _safe_text(row.get("model_id") or row.get("model") or "unknown", cap=96)
+            label = f"{prov}/{model}" if prov and not model.startswith(f"{prov}/") else model
+            lines.append(
+                f"- {label}: sessions={row.get('sessions', 0)}, "
+                f"cache_hit={_fmt_ratio_pct(row.get('cache_hit_rate'))}, "
+                f"est_cost={_fmt_usd(row.get('estimated_usd_cost'))}"
+            )
+
+    by_harness = data.get("by_harness")
+    if isinstance(by_harness, list) and by_harness:
+        lines.append("Harnesses:")
+        for row in by_harness[:_MAX_DISPLAY_ROWS]:
+            if not isinstance(row, Mapping):
+                continue
+            harness = _safe_text(row.get("harness") or "unknown", cap=32)
+            versions = row.get("client_versions")
+            ver_str = (
+                ",".join(_safe_text(v, cap=32) for v in versions[:5])
+                if isinstance(versions, list) and versions
+                else "n/a"
+            )
+            lines.append(
+                f"- {harness}: sessions={row.get('sessions', 0)}, versions=[{ver_str}], "
+                f"p50={_fmt_ms(row.get('median_duration_ms'))}, "
+                f"p95={_fmt_ms(row.get('p95_duration_ms'))}"
+            )
+
+    health = data.get("health")
+    if isinstance(health, Mapping):
+        lines.append(
+            "Health: "
+            f"client_version={_safe_text(health.get('client_version') or 'unknown', cap=32)} "
+            f"(behind={bool(health.get('client_version_behind'))}), "
+            f"guardrails_enabled={health.get('guardrails_enabled')}, "
+            f"critical_override={health.get('guardrails_critical_override')}, "
+            f"team_up_to_date={health.get('team_up_to_date')}, "
+            f"stale_teams={health.get('stale_teams_count')}, "
+            f"stale_skills={health.get('stale_skills_count')}, "
+            f"errors={health.get('total_errors', 0)}, "
+            f"retries={health.get('total_retries', 0)}, "
+            f"mcp_unhealthy={health.get('mcp_unhealthy_count', 0)}"
+        )
+
+    lines.extend(_format_advisories(data.get("advisories")))
+    return "\n".join(lines)
+
+
+def _format_security_events(org_name: str, data: Mapping[str, Any]) -> str:
+    lines = [f"Guard security events for {_org_label(org_name)}:"]
+    window_from = _safe_text(data.get("from") or "", cap=32)
+    window_to = _safe_text(data.get("to") or "", cap=32)
+    if window_from or window_to:
+        lines.append(f"Window: {window_from or '?'}..{window_to or '?'}")
+
+    summary = data.get("summary")
+    if isinstance(summary, Mapping):
+        parts = [f"{_safe_text(k, cap=48)}={v}" for k, v in list(summary.items())[:12]]
+        if parts:
+            lines.append("Summary: " + ", ".join(parts))
+
+    by_guardrail = data.get("by_guardrail")
+    if isinstance(by_guardrail, list) and by_guardrail:
+        guardrail_lines: list[str] = []
+        for row in by_guardrail[:_MAX_DISPLAY_ROWS]:
+            if not isinstance(row, Mapping):
+                continue
+            gid_text = _safe_text(row.get("guardrail_id"), cap=96)
+            # Quote untrusted rule ids as JSON data so multi-word names stay inert.
+            gid = json.dumps(gid_text, ensure_ascii=False) if gid_text else "unknown"
+            guardrail_lines.append(
+                f"- {gid}: blocks={_safe_count(row.get('blocks'))}, "
+                f"asks={_safe_count(row.get('asks'))}, "
+                f"errors={_safe_count(row.get('errors'))}, "
+                f"total={_safe_count(row.get('total'))}"
+            )
+        if guardrail_lines:
+            lines.append(f"By guardrail ({len(by_guardrail)}):")
+            lines.extend(guardrail_lines)
+
+    by_member = data.get("by_member")
+    if isinstance(by_member, list) and by_member:
+        member_lines: list[str] = []
+        for row in by_member[:_MAX_DISPLAY_ROWS]:
+            if not isinstance(row, Mapping):
+                continue
+            who_row = _member_label_from_row(row, fallback="unattributed")
+            member_lines.append(
+                f"- {who_row}: "
+                f"credential_exposures={_safe_count(row.get('credential_exposures'))}, "
+                f"guardrail_blocks={_safe_count(row.get('guardrail_blocks'))}, "
+                f"guardrail_asks={_safe_count(row.get('guardrail_asks'))}, "
+                f"excessive_guardrail_reports={_safe_count(row.get('excessive_guardrail_reports'))}"
+            )
+        if member_lines:
+            lines.append(f"By member ({len(by_member)}):")
+            lines.extend(member_lines)
+
+    events = data.get("events")
+    if isinstance(events, list) and events:
+        lines.append(f"Events ({len(events)}):")
+        for ev in events[:_MAX_DISPLAY_ROWS]:
+            if not isinstance(ev, Mapping):
+                continue
+            etype = _safe_text(ev.get("event_type") or ev.get("kind") or "event", cap=64)
+            sev = _safe_text(ev.get("severity") or "", cap=16)
+            when = _safe_text(ev.get("occurred_at") or ev.get("day") or "", cap=32)
+            who = _member_label_from_row(ev, fallback="unattributed")
+            diag_bits: list[str] = []
+            # Include guardrail_id/outcome/team_label/model_id from GuardSecurityEventView
+            # so guardrail_block events identify which rule fired and where.
+            # Quote untrusted free-text/rule labels as JSON data so multi-word values
+            # cannot inject unquoted text into model-facing tool output.
+            for fld, cap, quote in (
+                ("guardrail_id", 96, True),
+                ("outcome", 32, False),
+                ("detection_category", 48, False),
+                ("rule_source", 48, False),
+                ("harness", 48, False),
+                ("model_id", 96, False),
+                ("team_label", 64, True),
+                ("client_version", 48, False),
+                ("guardrails_enabled", 48, False),
+                ("critical_override", 48, False),
+            ):
+                val = ev.get(fld)
+                if val is not None and val != "":
+                    safe_val = _safe_text(val, cap=cap)
+                    if safe_val:
+                        rendered = json.dumps(safe_val, ensure_ascii=False) if quote else safe_val
+                        diag_bits.append(f"{fld}={rendered}")
+            line = f"- [{sev.upper() or 'INFO'}] {etype} at {when} (member={who})"
+            if diag_bits:
+                line += " | " + ", ".join(diag_bits)
+            lines.append(line)
+    else:
+        lines.append("Events: none in this window.")
+
+    lines.extend(_format_advisories(data.get("advisories")))
+    return "\n".join(lines)
+
+
+def _format_usage_adoption(org_name: str, data: Mapping[str, Any]) -> str:
+    lines = [f"Guard usage & adoption for {_org_label(org_name)}:"]
+    window_from = _safe_text(data.get("from") or "", cap=32)
+    window_to = _safe_text(data.get("to") or "", cap=32)
+    if window_from or window_to:
+        lines.append(f"Window: {window_from or '?'}..{window_to or '?'}")
+
+    summary = data.get("summary")
+    if isinstance(summary, Mapping):
+        parts: list[str] = []
+        for k, v in list(summary.items())[:12]:
+            if k == "cache_hit_rate":
+                parts.append(f"{k}={_fmt_ratio_pct(v)}")
+            elif k == "estimated_usd_cost":
+                parts.append(f"{k}={_fmt_usd(v)}")
+            else:
+                parts.append(f"{_safe_text(k, cap=48)}={_safe_text(v, cap=48)}")
+        if parts:
+            lines.append("Summary: " + ", ".join(parts))
+
+    by_harness = data.get("by_harness")
+    if isinstance(by_harness, list) and by_harness:
+        lines.append("By harness:")
+        for row in by_harness[:_MAX_DISPLAY_ROWS]:
+            if not isinstance(row, Mapping):
+                continue
+            harness = _safe_text(row.get("harness") or "unknown", cap=32)
+            top_model = _safe_text(row.get("top_model") or "n/a", cap=96)
+            lines.append(
+                f"- {harness}: sessions={row.get('sessions', 0)}, "
+                f"members={row.get('members', 0)}, "
+                f"adoption={_fmt_pct_value(row.get('adoption_pct'))}, "
+                f"top_model={top_model}, "
+                f"cache_hit={_fmt_ratio_pct(row.get('cache_hit_rate'))}, "
+                f"est_cost={_fmt_usd(row.get('estimated_usd_cost'))}, "
+                f"p50={_fmt_ms(row.get('median_duration_ms'))}"
+            )
+
+    by_model = data.get("by_model")
+    if isinstance(by_model, list) and by_model:
+        # GuardUsageModelRow omits adoption_pct (only GuardUsageHarnessRow carries it),
+        # so derive member adoption % from summary.active_members when absent.
+        active_members = (
+            _finite_number(summary.get("active_members")) if isinstance(summary, Mapping) else None
+        )
+        lines.append("By model:")
+        for row in by_model[:_MAX_DISPLAY_ROWS]:
+            if not isinstance(row, Mapping):
+                continue
+            prov = _safe_text(row.get("provider") or "", cap=32)
+            model = _safe_text(row.get("model_id") or row.get("model") or "unknown", cap=96)
+            label = f"{prov}/{model}" if prov and not model.startswith(f"{prov}/") else model
+            raw_adoption = row.get("adoption_pct")
+            if raw_adoption is not None:
+                adoption_str = _fmt_pct_value(raw_adoption)
+            else:
+                adoption_str = _compute_member_adoption_pct(row.get("members"), active_members)
+            model_line = (
+                f"- {label}: sessions={_safe_count(row.get('sessions'))}, "
+                f"members={_safe_count(row.get('members'))}, "
+                f"adoption={adoption_str}, "
+                f"cache_hit={_fmt_ratio_pct(row.get('cache_hit_rate'))}, "
+                f"est_cost={_fmt_usd(row.get('estimated_usd_cost'))}"
+            )
+            if row.get("median_duration_ms") is not None:
+                p50 = _fmt_ms(row.get("median_duration_ms"))
+                if p50 != "n/a":
+                    model_line += f", p50={p50}"
+            lines.append(model_line)
+
+    by_member = data.get("by_member")
+    if isinstance(by_member, list) and by_member:
+        lines.append(f"By member ({len(by_member)}):")
+        for row in by_member[:_MAX_DISPLAY_ROWS]:
+            if not isinstance(row, Mapping):
+                continue
+            name = _quoted_member_label(row.get("display_name"), row.get("email"))
+            lines.append(
+                f"- {name}: sessions={row.get('sessions', 0)}, "
+                f"top_harness={_safe_text(row.get('top_harness') or 'n/a', cap=32)}, "
+                f"client_version={_safe_text(row.get('client_version') or 'n/a', cap=32)}, "
+                f"last_active={_safe_text(row.get('last_active_at') or 'n/a', cap=32)}"
+            )
+
+    return "\n".join(lines)
+
+
+def _format_diagnostics(org_name: str, data: Mapping[str, Any]) -> str:
+    lines = [f"Guard diagnostics & advisories for {_org_label(org_name)}:"]
+    window_from = _safe_text(data.get("from") or "", cap=32)
+    window_to = _safe_text(data.get("to") or "", cap=32)
+    latest = _safe_text(data.get("latest_client_version") or "", cap=32)
+    meta: list[str] = []
+    if window_from or window_to:
+        meta.append(f"window={window_from or '?'}..{window_to or '?'}")
+    if latest:
+        meta.append(f"latest_client_version={latest}")
+    if meta:
+        lines.append("Metadata: " + ", ".join(meta))
+
+    summary = data.get("summary")
+    if isinstance(summary, Mapping):
+        parts = [f"{_safe_text(k, cap=48)}={v}" for k, v in list(summary.items())[:12]]
+        if parts:
+            lines.append("Summary: " + ", ".join(parts))
+
+    members = data.get("members")
+    if isinstance(members, list) and members:
+        lines.append(f"Members ({len(members)}):")
+        for m in members[:_MAX_DISPLAY_ROWS]:
+            if not isinstance(m, Mapping):
+                continue
+            name = _quoted_member_label(m.get("display_name"), m.get("email"))
+            harnesses = m.get("harnesses")
+            h_str = (
+                ",".join(_safe_text(h, cap=32) for h in harnesses[:4])
+                if isinstance(harnesses, list) and harnesses
+                else "n/a"
+            )
+            lines.append(
+                f"- {name}: sessions={m.get('sessions', 0)}, harnesses=[{h_str}], "
+                f"version={_safe_text(m.get('client_version') or 'n/a', cap=32)} "
+                f"(behind={bool(m.get('client_version_behind'))}), "
+                f"top_model={_safe_text(m.get('top_model') or 'n/a', cap=96)}, "
+                f"team_up_to_date={m.get('team_up_to_date')}, "
+                f"stale_teams={m.get('stale_teams_count')}, "
+                f"stale_skills={m.get('stale_skills_count')}, "
+                f"guardrails_enabled={m.get('guardrails_enabled')}, "
+                f"critical_override={m.get('guardrails_critical_override')}, "
+                f"cache_hit={_fmt_ratio_pct(m.get('cache_hit_rate'))}, "
+                f"p50={_fmt_ms(m.get('median_duration_ms'))}, "
+                f"errors={m.get('total_errors', 0)}, "
+                f"exposures={m.get('credential_exposures', 0)}"
+            )
+    else:
+        lines.append("Members: none assessed in this window.")
+
+    lines.extend(_format_advisories(data.get("advisories")))
+    return "\n".join(lines)
+
+
+def _format_traces(org_name: str, data: Mapping[str, Any]) -> str:
+    lines = [f"Guard traces for {_org_label(org_name)}:"]
+    traces = data.get("traces")
+    if isinstance(traces, list) and traces:
+        lines.append(f"Traces ({len(traces)}):")
+        for tr in traces[:_MAX_DISPLAY_ROWS]:
+            if not isinstance(tr, Mapping):
+                continue
+            day = _safe_text(tr.get("day") or "", cap=16)
+            harness = _safe_text(tr.get("harness") or "unknown", cap=32)
+            prov = _safe_text(tr.get("provider") or "", cap=32)
+            raw_model = _safe_text(tr.get("model_id") or tr.get("model") or "", cap=96)
+            if raw_model:
+                model = (
+                    f"{prov}/{raw_model}"
+                    if prov and not raw_model.startswith(f"{prov}/")
+                    else raw_model
+                )
+            else:
+                model = prov or "n/a"
+            effort = _safe_text(tr.get("effort") or "", cap=16)
+            outcome = _safe_text(tr.get("outcome") or "", cap=24)
+            member = _member_label_from_row(tr, fallback="")
+            team = _safe_text(tr.get("team_label") or "", cap=64)
+            # GuardTraceView returns total_ms; fall back to duration_ms for legacy payloads.
+            duration_ms = (
+                tr.get("total_ms") if tr.get("total_ms") is not None else tr.get("duration_ms")
+            )
+            parts = [f"harness={harness}", f"model={model}"]
+            if effort:
+                parts.append(f"effort={effort}")
+            if member:
+                parts.append(f"member={member}")
+            if team:
+                parts.append(f"team={json.dumps(team, ensure_ascii=False)}")
+            parts.append(f"outcome={outcome}")
+            parts.append(f"duration={_fmt_ms(duration_ms)}")
+            parts.append(f"in={_safe_count(tr.get('input_tokens'))}")
+            parts.append(f"out={_safe_count(tr.get('output_tokens'))}")
+            cache_hit_val = tr.get("cache_hit_rate")
+            if cache_hit_val is not None:
+                cache_hit = _fmt_ratio_pct(cache_hit_val)
+                if cache_hit != "n/a":
+                    parts.append(f"cache_hit={cache_hit}")
+            est_cost_val = tr.get("estimated_usd_cost")
+            if est_cost_val is not None:
+                est_cost = _fmt_usd(est_cost_val)
+                if est_cost != "n/a":
+                    parts.append(f"est_cost={est_cost}")
+            parts.append(f"errors={_safe_count(tr.get('error_count'))}")
+            blocks_num = _finite_number(tr.get("guardrail_blocks"))
+            if blocks_num is not None and blocks_num > 0:
+                blocks_int = int(blocks_num)
+                if blocks_int > 0:
+                    parts.append(f"blocks={blocks_int}")
+            lines.append(f"- {day} | " + ", ".join(parts))
+    else:
+        lines.append("Traces: none in this window.")
+    return "\n".join(lines)
+
+
+async def execute_guard(
+    tool_call_id: str,
+    args: dict[str, Any],
+    signal: AbortSignal | None = None,
+    on_update: Any = None,
+    context: ToolContext | None = None,
+) -> ToolResult:
+    from local_operator.tools.builtin import _error, _validation_error
+
+    del signal, on_update, context
+    try:
+        params = GuardParams(**args)
+    except ValidationError as exc:
+        return _validation_error(tool_call_id, TOOL_NAME, exc)
+
+    from local_operator.guard import surface
+
+    root = _config_dir()
+    # Re-checked per call: the schema was built at session start, and a member
+    # whose org left Team since then must not keep a working tool.
+    if root is None or not surface.guard_available(root):
+        return _error(tool_call_id, TOOL_NAME, "Radient Guard is not available for this account.")
+
+    from local_operator.guard.consent import GuardConsentRefused
+    from local_operator.guard.reports import GuardReportRefused
+
+    try:
+        # Run off the session event loop: eligibility.person_client resolves OAuth via
+        # asyncio.run (which raises RuntimeError on a running loop) and the Guard HTTP
+        # client performs blocking I/O. asyncio.to_thread keeps the session/TUI loop
+        # unblocked and preserves ContextVar state (e.g., _ACTIVE_SESSION) via
+        # contextvars.copy_context().
+        return await asyncio.to_thread(_execute, tool_call_id, params, root)
+    except (GuardConsentRefused, GuardReportRefused) as exc:
+        damaged = exc.code.endswith("_damaged")
+        return _error(
+            tool_call_id,
+            TOOL_NAME,
+            (
+                "Radient Guard's local store on this computer can't be read right now; "
+                "nothing was drafted or sent."
+                if damaged
+                else str(exc)
+            ),
+            details={"action": params.action, "code": exc.code},
+        )
+
+
+def _resolve_transport(root: Path) -> Any:
+    from local_operator.guard import consent as _consent
+
+    return _consent.default_transport(root)
+
+
+def _call_insights_api(
+    tool_call_id: str,
+    *,
+    action: str,
+    tenant: str,
+    org_name: str,
+    root: Path,
+    caller: Any,
+    formatter: Any,
+) -> ToolResult:
+    from local_operator.tools.builtin import _error, _text
+
+    client = _resolve_transport(root)
+    if client is None:
+        return _error(
+            tool_call_id,
+            TOOL_NAME,
+            f"Sign in to Radient to query Guard {action} for {_org_label(org_name)}.",
+            details={"action": action, "tenant": tenant, "code": "guard_signed_out"},
+        )
+    try:
+        raw = caller(client)
+    except Exception as exc:  # noqa: BLE001 -- S-7: never interpolate raw exception text
+        code = _safe_text(getattr(exc, "code", "") or "guard_insights_unavailable", cap=64)
+        return _error(
+            tool_call_id,
+            TOOL_NAME,
+            f"Could not read Guard {action} for {_org_label(org_name)} right now ({code}).",
+            details={"action": action, "tenant": tenant, "code": code},
+        )
+    if not isinstance(raw, Mapping):
+        return _error(
+            tool_call_id,
+            TOOL_NAME,
+            f"Radient returned an invalid Guard {action} response.",
+            details={"action": action, "tenant": tenant, "code": "guard_insights_invalid"},
+        )
+    sanitized = _sanitize_data(raw)
+    return _text(
+        tool_call_id,
+        TOOL_NAME,
+        formatter(org_name, sanitized),
+        details={"action": action, "tenant": tenant, "data": sanitized},
+    )
+
+
+def _execute(tool_call_id: str, params: GuardParams, root: Path) -> ToolResult:
+    from local_operator.guard import surface
+    from local_operator.tools.builtin import _error, _text
+
+    if params.action in ADMIN_ACTIONS:
+        admins = surface.guard_insights_tenants(root)
+        if not admins:
+            return _error(
+                tool_call_id,
+                TOOL_NAME,
+                f"{params.action} is for org owners and admins on Radient Team.",
+                details={"action": params.action, "code": "guard_insights_role"},
+            )
+        picked = _pick_tenant(params.tenant, admins)
+        if isinstance(picked, str):
+            return _error(tool_call_id, TOOL_NAME, picked)
+        tenant, name = picked
+
+        if params.action == "open_insights":
+            try:
+                receipt = surface.request_insights_receipt(root, tenant)
+            except surface.GuardInsightsRefused as exc:
+                # S-7: never interpolate raw exception text; exc.message is closed.
+                return _error(
+                    tool_call_id,
+                    TOOL_NAME,
+                    f"Could not open Guard insights for {_org_label(name)} right now "
+                    f"({exc.code}).",
+                    details={"action": "open_insights", "tenant": tenant, "code": exc.code},
+                )
+            url = receipt["url"]
+            return _text(
+                tool_call_id,
+                TOOL_NAME,
+                f"Guard insights for {_org_label(name)} are in Console: {url}\n"
+                "Give the user this short-lived handoff link. "
+                "Figures are shown there only, after sign-in.",
+                details={
+                    "action": "open_insights",
+                    "tenant": tenant,
+                    "url": url,
+                    "receipt_id": receipt["receipt_id"],
+                    "expires_at": receipt["expires_at"],
+                },
+            )
+
+        if params.action == "security_events":
+            return _call_insights_api(
+                tool_call_id,
+                action="security_events",
+                tenant=tenant,
+                org_name=name,
+                root=root,
+                caller=lambda client: client.get_guard_insights_security_events(
+                    tenant,
+                    from_day=params.from_day,
+                    to_day=params.to_day,
+                    event_type=params.event_type,
+                    severity=params.severity,
+                    account_id=params.account_id,
+                    limit=params.limit,
+                ),
+                formatter=_format_security_events,
+            )
+
+        if params.action == "usage_adoption":
+            return _call_insights_api(
+                tool_call_id,
+                action="usage_adoption",
+                tenant=tenant,
+                org_name=name,
+                root=root,
+                caller=lambda client: client.get_guard_insights_usage(
+                    tenant,
+                    from_day=params.from_day,
+                    to_day=params.to_day,
+                    account_id=params.account_id,
+                    model=params.model,
+                    provider=params.provider,
+                    harness=params.harness,
+                    effort=params.effort,
+                    team=params.team,
+                ),
+                formatter=_format_usage_adoption,
+            )
+
+        if params.action == "diagnostics":
+            return _call_insights_api(
+                tool_call_id,
+                action="diagnostics",
+                tenant=tenant,
+                org_name=name,
+                root=root,
+                caller=lambda client: client.get_guard_insights_diagnostics(
+                    tenant,
+                    from_day=params.from_day,
+                    to_day=params.to_day,
+                    account_id=params.account_id,
+                    harness=params.harness,
+                    team=params.team,
+                ),
+                formatter=_format_diagnostics,
+            )
+
+        # traces
+        return _call_insights_api(
+            tool_call_id,
+            action="traces",
+            tenant=tenant,
+            org_name=name,
+            root=root,
+            caller=lambda client: client.get_guard_insights_traces(
+                tenant,
+                from_day=params.from_day,
+                to_day=params.to_day,
+                account_id=params.account_id,
+                model=params.model,
+                provider=params.provider,
+                harness=params.harness,
+                effort=params.effort,
+                team=params.team,
+                limit=params.limit,
+            ),
+            formatter=_format_traces,
+        )
+
+    states = surface.org_states(root)
+    if params.action == "status":
+        if not states:
+            return _text(tool_call_id, TOOL_NAME, "No Guard org has asked this member to share.")
+        lines = [_status_line(state) for state in states]
+        return _text(
+            tool_call_id,
+            TOOL_NAME,
+            "\n".join(lines),
+            details={
+                "action": "status",
+                "orgs": [
+                    {"tenant": s.tenant, "state": s.state, "reason": s.reason} for s in states
+                ],
+            },
+        )
+
+    if params.action == "my_insights":
+        candidates = [(s.tenant, s.org) for s in states]
+        if not candidates:
+            candidates = [(o.tenant_id, o.tenant_name) for o in surface._team_orgs(root)]
+        picked = _pick_tenant(params.tenant, candidates)
+        if isinstance(picked, str):
+            return _error(tool_call_id, TOOL_NAME, picked)
+        tenant, name = picked
+        return _call_insights_api(
+            tool_call_id,
+            action="my_insights",
+            tenant=tenant,
+            org_name=name,
+            root=root,
+            caller=lambda client: client.get_guard_me_insights(
+                tenant,
+                from_day=params.from_day,
+                to_day=params.to_day,
+            ),
+            formatter=_format_my_insights,
+        )
+
+    # report_draft
+    # MAJOR-6: block agent-created report drafts from unshared, private, or
+    # temporary sessions. (Deliberate settings-only reports in `/guard work`
+    # remain independently available to the user.)
+    from local_operator.guard import work_runtime as _wr
+
+    active_session = _wr.current_work_session()
+    if active_session is not None:
+        if not _wr.is_session_guard_eligible(active_session[0], active_session[1]):
+            return _error(
+                tool_call_id,
+                TOOL_NAME,
+                "Cannot draft a Guard report inside an unshared or private session. "
+                "The user can still send a deliberate one-shot report directly from /guard work.",
+                details={"action": "report_draft", "code": "guard_report_unshared_session"},
+            )
+    if params.kind is None:
+        return _error(
+            tool_call_id,
+            TOOL_NAME,
+            "report_draft needs kind: credential_exposure, excessive_guardrail or other.",
+        )
+    picked = _pick_tenant(params.tenant, [(s.tenant, s.org) for s in states])
+    if isinstance(picked, str):
+        return _error(tool_call_id, TOOL_NAME, picked)
+    tenant, name = picked
+    from local_operator.guard.reports import GuardReports
+
+    draft, created = GuardReports(root).draft(
+        tenant,
+        params.kind,
+        detection_category=params.detection_category,
+        rule_source=params.rule_source,
+    )
+    lead = "Drafted" if created else "Already drafted"
+    details: dict[str, Any] = {
+        "action": "report_draft",
+        "tenant": tenant,
+        "kind": params.kind,
+        "draft_id": draft.id,
+        "sent": False,
+    }
+    if draft.detection_category:
+        details["detection_category"] = draft.detection_category
+    if draft.rule_source:
+        details["rule_source"] = draft.rule_source
+    return _text(
+        tool_call_id,
+        TOOL_NAME,
+        f"{lead} a {params.kind} report for {_org_label(name)}. NOT sent: the user sends or "
+        "discards it in /guard. Tell them so; do not include the credential or any "
+        "detail anywhere.",
+        details=details,
+    )
+
+
+#: Plain reasons for a paused state (copy round 1, C7): §15.4' C9 says never
+#: the enum, and the agent repeats this text to the user.
+_PAUSED_PLAIN = {
+    "entitlement_lapsed": "the Team plan is inactive",
+    "org_off": "the org turned Guard off",
+    "membership_ended": "the user is no longer in the org",
+    "scope_revoked": "the user stopped sharing",
+    "console_revoked": "the user stopped sharing from Console",
+    "revoke_pending": "stopping; waiting for Radient to confirm",
+}
+
+
+def _status_line(state: Any) -> str:
+    from local_operator.guard import surface
+
+    text = {
+        surface.STATE_SHARING: "sharing Guard stats from this computer",
+        surface.STATE_SHARING_PENDING: (
+            "sharing; the org asked for more and the user has not chosen yet (/guard)"
+        ),
+        surface.STATE_WAITING: "waiting for the user's choice in /guard; nothing shared yet",
+        surface.STATE_NOT_SHARING: "the user chose not to share",
+        surface.STATE_WILL_ASK: (
+            "not sharing; the user asked to be asked again, and the org's next prompt "
+            "will appear in /guard"
+        ),
+        surface.STATE_PAUSED: f"paused ({_PAUSED_PLAIN.get(state.reason, 'no reason given')})",
+    }.get(state.state, "unknown")
+    return f"{_org_label(state.org)} (tenant {_tenant_label(state.tenant)}): {text}"
+
+
+__all__ = ["ADMIN_ACTIONS", "GuardParams", "build_guard_tool", "execute_guard"]

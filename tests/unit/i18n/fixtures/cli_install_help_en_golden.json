@@ -3,5 +3,11 @@
   "cli.install_help.prune": "Delete install generations nothing is running from",
   "cli.install_help.keep": "How many unreferenced generations to keep (default: %(default)s; 0 or more). A generation named by a live or saved session, and the one `current` points at, are never removed",
   "cli.install_help.migrate": "Copy this install into the generation layout and point `current` at it",
-  "cli.install_help.status": "Show the install layout: pointer, generations and what a new `lop` would load"
+  "cli.install_help.status": "Show the install layout: pointer, generations and what a new `lop` would load",
+  "cli.install_help.check": "Verify dependency consistency and run an in-process server `/health` check on the current install",
+  "cli.install_help.repair": "Rebuild or reinstall dependencies cleanly when the current install is broken, rolling back to a healthy generation if rebuild fails",
+  "cli.install_help.rollback": "Point `current` back at a verified-healthy previous install generation without deleting any generation",
+  "cli.install_help.force": "Run the repair reinstall even if the current install already passes health checks",
+  "cli.install_help.generation": "Optional generation directory name to roll back to (defaults to the newest verified-healthy previous generation)",
+  "cli.install_help.no_services": "Do not refresh running `lop serve` daemons or supervised services after repairing or rolling back"
 }

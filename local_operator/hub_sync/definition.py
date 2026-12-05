@@ -62,7 +62,14 @@ def definition_revision(kind: str, stable_id: str, fields: Mapping[str, Any]) ->
     if kind not in ("agent", "team", "skill"):
         raise ValueError(f"unknown definition kind {kind!r}")
     names = TEAM_FIELDS if kind == "team" else AGENT_FIELDS
-    payload = {"kind": kind, "id": str(stable_id), "fields": _canonical(fields, names)}
+    authored = _canonical(fields, names)
+    if kind == "agent":
+        from local_operator.model.suggestion import ROLE_SUGGESTION_FIELDS
+
+        # Preserve revision tokens and reverts for existing rows without local
+        # routing choices. Once a choice exists, it must participate in CAS.
+        authored.update({key: fields[key] for key in ROLE_SUGGESTION_FIELDS if fields.get(key)})
+    payload = {"kind": kind, "id": str(stable_id), "fields": authored}
     body = json.dumps(
         payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
     )

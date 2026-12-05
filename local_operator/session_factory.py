@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextvars
 import functools
 import inspect
 import json
@@ -39,11 +40,11 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, cast
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Coroutine, cast
 
 from local_operator.ansi import sanitize_prompt_line
 
@@ -55,7 +56,11 @@ from local_operator.ecosystem_instructions import (
     read_ecosystem_instructions,
 )
 from local_operator.harness.approval import ApprovalUnavailableError
-from local_operator.harness.rows import is_harness_chrome, is_harness_notice_row
+from local_operator.harness.rows import (
+    is_harness_chrome,
+    is_harness_injection,
+    is_harness_notice_row,
+)
 from local_operator.harness.types import AgentMessage, Message
 
 # Imported as an alias: ``config_dir`` is a parameter/local name in other
@@ -185,6 +190,13 @@ _WARM_IMPORTS: tuple[str, ...] = (
     "httpx",
     "httpcore",
     "truststore",
+    # The cold open of a team-bound session checks the profile catalogue is
+    # complete before painting the team (``AttachedSession._cold_bound_team`` ->
+    # ``AgentRegistry.require_complete_metadata``). ~12 ms own time, no
+    # module-scope side effect (``AgentRegistry`` only touches disk when
+    # constructed), and it pulls ``local_operator.jsonl`` with it; the standby
+    # runtime already warms it via ``_WARM_EXTRA``.
+    "local_operator.agents",
     "local_operator.classification",
     "local_operator.compaction.api",
     "local_operator.mcp.manager",
@@ -194,6 +206,10 @@ _WARM_IMPORTS: tuple[str, ...] = (
     "local_operator.monitors.store",
     "local_operator.network.credentials.placement",
     "local_operator.network.identity",
+    # The cold open reads the session's local team binding before it may paint
+    # a team in force (``AttachedSession._cold_bound_team``); light module, no
+    # module-scope side effect.
+    "local_operator.network.move_team",
     "local_operator.providers.auth_store",
     "local_operator.session.session",
     "local_operator.session.tail_anchor",
@@ -201,6 +217,24 @@ _WARM_IMPORTS: tuple[str, ...] = (
     "local_operator.teams",
     "local_operator.tools.registry",
 )
+
+
+#: Process-wide latch set once :func:`warm_session_imports` (or standby child
+#: pre-warming) has imported :data:`_WARM_IMPORTS` and warmed the tokenizer.
+#: Lets adopted standby runtimes skip a redundant worker-thread warm hop in
+#: :func:`~local_operator.session.runtime.serving.spawn_owned_session`.
+_SESSION_IMPORTS_WARMED = False
+
+
+def session_imports_warmed() -> bool:
+    """Return True once session-factory imports and tokenizer are already warm."""
+    return _SESSION_IMPORTS_WARMED
+
+
+def mark_session_imports_warmed() -> None:
+    """Record that this process already warmed ``_WARM_IMPORTS`` and tokenizer."""
+    global _SESSION_IMPORTS_WARMED
+    _SESSION_IMPORTS_WARMED = True
 
 
 def warm_session_imports() -> None:
@@ -262,6 +296,14 @@ def warm_session_imports() -> None:
         warm_bytecode_cache_in_background()
     except Exception:  # noqa: BLE001 — a warm-up must never be the failure
         logger.debug("bytecode prewarm skipped", exc_info=True)
+
+    mark_session_imports_warmed()
+
+
+#: Original unpatched implementation reference so tests monkeypatching
+#: ``session_factory.warm_session_imports`` still observe their spy even after
+#: an earlier test in the same worker already warmed the process.
+_WARM_SESSION_IMPORTS_IMPL = warm_session_imports
 
 
 def coerce_compaction_settings(raw: object) -> CompactionSettings | None:
@@ -736,7 +778,7 @@ def resolve_hosting_model_with_source(
             from local_operator.model.defaults import default_model_for
 
             provider = flag_hosting or saved.provider
-            model = flag_model or default_model_for(provider)
+            model = flag_model or default_model_for(provider, config_dir=config_manager.config_dir)
             if get_provider_definition(provider) is None:
                 raise HostingUnknownError(
                     _unknown_hosting_message(provider, "flag"), provider, "flag"
@@ -751,6 +793,12 @@ def resolve_hosting_model_with_source(
             if not model:
                 raise ModelNotConfiguredError(_no_model_message(provider), provider)
             return provider, model, "flag"
+        if saved.auth_route_default:
+            from local_operator.model.defaults import RouteDefaultModel
+
+            # Keep the cold frame's provisional selector until dispatch knows
+            # the winning credential. This is not a literal user choice.
+            return saved.provider, RouteDefaultModel(saved.model_id), "resume"
         return saved.provider, saved.model_id, "resume"
 
     # NO usable stored selection. Fall back to the birth precedence — but first ask
@@ -813,6 +861,22 @@ def resolve_hosting_model_with_source(
         agent_model or flag_model or team_model or config_manager.get_config_value("model_name")
     )
     if not hosting:
+        # Nothing chose a hosting: let Bedrock's documented self-enable rule
+        # (``bedrock/<id>`` model id, or its explicit env signal with Bedrock
+        # the only credentialed provider) fill it in before giving up. Lives
+        # BELOW the whole precedence above, so it can never override a choice.
+        from local_operator.providers.bedrock.auto_select import implied_bedrock_hosting
+
+        # getattr, not attribute access: callers (the SDK and its tests) pass
+        # lighter config-shaped objects with only ``get_config_value``, and this
+        # preflight must reach its own HostingNotConfiguredError, never die on
+        # an AttributeError first. No dir means prefix-only inference.
+        implied = implied_bedrock_hosting(
+            model_name, config_dir=getattr(config_manager, "config_dir", None)
+        )
+        if implied is not None:
+            hosting, model_name = implied
+    if not hosting:
         raise HostingNotConfiguredError("Hosting platform is not configured.")
     # Validate the RESOLVED hosting here, in the same preflight that already
     # catches the not-configured case, rather than letting a garbage value sail
@@ -855,7 +919,9 @@ def resolve_hosting_model_with_source(
         # errors, and its message now names current models to choose from.
         from local_operator.model.defaults import default_model_for
 
-        model_name = default_model_for(hosting)
+        model_name = default_model_for(
+            hosting, config_dir=getattr(config_manager, "config_dir", None)
+        )
         if not model_name:
             # RECOVERABLE, not fatal: a provider with no known default is a
             # config the user can still fix from inside the app (`/model`), and
@@ -1035,10 +1101,20 @@ def _make_request_approval(yolo: bool) -> Callable[[str, str], Awaitable[bool]]:
             # --yolo approves tool calls, never an account profile save: that
             # card must reach a person (``never_auto_approved``), so it takes
             # the interactive path — a y/N on a tty, a typed refusal without.
-            from local_operator.harness.approval import never_auto_approved
+            from local_operator.harness.approval import (
+                ask_approval,
+                never_auto_approved,
+            )
 
             if never_auto_approved(tool_name):
-                return await _make_request_approval(False)(tool_name, description)
+                return await ask_approval(
+                    _make_request_approval(False),
+                    tool_name,
+                    description,
+                    None,
+                    taint_raised=taint_raised,
+                    bridge_latched=bridge_latched,
+                )
             return True
 
         return auto_approve
@@ -1102,6 +1178,42 @@ def _make_request_approval(yolo: bool) -> Callable[[str, str], Awaitable[bool]]:
                 tool_name,
             )
             return False
+        from local_operator.harness.approval import (
+            COMMUNITY_POST_GATE,
+            VAULT_SHARE_GATE,
+        )
+
+        if tool_name in (COMMUNITY_POST_GATE, VAULT_SHARE_GATE):
+            # A community post or Vault share card is approved for its EXACT
+            # fields, so the one-line prompt below cannot carry it:
+            # ``sanitize_prompt_line`` flattens and cuts at 500 characters with
+            # no marker, and a ``y`` would then approve fields the person never
+            # saw (review R2-1 for community posts, S-3 for Vault share
+            # ``ttl_seconds`` / ``source_username_secret``). Print the whole
+            # card, line by line, BEFORE the question instead. Each line is
+            # still sanitised (escapes, Cf characters), but it is never cut:
+            # the limit is ``sys.maxsize``, not the line's raw length, because
+            # sanitising EXPANDS each invisible Cf character into a visible
+            # ``\\u200d``-style escape (1 char -> 6) before the limit applies,
+            # so a raw-length limit silently dropped the tail of any line with
+            # a zero-width joiner, direction mark or soft hyphen (review R3-1).
+            card_lines = [
+                sanitize_prompt_line(line, limit=sys.maxsize) for line in description.splitlines()
+            ]
+            question = (
+                "Publish the community post shown above in full? [y/N] "
+                if tool_name == COMMUNITY_POST_GATE
+                else "Share this secret to Radient Vault as shown above? [y/N] "
+            )
+            try:
+                await asyncio.to_thread(print, "\n".join(card_lines), flush=True)
+                answer = await asyncio.to_thread(
+                    input,
+                    "{}{}".format(_bridge_notice_prefix(bridge_latched), question),
+                )
+            except (EOFError, KeyboardInterrupt):
+                return False
+            return answer.strip().lower() in ("y", "yes")
         try:
             # Sanitised HERE as well as at the source. This is a second
             # human-facing approval surface, it renders onto a real terminal
@@ -1136,6 +1248,47 @@ def _payload_user_text(payload: dict[str, Any]) -> str:
     return "".join(block.get("text", "") for block in blocks if isinstance(block, dict)).strip()
 
 
+def _is_routing_chrome(payload: dict[str, Any], text: str) -> bool:
+    # Session owns the durable ingress stamp; import lazily like the other
+    # Session-only helpers so loading this factory does not pull in the runtime.
+    from local_operator.session.session import INPUT_SURFACE_KEY, INPUT_SURFACES
+
+    provider_payload = payload.get("provider_payload")
+    surface = (
+        provider_payload.get(INPUT_SURFACE_KEY) if isinstance(provider_payload, Mapping) else None
+    )
+    if isinstance(surface, str) and surface != "unknown" and surface in INPUT_SURFACES:
+        # A known human surface can quote legacy chrome verbatim. Only an
+        # explicit injection stamp overrides that provenance; never the wording.
+        return is_harness_injection(payload)
+    # Missing or unknown provenance still needs to recognize older notices and
+    # continuations, so replay doesn't hand the harness its own text to route.
+    return is_harness_notice_row(payload) or is_harness_chrome(text)
+
+
+def _knowledge_task_id(transcript: Any, indexed_user: Any) -> str | None:
+    """Resolve advisory ownership without changing the transcript's raw user index."""
+    if indexed_user is None:
+        return None
+    try:
+        payload = getattr(indexed_user, "payload", None) or {}
+        if not _is_routing_chrome(payload, _payload_user_text(payload)):
+            return indexed_user.id
+        # The latest raw user row can be a durable continuation or notice. Look
+        # behind it, not just at the last cached owner: a real user can have arrived
+        # between provider steps before this chrome was appended.
+        from local_operator.session.transcript import entries_newest_first
+
+        for entry in entries_newest_first(transcript):
+            payload = getattr(entry, "payload", None) or {}
+            if getattr(entry, "type", None) == "message" and payload.get("role") == "user":
+                if not _is_routing_chrome(payload, _payload_user_text(payload)):
+                    return entry.id
+    except Exception:  # noqa: BLE001 — a malformed journal falls back to the indexed identity
+        return indexed_user.id
+    return None
+
+
 def _image_routing_context(transcript: Any) -> str | None:
     """Bounded reference metadata and user context, never pixels or file names.
 
@@ -1147,7 +1300,9 @@ def _image_routing_context(transcript: Any) -> str | None:
     """
     try:
         users = []
-        for entry in reversed(transcript.entries()):
+        from local_operator.session.transcript import entries_newest_first
+
+        for entry in entries_newest_first(transcript):
             payload = getattr(entry, "payload", None) or {}
             if getattr(entry, "type", None) != "message" or payload.get("role") != "user":
                 continue
@@ -1192,19 +1347,20 @@ def _latest_user_query(transcript: Any) -> str:
     prose would search the skills index for "[model switch] You are now
     running as …" and freeze the result against it as the block's task id.
     The same holds for a CHROME prompt that lost its stamp — a goal
-    continuation a pre-stamp build spooled reads as a plain user row — so the
-    scan also applies the shared :func:`is_harness_chrome` recogniser.
+    continuation a pre-stamp build spooled reads as a plain user row — but
+    not for a known human input surface quoting that same wording. Query and
+    task ownership use the same provenance check before legacy text matching.
     """
     try:
         # Production transcripts index these at durable append time. Keep the
         # historical fallback for embedders/test stores exposing entries only.
-        if hasattr(transcript, "latest_user_entry"):
+        indexed = hasattr(transcript, "latest_user_entry")
+        if indexed:
             newest_user = transcript.latest_user_entry()
             candidates: Any = [transcript.latest_entry("compaction"), newest_user]
             newest_payload = getattr(newest_user, "payload", None) or {}
-            if newest_user is not None and (
-                is_harness_notice_row(newest_payload)
-                or is_harness_chrome(_payload_user_text(newest_payload))
+            if newest_user is not None and _is_routing_chrome(
+                newest_payload, _payload_user_text(newest_payload)
             ):
                 # The indexed path names ONE user row, so a notice OR a chrome
                 # prompt there would end the scan with nothing to select on.
@@ -1217,6 +1373,7 @@ def _latest_user_query(transcript: Any) -> str:
     except Exception:  # noqa: BLE001 — degradation is the contract
         return ""
     user_text = ""
+    found_user = False
     summary = ""
     for entry in reversed(entries):
         entry_type = getattr(entry, "type", None)
@@ -1242,20 +1399,14 @@ def _latest_user_query(transcript: Any) -> str:
                         edge = candidate.strip()[-2000:]
                         break
             summary = edge or str(payload.get("summary", "")).strip()
-        if not user_text and entry_type == "message" and payload.get("role") == "user":
-            if is_harness_notice_row(payload):
-                continue
+        if not found_user and entry_type == "message" and payload.get("role") == "user":
             candidate = _payload_user_text(payload)
-            if is_harness_chrome(candidate):
-                # A harness prompt that lost its stamp — a continuation row a
-                # pre-stamp build spooled — is still not a query the operator
-                # wrote: handing selection the harness's prose searches the
-                # skills index for "Continue working toward this goal: …" and
-                # freezes the block's task id against it. The same shared
-                # recogniser every display surface makes the call with.
-                continue
-            user_text = candidate
-        if user_text and summary:
+            if not _is_routing_chrome(payload, candidate):
+                user_text = candidate
+                # On an indexed transcript, an image-only user row still owns
+                # this query. Chrome above it must not revive the prior task's text.
+                found_user = indexed or bool(user_text)
+        if found_user and summary:
             break
     return "\n".join(part for part in (user_text, summary) if part)
 
@@ -1285,7 +1436,11 @@ def _latest_compaction_id(transcript: Any) -> str | None:
     return None
 
 
-def _env_details(cwd: str | None = None, session_id: str = "") -> str:
+def _env_details(
+    cwd: str | None = None,
+    session_id: str = "",
+    tool_names: Collection[str] | None = None,
+) -> str:
     """Volatile environment facts for the env block (date rides there too,
     added by ``build_system_blocks``). Kept tiny and byte-stable within a
     run: no timestamps, no process ids. ``cwd`` comes from the session's
@@ -1307,17 +1462,27 @@ def _env_details(cwd: str | None = None, session_id: str = "") -> str:
     caller with no transcript directory to name gets. The benchmark harness is
     NOT such a caller: ``scripts/bench_context_budget.py`` hand-builds its own
     env text rather than calling here, which is why the ratchet does not price
-    the extra line."""
+    the extra line.
+
+    ``tool_names`` is the session's tool membership; when given, each line
+    ships only where a held tool can use it (``prompts_api.env_detail_flags``),
+    so an MCP-only run's env block is the date and model alone. ``None`` keeps
+    every line."""
     import platform
 
-    text = (
-        f"Platform: {platform.system()} {platform.release()} ({platform.machine()})\n"
-        f"Python: {platform.python_version()}\n"
-        f"Working directory: {cwd if cwd is not None else os.getcwd()}"
-    )
-    if session_id:
-        text += f"\nSession ID: {session_id}"
-    return text
+    from local_operator.prompts_api import env_detail_flags
+
+    workspace, wants_id = env_detail_flags(tool_names)
+    lines: list[str] = []
+    if workspace:
+        lines += [
+            f"Platform: {platform.system()} {platform.release()} ({platform.machine()})",
+            f"Python: {platform.python_version()}",
+            f"Working directory: {cwd if cwd is not None else os.getcwd()}",
+        ]
+    if session_id and wants_id:
+        lines.append(f"Session ID: {session_id}")
+    return "\n".join(lines)
 
 
 #: The SERVER-OWNED shape of a configuration run: the preamble a run is built
@@ -1891,7 +2056,8 @@ DEFAULT_CLASSIFICATION_MAX_CANDIDATES = 12
 #: (:func:`_classification_wait_s`), so a wait budget configured larger than the
 #: call could ever take does not spend itself on nothing. It is NOT a deadline
 #: around the call: killing a call the turn has stopped waiting for would throw away
-#: an answer the next message could have used. Same pinning as above.
+#: advice the same task could still use (legacy unknown ownership also carries),
+#: or prevent the result from filling the service memo. Same pinning as above.
 DEFAULT_CLASSIFICATION_TIMEOUT_MS = 1500
 
 #: ``values.classification.waitMs`` — how long a TURN waits for a recommendation
@@ -1928,8 +2094,8 @@ DEFAULT_CLASSIFICATION_TIMEOUT_MS = 1500
 #: So: an uncached message costs the wait the operator configured (~51 ms, inside the
 #: 100 ms ceiling and AT the 50 ms ideal rather than under it), a message that finds an
 #: answer already in hand costs ~nothing, and a session's first message pays a few tens
-#: of milliseconds once. Anything slower than the wait is delivered by the next message
-#: instead (see ``_harvest_classification``).
+#: of milliseconds once. Anything slower than the wait can reach a later step of
+#: the same task (see ``_harvest_classification``).
 DEFAULT_CLASSIFICATION_WAIT_MS = 50
 
 #: How many background classification calls may be outstanding before the oldest is
@@ -1971,6 +2137,8 @@ class _KnowledgeHooks:
     #: symlink to an outer skill dir was admitted by the reachable walk; QA
     #: round 1, Q2). ``None`` on every ordinary session.
     world_root: Path | None = None
+    skill_manifest_dir: Path | None = None
+    pinned_skill_manifest: dict[str, str] | None = None
     frozen_block: str | None = None
     #: Compaction entry id observed when ``frozen_block`` was computed. A
     #: change here (a new compaction marker) re-opens selection once — the
@@ -2112,18 +2280,64 @@ class _KnowledgeHooks:
     #: Calls that are STILL RUNNING after their own turn stopped waiting. Harvested
     #: with a ``done()`` check — never awaited — on every render of block 3, which is
     #: once per model STEP of the message that started them and once per later user
-    #: message. Each entry carries the task id it was computed for, because whether an
-    #: answer belongs to the message being rendered decides where it is delivered:
-    #: into THIS turn's next step, or onto the next user message.
+    #: message. A superseded task's call can still finish and populate the service
+    #: memo, but a different task must never spend prompt budget on its advice.
     classification_outstanding: list[_OutstandingClassification] = field(default_factory=list)
-    #: Recommendations that have not reached a prompt yet, oldest first. Consumed
-    #: exactly once, by the render that carries them.
-    #: NO ``late`` FLAG: it used to say whether an answer MISSED the message it was
-    #: computed for, and its only reader was the deleted notice sentence's attribution.
-    #: Where an answer goes is decided before it reaches this list
-    #: (``classification_answered_task_id``, and the pending slot itself), so the flag
-    #: was data no code read — the second shape this removal exists to delete.
-    classification_pending: list[Any] = field(default_factory=list)
+    #: Keep the owner until consumption: selection can fail after harvest, and a
+    #: subsequent render may be for a different user task.
+    classification_pending: list[tuple[str | None, Any]] = field(default_factory=list)
+    #: Deferred ``SkillIndex.build()`` coroutines used on runtime boot so
+    #: ``create_session`` publishes its record without paying 100-150 ms of
+    #: vector-cache/embedding work synchronously. Either a post-publication
+    #: background task or the first turn's ``_select_knowledge_block`` drives
+    #: them once via :meth:`ensure_index_built` / :meth:`ensure_agent_hint_index_built`.
+    deferred_index_build: Callable[[], Coroutine[Any, Any, None]] | None = None
+    deferred_agent_hint_build: Callable[[], Coroutine[Any, Any, None]] | None = None
+    _index_build_task: asyncio.Task[None] | None = None
+    _agent_hint_build_task: asyncio.Task[None] | None = None
+
+    @property
+    def has_deferred_index_builds(self) -> bool:
+        """True when either knowledge index still has a deferred build pending."""
+        return self.deferred_index_build is not None or self.deferred_agent_hint_build is not None
+
+    async def ensure_index_built(self) -> None:
+        """Await the single shared deferred build for ``self.index``, if any."""
+        builder = self.deferred_index_build
+        if builder is None:
+            return
+        task = self._index_build_task
+        if task is None:
+            task = asyncio.get_running_loop().create_task(builder())
+            self._index_build_task = task
+        await asyncio.shield(task)
+        if task.done():
+            self.deferred_index_build = None
+
+    async def ensure_agent_hint_index_built(self) -> None:
+        """Await the single shared deferred build for ``self.agent_hint_index``, if any."""
+        builder = self.deferred_agent_hint_build
+        if builder is None:
+            return
+        task = self._agent_hint_build_task
+        if task is None:
+            task = asyncio.get_running_loop().create_task(builder())
+            self._agent_hint_build_task = task
+        await asyncio.shield(task)
+        if task.done():
+            self.deferred_agent_hint_build = None
+
+    async def cancel_deferred_builds(self) -> None:
+        """Cancel and quiet any in-flight deferred index build tasks on session disposal."""
+        for task in (self._index_build_task, self._agent_hint_build_task):
+            if task is None:
+                continue
+            if not task.done():
+                task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001 — teardown proceeds
+                pass
 
 
 #: The capability line a configured MCP server contributes when no release-owned
@@ -2293,6 +2507,8 @@ async def _setup_knowledge(
     warnings_out: list[str],
     cwd: str | Path | None = None,
     world_root: Path | None = None,
+    *,
+    defer_index_build: bool = False,
 ) -> _KnowledgeHooks:
     """Discover and index user skills, packaged guides, and private agent hints.
 
@@ -2361,50 +2577,90 @@ async def _setup_knowledge(
             ),
         )
 
+        def _emit_index_warning(message: str, sink: list[str] | None) -> None:
+            if sink is not None:
+                sink.append(message)
+            else:
+                logger.warning("%s", message)
+
         if resources:
             backend = default_backend_from_env(
                 functools.partial(_knowledge_credential, config_dir=config_dir)
             )
-            try:
-                hooks.index = SkillIndex(resources, backend, cache_dir=config_dir / "cache")
-                await hooks.index.build()
-                warnings_out.extend(hooks.index.warnings)
-            except Exception as exc:  # noqa: BLE001 — direct reads still work
-                hooks.index = None
-                if not isinstance(backend, LocalEmbedder):
-                    warnings_out.append(
-                        f"Knowledge embedding backend failed; using local routing: {exc}"
-                    )
-                    try:
-                        hooks.index = SkillIndex(
-                            resources,
-                            LocalEmbedder(),
-                            cache_dir=config_dir / "cache",
-                        )
-                        await hooks.index.build()
-                    except Exception as fallback_exc:  # noqa: BLE001
-                        warnings_out.append(
-                            "Knowledge selection unavailable, continuing without routing: "
-                            f"{fallback_exc}"
-                        )
+            primary_index = SkillIndex(resources, backend, cache_dir=config_dir / "cache")
+            hooks.index = primary_index
+
+            async def _build_primary(sink: list[str] | None = None) -> None:
+                try:
+                    await primary_index.build()
+                    for warning in primary_index.warnings:
+                        _emit_index_warning(warning, sink)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 — direct reads still work
+                    if hooks.index is primary_index:
                         hooks.index = None
-                else:
-                    warnings_out.append(
-                        f"Knowledge selection unavailable, continuing without routing: {exc}"
-                    )
+                    if not isinstance(backend, LocalEmbedder):
+                        _emit_index_warning(
+                            f"Knowledge embedding backend failed; using local routing: {exc}",
+                            sink,
+                        )
+                        try:
+                            fallback = SkillIndex(
+                                resources,
+                                LocalEmbedder(),
+                                cache_dir=config_dir / "cache",
+                            )
+                            await fallback.build()
+                            if hooks.index is None:
+                                hooks.index = fallback
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as fallback_exc:  # noqa: BLE001
+                            _emit_index_warning(
+                                "Knowledge selection unavailable, continuing without routing: "
+                                f"{fallback_exc}",
+                                sink,
+                            )
+                            if hooks.index is primary_index:
+                                hooks.index = None
+                    else:
+                        _emit_index_warning(
+                            f"Knowledge selection unavailable, continuing without routing: {exc}",
+                            sink,
+                        )
+
+            if defer_index_build:
+                hooks.deferred_index_build = lambda: _build_primary(None)
+            else:
+                await _build_primary(warnings_out)
 
         agent_hints = _registered_agent_hints(agent_registry)
         if agent_hints and "agents" in hooks.guides_by_name:
-            try:
-                hooks.agent_hint_index = SkillIndex(
-                    agent_hints,
-                    LocalEmbedder(),
-                    cache_dir=config_dir / "cache",
-                )
-                await hooks.agent_hint_index.build()
-            except Exception as exc:  # noqa: BLE001 — generic guide routing remains
-                warnings_out.append(f"Registered-agent semantic hints unavailable: {exc}")
-                hooks.agent_hint_index = None
+            hint_index = SkillIndex(
+                agent_hints,
+                LocalEmbedder(),
+                cache_dir=config_dir / "cache",
+            )
+            hooks.agent_hint_index = hint_index
+
+            async def _build_agent_hints(sink: list[str] | None = None) -> None:
+                try:
+                    await hint_index.build()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 — generic guide routing remains
+                    _emit_index_warning(
+                        f"Registered-agent semantic hints unavailable: {exc}",
+                        sink,
+                    )
+                    if hooks.agent_hint_index is hint_index:
+                        hooks.agent_hint_index = None
+
+            if defer_index_build:
+                hooks.deferred_agent_hint_build = lambda: _build_agent_hints(None)
+            else:
+                await _build_agent_hints(warnings_out)
     except Exception as exc:  # noqa: BLE001 — knowledge is optional enrichment
         warnings_out.append(f"Knowledge guides unavailable, continuing without them: {exc}")
         hooks = _KnowledgeHooks()
@@ -2555,6 +2811,61 @@ def _attach_classification(
         hooks.classifier = None
 
 
+@dataclass(frozen=True)
+class _PrefetchedRosterIO:
+    """Read-only disk/registry outputs fetched off-loop for one classification call.
+
+    Populated inside :func:`_prefetch_roster_io` on a worker thread (which never
+    receives or mutates ``_KnowledgeHooks``) and bound via
+    :data:`_PREFETCHED_ROSTER_IO` strictly for the synchronous event-loop
+    :func:`_classification_request` call that consumes it.
+    """
+
+    skill_roots: tuple[Any, ...]
+    skill_config_dir: Path | None
+    world_root: Path | None
+    prev_skills_fp: tuple[object, ...] | None
+    registry: Any
+    skills_fp: tuple[object, ...] | None
+    projects_fp: tuple[int, float] | None
+    discovered_checked: bool
+    discovered_skills: tuple[Any, ...] | None
+    project_rows: tuple[_ClassificationCandidate, ...] | None
+
+    def matches_skills(self, hooks: _KnowledgeHooks) -> bool:
+        return (
+            tuple(getattr(hooks, "skill_roots", ()) or ()) == self.skill_roots
+            and hooks.skill_config_dir == self.skill_config_dir
+            and hooks.world_root == self.world_root
+        )
+
+
+_PREFETCHED_ROSTER_IO: contextvars.ContextVar[_PrefetchedRosterIO | None] = contextvars.ContextVar(
+    "_PREFETCHED_ROSTER_IO", default=None
+)
+
+
+def _skills_fingerprint_for_roots(
+    roots: Sequence[Any],
+    *,
+    skill_config_dir: Path | None,
+    world_root: Path | None,
+) -> tuple[object, ...] | None:
+    if not roots:
+        return None
+    try:
+        from local_operator.skills.discovery import roots_fingerprint
+
+        return roots_fingerprint(
+            list(roots),
+            config_dir=skill_config_dir,
+            boundary=world_root,
+        )
+    except Exception:  # noqa: BLE001 — a fingerprint is an optimisation, never a gate
+        logger.debug("classification: skill fingerprint failed", exc_info=True)
+        return None
+
+
 def _skills_fingerprint(hooks: _KnowledgeHooks) -> tuple[object, ...] | None:
     """The skill tree's change-detector, or ``None`` when there is nothing to watch.
 
@@ -2571,20 +2882,29 @@ def _skills_fingerprint(hooks: _KnowledgeHooks) -> tuple[object, ...] | None:
     raises: a filesystem fault reads as "no fingerprint", which costs a refresh
     rather than a turn.
     """
+    prefetched = _PREFETCHED_ROSTER_IO.get()
+    if prefetched is not None and prefetched.matches_skills(hooks):
+        return prefetched.skills_fp
     roots = list(getattr(hooks, "skill_roots", ()) or ())
-    if not roots:
+    return _skills_fingerprint_for_roots(
+        roots,
+        skill_config_dir=hooks.skill_config_dir,
+        world_root=hooks.world_root,
+    )
+
+
+def _projects_fingerprint_for_registry(registry: Any) -> tuple[int, float] | None:
+    if registry is None:
         return None
     try:
-        from local_operator.skills.discovery import roots_fingerprint
-
-        return roots_fingerprint(
-            roots,
-            config_dir=hooks.skill_config_dir,
-            boundary=hooks.world_root,
-        )
+        fast_fingerprint = getattr(registry, "projects_fingerprint", None)
+        if callable(fast_fingerprint):
+            return cast(tuple[int, float], fast_fingerprint())
+        projects = registry.list_projects()
     except Exception:  # noqa: BLE001 — a fingerprint is an optimisation, never a gate
-        logger.debug("classification: skill fingerprint failed", exc_info=True)
+        logger.debug("classification: project fingerprint failed", exc_info=True)
         return None
+    return (len(projects), max((project.updated_at for project in projects), default=0.0))
 
 
 def _projects_fingerprint(hooks: _KnowledgeHooks) -> tuple[int, float] | None:
@@ -2608,15 +2928,10 @@ def _projects_fingerprint(hooks: _KnowledgeHooks) -> tuple[int, float] | None:
     next read, and a delete of an invisible row changes nothing a session could
     have been told about. The signal is an optimisation, never a gate (m2).
     """
-    registry = hooks.project_registry
-    if registry is None:
-        return None
-    try:
-        projects = registry.list_projects()
-    except Exception:  # noqa: BLE001 — a fingerprint is an optimisation, never a gate
-        logger.debug("classification: project fingerprint failed", exc_info=True)
-        return None
-    return (len(projects), max((project.updated_at for project in projects), default=0.0))
+    prefetched = _PREFETCHED_ROSTER_IO.get()
+    if prefetched is not None and hooks.project_registry is prefetched.registry:
+        return prefetched.projects_fp
+    return _projects_fingerprint_for_registry(hooks.project_registry)
 
 
 def _refresh_knowledge_freshness(hooks: _KnowledgeHooks) -> tuple[object, ...] | None:
@@ -2713,6 +3028,29 @@ def _classification_roster(hooks: _KnowledgeHooks) -> tuple[_ClassificationCandi
     return roster
 
 
+def _discover_skills_for_roots(
+    roots: Sequence[Any],
+    *,
+    skill_config_dir: Path | None,
+    world_root: Path | None,
+) -> list[Any] | None:
+    try:
+        from local_operator.skills.discovery import discover_skills
+
+        if skill_config_dir is None:
+            discovered, _warnings = discover_skills(list(roots), boundary=world_root)
+        else:
+            discovered, _warnings = discover_skills(
+                list(roots),
+                boundary=world_root,
+                config_dir=skill_config_dir,
+            )
+    except Exception:  # noqa: BLE001 — the roster must survive a scan fault
+        logger.debug("classification: live skill rescan failed", exc_info=True)
+        return None
+    return list(discovered) if discovered else None
+
+
 def _current_skill_resources(hooks: _KnowledgeHooks) -> list[Any]:
     """The router's resources, plus whatever the skill tree has gained since it indexed.
 
@@ -2743,22 +3081,22 @@ def _current_skill_resources(hooks: _KnowledgeHooks) -> list[Any]:
         or fingerprint == hooks.skills_fingerprint
     ):
         return known
-    try:
-        from local_operator.skills.discovery import discover_skills
-
-        if hooks.skill_config_dir is None:
-            discovered, _warnings = discover_skills(
-                list(hooks.skill_roots), boundary=hooks.world_root
-            )
-        else:
-            discovered, _warnings = discover_skills(
-                list(hooks.skill_roots),
-                boundary=hooks.world_root,
-                config_dir=hooks.skill_config_dir,
-            )
-    except Exception:  # noqa: BLE001 — the roster must survive a scan fault
-        logger.debug("classification: live skill rescan failed", exc_info=True)
-        return known
+    prefetched = _PREFETCHED_ROSTER_IO.get()
+    if (
+        prefetched is not None
+        and prefetched.discovered_checked
+        and prefetched.matches_skills(hooks)
+        and hooks.skills_fingerprint == prefetched.prev_skills_fp
+    ):
+        discovered = (
+            list(prefetched.discovered_skills) if prefetched.discovered_skills is not None else None
+        )
+    else:
+        discovered = _discover_skills_for_roots(
+            list(hooks.skill_roots),
+            skill_config_dir=hooks.skill_config_dir,
+            world_root=hooks.world_root,
+        )
     if not discovered:
         return known
     hooks.skills_by_name.update({skill.name: skill for skill in discovered})
@@ -2953,6 +3291,33 @@ _PROJECT_ROSTER_LIMIT = 12
 _PROJECT_ROSTER_DESCRIPTION_LIMIT = 160
 
 
+def _project_roster_rows_for_registry(registry: Any) -> list[_ClassificationCandidate]:
+    if registry is None:
+        return []
+    try:
+        fast_newest = getattr(registry, "newest_projects", None)
+        if callable(fast_newest):
+            projects = cast(list[Any], fast_newest(_PROJECT_ROSTER_LIMIT))
+        else:
+            projects = registry.list_projects()
+    except Exception:  # noqa: BLE001 — one unreadable store must not fail the roster
+        logger.debug("classification: project roster read failed", exc_info=True)
+        return []
+    ordered = sorted(projects, key=lambda project: (-project.updated_at, project.name.casefold()))
+    rows: list[_ClassificationCandidate] = []
+    for project in ordered[:_PROJECT_ROSTER_LIMIT]:
+        summary = " ".join((project.description or "").split())
+        description = f"{project.status} · {summary}" if summary else str(project.status)
+        if len(description) > _PROJECT_ROSTER_DESCRIPTION_LIMIT:
+            description = description[: _PROJECT_ROSTER_DESCRIPTION_LIMIT - 1].rstrip() + "…"
+        rows.append(
+            _ClassificationCandidate(
+                "project", project.name, description, f"project:{project.name}"
+            )
+        )
+    return rows
+
+
 def _project_roster_rows(hooks: _KnowledgeHooks) -> list[_ClassificationCandidate]:
     """The ``project`` kind's rows: the operator's newest projects (§8).
 
@@ -2974,27 +3339,14 @@ def _project_roster_rows(hooks: _KnowledgeHooks) -> list[_ClassificationCandidat
     the §6-accepted case of a user skill's description (see
     ``_ClassificationCandidate``) — never remote-authored.
     """
-    registry = hooks.project_registry
-    if registry is None:
-        return []
-    try:
-        projects = registry.list_projects()
-    except Exception:  # noqa: BLE001 — one unreadable store must not fail the roster
-        logger.debug("classification: project roster read failed", exc_info=True)
-        return []
-    ordered = sorted(projects, key=lambda project: (-project.updated_at, project.name.casefold()))
-    rows: list[_ClassificationCandidate] = []
-    for project in ordered[:_PROJECT_ROSTER_LIMIT]:
-        summary = " ".join((project.description or "").split())
-        description = f"{project.status} · {summary}" if summary else str(project.status)
-        if len(description) > _PROJECT_ROSTER_DESCRIPTION_LIMIT:
-            description = description[: _PROJECT_ROSTER_DESCRIPTION_LIMIT - 1].rstrip() + "…"
-        rows.append(
-            _ClassificationCandidate(
-                "project", project.name, description, f"project:{project.name}"
-            )
-        )
-    return rows
+    prefetched = _PREFETCHED_ROSTER_IO.get()
+    if (
+        prefetched is not None
+        and prefetched.project_rows is not None
+        and hooks.project_registry is prefetched.registry
+    ):
+        return list(prefetched.project_rows)
+    return _project_roster_rows_for_registry(hooks.project_registry)
 
 
 def _mcp_capability_hint(server: str) -> str:
@@ -3011,6 +3363,102 @@ def _mcp_capability_hint(server: str) -> str:
     from local_operator.mcp.resources import _CAPABILITY_HINTS
 
     return _CAPABILITY_HINTS.get(server.casefold(), _MCP_DEFAULT_CAPABILITY)
+
+
+def _prefetch_roster_io(
+    *,
+    index: Any,
+    known_skills_len: int,
+    mcp_server_names: tuple[str, ...],
+    tool_roster: tuple[_ClassificationCandidate, ...],
+    skill_roots: tuple[Any, ...],
+    skill_config_dir: Path | None,
+    world_root: Path | None,
+    prev_skills_fp: tuple[object, ...] | None,
+    registry: Any,
+    has_cached_roster: bool,
+    cached_key: tuple[Any, ...] | None,
+) -> _PrefetchedRosterIO:
+    """Run all filesystem/registry roster I/O off-loop without touching ``hooks``."""
+    skills_fp = _skills_fingerprint_for_roots(
+        skill_roots,
+        skill_config_dir=skill_config_dir,
+        world_root=world_root,
+    )
+    projects_fp = _projects_fingerprint_for_registry(registry)
+    expected_key: tuple[Any, ...] = (
+        index,
+        known_skills_len,
+        mcp_server_names,
+        skills_fp,
+        projects_fp,
+        tool_roster,
+    )
+    if has_cached_roster and cached_key == expected_key:
+        return _PrefetchedRosterIO(
+            skill_roots=skill_roots,
+            skill_config_dir=skill_config_dir,
+            world_root=world_root,
+            prev_skills_fp=prev_skills_fp,
+            registry=registry,
+            skills_fp=skills_fp,
+            projects_fp=projects_fp,
+            discovered_checked=False,
+            discovered_skills=None,
+            project_rows=None,
+        )
+    discovered: list[Any] | None = None
+    if skills_fp is not None and prev_skills_fp is not None and skills_fp != prev_skills_fp:
+        discovered = _discover_skills_for_roots(
+            skill_roots,
+            skill_config_dir=skill_config_dir,
+            world_root=world_root,
+        )
+    project_rows = tuple(_project_roster_rows_for_registry(registry))
+    return _PrefetchedRosterIO(
+        skill_roots=skill_roots,
+        skill_config_dir=skill_config_dir,
+        world_root=world_root,
+        prev_skills_fp=prev_skills_fp,
+        registry=registry,
+        skills_fp=skills_fp,
+        projects_fp=projects_fp,
+        discovered_checked=True,
+        discovered_skills=tuple(discovered) if discovered is not None else None,
+        project_rows=project_rows,
+    )
+
+
+async def _classification_request_async(
+    hooks: _KnowledgeHooks, query: str
+) -> _RecommendationRequest:
+    """Build a classification request with all disk/registry I/O off the event loop.
+
+    Only immutable inputs and the thread-safe ``ProjectRegistry`` cross into the
+    worker thread; every read and mutation of ``_KnowledgeHooks`` (including
+    ``skills_by_name`` and roster cache updates) happens on the event-loop thread.
+    """
+    index = hooks.index
+    known_skills_len = len(getattr(index, "skills", ()) or ())
+    prefetched = await asyncio.to_thread(
+        _prefetch_roster_io,
+        index=index,
+        known_skills_len=known_skills_len,
+        mcp_server_names=tuple(hooks.mcp_server_names),
+        tool_roster=hooks.tool_roster,
+        skill_roots=tuple(getattr(hooks, "skill_roots", ()) or ()),
+        skill_config_dir=hooks.skill_config_dir,
+        world_root=hooks.world_root,
+        prev_skills_fp=hooks.skills_fingerprint,
+        registry=hooks.project_registry,
+        has_cached_roster=hooks.classification_roster is not None,
+        cached_key=hooks.classification_roster_key,
+    )
+    token = _PREFETCHED_ROSTER_IO.set(prefetched)
+    try:
+        return _classification_request(hooks, query)
+    finally:
+        _PREFETCHED_ROSTER_IO.reset(token)
 
 
 def _classification_request(hooks: _KnowledgeHooks, query: str) -> _RecommendationRequest:
@@ -3143,24 +3591,18 @@ def _task_outcome(task: Any) -> Any | None:
         return None
 
 
+def _classification_owner_matches(owner: str | None, task_id: str | None) -> bool:
+    # A legacy render without identity cannot prove supersession. Keep its
+    # existing carryover on the next unfrozen render, not an in-turn refresh.
+    return owner is None or task_id is None or owner == task_id
+
+
 def _harvest_classification(hooks: _KnowledgeHooks, *, task_id: str | None = None) -> bool:
-    """Move every FINISHED background call into the pending slot. Never blocks.
+    """Queue finished advice for this task without waiting for or cancelling any call.
 
-    Called before every render of block 3 — once per model step of the message that
-    started the call, and once per later user message. ``done()`` is the only test
-    that matters: a turn must never wait for a call it already gave up on, so a call
-    still running stays outstanding and is looked at again. A recommendation with no
-    resources is dropped here rather than queued — it has nothing to deliver, and a
-    session whose answers are always empty must append nothing at all.
-
-    Returns ``True`` when an answer for ``task_id`` ITSELF just arrived. That is the
-    signal :func:`_select_knowledge_block` uses to supersede this turn's frozen block
-    so the NEXT model step of the same turn carries the advisory. Measured on this
-    machine (2026-09-18): the vendor takes 540-1500 ms against a 50 ms wait, so
-    without this the answer for a message could never reach the message — it rode the
-    NEXT user message instead, which is how a Slack question was answered with a
-    suggestion about MCP guides (live child session, `guide://mcp` for a message whose
-    roster clearly contained `mcp://slack`).
+    An answer for this exact task breaks its freeze so the next model step can use
+    it. Calls that are still running stay outstanding: dropping their eventual
+    advice must not interrupt shared in-flight work or prevent memoizing the answer.
     """
     if not hooks.classification_outstanding:
         return False
@@ -3171,16 +3613,14 @@ def _harvest_classification(hooks: _KnowledgeHooks, *, task_id: str | None = Non
             running.append(call)
             continue
         recommendation = _task_outcome(call.task)
+        if not _classification_owner_matches(call.task_id, task_id):
+            continue
         if recommendation is None or not getattr(recommendation, "resources", ()):
             continue
-        # Belongs to the message being rendered, or to one already gone. ``task_id``
-        # is None for callers that never had a task (legacy paths), which keeps their
-        # behaviour: everything harvested is treated as late.
-        in_turn = task_id is not None and call.task_id is not None and call.task_id == task_id
-        hooks.classification_pending.append(recommendation)
-        if in_turn:
+        hooks.classification_pending.append((call.task_id, recommendation))
+        if task_id is not None and call.task_id == task_id:
             hooks.classification_answered_task_id = task_id
-        arrived_in_turn = arrived_in_turn or in_turn
+            arrived_in_turn = True
     hooks.classification_outstanding = running
     return arrived_in_turn
 
@@ -3199,13 +3639,12 @@ async def _classification_recommendation(
 
     THE TURN'S PATIENCE IS NOT THE CALL'S DEADLINE. The turn waits
     ``values.classification.waitMs`` (50 ms by default); the call is bounded by
-    ``values.classification.timeoutMs``, which the service enforces itself. When
+    ``values.classification.timeoutMs``. For the shipped classifier the native probe
+    and either recommendation route share the deadline set at admission. When
     the answer misses the wait, the turn does NOT pay the difference: the call is
     left running (``shield``, so the wait's own cancellation cannot reach it),
-    kept in ``classification_outstanding``, and delivered when this turn renders its
-    knowledge block again — its next model step while the turn runs, else the next user
-    message. Two
-    properties follow:
+    kept in ``classification_outstanding``, and delivered if this task renders its
+    knowledge block again before a different task takes over. Two properties follow:
 
     - the added wall-clock per user message is bounded by the wait, whatever the
       vendor does — measured against a real roster the vendor takes ~250 ms, and
@@ -3237,24 +3676,66 @@ async def _classification_recommendation(
     # requirement on the seam.
     probe = getattr(service, "provider_available", None)
 
-    async def _probe_then_call() -> Any:
-        if probe is not None:
-            try:
-                available = bool(await probe())
-            except Exception:  # noqa: BLE001 — a probe fault must not change the prompt
-                logger.debug("classification: provider probe failed", exc_info=True)
-                available = True
-            if not available:
-                logger.debug(
-                    "classification: no recommender provider has a credential; nothing to ask"
-                )
-                return _NO_PROVIDER
+    vertex_enabled = getattr(service, "vertex_hint_enabled", None)
+    loop = asyncio.get_running_loop()
+    # False still identifies the shipped routing seam: a tripped Vertex
+    # breaker must not disable the foreground's Radient takeover fence.
+    deadline = (
+        loop.time() + _classification_deadline_s(service)
+        if isinstance(vertex_enabled, bool)
+        else None
+    )
+
+    async def _recommend(*, vertex: bool = False) -> Any:
+        if deadline is not None and loop.time() >= deadline:
+            return None
         try:
-            request = _classification_request(hooks, query)
+            # Prefetch disk/registry inputs off the event loop while keeping all
+            # ``_KnowledgeHooks`` reads and mutations on the event-loop thread.
+            request = await _classification_request_async(hooks, query)
         except Exception:  # noqa: BLE001 — a roster fault must not fail a turn
             logger.warning("classification: could not build the request", exc_info=True)
             return None
-        return await _classification_call(service, request)
+        if deadline is None:
+            return await _classification_call(service, request)
+        recommendation = await service.recommend_resources(
+            request, automatic=vertex, deadline=deadline
+        )
+        _log_classification_cost(recommendation)
+        return recommendation
+
+    async def _probe_then_call() -> Any:
+        if probe is not None:
+            try:
+                async with asyncio.timeout_at(deadline):
+                    try:
+                        available = bool(await probe())
+                    except Exception:  # noqa: BLE001 — a probe fault must not change the prompt
+                        logger.debug("classification: provider probe failed", exc_info=True)
+                        available = True
+            except TimeoutError:
+                # No vendor attempt started; do not count discovery against its breaker.
+                return None
+            if deadline is not None and loop.time() >= deadline:
+                # A worker can finish as the timeout callback becomes runnable.
+                # Neither a native hit nor a miss can start a new clock then.
+                return None
+            if not available:
+                if vertex_enabled is True:
+                    # The foreground waited ONLY for the original native path.
+                    # Vertex resolution and inference are never awaited by a
+                    # model step; use the existing same-task late-answer slot.
+                    detached = asyncio.create_task(_recommend(vertex=True))
+                    hooks.classification_outstanding.append(
+                        _OutstandingClassification(detached, task_id)
+                    )
+                    _prune_outstanding(hooks)
+                else:
+                    logger.debug(
+                        "classification: no recommender provider has a credential; nothing to ask"
+                    )
+                return _NO_PROVIDER
+        return await _recommend()
 
     wait_s = _classification_wait_s(hooks, service)
     task = asyncio.create_task(_probe_then_call())
@@ -3272,16 +3753,13 @@ async def _classification_recommendation(
         # (review round 3, N1).
         logger.info(
             "classification: no recommendation within %.0f ms; the turn continues without "
-            "one (an answer that arrives later is delivered to this turn's next step, or — "
-            "if the turn ends first — to the next user message)",
+            "one (a late answer is only useful on a later step of the same task)",
             wait_s * 1000,
         )
         return None
     except asyncio.CancelledError:
         # A cancelled TURN is a user's cancel, and they mean the WORK is over, not
-        # merely that this turn stopped waiting: the answer would otherwise be
-        # delivered onto the next message, which is how a "stop" quietly produces a
-        # recommendation for the question the user walked away from. (The WAIT's own
+        # merely that this turn stopped waiting. (The WAIT's own
         # timeout is the branch above, and it deliberately does NOT do this — "this
         # turn has waited enough" and "throw that work away" are different
         # statements. Review round 2, NIT 1: the comment here used to claim that
@@ -3718,10 +4196,10 @@ def _classification_block(
     noise that costs context and teaches nothing.
 
     ``already`` is the SAME test one step further out: resources an earlier
-    section of THIS prompt already carries. One turn can deliver two answers (the
-    one a previous message harvested, then this message's own), and a shared
-    ``limit`` — the per-message cap minus what has already been spent — is what
-    keeps the pair inside ``maxRecommendations`` instead of doubling it.
+    section of THIS prompt already carries. A render can combine earlier advice
+    for this task (or legacy unknown ownership) with newly arrived advice. The
+    shared ``limit`` — the cap minus what has already been spent — keeps the
+    combined output inside ``maxRecommendations`` instead of doubling it.
 
     ``rendered_urls`` comes back through an OUT-LIST rather than a tuple return, and
     the reason is outside this module: ``tests/unit/classification/test_block_parity.py``
@@ -3866,11 +4344,9 @@ async def _select_knowledge_block(
     layer existed (asserted in ``tests/unit/test_session_factory_classification.py``).
 
     The turn only WAITS ``values.classification.waitMs`` for the answer. An answer
-    that arrives later is not lost: the next admitted user message re-renders this
-    block (that is what the per-message cadence buys here) and the late answer is
-    appended then, which the harness journals as a ``[session-state]`` update —
-    the existing channel for late host state, so nothing here has to rewrite the
-    cached prefix or invent a second notification path.
+    that arrives later can re-render this block for its own task, not a new user
+    task. The harness journals the change as a ``[session-state]`` update without
+    rewriting the cached prefix.
     """
     # A SKILL THE TREE GAINED SINCE THE LAST RENDER, checked BEFORE the freeze below:
     # the freeze is exactly what would hide it, and the fingerprint is the only
@@ -3879,11 +4355,8 @@ async def _select_knowledge_block(
     # query is even handed over, and invalidating after that decision would re-render
     # the block with nothing selected.
     fingerprint = _refresh_knowledge_freshness(hooks)
-    # HARVEST BEFORE THE FREEZE, because a harvest that arrives for THIS task is
-    # exactly what must break it. A call that finished while this session was idle,
-    # or while this message's own turn was running, belongs to the prompt being built:
-    # the first rides in as a late answer, the second as an in-turn one. A ``done()``
-    # check per outstanding call — never a wait.
+    # Harvest before the freeze: an answer for THIS task needs to break it, but
+    # an answer for a superseded task isn't part of the prompt we're building.
     arrived_in_turn = _harvest_classification(hooks, task_id=task_id)
     if (
         hooks.frozen_block is not None
@@ -3900,7 +4373,7 @@ async def _select_knowledge_block(
     already_answered = arrived_in_turn or (
         task_id is not None and hooks.classification_answered_task_id == task_id
     )
-    if arrived_in_turn and not query.strip() and hooks.frozen_query.strip():
+    if arrived_in_turn and hooks.frozen_task_id == task_id and not query.strip():
         # AN IN-TURN ANSWER SUPERSEDES THE FREEZE, so everything below must reproduce the
         # block the freeze replaced — with the same query. The provider decided this render
         # was unchanged and handed ``""``; the query that actually selected the frozen block
@@ -3916,14 +4389,26 @@ async def _select_knowledge_block(
         # historical signature, and there is no globs matching to do without
         # a cwd anyway.
         select_kwargs: dict[str, Any] = {"cwd": Path(cwd)} if cwd else {}
+
+        async def _select_primary() -> list[Skill]:
+            await hooks.ensure_index_built()
+            if hooks.index is None:
+                return []
+            return await hooks.index.select(query, **select_kwargs)
+
+        async def _select_agent_hints() -> list[Skill]:
+            await hooks.ensure_agent_hint_index_built()
+            if hooks.agent_hint_index is None:
+                return []
+            return await hooks.agent_hint_index.select(query, k=1)
+
         if hooks.classifier is not None and not already_answered:
             # Not when this message already has an answer: a second call would duplicate
             # the work and could deliver its own answer later, for a message that already
             # has one.
-            # ONE gather, so the classification's latency is the DIFFERENCE
-            # against the embedder selection rather than the sum (§7 step 2) —
-            # and the request build, which is where the package serializes the
-            # state, happens inside the gathered coroutine for the same reason.
+            # ONE gather across primary skill selection, registered-agent hints,
+            # and classification so their latencies overlap instead of stacking
+            # serially on turn 1 (§7 step 2).
             #
             # The classification coroutine bounds ITS own wait and never raises,
             # so a vendor outage costs the recommendation and nothing else; the
@@ -3932,30 +4417,28 @@ async def _select_knowledge_block(
             # gather in a deadline of its own: a deadline over the gather would
             # either wait for the classification (the budget) or abandon the
             # selection (the prompt).
-            selection = (
-                hooks.index.select(query, **select_kwargs)
-                if hooks.index is not None
-                else _empty_selection()
-            )
-            selected, recommendation = await asyncio.gather(
-                selection, _classification_recommendation(hooks, query, task_id=task_id)
+            selected, matching_agents, recommendation = await asyncio.gather(
+                _select_primary(),
+                _select_agent_hints(),
+                _classification_recommendation(hooks, query, task_id=task_id),
             )
             picked = selected
-        elif hooks.index is not None:
-            picked = await hooks.index.select(query, **select_kwargs)
-        if hooks.agent_hint_index is not None:
-            matching_agents = await hooks.agent_hint_index.select(query, k=1)
-            agents_guide = hooks.guides_by_name.get("agents")
-            if matching_agents and agents_guide is not None and agents_guide not in picked:
-                picked.append(agents_guide)
-                picked.sort(
-                    key=lambda item: (
-                        item.resource_type,
-                        item.name.lower(),
-                        item.name,
-                        str(item.file_path),
-                    )
+        else:
+            picked, matching_agents = await asyncio.gather(
+                _select_primary(),
+                _select_agent_hints(),
+            )
+        agents_guide = hooks.guides_by_name.get("agents")
+        if matching_agents and agents_guide is not None and agents_guide not in picked:
+            picked.append(agents_guide)
+            picked.sort(
+                key=lambda item: (
+                    item.resource_type,
+                    item.name.lower(),
+                    item.name,
+                    str(item.file_path),
                 )
+            )
         # THE DETERMINISTIC CODE-REQUESTS TRIGGER (design §F): a message that
         # carries a forge ref, or asks about review/CI vocabulary while this
         # session's ledger is non-empty, appends `tool://code_requests` beside
@@ -3968,14 +4451,45 @@ async def _select_knowledge_block(
 
     from local_operator.skills.api import render_block
 
+    skill_notes: list[str] = []
+    if hooks.pinned_skill_manifest is not None:
+        from urllib.parse import quote
+
+        from local_operator.skills.manifest import description_fingerprint
+
+        # The pin narrows automatic routing, not the receiver's authority.
+        # Keep local guides, discovery scope and model-invocation opt-outs;
+        # matching metadata neither grants nor removes explicit skill access.
+        picked = [item for item in picked if item.resource_type != "skill"]
+        for name, expected_description in hooks.pinned_skill_manifest.items():
+            skill = hooks.skills_by_name.get(name)
+            # Names from a peer are data, not free-form prompt text. Use the
+            # same percent encoding as a skill URL for legacy names with spaces.
+            label = quote(name, safe="")
+            if skill is None or skill.hide:
+                skill_notes.append(f"- Unavailable on this device: {label}")
+            elif description_fingerprint(skill) != expected_description:
+                skill_notes.append(f"- Different description on this device: {label}")
+            else:
+                picked.append(skill)
+    elif query and hooks.skill_manifest_dir is not None:
+        from local_operator.resume import record_session_skill_manifest
+        from local_operator.skills.manifest import selected_skill_manifest
+
+        # Capture the selection we are actually rendering, not the inventory or
+        # a second routing pass. A preview with no task isn't a new selection;
+        # don't create a sidecar or overwrite the last real turn for it.
+        record_session_skill_manifest(hooks.skill_manifest_dir, selected_skill_manifest(picked))
+
     # Image requests have a second, reasoning-based router but the embedder
     # cannot see the pixels. Do not promote its unverified domain match into
     # a mandatory skill read (e.g. a lighting edit routed to flag targeting).
-    selected_block = (
-        render_block(picked, conditional_skills=True)
-        if hooks.image_routing_context
-        else render_block(picked)
-    )
+    render_kwargs: dict[str, Any] = {}
+    if hooks.image_routing_context:
+        render_kwargs["conditional_skills"] = True
+    if skill_notes:
+        render_kwargs["skill_notes"] = tuple(skill_notes)
+    selected_block = render_block(picked, **render_kwargs)
     sections = [section for section in [selected_block] if section]
     catalogue = ""
     if hooks.mcp_catalogue is not None:
@@ -3986,17 +4500,9 @@ async def _select_knowledge_block(
     # this is the weakest claim in the prompt: advisory, deduped against both, and
     # the one thing a model may ignore in full.
     #
-    # Late answers go first — they are older, they were computed for an EARLIER
-    # message, and letting this turn's fresh answer take the per-message cap first
-    # would starve them for as long as the vendor keeps missing the wait. The
-    # pending list is consumed here, so an answer reaches a prompt exactly once.
-    #
-    # The BLOCKS are per answer (each is that answer's own text, capped and deduped
-    # in order). There is no per-message announcement to accompany them any more:
-    # the one-line notice was deleted with the render path it belongs to (see
-    # ``classification.service``), because it put an internal resource-selection
-    # step under the reply the user was reading. Delivery below is unchanged — the
-    # block still reaches the prompt, and the cost line still reaches the log.
+    # Consume once and check ownership again: a previous render may have failed
+    # between harvest and delivery. Keep late-first ordering for eligible vendor
+    # answers (including legacy callers with no identity).
     pending, hooks.classification_pending = hooks.classification_pending, []
     # The message's own TRIGGERED suggestion goes FIRST, ahead of the vendor's
     # answer and any late answers: it is the highest-precision one on the page
@@ -4025,7 +4531,9 @@ async def _select_knowledge_block(
                 resources=(deterministic_team_bridge,), inline_description=True
             )
         )
-    answers.extend(pending)
+    answers.extend(
+        answer for owner, answer in pending if _classification_owner_matches(owner, task_id)
+    )
     if recommendation is not None:
         answers.append(recommendation)
     carried: set[str] = set()
@@ -4178,7 +4686,11 @@ def _make_system_blocks_provider(
     authority — it is in context before the first model call.
     """
 
-    environment = _env_details(cwd, session_id)
+    # The env block's lines follow tool MEMBERSHIP (``_env_details``), so it is
+    # rendered per provider call from ``current_tools`` below, never once here:
+    # the construction list is the pre-narrowing snapshot. ``cwd`` and
+    # ``session_id`` are still captured once, so a stable membership renders
+    # byte-identical text (and the cache key already moves with membership).
     # The HOST capability answer, taken ONCE at construction and passed to every
     # render (see ``prompts_api.host_capability_probes`` for the measured
     # incident). It is read here for the same reason ``user_instructions`` and
@@ -4211,14 +4723,28 @@ def _make_system_blocks_provider(
     identity_name: str | None = None
     cached_key: tuple[Any, ...] | None = None
     cached_blocks: list[str] = []
+    indexed_user: Any = None
+    task_id: str | None = None
 
     async def provider(model_label: str = "") -> list[str]:
-        nonlocal cached_key, cached_blocks, identity_name
+        nonlocal cached_key, cached_blocks, identity_name, indexed_user, task_id
         # notify is wired only after Session construction. The factory's warm
         # roster lacks its door; inventory reconciliation cannot repair block
         # zero. Ask the owning Session, never infer from host type or a stub.
         notify_probe = getattr(provider, "notify_available", None)
         has_notify = bool(notify_probe()) if callable(notify_probe) else None
+        # The SESSION's live tool set when it installed the probe (see
+        # ``Session.__init__``'s ``session_tool_membership``), else the factory
+        # list. ``tools`` below is the PRE-narrowing construction snapshot: a
+        # declared SDK/exec inventory, a role prune or ``set_ask_handler`` all
+        # rebind the session's copy, never this one, so rendering block zero
+        # from it shipped usage prose for tools the session did not hold. Every
+        # membership-derived flag and the cache key read ``current_tools`` so the
+        # head moves exactly when membership does.
+        live_probe = getattr(provider, "live_tools", None)
+        current_tools: list[AgentTool] = (
+            cast("list[AgentTool]", live_probe()) if callable(live_probe) else tools
+        )
         # The coordination clause and the ``guide://team-bridge`` it names are
         # ONE unit, so the clause takes the SAME answer the guide resolver and
         # the bridge recommendation above take: does this session actually have
@@ -4233,7 +4759,8 @@ def _make_system_blocks_provider(
         # dead end the recommendation trigger was fixed for above. Enrolled and
         # fresh is unchanged: both halves hold, so the clause still renders.
         has_bridge = (
-            any(tool.name == "bridge" for tool in tools) and "team-bridge" in hooks.guides_by_name
+            any(tool.name == "bridge" for tool in current_tools)
+            and "team-bridge" in hooks.guides_by_name
         )
         # ``model_label`` is passed live by the Session on each provider step, so
         # a deliberate ``set_model`` or a failover fallback is reflected in the
@@ -4245,8 +4772,15 @@ def _make_system_blocks_provider(
             build_system_blocks,
         )
 
-        task = transcript.latest_user_entry() if hasattr(transcript, "latest_user_entry") else None
-        task_id = task.id if task is not None else None
+        latest_user = (
+            transcript.latest_user_entry() if hasattr(transcript, "latest_user_entry") else None
+        )
+        # Reuse the resolved owner while the durable index still points to the
+        # same entry. Even with chrome at the tail, repeated model steps must
+        # not rescan a long journal. A journal rewrite replaces its entries.
+        if latest_user is not indexed_user:
+            indexed_user = latest_user
+            task_id = _knowledge_task_id(transcript, indexed_user)
         compaction_id = _latest_compaction_id(transcript)
         # BEFORE the freeze test, because this function is what decides whether
         # ``_select_knowledge_block`` is handed a QUERY at all: a frozen block means
@@ -4342,7 +4876,7 @@ def _make_system_blocks_provider(
             interactive,
             channel,
             open_asks or "",
-            tuple((tool.name, tool.description) for tool in tools),
+            tuple((tool.name, tool.description) for tool in current_tools),
             has_notify,
             has_bridge,
         )
@@ -4354,9 +4888,9 @@ def _make_system_blocks_provider(
         if key == cached_key:
             return list(cached_blocks)
         cached_blocks = build_system_blocks(
-            tools,
+            current_tools,
             knowledge_block,
-            environment,
+            _env_details(cwd, session_id, [tool.name for tool in current_tools]),
             date_str,
             goal=goal,
             goal_status=goal_status,
@@ -4389,7 +4923,15 @@ def _make_system_blocks_provider(
     # semantics. Production providers opt into Session's persisted-prefix
     # protocol explicitly; benchmarks can still call this builder read-only.
     setattr(provider, "append_only_state", True)
+    # The session-agnostic head (persona + tool inventory) ahead of the env
+    # block: the Anthropic wire puts a cache marker there so another session
+    # or subagent reuses it. See ``prompts_api.STABLE_HEAD_BLOCK_COUNT``.
+    from local_operator.prompts_api import STABLE_HEAD_BLOCK_COUNT
+
+    setattr(provider, "stable_head_blocks", STABLE_HEAD_BLOCK_COUNT)
     setattr(provider, "session_notify_membership", True)
+    # Asks the owning Session to install ``live_tools`` (see ``provider``).
+    setattr(provider, "session_tool_membership", True)
     # Asks the owning Session to install ``cos_display_name`` (see above).
     setattr(provider, "session_cos_identity", True)
     setattr(provider, "repo_guidance", repo_guidance)
@@ -5008,6 +5550,7 @@ async def _prepare(
     has_ui: bool,
     cwd: str | None = None,
     world_root: Path | None = None,
+    defer_index_build: bool = False,
 ) -> _SessionPlan:
     """Shared wiring core used by :func:`create_session` and
     :func:`build_initial_blocks`. Returns the Session kwargs plus the blocks
@@ -5119,6 +5662,21 @@ async def _prepare(
     session_lease = (
         acquire_session_lease(transcript_dir) if transcript_dir.parent.name == "sessions" else None
     )
+
+    goal_wake_due: int | None = getattr(args, "goal_wake_due", None)
+    if goal_wake_due is not None:
+        from local_operator.session.runtime.launch import RuntimeStartupError
+        from local_operator.wakes.goals import permits_wake
+
+        # The supervisor and launcher both yield before the owner holds the
+        # transcript lease. Refuse stale work before claiming or opening it.
+        try:
+            if session_lease is None or not permits_wake(transcript_dir, goal_wake_due):
+                raise RuntimeStartupError("automatic goal wake is no longer eligible")
+        except BaseException:
+            if session_lease is not None:
+                session_lease.release()
+            raise
 
     # CLAIM BEFORE creating the directory, and in that order. The claim marker
     # is what tells anything scanning the store (the user-enabled cleanup
@@ -5266,6 +5824,9 @@ async def _prepare(
     auth_store = build_auth_store(
         config_manager.config_dir, db_path=config_manager.config_dir / "auth.db"
     )
+    from local_operator.providers.bedrock.connection import configure_invocation_auth
+
+    configure_invocation_auth(auth_store, hosting)
     # A fork inherits its PARENT's provider cache key. The fork's transcript is
     # a byte-identical copy, so its first request reproduces the parent's cached
     # prefix exactly and should be routed to it rather than opening a fresh one.
@@ -5279,6 +5840,7 @@ async def _prepare(
         settings=config_manager.get_config().values,
         session_id=transcript_dir.name,
         cache_lineage_id=fork_parent(transcript_dir) or None,
+        use_auto_effort=not getattr(args, "prefer_birth_effort", False),
     )
 
     # --- session-scoped roles (LOH-9) ---------------------------------------
@@ -5311,14 +5873,26 @@ async def _prepare(
 
     # --- tools + lazy knowledge (streams A and C) --------------------------
     from local_operator.harness.types import ToolContext
-    from local_operator.tools.registry import create_tools
+    from local_operator.tools.registry import DEFAULT_TOOL_NAMES, create_tools
 
     config_dir = Path(agent_registry.config_dir)
     effective_cwd = cwd if cwd is not None else os.getcwd()
     knowledge_warnings: list[str] = []
     hooks = await _setup_knowledge(
-        config_dir, agent_registry, knowledge_warnings, effective_cwd, world_root=world_root
+        config_dir,
+        agent_registry,
+        knowledge_warnings,
+        effective_cwd,
+        world_root=world_root,
+        defer_index_build=defer_index_build,
     )
+    if transcript_dir.parent.name == "sessions":
+        from local_operator.resume import read_session_attachment
+
+        hooks.skill_manifest_dir = transcript_dir
+        attachment = read_session_attachment(transcript_dir)
+        if attachment is not None and attachment.skill_manifest_pinned:
+            hooks.pinned_skill_manifest = attachment.skill_manifest
     # Configuration discovery is local filesystem work and must precede the
     # first prompt. The TUI deliberately defers live MCP connections; deriving
     # names only from the eventual manager let the knowledge block freeze empty
@@ -5422,7 +5996,10 @@ async def _prepare(
     # nothing), so this guard covers a genuinely unreadable `projects/`.
     project_registry: ProjectRegistry | None
     try:
-        project_registry = ProjectRegistry(config_dir)
+        # Defer full-page project loading off session boot; turn-1 roster reads
+        # use the bounded top-N recency reader and full reads/mutators still
+        # load on first access.
+        project_registry = ProjectRegistry(config_dir, lazy=True)
     except Exception as exc:  # noqa: BLE001 — one feature must not fail boot
         project_registry = None
         print(
@@ -5504,15 +6081,26 @@ async def _prepare(
     # a gate miss leaves the field None and the createIf behaves as before.
     from local_operator.team_bridge.host import bridge_runtime_for_session
 
+    # One host-resolved name snapshot, shared by construction and dispatch.
+    bridge_session_agent_display = agent.name if agent is not None else None
     bridge_runtime = bridge_runtime_for_session(
         config_manager=config_manager,
         session_id=transcript.directory.name,
+        session_agent_display=bridge_session_agent_display,
     )
     # One value, both roles: the table assembled below inspects this context for
     # PRESENCE, and the Session executes against the same runtime. Two
     # resolutions here would be two answers waiting to disagree.
     tool_context.bridge_runtime = bridge_runtime
-    tools = create_tools(tool_context)
+    tool_context.bridge_session_agent_display = bridge_session_agent_display
+    construction_tools: frozenset[str] | None = getattr(args, "construction_tools", None)
+    # Filter the usual build order, not the declaration order (wire/cache
+    # identity). An MCP-only declaration builds zero builtins, not defaults.
+    if construction_tools is None:
+        tools = create_tools(tool_context)
+    else:
+        enabled = [name for name in DEFAULT_TOOL_NAMES if name in construction_tools]
+        tools = create_tools(tool_context, enabled=enabled)
     # The mesh credential binding recorder: created with the transcript in hand
     # (it appends the durable rows), gated on THIS root holding a credential
     # placement document plus an identity — deliberately NOT on
@@ -5622,6 +6210,7 @@ async def _prepare(
         model=spec,
         stream_fn=stream_fn,
         tools=tools,
+        construction_tools=construction_tools,
         transcript=transcript,
         agent_id=agent_id,
         system_blocks_provider=system_blocks_provider,
@@ -5637,6 +6226,7 @@ async def _prepare(
         skill_resolver=_make_knowledge_resolver(hooks),
         request_approval=request_approval,
         goal_state=goal_state,
+        goal_wake_due=goal_wake_due,
         variables=variable_store,
         agent_registry=agent_registry,
         team_registry=team_registry,
@@ -6119,8 +6709,21 @@ async def wire_mcp_into_session(
         live = list(getattr(session, "_tools", None) or getattr(session, "tools", None) or ())
         base = [tool for tool in live if tool.name not in installed_mcp] or base_inventory
         selected = selected_tools(source)
+        # ONE COPY PER NAME, ``selected`` winning. ``base`` is "whatever is live
+        # that this function did not install", so a tool that entered the
+        # inventory by another route -- a declaration's grant
+        # (``Session.materialize_declared_tools``) -- is still in it when the
+        # model later activates the same tool through an over-cap ``mcp://``
+        # read. Concatenating both published the name twice, and Anthropic
+        # refuses a request whose tool names repeat (400 "Tool names must be
+        # unique"), so every later request in the session failed (PR #4349
+        # agent review round 1, R1). The selected copy wins because it is the
+        # one this wiring tracks: it gets fresh schemas on ``tools/list_changed``
+        # and is the copy cold-boundary demotion knows how to remove.
+        selected_names = {tool.name for tool in selected}
+        base = [tool for tool in base if tool.name not in selected_names]
         installed_mcp.clear()
-        installed_mcp.update(tool.name for tool in selected)
+        installed_mcp.update(selected_names)
         return session.refresh_tools(base + selected)
 
     # Per-origin USE clock, in session runs (``Session._generation``, bumped
@@ -6142,6 +6745,42 @@ async def wire_mcp_into_session(
         enabled_origins.add((server_name, raw_tool_name))
         stamp_use(server_name, raw_tool_name)
         return refresh_selected(manager.get_tools())
+
+    def activate_named(names: Collection[str]) -> tuple[str, ...]:
+        """Activate the manager's tools named in ``names``, as ``activate`` does.
+
+        WHY. ``Session.wait_for_tools`` grants a lazy MCP tool a caller named,
+        which is the activation a model would otherwise perform by reading its
+        ``mcp://`` URL. Installing it straight into the session's inventory left
+        it outside ``enabled_origins``/``installed_mcp``, so a later read of the
+        same over-cap tool selected it AGAIN beside the untracked copy (two tools
+        of one name, an Anthropic 400 on every later request), it was never
+        demoted at a cold boundary, and it outlived a ``tools/list_changed``
+        that removed it (PR #4349 agent review round 1, R1). Routing the grant
+        through this wiring keeps one bookkeeping for every activation.
+
+        Returns the names whose origin was enabled; one rebind for the batch.
+        Names the manager does not list, or lists without an origin, are
+        skipped, never guessed.
+        """
+        wanted = set(names)
+        enabled: list[str] = []
+        for tool in manager.get_tools():
+            if tool.name not in wanted:
+                continue
+            meta = manager.get_tool_meta(tool.name) or {}
+            server_name = str(meta.get("server_name", ""))
+            raw_name = str(meta.get("mcp_tool_name", ""))
+            if not server_name or not raw_name:
+                continue
+            enabled_origins.add((server_name, raw_name))
+            stamp_use(server_name, raw_name)
+            enabled.append(tool.name)
+        if enabled:
+            refresh_selected(manager.get_tools())
+        return tuple(enabled)
+
+    setattr(session, "_mcp_activate_named", activate_named)
 
     def cold_boundary_prune() -> bool:
         """Demote published-but-idle MCP schemas at a cache-cold boundary.
@@ -6724,10 +7363,15 @@ def _warm_mcp_wiring_imports() -> None:
     import importlib
 
     for name in _MCP_WIRING_IMPORTS:
+        if name in sys.modules:
+            continue
         try:
             importlib.import_module(name)
         except Exception:  # noqa: BLE001 — an absent SDK is the wiring's own case
             logger.debug("MCP import warm skipped %s", name, exc_info=True)
+
+
+_WARM_MCP_WIRING_IMPORTS_IMPL = _warm_mcp_wiring_imports
 
 
 async def create_session(
@@ -6919,6 +7563,7 @@ async def create_session(
         has_ui=has_ui,
         cwd=effective_cwd,
         world_root=world_root,
+        defer_index_build=defer_mcp_wiring,
     )
     if owner_prompt_consent:
         # Only the hosts that put a person in front of the session (the CLI
@@ -6975,6 +7620,12 @@ async def create_session(
     # dispose (one leaked pool per turn on the server facade otherwise).
     # The classification seam's client and memos are per SESSION, so the
     # keep-alive client has to be released with everything else the root owns.
+    # Bind after Session restores its model. Read it at resolution time so a
+    # model switch changes advisory preference without pinning a chat account.
+    if plan.knowledge_hooks is not None:
+        bind_route = getattr(plan.knowledge_hooks.classifier, "bind_advisory_route", None)
+        if callable(bind_route):
+            bind_route(plan.auth_store, session.session_id)
     attach_classification_spend(session, plan.knowledge_hooks)
     attach_classification_dispose(session, plan.knowledge_hooks)
     attach_stream_dispose(session, plan.session_kwargs["stream_fn"])
@@ -7033,8 +7684,12 @@ async def create_session(
             # that import on the loop right after publication simply moves the
             # stall to the client's own dial and welcome (measured: dial absorbed
             # 10.4 s while publication gained 1.5 s). Warming the same chain in a
-            # worker thread is what makes the saving reach the user.
-            await asyncio.to_thread(_warm_mcp_wiring_imports)
+            # worker thread is what makes the saving reach the user. Skip the
+            # thread hop altogether when every module is already resident.
+            if _warm_mcp_wiring_imports is not _WARM_MCP_WIRING_IMPORTS_IMPL or any(
+                name not in sys.modules for name in _MCP_WIRING_IMPORTS
+            ):
+                await asyncio.to_thread(_warm_mcp_wiring_imports)
             try:
                 manager = await wire_mcp_into_session(
                     session,
@@ -7059,6 +7714,29 @@ async def create_session(
         # ``session.dispose()`` once, so this is the one place teardown can
         # live without teaching each caller about the boot path.
         session.add_dispose_hook(_cancel_task(wiring_task))
+        if plan.knowledge_hooks.has_deferred_index_builds:
+            hooks_ref = plan.knowledge_hooks
+
+            async def _warm_knowledge_indexes() -> None:
+                # Park behind record publication just like MCP wiring so vector
+                # cache reads / embedding builds never delay boot readiness; if
+                # turn 1 arrives before publication opens, ``_select_knowledge_block``
+                # invokes ``ensure_*_built()`` directly and joins the same tasks.
+                if mcp_publication_gate is not None:
+                    await mcp_publication_gate.wait()
+                try:
+                    await asyncio.gather(
+                        hooks_ref.ensure_index_built(),
+                        hooks_ref.ensure_agent_hint_index_built(),
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:  # noqa: BLE001 — routing degrades lazily on turn 1
+                    logger.debug("background knowledge index build failed", exc_info=True)
+
+            knowledge_task = asyncio.get_running_loop().create_task(_warm_knowledge_indexes())
+            session.add_dispose_hook(_cancel_task(knowledge_task))
+            session.add_dispose_hook(hooks_ref.cancel_deferred_builds)
         # Dispatch at the last synchronous point before returning. A task cannot
         # execute until this coroutine gives the loop back to its caller, so the
         # runner's idle window begins only after construction has completed.

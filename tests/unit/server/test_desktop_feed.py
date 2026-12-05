@@ -44,6 +44,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -69,13 +70,14 @@ from local_operator.server.utils.desktop_sessions import (
 )
 from local_operator.session.attention import AttentionStore
 from local_operator.session.catalog import (
-    WEDGED_STATUS,
     load_catalog,
     status_dedupe_key,
     status_of,
+    wedged_status,
 )
 from local_operator.session.creation import CREATED_AT_NAME
 from local_operator.session.model_selection import ENV_ALLOW_TEST_HOSTING_NOTIFY
+from local_operator.session.row_clip import ROW_RANGE_MAX_BYTES
 from local_operator.session.runtime import registry
 from local_operator.session.runtime.presence import (
     desktop_attending_session,
@@ -1367,8 +1369,57 @@ def _monitor(root: Path, session_id: str, *, dormant: bool = False) -> Path | No
     )
 
 
+def _watch_target(args: tuple[Any, ...], kwargs: dict[str, Any]) -> str | None:
+    """The path an ``os.stat``/``os.lstat``/``os.scandir`` call names, as text, or None.
+
+    ``Path.stat`` and ``Path.iterdir`` pass their own path positionally; the
+    ``os`` signatures also accept it by keyword (all three spell it ``path``),
+    and an ``int`` is an already-open DESCRIPTOR rather than a path — one that
+    has no name to attribute, so it is not counted into any scope (an
+    UNATTRIBUTABLE call, not a hidden one: ``_io_watch`` counts it separately
+    rather than dropping it, see ``scandir_unattributable``). Nothing here calls
+    back into ``os.stat`` (``abspath`` is pure string work plus ``getcwd``),
+    because a resolver that stat'd would count itself.
+
+    One spelling this does NOT model: a ``dir_fd``-relative call, whose path is
+    resolved against that descriptor rather than the cwd. ``abspath`` would
+    attribute it to the cwd instead, so it surfaces as an off-scope path — loud
+    and in the wrong scope rather than silently miscounted, which is the right
+    direction for a counter whose failure mode is a false pass. No product path
+    stats or scans relative to a ``dir_fd`` today (review round 1, N1/N2).
+    """
+    raw = args[0] if args else kwargs.get("path")
+    if raw is None or isinstance(raw, int):
+        return None
+    if isinstance(raw, bytes):
+        return os.fsdecode(raw)
+    try:
+        return os.fspath(raw)
+    except TypeError:
+        return None
+
+
+def _within(path: str, scope: str) -> bool:
+    """Whether ``path`` is ``scope`` itself or sits underneath it.
+
+    ``scope`` may be the filesystem root, where the obvious ``scope + os.sep``
+    spells ``"//"`` and a root scope then counts NOTHING beneath it — the silent
+    zero this module's docstrings treat as a failure mode, not a pass (QA round
+    1, Q2). Stripping the trailing separator first makes ``"/"`` behave like any
+    other scope.
+    """
+    if path == scope:
+        return True
+    return path.startswith(scope.rstrip(os.sep) + os.sep)
+
+
 @contextlib.contextmanager
-def _io_watch(registry_dir: Path, *, reads_under: Path | None = None) -> Iterator[dict[str, Any]]:
+def _io_watch(
+    registry_dir: Path,
+    *,
+    reads_under: Path | None = None,
+    stats_under: Path | None = None,
+) -> Iterator[dict[str, Any]]:
     """Count the filesystem calls one block makes, and which files it read.
 
     The counting pattern ``tests/unit/session/test_catalog_scan_cost.py`` uses for
@@ -1383,6 +1434,22 @@ def _io_watch(registry_dir: Path, *, reads_under: Path | None = None) -> Iterato
     default counter would report a zero it could not have made non-zero. Both
     callers pass it explicitly; there is no default scope that silently counts
     nothing.
+
+    ``stats_under`` makes the stat budget ATTRIBUTABLE, which the bare integer
+    is not (a flake: #4230's gate counted 9 against a budget of 8 with nothing
+    in the failure able to say whose stat it was). Patching ``os.stat`` is
+    PROCESS-WIDE, so the wrapper sees every stat any thread in this xdist worker
+    makes — a background tailer, a logging rotation check, another fixture's
+    cleanup — and a path-blind count charges them all to the block under test.
+    With a scope, ``stat_scoped``/``lstat_scoped``/``scandir_scoped`` and their
+    ``*_scoped_paths`` name exactly the paths the block touched inside it, so the
+    assertion can be about the feed's OWN four groups and a foreign caller costs
+    nothing. ``scandir`` is scoped by the same mechanism rather than left as a
+    bare count (review round 1, R2): its patch is equally process-wide, and a
+    path-blind count made the tick's "it walked nothing of its own" claim a
+    statement about every thread in the worker. The unscoped ``stat``/``lstat``
+    totals stay as they were for the callers that only ask "did anything happen
+    at all" (the authoring probe).
     """
     counts: dict[str, Any] = {
         "stat": 0,
@@ -1390,7 +1457,17 @@ def _io_watch(registry_dir: Path, *, reads_under: Path | None = None) -> Iterato
         "scandir": 0,
         "record_reads": 0,
         "scandir_paths": [],
+        "stat_paths": [],
+        "lstat_paths": [],
+        "stat_scoped": 0,
+        "lstat_scoped": 0,
+        "scandir_scoped": 0,
+        "scandir_unattributable": 0,
+        "stat_scoped_paths": [],
+        "lstat_scoped_paths": [],
+        "scandir_scoped_paths": [],
     }
+    scope = os.path.abspath(stats_under) if stats_under is not None else None
     originals: dict[str, Any] = {}
     for name in ("stat", "lstat", "scandir"):
         real = getattr(os, name)
@@ -1399,8 +1476,33 @@ def _io_watch(registry_dir: Path, *, reads_under: Path | None = None) -> Iterato
         def wrap(real: Callable[..., Any] = real, name: str = name) -> Any:
             def counting(*args: Any, **kwargs: Any) -> Any:
                 counts[name] += 1
-                if name == "scandir" and args:
-                    counts["scandir_paths"].append(str(args[0]))
+                if name == "scandir":
+                    # The SAME attribution the stat side gets (review round 1,
+                    # R2). Patching ``os.scandir`` is process-wide exactly like
+                    # ``os.stat``, so a bare count charged every directory walk
+                    # any thread in this xdist worker made to the block under
+                    # test — the flake class the stat scope removed, left
+                    # standing for the one counter that gates the avatar probe.
+                    # No path argument means ".", which is attributable.
+                    target = _watch_target(args, kwargs) if (args or "path" in kwargs) else "."
+                    if target is None:
+                        # An int descriptor names no path: counted, not dropped,
+                        # so an unattributable walk can never read as zero.
+                        counts["scandir_unattributable"] += 1
+                    else:
+                        spelled = os.path.abspath(target)
+                        counts["scandir_paths"].append(spelled)
+                        if scope is not None and _within(spelled, scope):
+                            counts["scandir_scoped"] += 1
+                            counts["scandir_scoped_paths"].append(spelled)
+                    return real(*args, **kwargs)
+                target = _watch_target(args, kwargs)
+                if target is not None:
+                    spelled = os.path.abspath(target)
+                    counts[f"{name}_paths"].append(spelled)
+                    if scope is not None and _within(spelled, scope):
+                        counts[f"{name}_scoped"] += 1
+                        counts[f"{name}_scoped_paths"].append(spelled)
                 return real(*args, **kwargs)
 
             return counting
@@ -1824,7 +1926,7 @@ def test_the_frame_and_the_list_derive_the_status_from_one_home(tmp_path):
     # so a second derivation of the label — the one string that is not a
     # constant — is compared against the list's own spelling.
     assert frames[wedged]["code"] == "wedged"
-    assert frames[wedged]["label"].startswith(WEDGED_STATUS), frames[wedged]["label"]
+    assert frames[wedged]["label"].startswith(wedged_status()), frames[wedged]["label"]
     # A session nothing happened to is not a candidate at all: no frame, because
     # its pair (``recent``) is what the client's own list already says.
     assert cold not in frames
@@ -1987,6 +2089,464 @@ def test_revisions_are_monotone_and_the_lists_stamp_agrees(tmp_path):
         assert "status_epoch" not in entry
 
 
+def _cold_workspace_session(root: Path, sid: str) -> Path:
+    directory = _listable_session(root, sid)
+    token = _publish(root, sid, kind="complete")
+    AttentionStore(root / "attention.db").acknowledge(f"session/{sid}", token)
+    return directory
+
+
+def _workspace_row(
+    root: Path, sid: str, feed: DesktopFeed, *, include_archived: bool = False
+) -> dict[str, Any]:
+    page = asyncio.run(
+        DesktopSessions(root).list(
+            50,
+            status_stamps=feed.status_stamps(),
+            include_archived=include_archived,
+            workspace_rest_ids=frozenset({sid}),
+            workspace_rest_epoch=feed.epoch,
+        )
+    )
+    return next(row for row in page.rows if row["id"] == sid)
+
+
+def test_cold_rest_is_separate_from_the_legacy_headline_receipt(tmp_path):
+    from local_operator.session_lease import acquire_session_lease
+
+    sid = "e5" * 6
+    directory = _cold_workspace_session(tmp_path, sid)
+    feed = _feed(tmp_path)
+    feed._take_baseline()
+    old_status = feed._badge_open_snapshot()[3][f"session/{sid}"]
+    assert old_status == {"code": "complete", "revision": 0}
+
+    plain = asyncio.run(DesktopSessions(tmp_path).list(50)).rows[0]
+    assert "workspace_rest" not in plain and "asks_open" not in plain
+    assert plain["jobs_running"] is None and plain["active"] is False
+
+    first = _workspace_row(tmp_path, sid, feed)["workspace_rest"]
+    assert first == {"version": 1, "epoch": feed.epoch, "revision": first["revision"]}
+    assert _workspace_row(tmp_path, sid, feed)["workspace_rest"] == first
+
+    # The writer can take/release the lease within one feed tick, without ever
+    # changing its headline. Both the in-flight lease and the intervening turn
+    # must break the original timer. Use the production ownership writer.
+    lease = acquire_session_lease(directory)
+    try:
+        row = _workspace_row(tmp_path, sid, feed)
+        assert row["status"]["code"] == "complete"
+        assert "workspace_rest" not in row
+    finally:
+        lease.release()
+    later = _workspace_row(tmp_path, sid, feed)["workspace_rest"]
+    assert later["epoch"] == first["epoch"] and later["revision"] != first["revision"]
+    assert feed._badge_open_snapshot()[3][f"session/{sid}"] == old_status
+
+    restarted = _feed(tmp_path)
+    restarted._take_baseline()
+    assert restarted._badge_open_snapshot()[3][f"session/{sid}"] == old_status
+    restarted_proof = _workspace_row(tmp_path, sid, restarted)["workspace_rest"]
+    assert restarted_proof["epoch"] != later["epoch"]
+    assert restarted_proof["revision"] != later["revision"]
+
+
+@pytest.mark.parametrize(
+    "record", [{"jobs_running": 1}, {"pending": "approval"}, {"waiting_on": 1}, {}]
+)
+def test_workspace_rest_never_certifies_a_live_runtime(tmp_path, record):
+    sid = "e5" * 6
+    _cold_workspace_session(tmp_path, sid)
+    feed = _feed(tmp_path)
+    feed._take_baseline()
+    assert "workspace_rest" in _workspace_row(tmp_path, sid, feed)
+    _record_publish(tmp_path, sid, **record)
+    assert "workspace_rest" not in _workspace_row(tmp_path, sid, feed)
+
+
+def test_workspace_rest_uses_the_ask_journal_even_without_an_index(tmp_path):
+    from local_operator.asks import store
+
+    sid = "e5" * 6
+    directory = _cold_workspace_session(tmp_path, sid)
+    feed = _feed(tmp_path)
+    feed._take_baseline()
+    before = _workspace_row(tmp_path, sid, feed)["workspace_rest"]
+    now = store.now_ms()
+    queued = {
+        "v": store.EVENT_SCHEMA,
+        "kind": store.EVENT_QUEUED,
+        "ask_id": "a-test",
+        "at": now,
+        "expires_at": now + 60_000,
+    }
+    assert store.append_event(directory, queued)
+    assert not store.entry_path(tmp_path, sid).exists()
+    assert "workspace_rest" not in _workspace_row(tmp_path, sid, feed)
+    assert store.append_event(directory, {**queued, "kind": store.EVENT_DISMISSED})
+    after = _workspace_row(tmp_path, sid, feed)["workspace_rest"]
+    assert after["revision"] != before["revision"]
+    with store.asks_log_path(directory).open("ab") as journal:
+        journal.write(b'{"torn":')
+    assert "workspace_rest" not in _workspace_row(tmp_path, sid, feed)
+
+
+def test_workspace_rest_refuses_mid_probe_owner_and_unreadable_authority(tmp_path, monkeypatch):
+    from local_operator.server.utils import workspace_rest
+    from local_operator.session_lease import acquire_session_lease
+
+    sid = "e5" * 6
+    directory = _cold_workspace_session(tmp_path, sid)
+    feed = _feed(tmp_path)
+    feed._take_baseline()
+    real_state_many = AttentionStore.state_many
+    calls = 0
+
+    def state_many(store, ids):
+        nonlocal calls
+        calls += 1
+        # Call #1 is catalogue_page's single attention read (reused by
+        # DesktopSessions.list); call #2 is workspace_rest's read between the
+        # two cold fences.
+        if calls == 2:
+            # A runtime that arrived and finished between the two cold fences
+            # invalidates this read, even with the same row and attention token.
+            acquire_session_lease(directory).release()
+        return real_state_many(store, ids)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(AttentionStore, "state_many", state_many)
+        assert "workspace_rest" not in _workspace_row(tmp_path, sid, feed)
+        assert calls == 2
+
+    real_stat = workspace_rest._stat
+
+    def unreadable(path, **kwargs):
+        if path == workspace_rest.asks.asks_log_path(directory):
+            raise PermissionError(path)
+        return real_stat(path, **kwargs)
+
+    monkeypatch.setattr(workspace_rest, "_stat", unreadable)
+    assert "workspace_rest" not in _workspace_row(tmp_path, sid, feed)
+
+
+def test_workspace_rest_keeps_over_budget_or_partial_discovery_unknown(tmp_path, monkeypatch):
+    from local_operator.asks import store
+    from local_operator.server.utils import workspace_rest
+
+    sid = "e5" * 6
+    directory = _cold_workspace_session(tmp_path, sid)
+    feed = _feed(tmp_path)
+    feed._take_baseline()
+    # The helper must fail closed at the total read budget without loading the
+    # journal at all. A default listing must not visit the proof reader either.
+    with store.asks_log_path(directory).open("wb") as journal:
+        journal.truncate(workspace_rest._ASK_READ_BUDGET)
+
+    def unexpected_read(*args):
+        pytest.fail("over-budget journal was read")
+
+    monkeypatch.setattr(workspace_rest, "_no_open_asks", unexpected_read)
+    assert "workspace_rest" not in _workspace_row(tmp_path, sid, feed)
+    store.asks_log_path(directory).unlink()
+    assert "workspace_rest" in _workspace_row(tmp_path, sid, feed)
+
+    run = registry.ensure_run_dir(tmp_path)
+    (run / "12345.json").write_text("[]", encoding="utf-8")
+    assert "workspace_rest" not in _workspace_row(tmp_path, sid, feed)
+
+    monkeypatch.setattr(workspace_rest, "capture_veto_fence", unexpected_read)
+    assert "workspace_rest" not in asyncio.run(DesktopSessions(tmp_path).list(50)).rows[0]
+
+
+@pytest.mark.parametrize(
+    "change", ["pin", "archive", "wake", "error", "pin-undo", "archive-undo", "wake-undo"]
+)
+def test_workspace_rest_fences_durable_writes_after_catalogue(tmp_path, monkeypatch, change):
+    from local_operator.harness.wake import WAKE_SCHEDULES_CUSTOM_TYPE
+    from local_operator.server.utils import desktop_sessions
+    from local_operator.session.archived import read_archived
+    from local_operator.session.transcript import Transcript
+    from local_operator.tui.sidebar_pins import load_pin_ids
+    from local_operator.wakes.store import remove_entry
+
+    sid = "e5" * 6
+    directory = _cold_workspace_session(tmp_path, sid)
+    feed = _feed(tmp_path)
+    feed._take_baseline()
+    arm = _workspace_row(tmp_path, sid, feed)["workspace_rest"]
+    ready = threading.Event()
+    resume = threading.Event()
+    real_page = desktop_sessions.catalogue_page
+
+    def parked_page(*args, **kwargs):
+        page = real_page(*args, **kwargs)
+        ready.set()
+        assert resume.wait(10), "writer never released the real catalogue snapshot"
+        return page
+
+    async def overlap():
+        pool = DesktopSessions(tmp_path)
+        pending = asyncio.create_task(
+            pool.list(50, workspace_rest_ids=frozenset({sid}), workspace_rest_epoch=feed.epoch)
+        )
+        try:
+            assert await asyncio.to_thread(ready.wait, 5)
+            if change.startswith("pin"):
+                assert (await pool.set_pin(sid, True))["pinned"] is True
+                assert sid in load_pin_ids(tmp_path)
+                if change.endswith("undo"):
+                    assert (await pool.set_pin(sid, False))["pinned"] is False
+                    assert sid not in load_pin_ids(tmp_path)
+            elif change.startswith("archive"):
+                assert (await pool.set_archived(sid, True))["archived"] is True
+                assert sid in read_archived(tmp_path)
+                if change.endswith("undo"):
+                    assert (await pool.set_archived(sid, False))["archived"] is False
+                    assert sid not in read_archived(tmp_path)
+            elif change.startswith("wake"):
+                transcript = None
+                if change.endswith("undo"):
+                    # The wake writer persists the transcript first; the
+                    # index may disappear when the last schedule is removed.
+                    transcript = await asyncio.to_thread(Transcript, directory)
+                    await transcript.append_custom(
+                        WAKE_SCHEDULES_CUSTOM_TYPE, {"schedules": [{"id": "w"}]}
+                    )
+                entry = await asyncio.to_thread(_wake, tmp_path, sid)
+                assert entry is not None and entry.is_file()
+                if transcript is not None:
+                    await transcript.append_custom(WAKE_SCHEDULES_CUSTOM_TYPE, {"schedules": []})
+                    assert await asyncio.to_thread(remove_entry, tmp_path, sid)
+            else:
+                token = await asyncio.to_thread(_publish, tmp_path, sid, kind="error")
+                state = await asyncio.to_thread(
+                    AttentionStore(tmp_path / "attention.db").acknowledge, f"session/{sid}", token
+                )
+                assert state["unseen"] is False
+        finally:
+            resume.set()
+        return (await pending).rows[0]
+
+    with monkeypatch.context() as patch:
+        patch.setattr(desktop_sessions, "catalogue_page", parked_page)
+        stale = asyncio.run(overlap())
+    # The catalogue result stays permissive/stale, but it cannot carry proof.
+    assert stale["status"]["code"] == "complete"
+    assert stale["pinned"] is False and stale["archived"] is False
+    assert "workspace_rest" not in stale
+    current = _workspace_row(tmp_path, sid, feed, include_archived=True)
+    if change.endswith("undo"):
+        new = current["workspace_rest"]
+        assert new["epoch"] == arm["epoch"] and new["revision"] != arm["revision"]
+        assert _workspace_row(tmp_path, sid, feed)["workspace_rest"] == new
+    else:
+        assert "workspace_rest" not in current
+
+
+@pytest.mark.parametrize("witness", ["sidebar-pins.json", "archived-sessions.json", "wake"])
+def test_workspace_rest_rejects_corrupt_veto_without_changing_display(tmp_path, witness):
+    from local_operator.wakes.store import entry_path
+
+    sid = "e5" * 6
+    _cold_workspace_session(tmp_path, sid)
+    feed = _feed(tmp_path)
+    feed._take_baseline()
+    assert "workspace_rest" in _workspace_row(tmp_path, sid, feed)
+    path = entry_path(tmp_path, sid) if witness == "wake" else tmp_path / witness
+    path.parent.mkdir(exist_ok=True)
+    path.write_text('[{"truncated":', encoding="utf-8")
+    row = _workspace_row(tmp_path, sid, feed)
+    assert row["pinned"] is False and row["archived"] is False and row["wakes"] == 0
+    assert row["status"]["code"] == "complete" and "workspace_rest" not in row
+    ordinary = asyncio.run(DesktopSessions(tmp_path).list(50)).rows[0]
+    assert ordinary["status"]["code"] == "complete" and "workspace_rest" not in ordinary
+
+
+@pytest.mark.parametrize("corruption", ["missing-id", "invalid-timestamp"])
+def test_workspace_rest_reads_durable_wake_when_the_projection_is_missing(tmp_path, corruption):
+    from local_operator.harness.wake import WAKE_SCHEDULES_CUSTOM_TYPE, WakeSchedule
+    from local_operator.session.retention import TRANSCRIPT_FILENAME
+    from local_operator.session.transcript import ENTRY_CUSTOM
+    from local_operator.wakes import arm, store
+
+    sid = "e5" * 6
+    directory = _cold_workspace_session(tmp_path, sid)
+    feed = _feed(tmp_path)
+    feed._take_baseline()
+    first = _workspace_row(tmp_path, sid, feed)["workspace_rest"]
+    schedule = WakeSchedule(
+        id="w1", message="remind me", next_due_at=int(time.time() * 1000) + 60_000
+    )
+    asyncio.run(arm._append(directory, [schedule]))
+    assert arm._read_rows(directory) == [schedule]
+    assert not store.entry_path(tmp_path, sid).exists()
+    row = _workspace_row(tmp_path, sid, feed)
+    assert row["status"]["code"] == "complete" and "workspace_rest" not in row
+
+    # The clear's payload looks right, but a replay cannot use its envelope.
+    envelope = {"ts": 1.0} if corruption == "missing-id" else {"id": "clear", "ts": "invalid"}
+    malformed = json.dumps(
+        {
+            **envelope,
+            "type": ENTRY_CUSTOM,
+            "payload": {"custom_type": WAKE_SCHEDULES_CUSTOM_TYPE, "details": {"schedules": []}},
+        }
+    )
+
+    def append_malformed_clear():
+        with (directory / TRANSCRIPT_FILENAME).open("a", encoding="utf-8") as journal:
+            journal.write(malformed + "\n")
+
+    append_malformed_clear()
+    assert arm._read_rows(directory) == [schedule]
+    row = _workspace_row(tmp_path, sid, feed)
+    assert row["status"]["code"] == "complete" and "workspace_rest" not in row
+
+    asyncio.run(arm._append(directory, []))
+    assert arm._read_rows(directory) == []
+    assert not store.entry_path(tmp_path, sid).exists()
+    settled = _workspace_row(tmp_path, sid, feed)["workspace_rest"]
+    assert settled["epoch"] == first["epoch"] and settled["revision"] != first["revision"]
+    assert _workspace_row(tmp_path, sid, feed)["workspace_rest"] == settled
+
+    # Replay may fall back to the older clear; a cleanup proof must not.
+    append_malformed_clear()
+    assert arm._read_rows(directory) == []
+    assert "workspace_rest" not in _workspace_row(tmp_path, sid, feed)
+
+
+@pytest.mark.parametrize("order", ["answered-first", "queued-first", "queued-only", "answer-only"])
+def test_workspace_rest_requires_ask_birth_before_updates(tmp_path, order):
+    from local_operator.asks import store
+
+    sid = "e5" * 6
+    directory = _cold_workspace_session(tmp_path, sid)
+    feed = _feed(tmp_path)
+    feed._take_baseline()
+    now = store.now_ms()
+    queued = {
+        "v": store.EVENT_SCHEMA,
+        "kind": store.EVENT_QUEUED,
+        "ask_id": "a-test",
+        "at": now,
+        "expires_at": now + 60_000,
+    }
+    answered = {**queued, "kind": store.EVENT_ANSWERED, "at": now + 1, "answers": {}}
+    for event in {
+        "answered-first": [answered, queued],
+        "queued-first": [queued, answered],
+        "queued-only": [queued],
+        "answer-only": [answered],
+    }[order]:
+        assert store.append_event(directory, event)
+    assert not store.entry_path(tmp_path, sid).exists()
+    assert ("workspace_rest" in _workspace_row(tmp_path, sid, feed)) is (order == "queued-first")
+
+
+def test_workspace_rest_registry_io_requires_eligible_page_row(tmp_path, monkeypatch):
+    from local_operator.server.utils import workspace_rest
+
+    cold, other, missing = "e5" * 6, "e6" * 6, "e7" * 6
+    _cold_workspace_session(tmp_path, cold)
+    _listable_session(tmp_path, other)
+    feed = _feed(tmp_path)
+    feed._take_baseline()
+    # A normal-sized unrelated running record does not make a healthy candidate
+    # unknown or change its rest revision when the owner heartbeats between polls.
+    first = _workspace_row(tmp_path, cold, feed)["workspace_rest"]
+    registry.publish(_record(other, jobs_running=1), tmp_path)
+    assert _wake(tmp_path, other) is not None
+    assert _workspace_row(tmp_path, cold, feed)["workspace_rest"] == first
+    path = registry.publish(
+        replace(_record(other, jobs_running=1), conversation_name="x" * (2 * ROW_RANGE_MAX_BYTES)),
+        tmp_path,
+    )
+    list_reads, proof_reads = [], []
+    read_text, read_witness = Path.read_text, workspace_rest._read_witness
+
+    def normal_read(file, *args, **kwargs):
+        value = read_text(file, *args, **kwargs)
+        if file == path:
+            list_reads.append(len(value.encode()))
+        return value
+
+    def bounded_read(file, stamp):
+        if file == path:
+            proof_reads.append(stamp[-1])
+        return read_witness(file, stamp)
+
+    def rows(ids, limit):
+        list_reads.clear()
+        proof_reads.clear()
+        result = asyncio.run(
+            DesktopSessions(tmp_path).list(
+                limit, workspace_rest_ids=frozenset(ids), workspace_rest_epoch=feed.epoch
+            )
+        ).rows
+        assert list_reads == [path.stat().st_size] and not proof_reads
+        assert all("workspace_rest" not in row for row in result)
+        return result
+
+    monkeypatch.setattr(Path, "read_text", normal_read)
+    monkeypatch.setattr(workspace_rest, "_read_witness", bounded_read)
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            workspace_rest, "_registry_owners", lambda *_: pytest.fail("extra registry census")
+        )
+        assert rows([missing], 1)[0]["id"] == other
+        assert rows([cold], 1)[0]["id"] == other  # existing but off-page
+        assert rows([other], 1)[0]["id"] == other  # present but ineligible
+    assert any(row["id"] == cold for row in rows([cold], 50))  # eligible, census exceeds bytes
+
+
+def test_workspace_rest_registry_entries_and_total_bytes_are_bounded(tmp_path, monkeypatch):
+    from local_operator.server.utils import workspace_rest
+
+    directory = registry.ensure_run_dir(tmp_path)
+    for i in range(workspace_rest._REGISTRY_ENTRY_BUDGET + 1):
+        (directory / f"entry-{i}.tmp").touch()
+    fence = workspace_rest.capture_veto_fence(tmp_path)
+    assert fence is not None
+    with pytest.raises(ValueError, match="entry budget"):
+        workspace_rest._registry_owners(directory, fence.registry)
+
+    # Each record can fit in isolation, but their combined reservation cannot.
+    other = "e6" * 6
+    directory = registry.ensure_run_dir(tmp_path / "byte-budget")
+    for pid in (12345, 12346):
+        record = replace(
+            _record(other), pid=pid, conversation_name="x" * (ROW_RANGE_MAX_BYTES // 2)
+        )
+        registry.publish(record, tmp_path / "byte-budget")
+    fence = workspace_rest.capture_veto_fence(tmp_path / "byte-budget")
+    assert fence is not None
+    reads = []
+    read_witness = workspace_rest._read_witness
+
+    def count(file, stamp):
+        reads.append(stamp[-1] + 1)
+        return read_witness(file, stamp)
+
+    monkeypatch.setattr(workspace_rest, "_read_witness", count)
+    with pytest.raises(ValueError, match="read budget"):
+        workspace_rest._registry_owners(directory, fence.registry)
+    assert len(reads) == 1 and sum(reads) <= ROW_RANGE_MAX_BYTES
+
+
+def test_workspace_rest_never_certifies_a_mesh_row(tmp_path):
+    sid = "e5" * 6
+    directory = _cold_workspace_session(tmp_path, sid)
+    feed = _feed(tmp_path)
+    feed._take_baseline()
+    assert "workspace_rest" in _workspace_row(tmp_path, sid, feed)
+    # read_stamp's lenient display fallback calls this "local"; an unreadable
+    # owner stamp may never promote to local proof on that basis.
+    (directory / "mesh.json").write_text("{", encoding="utf-8")
+    row = _workspace_row(tmp_path, sid, feed)
+    assert row["locality"] == "local" and "workspace_rest" not in row
+
+
 def test_a_preexisting_status_is_not_replayed_to_a_new_connection(tmp_path):
     """``_take_baseline`` primes the pair, so history is not news.
 
@@ -2049,7 +2609,7 @@ def test_a_stale_heartbeat_publishes_wedged_with_no_write(tmp_path):
     assert [frame["payload"]["code"] for frame in wedged] == ["wedged"]
     # The label is the one home's sentence, with the measured age appended — the
     # same string the sidebar's tooltip shows.
-    assert wedged[0]["payload"]["label"].startswith(WEDGED_STATUS)
+    assert wedged[0]["payload"]["label"].startswith(wedged_status())
     asyncio.run(feed.close())
 
 
@@ -2118,21 +2678,95 @@ def test_a_quiet_tick_costs_eight_stats_and_no_record_reads(tmp_path):
     _tick(feed)
     _queued(subscription)
 
-    # All FIVE probes are gated shut, so what is measured is the DOORBELL's cost:
-    # the catalogue probe legitimately walks the sessions directory at 1 Hz, the
-    # authoring probe stats the profile and team rows at 1 Hz, and including either
-    # would measure a different claim.
-    feed._catalogue_probed_at = time.monotonic()
-    feed._status_probed_at = time.monotonic()
-    feed._authoring_probed_at = time.monotonic()
-    feed._asks_probed_at = time.monotonic()
-    feed._approvals_probed_at = time.monotonic()
-    with _io_watch(feed._registry_dir) as counts:
+    # ALL EIGHT 1 Hz probes are gated shut, so what is measured is the
+    # DOORBELL's cost: the catalogue probe legitimately walks the sessions
+    # directory, the authoring probe stats the profile and team rows, the
+    # code-requests probe scans the code_requests directory, and any of them in
+    # the window would measure a different claim. THE AVATAR PROBE IS ONE OF
+    # THEM (a readdir of the agents root plus one stat per agent): it rides the
+    # priming tick above by luck — ``_avatar_probed_at`` starts at 0, so the
+    # first tick probes and arms the 1 s clock — and on a loaded machine where
+    # the gap between that tick and this one crossed the interval it would probe
+    # HERE instead, inside the measured window. Gating it makes the exclusion
+    # explicit rather than a property of how fast the lines in between happen to
+    # run.
+    #
+    # ARMED INTO THE FUTURE, NOT AT ``now`` (review round 1, R1). Every gate
+    # compares ``now - probed_at`` against a ONE-SECOND interval, so a stamp of
+    # ``time.monotonic()`` buys exactly one second of cover: a gap longer than
+    # that between these arms and the ``_io_watch`` block — an xdist worker
+    # descheduled under load, the machine the stat witnesses fail on — re-opens
+    # all seven and the tick measures the probes instead of the doorbell
+    # (reproduced: 1.05 s injected here gave stat 16, scandir 6, record_reads 1).
+    # A stamp 30 s ahead shuts BOTH polarities however slow the machine is: the
+    # ``>= interval`` probes (catalogue, authoring, code requests, asks) see a
+    # negative elapsed time, and the ``< interval`` early returns (status,
+    # approvals, avatar) see one too. That is not extra loading or a sleep — it
+    # removes the test's dependence on how fast the lines in between run.
+    future = time.monotonic() + 30
+    feed._catalogue_probed_at = future
+    feed._status_probed_at = future
+    feed._authoring_probed_at = future
+    feed._asks_probed_at = future
+    feed._approvals_probed_at = future
+    feed._avatar_probed_at = future
+    # The seventh (review round 1, R3): gated by the priming tick like the
+    # avatar probe, reached unconditionally from ``_tick``, and it scandirs
+    # ``root/code_requests`` — under the store, so an expired clock puts a
+    # product walk inside the window and fails ``scandir_scoped``.
+    feed._code_requests_probed_at = future
+    # The eighth: the voice probe (per-session voice slot), also a 1 Hz gate that
+    # must not open inside the measured window.
+    feed._voice_probed_at = future
+    with _io_watch(feed._registry_dir, stats_under=root) as counts:
         _tick(feed)
     assert _statuses(_queued(subscription)) == []
-    assert counts["stat"] + counts["lstat"] <= 8, counts
+    # THE BUDGET, NAMED PATH BY PATH. Eight is a real constant: the attention
+    # store and its two journal sidecars (3, ``_db_fingerprint``), ``run/mobile``
+    # (1), ``config.yml`` (1), ``notifications.db`` and its two sidecars (3). A
+    # bare ``<= 8`` could not say WHOSE stat it charged, so it failed as a flake
+    # when another thread in this xdist worker stat'd something during the window
+    # (#4230's gate counted 9). The scoped count is the real claim; the integer
+    # below is the design's own number, kept as the secondary pin.
+    expected = sorted(
+        os.path.abspath(root / name)
+        for name in (
+            "attention.db",
+            "attention.db-wal",
+            "attention.db-journal",
+            "run/mobile",
+            "config.yml",
+            "notifications.db",
+            "notifications.db-wal",
+            "notifications.db-journal",
+        )
+    )
+    # The literals above are the feed's wiring, not a transcription that could
+    # drift from it: if a store moved, this names the move before the set below
+    # reads as the feed having stat'd something it never stats.
+    assert {
+        os.path.abspath(feed.store.path),
+        os.path.abspath(feed._registry_dir),
+        os.path.abspath(feed.config_path),
+        os.path.abspath(feed.notifications.path),
+    } == {
+        os.path.abspath(root / "attention.db"),
+        os.path.abspath(root / "run/mobile"),
+        os.path.abspath(root / "config.yml"),
+        os.path.abspath(root / "notifications.db"),
+    }
+    assert sorted(counts["stat_scoped_paths"] + counts["lstat_scoped_paths"]) == expected, counts
+    assert counts["stat_scoped"] + counts["lstat_scoped"] <= 8, counts
     assert counts["record_reads"] == 0, counts
-    assert counts["scandir"] == 0, counts
+    # SCOPED, like the stats (review round 1, R2). The bare ``counts["scandir"]``
+    # was process-wide and path-blind: any thread in this xdist worker that
+    # walked a directory during the tick failed this test with a number that
+    # named no path (reproduced with a foreign ``os.scandir("/usr")``: scandir 2,
+    # both paths ``/usr``, while the stat side stayed exactly on the 8). The
+    # claim is about the FEED's walks under the store — the avatar and catalogue
+    # probes' readdirs are what the gates above hold shut — so a scoped zero is
+    # the same statement with attribution, and a foreign walk costs nothing.
+    assert counts["scandir_scoped"] == 0, counts
     asyncio.run(feed.close())
 
 
@@ -2421,6 +3055,7 @@ def test_the_status_probe_reads_only_the_records_and_never_walks_the_store(tmp_p
 
     feed._catalogue_probed_at = time.monotonic()  # see the note above
     feed._authoring_probed_at = time.monotonic()
+    feed._voice_probed_at = time.monotonic()
     feed._status_probed_at = 0.0
     with _io_watch(feed._registry_dir) as counts:
         _tick(feed)

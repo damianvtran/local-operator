@@ -22,6 +22,7 @@ pass with the carry.
 
 from __future__ import annotations
 
+import functools
 from typing import Literal
 
 from local_operator.compaction.snapcompact import (
@@ -80,14 +81,21 @@ def _replay_text(archive: Archive) -> str:
     return "\n".join(parts)
 
 
-def _run(passes: int) -> tuple[Archive, list[set[str]]]:
-    """Run ``passes`` successive passes; return the final archive and the marker
-    set minted at each pass index."""
+#: Max pass horizon shared across tests in this module. Each test only needs a
+#: deterministic prefix of the same sequential compaction run, so computing the
+#: 12-pass trajectory once and snapshotting every pass index avoids running 45
+#: redundant ``compact_to_archive`` passes across five separate tests.
+_MAX_SHARED_PASSES = 12
+
+
+@functools.lru_cache(maxsize=1)
+def _shared_trajectory() -> tuple[tuple[Archive, list[set[str]]], ...]:
+    """Run :data:`_MAX_SHARED_PASSES` deterministic passes once, keeping every prefix."""
     prev_text: str | None = None
     prev_carry: str | None = None
     minted: list[set[str]] = []
-    archive: Archive | None = None
-    for i in range(passes):
+    snapshots: list[tuple[Archive, list[set[str]]]] = []
+    for i in range(_MAX_SHARED_PASSES):
         archive = compact_to_archive(
             _messages(_chunk(i)),
             PROVIDER,
@@ -99,8 +107,33 @@ def _run(passes: int) -> tuple[Archive, list[set[str]]]:
         prev_text = archive.text
         prev_carry = archive.carry or None
         minted.append({f"<<RET-{i}>>", f"DECISION-{i}", f"<<ASK-{i}>>"})
-    assert archive is not None
-    return archive, minted
+        snapshots.append((archive, list(minted)))
+    return tuple(snapshots)
+
+
+def _run(passes: int) -> tuple[Archive, list[set[str]]]:
+    """Return the archive and minted marker sets after ``passes`` successive passes."""
+    if 1 <= passes <= _MAX_SHARED_PASSES:
+        archive, minted = _shared_trajectory()[passes - 1]
+        return archive, [set(m) for m in minted]
+    prev_text: str | None = None
+    prev_carry: str | None = None
+    minted_out: list[set[str]] = []
+    archive_out: Archive | None = None
+    for i in range(passes):
+        archive_out = compact_to_archive(
+            _messages(_chunk(i)),
+            PROVIDER,
+            MODEL,
+            prev_text,
+            context_window=WINDOW,
+            previous_carry=prev_carry,
+        )
+        prev_text = archive_out.text
+        prev_carry = archive_out.carry or None
+        minted_out.append({f"<<RET-{i}>>", f"DECISION-{i}", f"<<ASK-{i}>>"})
+    assert archive_out is not None
+    return archive_out, minted_out
 
 
 def test_material_survives_successive_compactions():

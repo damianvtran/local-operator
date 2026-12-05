@@ -175,6 +175,17 @@ def _gh_json(endpoint: str) -> Any:
     return json.loads(subprocess.check_output(["gh", "api", endpoint]))
 
 
+# Full-suite shard fallback pattern: dynamic PR/incremental lanes narrow
+# `matrix.shard` via `needs.changes.outputs.shards_json` (or
+# `needs.precondition.outputs.shards_json`), while full runs fall back to the
+# literal 5/6-shard sequence. Arbitrary dynamic expressions without this exact
+# literal fallback continue to fail closed.
+_DYNAMIC_SHARD_FALLBACK_RE = re.compile(
+    r"^\$\{\{\s*fromJSON\((?:needs\.(?:precondition|changes)\.outputs\.shards_json\s*\|\|\s*)+"
+    r"'(\[\s*[0-9]+(?:\s*,\s*[0-9]+)*\s*\])'\)\s*\}\}$"
+)
+
+
 def _workflow_shards(workflow: str, *, require_default_checkout: bool = False) -> list[int]:
     """Read a literal source matrix, never execute Actions expressions or YAML.
 
@@ -225,14 +236,24 @@ def _workflow_shards(workflow: str, *, require_default_checkout: bool = False) -
         if "include" in matrix or "exclude" in matrix:
             raise ValueError("source workflow: matrix include/exclude is unsupported")
         shards = matrix.get("shard")
-        if not isinstance(shards, SequenceNode) or any(
+        if (
+            isinstance(shards, ScalarNode)
+            and shards.tag == "tag:yaml.org,2002:str"
+            and (fallback := _DYNAMIC_SHARD_FALLBACK_RE.fullmatch(shards.value.strip()))
+        ):
+            try:
+                values = [int(item) for item in json.loads(fallback.group(1))]
+            except ValueError as exc:
+                raise ValueError("source workflow: shard fallback is not valid JSON") from exc
+        elif not isinstance(shards, SequenceNode) or any(
             not isinstance(value, ScalarNode)
             or value.tag != "tag:yaml.org,2002:int"
             or not re.fullmatch(r"[0-9]+", value.value)
             for value in shards.value
         ):
             raise ValueError("source workflow: shard must be a literal integer sequence")
-        values = [int(value.value) for value in shards.value]
+        else:
+            values = [int(value.value) for value in shards.value]
         if values not in [list(range(n)) for n in (5, 6)]:
             raise ValueError("source workflow: expected contiguous literal five/six shard matrix")
         return values
@@ -409,6 +430,13 @@ def ci_run(
     Artifact names historically omitted attempts. Bind each immutable artifact
     ID to its job's execution interval instead of letting gh download merge
     identically named artifacts from retries. Ambiguity is a fatal data error.
+
+    A failed-only rerun (`gh run rerun --failed`, what `make merge-gate` does
+    for a red gate, GH #4074) lists its CARRIED shards under the new attempt
+    with their original execution interval, while their junit artifact keeps
+    the attempt they really ran in (run 45325871121 attempt 2: shard 1 is
+    `...-1-attempt-1`). So any `-attempt-K` with K <= attempt is a candidate;
+    the job interval, not the name, picks the one that job uploaded.
     The cache is output only: metadata and immutable archives are fetched afresh.
     """
     endpoint = f"repos/damianvtran/local-operator/actions/runs/{run_id}"
@@ -445,7 +473,7 @@ def ci_run(
         matches = [
             a
             for a in artifacts["artifacts"]
-            if a["name"] in (name, f"{name}-attempt-{attempt}")
+            if a["name"] in {name, *(f"{name}-attempt-{k}" for k in range(1, attempt + 1))}
             and not a["expired"]
             and job["started_at"] <= a["created_at"] <= job["completed_at"]
         ]

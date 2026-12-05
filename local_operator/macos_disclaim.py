@@ -173,6 +173,12 @@ _RESTORED_SIGNALS: tuple[int, ...] = tuple(
 #: per spawn would spam a serve's log with one line per runtime.
 _fallback_logged = False
 
+#: Monotonic count of real ``posix_spawn`` invocations through this module.
+#: Observed lazily by the test suite's broker-sweep gate so disclaimed child
+#: spawns (which bypass ``subprocess.Popen``) still trigger per-test broker
+#: reaping.
+_SPAWN_COUNT: int = 0
+
 _libc_cache: Any = None
 _libc_loaded = False
 
@@ -772,6 +778,8 @@ def _spawn_via_posix_spawn(
         env_c = (ctypes.c_char_p * (len(env_items) + 1))(
             *[os.fsencode(item) for item in env_items], None
         )
+        global _SPAWN_COUNT
+        _SPAWN_COUNT += 1
         pid = ctypes.c_int(0)
         rc = libc.posix_spawn(
             ctypes.byref(pid),

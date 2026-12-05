@@ -41,9 +41,10 @@ not re-import them; the values and their per-record notes live in that module.
 
 from __future__ import annotations
 
+import json
 import re
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 #: Provider wordings that mean "this request does not fit", in every phrasing
@@ -742,6 +743,9 @@ INVOLUNTARY_MECHANISM_LABELS: dict[str, str] = {
     "generation-prune": "its install generation was pruned",
     "in-place-install": "its install was being replaced in place",
     "reclaim": "it was reclaimed as an unreachable runtime",
+    # ``session.runtime.runtime_memory.MECHANISM``: its own footprint stayed over
+    # ``session.runtime_memory.limit_mb`` for several consecutive checks.
+    "runtime-memory-guard": "it stayed over its memory ceiling and was ended",
     "wake-sweep": "wake delivery for its store was going away",
 }
 
@@ -1191,6 +1195,32 @@ def stop_rung_phrase(reason: str) -> str:
     return ""
 
 
+def stop_rung_from_reason(reason: str) -> tuple[str, str]:
+    """Recover escalation and technical actor at the existing legacy boundary.
+
+    Stored reasons are English historical records, never localized labels. Keep
+    their decoder here so localized consumers receive semantic tokens rather
+    than parsing an English phrase (or re-parsing translated UI copy).
+    """
+    detail = _stop_detail_from_reason(reason)
+    for rung, label in STOP_RUNG_LABELS.items():
+        if rung not in ESCALATED_STOP_RUNGS or not detail.startswith(f"{label} by "):
+            continue
+        actor = detail[len(label) + len(" by ") :]
+        command, separator, _pid = actor.partition(f", {KILLER_PID_LABEL} ")
+        # A partial marker with only a killer pid renders identically to a
+        # literal command of that name without a pid. The stored sentence has
+        # irreversibly lost that distinction: omit UNKNOWN optional attribution,
+        # not the reason itself. A separate pid suffix disambiguates a real
+        # command (even "killer pid 123"), so preserve it before this fallback.
+        if not separator and command.startswith(f"{KILLER_PID_LABEL} "):
+            pid = command[len(KILLER_PID_LABEL) + 1 :]
+            if pid.isascii() and pid.isdecimal() and (pid == "0" or not pid.startswith("0")):
+                command = ""
+        return rung, command
+    return "", ""
+
+
 def outcome_summary(reason: str) -> str:
     """One line explaining how a session's last turn ended, for a LIST column.
 
@@ -1328,12 +1358,110 @@ def _matches(text: str, marker: Marker) -> bool:
     return bool(re.search(re.escape(marker), text))
 
 
+_RADIENT_PROVIDERS = frozenset({"radient", "radient-key"})
+_PROVENANCE_PREFIX_RE = re.compile(
+    r"^failed on ([^\s:]+)(?:\s+after failing over from [^\s:]+)?:\s*",
+    re.IGNORECASE,
+)
+_HTTP_401_RE = re.compile(r"\b401\b")
+_PROMO_BILLING_CODES = frozenset(
+    {
+        "promo_verification_required",
+        "promo_funded_account_required",
+        "promo_request_cost_limit",
+        "promo_request_unsupported",
+    }
+)
+_PROMO_RATE_LIMIT_CODES = frozenset(
+    {
+        "promo_spend_limit_reached",
+        "promo_concurrency_limit",
+    }
+)
+_PROMO_BILLING_PREFIX_RE = re.compile(
+    r"^(" + "|".join(sorted(_PROMO_BILLING_CODES)) + r")(?:\s*\(|:|\s*$)",
+    re.IGNORECASE,
+)
+_PROMO_RATE_LIMIT_PREFIX_RE = re.compile(
+    r"^(" + "|".join(sorted(_PROMO_RATE_LIMIT_CODES)) + r")(?:\s*\(|:|\s*$)",
+    re.IGNORECASE,
+)
+_NON_PROMO_CANONICAL_PREFIXES = (
+    "authentication failed",
+    "invalid request",
+    "provider timeout",
+    "transient provider error",
+)
+
+
+def _classify_radient_promo_incident(text: str, provider: str) -> str | None:
+    """Classify structured Radient promo billing/rate-limit notices without prose drift.
+
+    Scoping rules (preventing unrelated providers or HTTP 401/403 auth errors
+    whose prose mentions a promo token from being misclassified as ``billing``):
+    - If ``provider`` is supplied and is not Radient (``radient`` /
+      ``radient-key``), return ``None``.
+    - If the rendered prefix is a canonical non-promo failure (e.g.
+      ``authentication failed (HTTP 401): ...``) or carries ``http 401``, return
+      ``None`` so canonical auth/request/transient classifications stay intact.
+    - Otherwise match ONLY an anchored promo-code prefix (with optional
+      ``failed on <selector>: `` provenance) or a structured JSON ``code``/``type``
+      field — never arbitrary substring matches inside message prose.
+    """
+    if "promo_" not in text:
+        return None
+    if provider and provider.strip().lower() not in _RADIENT_PROVIDERS:
+        return None
+    stripped = text.strip()
+    prov_match = _PROVENANCE_PREFIX_RE.match(stripped)
+    if prov_match:
+        prov_provider = prov_match.group(1).partition("/")[0].strip().lower()
+        if prov_provider and prov_provider not in _RADIENT_PROVIDERS:
+            return None
+        head = stripped[prov_match.end() :]
+    else:
+        head = stripped
+    if head.startswith(_NON_PROMO_CANONICAL_PREFIXES):
+        return None
+    if _HTTP_401_RE.search(head.partition("{")[0]):
+        return None
+    if _PROMO_BILLING_PREFIX_RE.match(head):
+        return "billing"
+    if _PROMO_RATE_LIMIT_PREFIX_RE.match(head):
+        return "rate-limit"
+    brace = head.find("{")
+    if brace >= 0:
+        try:
+            parsed = json.loads(head[brace:])
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, Mapping):
+            err = parsed.get("error")
+            candidates: list[object] = []
+            if isinstance(err, Mapping):
+                candidates.extend((err.get("code"), err.get("type")))
+            candidates.extend((parsed.get("code"), parsed.get("type")))
+            for candidate in candidates:
+                if not isinstance(candidate, str):
+                    continue
+                normalized = candidate.strip().lower()
+                if normalized in _PROMO_BILLING_CODES:
+                    return "billing"
+                if normalized in _PROMO_RATE_LIMIT_CODES:
+                    return "rate-limit"
+    return None
+
+
 def classify_incident(
     raw: str, provider: str = "", model: str = "", failover_from: str = ""
 ) -> Incident:
     """Classify an error string; never raises, never returns None."""
     text = (raw or "").lower()
     for category, patterns in _RULES:
+        if category == "billing" and patterns == ("http 402",):
+            promo_category = _classify_radient_promo_incident(text, provider)
+            if promo_category is not None:
+                return Incident(promo_category, raw, provider, model, failover_from)
         if any(_matches(text, marker) for marker in patterns):
             return Incident(category, raw, provider, model, failover_from)
     return Incident("unknown", raw, provider, model, failover_from)

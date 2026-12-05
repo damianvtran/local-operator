@@ -284,6 +284,14 @@ SESSION_MCP_UNAVAILABLE_MESSAGE_TYPE = "session_mcp_unavailable"
 #:   (``session/transcript_index.py``'s visibility rule), and not the desktop
 #:   transcript rows (``harness/rows.py`` ``is_binding_notice_row``). A peer
 #:   replica sees exactly the row the operator already sees and nothing more.
+#: * NOT THE PHONE either — the mobile app and the relay SPA, live and on
+#:   history pages, deliberately do not show it (operator ruling 2026-11-23:
+#:   not relevant on the device the tunnel reaches, and hidden on a remote
+#:   session too). Two drops in ``mobile/projection.py`` enforce it: the attach
+#:   seed and every history page come through ``fold_messages_to_entries``,
+#:   which drops the type before any notice arm, and the live fold's one
+#:   custom-delivery entry, ``ProjectionFold.note_nonpeer_delivery``, refuses
+#:   it too.
 #:
 #: A new reader that wants this row's text must add itself here and say why in
 #: review; the label is the reason the list exists, and it is also why the row
@@ -519,6 +527,43 @@ BRIDGE_PEER_COORDINATION_RULE = (
     "operator of real conflicts or new risk, nothing else."
 )
 
+#: Participation discipline for a CHANNEL or GROUP message (never a DM), carried
+#: by the wake frame (``team_bridge/body_frame.py``) after
+#: :data:`BRIDGE_RECEIVER_RULES`.
+#:
+#: WHY. Operator report (2026-11-20): "When a message drops in a channel, all
+#: agents seem to always respond to that message. Not all agents need to." Live
+#: measurement on the chief of staff: 80.4% of channel messages were not
+#: addressed to the operator or the agent, 39.5% of bridge-triggered turns ended
+#: in a pure ``no_reply`` ($72 in 72 h), and 44.6% of the agent's own channel
+#: posts were acks ("thanks", "no conflict from X's lane") that every peer then
+#: repeated (#qa-coordination storms). The wake card's "no_reply unless it asks
+#: you directly" line never reached the model — every conversation card is
+#: swapped for a marker (``card_projection.py``) — and the only live text, the
+#: receiver rules, says "reply yes or a counter-proposal" with no silence
+#: alternative, so every agent answered every post.
+#:
+#: CONSTRAINTS. One line, no blank line (billed per wake; the row parsers split
+#: on the first blank line). It COMPLEMENTS :data:`BRIDGE_PEER_COORDINATION_RULE`
+#: and must not weaken that rule's A/B-probed escalation duty: a real conflict or
+#: risk for the operator's work is still a reason to speak. Urgent asks still get
+#: an answer — from the agent asked, not from everyone. DMs are excluded on
+#: purpose: a DM is addressed to this agent by construction.
+#:
+#: WORDING (deferred #4374 minors, folded into the multi-frame PR): "names OR
+#: ANSWERS you" so a reply to this agent's own post is not read as ambient noise
+#: to be silenced; and no "Channel post:" lead-in, because a multi-frame turn
+#: prints this rule ONCE ahead of several frames (group AND channel), where a
+#: label naming one message kind would mis-describe the others.
+BRIDGE_CHANNEL_PARTICIPATION_RULE = (
+    "Most group and channel posts need nothing from you: call no_reply unless the post "
+    "names or answers you or your operator, asks something only you can answer, or "
+    "creates a real conflict or "
+    "risk for your operator's work; if another agent already answered, do not repeat, "
+    "acknowledge, thank or report 'no conflict' from your lane; when you do reply, "
+    "reply once, in the thread, with substance."
+)
+
 #: The ONE receiver-rule line every body-carrying hop prints after the clause:
 #: the cooperative default, then the config boundary. Kept one line so
 #: ``BRIDGE_BODY_READ_HEAD`` still contains no blank line.
@@ -652,6 +697,26 @@ ASK_TIMEOUT_MESSAGE_TYPE = "ask_timeout"
 #: path look for a response that does not exist. It lives HERE for the same
 #: reason the other two do — the shared renderer must name it.
 ASK_RELAY_MESSAGE_TYPE = "ask_relay"
+
+#: The custom-message type of the row recording that the AGENT withdrew a queued
+#: ask (``ask_withdraw``, reason ``moot``). DISPLAY ONLY: the operator reads
+#: ``a-745e · "Settings layout" — Withdrawn by the agent``, and the model is
+#: told nothing — it asked the question and retracted it, so a second account of
+#: its own decision is what it least needs (the ``divergence_notice`` argument,
+#: one type across).
+#:
+#: WHY NOT ``ask_response`` WITH ``status="withdrawn"``. That type is a CARRIER:
+#: it is in ``MODEL_VISIBLE_INJECTED_TYPES`` and rendered by ``harness/render.py``,
+#: and the reconcile that writes it hands the row to the session's ask delivery,
+#: which buys a model turn to carry it. A withdrawal is bookkeeping about a
+#: question the model itself retracted; spending a turn on it is paying twice for
+#: a decision already taken. A separate type keeps this row off all of those
+#: paths by CONSTRUCTION rather than by a status check each one must remember.
+#:
+#: Its id is ``ask-withdrawn-<ask_id>`` (``asks.store.withdrawn_row_id``): the row
+#: IS the marker, so a replay or a re-plan is a constant-time
+#: ``transcript.has_entry`` check rather than a second line in the transcript.
+ASK_WITHDRAWN_MESSAGE_TYPE = "ask_withdrawn"
 
 #: The custom-message type the completion-time project check injects at the
 #: yield boundary (``Session._project_continuation``). Defined here beside

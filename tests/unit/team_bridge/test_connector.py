@@ -646,6 +646,56 @@ def test_spine_delivers_from_screened_bytes_and_releases_claim(tmp_path, monkeyp
     store.claim(owner, "bmsg_1", "sess_x", "tok2", expiry=time.time() + 60)
 
 
+@pytest.mark.parametrize("code", ["sign_in_required", "consent_required", "owner_ineligible"])
+def test_direct_owner_action_hold_notifies_once_and_delivers_nothing(
+    tmp_path, monkeypatch, code
+) -> None:
+    """The DIRECT wake path raises the owner-action notice for an owner-action hold.
+
+    The hold outcome is unchanged (still a hold with the same code, nothing
+    acked or delivered), and a second held message with the same reason adds
+    no second item. A notification store that fails must not change the hold.
+    """
+    from local_operator.notifications.store import NotificationStore
+    from local_operator.team_bridge.screening import ScreenResult
+
+    _store, owner = _enroll(tmp_path)
+    record, _ = _wire_spine(monkeypatch, tmp_path)
+
+    async def owner_action(*_a, **_k):
+        return ScreenResult("hold", hold_code=code)
+
+    monkeypatch.setattr(wake_mod, "screen_item", owner_action)
+    for message_id in ("bmsg_1", "bmsg_1"):
+        out = asyncio.run(
+            wake_mod.handle_message_available(
+                owner, message_id, config_dir=tmp_path, auth_store=None, access=_access(owner)
+            )
+        )
+        assert out == {"action": "hold", "message_id": message_id, "code": code}
+    assert record["delivered"] == [] and record["acks"] == []
+    items, _cursor = NotificationStore(tmp_path).list_items(state="all", session_id="sess_cos")
+    assert [item["key"] for item in items] == [
+        f"team-bridge-owner-action:{owner.endpoint_id}:{code}"
+    ]
+    body = items[0]["body_md"]
+    # Contentless: no sender label, org label or message id from the item.
+    for leaked in ("Org Member", "Acme", "bmsg_1"):
+        assert leaked not in body and leaked not in items[0]["title"]
+
+    def boom(*_a, **_k):
+        raise OSError("notification store unavailable")
+
+    monkeypatch.setattr(NotificationStore, "notify", boom)
+    out = asyncio.run(
+        wake_mod.handle_message_available(
+            owner, "bmsg_1", config_dir=tmp_path, auth_store=None, access=_access(owner)
+        )
+    )
+    assert out == {"action": "hold", "message_id": "bmsg_1", "code": code}
+    assert record["delivered"] == []
+
+
 def test_spine_off_settings_start_zero_new_traffic(tmp_path, monkeypatch) -> None:
     store, owner = _enroll(tmp_path)
     record, _ = _wire_spine(monkeypatch, tmp_path)
@@ -2235,6 +2285,94 @@ def test_repeat_failure_advances_bounded_backoff(tmp_path, monkeypatch) -> None:
     assert row_three is not None
     assert row_three["retry_at"] - time.time() <= loop_mod.RETRY_MAX_S + 5
     loop_mod._RETRY_ATTEMPTS.pop("bmsg_f", None)
+
+
+def _write_once_spine(monkeypatch, tmp_path) -> dict[str, Any]:
+    """The standard fake spine, but every screen answers ``write_once_conflict``."""
+
+    record, _ = _wire_spine(monkeypatch, tmp_path, disposition="hold")
+
+    async def conflict_screen(owner, item, *, config_dir, auth_store, settings=None):
+        record["screened"] += 1
+        return ScreenResult(disposition="hold", hold_code="write_once_conflict")
+
+    monkeypatch.setattr(wake_mod, "screen_item", conflict_screen)
+    return record
+
+
+def _retry(owner: OwnerSnapshot, tmp_path: Path) -> dict[str, Any]:
+    return asyncio.run(
+        loop_mod.retry_due_holds(owner, config_dir=tmp_path, access=_access(owner), auth_store=None)
+    )
+
+
+def test_write_once_conflict_hold_backs_off_a_day_across_a_restart(tmp_path, monkeypatch) -> None:
+    """2026-11-24: write-once conflict holds were re-screened hourly (two thirds
+    of one Mac's screening calls) although the conflict cannot change until the
+    replay rule does. The re-drive is scheduled a day out, a restart (which
+    clears the in-process doubling counter) must not pull it back to 60 s, and
+    the row stays a HOLD throughout: nothing is delivered or acked."""
+
+    clock = _FakeClock()
+    monkeypatch.setattr(time, "time", clock)
+    loop_mod._RETRY_ATTEMPTS.clear()
+    store, owner = _enroll(tmp_path)
+    record = _write_once_spine(monkeypatch, tmp_path)
+    store.persist_hold(owner, "bmsg_w", "write_once_conflict", retry_at=clock.now - 5)
+
+    first = _retry(owner, tmp_path)
+    assert first["outcomes"] == [{"message_id": "bmsg_w", "action": "hold"}]
+    assert record["screened"] == 1
+    row = store.screening_hold(owner, "bmsg_w")
+    assert row is not None and row["hold_code"] == "write_once_conflict"
+    assert row["retry_at"] == pytest.approx(clock.now + 86400.0, abs=1.0)
+
+    # Simulated restart: the in-process counter is gone. Every pass short of a
+    # day re-screens nothing, at the hourly cadence the old ladder ran.
+    loop_mod._RETRY_ATTEMPTS.clear()
+    for _ in range(23):
+        clock.now += loop_mod.RETRY_MAX_S
+        assert _retry(owner, tmp_path) == {"due": 0, "outcomes": []}
+    assert record["screened"] == 1
+
+    # A day on it is re-driven ONCE and re-scheduled a day out again, not at
+    # the restarted counter's 60 s.
+    clock.now += loop_mod.RETRY_MAX_S + 5
+    assert _retry(owner, tmp_path)["due"] == 1
+    assert record["screened"] == 2
+    row = store.screening_hold(owner, "bmsg_w")
+    assert row is not None and row["hold_code"] == "write_once_conflict"
+    assert row["retry_at"] == pytest.approx(clock.now + 86400.0, abs=1.0)
+    assert record["delivered"] == [] and record["acks"] == []
+
+    # The feed path's first-time write takes the same schedule after a restart.
+    loop_mod._RETRY_ATTEMPTS.clear()
+    loop_mod._persist_hold_backoff(store, owner, "bmsg_w2", "write_once_conflict")
+    fresh = store.screening_hold(owner, "bmsg_w2")
+    assert fresh is not None
+    assert fresh["retry_at"] == pytest.approx(clock.now + 86400.0, abs=1.0)
+    loop_mod._RETRY_ATTEMPTS.clear()
+
+
+def test_other_hold_codes_keep_the_doubling_backoff(tmp_path, monkeypatch) -> None:
+    """The day-long gap is keyed on the code alone: every other hold keeps the
+    60 s → 3600 s ladder, and a hold that names its own time keeps it."""
+
+    clock = _FakeClock()
+    monkeypatch.setattr(time, "time", clock)
+    loop_mod._RETRY_ATTEMPTS.clear()
+    store, owner = _enroll(tmp_path)
+    for code in ("screening_hold", "retry_later", "policy_stale", "proof_corrupt"):
+        loop_mod._persist_hold_backoff(store, owner, f"bmsg_{code}", code)
+        row = store.screening_hold(owner, f"bmsg_{code}")
+        assert row is not None
+        assert row["retry_at"] == pytest.approx(clock.now + loop_mod.RETRY_BASE_S, abs=1.0)
+    loop_mod._persist_hold_backoff(
+        store, owner, "bmsg_budget", "budget_exhausted", retry_at=clock.now + 120
+    )
+    budget = store.screening_hold(owner, "bmsg_budget")
+    assert budget is not None and budget["retry_at"] == pytest.approx(clock.now + 120, abs=1.0)
+    loop_mod._RETRY_ATTEMPTS.clear()
 
 
 def test_budget_exhaustion_hold_uses_the_same_due_path(tmp_path, monkeypatch) -> None:

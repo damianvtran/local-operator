@@ -40,6 +40,7 @@ from local_operator.model.registry import ModelInfo
 from local_operator.providers.auth_store import AuthStore
 from local_operator.providers.failover import FallbackTarget, RetrySettings
 from local_operator.providers.usage import UsageAmount, UsageLimit, UsageReport
+from local_operator.session.inline_ui import INSTRUCTIONS
 
 
 @pytest.fixture
@@ -155,13 +156,13 @@ def test_configure_model_missing_hosting(mock_credential_manager):
 @pytest.mark.parametrize(
     "hosting, default_model",
     [
-        ("openai", "gpt-6-astra"),
+        ("openai", "gpt-6.2-sol"),
         ("anthropic", "claude-opus-5-5"),
         ("deepseek", "deepseek-flash"),
-        ("kimi", "kimi-k3"),
-        ("alibaba", "qwen3.8-max"),
-        ("google", "gemini-3.8-flash"),
-        ("mistral", "mistral-medium-latest"),
+        ("kimi", "kimi-k3.1-pro"),
+        ("alibaba", "qwen4-max"),
+        ("google", "gemini-4-neon"),
+        ("mistral", "mistral-large-4"),
         ("openrouter", "anthropic/claude-opus-5.5"),
         ("radient", "auto"),
         ("xai", "grok-4.7"),
@@ -181,6 +182,102 @@ def test_configure_model_anthropic_spec(mock_credential_manager):
     # own 0.2 over a vendor default it never established. DEFAULT_TEMPERATURE
     # remains exported for the explicit-override path.
     assert config.temperature is None
+
+
+def test_configure_model_anthropic_and_openai_base_url_env_overrides(
+    mock_credential_manager, monkeypatch
+):
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    for ant_provider in ("anthropic", "anthropic-key"):
+        assert (
+            configure_model(
+                ant_provider, "claude-sonnet-5-5", mock_credential_manager
+            ).spec.base_url
+            == "https://api.anthropic.com"
+        )
+        assert (
+            build_model_spec(ant_provider, "claude-sonnet-5-5").base_url
+            == "https://api.anthropic.com"
+        )
+    for oai_provider in ("openai", "openai-api-key", "openai-device"):
+        assert (
+            configure_model(oai_provider, "gpt-6.2-sol", mock_credential_manager).spec.base_url
+            == "https://api.openai.com/v1"
+        )
+        assert build_model_spec(oai_provider, "gpt-6.2-sol").base_url == "https://api.openai.com/v1"
+
+    # Valid http/https overrides take effect with trailing slash stripped across
+    # canonical providers and all login flavours (including build_model_spec).
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://127.0.0.1:41234/")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://proxy.example.com/v1/")
+    for ant_provider in ("anthropic", "anthropic-key"):
+        assert (
+            configure_model(
+                ant_provider, "claude-sonnet-5-5", mock_credential_manager
+            ).spec.base_url
+            == "http://127.0.0.1:41234"
+        )
+        assert (
+            build_model_spec(ant_provider, "claude-sonnet-5-5").base_url == "http://127.0.0.1:41234"
+        )
+    for oai_provider in ("openai", "openai-api-key", "openai-device"):
+        assert (
+            configure_model(oai_provider, "gpt-6.2-sol", mock_credential_manager).spec.base_url
+            == "https://proxy.example.com/v1"
+        )
+        assert (
+            build_model_spec(oai_provider, "gpt-6.2-sol").base_url == "https://proxy.example.com/v1"
+        )
+
+    # IPv6 loopback URLs remain valid.
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://[::1]:8080/")
+    assert (
+        configure_model("anthropic-key", "claude-sonnet-5-5", mock_credential_manager).spec.base_url
+        == "http://[::1]:8080"
+    )
+
+    # Non-http(s) or malformed strings are strictly ignored; defaults remain intact.
+    for bad in (
+        "file:///etc/passwd",
+        "ftp://proxy.local",
+        "not-a-url",
+        "   ",
+        "http://bad url",
+        "http://:8080",
+        "http://127.0.0.1:notaport",
+        "http://127.0.0.1:",
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:65536",
+        "http://user@127.0.0.1:8080",
+        "http://user:pass@127.0.0.1:8080",
+        "http://@127.0.0.1:8080",
+        "http://127.0.0.1:8080?q=1",
+        "http://127.0.0.1:8080?",
+        "http://127.0.0.1:8080#frag",
+        "http://127.0.0.1:8080#",
+        "http://[::1",
+    ):
+        monkeypatch.setenv("ANTHROPIC_BASE_URL", bad)
+        monkeypatch.setenv("OPENAI_BASE_URL", bad)
+        assert (
+            configure_model("anthropic", "claude-sonnet-5-5", mock_credential_manager).spec.base_url
+            == "https://api.anthropic.com"
+        )
+        assert (
+            configure_model(
+                "anthropic-key", "claude-sonnet-5-5", mock_credential_manager
+            ).spec.base_url
+            == "https://api.anthropic.com"
+        )
+        assert (
+            configure_model("openai", "gpt-6.2-sol", mock_credential_manager).spec.base_url
+            == "https://api.openai.com/v1"
+        )
+        assert (
+            configure_model("openai-api-key", "gpt-6.2-sol", mock_credential_manager).spec.base_url
+            == "https://api.openai.com/v1"
+        )
 
 
 def test_configure_model_kimi_base_url(mock_credential_manager):
@@ -4977,9 +5074,30 @@ async def test_session_stream_feeds_last_context_into_anthropic_ttl(tmp_path) ->
         m == {"type": "ephemeral"} for m in _cache_markers(bodies[0])
     )
     # Turn 1 / call 2 (after the tool ran): call 1 reported 200k → 1h NOW.
-    assert bodies[1]["messages"][-1]["content"][0]["type"] == "tool_result"
+    # Discovery is placed after cache placement; it must not take the tool
+    # result's breakpoint, which ends the reusable conversation prefix.
+    # WHERE it rides follows the builder's rule: this model sends thinking
+    # (default effort), so the hint is the latched HEAD row (signed thinking
+    # blocks bind everything before them); without thinking it is the tail.
+    messages = bodies[1]["messages"]
+    discovery_row = {"role": "user", "content": [{"type": "text", "text": INSTRUCTIONS}]}
+    from local_operator.providers.clients import inline_ui_hint_binds_head
+
+    head = inline_ui_hint_binds_head(session.model)
+    assert bodies[1].get("thinking") if head else not bodies[1].get("thinking")
+    # Exact equality also proves the hint row carries no cache_control.
+    assert messages[0 if head else -1] == discovery_row
+    assert messages.count(discovery_row) == 1
+    # The last message (head placement) or the one before the tail hint is
+    # the tool result, and it keeps the conversation's final breakpoint.
+    tool_result_row = messages[-1] if head else messages[-2]
+    assert tool_result_row["role"] == "user"
+    tool_result = tool_result_row["content"][0]
+    assert tool_result["type"] == "tool_result"
+    one_hour_marker = {"type": "ephemeral", "ttl": "1h"}
+    assert tool_result.get("cache_control") == one_hour_marker
     assert _cache_markers(bodies[1]) and all(
-        m == {"type": "ephemeral", "ttl": "1h"} for m in _cache_markers(bodies[1])
+        m == one_hour_marker for m in _cache_markers(bodies[1])
     )
     # Isolated errand: the session's hint says 200k, but its request carries
     # none and its small body stays 5m by the estimate.
@@ -6071,6 +6189,66 @@ async def test_paid_shared_bypass_blocks_only_exhausted_spark(tmp_path) -> None:
         assert not store.is_blocked_for_model(row.id, "openai", "gpt-spark")
     finally:
         await stream.close()
+        store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["oauth", "api_key"])
+async def test_preflight_row_is_tagged_with_its_accounts_identity_and_ref(tmp_path, route) -> None:
+    """The preflight's per-account cache row names the account it measured.
+
+    Through the real configure wiring: the fetch backfills neither field, so an
+    untagged row reached the desktop panel as a nameless report that no card
+    could claim. The ref is the SAME spelling the controller stamps on its own
+    reports (``ProviderController._credential_ref``), or a reset chip beside
+    the preflight's numbers would name a different login than the panel's.
+
+    The API-key route stays UNTAGGED: its row is keyed by a digest of the
+    secret, which is not an account label a card could be named by.
+    """
+    from local_operator.providers.controller import ProviderController
+    from local_operator.providers.usage_cache import (
+        UsageCacheStore,
+        account_preflight_key,
+        fingerprint_secret,
+    )
+
+    store = AuthStore(tmp_path / "auth.db")
+    if route == "oauth":
+        row = store.upsert_credential(
+            "anthropic", {**_oauth("oauth-b", "account-b"), "email": "b@example.com"}
+        )
+        label = "b@example.com"
+        expected = ("b@example.com", ProviderController._credential_ref(row))
+    else:
+        store.upsert_credential("anthropic", {"key": "sk-ant-synthetic", "source": "login"})
+        label = fingerprint_secret("sk-ant-synthetic")
+        expected = (None, None)
+    stream = create_stream_fn(
+        store, {"retry": {"usageAwareFallback": True}}, session_id="synthetic-tag"
+    )
+    cache = UsageCacheStore(tmp_path / "usage.db")
+    stream._usage_cache = cache
+    try:
+        with patch(
+            "local_operator.providers.usage.fetch_usage", return_value=_anthropic_usage(20.0)
+        ):
+            if route == "oauth":
+                await stream.preflight_usage(
+                    ModelSpec(provider="anthropic", model_id="claude-opus")
+                )
+            else:
+                # The boundary preflight returns early for an API-key access;
+                # the key is probed on the fallback-availability route.
+                await stream._provider_quota_availability(
+                    "anthropic", "claude-opus", reserve_percent=10, cache={}
+                )
+        cached = cache.get(account_preflight_key("anthropic", label))
+        assert cached is not None
+        assert (cached[0].identity, cached[0].credential_ref) == expected
+    finally:
+        await stream.close()
+        cache.close()
         store.close()
 
 

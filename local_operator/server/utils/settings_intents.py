@@ -73,6 +73,14 @@ logger = logging.getLogger(__name__)
 
 SCHEMA = 1
 INTENT_FILE = "settings-intent.json"
+#: Flat derived index directory under ``<config_dir>`` holding zero-byte
+#: ``<session_id>.active`` markers plus the ``.migrated-v1`` backfill sentinel.
+#: ``sessions/<id>/settings-intent.json`` (and ``peer-session-intents/…``)
+#: remains authoritative; this flat directory turns ``sessions_with_intents()``
+#: from an O(total sessions) ``glob`` into an O(active intents) ``scandir``.
+INDEX_DIRNAME = "settings-intents"
+ACTIVE_MARKER_SUFFIX = ".active"
+MIGRATED_SENTINEL = ".migrated-v1"
 
 Kind = Literal["model", "effort", "fast", "cwd"]
 KINDS: tuple[Kind, ...] = ("model", "effort", "fast", "cwd")
@@ -186,6 +194,47 @@ class IntentStore:
         self.config_dir = Path(config_dir)
         self.root = self.config_dir / "sessions"
         self.peer_root = self.config_dir / PEER_INTENTS_DIRNAME
+        self.index_dir = self.config_dir / INDEX_DIRNAME
+
+    def marker_path(self, session_id: str) -> Path:
+        return self.index_dir / f"{session_id}{ACTIVE_MARKER_SUFFIX}"
+
+    def migrated_sentinel_path(self) -> Path:
+        return self.index_dir / MIGRATED_SENTINEL
+
+    def is_migrated(self) -> bool:
+        return self.migrated_sentinel_path().is_file()
+
+    def _sync_marker(self, session_id: str, has_slots: bool) -> None:
+        """Best-effort maintenance of the flat ``settings-intents/<sid>.active`` index.
+
+        Authoritative state lives in ``settings-intent.json`` (written first),
+        so a marker write failure never fails the durable intent save. Markers
+        stay present while ANY slot exists in ``document["slots"]`` (including
+        unpruned ``applied`` confirmations kept for 60 s and undismissed
+        ``failed`` cards) and are unlinked once all slots are cleared/pruned.
+        """
+        if not valid_session_id(session_id):
+            return
+        marker = self.marker_path(session_id)
+        if has_slots:
+            try:
+                self.index_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+                fd = os.open(marker, os.O_CREAT | os.O_WRONLY, 0o600)
+                os.close(fd)
+            except OSError:
+                logger.debug(
+                    "settings-intents: could not write marker for %s", session_id, exc_info=True
+                )
+        else:
+            try:
+                marker.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError:
+                logger.debug(
+                    "settings-intents: could not unlink marker for %s", session_id, exc_info=True
+                )
 
     def local(self, session_id: str) -> bool:
         """This device holds the conversation (its own ``sessions/<id>/``)."""
@@ -245,7 +294,8 @@ class IntentStore:
     def save(self, session_id: str, document: Mapping[str, Any]) -> None:
         directory = self.session_dir(session_id)
         target = self.path(session_id)
-        if not document.get("slots"):
+        has_slots = bool(document.get("slots"))
+        if not has_slots:
             # Nothing left to apply or show, but keep the GENERATION counter: a
             # later POST must not reuse a number an in-flight attempt carries.
             # ``seen`` goes with the slots: see ``SettingsApplier.submit``.
@@ -263,13 +313,12 @@ class IntentStore:
             with contextlib.suppress(OSError):
                 os.unlink(tmp)
             raise
+        # Update the flat derived index ONLY after the authoritative per-session
+        # file is durably in place.
+        self._sync_marker(session_id, has_slots)
 
-    def sessions_with_intents(self) -> list[str]:
-        """Every session with an intent file: a glob, ~200 stats at most.
-
-        Both namespaces: a restarted process must resume a pick made for a
-        peer's conversation exactly as it resumes a local one.
-        """
+    def _scan_session_roots(self) -> list[str]:
+        """Fallback scan over both session roots (pre-migration stores & fixtures)."""
         found: set[str] = set()
         for root in (self.root, self.peer_root):
             try:
@@ -281,6 +330,67 @@ class IntentStore:
             except OSError:
                 continue
         return sorted(found)
+
+    def backfill_index(self) -> bool:
+        """One-time migration creating ``<sid>.active`` markers + ``.migrated-v1``.
+
+        Called only by lifecycle writers (:meth:`SettingsApplier.resume`), never
+        by read-only routes. Creates nothing on a brand-new store where neither
+        session root exists yet.
+        """
+        if self.is_migrated():
+            return False
+        if not self.root.is_dir() and not self.peer_root.is_dir():
+            return False
+        self.index_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        for sid in self._scan_session_roots():
+            doc = self.load(sid)
+            if doc.get("slots"):
+                self._sync_marker(sid, True)
+        sentinel = self.migrated_sentinel_path()
+        fd, tmp = tempfile.mkstemp(prefix=".migrated.", suffix=".tmp", dir=self.index_dir)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(b"1\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, sentinel)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
+        return True
+
+    def sessions_with_intents(self) -> list[str]:
+        """Every session with an intent file.
+
+        Uses the flat ``<config_dir>/settings-intents/*.active`` derived index
+        in O(active) once ``.migrated-v1`` exists, cross-checking each marker
+        against its authoritative ``settings-intent.json`` without mutating
+        disk (read-only routes must create or unlink nothing). Falls back to
+        scanning both session roots before migration so pre-upgrade stores and
+        hand-written fixtures keep working.
+        """
+        if not self.is_migrated():
+            return self._scan_session_roots()
+        try:
+            with os.scandir(self.index_dir) as it:
+                names = sorted(entry.name for entry in it)
+        except FileNotFoundError:
+            return []
+        except OSError:
+            return self._scan_session_roots()
+        found: list[str] = []
+        for name in names:
+            if not name.endswith(ACTIVE_MARKER_SUFFIX) or name.startswith("."):
+                continue
+            session_id = name[: -len(ACTIVE_MARKER_SUFFIX)]
+            if not valid_session_id(session_id):
+                continue
+            if self.path(session_id).is_file():
+                found.append(session_id)
+        return found
 
 
 # -- the runtime side --------------------------------------------------------
@@ -431,6 +541,7 @@ class SettingsApplier:
         sleep: Callable[[float], Awaitable[Any]] | None = None,
         budget: float | None = None,
         max_in_flight: int = MAX_IN_FLIGHT,
+        update_stopping: Callable[[], bool] | None = None,
     ) -> None:
         self.store = IntentStore(config_dir)
         self.driver = driver
@@ -441,6 +552,8 @@ class SettingsApplier:
         self._limit = asyncio.Semaphore(max_in_flight)
         self._sessions: dict[str, _SessionState] = {}
         self._closed = False
+        self._update_stopping = update_stopping
+        self._active_steps = 0
         self.in_flight = 0
         self.peak_in_flight = 0
 
@@ -592,8 +705,17 @@ class SettingsApplier:
         ``attempts`` resets and the deadline is recomputed from NOW: the user
         asked, the apply is idempotent, and the supersede rule (run before the
         first attempt) guards against landing a pick that is stale by now.
-        Returns the number of sessions re-armed.
+        Also runs the one-time off-loop backfill of the flat derived index when
+        ``.migrated-v1`` is absent. Returns the number of sessions re-armed.
         """
+        if not self.store.is_migrated():
+            try:
+                await asyncio.to_thread(self.store.backfill_index)
+            except OSError:
+                logger.debug(
+                    "settings intents index backfill failed; falling back to scan",
+                    exc_info=True,
+                )
         ids = await asyncio.to_thread(self.store.sessions_with_intents)
         armed = 0
         for session_id in ids:
@@ -615,7 +737,14 @@ class SettingsApplier:
             if document["slots"]:
                 armed += 1
                 self._kick(session_id)
+            else:
+                # Self-heal any stale marker whose slots were already emptied.
+                await asyncio.to_thread(self.store._sync_marker, session_id, False)
         return armed
+
+    def idle_update_busy(self) -> bool:
+        """A durable backoff is resumable; an admitted settings step isn't."""
+        return bool(self._active_steps)
 
     async def close(self) -> None:
         self._closed = True
@@ -662,8 +791,16 @@ class SettingsApplier:
         state = self._state(session_id)
         try:
             while not self._closed:
+                # A sleeping retry/prune is not live work. But it must not
+                # begin a new write after the daemon has committed to stop.
+                if self._update_stopping is not None and self._update_stopping():
+                    return
                 state.wake.clear()
-                delay = await self._step(session_id)
+                self._active_steps += 1
+                try:
+                    delay = await self._step(session_id)
+                finally:
+                    self._active_steps -= 1
                 if delay is None:
                     return
                 await self._sleep_until(state, delay)

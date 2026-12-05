@@ -10,12 +10,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Mapping
 from typing import Any
 from urllib.parse import urlsplit
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict
 
+from local_operator import keymap as _keymap
 from local_operator import settings_io
 from local_operator.config import ConfigManager
 from local_operator.i18n.boot import follow_language
@@ -25,6 +27,7 @@ from local_operator.i18n.resolve import resolve_language
 from local_operator.server.dependencies import get_config_manager
 from local_operator.server.desktop import require_desktop
 from local_operator.server.models.schemas import CRUDResponse
+from local_operator.server.utils.executors import run_interactive
 
 # Cheap and stdlib-only on purpose: the two registry drainers (this route and
 # the TUI page) must be able to ask "may the agent-messages section render
@@ -190,7 +193,27 @@ def _private_endpoint(value: Any) -> bool:
         return True
 
 
-def _view(manager: ConfigManager, setting: settings_io.Setting) -> SettingView:
+def _live_keymap(manager: ConfigManager) -> dict[str, str]:
+    """The LIVE app-scope keymap, resolved from config ONCE per request (R9).
+
+    `_live_help` used to re-read the config for EVERY row — 200-odd rows, each
+    one a config snapshot — to substitute a chord that only the `display.dock`
+    line names. One snapshot per response is both cheaper and the honest shape:
+    every row describes the same keymap.
+    """
+    values = manager.get_config().values
+    return {
+        action.id: _keymap.effective_key(action, values)
+        for action in _keymap.KEY_ACTIONS
+        if action.scope == "app"
+    }
+
+
+def _view(
+    manager: ConfigManager,
+    setting: settings_io.Setting,
+    live: Mapping[str, str] | None = None,
+) -> SettingView:
     value = (
         settings_io.read_chains(manager)
         if setting.kind is settings_io.Kind.CASCADE
@@ -213,7 +236,7 @@ def _view(manager: ConfigManager, setting: settings_io.Setting) -> SettingView:
         section=setting.section,
         label=setting.label,
         kind=setting.kind.value,
-        help=setting.help,
+        help=_live_help(setting, live),
         value=None if _private_endpoint(value) else value,
         default=setting.default,
         redacted=_private_endpoint(value),
@@ -265,41 +288,61 @@ def _setting(key: str) -> settings_io.Setting:
     return setting
 
 
+def _live_help(setting: settings_io.Setting, live: Mapping[str, str] | None) -> str:
+    """``setting.help``, with any shipped app chord replaced by its live remap.
+
+    The dock's help line names the subagent-panel chord, and a row that kept
+    saying ``ctrl+g`` after a remap would send a desktop user after a key the
+    terminal no longer answers to. Same token-substitution rule the TUI paints
+    with (``keymap.substitute_keys``) — the copy is translated and audited, so
+    the chord is rewritten, not templated. A no-op while every row is default,
+    and `live` is resolved once by the caller.
+    """
+    if live is None:
+        return setting.help
+    return _keymap.substitute_keys(setting.help, live)
+
+
 @router.get("/v1/settings", response_model=CRUDResponse[SettingsView])
-async def list_settings(manager: ConfigManager = Depends(get_config_manager)):
+async def list_settings(request: Request, manager: ConfigManager = Depends(get_config_manager)):
+    def _load_settings() -> SettingsView:
+        settings_io._require_readable_config(manager)
+        manager.reload()
+        root = manager.config_dir
+        live = _live_keymap(manager)
+        return SettingsView(
+            sections=[
+                {
+                    "name": section.name,
+                    "title": section.title,
+                    "scope": section.scope.value,
+                    "description": section.description,
+                }
+                for section in settings_io.SECTIONS
+                # §5.6: a dynamically-gated section (agent messages) is
+                # ABSENT — both its header and every row belonging to it —
+                # until this daemon has observed an eligible state. The
+                # record is written by the status discipline's boundary
+                # reads (`team_bridge.availability`); a daemon that never
+                # read shows nothing, which is the fail-closed direction.
+                if bridge_availability.section_visible(section.name, root)
+            ],
+            settings=[
+                _view(manager, setting, live)
+                for setting in settings_io.SETTINGS
+                if bridge_availability.section_visible(setting.section, root)
+            ],
+        )
+
     async with _write_lock:
         try:
-            settings_io._require_readable_config(manager)
-            manager.reload()
+            view = await run_interactive(request.app, _load_settings)
         except settings_io.ConfigUnreadableError:
             raise HTTPException(409, _we.config_unreadable().envelope())
-        root = manager.config_dir
         return CRUDResponse(
             status=200,
             message="Settings retrieved.",
-            result=SettingsView(
-                sections=[
-                    {
-                        "name": section.name,
-                        "title": section.title,
-                        "scope": section.scope.value,
-                        "description": section.description,
-                    }
-                    for section in settings_io.SECTIONS
-                    # §5.6: a dynamically-gated section (agent messages) is
-                    # ABSENT — both its header and every row belonging to it —
-                    # until this daemon has observed an eligible state. The
-                    # record is written by the status discipline's boundary
-                    # reads (`team_bridge.availability`); a daemon that never
-                    # read shows nothing, which is the fail-closed direction.
-                    if bridge_availability.section_visible(section.name, root)
-                ],
-                settings=[
-                    _view(manager, setting)
-                    for setting in settings_io.SETTINGS
-                    if bridge_availability.section_visible(setting.section, root)
-                ],
-            ),
+            result=view,
         )
 
 
@@ -328,12 +371,16 @@ def _write_cascade(manager: ConfigManager, edit: SettingEdit) -> None:
 
 @router.patch("/v1/settings/{key}", response_model=CRUDResponse[SettingView])
 async def edit_setting(
-    key: str, edit: SettingEdit, manager: ConfigManager = Depends(get_config_manager)
+    key: str,
+    edit: SettingEdit,
+    request: Request,
+    manager: ConfigManager = Depends(get_config_manager),
 ):
     setting = _setting(key)
     if _private_endpoint(edit.value):
         raise HTTPException(422, _we.inline_credentials().envelope())
-    async with _write_lock:
+
+    def _apply_edit() -> tuple[SettingView, bool]:
         before = _bridge_identity(manager, key)
         try:
             if setting.kind is settings_io.Kind.CASCADE:
@@ -361,7 +408,11 @@ async def edit_setting(
             ) from None
         changed_identity = before != _bridge_identity(manager, key)
         _follow_language_write(manager, key)
-        result = _view(manager, setting)
+        result = _view(manager, setting, _live_keymap(manager))
+        return result, changed_identity
+
+    async with _write_lock:
+        result, changed_identity = await run_interactive(request.app, _apply_edit)
     if changed_identity:
         await _reconcile_bridge_identity(manager)
     if key == "team_bridge.enabled":
@@ -372,14 +423,26 @@ async def edit_setting(
         # the settings write already succeeded and must not become an error.
         from local_operator.team_bridge.connector.install import sync_connector_service
 
-        await asyncio.to_thread(sync_connector_service, manager.config_dir)
+        await run_interactive(request.app, sync_connector_service, manager.config_dir)
+    if key.startswith("vpn."):
+        # Reconcile the opt-in VPN supervisor daemon immediately after saving
+        # any vpn.* setting, off the event loop because launchctl/systemctl is
+        # synchronous. Best-effort: never fails a persisted setting write.
+        from local_operator.vpn.install import sync_vpn_service
+
+        await run_interactive(request.app, sync_vpn_service, manager.config_dir)
     return CRUDResponse(status=200, message="Setting saved.", result=result)
 
 
 @router.post("/v1/settings/{key}/reset", response_model=CRUDResponse[SettingView])
-async def reset_setting(key: str, manager: ConfigManager = Depends(get_config_manager)):
+async def reset_setting(
+    key: str,
+    request: Request,
+    manager: ConfigManager = Depends(get_config_manager),
+):
     setting = _setting(key)
-    async with _write_lock:
+
+    def _apply_reset() -> tuple[SettingView, bool]:
         before = _bridge_identity(manager, key)
         try:
             settings_io.reset_setting(manager, setting)
@@ -402,7 +465,15 @@ async def reset_setting(key: str, manager: ConfigManager = Depends(get_config_ma
             ) from None
         changed_identity = before != _bridge_identity(manager, key)
         _follow_language_write(manager, key)
-        result = _view(manager, setting)
+        result = _view(manager, setting, _live_keymap(manager))
+        return result, changed_identity
+
+    async with _write_lock:
+        result, changed_identity = await run_interactive(request.app, _apply_reset)
     if changed_identity:
         await _reconcile_bridge_identity(manager)
+    if key.startswith("vpn."):
+        from local_operator.vpn.install import sync_vpn_service
+
+        await run_interactive(request.app, sync_vpn_service, manager.config_dir)
     return CRUDResponse(status=200, message="Setting reset.", result=result)

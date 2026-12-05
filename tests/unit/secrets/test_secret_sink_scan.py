@@ -29,11 +29,16 @@ from __future__ import annotations
 import base64
 import http.server
 import json
+import os
 import re
+import shutil
+import signal
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Iterator
+from contextlib import suppress
 from pathlib import Path
 
 import pytest
@@ -46,6 +51,7 @@ from local_operator.harness.secret_sinks import (
     scan_python,
 )
 from local_operator.harness.types import AbortSignal, ToolContext, ToolResult
+from local_operator.paths import CONFIG_DIR_ENV
 from local_operator.tools import builtin
 from local_operator.tools import eval as eval_tool
 from local_operator.tools.eval import execute_eval
@@ -96,7 +102,9 @@ def test_the_table_has_unique_labels_and_the_code_only_uses_table_labels() -> No
     """
     labels = [item.label for item in RULES]
     assert len(labels) == len(set(labels))
-    source = Path("local_operator/harness/secret_sinks.py").read_text()
+    source = (
+        Path(__file__).resolve().parents[3] / "local_operator" / "harness" / "secret_sinks.py"
+    ).read_text(encoding="utf-8")
     used = set(re.findall(r'_add\(\s*"([a-z0-9_.-]+)"', source))
     assert used, "no rule labels found in the module source — the guard is inert"
     assert (
@@ -500,20 +508,120 @@ def local_authorizer() -> Iterator[str]:
         thread.join(timeout=5)
 
 
+def _isolated_cli_env(home: Path, config_dir: Path) -> dict[str, str]:
+    """Return a subprocess env redirecting both HOME and CONFIG_DIR_ENV."""
+    env = os.environ.copy()
+    env["HOME"] = str(home)
+    env[CONFIG_DIR_ENV] = str(config_dir)
+    if os.name == "nt":
+        env["USERPROFILE"] = str(home)
+    return env
+
+
+def _stop_template_broker(config_root: Path) -> None:
+    """Reap any secret broker spawned while seeding a module-scoped template store.
+
+    ``lop secret list`` starts a broker daemon for its config dir, and a
+    module-scoped ``tmp_path_factory`` directory sits outside any individual
+    test's ``tmp_path`` so the per-test sweep does not stop it. Reaping it here
+    keeps the module template daemon-free before any test runs.
+    """
+    if os.name == "nt":
+        return
+    from local_operator.secrets import client
+    from local_operator.secrets.keys import secrets_dir
+    from local_operator.secrets.protocol import _runtime_fallback_dir, socket_path
+
+    try:
+        status = client.broker_status(config_root) if socket_path(config_root).exists() else None
+    except Exception:  # noqa: BLE001 - best-effort cleanup
+        status = None
+    if status is not None:
+        pid = status.get("pid")
+        if isinstance(pid, int) and pid > 0 and pid != os.getpid():
+            with suppress(OSError):
+                os.kill(pid, signal.SIGTERM)
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                try:
+                    if client.broker_status(config_root) is None:
+                        break
+                except Exception:  # noqa: BLE001
+                    break
+                time.sleep(0.05)
+    with suppress(Exception):
+        shutil.rmtree(_runtime_fallback_dir(secrets_dir(config_root)), ignore_errors=True)
+
+
+def _copy_store_template(
+    template_config: Path, config_root: Path, *, overwrite: bool = False
+) -> None:
+    """Clone a CLI-seeded secret store into a test's isolated ``config_root``.
+
+    Every test still operates on its own writable copy under ``config_root`` so
+    mutations (such as ``secret update``) stay strictly isolated, while seeding
+    the base store through the real ``lop`` CLI once per module instead of
+    hundreds of times across parametrized cases. Only regular store files (never
+    broker sockets or locks) are copied.
+    """
+    src = template_config / "secrets"
+    dst = config_root / "secrets"
+    if dst.exists():
+        if not overwrite:
+            return
+        shutil.rmtree(dst)
+    dst.mkdir(mode=0o700, exist_ok=True)
+    for child in src.iterdir():
+        if (
+            not child.is_file()
+            or child.name.startswith("broker")
+            or child.suffix in {".sock", ".lock"}
+        ):
+            continue
+        target = dst / child.name
+        shutil.copy2(child, target)
+        if os.name != "nt":
+            os.chmod(target, 0o600)
+    if os.name != "nt":
+        os.chmod(dst, 0o700)
+
+
+@pytest.fixture(scope="module")
+def _stored_secret_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Seed ``_SECRET_NAME`` once per module through the REAL CLI."""
+    base = tmp_path_factory.mktemp("sink-scan-stored-secret")
+    home = base / "home"
+    root = base / "config"
+    home.mkdir()
+    root.mkdir()
+    env = _isolated_cli_env(home, root)
+    try:
+        proc = subprocess.run(
+            [str(_worktree_lop()), "secret", "set", _SECRET_NAME],
+            input=_SYNTHETIC.encode(),
+            capture_output=True,
+            cwd=str(root),
+            env=env,
+        )
+        assert proc.returncode == 0, proc.stderr.decode()[-2000:]
+        listing = subprocess.run(
+            [str(_worktree_lop()), "secret", "list"],
+            capture_output=True,
+            cwd=str(root),
+            env=env,
+        )
+        assert _SECRET_NAME in listing.stdout.decode(), listing.stderr.decode()[-2000:]
+        assert (root / "secrets" / "store.db").is_file(), "template store escaped the sandbox"
+        assert (root / "secrets" / "master.key").is_file(), "template key escaped the sandbox"
+    finally:
+        _stop_template_broker(root)
+    return root
+
+
 @pytest.fixture
-def stored_secret(config_root: Path) -> str:
-    """Store the synthetic value through the REAL CLI, in the isolated store."""
-    proc = subprocess.run(
-        [str(_worktree_lop()), "secret", "set", _SECRET_NAME],
-        input=_SYNTHETIC.encode(),
-        capture_output=True,
-        cwd=str(config_root),
-    )
-    assert proc.returncode == 0, proc.stderr.decode()[-2000:]
-    listing = subprocess.run(
-        [str(_worktree_lop()), "secret", "list"], capture_output=True, cwd=str(config_root)
-    )
-    assert _SECRET_NAME in listing.stdout.decode(), listing.stderr.decode()[-2000:]
+def stored_secret(config_root: Path, _stored_secret_template: Path) -> str:
+    """Clone the CLI-seeded synthetic store into this test's isolated ``config_root``."""
+    _copy_store_template(_stored_secret_template, config_root)
     return _SECRET_NAME
 
 
@@ -525,8 +633,6 @@ def shimmed_path(config_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     link = shim / "lop"
     if not link.exists():
         link.symlink_to(_worktree_lop())
-    import os
-
     monkeypatch.setenv("PATH", f"{shim}{os.pathsep}{os.environ['PATH']}")
 
 
@@ -2663,21 +2769,71 @@ _SA_VALUE = (
 )
 
 
-def _store(config_root: Path, name: str, value: str) -> None:
+def _store(config_root: Path, name: str, value: str, *, env: dict[str, str] | None = None) -> None:
     proc = subprocess.run(
         [str(_worktree_lop()), "secret", "set", name],
         input=value.encode(),
         capture_output=True,
         cwd=str(config_root),
+        env=env,
     )
     assert proc.returncode == 0, proc.stderr.decode()[-2000:]
 
 
+@pytest.fixture(scope="module")
+def _round1_secrets_template(
+    tmp_path_factory: pytest.TempPathFactory, _stored_secret_template: Path
+) -> Path:
+    """Seed the round-1 secret set once per module on top of ``_stored_secret_template``."""
+    base = tmp_path_factory.mktemp("sink-scan-round1-secrets")
+    home = base / "home"
+    root = base / "config"
+    home.mkdir()
+    root.mkdir()
+    _copy_store_template(_stored_secret_template, root)
+    env = _isolated_cli_env(home, root)
+    try:
+        _store(root, _QUOTE_NAME, _QUOTE_VALUE, env=env)
+        _store(root, _MULTI_NAME, _MULTI_VALUE, env=env)
+        _store(root, _SA_NAME, _SA_VALUE, env=env)
+    finally:
+        _stop_template_broker(root)
+    return root
+
+
 @pytest.fixture
-def round1_secrets(config_root: Path, stored_secret: str) -> None:
-    _store(config_root, _QUOTE_NAME, _QUOTE_VALUE)
-    _store(config_root, _MULTI_NAME, _MULTI_VALUE)
-    _store(config_root, _SA_NAME, _SA_VALUE)
+def round1_secrets(config_root: Path, stored_secret: str, _round1_secrets_template: Path) -> None:
+    _ = stored_secret
+    _copy_store_template(_round1_secrets_template, config_root, overwrite=True)
+
+
+@pytest.fixture(scope="module")
+def _round2_shell_secrets_template(
+    tmp_path_factory: pytest.TempPathFactory, _round1_secrets_template: Path
+) -> Path:
+    """Seed ``ROUND2_ESCAPES`` once per module on top of ``_round1_secrets_template``."""
+    base = tmp_path_factory.mktemp("sink-scan-round2-shell-secrets")
+    home = base / "home"
+    root = base / "config"
+    home.mkdir()
+    root.mkdir()
+    _copy_store_template(_round1_secrets_template, root)
+    env = _isolated_cli_env(home, root)
+    try:
+        # @E needs actual backslashes; quote-heavy and multiline rows cover the
+        # distinct mask domains the other frozen findings defeated.
+        _store(root, "ROUND2_ESCAPES", r"pre\x41\tpost-zz9q8w7e6r", env=env)
+    finally:
+        _stop_template_broker(root)
+    return root
+
+
+@pytest.fixture
+def round2_shell_secrets(
+    config_root: Path, round1_secrets: None, _round2_shell_secrets_template: Path
+) -> None:
+    _ = round1_secrets
+    _copy_store_template(_round2_shell_secrets_template, config_root, overwrite=True)
 
 
 def _escaped_spellings(value: str) -> list[str]:
@@ -2995,12 +3151,13 @@ def test_round2_python_frozen_ledger_blocks(cell: str) -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("command", _ROUND2_SHELL)
 async def test_round2_shell_real_path_refuses_before_execution(
-    command: str, tmp_path: Path, config_root: Path, round1_secrets: None, shimmed_path: None
+    command: str,
+    tmp_path: Path,
+    config_root: Path,
+    round2_shell_secrets: None,
+    shimmed_path: None,
 ) -> None:
     marker = tmp_path / "round2-must-not-run"
-    # @E needs actual backslashes; quote-heavy and multiline rows cover the
-    # distinct mask domains the other frozen findings defeated.
-    _store(config_root, "ROUND2_ESCAPES", r"pre\x41\tpost-zz9q8w7e6r")
     for name in ("ROUND2_ESCAPES", _QUOTE_NAME, _MULTI_NAME):
         exact = command.replace("secret get K", f"secret get {name}")
         updates = []

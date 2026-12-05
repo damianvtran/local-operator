@@ -1,9 +1,13 @@
 """Cache-aware pruning: superseded reads, useless blanking, and every guard."""
 
+import math
 from typing import Any
 
 from local_operator.compaction.pruning import (
     MIN_PRUNE_TOKENS,
+    SESSION_KEEP_RECENT_FRAMES,
+    STALE_FLUSH_MAX_FRAMES,
+    STALE_FLUSH_WIRE_TRIGGER_SHARE,
     STALE_FRAME_NOTICE,
     SUPERSEDED_NOTICE,
     USELESS_NOTICE,
@@ -559,20 +563,62 @@ def test_image_ceiling_does_not_fire_with_nothing_to_flush():
 
 
 def test_stale_frame_count_ceiling():
-    frames = [_frame(f"/shots/{i}.png") for i in range(9)]  # 7 stale
+    assert STALE_FLUSH_MAX_FRAMES == 24
+    # (STALE_FLUSH_MAX_FRAMES - 1) stale + retained window stays below the ceiling.
+    below_count = STALE_FLUSH_MAX_FRAMES - 1 + SESSION_KEEP_RECENT_FRAMES
+    frames = [_frame(f"/shots/{i}.png") for i in range(below_count)]
     assert stale_flush_due(frames, context_window=1_000_000) is False
-    frames.append(_frame("/shots/9.png"))  # 8 stale
+    # One more stale frame reaches STALE_FLUSH_MAX_FRAMES and triggers the batch flush.
+    frames.append(_frame(f"/shots/{below_count}.png"))
     assert stale_flush_due(frames, context_window=1_000_000) is True
 
 
 def test_stale_wire_bytes_ceiling():
     """A few huge stale frames flush before the wire trigger would summarize."""
+    assert STALE_FLUSH_WIRE_TRIGGER_SHARE == 0.65
+
     big = [_frame(f"/shots/{i}.png") for i in range(4)]
     for message in big:
         message.content[1] = ImageContent(data="A" * 1_000_000, mime_type="image/png")
-    # 2 stale frames, ~2 MB: over 25% of a 4 MB trigger, under 25% of 16 MB.
-    assert stale_flush_due(big, context_window=1_000_000, wire_bytes_trigger=4_000_000) is True
+    # 2 stale frames (~2 MB): derive exact boundary triggers from STALE_FLUSH_WIRE_TRIGGER_SHARE.
+    stale_bytes = estimate_wire_bytes(big[:2])
+    trigger_at_boundary = math.floor(stale_bytes / STALE_FLUSH_WIRE_TRIGGER_SHARE)
+    trigger_above_boundary = math.ceil(stale_bytes / STALE_FLUSH_WIRE_TRIGGER_SHARE) + 2
+    assert (
+        stale_flush_due(big, context_window=1_000_000, wire_bytes_trigger=trigger_at_boundary)
+        is True
+    )
+    assert (
+        stale_flush_due(big, context_window=1_000_000, wire_bytes_trigger=trigger_above_boundary)
+        is False
+    )
     assert stale_flush_due(big, context_window=1_000_000, wire_bytes_trigger=16_000_000) is False
+
+    # On a 16 MB wire trigger (65% = 10.4 MB), 4 stale ~1 MB frames stay below
+    # the share (no premature flush); 5 stale ~2 MB frames (~10 MB) still stay
+    # below, and 6 stale ~2 MB frames (~12 MB) cross it before hitting STALE_FLUSH_MAX_FRAMES.
+    four_stale_1mb = [_frame(f"/shots/m1-{i}.png") for i in range(6)]
+    for message in four_stale_1mb:
+        message.content[1] = ImageContent(data="A" * 1_000_000, mime_type="image/png")
+    assert (
+        stale_flush_due(four_stale_1mb, context_window=1_000_000, wire_bytes_trigger=16_000_000)
+        is False
+    )
+
+    seven_frames_2mb = [_frame(f"/shots/m2-{i}.png") for i in range(7)]  # 5 stale (~10 MB)
+    for message in seven_frames_2mb:
+        message.content[1] = ImageContent(data="A" * 2_000_000, mime_type="image/png")
+    assert (
+        stale_flush_due(seven_frames_2mb, context_window=1_000_000, wire_bytes_trigger=16_000_000)
+        is False
+    )
+    extra = _frame("/shots/m2-7.png")
+    extra.content[1] = ImageContent(data="A" * 2_000_000, mime_type="image/png")
+    seven_frames_2mb.append(extra)  # 6 stale (~12 MB >= 10.4 MB)
+    assert (
+        stale_flush_due(seven_frames_2mb, context_window=1_000_000, wire_bytes_trigger=16_000_000)
+        is True
+    )
 
 
 def test_flush_lifts_the_sent_prefix_guard_for_both_sweeps():
@@ -1113,3 +1159,374 @@ def test_superseded_text_reads_flush_at_the_text_ceiling():
     assert stale_flush_due(at, context_window=200_000) is True
     # Precomputed and computed agree (the session passes the former).
     assert stale_flush_due(at, stale=stale_set(at, frames=False)) is True
+
+
+def _mcp_capture(
+    call_id: str,
+    *,
+    stream_id: str = "screen",
+    revision_id: str = "obs-1",
+    producer_scope: str = "mcp:sess:episode-actions:apply_actions",
+    data: str = "aGVsbG8=",
+) -> Message:
+    return Message(
+        role="tool",
+        tool_call_id=call_id,
+        tool_name="mcp__episode_actions_apply_actions",
+        content=[
+            TextContent(text=f"Observation ID: {revision_id}"),
+            ImageContent(
+                data=data,
+                mime_type="image/png",
+                captured_frame=CapturedFrame(
+                    stream_id=stream_id,
+                    revision_id=revision_id,
+                    producer_scope=producer_scope,
+                ),
+            ),
+        ],
+    )
+
+
+def test_annotated_capture_sweep_protects_unstamped_reads_user_pastes_and_latest_streams():
+    """In a history with ``captured_frame`` provenance, only superseded captures
+    outside ``keep_recent_frames`` are reclaimed; unstamped ``read`` images,
+    user uploads, and every stream's latest capture stay PROTECTED."""
+    from local_operator.compaction.pruning import stale_set
+
+    user_paste = Message.user(
+        "reference", images=[ImageContent(data="dXNlcg==", mime_type="image/png")]
+    )
+    unstamped_read = _frame("/docs/diagram.png")
+    cam2_latest = _mcp_capture("cam2-1", stream_id="cam2", revision_id="c1")
+    screens = [_mcp_capture(f"s-{i}", stream_id="screen", revision_id=f"obs-{i}") for i in range(4)]
+    messages = [user_paste, unstamped_read, cam2_latest, *screens]
+
+    stale = stale_set(messages, frames=True)
+    # Only screens[0] and screens[1] are superseded AND outside keep_recent_frames=2.
+    assert stale.frames == (3, 4)
+
+    dropped = prune_stale_frames_in_place(
+        messages, now_ms=NOW, last_activity_ms=ACTIVE, flush=True, victims=stale.frames
+    )
+    assert dropped == 2
+    for victim in screens[:2]:
+        assert not any(isinstance(b, ImageContent) for b in victim.content)
+        assert STALE_FRAME_NOTICE in victim.text
+        assert (victim.provider_payload or {}).get("pruned") is True
+    for survivor in (user_paste, unstamped_read, cam2_latest, screens[2], screens[3]):
+        assert any(isinstance(b, ImageContent) for b in survivor.content)
+        assert (survivor.provider_payload or {}).get("pruned") is None
+
+
+def test_mixed_message_blanks_only_reclaimable_capture_and_protects_sibling_images():
+    """A tool result carrying BOTH a superseded capture and a protected image
+    blanks only the reclaimable block, keeping the protected sibling intact."""
+    protected_unstamped = ImageContent(data="cHJvdGVjdGVk", mime_type="image/png")
+    cam2_rev1 = ImageContent(
+        data="Y2FtMi0x",
+        mime_type="image/png",
+        captured_frame=CapturedFrame(
+            stream_id="cam2",
+            revision_id="c1",
+            producer_scope="mcp:sess:episode-actions:apply_actions",
+        ),
+    )
+    screen_rev0 = ImageContent(
+        data="c2NyZWVuLTA=",
+        mime_type="image/png",
+        captured_frame=CapturedFrame(
+            stream_id="screen",
+            revision_id="obs-0",
+            producer_scope="mcp:sess:episode-actions:apply_actions",
+        ),
+    )
+    mixed_with_unstamped = Message(
+        role="tool",
+        tool_call_id="call-mixed-unstamped",
+        tool_name="mcp__episode_actions_apply_actions",
+        content=[TextContent(text="mixed"), screen_rev0, protected_unstamped],
+    )
+    mixed_with_cam2 = Message(
+        role="tool",
+        tool_call_id="call-mixed-cam2",
+        tool_name="mcp__episode_actions_apply_actions",
+        content=[
+            TextContent(text="dual"),
+            ImageContent(
+                data="c2NyZWVuLTE=",
+                mime_type="image/png",
+                captured_frame=CapturedFrame(
+                    stream_id="screen",
+                    revision_id="obs-1",
+                    producer_scope="mcp:sess:episode-actions:apply_actions",
+                ),
+            ),
+            cam2_rev1,
+        ],
+    )
+    newer = [_mcp_capture(f"s-{i}", revision_id=f"obs-{i}") for i in range(2, 5)]
+    messages = [mixed_with_unstamped, mixed_with_cam2, *newer]
+
+    dropped = prune_stale_frames_in_place(messages, now_ms=NOW, last_activity_ms=ACTIVE, flush=True)
+    # screen_rev0, screen_rev1, and obs-2 were reclaimed; obs-3 and obs-4 stay in keep_recent=2.
+    assert dropped == 3
+
+    # Unstamped sibling survives intact and is NOT marked ``pruned: True`` so text-only
+    # prune replay cannot drop it on resume.
+    remaining_unstamped = [b for b in mixed_with_unstamped.content if isinstance(b, ImageContent)]
+    assert remaining_unstamped == [protected_unstamped]
+    assert any(
+        isinstance(b, TextContent) and STALE_FRAME_NOTICE in b.text
+        for b in mixed_with_unstamped.content
+    )
+    assert (mixed_with_unstamped.provider_payload or {}).get("pruned") is None
+
+    # Second sweep is idempotent when nothing new is superseded.
+    assert (
+        prune_stale_frames_in_place(messages, now_ms=NOW, last_activity_ms=ACTIVE, flush=True) == 0
+    )
+
+    # Once cam2 gets a newer capture later, cam2_rev1 becomes reclaimable and mixed_with_cam2
+    # folds cleanly with ``pruned: True``.
+    messages.extend(
+        [
+            _mcp_capture("cam2-2", stream_id="cam2", revision_id="c2"),
+            _mcp_capture("s-5", revision_id="obs-5"),
+        ]
+    )
+    dropped_second = prune_stale_frames_in_place(
+        messages, now_ms=NOW, last_activity_ms=ACTIVE, flush=True
+    )
+    assert dropped_second >= 1
+    assert not any(isinstance(b, ImageContent) for b in mixed_with_cam2.content)
+    assert (mixed_with_cam2.provider_payload or {}).get("pruned") is True
+    # Unstamped image in mixed_with_unstamped STILL survives.
+    assert [b for b in mixed_with_unstamped.content if isinstance(b, ImageContent)] == [
+        protected_unstamped
+    ]
+
+
+def test_stale_flush_due_counts_only_reclaimable_captures_not_protected_images():
+    """Protected unstamped images neither pad the stale-frame count nor wire bytes."""
+    unstamped = [_frame(f"/docs/doc-{i}.png") for i in range(5)]
+    # (STALE_FLUSH_MAX_FRAMES - 1) superseded captures + retained window stays below ceiling.
+    below_count = STALE_FLUSH_MAX_FRAMES - 1 + SESSION_KEEP_RECENT_FRAMES
+    captures = [_mcp_capture(f"s-{i}", revision_id=f"obs-{i}") for i in range(below_count)]
+    assert stale_flush_due(unstamped + captures, context_window=1_000_000) is False
+
+    # Adding one more superseded capture crosses STALE_FLUSH_MAX_FRAMES.
+    captures.append(_mcp_capture(f"s-{below_count}", revision_id=f"obs-{below_count}"))
+    assert stale_flush_due(unstamped + captures, context_window=1_000_000) is True
+
+    # A mixed message with a huge protected unstamped sibling and a tiny reclaimable capture
+    # must NOT falsely trip the wire-byte ceiling on the protected sibling's bytes.
+    mixed = Message(
+        role="tool",
+        tool_call_id="call-huge-protected",
+        tool_name="mcp__episode_actions_apply_actions",
+        content=[
+            TextContent(text="mixed"),
+            ImageContent(
+                data="dGlueQ==",
+                mime_type="image/png",
+                captured_frame=CapturedFrame(
+                    stream_id="screen",
+                    revision_id="obs-0",
+                    producer_scope="mcp:sess:episode-actions:apply_actions",
+                ),
+            ),
+            ImageContent(data="A" * 5_000_000, mime_type="image/png"),
+        ],
+    )
+    tail = [_mcp_capture(f"s-{i}", revision_id=f"obs-{i}") for i in range(1, 4)]
+    # Pick a trigger whose share is strictly below the 5 MB protected sibling so
+    # this negative control would fail if the protected sibling were counted.
+    assert (
+        stale_flush_due(
+            [mixed, *tail],
+            context_window=1_000_000,
+            wire_bytes_trigger=int(5_000_000 / STALE_FLUSH_WIRE_TRIGGER_SHARE) - 500_000,
+        )
+        is False
+    )
+
+
+def test_error_captured_frame_is_never_swept():
+    """An error tool result carrying a ``captured_frame`` stays protected."""
+    failed = _mcp_capture("err-0", revision_id="obs-0")
+    failed.is_error = True
+    messages = [failed, *(_mcp_capture(f"s-{i}", revision_id=f"obs-{i}") for i in range(1, 5))]
+    dropped = prune_stale_frames_in_place(messages, now_ms=NOW, last_activity_ms=ACTIVE, flush=True)
+    assert dropped == 2  # obs-1 and obs-2 reclaimed; err-0, obs-3, obs-4 survive
+    assert any(isinstance(b, ImageContent) for b in failed.content)
+
+
+# ---------------------------------------------------------------------------
+# Cache-economics stale-flush ceilings and reason attribution
+# ---------------------------------------------------------------------------
+
+
+def test_stale_flush_ceilings_for_route_high_discount_vs_legacy_defaults():
+    """Verified >=10x cache-discount routes with >=200k windows extend frame and
+    request-image ceilings while unverified, small-window, or low-discount routes
+    fail closed to legacy defaults."""
+    import types
+
+    from local_operator.compaction.pruning import (
+        GEMINI_4_STALE_FLUSH_MAX_TEXT_BYTES,
+        STALE_FLUSH_HIGH_DISCOUNT_MAX_FRAMES,
+        STALE_FLUSH_HIGH_DISCOUNT_MAX_REQUEST_IMAGES,
+        STALE_FLUSH_MAX_REQUEST_IMAGES,
+        STALE_FLUSH_MAX_TEXT_BYTES,
+        stale_flush_ceilings_for_route,
+    )
+
+    anthropic_opus = types.SimpleNamespace(provider="anthropic", model_id="claude-opus-5-5")
+    gemini_4 = types.SimpleNamespace(provider="google", model_id="gemini-4-neon")
+    openai_gpt6 = types.SimpleNamespace(provider="openai", model_id="gpt-6.2-sol")
+    deepseek_v4 = types.SimpleNamespace(provider="deepseek", model_id="deepseek-flash")
+
+    # Verified >=10x cache discount + >=200k window -> (80, base_text, 90).
+    assert stale_flush_ceilings_for_route(
+        model=anthropic_opus, context_window=1_000_000, cache_read_to_write_ratio=0.04
+    ) == (
+        STALE_FLUSH_HIGH_DISCOUNT_MAX_FRAMES,
+        STALE_FLUSH_MAX_TEXT_BYTES,
+        STALE_FLUSH_HIGH_DISCOUNT_MAX_REQUEST_IMAGES,
+    )
+    assert stale_flush_ceilings_for_route(
+        model=anthropic_opus, context_window=200_000, cache_read_to_write_ratio=0.08
+    ) == (80, STALE_FLUSH_MAX_TEXT_BYTES, 90)
+    assert stale_flush_ceilings_for_route(
+        model=openai_gpt6, context_window=1_050_000, cache_read_to_write_ratio=0.10
+    ) == (80, STALE_FLUSH_MAX_TEXT_BYTES, 90)
+    # Exact-10x IEEE-754 division drift (e.g. 0.10 + 1e-16 / 0.10000000000000002)
+    # still qualifies, while real >0.10 ratios (0.10 + 1e-8, 0.1001) stay rejected.
+    assert stale_flush_ceilings_for_route(
+        model=openai_gpt6, context_window=1_050_000, cache_read_to_write_ratio=0.10 + 1e-16
+    ) == (80, STALE_FLUSH_MAX_TEXT_BYTES, 90)
+    assert stale_flush_ceilings_for_route(
+        model=openai_gpt6, context_window=1_050_000, cache_read_to_write_ratio=0.10000000000000002
+    ) == (80, STALE_FLUSH_MAX_TEXT_BYTES, 90)
+    assert stale_flush_ceilings_for_route(
+        model=deepseek_v4, context_window=1_000_000, cache_read_to_write_ratio=0.02
+    ) == (80, STALE_FLUSH_MAX_TEXT_BYTES, 90)
+    # Gemini 4 retains its 512 KB text ceiling alongside extended frame limits.
+    assert stale_flush_ceilings_for_route(
+        model=gemini_4, context_window=1_048_576, cache_read_to_write_ratio=0.05
+    ) == (80, GEMINI_4_STALE_FLUSH_MAX_TEXT_BYTES, 90)
+
+    # Unpriced, non-positive, non-finite, >0.10 ratio, or <200k window fail closed.
+    for bad_ratio in (None, 0.0, -0.05, 0.10 + 1e-8, 0.1001, 0.5, float("nan"), float("inf")):
+        assert stale_flush_ceilings_for_route(
+            model=anthropic_opus, context_window=1_000_000, cache_read_to_write_ratio=bad_ratio
+        ) == (STALE_FLUSH_MAX_FRAMES, STALE_FLUSH_MAX_TEXT_BYTES, STALE_FLUSH_MAX_REQUEST_IMAGES)
+    for bad_window in (None, 0, 128_000, 199_999):
+        assert stale_flush_ceilings_for_route(
+            model=anthropic_opus, context_window=bad_window, cache_read_to_write_ratio=0.04
+        ) == (STALE_FLUSH_MAX_FRAMES, STALE_FLUSH_MAX_TEXT_BYTES, STALE_FLUSH_MAX_REQUEST_IMAGES)
+    assert stale_flush_ceilings_for_route(
+        model=gemini_4, context_window=1_048_576, cache_read_to_write_ratio=None
+    ) == (
+        STALE_FLUSH_MAX_FRAMES,
+        GEMINI_4_STALE_FLUSH_MAX_TEXT_BYTES,
+        STALE_FLUSH_MAX_REQUEST_IMAGES,
+    )
+
+
+def test_stale_flush_due_max_request_images_stays_capped_by_provider_limit():
+    """Caller-supplied ``max_request_images`` can raise the 50 default up to 90
+    but can NEVER bypass ``provider_image_limit(context_window) - margin``."""
+    from local_operator.compaction.pruning import (
+        PROVIDER_IMAGE_LIMIT_MARGIN,
+        provider_image_limit,
+        stale_flush_reason,
+    )
+
+    def request(total_images: int) -> list[Message]:
+        frames = [_frame(f"/shots/{i}.png") for i in range(3)]  # 1 stale, 2 retained
+        pastes = [
+            Message.user("ref", images=[ImageContent(data="aGVsbG8=", mime_type="image/png")])
+            for _ in range(total_images - len(frames))
+        ]
+        return pastes + frames
+
+    safe_200k = provider_image_limit(200_000) - PROVIDER_IMAGE_LIMIT_MARGIN
+    assert safe_200k == 90
+
+    # Raised cap of 90 allows 89 images on 200k window and fires at 90.
+    assert (
+        stale_flush_due(request(89), context_window=200_000, max_frames=80, max_request_images=90)
+        is False
+    )
+    assert (
+        stale_flush_due(request(90), context_window=200_000, max_frames=80, max_request_images=90)
+        is True
+    )
+    assert (
+        stale_flush_reason(
+            request(90), context_window=200_000, max_frames=80, max_request_images=90
+        )
+        == "request_images"
+    )
+
+    # Even if a caller asks for max_request_images=250 on a 200k window, the
+    # provider hard cap (100 - 10 = 90) still forces a flush at 90.
+    assert (
+        stale_flush_due(request(90), context_window=200_000, max_frames=80, max_request_images=250)
+        is True
+    )
+    # On a 1M window (provider cap 590), max_request_images=90 still binds at 90.
+    assert (
+        stale_flush_due(request(89), context_window=1_000_000, max_frames=80, max_request_images=90)
+        is False
+    )
+    assert (
+        stale_flush_due(request(90), context_window=1_000_000, max_frames=80, max_request_images=90)
+        is True
+    )
+
+
+def test_stale_flush_reason_and_debug_logging(caplog):
+    """Every flush trigger classifies and logs its exact reason for forensics."""
+    import logging
+
+    from local_operator.compaction.pruning import (
+        STALE_FLUSH_MAX_TEXT_BYTES,
+        stale_flush_reason,
+    )
+
+    frames = [_frame(f"/shots/{i}.png") for i in range(STALE_FLUSH_MAX_FRAMES + 2)]
+    assert stale_flush_reason(frames, context_window=1_000_000) == "stale_frames"
+    assert stale_flush_reason(frames[:5], context_window=1_000_000) is None
+
+    big = [_frame(f"/shots/w-{i}.png") for i in range(4)]
+    for message in big:
+        message.content[1] = ImageContent(data="A" * 1_000_000, mime_type="image/png")
+    assert (
+        stale_flush_reason(big, context_window=1_000_000, wire_bytes_trigger=2_000_000)
+        == "wire_bytes"
+    )
+
+    superseded_text = [
+        Message(
+            role="tool",
+            tool_call_id="old-txt",
+            tool_name="read",
+            content=[TextContent(text="x" * STALE_FLUSH_MAX_TEXT_BYTES)],
+            provider_payload={"details": {"path": "/repo/big.txt"}},
+        ),
+        Message(
+            role="tool",
+            tool_call_id="new-txt",
+            tool_name="read",
+            content=[TextContent(text="fresh")],
+            provider_payload={"details": {"path": "/repo/big.txt"}},
+        ),
+    ]
+    assert stale_flush_reason(superseded_text, context_window=1_000_000) == "text_bytes"
+
+    with caplog.at_level(logging.DEBUG, logger="local_operator.compaction.pruning"):
+        assert stale_flush_due(frames, context_window=1_000_000) is True
+    assert any("reason=stale_frames" in record.getMessage() for record in caplog.records)

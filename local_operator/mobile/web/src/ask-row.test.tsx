@@ -138,7 +138,173 @@ describe("AskRow", () => {
 			/>,
 		);
 		fireEvent.click(screen.getByRole("button"));
-		expect(screen.getByText("what the agent was told")).toBeTruthy();
+		expect(screen.getByText("What the agent was told")).toBeTruthy();
 		expect(screen.getByText(/Proceed without it/)).toBeTruthy();
+	});
+
+	it("renders ask_timeout as a bordered card with questions, clock badge, formatted notice, and accessible disclosure", () => {
+		const { container } = render(
+			<AskRow
+				entry={entry({
+					kind: "ask_timeout",
+					text: 'a-745e · "Which region?" — Timed out after 15m',
+					details: {
+						ask_id: "a-745e",
+						status: "timed_out",
+						severity: "warning",
+						waited_s: 900,
+						urgent: false,
+						lapsed_while_stopped: true,
+						questions: [
+							{ question: "Which region should we deploy to?" },
+							{ question: "Enable canary rollout?" },
+						],
+						text: "Proceed without user input using us-east-1.",
+					},
+				})}
+			/>,
+		);
+
+		const card = screen.getByTestId("ask-row");
+		expect(card.getAttribute("data-ask-id")).toBe("a-745e");
+		expect(card.getAttribute("data-ask-status")).toBe("timed_out");
+		expect(card.hasAttribute("data-ask-timeout-card")).toBe(true);
+		expect(card.className).toContain("rounded-lg");
+		expect(card.className).toContain("border");
+		expect(card.className).toContain("border-hairline");
+		expect(card.className).toContain("bg-surface/50");
+
+		// Original questions render in prominent medium primary ink wrapped in <bdi dir="auto">.
+		const questionBdis = [
+			...container.querySelectorAll('[data-ask-timeout-questions] bdi[dir="auto"]'),
+		];
+		expect(questionBdis.map((el) => el.textContent)).toEqual([
+			"Which region should we deploy to?",
+			"Enable canary rollout?",
+		]);
+		expect(screen.getByText("1/2")).toBeTruthy();
+		expect(screen.getByText("2/2")).toBeTruthy();
+
+		// Timed-out badge carries the localized warning copy + clock SVG beside formatted entry.text.
+		const badge = container.querySelector<HTMLElement>("[data-ask-timeout-badge]")!;
+		expect(badge.textContent).toContain("Timed out");
+		expect(badge.querySelector("svg")).not.toBeNull();
+		expect(screen.getByText('a-745e · "Which region?" — Timed out after 15m')).toBeTruthy();
+
+		// Expandable "What the agent was told" button meets 44px touch floor, carries inline chevron and focus-visible ring.
+		const toggle = screen.getByRole("button");
+		expect(toggle.className).toContain("min-h-11");
+		expect(toggle.className).toContain("focus-visible:outline-accent");
+		expect(toggle.getAttribute("aria-expanded")).toBe("false");
+		expect(toggle.querySelector("[data-tool-group-chevron] svg")).not.toBeNull();
+		expect(screen.queryByText(/Proceed without user input/)).toBeNull();
+
+		fireEvent.click(toggle);
+		expect(toggle.getAttribute("aria-expanded")).toBe("true");
+		expect(
+			container.querySelector('[data-ask-timeout-told] bdi[dir="auto"]')?.textContent,
+		).toBe("Proceed without user input using us-east-1.");
+	});
+
+	it.each([
+		["secret", { question: "Synthetic secret prompt", secret: true }],
+		["Bridge", { question: "Synthetic external words", question_id: "tm_fixture_request", bridge: { generation: "fixture-scope" } }],
+	])("hides the entire mixed-version question block if one member is %s", (_kind, privateQuestion) => {
+		const summary = "a-0001 — Timed out after 5m";
+		const { container } = render(
+			<AskRow entry={entry({
+				kind: "ask_timeout",
+				text: summary,
+				details: {
+					ask_id: "a-0001",
+					questions: [{ question: "Synthetic public half?" }, privateQuestion],
+					severity: "warning",
+					text: "The safe recipient notice.",
+				},
+			})} />,
+		);
+		expect(container.querySelector("[data-ask-timeout-card]")).not.toBeNull();
+		expect(container.querySelector("[data-ask-timeout-questions]")).toBeNull();
+		expect(screen.getByText(summary)).toBeTruthy();
+		fireEvent.click(screen.getByRole("button"));
+		expect(screen.getByText("The safe recipient notice.")).toBeTruthy();
+		expect(container.textContent).not.toMatch(/Synthetic|fixture-scope/);
+	});
+
+	it("keeps ordinary prompts and a browser site prompt from a mixed-version wire", () => {
+		const site = {
+			question: "Allow access to https://fixture.example from the synthetic runner?",
+			question_id: "site:v1:fixture-digest",
+			site: { node_device_id: "fixture-node-id" },
+		};
+		const { container } = render(
+			<AskRow entry={entry({ kind: "ask_timeout", details: {
+				questions: [{ question: "Check the report?" }, site],
+			} })} />,
+		);
+		const prompts = container.querySelectorAll("[data-ask-timeout-questions] bdi");
+		expect(Array.from(prompts, (prompt) => prompt.textContent)).toEqual([
+			"Check the report?", site.question,
+		]);
+		expect(container.textContent).not.toContain("fixture-node-id");
+	});
+
+	it("omits empty question block and empty disclosure on minimal ask_timeout rows", () => {
+		const { container } = render(
+			<AskRow
+				entry={entry({
+					kind: "ask_timeout",
+					text: "a-0001 — Timed out after 5m",
+					details: {
+						ask_id: "a-0001",
+						status: "timed_out",
+						severity: "warning",
+						waited_s: 300,
+						urgent: false,
+						questions: [],
+						text: "",
+					},
+				})}
+			/>,
+		);
+		expect(container.querySelector("[data-ask-timeout-questions]")).toBeNull();
+		expect(screen.queryByRole("button")).toBeNull();
+		expect(screen.getByText("Timed out")).toBeTruthy();
+		expect(screen.getByText("a-0001 — Timed out after 5m")).toBeTruthy();
+	});
+
+	it("handles plain-string and malformed questions without [object Object] and suppresses duplicate told copy", () => {
+		const summaryText = "a-9999 — Timed out after 10m";
+		const { container } = render(
+			<AskRow
+				entry={entry({
+					kind: "ask_timeout",
+					text: summaryText,
+					details: {
+						ask_id: "a-9999",
+						status: "timed_out",
+						severity: "warning",
+						waited_s: 600,
+						urgent: false,
+						questions: [
+							"Deploy to staging?" as unknown as never,
+							{ id: "q-bad", question: { nested: true } } as unknown as never,
+							{ id: "q2", question: "Run migrations?", options: [], multi: false, secret: false, persist: false },
+						],
+						// Identical (up to whitespace) to the card's summary text -> suppress redundant disclosure.
+						text: "  a-9999 — Timed out after   10m  ",
+					},
+				})}
+			/>,
+		);
+		const questionBdis = [
+			...container.querySelectorAll('[data-ask-timeout-questions] bdi[dir="auto"]'),
+		];
+		expect(questionBdis.map((el) => el.textContent)).toEqual([
+			"Deploy to staging?",
+			"Run migrations?",
+		]);
+		expect(container.textContent).not.toContain("[object Object]");
+		expect(screen.queryByRole("button")).toBeNull();
 	});
 });

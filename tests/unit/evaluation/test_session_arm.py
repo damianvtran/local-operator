@@ -4335,6 +4335,55 @@ class _TurnScriptedSession(_ScriptedSession):
         self._emit(AgentEndEvent(aborted=self._cancel_ends_aborted and bool(self.cancels)))
 
 
+class _ToolOnlyGroupsSession(_ScriptedSession):
+    """A session whose every group calls a local tool, never ``apply_actions``.
+
+    Each group is one assistant message carrying a ``bash`` tool call (a
+    fresh message id, so the bridge charges one attempted group) followed by
+    its ``TurnEndEvent``; nothing ever reaches the bridge socket, so the
+    admitted-step clock stays at 0. Emission stops at the first graceful
+    cancel, the boundary the real loop honours it at. ``linger_s`` holds the
+    turn open after that, so a wall bound can fire before it ends.
+    """
+
+    def __init__(
+        self,
+        scratch_root: Path,
+        *,
+        groups: int,
+        cancel_ends_aborted: bool,
+        linger_s: float = 0.0,
+    ) -> None:
+        super().__init__(scratch_root, [])
+        self._groups = groups
+        self._cancel_ends_aborted = cancel_ends_aborted
+        self._linger_s = linger_s
+
+    async def prompt(
+        self, text: str, *, images: Any = None, harness_injected: bool = False
+    ) -> None:
+        del images
+        self.prompts.append((text, harness_injected))
+        if len(self.prompts) > 1:
+            return
+        for group in range(self._groups):
+            self._emit(
+                MessageEndEvent(
+                    message=Message(
+                        role="assistant",
+                        tool_calls=[ToolCall(id=f"local-{group}", name="bash", arguments={})],
+                        stop_reason="toolUse",
+                    )
+                )
+            )
+            self._emit(TurnEndEvent())
+            if self.cancels:
+                break
+        if self._linger_s:
+            await asyncio.sleep(self._linger_s)
+        self._emit(AgentEndEvent(aborted=self._cancel_ends_aborted and bool(self.cancels)))
+
+
 def _record_kinds(outcome: Any) -> list[str]:
     """The ``kind`` sequence of an episode's ``events.jsonl``."""
 
@@ -4528,6 +4577,64 @@ class TestTextOnlyContinuationThroughTheDriver:
         assert len(rows) == 1
         assert rows[0]["delivered"] is False
         assert rows[0]["stopped"] == "max-steps"
+
+    @pytest.mark.asyncio
+    async def test_groups_that_never_apply_actions_end_max_steps_on_the_budget_stop(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, short_scratch: Path
+    ) -> None:
+        """The driver's own budget stop is a ``max-steps`` truncation.
+
+        The smoke shape (OSWorld smoke ep-ab550b5dd3e2): every group called a
+        tool other than ``apply_actions``, so the admitted-step clock stayed
+        at 0 while the attempted-group budget ran out. The driver wrote
+        ``budget_stop`` and asked for a graceful cancel, the Session ended the
+        turn ``aborted`` with no cause (it drops graceful-cancel reasons), and
+        the outcome read ``agent_stop`` / ``aborted`` / "no cut-off cause".
+        """
+
+        session = _ToolOnlyGroupsSession(short_scratch, groups=4, cancel_ends_aborted=True)
+        run, session, _ = self._fixture(
+            tmp_path=tmp_path,
+            monkeypatch=monkeypatch,
+            scratch_root=short_scratch,
+            script=[],
+            session=session,
+        )
+        outcome = await run()
+
+        assert session.cancels == ["episode step budget reached"]
+        assert outcome.steps == 0  # unchanged: admitted epochs only
+        assert outcome.attempted_groups == 4
+        assert outcome.status == "truncated", outcome
+        assert outcome.terminal_reason == "max-steps"
+        assert "no cut-off cause" not in (outcome.diagnostic or "")
+        assert "budget_stop" in _record_kinds(outcome)
+
+    @pytest.mark.asyncio
+    async def test_a_wall_bound_after_the_budget_stop_keeps_its_own_label(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, short_scratch: Path
+    ) -> None:
+        # Precedence guard: the wall bound is the driver's harder act, so a
+        # wall firing while the budget-cancelled turn is still winding down
+        # stays ``wall-bound`` rather than becoming ``max-steps``.
+        session = _ToolOnlyGroupsSession(
+            short_scratch, groups=4, cancel_ends_aborted=True, linger_s=1.0
+        )
+        run, session, _ = self._fixture(
+            tmp_path=tmp_path,
+            monkeypatch=monkeypatch,
+            scratch_root=short_scratch,
+            script=[],
+            session=session,
+            max_wall_s=0.3,
+        )
+        outcome = await run()
+
+        assert session.cancels == ["episode step budget reached"]
+        assert session.aborts == ["episode wall budget"]
+        assert "budget_stop" in _record_kinds(outcome)
+        assert outcome.status == "agent_stop", outcome
+        assert outcome.terminal_reason == "wall-bound"
 
     @pytest.mark.asyncio
     async def test_a_normal_finish_run_records_the_base_event_sequence(
@@ -5973,6 +6080,7 @@ class TestTheStreamCompletedStopBoundary:
         progress_guards: Any = None,
         frozen: bool = False,
         commands: bool = False,
+        enforce_recorded_spend: bool = False,
     ) -> tuple[list[dict[str, Any]], Any, str]:
         """One real episode; returns (wire calls, outcome, record text).
 
@@ -6093,12 +6201,44 @@ class TestTheStreamCompletedStopBoundary:
             launch=launch,
             rescue=rescue,
             progress_guards=progress_guards,
+            enforce_recorded_spend=enforce_recorded_spend,
         )
         record = outcome.record_root / "events.jsonl" if outcome.record_root else None
         text = ""
         if record is not None and record.exists():
             text = record.read_text(encoding="utf-8")
         return calls, outcome, text
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("enforce", [False, True])
+    async def test_episode_spend_refusal_names_the_stop_and_joins_owned_work(
+        self, real_arm_scratch: Path, monkeypatch: pytest.MonkeyPatch, enforce: bool
+    ) -> None:
+        # The wire sends no usage, so only the opt-in must refuse request two.
+        # Use action groups: local-only groups spend the attempted-group clock
+        # but do not take the screen epochs that give this stop its max-steps label.
+        calls, outcome, text = await self._run(
+            real_arm_scratch,
+            monkeypatch,
+            script=[[self._NOOP_CALL], [self._NOOP_CALL]],
+            max_steps=2,
+            enforce_recorded_spend=enforce,
+        )
+        assert len(calls) == (1 if enforce else 2)
+        assert outcome.steps == len(calls)
+        # The capped request ends an aborted assistant message before transport:
+        # it still reserves a group, but executes no action and takes no screen epoch.
+        assert outcome.attempted_groups == 2
+        rows = [json.loads(line) for line in text.splitlines()]
+        assert any(row["kind"] == "shutdown" and row["complete"] for row in rows)
+        stops = [row for row in rows if row.get("cap_semantics") == "admission_on_recorded_spend"]
+        if enforce:
+            assert outcome.status == "truncated"
+            assert outcome.terminal_reason == "cost-unreported"
+            assert len(stops) == 1 and stops[0]["in_flight"] == 0
+        else:
+            assert not stops
+            assert outcome.terminal_reason == "max-steps"
 
     @pytest.mark.asyncio
     async def test_a_local_only_nth_group_spends_no_second_request(
@@ -6200,11 +6340,12 @@ class TestTheStreamCompletedStopBoundary:
                 }
             )
         )
-        # The existing command-only close-out labels graceful budget stops as
-        # agent_stop/aborted (unlike screen-epoch exhaustion). Reporting must
-        # neither change that legacy status nor mistake it for lost enforcement.
-        assert outcome.status == "agent_stop", (outcome, text)
-        assert outcome.terminal_reason == "aborted"
+        # A command-only run exhausts the attempted-group budget with zero
+        # screen epochs; the driver's own budget stop names it ``max-steps``
+        # (it used to fall through to agent_stop/aborted, because the Session
+        # drops the graceful-cancel reason). ``steps`` stays admitted epochs.
+        assert outcome.status == "truncated", (outcome, text)
+        assert outcome.terminal_reason == "max-steps"
         assert len(wire) == 3
         assert outcome.steps == 0  # commands never claimed a screen epoch
         assert outcome.attempted_groups == 3
@@ -6899,6 +7040,57 @@ class TestBridgeCommand:
         assert [p for k, p in rows if k == "command"][0]["exit_code"] is None
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("requested", [None, 2])
+    async def test_a_timeout_states_the_limit_that_applied(
+        self, tmp_path: Path, requested: int | None
+    ) -> None:
+        """``timed_out: true`` alone never said WHICH limit cut the command.
+        A worker whose ``timeout`` was dropped as undeclared ran on the 60 s
+        default, timed out six times and was never told the default was what
+        applied. Both the default and an explicit ``timeout_s`` are named."""
+        from local_operator.evaluation.action_server import (
+            COMMAND_DEFAULT_TIMEOUT_S,
+            COMMAND_MAX_TIMEOUT_S,
+        )
+
+        async def run_command(command: str, timeout_s: float) -> Any:
+            del command, timeout_s
+            return _command_result(exit_code=None, timed_out=True, stdout="", stdout_bytes=0)
+
+        bridge = self._bridge(tmp_path, run_command=run_command, rows=[])
+        await bridge.start()
+        try:
+            arguments: dict[str, Any] = {"command": "sleep 99"}
+            if requested is not None:
+                arguments["timeout_s"] = requested
+            reply = await _speak_command(bridge, arguments)
+        finally:
+            await bridge.stop()
+        applied = COMMAND_DEFAULT_TIMEOUT_S if requested is None else requested
+        assert (
+            f"timeout_s: {applied} (the limit that applied; the default is "
+            f"{COMMAND_DEFAULT_TIMEOUT_S}, the maximum {COMMAND_MAX_TIMEOUT_S})\n"
+        ) in reply["content"][0]["text"]
+
+    @pytest.mark.asyncio
+    async def test_a_command_that_did_not_time_out_names_no_limit(self, tmp_path: Path) -> None:
+        """Control for the test above: only a timeout gains the line, so every
+        other result keeps the text it had."""
+
+        async def run_command(command: str, timeout_s: float) -> Any:
+            del command, timeout_s
+            return _command_result()
+
+        bridge = self._bridge(tmp_path, run_command=run_command, rows=[])
+        await bridge.start()
+        try:
+            reply = await _speak_command(bridge, {"command": "true", "timeout_s": 2})
+        finally:
+            await bridge.stop()
+        text = reply["content"][0]["text"]
+        assert "timed_out: false" in text and "timeout_s:" not in text
+
+    @pytest.mark.asyncio
     async def test_a_command_the_target_could_not_run_is_a_result_the_model_can_read(
         self, tmp_path: Path
     ) -> None:
@@ -7528,6 +7720,154 @@ async def test_a_queued_command_cut_by_the_mcp_client_is_never_dispatched(
         await bridge.stop()
 
 
+@pytest.mark.asyncio
+async def test_arm_completion_verifier_cancellation_skips_finalize_and_drains_mid_sweep(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Major #1 (session_arm): cancelling ``verify()`` during verification
+    skips ``finalize_round()`` so teardown never starts a fresh guest RPC, and
+    cancelling mid-``finalize_round()`` still drains the shielded sweep RPC
+    before propagating."""
+    import local_operator.evaluation.completion_verifier as cv
+    from local_operator.evaluation.completion_verifier import (
+        SANDBOX_PROBE,
+        CompletionVerifierConfig,
+    )
+    from local_operator.evaluation.session_arm import _arm_completion_verifier
+    from local_operator.harness.verifier import VerifierVerdict
+
+    # Part A: cancellation during verify_completion skips finalize_round().
+    ran_a: list[str] = []
+    entered_verify = asyncio.Event()
+
+    async def run_command_a(command: str, timeout_s: float) -> Any:
+        ran_a.append(command)
+        if command == SANDBOX_PROBE:
+            return _command_result(exit_code=3, stdout="", stdout_bytes=0)
+        if command == "date +%s":
+            return _command_result(stdout="1700000300\n", stdout_bytes=11)
+        return _command_result(stdout="ok\n", stdout_bytes=3)
+
+    class _CancelMidVerifySession:
+        async def verify_completion(self, **kwargs: Any) -> Any:
+            [tool] = kwargs["host_tools"]
+            await tool.execute("c1", {"command": "cat check"}, None, None, ToolContext())
+            entered_verify.set()
+            await asyncio.Event().wait()
+
+    done_payload = {"actions": [{"kind": "finish", "status": "done", "reason": "done"}]}
+    written_a: list[tuple[str, dict[str, Any]]] = []
+    bridge_a = _bridge(
+        tmp_path / "a",
+        max_steps=10,
+        instruction="Verify A",
+        premature_terminal_gate=False,
+    )
+    bridge_a.run_command = run_command_a
+    _arm_completion_verifier(
+        bridge=bridge_a,
+        handle=SimpleNamespace(  # type: ignore[arg-type]
+            session=_CancelMidVerifySession(), verifier_job_ids=set()
+        ),
+        record=SimpleNamespace(  # type: ignore[arg-type]
+            write=lambda kind, payload: written_a.append((kind, payload))
+        ),
+        config=CompletionVerifierConfig(rounds=1),
+        wall_remaining=None,
+    )
+    task_a = asyncio.create_task(bridge_a.call(done_payload))
+    await asyncio.wait_for(entered_verify.wait(), timeout=5)
+    task_a.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task_a
+    assert [c for c in ran_a if c.startswith("find ")] == []
+    assert [p for k, p in written_a if k == "verifier_audit_sweep"] == []
+
+    # Part B: cancellation mid-finalize_round still drains the shielded sweep RPC.
+    sweep_started = asyncio.Event()
+    sweep_release = asyncio.Event()
+    sweep_done = asyncio.Event()
+    sweep_cancelled = False
+
+    async def run_command_b(command: str, timeout_s: float) -> Any:
+        nonlocal sweep_cancelled
+        if command == SANDBOX_PROBE:
+            return _command_result(exit_code=3, stdout="", stdout_bytes=0)
+        if command == "date +%s":
+            return _command_result(stdout="1700000400\n", stdout_bytes=11)
+        if command.startswith("find "):
+            sweep_started.set()
+            try:
+                await sweep_release.wait()
+            except asyncio.CancelledError:
+                sweep_cancelled = True
+                raise
+            sweep_done.set()
+            return _command_result(stdout="", stdout_bytes=0)
+        return _command_result(stdout="ok\n", stdout_bytes=3)
+
+    class _PassOnceSession:
+        async def verify_completion(self, **kwargs: Any) -> VerifierVerdict:
+            [tool] = kwargs["host_tools"]
+            await tool.execute("c1", {"command": "cat check"}, None, None, ToolContext())
+            return VerifierVerdict(
+                status="PASS",
+                findings="verified",
+                ended_by="verdict",
+                job_id="vjob-1",
+                transcript_dir=None,
+                requests=1,
+                commands=1,
+            )
+
+    real_drain = cv.VerifierInspector.drain
+    drains: list[tuple[int, bool, bool]] = []
+    captured_inspectors: list[cv.VerifierInspector] = []
+
+    async def observing_drain(self: cv.VerifierInspector) -> int:
+        captured_inspectors.append(self)
+        if sweep_started.is_set():
+            sweep_release.set()
+        awaited = await real_drain(self)
+        drains.append((awaited, sweep_done.is_set(), not self._inflight))
+        return awaited
+
+    monkeypatch.setattr(cv.VerifierInspector, "drain", observing_drain)
+
+    written_b: list[tuple[str, dict[str, Any]]] = []
+    bridge_b = _bridge(
+        tmp_path / "b",
+        max_steps=10,
+        instruction="Verify B",
+        premature_terminal_gate=False,
+    )
+    bridge_b.run_command = run_command_b
+    _arm_completion_verifier(
+        bridge=bridge_b,
+        handle=SimpleNamespace(  # type: ignore[arg-type]
+            session=_PassOnceSession(), verifier_job_ids=set()
+        ),
+        record=SimpleNamespace(  # type: ignore[arg-type]
+            write=lambda kind, payload: written_b.append((kind, payload))
+        ),
+        config=CompletionVerifierConfig(rounds=1),
+        wall_remaining=None,
+    )
+    task_b = asyncio.create_task(bridge_b.call(done_payload))
+    await asyncio.wait_for(sweep_started.wait(), timeout=5)
+    task_b.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task_b
+    assert not sweep_cancelled
+    assert sweep_done.is_set()
+    # First drain ran after verify_completion (0 in-flight); second drain ran
+    # on mid-sweep cancellation and awaited the 1 shielded sweep RPC.
+    assert drains == [(0, False, True), (1, True, True)], drains
+    assert captured_inspectors and not captured_inspectors[-1]._inflight
+    assert captured_inspectors[-1]._deadline is None
+    assert captured_inspectors[-1]._round_deadline is None
+
+
 @pytest.mark.parametrize(("env_ms", "refused"), [("1000", True), ("349999", True), ("0", False)])
 def test_the_env_refusal_needs_no_provisioning(
     monkeypatch: pytest.MonkeyPatch, env_ms: str, refused: bool
@@ -7598,3 +7938,108 @@ async def test_a_refused_env_override_never_launches_the_adapter(
         if line.strip()
     ]
     assert "reset" not in kinds, kinds
+
+
+class TestObservationCaptureClaims:
+    """Screen-capture observations emitted by ``ActionBridge`` carry capture claims."""
+
+    @pytest.mark.asyncio
+    async def test_action_bridge_stamps_screen_claim_and_round_trips_to_captured_frame(
+        self, tmp_path: Path
+    ) -> None:
+        from local_operator.evaluation.action_server import (
+            SERVER_NAME,
+            _to_mcp_result,
+            decode_response,
+            encode_response,
+        )
+        from local_operator.evaluation.runner.action_tool import ACTION_TOOL_NAME
+        from local_operator.evaluation.session_arm import _with_screen_capture_claims
+        from local_operator.harness.types import CapturedFrame
+        from local_operator.mcp.tool_bridge import (
+            capture_producer_scope,
+            format_mcp_result,
+        )
+
+        artifacts = tmp_path / "artifacts"
+        artifacts.mkdir()
+        obs0 = _observation(frames=(_frame(artifacts, PNG),))
+        obs1 = _observation(
+            sequence=1,
+            text="screen B",
+            frames=(
+                _frame(artifacts, PNG),
+                _frame(artifacts, PNG).model_copy(update={"frame_id": "frame-1"}),
+            ),
+        )
+
+        async def execute(batch: Any) -> ExecuteResult:
+            del batch
+            return _result(input_observation=obs0, output_observation=obs1)
+
+        renderer = ObservationRenderer(artifact_root=artifacts)
+        bridge = ActionBridge(
+            endpoint=tmp_path / "b.sock",
+            surface=ActionSurface(),
+            render=renderer.render,
+            execute=execute,
+            max_steps=5,
+            completion_gate=True,
+        )
+        bridge.arm(obs0)
+
+        # Prompt-side initial blocks stay harness ImageContent instances without a fake scope.
+        _, prompt_images = split_prompt_content(bridge.initial_blocks)
+        assert len(prompt_images) == 1
+        assert prompt_images[0].captured_frame is None
+
+        # Normal action execution stamps distinct streams for multi-frame observations.
+        reply = await bridge.call({"actions": [{"kind": "wait", "duration_ms": 50}]})
+        wire = decode_response(encode_response(**reply))
+        mcp_res = _to_mcp_result(wire["content"], is_error=wire["is_error"])
+        scope = capture_producer_scope(SERVER_NAME, ACTION_TOOL_NAME, "sess-obs")
+        formatted = format_mcp_result(mcp_res, producer_scope=scope)
+        images = [block for block in formatted.content if isinstance(block, ImageContent)]
+        assert len(images) == 2
+        assert images[0].captured_frame == CapturedFrame(
+            stream_id="screen",
+            revision_id=obs1.observation_id,
+            producer_scope="mcp:sess-obs:episode-actions:apply_actions",
+        )
+        assert images[1].captured_frame == CapturedFrame(
+            stream_id="screen:1",
+            revision_id=obs1.observation_id,
+            producer_scope="mcp:sess-obs:episode-actions:apply_actions",
+        )
+
+        # Completion challenge re-attaching the current screen also carries a capture claim.
+        bridge.fold(TurnEndEvent())
+        challenge = await bridge.call(
+            {"actions": [{"kind": "finish", "status": "done", "reason": "done"}]}
+        )
+        assert challenge["details"]["terminal"] == "completion-challenged"
+        challenge_wire = decode_response(encode_response(**challenge))
+        challenge_images = [
+            block for block in challenge_wire["content"] if block["type"] == "image"
+        ]
+        assert len(challenge_images) == 2
+        assert challenge_images[0]["capture_claim"] == {
+            "stream_id": "screen",
+            "revision_id": obs1.observation_id,
+        }
+        assert challenge_images[1]["capture_claim"] == {
+            "stream_id": "screen:1",
+            "revision_id": obs1.observation_id,
+        }
+
+        # Overlong or empty observation IDs remain safely bounded to CapturedFrame limits.
+        bounded = _with_screen_capture_claims(
+            [ImageContent(data=base64.b64encode(PNG).decode("ascii"), mime_type="image/png")],
+            "x" * 400,
+        )
+        assert len(bounded[0]["capture_claim"]["revision_id"]) == 256
+        fallback = _with_screen_capture_claims(
+            [ImageContent(data=base64.b64encode(PNG).decode("ascii"), mime_type="image/png")],
+            "   ",
+        )
+        assert fallback[0]["capture_claim"]["revision_id"] == "unknown"

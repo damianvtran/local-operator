@@ -2758,6 +2758,197 @@ def test_a_job_cancel_command_forwards_the_job_id_and_carries_the_receipt(
     assert len(written) == frames_before
 
 
+def _courier(daemon: MobileDaemon, record: SessionRecord) -> tuple[list[Any], list[Any]]:
+    """Wire a fake owner writer that answers queued replies (the job_cancel shape)."""
+    entry = SessionEntry(record)
+    daemon.table.entries[record.pid] = entry
+    written: list[dict[str, Any]] = []
+    replies: list[dict[str, Any]] = []
+
+    class Writer:
+        def write(self, payload: bytes) -> None:
+            frame = json.loads(payload.decode())
+            written.append(frame)
+            daemon._pending_reqs[(record.pid, frame["req"])].set_result(
+                replies.pop(0) | {"req": frame["req"]}
+            )
+
+        async def drain(self) -> None:
+            return None
+
+    entry.writer = Writer()  # type: ignore[assignment]
+    return written, replies
+
+
+def test_child_ops_ride_the_command_route_as_their_own_ops(tmp_path, monkeypatch) -> None:
+    """docs/SUBAGENT_COMPOSER.md §3.7: the operator→subagent family on the relay.
+
+    The ops are forwarded VERBATIM with ``job_id`` in the body — never as a
+    ``job_id`` on ``prompt|steer`` — so the prompt-specific branches (cold wake,
+    busy reconciliation) are never entered for a child, and an old runtime's
+    ``unknown op`` fails closed. The ack's additive fields (``job_id`` canonical
+    after the call, ``outcome``, ``resumed_from``) ride the JSON reply; a
+    ``child_not_live`` refusal is a 409 carrying ``resumable``; ``unknown_job``
+    is a 404; ``child_status``'s payload rides ``status``.
+    """
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    daemon = MobileDaemon(port=0, password="pw123")
+    record = SessionRecord(
+        pid=4346,
+        kind="tui",
+        session_id="child-ops",
+        conversation_name="x",
+        cwd="/tmp",
+        model_label="m",
+        control_port=1,
+        control_key="k",
+    )
+    written, replies = _courier(daemon, record)
+    client = TestClient(build_app(daemon), follow_redirects=False)
+    client.post("/login", data={"password": "pw123"})
+    url = "/api/sessions/child-ops/command"
+    cmd = "12345678-1234-4678-9234-567812345678"
+
+    replies.append({"op": "ack", "detail": "steer injected", "job_id": "j1", "outcome": "injected"})
+    reply = client.post(
+        url,
+        json={
+            "op": "child_input",
+            "job_id": "j1",
+            "command_id": cmd,
+            "text": "hi",
+            "delivery": "queue",
+        },
+    )
+    assert reply.status_code == 200, reply.text
+    assert reply.json() == {
+        "ok": True,
+        "detail": "steer injected",
+        "job_id": "j1",
+        "outcome": "injected",
+    }
+    frame = written[-1]
+    assert frame["op"] == "child_input" and frame["job_id"] == "j1" and frame["delivery"] == "queue"
+    assert "wait_for_turn" not in frame  # the prompt branch was never entered
+
+    replies.append(
+        {
+            "op": "ack",
+            "detail": "resumed",
+            "job_id": "j9",
+            "outcome": "resumed",
+            "resumed_from": "j1",
+        }
+    )
+    reply = client.post(
+        url,
+        json={"op": "child_input", "job_id": "j1", "command_id": cmd, "text": "go", "resume": True},
+    )
+    assert reply.json()["job_id"] == "j9" and reply.json()["resumed_from"] == "j1"
+
+    replies.append(
+        # The runtime's real frame shape: ``error_code`` names the family (the
+        # generic decoder's key) and ``code`` the contract token.
+        {
+            "op": "error",
+            "message": "not running",
+            "error_code": "child_input_refused",
+            "code": "child_not_live",
+            "resumable": True,
+        }
+    )
+    reply = client.post(
+        url, json={"op": "child_input", "job_id": "j1", "command_id": cmd, "text": "x"}
+    )
+    assert reply.status_code == 409, reply.text
+    assert reply.json()["code"] == "child_not_live" and reply.json()["resumable"] is True
+
+    replies.append(
+        {
+            "op": "error",
+            "message": "no subagent",
+            "error_code": "child_input_refused",
+            "code": "unknown_job",
+        }
+    )
+    reply = client.post(url, json={"op": "child_pause", "job_id": "zz"})
+    assert reply.status_code == 404 and reply.json()["code"] == "unknown_job"
+
+    replies.append(
+        {"op": "result", "data": {"job_id": "j1", "live": True, "effort_choices": ["low"]}}
+    )
+    reply = client.post(url, json={"op": "child_status", "job_id": "j1"})
+    assert reply.status_code == 200 and reply.json()["status"]["effort_choices"] == ["low"]
+
+    replies.append({"op": "ack", "detail": "steering recalled"})
+    reply = client.post(url, json={"op": "child_recall", "job_id": "j1", "command_id": cmd})
+    assert reply.status_code == 200 and reply.json()["detail"] == "steering recalled"
+
+    # Malformed shapes never leave the relay.
+    frames_before = len(written)
+    for body in (
+        {"op": "child_input", "job_id": "j1", "command_id": cmd, "text": ""},
+        {"op": "child_set_model", "job_id": "j1", "provider": "anthropic"},
+        {"op": "child_recall", "job_id": "j1"},
+        {"op": "child_input", "command_id": cmd, "text": "x"},
+    ):
+        refused = client.post(url, json=body)
+        assert refused.status_code == 422, (body, refused.text)
+    assert len(written) == frames_before
+
+
+def test_a_child_of_another_session_is_refused_before_any_frame_leaves(
+    tmp_path, monkeypatch
+) -> None:
+    """§3.7 lineage: a job the relay can already place under ANOTHER session's
+    roster never reaches this session's runtime; one the relay cannot place is
+    forwarded and the runtime (``foreign_job``/``unknown_job``) decides."""
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    daemon = MobileDaemon(port=0, password="pw123")
+    mine = SessionRecord(
+        pid=4347,
+        kind="tui",
+        session_id="mine",
+        conversation_name="a",
+        cwd="/tmp",
+        model_label="m",
+        control_port=1,
+        control_key="k",
+    )
+    theirs = SessionRecord(
+        pid=4348,
+        kind="tui",
+        session_id="theirs",
+        conversation_name="b",
+        cwd="/tmp",
+        model_label="m",
+        control_port=1,
+        control_key="k",
+    )
+    written, replies = _courier(daemon, mine)
+    other = SessionEntry(theirs)
+    other.projection = SessionProjection(
+        pid=theirs.pid,
+        session_id="theirs",
+        subagents=[SubagentRow(job_id="their-job", label="w")],
+    )
+    daemon.table.entries[theirs.pid] = other
+    client = TestClient(build_app(daemon), follow_redirects=False)
+    client.post("/login", data={"password": "pw123"})
+
+    refused = client.post(
+        "/api/sessions/mine/command", json={"op": "child_pause", "job_id": "their-job"}
+    )
+    assert refused.status_code == 404 and refused.json()["code"] == "foreign_job"
+    assert written == []
+
+    replies.append({"op": "ack", "detail": "paused", "job_id": "unplaced", "outcome": "paused"})
+    forwarded = client.post(
+        "/api/sessions/mine/command", json={"op": "child_pause", "job_id": "unplaced"}
+    )
+    assert forwarded.status_code == 200 and written[-1]["job_id"] == "unplaced"
+
+
 def test_a_supplement_command_forwards_the_pair_and_carries_the_receipt(
     tmp_path, monkeypatch
 ) -> None:
@@ -3857,7 +4048,7 @@ def test_a_cold_prompt_expands_against_the_durable_cwd(tmp_path, monkeypatch) ->
     (cfg / "sessions" / "cold-skills" / "desktop.json").write_text(json.dumps({"cwd": str(work)}))
     _write_skill(work / ".local-operator" / "skills", "zz-probe", body="Read primary sources.")
 
-    async def capture(config_root, command, *, origin=""):  # noqa: ANN001, ANN202
+    async def capture(config_root, command, *, origin="", **_kw):  # noqa: ANN001, ANN003, ANN202
         seen.append(command.text)
         origins.append(origin)
         return SimpleNamespace(close=lambda: None), "woke it"
@@ -3887,7 +4078,9 @@ def test_a_cold_prompt_expands_against_the_durable_cwd(tmp_path, monkeypatch) ->
     assert origins == ["mobile"]
 
 
-def _continuation_rig(tmp_path, monkeypatch, *, busy: bool) -> tuple[Any, list[dict[str, Any]]]:
+def _continuation_rig(
+    tmp_path, monkeypatch, *, busy: bool, capabilities: list[str] | None = None
+) -> tuple[Any, list[dict[str, Any]]]:
     """A live entry whose owner answers like a serving runtime, busy or idle.
 
     The real ``/command`` route and the real ``daemon.request`` writer; only the
@@ -3898,6 +4091,7 @@ def _continuation_rig(tmp_path, monkeypatch, *, busy: bool) -> tuple[Any, list[d
     which this rig marks by never answering at all.
     """
     from local_operator.session.errors import TURN_IN_FLIGHT
+    from local_operator.session.runtime.types import BUSY_DELIVERY_CAPABILITY
 
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
     daemon = MobileDaemon(port=0, password="pw123")
@@ -3910,6 +4104,9 @@ def _continuation_rig(tmp_path, monkeypatch, *, busy: bool) -> tuple[Any, list[d
         model_label="m",
         control_port=1,
         control_key="k",
+        # Default to the capable owner, so the existing delivery test exercises
+        # the forwarded mode; the refusal test below passes [] explicitly.
+        capabilities=([BUSY_DELIVERY_CAPABILITY] if capabilities is None else capabilities),
     )
     entry = SessionEntry(record)
     daemon.table.entries[record.pid] = entry
@@ -3995,6 +4192,64 @@ def test_a_steer_is_forwarded_once_and_says_so(tmp_path, monkeypatch) -> None:
     assert reply.json() == {"ok": True, "detail": "steering queued", "delivered_as": "steer"}
     assert [f["op"] for f in frames] == ["steer"]
     assert "wait_for_turn" not in frames[0]
+
+
+def test_a_queued_prompt_fallback_keeps_delivery(tmp_path, monkeypatch) -> None:
+    """The prompt -> steer fallback carries ``delivery``: a queued send must not
+    arrive as an urgent steer after ``TurnInFlight``."""
+    client, frames = _continuation_rig(tmp_path, monkeypatch, busy=True)
+    reply = client.post(
+        "/api/sessions/steer-me/command",
+        json={"op": "prompt", **_CONTINUATION, "delivery": "queue"},
+    )
+    assert reply.status_code == 200, reply.text
+    assert reply.json()["delivered_as"] == "steer"
+    assert [(f["op"], f.get("delivery")) for f in frames] == [
+        ("prompt", "queue"),
+        ("steer", "queue"),
+    ]
+    # A bad mode is refused at the wire, never forwarded.
+    refused = client.post(
+        "/api/sessions/steer-me/command",
+        json={"op": "prompt", **_CONTINUATION, "delivery": "whenever"},
+    )
+    assert refused.status_code == 422, refused.text
+    assert len(frames) == 2, "a refused delivery must not reach the owner"
+
+
+@pytest.mark.parametrize(
+    "op,delivery",
+    [("prompt", "queue"), ("prompt", "both"), ("steer", "queue")],
+)
+def test_a_delivery_mode_to_an_owner_without_the_capability_is_refused(
+    tmp_path, monkeypatch, op: str, delivery: str
+) -> None:
+    """The relay refuses ``queue``/``both`` to a record without the token.
+
+    The mode is a promise about cancelling the owner's running tool; an
+    owner that predates it would silently drop the key and deliver an urgent
+    steer. Both legal modes, both ops — before any frame is written.
+    """
+    client, frames = _continuation_rig(tmp_path, monkeypatch, busy=True, capabilities=[])
+    reply = client.post(
+        "/api/sessions/steer-me/command",
+        json={"op": op, **_CONTINUATION, "delivery": delivery},
+    )
+    assert reply.status_code == 422, reply.text
+    assert frames == [], "a refused delivery must not reach the owner"
+
+
+def test_a_steer_mode_to_an_owner_without_the_capability_still_forwards(
+    tmp_path, monkeypatch
+) -> None:
+    """``steer`` is today's behaviour: no key, no gate, no refusal."""
+    client, frames = _continuation_rig(tmp_path, monkeypatch, busy=False, capabilities=[])
+    reply = client.post(
+        "/api/sessions/steer-me/command",
+        json={"op": "steer", **_CONTINUATION, "delivery": "steer"},
+    )
+    assert reply.status_code == 200, reply.text
+    assert [f["op"] for f in frames] == ["steer"]
 
 
 def test_summary_rows_carry_the_background_work_fact(tmp_path: Path, monkeypatch) -> None:

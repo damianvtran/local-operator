@@ -42,12 +42,9 @@ QUERY_SHAPED = [
     MEASURED_LOOP,
     "grep -rn p .",
     "find . -name '*.ts' -maxdepth 3",
-    "du -sh ~/Downloads",
     "rg -n p src/",
-    'for f in *.ts; do du -sh "$f"; done',
     'while read f; do grep -rn x "$f"; done',
     'echo "$(find . -maxdepth 1)"',
-    "FOO=$(du -sh .) echo hi",
     "git commit -m 'fix' && grep -rn p src/",
     # Wrappers (review m2): each carries a real walk and must be seen through.
     "timeout 300 find / -name x",
@@ -57,7 +54,6 @@ QUERY_SHAPED = [
     "time grep -rn p .",
     "nice -n 5 find / -name x",
     "command rg -n p",
-    "nohup du -sh .",
     # `bash -c` is parsed, not skipped (review Q3).
     "bash -c 'grep -rn x .'",
     "sh -c 'find / -name x'",
@@ -82,6 +78,11 @@ NOT_QUERY_SHAPED = [
     "pytest tests -x; grep -c ok log",
     "npm run build && grep -q ok out.txt",
     "cargo build; du -sh target",
+    # `du` is excluded from _ALWAYS_WALKERS so disk-usage audits are not killed
+    # by query_budget (bounded instead by bash.timeout + auto-backgrounding).
+    "du -sh ~/Downloads",
+    'for f in *.ts; do du -sh "$f"; done',
+    "nohup du -sh .",
     # …and the plain shapes: a grep with no recursion flag reads files it names,
     # a piped stage reads stdin, and a build is a build.
     "pytest | grep fail",
@@ -181,21 +182,21 @@ def test_a_grant_on_an_unrelated_segment_does_not_disarm_the_guard() -> None:
 
 
 def test_the_advisory_fires_at_the_soft_mark_and_the_stop_at_the_budget() -> None:
-    budget = qb.Budget(seconds=60)
-    assert not budget.advisory_due(9.99)
-    assert budget.advisory_due(10.0)  # inclusive: the mark is the mark
-    assert not budget.stop_due(59.99)
-    assert budget.stop_due(60.0)
+    budget = qb.Budget(seconds=120)
+    assert not budget.advisory_due(24.99)
+    assert budget.advisory_due(25.0)  # inclusive: the mark is the mark
+    assert not budget.stop_due(119.99)
+    assert budget.stop_due(120.0)
     assert budget.stop_due(600.0)
 
 
 def test_the_grant_skips_the_stop_and_never_the_advisory() -> None:
     """Both halves are load-bearing: the grant must not silence the advisory (a
     justified slow query is still a slow query), and it must not be a no-op."""
-    budget = qb.Budget(seconds=60)
-    assert budget.advisory_due(120.0)
-    assert budget.stop_due(120.0)
-    assert not budget.stop_due(120.0, allowed=True)
+    budget = qb.Budget(seconds=120)
+    assert budget.advisory_due(150.0)
+    assert budget.stop_due(150.0)
+    assert not budget.stop_due(150.0, allowed=True)
 
 
 def test_disabled_silences_both_and_stop_false_is_warn_only() -> None:
@@ -211,8 +212,8 @@ def test_the_defaults_are_the_protective_ones() -> None:
     budget = qb.Budget()
     assert budget.enabled is True
     assert budget.stop is True
-    assert budget.seconds == qb.QUERY_BUDGET_SECONDS_DEFAULT == 60
-    assert qb.ADVISORY_AFTER_S == 10.0
+    assert budget.seconds == qb.QUERY_BUDGET_SECONDS_DEFAULT == 120
+    assert qb.ADVISORY_AFTER_S == 25.0
 
 
 def test_the_stop_message_states_the_stop_and_every_way_out() -> None:
@@ -434,13 +435,16 @@ async def test_the_advisory_reaches_the_live_card_and_the_result(
     config_dir = Path(str(tmp_path)) / "config"
     _write_config(config_dir, "      seconds: 120\n")
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(config_dir))
+    # Monkeypatch ADVISORY_AFTER_S below the short loop duration so the test
+    # verifies live-card + result delivery without waiting 25+ seconds.
+    monkeypatch.setattr(qb, "ADVISORY_AFTER_S", 2.0)
 
     work = Path(str(tmp_path)) / "work"
     work.mkdir()
-    for index in range(24):
+    for index in range(8):
         (work / f"f{index}.txt").write_text("x")
     context = ToolContext(cwd=str(work))
-    command = _loop_over(str(work), 24, 0.5)  # ~12 s, so it crosses the 10 s mark
+    command = _loop_over(str(work), 8, 0.4)  # ~3.2 s, crosses the 2 s mark
 
     seen: list[str] = []
 

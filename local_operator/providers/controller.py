@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import logging
+import os
 import random
 import sqlite3
 import time
@@ -82,6 +83,8 @@ from local_operator.providers.usage_cache import (
     USAGE_UNAVAILABLE_RETRY_MS,
     UsageCacheStore,
     account_backoff_ms,
+    account_preflight_key,
+    credential_ref_for_row,
     default_cache_path,
     fingerprint_accounts,
     fingerprint_secret,
@@ -140,6 +143,29 @@ PICKER_TTL_S = 15 * 60
 #: string must never reach a wire (or a screenshot) from here.
 CATALOGUE_FAILURE_REASON = "Model listing unavailable"
 
+#: The listing status a provider gets when its STORED sign-in is dead: the IdP
+#: refused the refresh for good (``auth_store.GRANT_DEAD_AT_KEY``), so the
+#: store hands out no listing token and discovery could only answer
+#: ``unauthenticated`` and fall back to the bundled registry rows.
+#:
+#: WHY a status of its own rather than leaving ``unauthenticated``: that value
+#: means "no credential was ever given" and every surface treats it as silent
+#: (the user never asked for this provider). A dead stored grant is the
+#: opposite case -- the user DID sign in, the rows used to be live, and they
+#: keep looking connected while every turn on them would fail. Only a fresh
+#: ``/login`` fixes it, so the surfaces must say "sign in again" instead of
+#: painting stale bundled rows as a working account.
+#:
+#: Produced ONLY by :meth:`ProviderController.live_catalogue` (discovery never
+#: sees credentials, so it cannot tell the two cases apart) and published,
+#: credential-free, by :meth:`ProviderController.provider_notices`.
+REAUTH_REQUIRED_STATUS = "reauth_required"
+
+#: The listing statuses :meth:`ProviderController.provider_notices` publishes.
+#: Deliberately narrow: only states the user can act on and that no other
+#: field already says. ``stale``/``empty`` stay with ``catalogue_failures``.
+NOTICE_STATUSES = frozenset({REAUTH_REQUIRED_STATUS})
+
 #: Notes for the QwenCloud console-ticket states the user can ACT ON. All are
 #: painted by ``usage_panel.py``'s body builder, which prefixes a two-cell
 #: indent and then truncates to ``_body_content_width()``.
@@ -182,10 +208,11 @@ QWENCLOUD_TICKET_ORPHAN_NOTE = "no ticket — lop qwencloud-ticket set"
 #:
 #: Both remedies were run against a throwaway store rather than assumed:
 #: ``lop secret status`` prints the offending path with its ``chmod 0600``
-#: fix, and ``lop secret broker restart`` exists for version skew and is what
-#: the broker's own mismatch error names.
+#: fix, and ``lop secret broker stop`` clears version skew and is what the
+#: broker's own mismatch error names. Not ``restart``: that is a roll since
+#: PR #4389, and a roll refuses a broker speaking another protocol (CR4).
 QWENCLOUD_TICKET_EXPOSED_NOTE = "unsafe modes — lop secret status"
-QWENCLOUD_TICKET_BROKER_NOTE = "old broker — lop secret broker restart"
+QWENCLOUD_TICKET_BROKER_NOTE = "old broker — lop secret broker stop"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1354,11 +1381,12 @@ class ProviderController:
         for a legacy row with none it is the EMAIL -- which is why the phone
         only ever receives an HMAC alias of this value
         (:func:`local_operator.mobile.daemon._phone_reset_alias`, Q7).
+
+        The spelling lives in :func:`usage_cache.credential_ref_for_row` so the
+        routing preflight (which cannot import this module) stamps its cache
+        rows with the identical ref.
         """
-        identity_key = getattr(row, "identity_key", None)
-        if isinstance(identity_key, str) and identity_key.strip():
-            return identity_key.strip()
-        return f"cred:{int(getattr(row, 'id', 0) or 0)}"
+        return credential_ref_for_row(row)
 
     @staticmethod
     def _row_account_id(row: Any) -> str | None:
@@ -1639,7 +1667,12 @@ class ProviderController:
             from local_operator.aida.profile import record_radient_login
 
             record_radient_login(result, config_dir=self.config_dir)
-        identity = result.get("email") or result.get("account_id") or result.get("org_name") or ""
+        # The one label derivation (email -> account_id -> org_name, and an
+        # Amazon Bedrock connection's own label first), so the receipt names a
+        # Bedrock connection "dev · us-east-1", never its storage identity.
+        from local_operator.providers.auth_store import credential_identity
+
+        identity = credential_identity(result) or ""
         suffix = f" ({identity})" if identity else ""
         msg = f"Logged in to '{storage}'{suffix}."
         if storage == "radient":
@@ -2048,9 +2081,120 @@ class ProviderController:
                 cached = cache.get(key, include_expired=True)
             except Exception:  # noqa: BLE001 — a bad read is an empty open
                 cached = None
-            if cached:
-                reports.extend(cached)
+            reports.extend(self._with_preflight_readings(target, cached or [], cache))
         return reports
+
+    def _with_preflight_readings(
+        self, provider: str, reports: list[UsageReport], cache: UsageCacheStore | None
+    ) -> list[UsageReport]:
+        """``reports`` with each account's NEWER routing-preflight reading swapped in.
+
+        The routing preflight probes one account at a time into its own ``:pf:``
+        row (``ModelConfigurator._cached_account_usage``), on every message
+        boundary while usage-aware fallback is on. That is often the freshest
+        reading of an account on the machine, yet the panel read only its own
+        provider-set row: an account whose panel probe kept missing (a 429 under
+        the fan-out) showed "Last known 1h ago" beside a minutes-old reading in
+        the next row of the same file.
+
+        Invariants:
+
+        * Only an account the store still names (``_expected_oauth_identities``)
+          is consulted, by the SAME label the preflight keys its row on, so a row
+          for a logged-out account never invents a card.
+        * A label two stored logins share is skipped: its row cannot say which
+          login it measured.
+        * A reading that names a DIFFERENT account is ignored, never moved.
+        * The swap happens only when the preflight reading is strictly newer, and
+          it moves only the reading's DATA (limits, notes, reset credits,
+          ``fetched_at``). The card keeps its ``identity``/``credential_ref`` so
+          the panel attaches it to that card (and its reset chip still spends on
+          that row), and keeps its failure streak, backoff schedule and
+          unavailable ceiling: those pace the PANEL's own probe, and a preflight
+          200 resetting them every message boundary made a failing probe retry on
+          every warm instead of following its backoff ladder.
+        * A card carrying a dead-grant verdict (``credential_invalid``) is never
+          filled. The verdict has no timestamp of its own -- ``_mark_account_invalid``
+          keeps the last success's ``fetched_at`` -- so a newer-looking preflight
+          200 may predate the grant's death (a writer that sets the verdict
+          without this merge, e.g. an older ``lop`` on the same cache file), and
+          swapping it in would erase the only line telling the user to re-login.
+          The panel's own next 200 clears the verdict (``_mark_account_success``).
+        * A card the set row lacks gets its ``credential_ref`` from the stored
+          row (:func:`credential_ref_for_row`), not only from the reading: a row
+          the preflight wrote before readings were tagged carries none, and a
+          card without a ref offers no reset chip.
+
+        Read-only and exception-safe: any failure leaves ``reports`` as they were.
+        """
+        if cache is None:
+            return reports
+        expected = self._expected_oauth_identities(provider)
+        if not expected:
+            return reports
+        storage = self._storage_id(provider)
+        rows_by_label: dict[str, list[Any]] = {}
+        try:
+            for row in self.auth_store.list_credentials(storage):
+                if getattr(row, "credential_type", None) != "oauth":
+                    continue
+                label = self._stored_row_label(row)
+                if label:
+                    rows_by_label.setdefault(label, []).append(row)
+        except Exception:  # noqa: BLE001 — refs are labels; the fill still runs
+            rows_by_label = {}
+        merged = list(reports)
+        position = {report.identity: i for i, report in enumerate(merged) if report.identity}
+        for identity in dict.fromkeys(expected):
+            if expected.count(identity) > 1:
+                continue
+            stored = rows_by_label.get(identity, [])
+            row = stored[0] if len(stored) == 1 else None
+            # A row with no email or account id is labelled by its identity_key
+            # here, but the preflight's accesses carry no such fallback and key
+            # it ``cred:<id>``; reading only this label left its card stale.
+            labels = [identity]
+            if row is not None and getattr(row, "id", 0):
+                labels.append(f"cred:{row.id}")
+            reading = None
+            for label in dict.fromkeys(labels):
+                try:
+                    rows = cache.get(account_preflight_key(storage, label), include_expired=True)
+                except Exception:  # noqa: BLE001 — a bad read keeps the set row's answer
+                    rows = None
+                if rows and not (rows[0].identity and rows[0].identity != label):
+                    reading = rows[0]
+                    break
+            if reading is None:
+                continue
+            at = position.get(identity)
+            card = merged[at] if at is not None else None
+            if card is not None and (
+                card.credential_invalid or reading.fetched_at <= card.fetched_at
+            ):
+                continue
+            ref = (
+                (card.credential_ref if card is not None else None)
+                or (credential_ref_for_row(row) if row is not None else None)
+                or reading.credential_ref
+            )
+            if card is None:
+                filled = dataclasses.replace(reading, identity=identity, credential_ref=ref)
+            else:
+                filled = dataclasses.replace(
+                    card,
+                    fetched_at=reading.fetched_at,
+                    limits=list(reading.limits),
+                    notes=reading.notes,
+                    resets_available=reading.resets_available,
+                    credential_ref=ref,
+                )
+            if at is None:
+                position[identity] = len(merged)
+                merged.append(filled)
+            else:
+                merged[at] = filled
+        return merged
 
     def invalidate_cached_usage(self, storage_id: str) -> None:
         """Best-effort drop of ``storage_id``'s cached usage row after a login.
@@ -2732,7 +2876,7 @@ class ProviderController:
             if not force_refresh:
                 fresh = cache.get(key)
                 if fresh is not None:
-                    return fresh
+                    return self._with_preflight_readings(provider, fresh, cache)
         return await self._refresh_provider_usage(client, provider, key, cache, force_refresh)
 
     async def _refresh_provider_usage(
@@ -2773,6 +2917,12 @@ class ProviderController:
         accepted_empty = False
         if cache is not None and key:
             stale = cache.get(key, include_expired=True)
+            if stale is not None:
+                # Last-good is each account's NEWEST reading, so a probe that
+                # misses now falls back to the preflight's fresher one rather
+                # than to this row's older numbers (and the merged payload
+                # written below carries it forward under the card's identity).
+                stale = self._with_preflight_readings(provider, stale, cache)
             # The lease only has something to protect when a stale value exists:
             # the loser serves it while the winner refreshes. With nothing on
             # hand every session must fetch anyway (the pre-cache behaviour).
@@ -3703,6 +3853,23 @@ class ProviderController:
             # also called from the CLI and the server), and fetching on the loop
             # would freeze a TUI's repaint. Providers run concurrently.
             models, status = await asyncio.to_thread(available_models, definition.id, **kwargs)
+            if (
+                status == "unauthenticated"
+                and connected
+                and not definition.local_setup
+                and self._stored_grant_dead(definition.id)
+            ):
+                # The provider HAS a stored sign-in, yet no listing token came
+                # out of it because the IdP refused the refresh for good. The
+                # rows discovery fell back to are the bundled registry, not
+                # this account's catalogue, and a turn on them would fail: they
+                # must not be published as connected, and the status must say
+                # what fixes it (see REAUTH_REQUIRED_STATUS). Keyed on the
+                # persisted tombstone, never on ``unauthenticated`` alone: a
+                # transient refresh failure also yields no token, and telling
+                # the user to sign in again for a network blip would be wrong.
+                connected = False
+                status = REAUTH_REQUIRED_STATUS
             if definition.id in {"openai", "meta-muse"}:
                 if definition.id == "meta-muse" and is_oauth and api_key and not account_id:
                     import hashlib
@@ -3785,6 +3952,48 @@ class ProviderController:
                     )
                 )
         return entries, statuses
+
+    def _stored_grant_dead(self, provider: str) -> bool:
+        """Whether ``provider``'s stored OAuth sign-in carries a dead-grant tombstone.
+
+        Read through the store's own :meth:`AuthStore.grant_is_dead` so the
+        verdict is the persisted one (no refresh attempt, no IdP request), and
+        asked DEFENSIVELY: this controller serves stand-in and wrapped stores
+        (the mobile daemon's unreadable-store fallback, mesh views) that predate
+        the capability, and for them "cannot tell" must mean "not dead" -- the
+        pre-existing behaviour -- rather than an exception that empties the
+        provider. A logged-out row is already excluded by ``list_credentials``.
+        """
+        grant_is_dead = getattr(self.auth_store, "grant_is_dead", None)
+        if not callable(grant_is_dead):
+            return False
+        try:
+            rows = self.auth_store.list_credentials(credential_provider_id(provider))
+            return any(row.credential_type == "oauth" and grant_is_dead(row.id) for row in rows)
+        except Exception:  # noqa: BLE001 — an unreadable verdict keeps the old status
+            logger.debug("dead-grant check failed for %s", provider, exc_info=True)
+            return False
+
+    @staticmethod
+    def provider_notices(statuses: Mapping[str, str]) -> dict[str, dict[str, str]]:
+        """Provider id -> ``{"status", "name"}`` for the listing states to act on.
+
+        THE ONE machine-readable spelling every surface shares (desktop
+        ``/v1/desktop/models``, the phone relay's ``/api/models``, the TUI
+        picker footer), built from :meth:`live_catalogue`'s own ``statuses``
+        rather than a second plumbing. Only :data:`NOTICE_STATUSES` are
+        published, and only the provider id, its display name and the status:
+        this map crosses a tunnel to the phone, so nothing about the credential
+        (account, email, token, error text) may ride on it.
+        """
+        notices: dict[str, dict[str, str]] = {}
+        for provider, status in sorted(statuses.items()):
+            if status not in NOTICE_STATUSES:
+                continue
+            definition = get_provider_definition(provider)
+            name = definition.name if definition is not None else provider
+            notices[provider] = {"status": status, "name": name}
+        return notices
 
     async def _listing_credential(self, provider: str) -> tuple[str | None, bool, str | None]:
         # Existing embedded hosts implement the original one-argument store
@@ -3909,6 +4118,22 @@ class ProviderController:
             else await self.auth_store.get_oauth_access(credential_id, **kwargs)
         )
         if access is not None and access.kind == "oauth" and access.access_token:
+            if credential_id == "google-vertex":
+                # Vertex AI's publisher listing requires a GCP quota project in
+                # ``x-goog-user-project``; ``access.account_id`` holds the user's
+                # email, not the project id, so resolve ``project_id`` into the
+                # 3rd slot (not used for OpenAI/Muse account scoping on Vertex).
+                raw_project = (
+                    access.raw.get("project_id") if isinstance(access.raw, Mapping) else None
+                )
+                project_id = (
+                    (str(raw_project).strip() if raw_project else "")
+                    or (access.org_id or "").strip()
+                    or (os.environ.get("GOOGLE_CLOUD_PROJECT") or "").strip()
+                    or (os.environ.get("VERTEX_PROJECT") or "").strip()
+                    or None
+                )
+                return access.access_token, True, project_id
             return (
                 access.access_token,
                 True,
@@ -4101,14 +4326,40 @@ def _enrich_prices(
             enriched.append(
                 dataclasses.replace(
                     row,
+                    # Fill display name when the provider's listing returned only
+                    # the bare model id (e.g. Vertex AI's ``publisherModels``).
+                    name=row.name or found.name,
                     input_price=found.input_price,
                     output_price=found.output_price,
                     cache_read_price=row.cache_read_price or found.cache_read_price,
                     cache_write_price=row.cache_write_price or found.cache_write_price,
+                    long_context_threshold=(
+                        row.long_context_threshold or found.long_context_threshold
+                    ),
+                    long_context_input_price=(
+                        row.long_context_input_price or found.long_context_input_price
+                    ),
+                    long_context_output_price=(
+                        row.long_context_output_price or found.long_context_output_price
+                    ),
+                    long_context_cache_read_price=(
+                        row.long_context_cache_read_price or found.long_context_cache_read_price
+                    ),
+                    long_context_cache_write_price=(
+                        row.long_context_cache_write_price or found.long_context_cache_write_price
+                    ),
                     # Limits only where the listing gave none: the provider's
                     # own window is the right number for its endpoint.
                     context_window=row.context_window or found.context_window,
                     max_tokens=row.max_tokens or found.max_tokens,
+                    supports_audio_input=(
+                        row.supports_audio_input
+                        if row.supports_audio_input is not None
+                        else found.supports_audio_input
+                    ),
+                    supports_prompt_cache=(
+                        row.supports_prompt_cache or found.supports_prompt_cache
+                    ),
                 )
             )
         result[definition.id] = enriched

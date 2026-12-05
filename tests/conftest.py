@@ -24,6 +24,7 @@ one that has to opt in.
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
 import shutil
@@ -36,7 +37,7 @@ import time
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager, suppress
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 import pytest
 
@@ -54,11 +55,34 @@ _AMBIENT_VARS = (
     # the relay door and ``features.community`` in every cell, so the dark-by-
     # default assertions would pass the lit path; tests that need it on set it.
     "LOCAL_OPERATOR_COMMUNITY",
+    # The loopback peer-uid check switch (``server/peer_check.py``). ``off``
+    # waives the same-user rule, so a developer exporting it would make every
+    # serve test admit what it should refuse and the enforcement assertions
+    # pass the waived path; tests that need a mode pass it explicitly.
+    "LOCAL_OPERATOR_PEER_UID_CHECK",
+    # The Guard's host-can-answer capture (``guard/surface.py``,
+    # ``HOST_CAN_ANSWER_ENV``). ``serve_command`` writes it only as ``0`` so a
+    # ``--reload`` re-exec keeps a refusal; an inherited ``0`` (a test run from
+    # inside a served daemon's shell) would make every cell refuse share-again
+    # while looking like it tested the live-environment decision. The guard
+    # tests that need it set it themselves and pop it afterwards.
+    "LOCAL_OPERATOR_GUARD_HOST_CAN_ANSWER",
     # The remote-compute API override names the host that receives the
     # operator's Radient bearer. Inheriting a developer's staging value would
     # point the suite's remote-compute client at a real host; tests that cover
     # the override set their own loopback value.
     "LOP_REMOTE_COMPUTE_API_URL",
+    # The working-set probe's host allowlist (``network/workset_probe.py``)
+    # names REAL machines the probe may ssh into. A developer's value leaking
+    # in would widen the allowlist the host-policy tests assert on and could
+    # aim a probe at a real host; tests that cover the override set their own.
+    "LOCAL_OPERATOR_MOVE_PROBE_HOSTS",
+    # The working-set clone (``network/workset_transfer._run_clone``) keeps an
+    # inherited GIT_SSH_COMMAND instead of forcing ``ssh -o BatchMode=yes``. A
+    # developer's value (an agent-forwarding wrapper, a ProxyJump to a real
+    # bastion) would replace the batch-mode default under test and could reach a
+    # real machine; tests that cover the inherited case set their own.
+    "GIT_SSH_COMMAND",
     # The per-build runtime image root (``procname.runtime_root``) is resolved
     # against the PASSWD home, not ``$HOME``, so redirecting HOME above cannot
     # keep a plant out of the operator's real ``~/.local/share/lop/runtime``.
@@ -81,6 +105,16 @@ _AMBIENT_VARS = (
     # and how long it queues. Scrubbed; lease cells set their own.
     "LOCAL_OPERATOR_HEAVY_JOB_SLOTS",
     "LOCAL_OPERATOR_HEAVY_JOB_WAIT_S",
+    # The adopted-listener boot deadline (``cli.resolve_adopt_boot_deadline_seconds``):
+    # an operator's inherited small value would make a test's adopted serve
+    # exit early, changing what the serve cells assert. Scrubbed; deadline
+    # cells set their own.
+    "LOCAL_OPERATOR_SERVE_ADOPT_BOOT_DEADLINE_SECONDS",
+    # A suite launched from a leased command (a `pytest -n 8` through the bash
+    # tool) inherits the operator's slot marker; it names the REAL lease dir, so
+    # it can only fail verification here, but a cell asserting the queue must
+    # not depend on that. Scrubbed; the re-entrancy cells set their own.
+    "LOCAL_OPERATOR_HEAVY_LEASE",
     # The SIGINFO sensor's off-switch (``siginfo``): an inherited ``off`` would
     # disable the sensor in every cell, silently waiving what the sensor cells
     # assert. Scrubbed; the sensor-specific cells set it explicitly via
@@ -162,6 +196,12 @@ _AMBIENT_VARS = (
     # (``test_ask_queue_e2e.py``'s autouse pin, ``test_ask_gate_e2e.py``'s
     # kill-switch cell), which is where that reason is written down.
     "LOP_ASK_GATE",
+    # The warm-prefix project-sync check kill switch (``session/project_sync.py``,
+    # read from ``LOP_PROJECT_SYNC_CHECK``). Same ESCAPE-HATCH class as
+    # ``LOP_ASK_GATE`` beside it: the check is ON by default, so an inherited
+    # kill value from the developer's shell must not silently skip it in unit
+    # tests; kill-switch tests set it explicitly through ``monkeypatch``.
+    "LOP_PROJECT_SYNC_CHECK",
     # The quiet turn's kill switch (``tools/builtin.no_reply_enabled``, read
     # once at import from ``LOP_NO_REPLY``). Same ESCAPE-HATCH class as the two
     # above: silence is the shipped default, and an operator or a QA rig that
@@ -362,6 +402,7 @@ _AMBIENT_VARS = (
     # They turn strict --resume validation into adoption of a brand-new id.
     "LOP_RUNTIME_ADOPT_SESSION",
     "LOP_RUNTIME_DEFER_MATERIALISE",
+    "LOP_RUNTIME_GOAL_WAKE_DUE",
     # The wake supervisor's per-invocation ownership stamp (#3028,
     # ``wakes/owned_runtimes.OWNER_ENV``) and the flag that lets ``launch``
     # propagate it. serve() sets both in its own environment, so a suite run
@@ -376,6 +417,10 @@ _AMBIENT_VARS = (
     # a live supervisor it is harmless on its own (no test process shares that
     # pid), but it belongs to the same live-machine state as the token.
     "LOP_WAKE_SUPERVISOR_PID",
+    # "The supervisor started this runtime" (``owned_runtimes.SUPERVISOR_STARTED_ENV``):
+    # inherited from a supervisor-started shell, every session a test loads would
+    # pull its wakes forward (``harness.wake.take_supervisor_started``).
+    "LOP_WAKE_SUPERVISOR_STARTED",
     # The team-bridge connector's supervision gate
     # (``team_bridge/connector/__main__._is_supervised``). All three decide
     # whether THIS process may exit and leave a service manager to restart it,
@@ -467,6 +512,12 @@ _AMBIENT_VARS = (
     # expects), and the watchdog writes it to the environ it is given, so it is
     # scrubbed rather than ``_HARMLESS``.
     "LOP_SERVE_WATCHDOG_RESTARTS",
+    # FastAPI native OpenTelemetry auto-configuration opt-in
+    # (``server/app.py._default_fastapi_telemetry_kwargs``). An ESCAPE HATCH
+    # that waives the default telemetry-disable guard; an inherited truthy value
+    # would re-enable FastAPI's auto-configuration across tests, so scrub it and
+    # let opt-in cells set it explicitly via ``monkeypatch``.
+    "FASTAPI_OTEL_AUTO_CONFIGURE",
     "LOP_MOBILE_CHILD_CWD",
     "LOP_MOBILE_PASSWORD",
     # The calling cmux workspace/surface. A headless fork e2e test inherited
@@ -502,6 +553,13 @@ _AMBIENT_VARS = (
     "LOCAL_OPERATOR_SKILL_MAX_DEPTH",
     "OPENAI_API_KEY",
     "ANTHROPIC_API_KEY",
+    # SDK base-URL overrides read by ``model/configure.py`` for Anthropic and
+    # OpenAI (including login flavours such as ``anthropic-key`` /
+    # ``openai-api-key``). Inherited from a developer's shell or an active
+    # matched-evaluation proxy, they would redirect unit-test specs away from
+    # the registry defaults; tests covering the overrides set them explicitly.
+    "ANTHROPIC_BASE_URL",
+    "OPENAI_BASE_URL",
     # The provider registry's ONLY callable ``env_keys`` resolver prefers this
     # over the API key, so leaving it ambient can flip both the value a test
     # resolves and the credential KIND reported for it.
@@ -512,7 +570,47 @@ _AMBIENT_VARS = (
     "GOOGLE_API_KEY",
     "GOOGLE_AI_STUDIO_API_KEY",
     "GEMINI_API_KEY",
+    # Google Vertex AI: the GCP project/location name real cloud resources a
+    # developer's shell points at, the OAuth client pair is a credential, and
+    # the token-URI overrides are ESCAPE HATCHES that waive the pinned
+    # token-endpoint check the suite asserts.
+    "GOOGLE_CLOUD_PROJECT",
+    "VERTEX_PROJECT",
+    "GOOGLE_CLOUD_LOCATION",
+    "VERTEX_LOCATION",
+    "GOOGLE_VERTEX_OAUTH_CLIENT_ID",
+    "GOOGLE_VERTEX_OAUTH_CLIENT_SECRET",
+    "GOOGLE_VERTEX_TOKEN_URI",
+    "GOOGLE_VERTEX_OAUTH_TOKEN_URI",
+    "GOOGLE_VERTEX_ALLOW_CUSTOM_TOKEN_URI",
     "XAI_API_KEY",
+    # Amazon Bedrock (``providers/bedrock``). The bearer token is a live
+    # credential; ``LOP_BEDROCK_AUTH`` is an ESCAPE HATCH that forces the auth
+    # mode (bearer vs SigV4), so inheriting it would push every resolution cell
+    # down one branch while it looked like it tested the selection; and
+    # ``LOP_BEDROCK_ENDPOINT_URL`` names the host that receives signed requests,
+    # so a developer's staging/VPC value would aim the suite at a real endpoint.
+    "AWS_BEARER_TOKEN_BEDROCK",
+    "LOP_BEDROCK_AUTH",
+    "LOP_BEDROCK_ENDPOINT_URL",
+    # botocore's default credential chain, which the Bedrock SigV4 path
+    # resolves through. Production code does not read these by name (botocore
+    # does), so the walker cannot demand them — but a developer's exported AWS
+    # identity would otherwise sign a test's request with real keys or pick a
+    # real profile/region. Tests that cover the chain set their own values.
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AWS_PROFILE",
+    "AWS_DEFAULT_PROFILE",
+    "AWS_REGION",
+    "AWS_DEFAULT_REGION",
+    "AWS_CONFIG_FILE",
+    "AWS_SHARED_CREDENTIALS_FILE",
+    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+    "AWS_WEB_IDENTITY_TOKEN_FILE",
+    "AWS_ROLE_ARN",
     "KIMI_API_KEY",
     "MOONSHOT_API_KEY",
     "ALIBABA_CLOUD_API_KEY",
@@ -521,6 +619,10 @@ _AMBIENT_VARS = (
     "SERPAPI_API_KEY",
     "TAVILY_API_KEY",
     "FAL_API_KEY",
+    # FAL's own SDK env name, honoured by the FAL image rung after FAL_API_KEY:
+    # an inherited one would light the FAL rung in every cell that asserts
+    # which rungs exist.
+    "FAL_KEY",
     # The audio rungs' BYOK probes fall back to an exported key (the image
     # lane's FAL/OpenAI rule), so an inherited one would light the ElevenLabs
     # rung in every cell that asserts which rungs exist.
@@ -1368,14 +1470,21 @@ def restore_active_locale() -> Iterator[None]:
     The monkeypatch fixture below makes its undo precede this teardown, so
     refreshers read the real catalogue rather than a deleted fixture tree, and
     test-only callbacks/eligibility patches cannot participate in the reset.
-    """
-    from local_operator.i18n import text
 
-    text.set_active_locale("en")
+    Skips importing ``local_operator.i18n.text`` when it is not yet in
+    ``sys.modules``: an unimported module starts at ``"en"`` on first import,
+    and the ``finally`` branch still checks ``sys.modules`` in case the test
+    imported and mutated it.
+    """
+    text: Any = sys.modules.get("local_operator.i18n.text")
+    if text is not None:
+        text.set_active_locale("en")
     try:
         yield
     finally:
-        text.set_active_locale("en")
+        text = sys.modules.get("local_operator.i18n.text")
+        if text is not None:
+            text.set_active_locale("en")
 
 
 @pytest.fixture(autouse=True)
@@ -1428,8 +1537,16 @@ def isolate_environment(tmp_path_factory, monkeypatch):
     home = tmp_path_factory.mktemp("home")
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))  # Windows equivalent
+    # Check membership in ``os.environ`` before calling ``monkeypatch.delenv``:
+    # ``_AMBIENT_VARS`` lists ~161 keys, nearly all absent in a clean test
+    # worker, and ``MonkeyPatch.delenv(..., raising=False)`` is itself a no-op
+    # for absent keys. Filtering on ``name in environ`` keeps 100% identical
+    # isolation and teardown restore semantics while skipping ~160 redundant
+    # ``monkeypatch`` method dispatches per test.
+    environ = os.environ
     for name in _AMBIENT_VARS:
-        monkeypatch.delenv(name, raising=False)
+        if name in environ:
+            monkeypatch.delenv(name, raising=False)
     # ...and give every test a runtime root under its OWN scratch tree. The
     # scrub above removes an inherited value; this is the positive half, and it
     # must come after the loop. See the entry's comment in ``_AMBIENT_VARS``
@@ -1507,6 +1624,123 @@ def neutralise_runtime_path_prime(monkeypatch):
     monkeypatch.setattr(launch, "_prime_login_path", lambda: None)
 
 
+#: Set to ``True`` by :class:`_GuardedPopen` and the non-Popen child-spawn
+#: wrappers whenever the current test spawns any real child process (via
+#: ``subprocess.Popen``, ``os.fork``, ``os.forkpty`` / ``pty.fork``,
+#: ``os.posix_spawn`` / ``os.posix_spawnp``, ``os.spawnv*``, ``os.system``, or
+#: ``_posixsubprocess.fork_exec`` / ``multiprocessing``). Read by
+#: :func:`_test_may_have_broker` to avoid walking ``tmp_path`` twice on every
+#: pure-Python unit test that neither opts into ``allow_secret_broker`` nor
+#: spawns a child process that could start ``brokerd`` out of process.
+_SUBPROCESS_SPAWNED_IN_TEST = False
+
+#: Baseline snapshot of ``local_operator.macos_disclaim._SPAWN_COUNT`` taken at
+#: test start so disclaimed ``ctypes`` ``posix_spawn`` calls (which bypass
+#: ``subprocess.Popen`` once the spawn-chain probe is cached) also arm the
+#: per-test broker sweep without eagerly importing ``macos_disclaim``.
+_MACOS_DISCLAIM_SPAWN_BASELINE = 0
+
+
+def _macos_disclaim_spawn_count() -> int:
+    mod = sys.modules.get("local_operator.macos_disclaim")
+    if mod is None:
+        return 0
+    count = getattr(mod, "_SPAWN_COUNT", 0)
+    return count if isinstance(count, int) else 0
+
+
+def _wrap_child_spawn_hook(target: Any, attr: str) -> None:
+    """Wrap one OS/stdlib child-spawning callable once to arm the broker sweep."""
+    orig = getattr(target, attr, None)
+    if orig is None or getattr(orig, "_lop_spawn_tracked", False):
+        return
+
+    @functools.wraps(orig)
+    def _tracked_spawn(*args: Any, **kwargs: Any) -> Any:
+        global _SUBPROCESS_SPAWNED_IN_TEST
+        _SUBPROCESS_SPAWNED_IN_TEST = True
+        return orig(*args, **kwargs)
+
+    setattr(_tracked_spawn, "_lop_spawn_tracked", True)
+    setattr(target, attr, _tracked_spawn)
+
+
+def _install_non_popen_spawn_hooks() -> None:
+    """Track non-``Popen`` child-spawn paths once per worker process.
+
+    ``pty.fork`` delegates to ``os.forkpty`` / ``os.fork``; ``multiprocessing``
+    ``spawn`` and ``forkserver`` contexts delegate to
+    ``_posixsubprocess.fork_exec`` (and ``fork`` delegates to ``os.fork``).
+    Wrapping these once at conftest load time adds zero per-test fixture
+    overhead while ensuring no real child process can slip past
+    :func:`_test_may_have_broker`.
+    """
+    for name in (
+        "fork",
+        "forkpty",
+        "posix_spawn",
+        "posix_spawnp",
+        "spawnv",
+        "spawnve",
+        "system",
+    ):
+        _wrap_child_spawn_hook(os, name)
+    try:
+        import _posixsubprocess
+    except ImportError:  # pragma: no cover - Windows
+        return
+    _wrap_child_spawn_hook(_posixsubprocess, "fork_exec")
+
+
+_install_non_popen_spawn_hooks()
+
+
+# Defined ONCE at module scope (rather than inside ``refuse_real_notifier_spawn``
+# on every test — 60,000+ dynamic class + GenericAlias creations per full run).
+# The base is the REAL ``subprocess.Popen`` captured at import time before any
+# per-test monkeypatch runs.
+class _GuardedPopen(subprocess.Popen[bytes]):
+    """The notifier refusal, expressed as a Popen SUBCLASS — never a replacement.
+
+    WHY NOT A FUNCTION (round-3 regression). Whatever occupies
+    ``subprocess.Popen`` here IS Popen for every consumer in the process,
+    and consumers subscript it at runtime — the ``mcp`` package evaluates
+    ``subprocess.Popen[bytes]`` as its platform utility modules import,
+    and the repo's own annotations name ``Popen[...]`` widely. A plain
+    function answers the subscript — and ``isinstance()`` — with
+    ``TypeError: 'function' object is not subscriptable``: a measured 35
+    tests across the MCP auth and desktop catalog suites went red on the
+    broken head. Subclassing keeps ``Popen[str]``, ``isinstance`` and
+    ``issubclass`` working; the pin is
+    ``test_click_durability.py::test_the_spawn_guard_keeps_the_popen_class_contract``.
+    """
+
+    def __init__(self, args, *rest, **kwargs):
+        global _SUBPROCESS_SPAWNED_IN_TEST
+        argv = [args] if isinstance(args, (str, bytes)) else list(args)
+        name = os.path.basename(str(argv[0])) if argv else ""
+        if name == "notifier" or name.startswith("notifier-"):
+            child_env = kwargs.get("env")
+            seam = (child_env if child_env is not None else os.environ).get(
+                "LOCAL_OPERATOR_NOTIFIER_DRY_RUN"
+            )
+            if seam != "1":
+                raise RuntimeError(
+                    f"refusing to start {argv[0]!r} without "
+                    "LOCAL_OPERATOR_NOTIFIER_DRY_RUN=1: the dry-run seam is the "
+                    "only way a unit run reaches the notification helper (see "
+                    "tests/conftest.py::refuse_real_notifier_spawn)"
+                )
+        if name == "osascript" and any("display notification" in str(arg) for arg in argv):
+            raise RuntimeError(
+                "refusing to spawn a real 'osascript display notification' from a "
+                "test; stub the spawn instead (see "
+                "tests/conftest.py::refuse_real_notifier_spawn)"
+            )
+        _SUBPROCESS_SPAWNED_IN_TEST = True
+        super().__init__(args, *rest, **kwargs)
+
+
 @pytest.fixture(autouse=True)
 def refuse_real_notifier_spawn(monkeypatch):
     """Refuse to START a real notification helper from a unit test, except in dry-run.
@@ -1537,48 +1771,6 @@ def refuse_real_notifier_spawn(monkeypatch):
     test_a_unit_run_cannot_start_a_real_notifier_without_the_seam`` and, for
     the class contract, ``::test_the_spawn_guard_keeps_the_popen_class_contract``.
     """
-
-    # The base is the REAL ``Popen``: this class body evaluates before the
-    # ``setattr`` below, so the name still holds the unpatched class.
-    class _GuardedPopen(subprocess.Popen[bytes]):
-        """The refusal, expressed as a Popen SUBCLASS — never a replacement.
-
-        WHY NOT A FUNCTION (round-3 regression). Whatever occupies
-        ``subprocess.Popen`` here IS Popen for every consumer in the process,
-        and consumers subscript it at runtime — the ``mcp`` package evaluates
-        ``subprocess.Popen[bytes]`` as its platform utility modules import,
-        and the repo's own annotations name ``Popen[...]`` widely. A plain
-        function answers the subscript — and ``isinstance()`` — with
-        ``TypeError: 'function' object is not subscriptable``: a measured 35
-        tests across the MCP auth and desktop catalog suites went red on the
-        broken head. Subclassing keeps ``Popen[str]``, ``isinstance`` and
-        ``issubclass`` working; the pin is
-        ``test_click_durability.py::test_the_spawn_guard_keeps_the_popen_class_contract``.
-        """
-
-        def __init__(self, args, *rest, **kwargs):
-            argv = [args] if isinstance(args, (str, bytes)) else list(args)
-            name = os.path.basename(str(argv[0])) if argv else ""
-            if name == "notifier" or name.startswith("notifier-"):
-                child_env = kwargs.get("env")
-                seam = (child_env if child_env is not None else os.environ).get(
-                    "LOCAL_OPERATOR_NOTIFIER_DRY_RUN"
-                )
-                if seam != "1":
-                    raise RuntimeError(
-                        f"refusing to start {argv[0]!r} without "
-                        "LOCAL_OPERATOR_NOTIFIER_DRY_RUN=1: the dry-run seam is the "
-                        "only way a unit run reaches the notification helper (see "
-                        "tests/conftest.py::refuse_real_notifier_spawn)"
-                    )
-            if name == "osascript" and any("display notification" in str(arg) for arg in argv):
-                raise RuntimeError(
-                    "refusing to spawn a real 'osascript display notification' from a "
-                    "test; stub the spawn instead (see "
-                    "tests/conftest.py::refuse_real_notifier_spawn)"
-                )
-            super().__init__(args, *rest, **kwargs)
-
     monkeypatch.setattr(subprocess, "Popen", _GuardedPopen)
 
 
@@ -1611,10 +1803,14 @@ def refuse_real_secret_broker_spawn(request, monkeypatch):
         return
     from local_operator.secrets import client as secrets_client
 
+    # Match the explicit broker budget keywords: secret access forwards its
+    # shared deadline even when this guard selects the keyfile fallback. Accepting
+    # that budget must never start a daemon or change the fallback result; avoid
+    # **kwargs so future API drift still fails rather than silently going untested.
     monkeypatch.setattr(
         secrets_client,
         "ensure_broker",
-        lambda base=None, *, timeout=None: False,
+        lambda base=None, *, timeout=None, deadline=None: False,
     )
 
 
@@ -1655,14 +1851,21 @@ def reset_store_maintenance() -> Iterator[None]:
     after ``test_prepare_claims_before_a_concurrent_sweep_can_reap_the_dir``
     and passes alone. Same class of leaked global state as the root logger
     below, answered the same way rather than per-test.
-    """
-    from local_operator.session_factory import reset_store_maintenance_for_tests
 
-    reset_store_maintenance_for_tests()
+    Checks ``sys.modules`` rather than importing eagerly: if
+    ``session_factory`` has not been imported yet, its maintenance latch is in
+    its clean initial state, and ``finally`` still resets it if the test
+    imports it mid-run.
+    """
+    mod: Any = sys.modules.get("local_operator.session_factory")
+    if mod is not None:
+        mod.reset_store_maintenance_for_tests()
     try:
         yield
     finally:
-        reset_store_maintenance_for_tests()
+        mod = sys.modules.get("local_operator.session_factory")
+        if mod is not None:
+            mod.reset_store_maintenance_for_tests()
 
 
 @pytest.fixture(autouse=True)
@@ -1674,13 +1877,20 @@ def reset_desktop_launch_capture() -> Iterator[None]:
     friends reach it in-process through ``cli.main()``, so without this reset a
     later test's ``monkeypatch.setenv`` of the token would be answered from an
     earlier test's latched value (or its absence).
+
+    Checks ``sys.modules`` rather than importing eagerly: an unimported module
+    cannot hold a latched bearer, and ``finally`` resets it if imported during
+    the test.
     """
-
-    from local_operator.server import desktop
-
-    desktop._SPAWN_BEARER = None
-    yield
-    desktop._SPAWN_BEARER = None
+    desktop: Any = sys.modules.get("local_operator.server.desktop")
+    if desktop is not None:
+        desktop._SPAWN_BEARER = None
+    try:
+        yield
+    finally:
+        desktop = sys.modules.get("local_operator.server.desktop")
+        if desktop is not None:
+            desktop._SPAWN_BEARER = None
 
 
 @pytest.fixture(autouse=True)
@@ -1718,13 +1928,15 @@ def reset_page_cache_between_tests() -> Iterator[None]:
     not touch the product-side residual (a production fix changes the key and
     its cache semantics), which stays the page-cache owners' call.
     """
-    from local_operator.session.page_cache import reset_page_cache
-
-    reset_page_cache()
+    mod: Any = sys.modules.get("local_operator.session.page_cache")
+    if mod is not None:
+        mod.reset_page_cache()
     try:
         yield
     finally:
-        reset_page_cache()
+        mod = sys.modules.get("local_operator.session.page_cache")
+        if mod is not None:
+            mod.reset_page_cache()
 
 
 def _redaction_filter() -> logging.Filter | None:
@@ -1877,7 +2089,7 @@ def terminal_output(tmp_path) -> Iterator[Path]:
 
 
 @pytest.fixture(autouse=True)
-def fresh_served_selectors(monkeypatch: pytest.MonkeyPatch) -> None:
+def fresh_served_selectors(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """Start every test with no model selector recorded as served.
 
     ``failover._SERVED_SELECTORS`` is process-wide by design — a served id is
@@ -1888,10 +2100,20 @@ def fresh_served_selectors(monkeypatch: pytest.MonkeyPatch) -> None:
     Several suites drive ``stream_with_failover``, so the reset lives here
     rather than in one test module. Tests that need served evidence set it
     explicitly, which is also the honest way to state that precondition.
-    """
-    import local_operator.providers.failover as failover
 
-    monkeypatch.setattr(failover, "_SERVED_SELECTORS", set())
+    Checks ``sys.modules`` rather than importing eagerly: an unimported
+    ``failover`` module starts with an empty ``_SERVED_SELECTORS`` set, and
+    ``finally`` clears it if the test imported and populated it.
+    """
+    failover: Any = sys.modules.get("local_operator.providers.failover")
+    if failover is not None:
+        monkeypatch.setattr(failover, "_SERVED_SELECTORS", set())
+    try:
+        yield
+    finally:
+        failover = sys.modules.get("local_operator.providers.failover")
+        if failover is not None:
+            failover._SERVED_SELECTORS = set()
 
 
 #: Where `pytest_runtest_call` leaves the temp roots it saw while they existed.
@@ -1899,6 +2121,37 @@ def fresh_served_selectors(monkeypatch: pytest.MonkeyPatch) -> None:
 #: and the hook for why a path that can still be NAMED after its directory is
 #: gone is the whole trick.
 _SWEEP_ROOT_KEY: pytest.StashKey[tuple[Path, ...]] = pytest.StashKey()
+
+
+def _test_may_have_broker(item: pytest.Item) -> bool:
+    """True when ``item`` could plausibly have started a secret broker daemon.
+
+    Why gate the per-test sweep instead of walking ``tmp_path`` twice on every
+    single unit test:
+    ``refuse_real_secret_broker_spawn`` already stubs ``ensure_broker`` in
+    process on every test lacking ``@pytest.mark.allow_secret_broker``, so a
+    test can only start a real ``brokerd`` daemon if (a) it opted in via
+    ``@pytest.mark.allow_secret_broker``, or (b) it spawned a child process via
+    ``subprocess.Popen``, ``macos_disclaim.spawn_disclaimed``, ``pty.fork`` /
+    ``os.fork`` / ``os.forkpty``, ``os.posix_spawn*``, ``os.spawnv*``,
+    ``os.system``, or ``multiprocessing`` / ``_posixsubprocess.fork_exec``, or
+    (c) call-phase hooks already stashed ``_SWEEP_ROOT_KEY``. Skipping the
+    recursive ``tmp_path.rglob("*")`` + socket probes when none of those
+    occurred avoids ~120k redundant directory walks per full CI run while
+    preserving 100% reaping for every broker-capable test (plus the session-end
+    net in :func:`pytest_sessionfinish` remains as belt and braces).
+    """
+    if _SUBPROCESS_SPAWNED_IN_TEST:
+        return True
+    if _macos_disclaim_spawn_count() != _MACOS_DISCLAIM_SPAWN_BASELINE:
+        return True
+    get_marker = getattr(item, "get_closest_marker", None)
+    if callable(get_marker) and get_marker("allow_secret_broker") is not None:
+        return True
+    stash = getattr(item, "stash", None)
+    if stash is not None and stash.get(_SWEEP_ROOT_KEY, None) is not None:
+        return True
+    return False
 
 
 @pytest.hookimpl(wrapper=True)
@@ -1941,7 +2194,7 @@ def pytest_runtest_call(item: pytest.Item) -> Iterator[None]:
             )
             _BROKER_FREE.discover(roots)
             _BROKER_FREE.audit()
-        else:
+        elif _test_may_have_broker(item):
             roots = _temp_roots(item)
             item.stash[_SWEEP_ROOT_KEY] = roots
             _record_for_session_sweep(roots)
@@ -2379,17 +2632,23 @@ def stop_secret_brokers_started_by_this_test(request, isolate_environment) -> It
     phase (`pytest_runtest_call` below), because pytest reclaims `tmp_path`
     before this fixture is finalised — see `_temp_roots` for the measurement.
     """
-    yield
-
-    if _BROKER_FREE is not None:
-        _BROKER_FREE.discover((isolate_environment,))
-        _BROKER_FREE.audit()
-        return
-    candidates = _secret_config_dirs(request, isolate_environment)
-    if not candidates:
-        return
-
-    _stop_brokers_in(candidates)
+    global _SUBPROCESS_SPAWNED_IN_TEST, _MACOS_DISCLAIM_SPAWN_BASELINE
+    _SUBPROCESS_SPAWNED_IN_TEST = False
+    _MACOS_DISCLAIM_SPAWN_BASELINE = _macos_disclaim_spawn_count()
+    try:
+        yield
+    finally:
+        try:
+            if _BROKER_FREE is not None:
+                _BROKER_FREE.discover((isolate_environment,))
+                _BROKER_FREE.audit()
+            elif _test_may_have_broker(request.node):
+                candidates = _secret_config_dirs(request, isolate_environment)
+                if candidates:
+                    _stop_brokers_in(candidates)
+        finally:
+            _SUBPROCESS_SPAWNED_IN_TEST = False
+            _MACOS_DISCLAIM_SPAWN_BASELINE = _macos_disclaim_spawn_count()
 
 
 def _stop_brokers_in(candidates: list[Path]) -> set[Path]:
@@ -2612,11 +2871,20 @@ def _isolated_operator_caps() -> Iterator[None]:
     never received: that reads as a flake in whichever test happened to run
     next, not in the one that leaked. One entry per spawned runtime is the
     production shape, so nothing legitimate depends on surviving a test.
+
+    Checks ``sys.modules`` rather than importing eagerly: an unimported
+    ``harness.approval`` module starts with an empty table, and ``finally``
+    resets it if the test imported and populated it.
     """
-    _mint, _remember, reset = _capability_api()
-    reset()
-    yield
-    reset()
+    approval: Any = sys.modules.get("local_operator.harness.approval")
+    if approval is not None:
+        approval.reset_operator_caps_for_tests()
+    try:
+        yield
+    finally:
+        approval = sys.modules.get("local_operator.harness.approval")
+        if approval is not None:
+            approval.reset_operator_caps_for_tests()
 
 
 @pytest.fixture

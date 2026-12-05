@@ -164,34 +164,33 @@ async def test_the_timeout_field_is_in_the_advertised_schema():
 async def test_the_description_tells_the_model_which_mode_it_is_in(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The tool description is the ONE surface that survives compaction.
-
-    ``system.md`` is rewritten away by a long session's compaction, so a model
-    that has been compacted reads only this text — which means the queued mode's
-    three facts (the call is not the answer, a receipt is not consent, and the
-    turn must not be spent waiting) have to live here, not only in the prompt.
-    The two arms are asserted in BOTH directions because they make OPPOSITE
-    claims about the same call: the inline arm tells the model it is parked on a
-    human, and a session reading both would learn neither.
+    """Both the system prompt and the actual provider schema tell the model what
+    to do after `ask`, so a stale schema can contradict a corrected prompt.
+    Serialize the real tool in both modes rather than testing a placeholder.
     """
     from local_operator.asks import policy
+    from local_operator.providers.clients import _tools_to_openai_responses
 
     monkeypatch.setattr(policy, "NONBLOCKING_ASK", False)
-    inline = _tools(_context())["ask"].description
+    inline = _tools_to_openai_responses([_tools(_context())["ask"]])[0]["description"]
     assert "answers the questions back to back rather than once per turn" in inline
     assert "RECEIPT" not in inline
+    assert "without repeating the ask" not in inline
 
     monkeypatch.setattr(policy, "NONBLOCKING_ASK", True)
-    queued = _tools(_context())["ask"].description
+    queued = _tools_to_openai_responses([_tools(_context())["ask"]])[0]["description"]
+    assert "end the turn saying what is queued" not in queued
+    assert "end the turn without repeating the ask" in queued
     assert "RECEIPT IS NOT CONSENT" in queued
     # The answer's arrival is stated as its OWN turn: that is what makes "do not
     # wait" actionable rather than a mood.
     assert "ANSWER ARRIVES LATER" in queued
-    # The calibration table (design §3), which the model needs to choose a
-    # deadline at all: the default alone is a number it cannot reason about.
-    assert "1 h (3600) is routine" in queued
+    # The urgent calibration (design §3) is said only here; the default, floor
+    # and cap are the ``timeout`` field's own description, and the 24 h use is
+    # system.md's queued paragraph (wave 2 dropped the restatement).
     assert "5-10 minutes" in queued
-    assert "24 h" in queued
+    timeout_field = builtin.AskParams.model_json_schema()["properties"]["timeout"]
+    assert "Default 3600 (1 h); min 120 (2 min); max 86400" in str(timeout_field)
     # The caps, whose refusals are what the model will actually read when it
     # crosses them.
     assert "8 asks can be open at once" in queued

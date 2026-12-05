@@ -42,13 +42,37 @@ import logging
 import os
 import secrets
 import tempfile
+import threading
 import time
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Iterable, Mapping, Sequence
 
 from local_operator.asks.surfaces import weakest_surface
 
+if TYPE_CHECKING:
+    from local_operator.stat_cache import StatDirCache
+
 logger = logging.getLogger(__name__)
+
+# Lazily constructed so importing ``asks.store`` keeps its exact module-scope
+# import closure pinned by ``tests/unit/test_import_graph.py``.
+_DIR_CACHE: "StatDirCache[dict[str, Any]] | None" = None
+_DIR_CACHE_LOCK = threading.Lock()
+
+
+def _dir_cache() -> "StatDirCache[dict[str, Any]]":
+    global _DIR_CACHE
+    cache = _DIR_CACHE
+    if cache is None:
+        with _DIR_CACHE_LOCK:
+            cache = _DIR_CACHE
+            if cache is None:
+                from local_operator.stat_cache import StatDirCache
+
+                cache = StatDirCache(maxsize=1024)
+                _DIR_CACHE = cache
+    return cache
+
 
 #: The event log inside ``sessions/<id>/``.
 ASKS_LOG_NAME = "asks.jsonl"
@@ -202,6 +226,14 @@ TIMEOUT_ROW_PREFIX = "ask-timeout-"
 #: so the note can never be mistaken for a response row belonging to the relay
 #: id (the relay's model was told nothing; the note is about the ORIGIN).
 RELAY_ROW_PREFIX = "ask-relay-"
+#: The DISPLAY-ONLY row the asker's own retraction writes
+#: (``ask_withdraw``, reason ``moot``). No reconcile owns it and
+#: :func:`expected_row_ids` never names it: a withdrawal delivers nothing to the
+#: model, so it owes no row. Its own prefix, not ``ask-response-``, because the
+#: response prefix is the delivery marker every reader treats as "an answer
+#: arrived" — a withdrawn ask that carried one would be read as answered by the
+#: dedupe in ``AskQueue`` alone.
+WITHDRAWN_ROW_PREFIX = "ask-withdrawn-"
 
 #: How long past its deadline an ask can still be answered and ATTRIBUTED, and
 #: how long a timeout notice or response is still worth injecting. Defined HERE
@@ -379,18 +411,99 @@ def read_events(session_directory: Path | str, *, strict: bool = False) -> list[
             raise
         logger.warning("ask log unreadable at %s", path, exc_info=True)
         return []
+    # ONE STRICT STAMP PARSER (mesh-origin-stamp review R3-1): this log carries
+    # ``by.mesh_origin`` stamps the fold publishes, so its rows go through the
+    # same parser the import downgrade uses; a stamp on a line that parser
+    # rejects reads ``verified: false``. Ordinary rows stay tolerant (a torn line
+    # is skipped, never fatal: this file is read every minute beside a live
+    # writer).
+    from local_operator.network.origin import read_jsonl_rows
+
     events: list[dict[str, Any]] = []
-    for row in raw.splitlines():
-        if not row.strip():
-            continue
-        try:
-            payload = json.loads(row.decode("utf-8", "replace"))
-        except ValueError:
-            # A torn line (killed mid-write) is skipped, never fatal: this file
-            # is read every minute beside a live writer.
-            continue
+    for payload in read_jsonl_rows(raw):
         if isinstance(payload, dict) and payload.get("ask_id"):
             events.append(payload)
+    return events
+
+
+_ASK_CREATION_KINDS = frozenset({EVENT_QUEUED, EVENT_RELAYED})
+_ASK_FOLLOWUP_KINDS = frozenset(
+    {
+        EVENT_ANSWERED,
+        EVENT_DECLINED,
+        EVENT_DISMISSED,
+        EVENT_REVISED,
+        EVENT_WITHDRAWN,
+        EVENT_RELAY_SURFACED,
+        EVENT_CONTEXT,
+        EVENT_CONSENT_USED,
+    }
+)
+
+
+def read_complete_events(session_directory: Path | str) -> list[dict[str, Any]] | None:
+    """Evidence for clearing a live queued claim, not the tolerant inbox view.
+
+    Validate and consume the same bytes from one open of the append-only file.
+    Writers append a whole LF-terminated row in one write; a complete prefix is
+    a point-in-time view, not a promise that another append cannot follow it.
+    Never skip a bad row here: older settled rows can otherwise conceal the
+    one outstanding ask. Missing/empty is unknown, not a settled queue.
+    """
+    from local_operator.network.origin import StampLineRejected, parse_stamp_line
+
+    try:
+        raw = asks_log_path(session_directory).read_bytes()
+    except FileNotFoundError:
+        return None
+    if not raw.endswith(b"\n"):
+        return None
+
+    events: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    lines = raw.split(b"\n")
+    lines.pop()  # The required final LF leaves exactly one empty fragment.
+    for line in lines:
+        try:
+            event = parse_stamp_line(line)
+        except StampLineRejected:
+            return None
+        if not isinstance(event, dict):
+            return None
+        version, at, kind, ask_id = (event.get(key) for key in ("v", "at", "kind", "ask_id"))
+        if (
+            type(version) is not int
+            or version != EVENT_SCHEMA
+            or type(at) is not int
+            or at <= 0
+            or not isinstance(ask_id, str)
+            or not ask_id
+            or not isinstance(kind, str)
+        ):
+            return None
+        if kind in _ASK_CREATION_KINDS:
+            if ask_id in seen:
+                return None
+            if kind == EVENT_QUEUED:
+                # Both queued writers add a positive timeout to the row's
+                # creation time (`at`). An impossible deadline is not evidence
+                # of expiry, even if the tolerant fold would mark it expired.
+                deadline = event.get("expires_at")
+                if type(deadline) is not int or deadline <= at:
+                    return None
+            else:
+                origin = event.get("relay")
+                if not isinstance(origin, dict) or not all(
+                    isinstance(origin.get(key), str) and origin[key]
+                    for key in ("session_id", "ask_id")
+                ):
+                    return None
+            seen.add(ask_id)
+        elif kind not in _ASK_FOLLOWUP_KINDS or ask_id not in seen:
+            return None
+        elif kind in {EVENT_ANSWERED, EVENT_REVISED} and not isinstance(event.get("answers"), dict):
+            return None
+        events.append(event)
     return events
 
 
@@ -416,6 +529,18 @@ def relay_row_id(ask_id: str) -> str:
     a crash could lose.
     """
     return f"{RELAY_ROW_PREFIX}{ask_id}"
+
+
+def withdrawn_row_id(ask_id: str) -> str:
+    """The visible row for an ask the AGENT withdrew, or ``""`` for no ask id.
+
+    The same structural marker the other ask rows use, for the same reason: a
+    replay of the journal — or a second ``ask_withdraw`` reaching the writer —
+    is a constant-time ``transcript.has_entry`` check rather than a duplicate
+    line. Unlike those, nothing reconciles this row: the withdrawal is a fact
+    the operator reads and the model never sees (``ASK_WITHDRAWN_MESSAGE_TYPE``).
+    """
+    return f"{WITHDRAWN_ROW_PREFIX}{ask_id}" if ask_id else ""
 
 
 #: The separator in a MIRROR request id (design §4, "legacy mirror"): the
@@ -937,6 +1062,27 @@ def fold(
                     if len(proofs) != 1 or "" in proofs:
                         merged.pop("proof", None)
                     record["answered_by"] = merged
+                    # THE MESH ORIGIN FOLDS THE SAME WAY (mesh-origin-stamp §2
+                    # rule 4, M-8): ``verified`` survives only if EVERY revision
+                    # carries a verified stamp from the same device and runtime; a
+                    # revision with no stamp at all counts as unverified.
+                    first_origin = by.get("mesh_origin")
+                    if isinstance(first_origin, Mapping):
+                        from local_operator.network.origin import fold_answer_origin
+
+                        revision_origins = [
+                            (
+                                event.get("by", {}).get("mesh_origin")
+                                if isinstance(event.get("by"), Mapping)
+                                else None
+                            )
+                            for event in events
+                            if event.get("kind") == EVENT_REVISED
+                            and str(event.get("ask_id")) == ask_id
+                        ]
+                        record["answered_by"]["mesh_origin"] = fold_answer_origin(
+                            first_origin, revision_origins
+                        )
         records.append(record)
     return records
 
@@ -1306,14 +1452,7 @@ def entry_is_stale(entry: Mapping[str, Any], now: int, *, session_exists: bool) 
     return True
 
 
-def read_entry(config_dir: Path | str, session_id: str) -> dict[str, Any] | None:
-    """One session's entry, or ``None`` when absent or unreadable.
-
-    Unreadable is treated exactly like absent — the log is the truth and the
-    next reconcile rewrites the file — for the reason ``wakes/store.py`` gives:
-    a scan over every session must not die on one bad entry.
-    """
-    path = entry_path(config_dir, session_id)
+def _parse_entry_file(path: Path) -> dict[str, Any] | None:
     try:
         with path.open("r", encoding="utf-8") as handle:
             data = json.load(handle)
@@ -1328,39 +1467,69 @@ def read_entry(config_dir: Path | str, session_id: str) -> dict[str, Any] | None
     return data
 
 
-def read_index(config_dir: Path | str, *, now: int | None = None) -> dict[str, dict[str, Any]]:
+def read_entry(config_dir: Path | str, session_id: str) -> dict[str, Any] | None:
+    """One session's entry, or ``None`` when absent or unreadable.
+
+    Unreadable is treated exactly like absent — the log is the truth and the
+    next reconcile rewrites the file — for the reason ``wakes/store.py`` gives:
+    a scan over every session must not die on one bad entry.
+    """
+    return _dir_cache().get_entry(entry_path(config_dir, session_id), _parse_entry_file)
+
+
+def read_index(
+    config_dir: Path | str, *, now: int | None = None, include_orphans: bool = False
+) -> dict[str, dict[str, Any]]:
     """Every readable entry keyed by session id, with the TTL sweep applied.
 
     A missing directory is an empty index — the ordinary state of a machine
-    that has no queued asks. The sweep (see :func:`entry_is_stale`) unlinks an
-    orphaned entry best-effort; a failure to unlink is not reported, because
+    that has no queued asks. The sweep (see :func:`entry_is_stale`) unlinks a
+    stale entry best-effort; a failure to unlink is not reported, because
     the next read sweeps again and the file is derived in any case.
+
+    AN ENTRY WHOSE SESSION DIRECTORY IS MISSING IS SKIPPED, NOT UNLINKED
+    (orphan-ask review round 1, Q-U1). Unlinking it here made a deleted
+    conversation's ask vanish from the Notifications list on the first read,
+    and its detail answer 404, so the row could never carry its "conversation
+    deleted" label; and "no directory" is not "deleted" (a hand-off or a move
+    to another device also leaves none). Removing it is now the job of the
+    bounded orphan sweep (``asks/orphans.sweep``), which acts only on a
+    PROVABLY gone session. ``include_orphans`` returns such entries (still
+    subject to the age rule) for the one reader that labels them: the
+    Notifications inbox (``notifications.items.open_asks``).
     """
     root = Path(config_dir)
     directory = asks_dir(root)
     stamp = now if now is not None else now_ms()
+    cache = _dir_cache()
     try:
-        names = sorted(os.listdir(directory))
-    except FileNotFoundError:
-        return {}
+        scanned = cache.scan_entries(
+            directory,
+            _parse_entry_file,
+            suffix=".json",
+            skip_dotfiles=True,
+            raise_on_error=True,
+        )
     except OSError:
         logger.warning("ask index: cannot list %s", directory, exc_info=True)
         return {}
     index: dict[str, dict[str, Any]] = {}
-    for name in names:
-        if not name.endswith(".json") or name.startswith("."):
-            continue  # staged temp files and stray dotfiles are never entries
+    for name, entry in scanned:
         session_id = name[: -len(".json")]
-        entry = read_entry(root, session_id)
-        if entry is None:
-            continue
         exists = session_dir(root, session_id).is_dir()
+        if not exists:
+            if include_orphans and not entry_is_stale(entry, stamp, session_exists=True):
+                entry["session_id"] = session_id
+                index[session_id] = entry
+            continue
         if entry_is_stale(entry, stamp, session_exists=exists):
             logger.debug("ask index: sweeping stale entry %s", name)
+            stale_path = directory / name
             try:
-                (directory / name).unlink()
+                stale_path.unlink()
             except OSError:
                 pass
+            cache.invalidate(stale_path)
             continue
         # The filename is the lookup key; a body whose ``session_id`` disagrees
         # is a copied or hand-edited file, and the filename wins because that is
@@ -1375,6 +1544,7 @@ def index_asks(
     *,
     now: int | None = None,
     lapsed_visible_ms: int = DEFAULT_LAPSED_VISIBLE_MS,
+    include_orphans: bool = False,
 ) -> list[dict[str, Any]]:
     """Every ask worth showing across sessions, newest-first within each status.
 
@@ -1395,6 +1565,8 @@ def index_asks(
     stdlib-only. Applied here at READ time rather than by the index writer, so
     a changed setting moves every reader at once — a stopped session never
     writes again, and a writer-side filter could not bring its rows back.
+
+    ``include_orphans``: see :func:`read_index`.
     """
     stamp = now if now is not None else now_ms()
     #: NO CROSS-SESSION CAP, deliberately (review round 1, NIT 9). The population
@@ -1406,7 +1578,8 @@ def index_asks(
     #: into a push, add the cap here (newest first, open-first) rather than in
     #: each caller.
     rows: list[dict[str, Any]] = []
-    for session_id, entry in (read_index(config_dir, now=stamp) or {}).items():
+    index = read_index(config_dir, now=stamp, include_orphans=include_orphans) or {}
+    for session_id, entry in index.items():
         rows.extend(_shown_rows(session_id, entry, stamp, lapsed_visible_ms))
     rows.sort(key=lambda row: (row.get("status") != STATUS_OPEN, -int(row.get("created_at") or 0)))
     return rows
@@ -1550,10 +1723,14 @@ def remove_entry(config_dir: Path | str, session_id: str) -> bool:
     try:
         path.unlink()
     except FileNotFoundError:
+        if _DIR_CACHE is not None:
+            _DIR_CACHE.invalidate(path)
         return False
     except OSError:
         logger.debug("ask index: could not remove %s", path, exc_info=True)
         return False
+    if _DIR_CACHE is not None:
+        _DIR_CACHE.invalidate(path)
     return True
 
 
@@ -1600,6 +1777,7 @@ __all__ = [
     "open_asks",
     "outstanding_asks",
     "pending_row",
+    "read_complete_events",
     "read_entry",
     "read_events",
     "read_index",
@@ -1608,5 +1786,6 @@ __all__ = [
     "response_row_id",
     "session_dir",
     "timeout_row_id",
+    "withdrawn_row_id",
     "write_entry",
 ]

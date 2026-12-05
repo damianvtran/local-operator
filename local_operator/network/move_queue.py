@@ -249,9 +249,11 @@ def enqueue(
     request_id: str,
     requested_by: str,
     engage_on_arrival: bool = False,
+    no_engage_on_arrival: bool = False,
     drop_session_roles: bool = False,
     session_roles: int = 0,
     session_roles_notice: str = "",
+    working_set: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Create (or return the existing) queue record for ``session_id``.
 
@@ -275,6 +277,7 @@ def enqueue(
             "requested_by": requested_by,
             "mode": "move",
             "engage_on_arrival": bool(engage_on_arrival),
+            "no_engage_on_arrival": bool(no_engage_on_arrival),
             # THE ROLE-GATE'S OPT-OUT RIDES THE INTENT (agent review round 1, M3):
             # the resume prepare runs on the SOURCE, long after this frame is
             # gone, and without the stored flag the gate would refuse the move it
@@ -286,6 +289,11 @@ def enqueue(
             # the record, not be recomputed where the definitions do not exist.
             "session_roles": int(session_roles),
             "session_roles_notice": str(session_roles_notice),
+            # THE USER'S WORKING-SET CONSENT RIDES THE INTENT for the same reason as
+            # ``drop_session_roles``: the resume prepare re-runs the owner's gate on
+            # the then-current tree, and without the stored digest it would refuse the
+            # very move the user confirmed (docs/design/move-working-set.md §4).
+            "working_set": dict(working_set) if isinstance(working_set, dict) else None,
             "phase": QUEUE_PHASE_QUEUED,
             "phases": [{"phase": QUEUE_PHASE_QUEUED, "at": time.time()}],
             "detail": "",
@@ -783,6 +791,13 @@ def _drive_copy(server: "RelayServer", session_id: str) -> str:
     record = read_record(root, session_id)
     if record is None or is_terminal(record):
         return str((record or {}).get("phase") or "")
+    # ONE TOKEN PER COPY ATTEMPT (review round 4, R4-1). The decision about a move
+    # is computed per attempt, from the state at that attempt: a refusal recorded
+    # for an earlier try answers nothing about this one, and a fresh queued request
+    # that reused a stale sentence would report a failure nobody computed for it.
+    # Both watches below are scoped to this token, and the invite carries it so the
+    # destination's refusal comes back addressed to THIS attempt.
+    attempt = mobility.progress_for(server).begin_attempt(session_id)  # noqa: SLF001
     to_device = str(record.get("to_device") or "")
     if not to_device:
         transition(
@@ -820,7 +835,7 @@ def _drive_copy(server: "RelayServer", session_id: str) -> str:
         entry = None
     if entry and str(entry.get("phase") or "") == "handing-off":
         # A handoff that is past the rollback point: watch it to the tombstone.
-        return _watch_for_commit(server, session_id)
+        return _watch_for_commit(server, session_id, attempt=attempt)
     if entry:
         # A ``prepared`` entry that reconcile left alone is written by THIS
         # relay's live instance: a handoff this queue did not start is under
@@ -867,18 +882,12 @@ def _drive_copy(server: "RelayServer", session_id: str) -> str:
             writer="relay",
         )
         return QUEUE_PHASE_FAILED
-    # THE TEAM/AGENT BRIEF GOES FIRST, as on the immediate move
-    # (``mobility._push_move_definitions``): the queued path sent the invite with no
-    # definitions reconcile at all, so a session attached to a team the destination
-    # had never been sent restored unattached there (2026-11-13: the lopdev brief was
-    # missing from the moved session's prompt). Non-fatal by the same contract; the
-    # destination's promote names a team it still cannot resolve (``carry.team``).
-    try:
-        mobility._push_move_definitions(  # noqa: SLF001
-            server, session_id, target_device, target_name or target_device
-        )
-    except Exception:  # noqa: BLE001 — a brief that could not be refreshed never blocks
-        logger.warning("move queue: definitions push before %s failed", session_id, exc_info=True)
+    # NOTHING IS APPLIED ON THE DESTINATION BEFORE THIS INVITE (review round 4,
+    # R4-2), exactly as on the immediate path: the queued invite is not authority to
+    # install anything there, and the mechanism that installs (``apply_bundle`` on
+    # the receiver) is what must not run pre-invite, whatever rows a caller passes
+    # it today. Independent reconciliation owns those writes and arrival checks the
+    # destination's recorded ceiling.
     try:
         accepted = mobility.LinkTransport(server, link, session_id).ask(
             {
@@ -889,6 +898,7 @@ def _drive_copy(server: "RelayServer", session_id: str) -> str:
                 "wait_s": 0.0,
                 "mode": "move",
                 "engage_on_arrival": bool(record.get("engage_on_arrival") or False),
+                "no_engage_on_arrival": bool(record.get("no_engage_on_arrival") or False),
                 "to_device": target_device,
                 # THE COMMIT'S OWN CREDENTIALS: the record's request id (its
                 # transfer key) plus the resume flag, so the source's queue
@@ -897,9 +907,19 @@ def _drive_copy(server: "RelayServer", session_id: str) -> str:
                 # deliberately False — the queueing is DONE; this is the move.
                 "request_id": str(record.get("request_id") or ""),
                 "resume_queued": True,
+                # THE ATTEMPT THIS COMMIT BELONGS TO (R4-1), echoed on any refusal
+                # it produces so the watch below ends only on this attempt's answer.
+                "attempt": attempt,
                 # Stored when the move was queued; the prepare this invite starts
                 # is on the SOURCE, which cannot see the original request.
                 "drop_session_roles": bool(record.get("drop_session_roles") or False),
+                # Stored for the same reason: the destination folds it into the
+                # resume prepare, where the owner's working-set gate reads it.
+                "working_set": (
+                    record.get("working_set")
+                    if isinstance(record.get("working_set"), dict)
+                    else None
+                ),
             }
         )
     except Exception as refusal:  # noqa: BLE001 — a Moved carries the sentence
@@ -925,15 +945,18 @@ def _drive_copy(server: "RelayServer", session_id: str) -> str:
         )
         return QUEUE_PHASE_FAILED
     logger.info("move queue: invited %s to pull %s", target_device, session_id)
-    return _watch_for_commit(server, session_id)
+    return _watch_for_commit(server, session_id, attempt=attempt)
 
 
-def _watch_for_commit(server: "RelayServer", session_id: str) -> str:
+def _watch_for_commit(server: "RelayServer", session_id: str, *, attempt: int) -> str:
     """Wait for the commit (tombstone) or a reported refusal; fold on timeout.
 
     Refusals are scoped to the device this move was invited to
     (``from_device``), the ``_source_refused`` contract: a member that did not
-    receive this move cannot end its wait.
+    receive this move cannot end its wait. They are ALSO scoped to ``attempt``
+    (review round 4, R4-1): only the sentence this attempt's own invite produced
+    can fold the record, so a request that re-runs after a reconciliation sync
+    decides from its own state rather than from a remembered failure.
     """
     from local_operator.network import mobility
 
@@ -949,7 +972,7 @@ def _watch_for_commit(server: "RelayServer", session_id: str) -> str:
             transition(root, session_id, QUEUE_PHASE_RESUMED, writer="relay")
             logger.info("move queue: %s committed and resumed at its destination", session_id)
             return QUEUE_PHASE_RESUMED
-        refusal = progress.refusal(session_id, from_device=invited)
+        refusal = progress.refusal(session_id, from_device=invited, attempt=attempt)
         if refusal is not None:
             code, message = refusal
             transition(

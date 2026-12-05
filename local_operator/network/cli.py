@@ -41,7 +41,6 @@ THE TWO REFUSALS THAT ARE FEATURES, NOT FRUSTRATIONS:
 from __future__ import annotations
 
 import argparse
-import asyncio  # stdlib, so add_parser's import graph stays stdlib-only.
 import json
 import logging
 import os
@@ -51,12 +50,21 @@ import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 
 from local_operator.i18n.cli_help import help_text
 from local_operator.i18n.keys import cli_group_help as _gg
+from local_operator.i18n.keys import cli_network_send as _network_send
+from local_operator.i18n.keys import cli_network_sessions as _network_sessions
 from local_operator.i18n.keys import wire_github as _github_strings
 from local_operator.i18n.text import tr as _github_tr
+
+# Stdlib-only by contract (its docstring), so the CLI's import cost is unchanged.
+from local_operator.network.types import REMOTE_COLD_BOOT_BUDGET_S
+
+if TYPE_CHECKING:
+    from local_operator.mobile.types import SessionRecord
+    from local_operator.session.attached import _RuntimeLocator
 
 _github_text = _github_tr("wire.github")
 
@@ -339,7 +347,13 @@ def add_parser(
     # the default `drive` role cannot move, delete or borrow a login, and the only
     # other way to widen it is a re-pair that burns the device id.
     for verb, words in (
-        ("grant", "Allow a peer more on this device (move, delete, broker_credential, ...)"),
+        # ``workset_import`` is named here because ``move`` does not imply it: without
+        # it a move onto this device carries the conversation and leaves the files.
+        (
+            "grant",
+            "Allow a peer more on this device (move, workset_import, delete, "
+            "broker_credential, ...)",
+        ),
         ("revoke", "Take capabilities back from a peer on this device"),
     ):
         caps = member_actions.add_parser(verb, help=words)
@@ -548,6 +562,9 @@ def add_parser(
         "--all-peers", action="store_true", help="list every peer's sessions, merged"
     )
     net_sessions.add_argument("--create", action="store_true", help="create a session on --peer")
+    # Internal metadata input used by the sessions tool. Unlike audit attribution,
+    # it is read only for create and never inherited by any newly launched runtime.
+    net_sessions.add_argument("--source-session", default="", help=argparse.SUPPRESS)
     # IDEMPOTENCY FOR A RETRY (``network/create_keys.py``). Every create carries a
     # key the relay mints; this flag lets a retry of a create whose reply was LOST
     # send the key it was told, so the owner answers with the session it already
@@ -566,8 +583,39 @@ def add_parser(
     net_sessions.add_argument(
         "--origin", choices=("user", "agent"), default="", help=argparse.SUPPRESS
     )
+    # THE LISTING'S PAGING (operator report 2026-11-25: a node with 417 session
+    # dirs listed 223 and the rest were unreachable). Asked of an owner that
+    # advertises ``remote-catalog-page-v1``; the answer carries ``next_cursor``
+    # and ``total`` on each peer's block. ``--cursor`` is one device's position,
+    # so it needs ``--peer``.
+    net_sessions.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        metavar="N",
+        help="listing: at most N rows per peer (1-100), paged with --cursor",
+    )
+    net_sessions.add_argument(
+        "--cursor",
+        default=None,
+        metavar="TOKEN",
+        help="listing with --peer: the next page, the token the previous page's footer names",
+    )
     net_sessions.add_argument("--engage", metavar="SESSION", default="", help="warm that session")
     net_sessions.add_argument("--stop", metavar="SESSION", default="", help="stop that session")
+    # THE IDLE-ONLY STOP IS ITS OWN FLAG, never a mode of ``--stop``: ``--stop`` is
+    # the owner's full ladder (it may signal), and this one is the owner's atomic
+    # idle latch and nothing else. It is what the ``sessions`` tool drives for a
+    # session on a peer (``_cmd_stop_if_idle``).
+    net_sessions.add_argument(
+        "--stop-if-idle",
+        metavar="SESSION",
+        default="",
+        help=(
+            "end that session only if it is idle on its device; refused when it is "
+            "busy, and never sends a signal (needs --peer; the peer must support it)"
+        ),
+    )
     # THE THREE LIFECYCLE ACTS RUN ON THE OWNER (design §8). They are flags on this
     # verb rather than a new subcommand because they are the same question as
     # `--stop` ("do a thing to a conversation that lives elsewhere") and they take
@@ -697,7 +745,10 @@ def add_parser(
         "--around-id", default=None, metavar="ID", help="with --peek: the steps around that entry"
     )
     net_sessions.add_argument(
-        "--query", default=None, metavar="TEXT", help="with --peek: window around the newest match"
+        "--query",
+        default=None,
+        metavar="TEXT",
+        help="with --peek: window and count for a search; listing: search each peer's store",
     )
     net_sessions.add_argument(
         "--regex", action="store_true", default=None, help="with --peek --query: match as a regex"
@@ -2735,6 +2786,8 @@ def _repair_borrowed(
             )
         elif not wanted and not skipped:
             skipped.append(_skip("", "no placement entry was askable — see above"))
+        import asyncio
+
         outcomes = asyncio.run(_repair_each(client, wanted, self_name=self_name))
     finally:
         close = getattr(client, "close", None)
@@ -2803,8 +2856,11 @@ def _cmd_credentials(args: argparse.Namespace) -> int:
     # device that has been shared a credential but whose record has not been re-read
     # would otherwise print "nothing is shared" — the exact state this listing exists
     # to make visible. The record is joined only for the NAME.
+    from local_operator.network.credentials import github as github_mod
+
     networks: list[dict[str, Any]] = []
     lines: list[str] = []
+    github_source: str | None = None
     for document in _placement_documents():
         record = _record_for(document.network_id)
         network_name = record.name if record is not None else document.network_id
@@ -2844,6 +2900,15 @@ def _cmd_credentials(args: argparse.Namespace) -> int:
                     for h in entry.holders
                 ],
             }
+            if row["owned_here"] and key == github_mod.GITHUB_KEY:
+                # THE LEND THIS DEVICE SERVES, NAMED BY ITS ARM (lend honesty,
+                # 2026-11-19): the placement's ``kind`` is the row's wire type and
+                # stays put; ``label`` is what the operator reads, so a gh-served
+                # lend no longer prints as ``github-app``. Resolved once per listing.
+                if github_source is None:
+                    github_source = github_mod.resolve_source(_config_dir())
+                row["source"] = github_source
+                row["label"] = github_mod.source_label(github_source)
             if not row["owned_here"]:
                 holder = entry.is_holder(self_device)
                 if holder:
@@ -2863,8 +2928,10 @@ def _cmd_credentials(args: argparse.Namespace) -> int:
                 # THE OWNER'S OWN VIEW OF EACH HOLDER'S COPY (S3; design §5.2): one
                 # segment per member row — ``synced (gen 7)`` / ``stale (gen 6 of
                 # 7, last acked 14:02)``. Read from the sync document only: a
-                # listing never dials and never reads a store, and a copy
-                # relationship with no generation yet shows NO segment (absent,
+                # listing never dials, and the one store touch is the github
+                # arm's metadata ``describe`` above (``resolve_source``; no value
+                # is read, as ``source_present`` already does for ``shareable``).
+                # A copy relationship with no generation yet shows NO segment (absent,
                 # never "failed" — the rollout segment's own rule). The §4.2
                 # selection mark rides the same read (S4): one document, so the
                 # mark cannot disagree with the holders it governs.
@@ -2885,6 +2952,10 @@ def _cmd_credentials(args: argparse.Namespace) -> int:
             lines.append(f"{network_name}: nothing is shared in this network yet")
         else:
             lines.append(f"{network_name}:")
+            # The type column is sized to the widest entry (min 15, the historic
+            # width) so the 27-character gh label keeps ``owner:`` aligned across
+            # rows instead of pushing that one row right (agent review n1 / QA Q3).
+            kind_width = max([15] + [len(r.get("label") or r["kind"]) for r in keys])
             for row in keys:
                 owner = (
                     "this device"
@@ -2893,9 +2964,16 @@ def _cmd_credentials(args: argparse.Namespace) -> int:
                 )
                 label = _peer_label(row["identity_label"] or "")
                 who = f" ({label})" if label else ""
+                shown_kind = row.get("label") or row["kind"]
                 lines.append(
-                    f"  {row['credential_name']:<14} {row['kind']:<15} owner: {owner}{who}"
+                    f"  {row['credential_name']:<14} {shown_kind:<{kind_width}} owner: {owner}{who}"
                 )
+                if row.get("source") == github_mod.SOURCE_GH:
+                    # The same caution the ``shareable`` row and ``ready`` give, on
+                    # the lend itself: borrowers of this row get the full account.
+                    from local_operator.network.readiness import GITHUB_BROAD_TOKEN_NOTE
+
+                    lines.append(f"      {GITHUB_BROAD_TOKEN_NOTE}")
                 if row.get("mark"):
                     mark_tail = " — never crosses" if row["mark"] == "local-only" else ""
                     lines.append(f"      marked {row['mark']}{mark_tail}")
@@ -3442,9 +3520,16 @@ def _github_shareable_row(self_device: str) -> dict[str, Any]:
                     "scope": holder.scope,
                 }
             )
+    # THE ARM THAT WOULD SERVE, beside the stable ``kind`` (lend honesty,
+    # 2026-11-19): ``kind`` stays ``github-app`` for every reader keyed on it, and
+    # ``source``/``label`` say what actually travels — a gh login is the account's
+    # full user token, not an App grant. Metadata only: no token is read.
+    source = github_mod.resolve_source(_config_dir())
     return {
         "provider": github_mod.GITHUB_KEY,
         "kind": github_mod.GITHUB_KIND,
+        "source": source,
+        "label": github_mod.source_label(source),
         "identity_label": "",
         "shared_with": shared_with,
         "remedy": (
@@ -5026,6 +5111,14 @@ def _cmd_member_rm(args: argparse.Namespace) -> int:
             timed_out=int(live.get("timed_out") or 0),
             unacknowledged=int(live.get("unacknowledged") or 0),
         )
+        # G9: what it was LENT, beside what was copied to it (``lends.py``).
+        endings += messages_mod.render_removal_lends(
+            _member_name(record, device_id) or str(live.get("removed") or device_id),
+            revoked=int(live.get("lends_revoked") or 0),
+            open_lends=list(live.get("lends_open") or []),
+            told=int(live.get("lends_told") or 0),
+            renewal_ended=int(live.get("lends_renewal_ended") or 0),
+        )
         return _emit(
             args,
             {"ok": True, **live},
@@ -5046,6 +5139,11 @@ def _cmd_member_rm(args: argparse.Namespace) -> int:
     # what the ledger shows, or a removal with live copies reads as a clean sweep.
     copies, unacknowledged = _unconfirmed_copies(record.network_id, device_id)
     outcome = imported.remove_member(record, state, device_id=device_id, by=record.self_device_id)
+    # G9, relay-less: nothing can tell the member (no link) and no broker runs to
+    # DELETE an App token, so every unexpired lend is reported as left usable.
+    from local_operator.network.credentials.lends import removal_lends
+
+    lends = removal_lends(None, record.network_id, device_id, told=False, revokes_at_issuer=False)
     for member in record.active_members():
         if member.device_id == record.self_device_id:
             continue
@@ -5082,6 +5180,7 @@ def _cmd_member_rm(args: argparse.Namespace) -> int:
             "wiped": 0,
             "timed_out": 0,
             "unacknowledged": unacknowledged,
+            **lends,
         },
         [
             f"removed {args.device} from {record.name}; epoch is now {outcome.epoch}",
@@ -5091,6 +5190,13 @@ def _cmd_member_rm(args: argparse.Namespace) -> int:
                 copies=copies,
                 wiped=0,
                 unacknowledged=unacknowledged,
+            ),
+            *messages_mod.render_removal_lends(
+                _member_name(record, device_id) or args.device,
+                revoked=int(lends["lends_revoked"]),
+                open_lends=list(lends["lends_open"]),
+                told=0,
+                renewal_ended=int(lends["lends_renewal_ended"]),
             ),
         ],
     )
@@ -5622,7 +5728,43 @@ def _cmd_join(args: argparse.Namespace) -> int:
                 lines=link_result[0],
             )
         return _emit(args, {"ok": True, **link_result[1]}, link_result[0])
-    failure = MeshRefusal(
+    failure = _join_failure(last_reason)
+    _attach_join_block(failure, _attempt_block_from_record(_attempt_record(store)))
+    if explain:
+        return _explain_refusal(args, failure, preflight, store, from_attempt=True)
+    raise failure
+
+
+class _KnownJoinCause(str):
+    """A per-host join sentence whose cause the joiner KNOWS (``code``).
+
+    A ``str`` so every caller that loops over ``_join_one``'s sentences keeps working;
+    the ``code`` lets :func:`_join_failure` drop the ambiguous-close tail, which is
+    true of a silent close and false of a refusal this device decided itself.
+    """
+
+    code: str
+
+    def __new__(cls, code: str, sentence: str) -> _KnownJoinCause:
+        made = super().__new__(cls, sentence)
+        made.code = code
+        return made
+
+
+def _join_failure(last_reason: str) -> Any:
+    """The ``join_failed`` refusal for the last host's sentence.
+
+    The token tail ("a redeemed token, a rejected one and a wrong address all end
+    the same way") explains a SILENT close, and ends in "mint a fresh one". After a
+    refusal THIS device decided (the inviter could not prove itself, or another
+    device answered) it is wrong, and re-minting from the same old inviter fails the
+    same way, so the specific sentence stands alone (UX U2, review N2).
+    """
+    from local_operator.network.types import MeshRefusal
+
+    if isinstance(last_reason, _KnownJoinCause):
+        return MeshRefusal("join_failed", f"could not join: {last_reason}.")
+    return MeshRefusal(
         "join_failed",
         "could not join: "
         f"{last_reason or 'every endpoint in the invite refused or was unreachable'}. "
@@ -5631,10 +5773,6 @@ def _cmd_join(args: argparse.Namespace) -> int:
         "every refusal tells an attacker which tokens are real. If you are not certain "
         "the token is still open, mint a fresh one with `lop network invite`.",
     )
-    _attach_join_block(failure, _attempt_block_from_record(_attempt_record(store)))
-    if explain:
-        return _explain_refusal(args, failure, preflight, store, from_attempt=True)
-    raise failure
 
 
 def _read_token(argument: str) -> str:
@@ -6200,6 +6338,8 @@ def _join_one(
 
     Handshake = helpers["Handshake"]
     Credential = helpers["Credential"]
+    from local_operator.network.handshake import DialerExpectation
+
     store = helpers["store"]
     invite_mod = helpers["invite_mod"]
     relay_mod = helpers["relay_mod"]
@@ -6285,9 +6425,23 @@ def _join_one(
         # ``_JoinAttempt`` names it, and without this line a death while WRITING the
         # auth frame was filed at `challenge` — one statement behind the wire.
         attempt.stage = "auth"
+        # A challenge from anyone but the token's inviter is refused before our auth
+        # frame leaves (``Handshake.refuse_unexpected_peer``); the proof check below
+        # is what actually authenticates the inviter.
+        inviter = DialerExpectation(device_id=envelope.inviter_device_id)
+        handshake.refuse_unexpected_peer(inviter)
         handshake.send_auth(sock, credential)
         attempt.stage = "welcome"
-        handshake.read_welcome(reader, deadline)
+        # PINNED TO THE TOKEN'S INVITER (mesh-listener-auth §5). The joiner has no
+        # member table, so the welcome proof is verified under the key the inviter
+        # sends in ``welcome.inviter`` — accepted only because its fingerprint is
+        # the token's ``inviter_device_id`` — and MACed under the invite key. That MAC
+        # is NOT the identity check: every member can derive the invite key (epoch
+        # secret + the plaintext invite id), so join security rests on the signature
+        # under the fingerprint-bound key (design §5, review N-1). Without this the SAS
+        # digits were the only MITM defence, and ``--automated`` joins
+        # (``typed = result.sas``) skip that comparison.
+        handshake.read_welcome(reader, deadline, inviter)
         attempt.stage = "establish"
         result = handshake.establish()
         attempt.result = result
@@ -6403,6 +6557,19 @@ def _join_one(
         # sentence below would be unreachable.
         attempt.note("handshake", refusal.code)
         _record_join_attempt(attempt, envelope, store, ok=False)
+        if refusal.code == "listener_unproven":
+            # A KNOWN CAUSE, not an ambiguous wire close (UX U2, security S-5): the
+            # inviter answered and could not prove itself. The sentence already names
+            # the only way forward (update the inviter), so the caller must not bury
+            # it under the generic "mint a fresh token" tail, which loops.
+            return _KnownJoinCause(refusal.code, refusal.sentence)
+        if refusal.code in ("invite_wrong_inviter", "peer_identity_mismatch"):
+            return _KnownJoinCause(
+                refusal.code,
+                f"a different device answered at {host}, not the one that issued this "
+                "invite, so this device stopped before joining; nothing was shared. Check "
+                "the address (or drop --host) and try again",
+            )
         return f"the handshake at {host} stopped: {refusal.sentence}"
     except MeshRefusal as exc:
         if isinstance(exc, JoinParkUnanswered):
@@ -6575,6 +6742,35 @@ def _refuse_offer_against_policy(
         raise MeshRefusal("protocol_error", sentence)
 
 
+def _pin_inviter_key(answer: dict[str, Any], envelope: Any, handshake: Any) -> None:
+    """Refuse a member table whose inviter row carries a key the handshake did not verify.
+
+    The welcome proof bound the inviter to ONE key (fingerprint == the token's
+    ``inviter_device_id``, signature under it). The ``pair_result`` table that
+    follows is what the joiner persists and later verifies every dial against, so
+    an inviter row with a different ``public_key`` would undo the handshake's pin
+    on the very next dial (mesh-listener-auth §5). A row for the inviter that is
+    absent is left to ``_persist_join``; a row that disagrees is refused here,
+    before anything is written.
+    """
+    from local_operator.network.types import MeshRefusal
+
+    for row in answer.get("members") or []:
+        if not isinstance(row, dict) or row.get("device_id") != envelope.inviter_device_id:
+            continue
+        verified = (
+            str(getattr(handshake, "peer_public_key", "") or "")
+            if getattr(handshake, "auth_verified", False)
+            else ""
+        )
+        if not verified or str(row.get("public_key") or "") != verified:
+            raise MeshRefusal(
+                "invite_wrong_inviter",
+                "the inviter's member row carries a different key than the one it proved "
+                "in the handshake; nothing was admitted",
+            )
+
+
 def _finish_pairing(
     *,
     typed: str,
@@ -6679,6 +6875,7 @@ def _finish_pairing(
     # be relabelled a peer-side stop (review round 1, F2).
     if attempt is not None:
         attempt.stage = "persist"
+    _pin_inviter_key(answer, envelope, handshake)
     record = _persist_join(
         answer,
         envelope,
@@ -7370,6 +7567,16 @@ def _persist_join(
                 added_via="invite",
             ),
         ]
+    # NO RECEIVER-LOCAL GRANT RIDES THE ADMISSION TABLE (#4245 security round 4, S17,
+    # the join-path sibling of S15): ``workset_import`` is THIS device's own decision
+    # about a peer ("granted on the receiver, never implied by any role incl. admin"),
+    # and a fresh joiner has decided nothing yet, so whatever the inviter's table says
+    # about it is dropped here exactly as ``relay.adopt_members`` drops it from a pull.
+    from local_operator.network.relay import _without_receiver_local
+
+    for row in rows:
+        if row.device_id != identity.device_id:
+            row.capabilities = _without_receiver_local(row.capabilities)
     self_row = next((row for row in rows if row.device_id == identity.device_id), None)
     # WHERE WE CAN BE REACHED, from our own settings rather than from the address
     # we happened to dial.
@@ -7665,12 +7872,140 @@ _STOP_REMEDIES: dict[str, str] = {
 }
 
 
+#: The CLI's wait on its OWN relay for the idle-only stop. It must outlast that
+#: relay's hop to the owner (``relay.engage_hop_bound_s``, 60 s by default), which
+#: in turn outlasts the owner's ``control.DEFAULT_TIMEOUT_S`` wait for the idle
+#: exit; the same 120 s ``--engage`` uses for the same hop.
+STOP_IF_IDLE_TIMEOUT_S = 120.0
+
+#: The sentence for a LOCAL relay that predates the idle-only stop. Its record
+#: advertises the link capabilities of the build that is RUNNING, which can be
+#: older than this CLI after an update (the ``mobility.RELAY_RESTART_MESSAGE``
+#: case); such a relay does not know the ctl op, so nothing is asked of it.
+STOP_IF_IDLE_RELAY_RESTART = (
+    "this device's relay is older than this lop and cannot send an idle-only stop, "
+    "so nothing was sent and nothing was stopped; restart it with "
+    "`lop network restart`, then try again"
+)
+
+
+def _cmd_stop_if_idle(args: argparse.Namespace, *, peer: str, target: str) -> int:
+    """``--stop-if-idle``: ask the owner to end a session ONLY if it latches idle.
+
+    WHY A SEPARATE PATH FROM ``--stop``. ``--stop`` drives ``peer_session_stop``,
+    the owner's full ladder (signals included); an agent tool promising "idle-only,
+    no signal" may never send it. This drives ``peer_session_stop_idle`` and
+    NOTHING ELSE: no fallback to ``--stop``'s op on any refusal, error, timeout or
+    lost reply, and no retry (a second ask could stop a session that has since
+    become busy).
+
+    FAILS CLOSED BEFORE SENDING. Three refusals leave nothing sent anywhere: no
+    ``--peer``; this device's relay record does not advertise
+    ``wire.SESSION_STOP_IDLE_V1`` (a relay older than this CLI — the record
+    carries the running build's capabilities); and, inside that relay, a peer
+    link that did not negotiate it (``relay._ctl_peer_stop_idle``). An old relay
+    that answers ``unknown_local_op`` anyway gets the same restart sentence.
+
+    SENT BUT UNANSWERED IS ITS OWN CODE. ``report_unsent`` separates "never left
+    this device" (``relay_unavailable``) from "sent, no reply"
+    (``stop_idle_unconfirmed``): only the second can have stopped anything, and the
+    caller must be told it MAY have.
+    """
+    from local_operator.network import store, wire
+    from local_operator.network.types import ControlRequestUnsent, MeshRefusal
+
+    if not peer:
+        raise MeshRefusal(
+            "peer_required", "--stop-if-idle needs --peer: a session lives on one device"
+        )
+    record = store.find_own_relay()
+    if record is None:
+        raise MeshRefusal(CODE_RELAY_UNAVAILABLE, _relay_unavailable_message())
+    if wire.SESSION_STOP_IDLE_V1 not in tuple(getattr(record, "capabilities", None) or ()):
+        raise MeshRefusal("relay_restart_required", STOP_IF_IDLE_RELAY_RESTART)
+    session_id = _translate_act_target(target, peer)
+    try:
+        detail = _relay_call(
+            "peer_session_stop_idle",
+            timeout=STOP_IF_IDLE_TIMEOUT_S,
+            allow_no_answer=True,
+            report_unsent=True,
+            peer=peer,
+            session_id=session_id,
+        )
+    except ControlRequestUnsent:
+        raise MeshRefusal(CODE_RELAY_UNAVAILABLE, _relay_unavailable_message()) from None
+    except MeshRefusal as refusal:
+        if refusal.code in ("unknown_local_op", "not_implemented"):
+            raise MeshRefusal("relay_restart_required", STOP_IF_IDLE_RELAY_RESTART) from None
+        raise
+    if detail is None:
+        raise MeshRefusal(
+            "stop_idle_unconfirmed",
+            "the idle-only stop was sent but this device's relay did not answer, so "
+            "whether the owner acted is unknown; nothing was retried",
+        )
+    if detail.get("intent") != "stop_if_idle":
+        # A RECEIPT FROM THE WRONG OP IS NOT A RECEIPT: only the idle-only owner op
+        # echoes this intent, so anything else is a relay or owner this CLI cannot
+        # vouch for, and its outcome is not reported as this stop's.
+        raise MeshRefusal(
+            "stop_idle_unconfirmed",
+            "the answer did not come from the idle-only stop, so whether the owner "
+            "acted is unknown; nothing was retried",
+        )
+    outcome = str(_reported(detail, "outcome", verb="stop") or "")
+    return _emit(
+        args,
+        {"ok": outcome in _STOP_ENDED_OUTCOMES, **detail},
+        [_stop_if_idle_line(detail)],
+    )
+
+
+def _stop_if_idle_line(detail: dict[str, Any]) -> str:
+    """The human line for an idle-only stop receipt, keyed on the owner's ``reason``.
+
+    The owner's own ``detail`` line for a refusal is one generic sentence for
+    busy, wake-due, old owner and unanswered, but their next steps are opposite
+    ("try again later" vs "retrying will not change that"), so the CLI picks the
+    same reason-keyed sentence the sessions tool shows (UX round 1 U5 / QA QF3).
+    Only the human line changes: ``--json`` keeps the owner's ``detail`` and
+    ``reason`` verbatim. Any other outcome, or an unknown reason, prints the
+    owner's line, which is also the degrade path when catalogues are missing.
+    """
+    from local_operator.i18n.keys import wire_sessions as _ws
+    from local_operator.i18n.text import tr
+    from local_operator.session.runtime import control
+
+    line = str(detail.get("detail") or "")
+    if str(detail.get("method") or detail.get("rung") or "") != "refused":
+        return line
+    build = {
+        control.REASON_BUSY: _ws.stop_refused_busy,
+        control.REASON_WAKE: _ws.stop_refused_wake,
+        control.REASON_OLD_OWNER: _ws.stop_refused_old_owner,
+        control.REASON_UNANSWERED: _ws.stop_refused_unanswered,
+    }.get(str(detail.get("reason") or ""))
+    if build is None:
+        return line
+    name = str(detail.get("name") or detail.get("session_id") or "")
+    return tr("wire.sessions")(build(name=name)) or line
+
+
 #: How long a pilot act waits for the viewer to OPEN and BIND its owner. A warm
 #: peer answers in about a second (measured against a real pair), but the first
 #: act on a STORED session has to engage a runtime over there — a process launch
 #: plus that device's own registry work — so this is a spawn budget rather than a
 #: socket default. It is the same reason the TUI grants a peer call 260 s.
 PILOT_BIND_TIMEOUT_S = 120.0
+
+#: Publication grace for a stored send after the peer ACKs engage. Use the
+#: existing local cold-start allowance (runtime.launch.DEFAULT_DEADLINE_S),
+#: inside, never on top of, the CLI's bind deadline. A warm or refused engage
+#: never gets this grace. The number lives in ``network.types`` because the OWNER
+#: classifies its constructing rows (``starting`` → ``not_responding``) with the
+#: same budget, and a second literal is how the two ends would drift apart.
+PILOT_COLD_BOOT_BUDGET_S = REMOTE_COLD_BOOT_BUDGET_S
 
 #: How much of :data:`PILOT_BIND_TIMEOUT_S` the BIND hands back before its own
 #: outer bound fires. The viewer is given the bind budget as an absolute deadline
@@ -8194,7 +8529,7 @@ def _peek_journal_receipt(
     ``_peek_body`` is the function ``sessions op='peek'`` prints locally, fed
     the window the owner's readers produced — so the two outputs cannot drift.
     """
-    from local_operator.session.peek import _peek_body, window_from_wire
+    from local_operator.session.peek import _peek_body, digest_receipt, window_from_wire
 
     mode = str(answer.get("mode") or "")
     name = str(answer.get("name") or f"session {session_id}")
@@ -8211,12 +8546,22 @@ def _peek_journal_receipt(
         "request": answer.get("request") if isinstance(answer.get("request"), dict) else {},
     }
     if mode == "digest":
-        raw_digest = answer.get("digest")
-        digest: dict[str, Any] = raw_digest if isinstance(raw_digest, dict) else {}
+        digest, text = digest_receipt(answer.get("digest"))
         payload["digest"] = digest
-        return payload, [str(digest.get("text") or "")]
-    window = window_from_wire(answer.get("window") or {})
-    payload["window"] = answer.get("window") or {}
+        return payload, text.splitlines()
+    raw_window = answer.get("window") or {}
+    window = window_from_wire(raw_window, mode=mode)
+    if mode == "search" and window.match_count is None:
+        # JSON consumers (including the sessions tool) need the same notice
+        # as the human-readable receipt, not a raw legacy match on its own.
+        raw_window = dict(
+            raw_window,
+            match_count=None,
+            match_count_complete=False,
+            note=window.note,
+            miss=window.miss,
+        )
+    payload["window"] = raw_window
     if window.miss:
         return payload, [window.miss]
     raw_request = answer.get("request")
@@ -8307,6 +8652,8 @@ def _cmd_pilot(
     # of the turn (see ``PILOT_PEEK_TIMEOUT_S``).
     bound = PILOT_PEEK_TIMEOUT_S if verb == "peek" else PILOT_ACT_TIMEOUT_S
     try:
+        import asyncio
+
         payload, lines = asyncio.run(
             asyncio.wait_for(
                 _pilot_act(
@@ -8355,6 +8702,9 @@ async def _pilot_act(
     the resolution works on the RESOLVED id, so a name is one spelling of an
     address rather than a second kind of session.
     """
+    import asyncio
+
+    from local_operator.network.projection import ProjectionRefusal
     from local_operator.network.types import MeshRefusal
     from local_operator.session.remote_open import (
         open_remote_viewer,
@@ -8500,12 +8850,56 @@ async def _pilot_act(
             # it, which is where a stored session on the peer ENGAGES a runtime.
             # The viewer gets THIS verb's budget as its deadline; without it the
             # bind kept the TUI's 15 s foreground envelope inside a 120 s bound.
-            await asyncio.wait_for(
-                viewer.bind_runtime(
-                    deadline=bind_started + PILOT_BIND_TIMEOUT_S - _PILOT_BIND_SLACK_S
-                ),
-                timeout=PILOT_BIND_TIMEOUT_S,
+            deadline = bind_started + PILOT_BIND_TIMEOUT_S - _PILOT_BIND_SLACK_S
+            # EVERY PILOT VERB, LIVE ROW OR STORED, takes #4470's publication
+            # grace — send, slash, steer and peek alike.
+            # #4470 limited it to stored rows, but a live row can be mid-restart
+            # too: the measured busy->idle case (Mac->node2) had the peer ACCEPT
+            # the engage while the restarted runtime had not republished its
+            # record yet, and the short bind loop then reported "could not start
+            # a runtime" for a session that was merely starting.
+            # A ``--slash`` on a STORED session needs it for a cold boot (#4470):
+            # the bind's short locate retry (``AttachedSession._bind_under_lock``)
+            # gave up before the boot published its record (measured 15.9-22.1 s,
+            # ``relay._warm_after_create``), so the operator's ``/team <name>``
+            # never reached the owner's attach path, the only cure for a team the
+            # GHSA-wmg2-rrrj-p599 gate refused (session 32deb1ecf45b).
+            # Live rows of the OTHER verbs were excluded until 2026-11-25, when a
+            # ``--slash`` on a LIVE, published session with a fresh heartbeat
+            # (pid 2407612 on lop-remote-node-2) failed at once with "could not
+            # start a runtime for this session" while the same command against
+            # 19 stored sessions succeeded. ``RemoteOwner.locate`` answers from
+            # the peer-facts op, which fanned out a FULL catalog listing (232
+            # rows took 11.56 s of a 12 s probe budget); one overrun yields no
+            # row, locate returns (None, None) and the bind raised on that ONE
+            # transient miss. The grace re-asks locate inside this deadline.
+            # Invariants kept: the grace only runs after a SUCCESSFUL engage (a
+            # refused engage raises before any locate, so a genuine refusal still
+            # returns its real code and sentence at once), it is clamped to this
+            # deadline and PILOT_COLD_BOOT_BUDGET_S, it only reads the published
+            # record, and it ends in the same "still starting ... NOT queued"
+            # refusal — no resend, queue or re-engage.
+
+            async def _wait_for_publication(
+                locate: _RuntimeLocator, bind_deadline: float
+            ) -> SessionRecord:
+                return await _pilot_wait_for_runtime_record(
+                    locate, bind_deadline, session_id, device
+                )
+
+            bind = viewer.bind_runtime(
+                deadline=deadline, wait_for_publication=_wait_for_publication
             )
+            await asyncio.wait_for(bind, timeout=PILOT_BIND_TIMEOUT_S)
+        except ProjectionRefusal as exc:
+            # EVERY VERB answers a refused engage as the peer's own code and
+            # sentence. #4470 converted only ``send`` and let the other verbs
+            # re-raise the bare ``ProjectionRefusal``, which nothing above
+            # ``_pilot_act`` catches — a refused live ``--slash``/``--steer``
+            # escaped ``main`` as a traceback instead of a refusal. Now that
+            # every verb takes the publication grace, the invariant "a refused
+            # engage returns its real error at once" has to hold for all of them.
+            raise MeshRefusal(exc.code, exc.sentence) from exc
         except (TimeoutError, ConnectionError) as exc:
             # ONE HANDLER, THREE RUNGS, ASKED IN THIS ORDER. A runtime that was
             # REACHED and is merely busy comes first: two of its three shapes are
@@ -8652,16 +9046,14 @@ async def _pilot_mailbox_direct(
     viewer path exactly as before. ``--peek`` never comes here: a read of the
     live display window is a view, and may still refuse honestly.
     """
+    import asyncio
+
     from local_operator.network.projection import (
         PeerRow,
         ProjectionRefusal,
         remote_owner_for,
     )
     from local_operator.network.types import MeshRefusal
-    from local_operator.session.attached import (
-        _BIND_RETRY_ATTEMPTS,
-        _BIND_RETRY_INITIAL_S,
-    )
 
     peer_row = PeerRow(
         session_id=session_id,
@@ -8680,27 +9072,34 @@ async def _pilot_mailbox_direct(
         )
         return MeshRefusal(code, sentence)
 
+    bind_deadline = time.monotonic() + PILOT_BIND_TIMEOUT_S - _PILOT_BIND_SLACK_S
+
     async def _locate() -> Any:
         # ENGAGE, THEN LOCATE — the order ``AttachedSession._bind_under_lock``
         # uses, for the same reason: a stored session on the peer gets its
         # runtime here (the act is what warms it, §8.3 — a send is a write), and
         # a warm one answers the engage at once. The short locate retry is the
         # bind loop's own, by its constants rather than a copy of their values:
-        # a runtime that has just been spawned publishes its record a moment
-        # after the engage returns.
+        # a runtime that has just been spawned publishes its record after the
+        # engage returns, so a miss after an ACCEPTED engage takes #4470's
+        # publication grace (``_pilot_wait_for_runtime_record``) for a live row
+        # as well as a stored one. #4470 kept live rows on the short loop and its
+        # "could not start a runtime" dial failure, but the measured busy->idle
+        # restart (Mac->node2, 8.4 s) is a LIVE row whose runtime had not yet
+        # republished: the engage was accepted and the session was only starting.
+        # A refused engage still raises above and never reaches locate, so a
+        # genuinely failed runtime keeps its own reason. The one consequence:
+        # a warm row whose engage is ACCEPTED yet never publishes now answers
+        # "still starting ... NOT queued" after the (clamped) grace instead of
+        # #4470's immediate dial failure; both say nothing was delivered.
         try:
             await owner.engage(cwd="")
         except ProjectionRefusal as exc:
             raise MeshRefusal(exc.code, exc.sentence) from exc
-        delay = _BIND_RETRY_INITIAL_S
-        for attempt in range(_BIND_RETRY_ATTEMPTS):
-            record, _pid = await asyncio.to_thread(owner.locate)
-            if record is not None:
-                return record
-            if attempt < _BIND_RETRY_ATTEMPTS - 1:
-                await asyncio.sleep(delay)
-                delay *= 2
-        raise await _refuse_dial(ConnectionError("could not start a runtime for this session"))
+        record, _pid = await asyncio.to_thread(owner.locate)
+        if record is not None:
+            return record
+        return await _pilot_wait_for_runtime_record(owner.locate, bind_deadline, session_id, device)
 
     try:
         record = await asyncio.wait_for(_locate(), timeout=PILOT_BIND_TIMEOUT_S)
@@ -8739,6 +9138,62 @@ async def _pilot_mailbox_direct(
             await client.detach()
         except Exception:  # noqa: BLE001 — see above
             logging.getLogger(__name__).debug("closing the mailbox dial failed", exc_info=True)
+
+
+async def _pilot_wait_for_runtime_record(
+    locate: _RuntimeLocator, bind_deadline: float, session_id: str, device: str
+) -> SessionRecord:
+    """Wait only for publication: the existing engage succeeded, but locate missed.
+
+    No second engage or write is allowed here. Both send paths remain unable to
+    hand over the text until this returns a record and the normal dial succeeds.
+    """
+    import asyncio
+
+    from local_operator.i18n.text import tr
+    from local_operator.network.types import MeshRefusal
+    from local_operator.session.attached import (
+        _BIND_RETRY_DELAY_CAP_S,
+        _BIND_RETRY_FACTOR,
+        _BIND_RETRY_INITIAL_S,
+    )
+
+    started = time.monotonic()
+    budget = max(0.0, min(PILOT_COLD_BOOT_BUDGET_S, bind_deadline - started))
+    logger = logging.getLogger(__name__)
+    scope = asyncio.timeout(budget)
+    delay = _BIND_RETRY_INITIAL_S
+    try:
+        async with scope:
+            while True:
+                logger.debug(
+                    "pilot cold ready miss session=%s peer=%s blocked_s=%.3f deadline_s=%.3f",
+                    session_id,
+                    device,
+                    time.monotonic() - started,
+                    budget,
+                )
+                await asyncio.sleep(delay)
+                record, _pid = await asyncio.to_thread(locate)
+                if record is not None:
+                    return record
+                delay = min(delay * _BIND_RETRY_FACTOR, _BIND_RETRY_DELAY_CAP_S)
+    except TimeoutError as exc:
+        if not scope.expired():
+            raise
+        logger.warning(
+            "pilot cold ready deadline session=%s peer=%s blocked_s=%.3f deadline_s=%.3f",
+            session_id,
+            device,
+            time.monotonic() - started,
+            budget,
+        )
+        raise MeshRefusal(
+            "session_unreachable",
+            tr("cli.network_send")(
+                _network_send.still_starting(session_id=session_id, peer=device)
+            ),
+        ) from exc
 
 
 class _MailboxMode:
@@ -8812,6 +9267,8 @@ async def _deliver_mailbox(
     the two cannot disagree about what "delivered" means: both take the same
     keywords and return the owner's reply frame.
     """
+    import asyncio
+
     from local_operator.mobile.peer_send import (
         mint_peer_message_id,
         peer_sender_identity_async,
@@ -8929,6 +9386,8 @@ async def _pilot_send(
     instead; this path serves ``sessions resume peer= prompt=``, a shell's
     ``--send`` and an owner too old for the mailbox.
     """
+    import asyncio
+
     from local_operator.session.errors import RuntimeRetiring
 
     payload: dict[str, Any] = {"session_id": session_id, "peer": peer, "verb": "send"}
@@ -9003,6 +9462,8 @@ async def _pilot_steer(
     stale in the other direction the owner still QUEUES the steer for its next
     turn and says so in its receipt, which this verb prints verbatim.
     """
+    import asyncio
+
     from local_operator.network.types import MeshRefusal
 
     if not bool(getattr(viewer, "is_streaming", False)):
@@ -9055,6 +9516,8 @@ async def _pilot_slash(
     report: this receipt named NO device before (QA round 1, Q1's sibling on this
     verb), and a slash that changes state on another machine has to say which one.
     """
+    import asyncio
+
     from local_operator.network.types import MeshRefusal
 
     command, _, arguments = text.lstrip("/").partition(" ")
@@ -9287,14 +9750,23 @@ def _cmd_sessions(args: argparse.Namespace) -> int:
     EVERY VERB HERE ASKS AND WAITS: none of them has a local spelling of its own
     op (the session lives on another device and only this device's relay can ask
     it), so none of them may take ``allow_no_answer`` and none of them may read a
-    missing answer as a result (Q-R4-1). ``ok`` is a claim about a NAMED field the
-    peer reported — never about the absence of one.
+    missing answer as a result (Q-R4-1). The one exception is ``--stop-if-idle``
+    (``_cmd_stop_if_idle``): it takes ``allow_no_answer`` only to turn a missing
+    answer into ``stop_idle_unconfirmed``, never into an outcome. ``ok`` is a
+    claim about a NAMED field the peer reported — never about the absence of one.
     """
     from local_operator.network.types import MeshRefusal, unattended_fallback_notice
 
     peer = str(getattr(args, "peer", "") or "")
     session_id = str(getattr(args, "stop", "") or "")
     engage = str(getattr(args, "engage", "") or "")
+
+    # ``--stop-if-idle --force`` gets ITS OWN sentence, so it is decided before the
+    # generic ``--force`` check below, which would otherwise answer first with a
+    # sentence about ``--stop`` (QA round 1 QF1 / UX U6). Same rc 2, nothing sent.
+    if bool(getattr(args, "force", False)) and getattr(args, "stop_if_idle", ""):
+        print("--stop-if-idle never forces; --force applies to --stop only", file=sys.stderr)
+        return 2
 
     if bool(getattr(args, "force", False)) and not session_id:
         # A USAGE error, not a refusal (the guide's rc 2): ``--force`` means one
@@ -9320,6 +9792,10 @@ def _cmd_sessions(args: argparse.Namespace) -> int:
     # (``session.peek.peek_validation_error``): one sentence for "over budget"
     # on every surface, and every such refusal is a usage error (rc 2).
     journal = _peek_journal_fields(args)
+    # WITHOUT ``--peek``, ``--query`` IS THE LISTING'S SEARCH (one flag, the
+    # same meaning — "find this" — in both reads), so it leaves the journal set
+    # here and rides the listing below with ``--limit``/``--cursor``.
+    listing_query = journal.pop("query", None) if not peek else None
     if journal and not peek:
         named_flags = ", ".join(f"--{name.replace('_', '-')}" for name in journal)
         print(f"{named_flags} applies to --peek only", file=sys.stderr)
@@ -9329,6 +9805,52 @@ def _cmd_sessions(args: argparse.Namespace) -> int:
         if refusal:
             print(refusal, file=sys.stderr)
             return 2
+
+    # THE LISTING FLAGS DESCRIBE A LISTING, so beside an act they would be
+    # accepted and then silently dropped — refused, as ``--steps`` is.
+    listing_flags = [
+        flag
+        for flag, value in (
+            ("--limit", getattr(args, "limit", None)),
+            ("--cursor", getattr(args, "cursor", None)),
+            ("--query", listing_query),
+        )
+        if value is not None
+    ]
+    acts = (
+        "create",
+        "engage",
+        "stop",
+        "stop_if_idle",
+        "archive",
+        "unarchive",
+        "delete",
+        "send",
+        "steer",
+        "slash",
+        "peek",
+    )
+    if listing_flags and any(getattr(args, name, None) for name in acts):
+        print(f"{', '.join(listing_flags)} applies to the listing only", file=sys.stderr)
+        return 2
+
+    # THE IDLE-ONLY STOP IS DECIDED ALONE, before every other act: beside any other
+    # act one of the two would be silently dropped, and beside ``--force`` it would
+    # promise an escalation it never sends (refused above). Both are usage errors
+    # (rc 2).
+    stop_if_idle = str(getattr(args, "stop_if_idle", "") or "")
+    if stop_if_idle:
+        clash = next(
+            (name for name in acts if name != "stop_if_idle" and getattr(args, name, None)), ""
+        )
+        if clash:
+            print(
+                f"--stop-if-idle is one act on one session; --{clash.replace('_', '-')} "
+                "would be another, so this command would do one of the two",
+                file=sys.stderr,
+            )
+            return 2
+        return _cmd_stop_if_idle(args, peer=peer, target=stop_if_idle)
 
     # THE PILOT ACTS ARE DECIDED FIRST, and that ordering is the point: they are
     # the only verbs here that open a VIEWER, and a command line that asked for
@@ -9598,7 +10120,16 @@ def _cmd_sessions(args: argparse.Namespace) -> int:
         explicit_yolo = bool(getattr(args, "yolo", False))
         implied_yolo = (not explicit_yolo) and saved_tool_approval_is_auto()
 
+        # Shell/tool attribution is only a local metadata lookup for this verb.
+        # A standalone operator create has no source conversation to pin.
+        from local_operator.network.approvals import filing_session
         from local_operator.network.relay import CREATE_CLIENT_BOUND_S
+
+        explicit_source = getattr(args, "source_session", "")
+        source_session = (
+            filing_session(explicit_source) if explicit_source else _env_filing_session()
+        )
+        source_fields = {"source_session": source_session} if source_session else {}
 
         def _create(yolo: bool) -> dict[str, Any]:
             # ONE BUILDER FOR BOTH ATTEMPTS, so the fallback differs in nothing
@@ -9638,6 +10169,7 @@ def _cmd_sessions(args: argparse.Namespace) -> int:
                 # confirm-by-key window after a lost reply: a client that gave up
                 # first would lose the id the relay was about to confirm.
                 timeout=CREATE_CLIENT_BOUND_S,
+                **source_fields,
             )
 
         unattended_notice = ""
@@ -9675,7 +10207,28 @@ def _cmd_sessions(args: argparse.Namespace) -> int:
         # moment ago and have already scrolled past. The machine-readable
         # ``admitted`` key is unchanged — a ``--json`` consumer branches on it.
         lines = [f"session: {minted or '-'}", f"created on {peer}"]
-        if (detail.get("create_unconfirmed") or detail.get("replayed")) and not prompt:
+        from local_operator.skills.manifest import (
+            skill_transfer_receipt,
+            skill_transfer_status,
+        )
+
+        create_unconfirmed = detail.get("create_unconfirmed") or detail.get("replayed")
+        status = skill_transfer_status(detail.get("skill_selection"))
+        if create_unconfirmed or status is None:
+            # An older relay may omit the receipt; a create-key replay confirms
+            # existence, not the original routing decision. Neither is evidence
+            # that the receiver selected locally or pinned a selection.
+            status = "unconfirmed"
+        detail["skill_selection"] = skill_transfer_receipt(status)
+        # WRAPPED AT A FIXED 80 COLUMNS, word-wise with the shared hanging indent:
+        # every line of this receipt must fit an 80-column terminal (D4 on #3547,
+        # pinned by ``test_the_still_running_receipt_fits_80_columns``), and this
+        # sentence is catalogue copy — 93-152 characters in en/es/fr — so no wording
+        # can hold that for every locale. Fixed width, not the terminal's, so a pipe
+        # reads the same rows the test pins; prose only, never a command line. The
+        # ``--json`` payload keeps the message whole.
+        lines.extend(_wrap_lines([detail["skill_selection"]["message"]], width=80))
+        if create_unconfirmed and not prompt:
             # THE CREATE'S OWN REPLY WAS NOT THE ANSWER: either it was lost and the
             # owner confirmed the id by key, or this was a retry the owner matched
             # to the session it had already made. Either way the first turn's fate
@@ -9882,18 +10435,36 @@ def _cmd_sessions(args: argparse.Namespace) -> int:
             "peer_required",
             "name a device with --peer, or ask every device with --all-peers",
         )
+    page = _listing_page_fields(args, listing_query, peer)
+    if isinstance(page, int):
+        return page
     # The merge is a LISTING, so it is the one verb here whose success does not
     # rest on a single reported word: what it must not do is dress an unreachable
     # relay up as "no sessions" (Q-R4-1), which is why this call refuses instead
     # of falling through to an empty set. When the relay IS up, the peer block per
     # row is what labels an empty answer (``reachable`` + ``reason``).
-    payload = _relay_answer("peer_session_rows", timeout=_listing_timeout())
+    payload = _relay_answer(
+        "peer_session_rows",
+        timeout=_listing_timeout(),
+        **({**page, "peer": peer} if page else {}),
+    )
     # Bound to a narrow local first: `payload.get` is `Any | None`, and the two
     # comprehensions below iterate it as a mapping (`projection.RelayPeerCatalog`
     # takes the same precaution for the same reason).
     raw_facts = payload.get("peers")
     facts: dict[str, Any] = raw_facts if isinstance(raw_facts, dict) else {}
     remote = [row for row in (payload.get("sessions") or []) if isinstance(row, dict)]
+    relay_paged = bool(payload.get("paged"))
+    if page and not relay_paged:
+        # THIS DEVICE'S RELAY PREDATES THE PAGED READ: it ignored the fields
+        # and answered the whole federated listing (its own rows included).
+        # Without a cursor or query that is today's capped answer and may
+        # stand, labelled; with one, it is not the page or search asked for.
+        for block in facts.values():
+            if isinstance(block, dict) and block.get("reachable"):
+                block["paging"] = "unsupported"
+        if "cursor" in page or "query" in page:
+            remote = []
     matched: list[dict[str, Any]] = []
     if peer:
         wanted = peer.lower()
@@ -9918,6 +10489,12 @@ def _cmd_sessions(args: argparse.Namespace) -> int:
                 "unknown_peer",
                 f"this device is not in a network with anything called {peer!r}",
             )
+        refused = matched[0].get("refused")
+        if isinstance(refused, str) and refused:
+            # THE OWNER ANSWERED AND REFUSED THIS ASK (a cursor it never minted,
+            # an over-long query): a refusal with its sentence and code, not an
+            # empty listing and not an unreachable device (QA round 1, Q1).
+            raise MeshRefusal(str(matched[0].get("refused_code") or "bad_frame"), refused)
         remote = [
             row
             for row in remote
@@ -9934,7 +10511,7 @@ def _cmd_sessions(args: argparse.Namespace) -> int:
     remote = [row_without_stored_claims(row) for row in remote]
     lines: list[str] = []
     cells: list[tuple[str, str, str, str]] = []
-    from local_operator.resume import session_state_words
+    from local_operator.resume import session_row_state_words
 
     for row in remote:
         block = row.get("peer") or {}
@@ -9957,7 +10534,9 @@ def _cmd_sessions(args: argparse.Namespace) -> int:
             (
                 str(row.get("session_id") or ""),
                 holder,
-                session_state_words(str(row.get("state") or "")) or "?",
+                # The ROW, not the token: a booting session is ``stored`` plus a
+                # ``boot_state`` claim (PR #4572 QA Q6), and only the row says so.
+                session_row_state_words(row) or "?",
                 str(row.get("conversation_name") or ""),
             )
         )
@@ -9997,6 +10576,51 @@ def _cmd_sessions(args: argparse.Namespace) -> int:
             f"{str(block.get('name') or device_id)}: unreachable "
             f"({peer_reason_words(str(block.get('reason') or ''))})"
         )
+    # THE NEXT PAGE, NAMED, and an owner too old to page named as such: a
+    # capped answer from an older build must never read as the whole store
+    # (``wire.REMOTE_CATALOG_PAGE_V1``).
+    unpaged: set[str] = set()
+    if page:
+        from local_operator.i18n.text import tr
+
+        if not relay_paged:
+            lines.append(tr("cli.network_sessions")(_network_sessions.relay_unpaged()))
+        for device_id, block in sorted(facts.items()):
+            if not isinstance(block, dict) or not block.get("reachable"):
+                continue
+            label = str(block.get("name") or device_id)
+            kind = "search" if "query" in page else "other"
+            if isinstance(block.get("refused"), str):
+                # Only an --all-peers ask reaches here (``--peer`` raised above),
+                # and the CLI pre-checks what that ask can carry; kept so an
+                # answered refusal never reads as a complete listing.
+                unpaged.add(str(device_id))
+                lines.append(f"{label}: refused ({block['refused']})")
+            elif block.get("paging") == "unsupported":
+                unpaged.add(str(device_id))
+                if not relay_paged:
+                    continue
+                lines.append(
+                    tr("cli.network_sessions")(
+                        _network_sessions.paging_unsupported(kind=kind, peer=label)
+                    )
+                )
+            elif isinstance(block.get("next_cursor"), str):
+                lines.append(
+                    tr("cli.network_sessions")(
+                        _network_sessions.next_page(
+                            kind=kind,
+                            peer=label,
+                            shown=sum(
+                                1
+                                for row in remote
+                                if (row.get("peer") or {}).get("device_id") == device_id
+                            ),
+                            total=int(block.get("total") or 0),
+                            command=_next_page_command(label, str(block["next_cursor"]), page),
+                        )
+                    )
+                )
     if not remote:
         # The sentence is narrowed to what was actually established. Reaching
         # here with every peer asked means the global one is true; with a peer
@@ -10004,17 +10628,68 @@ def _cmd_sessions(args: argparse.Namespace) -> int:
         # device is missing from the answer.
         if peer:
             block = matched[0]
-            if block.get("reachable"):
+            if block.get("reachable") and str(block.get("device_id") or "") not in unpaged:
                 lines.insert(0, f"no sessions are held by {block.get('name') or peer} right now")
         elif unasked:
             lines.insert(0, "no sessions are held by the devices that answered")
         else:
             lines.insert(0, "no sessions are held by other devices right now")
-    return _emit(
-        args,
-        {"ok": True, "sessions": remote, "peers": payload.get("peers") or {}},
-        lines,
-    )
+    result: dict[str, Any] = {"ok": True, "sessions": remote, "peers": payload.get("peers") or {}}
+    if page:
+        # Machine half of the footer: ``False`` = this device's relay could not
+        # page or search, so no row set here is a page or a search result.
+        result["relay_paging"] = relay_paged
+    return _emit(args, result, lines)
+
+
+def _next_page_command(peer: str, cursor: str, page: Mapping[str, Any]) -> str:
+    """The footer's next page as ONE pasteable, shell-quoted command line.
+
+    It carries the asker's ``--limit`` and ``--query`` as well as the cursor:
+    the cursor is a position in the FILTERED list, so a pointer without the
+    query silently turned a search into an unfiltered listing on the next page,
+    and one without the limit changed the page size (design round 1, D1/D3 on
+    #4592). ``shlex.join`` so a peer name or query with spaces pastes intact.
+    """
+    import shlex
+
+    argv = ["lop", "network", "sessions", "--peer", peer, "--cursor", cursor]
+    if page.get("limit") is not None:
+        argv += ["--limit", str(page["limit"])]
+    if page.get("query") is not None:
+        argv += ["--query", str(page["query"])]
+    return shlex.join(argv)
+
+
+def _listing_page_fields(args: argparse.Namespace, query: Any, peer: str) -> dict[str, Any] | int:
+    """The listing's ``limit``/``cursor``/``query`` for the relay, or rc 2.
+
+    Bounds match the owner's (``relay.CATALOG_PAGE_MAX_LIMIT``), checked here
+    so a typo is a usage error before a hop; the owner still checks them,
+    because its frame comes off the wire.
+    """
+    limit = getattr(args, "limit", None)
+    cursor = getattr(args, "cursor", None)
+    relay_mod = _import_relay()
+    if limit is not None and not 1 <= limit <= relay_mod.CATALOG_PAGE_MAX_LIMIT:
+        print(f"--limit must be 1 to {relay_mod.CATALOG_PAGE_MAX_LIMIT}", file=sys.stderr)
+        return 2
+    if cursor is not None and not peer:
+        print("--cursor needs --peer: a cursor is one device's position", file=sys.stderr)
+        return 2
+    max_token = relay_mod.CATALOG_PAGE_MAX_TOKEN
+    if query is not None and len(str(query)) > max_token:
+        # Before the hop, as for --limit: the owner would refuse it anyway.
+        print(f"--query must be at most {max_token} characters", file=sys.stderr)
+        return 2
+    page: dict[str, Any] = {}
+    if limit is not None:
+        page["limit"] = limit
+    if cursor is not None:
+        page["cursor"] = str(cursor)
+    if query is not None:
+        page["query"] = str(query)
+    return page
 
 
 def _status_membership_lines(row: dict[str, Any]) -> list[str]:
@@ -10184,6 +10859,26 @@ def _peer_line(row: Any) -> str:
     return line + readiness_mod.build_suffix(comparison)
 
 
+def _listener_proof_line(row: Any) -> str:
+    """The dedicated line for a member whose listener cannot prove its identity.
+
+    NOT PART OF THE REACHABILITY PARENTHETICAL, on purpose: that clause follows
+    ``reason``, which the redial loop overwrites with each later ``connect_failed``,
+    while ``listener_proof`` is the relay's sticky fact (``RelayServer.
+    _unproven_listeners``) — so this line stays put until a verified outbound link
+    to the member exists, and the remedy is never hidden by backoff.
+    """
+    from local_operator.resume import UNNAMED_DEVICE, listener_unproven_sentence
+
+    if not isinstance(row, Mapping):
+        return ""
+    proof = row.get("listener_proof")
+    if not isinstance(proof, Mapping) or proof.get("state") != "unproven":
+        return ""
+    name = str(row.get("name") or "").strip() or UNNAMED_DEVICE
+    return "  " + listener_unproven_sentence(name, proof, device_id=str(row.get("device_id") or ""))
+
+
 def _cmd_peers(args: argparse.Namespace) -> int:
     # A LISTING PROBES ITS PEERS, so it needs the relay's own listing budget plus
     # slack rather than the 5s default: with the default, one unreachable member
@@ -10219,11 +10914,16 @@ def _cmd_peers(args: argparse.Namespace) -> int:
     if not isinstance(raw_rows, list):
         raw_rows = live.get("peers")
     rows: list[Any] = raw_rows if isinstance(raw_rows, list) else []
+    lines: list[str] = []
+    for row in rows:
+        lines.append(_peer_line(row))
+        proof_line = _listener_proof_line(row)
+        if proof_line:
+            lines.append(proof_line)
     return _emit(
         args,
         {"ok": True, "peers": rows},
-        [_peer_line(row) for row in rows]
-        or ["no peers: this device is the only member of its networks"],
+        lines or ["no peers: this device is the only member of its networks"],
     )
 
 
@@ -10807,6 +11507,12 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     )
     payload = live if live is not None else _doctor_locally(args)
     checks = [dict(check) for check in payload.get("checks") or []]
+    # THIS DEVICE'S NETWORK FIRST (2026-11-18): see ``network.uplink``. A
+    # passive route reading taken here, on the relay's own host; prepended so
+    # the first remedy names this device when the fault is ours.
+    uplink_reading = _uplink_reading()
+    if checks:
+        checks = _uplink_rows(uplink_reading, checks) + checks
     from local_operator.network import relay as relay_mod
 
     supervision = relay_mod.supervision_state()
@@ -10865,14 +11571,25 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         observed = check.get("observed")
         observed = observed if isinstance(observed, Mapping) else {}
         scoped = bool(observed.get("out_of_scope"))
+        if check.get("check") == "uplink":
+            # Composed, localized prose (``network.uplink``): printed as written,
+            # never through the dial-code gloss, with its remedies under it.
+            state = (
+                "n/a " if observed.get("not_applicable") else ("ok " if check.get("ok") else "FAIL")
+            )
+            lines.extend(readiness_mod.uplink_lines(check, state))
+            continue
         if scoped:
             # EXCLUDED FROM THE DECISION, VISIBLE IN THE READING (F9; design
             # round 1, D3): the same address reads the same way here as on
             # ``ready`` — neither a failure nor a verification — and the raw
             # dial result does not ride along.
             state = "n/a "
+        elif check.get("ok"):
+            state = "ok "
         else:
-            state = "ok " if check.get("ok") else "FAIL"
+            # ``severity: warn`` (the unproven-listener finding): named, not gating.
+            state = "warn" if check.get("severity") == "warn" else "FAIL"
         # The shared clause hangs here with one separator spelling: the
         # sentences live in ``readiness``, so these lines and the readiness
         # readings cannot drift apart (design round 1, D3).
@@ -10882,25 +11599,57 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         else:
             clause = readiness_mod.informational_clause(check)
             detail_words = doctor_detail_words(str(check.get("detail", "")))
+            if check.get("check") == "listener_proof" and check.get("message"):
+                # The warning's own sentence; its ``detail`` stays a code (UX U8).
+                detail_words = str(check["message"])
+            elif check.get("endpoint_removed") and check.get("endpoint"):
+                # Said only when the address really left the row (UX U6): the
+                # ``bad_mac`` demotion, never an unauthenticated answer (review M1).
+                owner = str(check.get("device_name") or check.get("device_id") or "")
+                detail_words += f"; this device removed the address from {owner}'s record"
+        # Empty columns are dropped, not joined: a row with no endpoint printed two
+        # spaces where the address would be (UX U7).
+        # ``state`` keeps its padding ("ok " aligns with "FAIL"); only the columns
+        # after it collapse.
+        head = f"{state} " + " ".join(
+            str(part)
+            for part in (
+                check.get("check", ""),
+                check.get("device_id", ""),
+                check.get("endpoint", ""),
+                detail_words,
+            )
+            if part
+        )
         lines.append(
-            f"{state} {check.get('check', '')} {check.get('device_id', '')} "
-            f"{check.get('endpoint', '')} {detail_words}".rstrip()
+            head
             + (f" {check['latency_ms']}ms" if check.get("latency_ms") is not None else "")
             + (f" — {clause}" if clause else "")
         )
+        if check.get("check") == "listener_proof":
+            # The member cannot be dialled until it updates, so the remedy is the
+            # point of the row: printed, not left to ``--json``.
+            lines.extend(f"    - {remedy}" for remedy in check.get("remedies") or ())
     if not lines:
         lines.append("nothing to check: no networks, or no other members yet")
     if not payload.get("identity_present", True):
         lines.append(readiness_mod.NO_IDENTITY_LINE)
 
     def failure_words(check: Mapping[str, Any]) -> str:
+        if check.get("check") == "uplink":
+            return f"uplink: {check.get('detail', '') or 'failed'}"
         return (
             f"{check.get('check', '')}: "
             f"{doctor_detail_words(str(check.get('detail', ''))) or 'failed'}"
         )
 
+    # A ``severity: warn`` row (the unproven-listener finding) is NAMED but does not
+    # gate: the handshake row beside it already reports the failed dial, and an
+    # inbound link from that member can still be healthy.
     link_failures = [
-        failure_words(check) for check in checks if not check.get("ok") and check["class"] == "link"
+        failure_words(check)
+        for check in checks
+        if not check.get("ok") and check["class"] == "link" and check.get("severity") != "warn"
     ]
     payload_failures = [
         failure_words(check)
@@ -10923,6 +11672,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         "degraded": degraded,
         "payload_failures": payload_failures,
         "supervision_failures": supervision_failures,
+        "uplink": uplink_reading,
     }
     if not healthy:
         answer["code"] = "unhealthy"
@@ -10962,6 +11712,49 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
                     "this device"
                 )
     return _emit(args, answer, lines)
+
+
+def _uplink_reading() -> dict[str, Any]:
+    """This device's passive uplink reading (``network.uplink``); never raises.
+
+    A module attribute lookup at call time so tests inject a scripted reading
+    with ``monkeypatch`` instead of depending on the runner's real routes.
+    """
+    from local_operator.network import uplink as uplink_mod
+
+    try:
+        return uplink_mod.read_uplink()
+    except Exception:  # noqa: BLE001 — fail-safe: an unreadable uplink claims nothing
+        return uplink_mod.unknown_reading()
+
+
+def _uplink_rows(reading: Mapping[str, Any], checks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The ``uplink`` rows, or none at all when building them fails (fail-safe)."""
+    from local_operator.network import uplink as uplink_mod
+
+    try:
+        return uplink_mod.uplink_checks(reading, checks, names=_member_names())
+    except Exception:  # noqa: BLE001 — never let the new row break the old report
+        return []
+
+
+def _member_names() -> dict[str, str]:
+    """Device id -> member name across this device's networks, for row labels.
+
+    ``doctor``'s rows carry only the id; an uplink sentence that names a peer
+    reads its name. An unreadable store labels by id, never fails the report.
+    """
+    from local_operator.network import store
+
+    names: dict[str, str] = {}
+    try:
+        for record in store.list_networks():
+            for member in record.members:
+                if member.name:
+                    names.setdefault(member.device_id, member.name)
+    except Exception:  # noqa: BLE001 — labels only
+        return {}
+    return names
 
 
 def _ready_lines(checks: list[dict[str, Any]]) -> list[str]:
@@ -11028,6 +11821,11 @@ def _cmd_ready(args: argparse.Namespace) -> int:
     )
     payload = live if live is not None else _ready_locally(args)
     checks = list(payload.get("checks") or [])
+    # THIS DEVICE'S NETWORK FIRST: the same rows, and the same reason, as
+    # ``doctor`` (see ``network.uplink``).
+    uplink_reading = _uplink_reading()
+    if checks:
+        checks = _uplink_rows(uplink_reading, checks) + checks
     # THE ROW'S OWN STATE, ON THE ROW (F8 residual): `ready --json` is the
     # drill's acceptance surface, and a reader there scans ROWS, not the
     # aggregate — a reported-but-non-gating row must not read failure-shaped
@@ -11051,7 +11849,7 @@ def _cmd_ready(args: argparse.Namespace) -> int:
     # nothing admission-shaped or still-gating.
     failures = [_ready_failure(check) for check in readiness_mod.onboarding_failures(checks)]
     healthy = not failures and bool(payload.get("identity_present", True))
-    answer: dict[str, Any] = {**payload, "ok": healthy}
+    answer: dict[str, Any] = {**payload, "checks": checks, "ok": healthy, "uplink": uplink_reading}
     if not healthy:
         answer["code"] = "unhealthy"
         answer["message"] = "; ".join(failures) or "the device has no identity"
@@ -11365,6 +12163,7 @@ def _ready_locally(args: argparse.Namespace) -> dict[str, Any]:
         from local_operator.paths import config_dir
 
         checks.extend(readiness_mod.local_serve_daemon_rows(config_dir()))
+        checks.extend(readiness_mod.local_github_source_rows(config_dir()))
     return {
         "checks": checks,
         "identity_present": identity_file.exists(),
@@ -13070,7 +13869,9 @@ def _cmd_mcp(args: argparse.Namespace) -> int:
             # the state round trip and the apply's summary), printed rather than
             # re-derived here — the definitions verb's rule.
             lines.append(f"{label}: {item.get('message') or item.get('code') or 'no answer'}")
-            for outcome in ("installed", "updated"):
+            # ``withdrawn``: a mirror the peer removed because this device turned
+            # the server off — the peer's own answer, never what was asked.
+            for outcome in ("installed", "updated", "withdrawn"):
                 for row in item.get(outcome) or []:
                     if isinstance(row, dict):
                         lines.append(f"  {outcome} server {row.get('name')!r}")
@@ -13127,6 +13928,11 @@ def _cmd_mcp(args: argparse.Namespace) -> int:
         withheld = str(row.get("withheld") or "")
         if withheld:
             line += f" — will not travel: {mcpdefs.shape_likeness(withheld)}"
+        # A server this device turned off is not sent; its name goes out as a
+        # withdrawal instead (mcpdefs' explicit-withdrawal exception). Only for
+        # the device's own rows: a mirror is never sent from here either way.
+        if row.get("disabled") and not origin:
+            line += " — disabled: not sent; peers withdraw an unedited mirror of it"
         lines.append(line)
     if not lines:
         lines = ["no user-scope MCP servers on this device"]

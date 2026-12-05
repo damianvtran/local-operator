@@ -43,7 +43,12 @@ from .marker import (
     split_leading_marker,
     with_attachment_manifest,
 )
-from .pruning import prune_stale_frames, prune_tool_outputs, shed_frames_to_wire_budget
+from .pruning import (
+    idle_flush_ms_for_model,
+    prune_stale_frames,
+    prune_tool_outputs,
+    shed_frames_to_wire_budget,
+)
 from .thresholds import (
     CompactionSettings,
     compaction_context_tokens,
@@ -157,7 +162,12 @@ async def run_compaction_pass(
     # (1) Tool-output prune, in place, exactly as the session does before it
     # decides anything: a context the prune alone brought under the line
     # never buys a summary.
-    working, pruned = prune_tool_outputs(working, now_ms, last_activity_ms)
+    working, pruned = prune_tool_outputs(
+        working,
+        now_ms,
+        last_activity_ms,
+        idle_flush_ms=idle_flush_ms_for_model(model),
+    )
 
     # (2) Frame prune — opt-in per surface. ``None`` skips the call itself so
     # the default path performs no work here at all (see the setting).

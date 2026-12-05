@@ -2728,11 +2728,12 @@ class TestServiceDaemonRefresh:
         from local_operator.network import relay as relay_install
         from local_operator.team_bridge.connector import install as connector_install
         from local_operator.tunnels import install as tunnel_install
+        from local_operator.vpn import install as vpn_install
         from local_operator.wakes import install as wakes_install
 
         written: dict[str, str] = {}
         buffer = io.StringIO()
-        barrier = threading.Barrier(5)
+        barrier = threading.Barrier(7)
         breached: list[bool] = []
 
         def repair_for(name: str):
@@ -2758,8 +2759,12 @@ class TestServiceDaemonRefresh:
             (wakes_install, "wakes supervisor"),
             (relay_install, "network relay"),
             (connector_install, "bridge connector"),
+            (vpn_install, "vpn supervisor"),
         ):
             monkeypatch.setattr(module, "refresh_plist_if_stale", repair_for(name))
+        # The secret broker's roll step (2026-11-21) runs in the same concurrent
+        # walk; stubbed so no broker is touched.
+        monkeypatch.setattr(update_mod, "_refresh_secret_broker", repair_for("secret broker"))
 
         with redirect_stdout(buffer):
             assert update_mod.daemons_refresh_command() == 0
@@ -2772,6 +2777,8 @@ class TestServiceDaemonRefresh:
             "wakes supervisor",
             "network relay",
             "bridge connector",
+            "vpn supervisor",
+            "secret broker",
         )
         assert sorted(written) == sorted(names), "every daemon was repaired"
         assert len(breached) == len(names), "every repair reached the barrier"
@@ -2983,6 +2990,7 @@ class TestServiceDaemonRefresh:
         from local_operator.network import relay as relay_install
         from local_operator.team_bridge.connector import install as connector_install
         from local_operator.tunnels import install as tunnel_install
+        from local_operator.vpn import install as vpn_install
         from local_operator.wakes import install as wakes_install
 
         monkeypatch.setattr(update_mod, "_repair_refusal", _REAL_REPAIR_REFUSAL)
@@ -3017,6 +3025,7 @@ class TestServiceDaemonRefresh:
                 wakes_install,
                 relay_install,
                 connector_install,
+                vpn_install,
             ):
                 stack.enter_context(
                     patch.object(
@@ -3058,6 +3067,7 @@ class TestServiceDaemonRefresh:
         from local_operator.network import relay as relay_install
         from local_operator.team_bridge.connector import install as connector_install
         from local_operator.tunnels import install as tunnel_install
+        from local_operator.vpn import install as vpn_install
         from local_operator.wakes import install as wakes_install
 
         # Pin the macOS half of the platform table: this cell is about the macOS
@@ -3069,6 +3079,7 @@ class TestServiceDaemonRefresh:
             (wakes_install, launchd.PlistRefresh("wakes supervisor", "repaired")),
             (relay_install, launchd.PlistRefresh("network relay", "current")),
             (connector_install, launchd.PlistRefresh("bridge connector", "current")),
+            (vpn_install, launchd.PlistRefresh("vpn supervisor", "not-installed")),
         )
         with (
             patch.object(update_mod, "install_kind", return_value=InstallKind.UV_TOOL),
@@ -3078,6 +3089,13 @@ class TestServiceDaemonRefresh:
                 stack.enter_context(
                     patch.object(module, "refresh_plist_if_stale", return_value=outcome)
                 )
+            stack.enter_context(
+                patch.object(
+                    update_mod,
+                    "_refresh_secret_broker",
+                    return_value=launchd.PlistRefresh("secret broker", "current"),
+                )
+            )
             assert update_mod.daemons_refresh_command() == 0
         captured = capsys.readouterr()
         steps = update_mod._refresh_steps()
@@ -3091,6 +3109,8 @@ class TestServiceDaemonRefresh:
             update_mod._daemon_report_line("wakes supervisor", "refreshed"),
             update_mod._daemon_report_line("network relay", "already"),
             update_mod._daemon_report_line("bridge connector", "already"),
+            update_mod._daemon_report_line("vpn supervisor", "already"),
+            update_mod._daemon_report_line("secret broker", "already"),
         }
         assert captured.err.splitlines() == ["warning: tunnel daemon was not refreshed: boom"]
 

@@ -269,7 +269,10 @@ def test_a_peer_without_the_feature_string_is_never_asked(
     server_a, server_b, record = _rig(devices, monkeypatch)
     _grant(server_a, record, server_b.identity.device_id)
     link, reason = server_b.dial(
-        record.network_id, host=f"{devices[2]}:{devices[3]}", epoch=record.epoch
+        record.network_id,
+        host=f"{devices[2]}:{devices[3]}",
+        epoch=record.epoch,
+        expected_device=devices[0].identity.device_id,
     )
     assert link is not None, reason
     try:
@@ -1810,6 +1813,14 @@ def _serve_fleet(
         fleet.target = state["current"]
         fleet.kill(pid, sig)
 
+    # Step a fake monotonic clock in lockstep with ``sleep`` so tests whose
+    # daemon intentionally never moves (``answers=False``) exercise the full
+    # ``RELOAD_WAIT_S`` poll deadline without busy-spinning 45 real seconds.
+    clock = [0.0]
+
+    def _sleep(seconds: float) -> None:
+        clock[0] += max(seconds, 0.01)
+
     monkeypatch.setattr(services, "live_serve_daemons", fleet.scan)
     monkeypatch.setattr(services, "serve_daemon_reports", lambda: [])
     monkeypatch.setattr(
@@ -1820,7 +1831,8 @@ def _serve_fleet(
             scan=fleet.scan,
             kill=_kill,
             probe=lambda _record: None,
-            sleep=lambda _s: None,
+            sleep=_sleep,
+            monotonic=lambda: clock[0],
             stuck=lambda: [],
         ),
     )

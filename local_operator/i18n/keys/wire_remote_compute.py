@@ -37,6 +37,34 @@ def conflict() -> Msg:
     return Msg("wire.remote_compute.conflict", {})
 
 
+def delete_already(*, run_id: str) -> Msg:
+    return Msg("wire.remote_compute.delete_already", {"run_id": run_id})
+
+
+def delete_confirm(*, run_id: str, name: str) -> Msg:
+    return Msg("wire.remote_compute.delete_confirm", {"run_id": run_id, "name": name})
+
+
+def delete_confirm_unnamed(*, run_id: str) -> Msg:
+    return Msg("wire.remote_compute.delete_confirm_unnamed", {"run_id": run_id})
+
+
+def delete_declined(*, run_id: str) -> Msg:
+    return Msg("wire.remote_compute.delete_declined", {"run_id": run_id})
+
+
+def delete_in_flight(*, run_id: str) -> Msg:
+    return Msg("wire.remote_compute.delete_in_flight", {"run_id": run_id})
+
+
+def delete_needs_yes(*, run_id: str) -> Msg:
+    return Msg("wire.remote_compute.delete_needs_yes", {"run_id": run_id})
+
+
+def deleted(*, run_id: str) -> Msg:
+    return Msg("wire.remote_compute.deleted", {"run_id": run_id})
+
+
 def detached(*, run_id: str, network_id: str, idempotency_key: str) -> Msg:
     return Msg(
         "wire.remote_compute.detached",
@@ -128,16 +156,40 @@ def only_with(*, flag: str) -> Msg:
     return Msg("wire.remote_compute.only_with", {"flag": flag})
 
 
+def option_spot() -> Msg:
+    return Msg("wire.remote_compute.option_spot", {})
+
+
 def preview_not_enabled() -> Msg:
     return Msg("wire.remote_compute.preview_not_enabled", {})
+
+
+def refusal_conflict() -> Msg:
+    return Msg("wire.remote_compute.refusal_conflict", {})
 
 
 def replayed(*, run_id: str) -> Msg:
     return Msg("wire.remote_compute.replayed", {"run_id": run_id})
 
 
+def repo_no_remote() -> Msg:
+    return Msg("wire.remote_compute.repo_no_remote", {})
+
+
+def repo_not_https_remote() -> Msg:
+    return Msg("wire.remote_compute.repo_not_https_remote", {})
+
+
+def repo_unpushed_commit(*, detail: str) -> Msg:
+    return Msg("wire.remote_compute.repo_unpushed_commit", {"detail": detail})
+
+
 def retrying() -> Msg:
     return Msg("wire.remote_compute.retrying", {})
+
+
+def run_busy() -> Msg:
+    return Msg("wire.remote_compute.run_busy", {})
 
 
 def run_identity_mismatch(*, answered: str, asked_for: str) -> Msg:
@@ -145,6 +197,26 @@ def run_identity_mismatch(*, answered: str, asked_for: str) -> Msg:
         "wire.remote_compute.run_identity_mismatch",
         {"answered": answered, "asked_for": asked_for},
     )
+
+
+def run_limit() -> Msg:
+    return Msg("wire.remote_compute.run_limit", {})
+
+
+def run_limit_legacy() -> Msg:
+    return Msg("wire.remote_compute.run_limit_legacy", {})
+
+
+def slot_heading() -> Msg:
+    return Msg("wire.remote_compute.slot_heading", {})
+
+
+def slot_row(*, run_id: str, name: str) -> Msg:
+    return Msg("wire.remote_compute.slot_row", {"run_id": run_id, "name": name})
+
+
+def slot_row_unnamed(*, run_id: str) -> Msg:
+    return Msg("wire.remote_compute.slot_row_unnamed", {"run_id": run_id})
 
 
 def status_line(*, status: str) -> Msg:
@@ -175,6 +247,14 @@ def submitted(*, run_id: str, network_id: str) -> Msg:
     return Msg("wire.remote_compute.submitted", {"run_id": run_id, "network_id": network_id})
 
 
+def tier_cloud_run() -> Msg:
+    return Msg("wire.remote_compute.tier_cloud_run", {})
+
+
+def tier_dedicated() -> Msg:
+    return Msg("wire.remote_compute.tier_dedicated", {})
+
+
 def unknown_run() -> Msg:
     return Msg("wire.remote_compute.unknown_run", {})
 
@@ -185,3 +265,7 @@ def unreachable() -> Msg:
 
 def unreadable_envelope() -> Msg:
     return Msg("wire.remote_compute.unreadable_envelope", {})
+
+
+def yes_only_with_delete() -> Msg:
+    return Msg("wire.remote_compute.yes_only_with_delete", {})

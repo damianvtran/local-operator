@@ -200,6 +200,8 @@ COPIED_SIDECARS: tuple[str, ...] = (
 EXCLUDED_SIDECARS: tuple[str, ...] = (
     ".file-provenance",
     ".file-provenance.initialized.json",
+    ".guard-sealed",
+    ".guard-work-scope.json",
     ".session.pid",
     "subagent-roster.v1.json",
     "origin-scan.json",
@@ -382,7 +384,24 @@ def fork_session(
     # so a failure here discards the whole directory rather than leaving a fork
     # whose inherited ``attachment.json`` names a persona it cannot resolve.
     try:
+        from local_operator.network.move_team import inherit_fork_binding
+        from local_operator.session import temporary as _temporary
+
         _copy_roles_tree(parent_dir, fork_dir)
+        # Commit the authority last. A hard interruption can leave attachment
+        # bytes behind, but restore refuses them without this local record.
+        inherit_fork_binding(parent_dir, fork_dir)
+
+        # Preserve Guard privacy irreversibly across forks (MAJOR-2): a fork of
+        # a .guard-private session or a temporary chat inherits its history, so
+        # it MUST be permanently excluded from Guard even though temporary.json's
+        # deletion timer is intentionally not copied.
+        parent_private = os.path.lexists(
+            parent_dir / _temporary._GUARD_PRIVATE_MARK_NAME
+        ) or _temporary.is_marked(config_dir, parent_id)
+        if parent_private:
+            if not _temporary.mark_guard_private(config_dir, new_id, expected_session_dir=fork_dir):
+                raise ForkError("could not persist Guard privacy marker on forked session")
     except BaseException:
         # BaseException, not Exception: a cancelled or interrupted copy leaves
         # the same half-fork an I/O error does, and the discard cannot raise
@@ -786,6 +805,8 @@ def _rewrite_fork_goal_judge(fork_dir: Path) -> None:
     payload = read_goal_record(fork_dir)
     if payload is None:
         return
+    # Cloning is not authorization to run a second unattended goal chain.
+    payload["recover"] = False
     judge = payload.get("judge")
     payload["judge"] = {
         **(judge if isinstance(judge, dict) else {}),

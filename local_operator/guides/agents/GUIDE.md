@@ -73,6 +73,34 @@ override, resume replays its saved selector, including after restart. Inheritanc
 tracks the real parent/ancestor's current model; exact picks stay pinned. Neither
 form edits profiles or config. Receipts name the actual model and selection source.
 
+If the account does not have the starter, first call
+`agent(op="install", name="architect", scope="global")` and approve the install
+when asked. Then call `agent(op="update", name="architect", scope="global",
+suggested_model="provider/model-id", suggested_effort="high")` and approve the
+model/depth change on an attached surface. Update preserves an existing row's
+scope; `scope="global"` does not move a conversation-only install into the account.
+
+Reasoning uses levels like `high` or `auto`, not the shared `lo`/`med`/`hi` tiers.
+Omit fields that should stay as-is; set either to `"inherit"` to clear that field.
+Desktop profile reads can show these values; use `agent` to write them and its
+receipt's `backup_id` to request a revert in the same conversation. Suggestions
+don't change standalone chat, publish with instructions, or travel in a mesh definition.
+
+A role with `effort="default"` always inherits. Otherwise a per-run model or
+explicit inherit, then a per-run or roster tier, takes precedence. Without
+one of those choices, an eligible role suggestion wins over the role's shared
+tier and ordinary inheritance. A roster reasoning override can set just depth;
+the suggestion's own depth never applies to a different model. The receipt
+explains why an ineligible suggestion was skipped. If no suggestion qualifies
+before dispatch, the role uses its ordinary tier or inherited model. Once a
+request is sent, the existing pinned model retry and configured fallback
+policies apply; the role's tier is not added as a fallback.
+
+An attached team can keep using its last authorized preference, but only acquires
+a new suggestion provider on a local `/team` attach. Reattach after adding a
+suggestion or changing provider. Moving a session does not transfer this
+authorization.
+
 ## Separate sessions: the `sessions` tool, only when the user asked
 
 Default to `task`. A separate top-level session is a different tool with a
@@ -118,7 +146,7 @@ it — and where the tool is absent, the CLI fallback is `lop exec --workstream
 task(label="review-135", prompt="Review PR #135 ...", agent="reviewer")
 ```
 
-Roles resolve from the operator's registry first, then from packaged starters (`reviewer`, `coder`, `architect`, `manager`, `designer`, `scout`, `ux-reviewer`, `tui-designer`, `copy-reviewer`). An unknown name is not an error: it launches an ordinary full child.
+Roles resolve from the operator's registry first, then from packaged starters (`reviewer`, `coder`, `architect`, `manager`, `designer`, `scout`, `ux-reviewer`, `tui-designer`, `copy-reviewer`). `designer` is the consolidated Design + UX role (covering both visual craft and live interaction flows in one pass); `ux-reviewer`, `tui-designer`, and `copy-reviewer` remain focused specialist starters when a narrow pass is needed. An unknown name is not an error: it launches an ordinary full child.
 
 A role's tool allowlist is a capability boundary, not advice. A `reviewer` has no `edit`/`write` — it reads and runs tests but cannot alter what it reviews, which is what stops a reviewer from silently reviewing its own patch. Roles that do not coordinate also lose `task` (and every child loses `wake`); a child that can still start a background `bash` keeps `jobs` and `wait` for its own jobs, so it can block on one without going deaf to hub messages.
 
@@ -192,7 +220,7 @@ A role you author from a session is CONVERSATION-SCOPED by default. That is the 
 
 A clean local agent (top-level, or a subagent whose whole lineage read no untrusted input) creates, updates and reverts account agents/teams ITSELF: no owner wording, no card; the receipt shows the changed fields, diff and a separate revert call (`op='revert'`, `backup_id=…`). A hub-linked row is no exception: the write edits your local copy, and publishing is a separate step. A run that read a peer, Team Bridge or remote prompt files a proposal instead (Agents → <name>); the user's explicit "yes" in a later clean turn, or the card, applies it, and a trusted pending proposal may be applied with `profile_proposal op=apply`. Packaged reset/install/sync/promote keep their explicit approval card. Edit long instructions losslessly: `op='show'` prints a short field whole and a long one as a pointer; read the long one page by page with `field=<name> part=1..K` (each page states the revision, the field's sha256 and its exact span, and the pages concatenate exactly). Patch with `edits=[{field, old, new}]` (omit `old` to append) — they apply to the stored text, so nothing you did not name is lost. A whole rewrite that drops lines needs `replace=true` — your own acknowledgement that the removal is intended, distinct from `confirm_replace`, the person's confirmation for other operations — plus that `base_revision`.
 
-That gate is discipline, not a boundary: it stops an agent from silently rewriting the account-wide definitions every later conversation inherits, and it does not stop a same-uid shell (sandboxing is a tracked follow-up).
+That gate is discipline, not a boundary: it stops an agent from silently rewriting the account-wide definitions every later conversation inherits, and it does not stop a same-uid shell (sandboxing is a tracked follow-up). No auto mode answers it: `/approvals auto` and `--yolo` leave the card standing, as they do a community post. A typed `apply pp_…` is the card-free route, but only from a local attach (such as a local pane or CLI prompt) — a remote prompt (relayed phone, mesh drive, peer send) is stamped as not the owner's typing, so it waits for the card, which requires a capability proof or verified operator/device signature (an unpaired phone cannot answer).
 
 Account rows are never migrated, rewritten or deleted by this mechanism. A conversation role can shadow nothing: a create whose name already exists in the account is refused with reuse guidance, because a session row would otherwise change what `task(agent=<name>)` launches here.
 

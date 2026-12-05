@@ -1073,6 +1073,70 @@ async def test_mock_client_ask_marker_settles_after_its_tool_result() -> None:
     ]
 
 
+async def test_mock_client_markers_ignore_an_ephemeral_request_tail() -> None:
+    """A request-local ``_ephemeral`` tail is not the user's instruction.
+
+    The voice session appends its spoken-summary note as the LAST request
+    message of a dictated turn (flagged ``_ephemeral``, never stored). Reading
+    that tail as the newest message answered the dictated turn at once with no
+    tool call, so a steer landed on a finished turn (QA round 2, Q1).
+    """
+    client = MockClient()
+    note = Message.user("(the spoken-summary note)")
+    note._ephemeral = True
+    dictated = Message.user("please [bash:1] list files")
+
+    # The dictated text still selects the marker with the note behind it.
+    events = await _collect(
+        client.stream(ChatRequest(model=_spec("test", "mock"), messages=[dictated, note]), None)
+    )
+    tool_events = [e for e in events if isinstance(e, StreamToolCallDelta)]
+    assert tool_events[0].name == "bash"
+    assert json.loads("".join(e.argument_delta for e in tool_events if e.argument_delta)) == {
+        "command": "sleep 1"
+    }
+    assert events[-1].stop_reason == "toolUse"
+
+    # No ephemeral tail: the same message behaves identically.
+    plain = await _collect(
+        client.stream(
+            ChatRequest(
+                model=_spec("test", "mock"), messages=[Message.user("please [bash:1] list files")]
+            ),
+            None,
+        )
+    )
+    plain_events = [e for e in plain if isinstance(e, StreamToolCallDelta)]
+    assert plain_events[0].name == "bash"
+    assert json.loads("".join(e.argument_delta for e in plain_events if e.argument_delta)) == {
+        "command": "sleep 1"
+    }
+    assert plain[-1].stop_reason == "toolUse"
+
+    # And the note is not "the newest message": once the tool result is the
+    # newest real message the turn completes, exactly as without the note.
+    settled = await _collect(
+        client.stream(
+            ChatRequest(
+                model=_spec("test", "mock"),
+                messages=[
+                    dictated,
+                    Message(
+                        role="tool",
+                        tool_call_id="call_mock_bash",
+                        tool_name="bash",
+                        content=[TextContent(text="done")],
+                    ),
+                    note,
+                ],
+            ),
+            None,
+        )
+    )
+    assert not [e for e in settled if isinstance(e, StreamToolCallDelta)]
+    assert settled[-1].stop_reason == "stop"
+
+
 async def test_mock_client_hang_branch_never_ends_the_stream() -> None:
     """``[hang]``: the one request that never returns — the drain's reap shape.
 
@@ -1586,6 +1650,425 @@ async def test_openai_api_key_gpt5_uses_public_responses_end_to_end() -> None:
     # output_tokens_details.reasoning_tokens is the thinking slice of output.
     assert usage.reasoning_tokens == 4
     assert events[-1].stop_reason == "toolUse"
+
+
+@pytest.mark.parametrize(
+    ("provider", "model_id", "base_url", "api_mode", "placement"),
+    [
+        ("openai", "gpt-6.2-astra", "https://api.openai.com/v1", "responses", "input"),
+        ("openai", "gpt-6.10-sol", "https://api.openai.com/v1", "responses", "input"),
+        ("openai", "gpt-6.2-sol", "https://gateway.invalid/v1", "responses", "instructions"),
+        ("openrouter", "gpt-6.2-sol", "https://api.openai.com/v1", "responses", "instructions"),
+        ("openai", "gpt-6.2-unknown", "https://api.openai.com/v1", "responses", "instructions"),
+        ("openai", "gpt-6.2-sol", "https://api.openai.com/v1", "chat_completions", "chat"),
+        ("openai-device", "gpt-6.2-sol", "https://api.openai.com/v1", "codex", "input"),
+        ("openai", "gpt-6.2-sol", "https://gateway.invalid/v1", "codex", "instructions"),
+    ],
+)
+async def test_responses_developer_instructions_are_scoped_to_official_models_and_endpoint(
+    provider: str, model_id: str, base_url: str, api_mode: str, placement: str
+) -> None:
+    from local_operator.model.configure import build_model_spec
+    from local_operator.providers.clients import CODEX_RESPONSES_URL
+
+    captured: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["url"] = str(request.url)
+        captured["body"] = json.loads(request.content)
+        stream = (
+            _sse([{"choices": [{"delta": {}, "finish_reason": "stop"}]}])
+            if placement == "chat"
+            else _public_responses_sse()
+        )
+        return httpx.Response(200, content=stream, headers={"content-type": "text/event-stream"})
+
+    # Official models resolve through the same discovery fallback as a session.
+    # Force Responses only for the negative controls so we exercise the body gate.
+    spec = build_model_spec(provider, model_id)
+    if placement == "instructions" and not spec.supports_responses_api:
+        spec = spec.model_copy(update={"supports_responses_api": True})
+    request = ChatRequest(
+        model=spec, system_blocks=["Reusable guidance."], messages=[Message.user("hi")]
+    )
+    access = (
+        OAuthAccess(access_token="fixture", credential_id=1, org_id="org", kind="oauth")
+        if api_mode == "codex"
+        else None
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = OpenAICompatClient(
+            base_url, http_client=http, openai_api="responses" if access else api_mode
+        )
+        await _collect(client.stream(request, "fixture", access))
+
+    body = captured["body"]
+    if placement == "chat":
+        assert captured["url"] == f"{base_url}/chat/completions"
+        assert body["messages"][0] == {"role": "system", "content": "Reusable guidance."}
+        assert "instructions" not in body and "input" not in body
+    else:
+        assert captured["url"] == (CODEX_RESPONSES_URL if access else f"{base_url}/responses")
+        if placement == "input":
+            assert "instructions" not in body
+            assert body["input"][0] == {
+                "type": "message",
+                "role": "developer",
+                "content": [{"type": "input_text", "text": "Reusable guidance."}],
+            }
+            assert body["input"][1]["role"] == "user"
+        else:
+            assert body["instructions"] == "Reusable guidance."
+            assert body["input"][0]["role"] == "user"
+
+
+@pytest.mark.parametrize(
+    ("provider", "model_id", "base_url", "api_mode", "placement"),
+    [
+        ("openrouter", "openai/gpt-6.2-sol", "https://openrouter.ai/api/v1", "responses", "input"),
+        ("openrouter", "OpenAI/gpt-6.2-sol", "https://openrouter.ai/api/v1", "responses", "input"),
+        (
+            "openrouter",
+            "openai/gpt-6.2-astra",
+            "https://openrouter.ai/api/v1",
+            "responses",
+            "input",
+        ),
+        ("openai", "gpt-6.2-sol", "http://127.0.0.1:8080/v1", "responses", "input"),
+        ("openrouter", "OpenAI/gpt-6.2-sol", "http://127.0.0.1:8080/v1", "responses", "input"),
+        ("openai", "gpt-6.2-sol", "http://localhost:8080/v1", "responses", "input"),
+        ("openai", "gpt-6.2-sol", "http://[::1]:8080/v1", "responses", "input"),
+        ("openrouter", "openai/gpt-6.2-sol", "http://127.0.0.1:8080/v1", "responses", "input"),
+        ("openrouter", "openai/gpt-6.2-sol", "http://localhost:8080/v1", "responses", "input"),
+        ("openrouter", "openai/gpt-6.2-sol", "http://[::1]:8080/v1", "responses", "input"),
+        # Negative controls: unsupported model, non-openai/ OpenRouter model,
+        # unprefixed OpenRouter model, spoofed loopback host, and Codex custom base.
+        ("openai", "gpt-6.2-unknown", "http://127.0.0.1:8080/v1", "responses", "instructions"),
+        (
+            "openrouter",
+            "anthropic/claude-4.5",
+            "http://127.0.0.1:8080/v1",
+            "responses",
+            "instructions",
+        ),
+        (
+            "openrouter",
+            "anthropic/claude-4.5",
+            "https://openrouter.ai/api/v1",
+            "responses",
+            "instructions",
+        ),
+        ("openrouter", "gpt-6.2-sol", "https://openrouter.ai/api/v1", "responses", "instructions"),
+        ("openrouter", "gpt-6.2-sol", "http://localhost:8080/v1", "responses", "instructions"),
+        (
+            "openai",
+            "gpt-6.2-sol",
+            "http://127.0.0.1.evil.invalid/v1",
+            "responses",
+            "instructions",
+        ),
+        (
+            "openrouter",
+            "openai/gpt-6.2-sol",
+            "https://openrouter.ai.evil.com/api/v1",
+            "responses",
+            "instructions",
+        ),
+        (
+            "openai",
+            "gpt-6.2-sol",
+            "http://127.0.0.1@evil.invalid/v1",
+            "responses",
+            "instructions",
+        ),
+        (
+            "openai",
+            "gpt-6.2-sol",
+            "http://[bad]@evil.invalid/v1",
+            "responses",
+            "instructions",
+        ),
+        (
+            "openai",
+            "gpt-6.2-sol",
+            "http://gwuser:pass[1]@gateway.invalid/v1",
+            "responses",
+            "instructions",
+        ),
+        (
+            "openai",
+            "gpt-6.2-sol",
+            "http://user:pw@127.0.0.1:8080/v1",
+            "responses",
+            "instructions",
+        ),
+        (
+            "openai",
+            "gpt-6.2-sol",
+            "http://@127.0.0.1:8080/v1",
+            "responses",
+            "instructions",
+        ),
+        (
+            "openai",
+            "gpt-6.2-sol",
+            "http://127.0.0.1:8080/v1/responses?x=1",
+            "responses",
+            "instructions",
+        ),
+        (
+            "openai",
+            "gpt-6.2-sol",
+            "http://127.0.0.1:8080/v1/responses#frag",
+            "responses",
+            "instructions",
+        ),
+        ("openai", "gpt-6.2-sol", "http://127.0.0.1:8080/v1", "codex", "instructions"),
+    ],
+)
+async def test_responses_developer_instructions_support_openrouter_and_loopback_proxies(
+    provider: str, model_id: str, base_url: str, api_mode: str, placement: str
+) -> None:
+    from local_operator.model.configure import build_model_spec
+    from local_operator.providers.clients import CODEX_RESPONSES_URL
+
+    captured: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["url"] = str(request.url)
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(
+            200,
+            content=_public_responses_sse(),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    spec = build_model_spec(provider, model_id)
+    if not spec.supports_responses_api:
+        spec = spec.model_copy(update={"supports_responses_api": True})
+    request = ChatRequest(
+        model=spec, system_blocks=["Reusable guidance."], messages=[Message.user("hi")]
+    )
+    access = (
+        OAuthAccess(access_token="fixture", credential_id=1, org_id="org", kind="oauth")
+        if api_mode == "codex"
+        else None
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = OpenAICompatClient(
+            base_url, http_client=http, openai_api="responses" if access else api_mode
+        )
+        await _collect(client.stream(request, "fixture", access))
+
+    body = captured["body"]
+    expected_url = CODEX_RESPONSES_URL if access else str(httpx.URL(f"{base_url}/responses"))
+    assert captured["url"] == expected_url
+    if placement == "input":
+        assert "instructions" not in body
+        assert body["input"][0] == {
+            "type": "message",
+            "role": "developer",
+            "content": [{"type": "input_text", "text": "Reusable guidance."}],
+        }
+        assert body["input"][1]["role"] == "user"
+    else:
+        assert body["instructions"] == "Reusable guidance."
+        assert body["input"][0]["role"] == "user"
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "https://openrouter.ai.evil.com/api/v1/responses",
+        "http://127.0.0.1@evil.invalid/v1",
+        "http://127.0.0.1@evil.invalid/v1/responses",
+        "http://[bad]@evil.invalid/v1",
+        "http://[bad]@evil.invalid/v1/responses",
+        "http://gwuser:pass[1]@gateway.invalid/v1",
+        "http://gwuser:pass[1]@gateway.invalid/v1/responses",
+        "http://user:pw@127.0.0.1:8080/v1/responses",
+        "http://@127.0.0.1:8080/v1/responses",
+        "http://127.0.0.1:8080/v1/responses?x=1",
+        "http://127.0.0.1:8080/v1/responses?",
+        "http://127.0.0.1:8080/v1/responses#frag",
+        "http://127.0.0.1:8080/v1/responses#",
+        "http://127.0.0.1:badport/v1/responses",
+        "http://127.0.0.1:99999/v1/responses",
+        "http://127.0.0.1:0/v1/responses",
+        "http://[::1/v1/responses",
+        "http://127.0.0.1:8080/v1/chat/completions",
+        "http://127.0.0.1:8080/v1/myresponses",
+        "http://127.0.0.1:8080/v1/responses/extra",
+    ],
+)
+@pytest.mark.parametrize(
+    ("provider", "model_id"),
+    [
+        ("openai", "gpt-6.2-sol"),
+        ("openrouter", "openai/gpt-6.2-sol"),
+        ("openrouter", "OpenAI/gpt-6.2-sol"),
+    ],
+)
+def test_uses_developer_instructions_rejects_adversarial_and_malformed_endpoints(
+    provider: str, model_id: str, endpoint: str
+) -> None:
+    from local_operator.model.configure import build_model_spec
+
+    spec = build_model_spec(provider, model_id)
+    client = OpenAICompatClient("http://127.0.0.1:8080/v1", openai_api="responses")
+    assert client._uses_developer_instructions(spec, endpoint) is False
+
+
+@pytest.mark.parametrize(
+    (
+        "model_id",
+        "discovered_only",
+        "base_url",
+        "api_mode",
+        "route",
+        "developer_prefix",
+        "cache_key",
+        "retention",
+    ),
+    [
+        ("gpt-6.2-sol", True, None, "responses", "responses", True, False, None),
+        ("gpt-6.2-sol", True, None, "chat_completions", "chat/completions", False, False, None),
+        (
+            "gpt-6.2-sol",
+            True,
+            "https://gateway.invalid/v1",
+            "responses",
+            "chat/completions",
+            False,
+            False,
+            None,
+        ),
+        (
+            "gpt-6.2-sol",
+            True,
+            "http://127.0.0.1:8080/v1",
+            "responses",
+            "chat/completions",
+            False,
+            False,
+            None,
+        ),
+        ("gpt-6.1-sol", True, None, "responses", "responses", False, True, None),
+        ("gpt-5.6-sol", False, None, "responses", "responses", False, True, None),
+        ("gpt-6.2-sol", False, None, "responses", "responses", True, True, None),
+        ("gpt-6.2-sol", False, None, "chat_completions", "chat/completions", False, True, None),
+        (
+            "gpt-6.2-sol",
+            False,
+            "https://gateway.invalid/v1",
+            "responses",
+            "responses",
+            False,
+            True,
+            "24h",
+        ),
+        (
+            "gpt-6.2-sol",
+            False,
+            "http://127.0.0.1:8080/v1",
+            "responses",
+            "responses",
+            True,
+            True,
+            "24h",
+        ),
+    ],
+    ids=[
+        "default-responses",
+        "explicit-chat",
+        "custom-base",
+        "discovered-loopback",
+        "older-discovered",
+        "catalogue",
+        "curated-responses",
+        "curated-explicit-chat",
+        "curated-custom-base",
+        "curated-loopback",
+    ],
+)
+async def test_openai_model_preserves_endpoint_and_cache_key_contract(
+    model_id: str,
+    discovered_only: bool,
+    base_url: str | None,
+    api_mode: str,
+    route: str,
+    developer_prefix: bool,
+    cache_key: bool,
+    retention: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from local_operator.model import configure, discovery, prices, registry
+
+    captured: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["url"] = str(request.url)
+        captured["body"] = json.loads(request.content)
+        stream = (
+            _public_responses_sse()
+            if request.url.path.endswith("/responses")
+            else _sse([{"choices": [{"delta": {}, "finish_reason": "stop"}]}])
+        )
+        return httpx.Response(200, content=stream, headers={"content-type": "text/event-stream"})
+
+    # Public /v1/models can expose an ID before either catalogue has a row.
+    # Hide the bundled row as well as live pricing for those cases, so curating
+    # the ID cannot mask the discovery-only fallback or change its assertions.
+    if discovered_only:
+        monkeypatch.delitem(registry.openai_models, model_id, raising=False)
+    monkeypatch.setattr(configure, "_catalogue_credential", lambda *a, **kw: ("", False, None))
+    monkeypatch.setattr(
+        discovery,
+        "available_models",
+        lambda *a, **kw: ([discovery.DiscoveredModel(model_id)], "live"),
+    )
+    monkeypatch.setattr(prices, "price_catalogue_row", lambda *a, **kw: None)
+    configure.invalidate_model_info_cache()
+    try:
+        spec = configure.build_model_spec("openai", model_id)
+    finally:
+        configure.invalidate_model_info_cache()
+    if base_url is not None:
+        spec = spec.model_copy(update={"base_url": base_url})
+    request = ChatRequest(
+        model=spec,
+        system_blocks=["Reusable guidance."],
+        messages=[Message.user("hi")],
+        prompt_cache_key="lineage-123",
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = client_for_spec(spec, http_client=http, openai_api=api_mode)
+        await _collect(client.stream(request, "fixture"))
+
+    assert captured["url"] == f"{base_url or 'https://api.openai.com/v1'}/{route}"
+    body = captured["body"]
+    if retention is None:
+        assert "prompt_cache_retention" not in body
+    else:
+        assert body["prompt_cache_retention"] == retention
+    if cache_key:
+        assert body["prompt_cache_key"] == "lineage-123"
+    else:
+        assert "prompt_cache_key" not in body
+    if developer_prefix:
+        assert "instructions" not in body
+        assert body["input"][0] == {
+            "type": "message",
+            "role": "developer",
+            "content": [{"type": "input_text", "text": "Reusable guidance."}],
+        }
+        assert body["input"][1]["role"] == "user"
+    elif route == "responses":
+        assert body["instructions"] == "Reusable guidance."
+        assert body["input"][0]["role"] == "user"
+    else:
+        assert body["messages"][0] == {"role": "system", "content": "Reusable guidance."}
+        assert "instructions" not in body and "input" not in body
 
 
 def _enum_members(node: Any) -> list[Any]:
@@ -3289,6 +3772,132 @@ def test_cache_markers_fall_back_to_the_previous_user_turn_without_frames() -> N
         )
     )
     assert "cache_control" in anthropic_body["messages"][0]["content"][-1]
+
+
+def test_tail_cache_breakpoint_skips_trailing_ephemeral_frame_on_both_clients() -> None:
+    """A trailing ephemeral frame (e.g. PendingTurn's transient body frame)
+    vanishes after the turn settles. Both AnthropicClient and
+    OpenAICompatClient must place the tail cache_control breakpoint on the last
+    persistent message before it (and keep prev_user on persistent turns),
+    falling back to the ephemeral frame only if no persistent message exists."""
+    frame = Message.user("ephemeral admitted body")
+    frame._ephemeral = True
+    assert "_ephemeral" not in frame.model_dump()
+
+    history = [
+        Message.user("earlier persistent turn"),
+        Message.assistant("earlier reply"),
+        Message.user("persistent wake card"),
+        frame,
+    ]
+    spec_oai = _spec(provider="radient", model_id="anthropic/claude-sonnet-5.5")
+    spec_oai.supports_prompt_cache = True
+    oai_body = OpenAICompatClient("https://api.radienthq.com/v1")._build_body(
+        ChatRequest(model=spec_oai, system_blocks=["instructions", "inventory"], messages=history)
+    )
+    assert "_ephemeral" not in json.dumps(oai_body)
+    oai_conv = [m for m in oai_body["messages"] if m["role"] != "system"]
+    # Index 0 = earlier persistent user, index 2 = persistent wake card, index 3 = ephemeral frame
+    assert _marked_message_indices(oai_conv) == [0, 2]
+    assert "cache_control" not in json.dumps(oai_conv[3])
+
+    anth_body = AnthropicClient()._build_body(
+        ChatRequest(
+            model=_spec(provider="anthropic"),
+            system_blocks=["instructions", "inventory", "skills", "env"],
+            messages=history,
+        )
+    )
+    assert "_ephemeral" not in json.dumps(anth_body)
+    assert _marked_message_indices(anth_body["messages"]) == [0, 2]
+    assert "cache_control" not in json.dumps(anth_body["messages"][3])
+
+    # Degenerate frame-only request falls back to marking the ephemeral message.
+    only_oai = OpenAICompatClient("https://api.radienthq.com/v1")._build_body(
+        ChatRequest(model=spec_oai, system_blocks=["instructions", "inventory"], messages=[frame])
+    )
+    only_oai_conv = [m for m in only_oai["messages"] if m["role"] != "system"]
+    assert _marked_message_indices(only_oai_conv) == [0]
+
+    only_anth = AnthropicClient()._build_body(
+        ChatRequest(
+            model=_spec(provider="anthropic"),
+            system_blocks=["instructions", "inventory"],
+            messages=[frame],
+        )
+    )
+    assert _marked_message_indices(only_anth["messages"]) == [0]
+
+
+def test_deep_image_keeps_both_settled_and_prev_user_within_breakpoint_cap() -> None:
+    """When an image sits deep in history behind newer text turns, ``prev_user``
+    is strictly AFTER ``settled``'s message. Both AnthropicClient and
+    OpenAICompatClient must keep BOTH ``settled`` and ``prev_user`` (plus tail)
+    so a tail miss does not collapse 200k tokens back to the old image, while
+    trimming trailing system markers to stay <= MAX_CACHE_BREAKPOINTS (4)."""
+    deep_history = [
+        Message.user("task"),
+        Message.user("old screenshot", [_tiny_frame("b2xk")]),
+        Message.assistant("analyzed"),
+        Message.user("follow-up 1"),
+        Message.assistant("reply 1"),
+        Message.user("follow-up 2"),
+        Message.assistant("reply 2"),
+        Message.user("follow-up 3"),
+    ]
+    # Anthropic wire: settled=0 (before image at 1),
+    # prev_user=5 (follow-up 2), tail=7 (follow-up 3).
+    anth_body = AnthropicClient()._build_body(
+        ChatRequest(
+            model=_spec(provider="anthropic"),
+            system_blocks=["instructions", "inventory", "skills", "env"],
+            messages=deep_history,
+        )
+    )
+    assert _marked_message_indices(anth_body["messages"]) == [0, 5, 7]
+    anth_sys_marked = [e for e in anth_body["system"] if "cache_control" in e]
+    assert len(anth_sys_marked) == 1  # trimmed from 2 -> 1 to fit 1 + 3 <= 4
+    assert len(anth_sys_marked) + 3 <= AnthropicClient.MAX_CACHE_BREAKPOINTS
+
+    # OpenAICompatClient wire: 4 system messages (indices 0..3) + conversation (4..11).
+    # settled=4 (task, before image at 5), prev_user=9 (follow-up 2), tail=11 (follow-up 3).
+    spec_oai = _spec(provider="radient", model_id="anthropic/claude-sonnet-5.5")
+    spec_oai.supports_prompt_cache = True
+    oai_body = OpenAICompatClient("https://api.radienthq.com/v1")._build_body(
+        ChatRequest(
+            model=spec_oai,
+            system_blocks=["instructions", "inventory", "skills", "env"],
+            messages=deep_history,
+        )
+    )
+    oai_sys = [m for m in oai_body["messages"] if m["role"] == "system"]
+    oai_conv = [m for m in oai_body["messages"] if m["role"] != "system"]
+    assert _marked_message_indices(oai_conv) == [0, 5, 7]
+    oai_sys_marked = [m for m in oai_sys if "cache_control" in json.dumps(m.get("content"))]
+    assert len(oai_sys_marked) == 1  # trimmed from 2 -> 1 to fit 1 + 3 <= 4
+    total_oai = len(_marked_message_indices(oai_body["messages"]))
+    assert total_oai <= OpenAICompatClient.MAX_CACHE_BREAKPOINTS
+
+    # Nested tool_result screenshot deep in history on Anthropic wire too.
+    nested_deep = [
+        *_anthropic_frame_history("ZnJhbWU="),
+        Message.assistant("done with screenshots"),
+        Message.user("later text turn 1"),
+        Message.assistant("later reply 1"),
+        Message.user("later text turn 2"),
+    ]
+    nested_body = AnthropicClient()._build_body(
+        ChatRequest(
+            model=_spec(provider="anthropic"),
+            system_blocks=["instructions", "inventory", "skills", "env"],
+            messages=nested_deep,
+        )
+    )
+    # settled=3 (assistant tool_use before newest nested image at 4),
+    # prev_user=6 (later text turn 1), tail=8 (later text turn 2).
+    assert _marked_message_indices(nested_body["messages"]) == [3, 6, 8]
+    nested_sys_marked = [e for e in nested_body["system"] if "cache_control" in e]
+    assert len(nested_sys_marked) + 3 <= AnthropicClient.MAX_CACHE_BREAKPOINTS
 
 
 def test_openai_compat_chat_body_carries_prompt_cache_key():
@@ -5505,9 +6114,9 @@ def test_anthropic_tool_choice_none_without_tools_sends_no_tool_choice_key() -> 
 
 
 def test_other_wires_keep_a_literal_none_with_tools() -> None:
-    """The mapping is Anthropic-only. OpenAI-compatible wires document no
-    cache penalty for tool_choice, and Gemini's mode MUST stay NONE because
-    its default with tools present is to allow calls."""
+    """Non-Gemini OpenAI-compatible wires keep a literal ``none``; native
+    Google/Gemini wires map ``none`` with non-empty tools to ``AUTO`` so
+    Gemini does not strip Position #2 (``tools``) and invalidate the prefix."""
     openai_request = ChatRequest(
         model=_spec(provider="openai"),
         messages=[Message.user("why?")],
@@ -5526,32 +6135,40 @@ def test_other_wires_keep_a_literal_none_with_tools() -> None:
         tool_choice="none",
     )
     body = GoogleClient()._build_body(google_request)
-    assert body["toolConfig"]["functionCallingConfig"]["mode"] == "NONE"
+    assert body["toolConfig"]["functionCallingConfig"]["mode"] == "AUTO"
 
 
-def test_google_emits_tools_and_pins_function_calling_to_none() -> None:
-    """Gemini has no tool_choice field; it takes the mode under
-    toolConfig.functionCallingConfig. Before the aside sent tools this branch
-    was never reached with tools present, so the mode defaulted to AUTO. Now
-    that an aside sends the live tools with tool_choice="none", the mode MUST
-    be pinned to NONE or the aside could newly call a tool."""
-    request = ChatRequest(
-        model=_spec(provider="google", model_id="gemini-2.5-pro"),
-        messages=[Message.user("why?")],
-        tools=_aside_tools(),
-        tool_choice="none",
+def test_google_emits_tools_and_preserves_auto_for_warm_prefix_none() -> None:
+    """Gemini with non-empty tools maps ``tool_choice="none"`` to ``AUTO``,
+    matching ``AnthropicClient`` so warm-prefix forks read the cached prefix
+    instead of stripping Position #2 (``tools``)."""
+    turn = GoogleClient()._build_body(
+        ChatRequest(
+            model=_spec(provider="google", model_id="gemini-2.5-pro"),
+            messages=[Message.user("why?")],
+            tools=_aside_tools(),
+            tool_choice="auto",
+        )
     )
-    body = GoogleClient()._build_body(request)
-    decls = body["tools"][0]["function_declarations"]
+    aside = GoogleClient()._build_body(
+        ChatRequest(
+            model=_spec(provider="google", model_id="gemini-2.5-pro"),
+            messages=[Message.user("why?")],
+            tools=_aside_tools(),
+            tool_choice="none",
+        )
+    )
+    decls = aside["tools"][0]["function_declarations"]
     assert [d["name"] for d in decls] == ["bash", "read"]
-    assert body["toolConfig"]["functionCallingConfig"]["mode"] == "NONE"
+    assert aside["toolConfig"]["functionCallingConfig"]["mode"] == "AUTO"
+    assert aside == turn
 
 
 def test_google_function_calling_mode_maps_auto_and_required() -> None:
     cases: list[tuple[Literal["auto", "none", "required"], str]] = [
         ("auto", "AUTO"),
         ("required", "ANY"),
-        ("none", "NONE"),
+        ("none", "AUTO"),
     ]
     for choice, mode in cases:
         body = GoogleClient()._build_body(

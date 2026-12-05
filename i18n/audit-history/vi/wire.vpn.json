@@ -1,0 +1,95 @@
+{
+  "schema": 1,
+  "locale": "vi",
+  "namespace": "wire.vpn",
+  "history_sha256": "e00d54253b2af6d5227ed99a56f7287228c052bc63f78763e6e3efdab7675118",
+  "entries": [
+    {
+      "locale": "vi",
+      "namespace": "wire.vpn",
+      "source_sha256": "a0c98ee9faa5d1e7cdf64e4e75b843a4e0fc1b94c1111273d56cdf9a19922589",
+      "target_sha256": "38759a38411b49de17d437cc3a76882655faf5ff6492c511ffc6762a63180dd2",
+      "translator": {
+        "agent": "i18n-translator (session f7728e42-d430-4f08-9769-b18d26b501f5)",
+        "session": "f7728e42-d430-4f08-9769-b18d26b501f5",
+        "model": null,
+        "date": "2026-11-30"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (independent subagent, session 359c5715-868f-425e-8131-cd1fa8750413)",
+        "session": "359c5715-868f-425e-8131-cd1fa8750413",
+        "model": "google/gemini (exact served id undeclared in subagent runtime)",
+        "date": "2026-11-30",
+        "independent_from_translator_session": "f7728e42-d430-4f08-9769-b18d26b501f5",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "Independent audit of all 15 wire.vpn keys (vi): 0 BLOCKER, 0 MAJOR, 0 MINOR. Tokens, widths <=29, safety facts, glossary (tunnel/hồ sơ/giám sát), NFC and uy orthography verified. No edits made by auditor."
+    },
+    {
+      "locale": "vi",
+      "namespace": "wire.vpn",
+      "source_sha256": "22b82b8ae9f946a98882b8097446a6edee1183342d0d48a0e0d80313922c9959",
+      "target_sha256": "d534a290b500dab195e17649ad26941c31e16f65c53acb36c715adf46bff98a6",
+      "translator": {
+        "agent": "i18n-translator (gpt-6.2-sol + prior f7728e42)",
+        "model": "openai/gpt-6.2-sol (4 alert keys); google/gemini-4-neon (15 settings keys)",
+        "date": "2026-11-30"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (independent lop exec)",
+        "model": "anthropic/claude-sonnet-5-5",
+        "date": "2026-11-30",
+        "result": "passed",
+        "findings": 1,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "19/19 keys audited; placeholders {profile}/{minutes} and VPN/SSO/MFA/macOS/caffeinate/lop vpn discover/AWS VPN Client/0/600 intact; labels <=29 cells; safety boundaries preserved. Nit: 'khi rảnh' colloquial for idle; non-blocking."
+    },
+    {
+      "locale": "vi",
+      "namespace": "wire.vpn",
+      "source_sha256": "ef44a4a47426e48992738699478ae7c39a06cb7c8f51979c9d855e05c455098c",
+      "target_sha256": "82ca30bf5340e89b0586351fc4867a86a1f9a533db5a0069fea89f35f7d944a2",
+      "translator": {
+        "agent": "i18n-translator (gpt-6.2-sol + prior f7728e42)",
+        "model": "openai/gpt-6.2-sol (11 alert/error keys); google/gemini-4-neon (15 settings keys)",
+        "date": "2026-11-30"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (independent lop exec)",
+        "model": "anthropic/claude-sonnet-5-5",
+        "date": "2026-11-30",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "26/26 keys; 19 prior keys unchanged vs HEAD; 7 error keys audited: {value}/{min}/{max}/{detail} and --cidr/--dns/--defer-while-active/--timeout-hours/10.0.0.0/16/VPN/IP/CIDR/launchctl verbatim; bounds >0, <={max} accurate; no bidi chars."
+    },
+    {
+      "locale": "vi",
+      "namespace": "wire.vpn",
+      "source_sha256": "6f6f786fd723664e1f5d1b9b624f04710a86191aa3f52a71655dca0f86f8c4da",
+      "target_sha256": "a3096800374e673440982e2c20a99d1f41b54157436b19537dd703cbf796fee8",
+      "translator": {
+        "agent": "vpn-recovery-coder (coder, fa534ddcb1fe)",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-02"
+      },
+      "auditor": {
+        "agent": "vpn-alert-design (designer, 9a6d2732dd93)",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-02",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "2 changed values independently audited; 24 carried keys unchanged. Natural pronoun-free Vietnamese in NFC; hồ sơ names the specific profile and authentication stays conditional."
+    }
+  ]
+}

@@ -165,7 +165,8 @@ def peer_whole_int(value: Any, *, default: int = 0, maximum: int | None = None) 
 #: for a signing challenge; the signature still decides admission), and
 #: ``unattended`` is the right to start sessions here without a per-card gate.
 #: Both are granted PER MEMBER: no ``read``/``drive`` role carries them — an
-#: ``admin`` member holds the full vocabulary (``ROLE_CAPABILITIES``), so a
+#: ``admin`` member holds every capability except the receiver-local
+#: ``workset_import`` (``ROLE_CAPABILITIES``), so a
 #: consumer reads the member row rather than a role name — and both are in
 #: :data:`GRANTABLE_CAPABILITIES`.
 #:
@@ -198,6 +199,7 @@ CAPABILITIES: frozenset[str] = frozenset(
         "approve",
         "unattended",
         "update",
+        "workset_import",
         "admin",
     }
 )
@@ -211,7 +213,15 @@ ROLE_CAPABILITIES: dict[str, frozenset[str]] = {
     # fleet" is a common and much safer ask than "let it drive everything".
     "read": frozenset({"list", "view"}),
     "drive": frozenset({"list", "view", "prompt", "steer", "stop", "slash"}),
-    "admin": CAPABILITIES,
+    # ``admin`` is the full vocabulary EXCEPT ``workset_import`` (security-lead
+    # ruling on #4245, 2026-11-18): accepting a peer's working files and the writes
+    # they make into this device's home is a permission the RECEIVING operator
+    # grants on purpose, separate from session mobility. An admin invite is minted
+    # to administer the network; were it to imply file import, every admin pairing
+    # (most pairings of one's own second machine) would silently accept repositories
+    # and branches from that peer, which is exactly the coupling the ruling refuses.
+    # Granted per member on the receiving device instead (``SELF_DECIDED_SCOPES``).
+    "admin": CAPABILITIES - {"workset_import"},
 }
 
 ROLES: tuple[str, ...] = ("read", "drive", "admin")
@@ -315,6 +325,48 @@ def row_needs_claim(*, state: object, pending: object) -> str | None:
     return normalise_pending(pending)
 
 
+# ---------------------------------------------------------------------------
+# A cold row whose runtime is being constructed
+# ---------------------------------------------------------------------------
+
+#: How long a session may sit between "an engage started constructing its runtime"
+#: and "that runtime published its record" before the wait stops being a boot.
+#:
+#: ONE NUMBER FOR BOTH ENDS OF ONE WAIT (PR #4572 QA Q6). The sender's
+#: ``lop network sessions --send`` waits this long for a cold-booted runtime to
+#: publish (``network.cli.PILOT_COLD_BOOT_BUDGET_S`` re-exports it, #4470/#4572),
+#: and the OWNER classifies its own constructing rows with it
+#: (``relay.RelayServer._boot_row_state``): a row the owner still calls
+#: ``starting`` is one the sender is still prepared to wait for, and the moment
+#: the sender gives up ("still starting … message NOT queued") is the moment the
+#: owner starts calling it ``not_responding``. It mirrors the local engage's own
+#: cold-start allowance (``session.runtime.launch.DEFAULT_DEADLINE_S``), which is
+#: not imported here because this module is stdlib-only by contract (see the
+#: module docstring) and ``launch`` is not.
+REMOTE_COLD_BOOT_BUDGET_S = 30.0
+
+#: A cold row's ``boot_state`` while a process HOLDS its transcript lease but has
+#: not published a run record yet — an engage was accepted and a runtime is
+#: booting. Before this, the owner listed it ``stored`` (pid 0, "not running"),
+#: byte-identical to a session stopped on purpose, so a sender told "still
+#: starting" could not tell a boot from a stop or a wedge. The row's ``state``
+#: stays ``stored`` (see ``relay.RelayServer._boot_row_state`` for the
+#: mixed-version reason); this is an additive claim beside it.
+ROW_STATE_STARTING = "starting"
+
+#: The same constructing row once it has been constructing for longer than
+#: :data:`REMOTE_COLD_BOOT_BUDGET_S`: the process holding the lease is alive, but
+#: no runtime has come up in the time a boot takes, so it is reported as not
+#: answering rather than as a boot that will finish.
+ROW_STATE_NOT_RESPONDING = "not_responding"
+
+#: Both ``boot_state`` values. The row they ride is still ``stored`` for every
+#: reader that branches on liveness: no record, no pid a viewer can dial, no
+#: answerable gate, never filed under Running and never ``published``. Only the
+#: words a person reads differ (``resume.session_row_state_words``).
+BOOT_ROW_STATES = frozenset({ROW_STATE_STARTING, ROW_STATE_NOT_RESPONDING})
+
+
 def row_without_stored_claims(row: dict[str, Any]) -> dict[str, Any]:
     """The row a MACHINE payload may carry: ``row_needs_claim`` applied to a dict.
 
@@ -369,6 +421,11 @@ NET_OPS: tuple[str, ...] = (
     # A peer session's Files index, answered by the owner (network/file_index.py;
     # docs/design/remote-files-parity.md §2).
     "net_session_files",
+    # One transcript-NAMED file, by row identity and P2 proof, served from an
+    # owner-sealed snapshot (network/mentioned_file_serve.py). Registered only
+    # when ``mentioned_file_serving`` is on; otherwise the relay's not-implemented
+    # fallback answers it.
+    "net_mentioned_file",
     "net_broker",
     "net_session_lifecycle",
     "net_session_receipt",
@@ -380,6 +437,12 @@ NET_OPS: tuple[str, ...] = (
     "net_session_create_lookup",
     "net_session_engage",
     "net_session_stop",
+    # THE IDLE-ONLY STOP (``relay._op_session_stop_idle``): its own name rather than
+    # a ``mode`` of ``net_session_stop`` because the legacy op's ladder may signal,
+    # and an owner too old to know a new mode would silently run that ladder. An
+    # unknown OP is refused by the owner's authoriser before any handler runs, so
+    # a mismatched build fails closed. Negotiated by ``wire.SESSION_STOP_IDLE_V1``.
+    "net_session_stop_idle",
     # THE OWNER'S OWN STORED JOURNAL, read over the relay (mesh-cold-read-
     # stored-history.md, slice D5-core). Its own name rather than a phase of
     # ``net_session_engage`` because it starts NOTHING on the peer: it is the
@@ -500,6 +563,11 @@ LOCAL_OPS: tuple[str, ...] = (
     "peer_session_create",
     "peer_session_engage",
     "peer_session_stop",
+    # The idle-only stop's local half (``relay._ctl_peer_stop_idle``): it checks the
+    # link advertises ``wire.SESSION_STOP_IDLE_V1`` before sending anything, and
+    # never falls back to ``peer_session_stop``. Local name, so it may never appear
+    # in ``OP_CAPABILITY``; the peer-scope half is the ``net_session_stop_idle`` row.
+    "peer_session_stop_idle",
     # The client half of ``net_session_history`` (same boundary rule as the four
     # above): a viewer asking ITS OWN relay to fetch a page of a peer's stored
     # journal. A local name, so it may never appear in ``OP_CAPABILITY`` — the
@@ -635,6 +703,9 @@ GRANTABLE_CAPABILITIES: frozenset[str] = frozenset(
         # the day this table changed. The blanket ``admin`` role holds the full
         # vocabulary by construction, as it does for every capability.
         "update",
+        # Per member, on the RECEIVING device, and in no role (not even ``admin``):
+        # see ``ROLE_CAPABILITIES`` and ``CAPABILITY_WORDS``.
+        "workset_import",
     }
 )
 
@@ -653,7 +724,15 @@ GRANTABLE_CAPABILITIES: frozenset[str] = frozenset(
 #: record a decision it had already made with its operator (§3.3 step 9 runs the
 #: grant on the node). Every capability outside this set keeps the admin-only
 #: write rule; ``broker_credential`` and the role caps explicitly.
-SELF_DECIDED_SCOPES: frozenset[str] = frozenset({"approve", "unattended", "update"})
+#:
+#: ``workset_import`` (security-lead ruling on #4245, 2026-11-18) is the same kind
+#: of decision: "may this peer send working files — repositories, branches,
+#: uncommitted changes — into THIS device's home". It is checked here, against
+#: the AUTHENTICATED source of a move (``workset_move.import_authorised``), never
+#: on the sender, so the device the writes land on is the one that records it.
+SELF_DECIDED_SCOPES: frozenset[str] = frozenset(
+    {"approve", "unattended", "update", "workset_import"}
+)
 
 #: What each capability lets the peer DO, in words, for ``member grant/revoke``'s
 #: human output. A capability name alone ("broker_credential") does not tell the
@@ -677,6 +756,13 @@ CAPABILITY_WORDS: dict[str, str] = {
     "update": (
         "install a newer build here from this device's own update channel, or restart "
         "only this device's relay for recovery, when this peer asks"
+    ),
+    # Names the WRITES, not just the transfer: the grant lets a moved session's
+    # repositories and changes be cloned and restored under this device's home.
+    # Never implied by ``move`` (which moves only the conversation without it).
+    "workset_import": (
+        "send a moved session's working files (repositories, branches, uncommitted "
+        "changes) into this device's home"
     ),
     "admin": "administer the network",
 }
@@ -718,6 +804,10 @@ OP_CAPABILITY: dict[str, str | None] = {
     # ``view`` WIDENS NOTHING either: the listing is metadata of the journal ``net_sync``
     # already serves a view member, and every byte still goes through ``net_file_get``.
     "net_session_files": "view",
+    # ``view`` is the TRANSPORT row only: every phase also needs the owner's live
+    # P1 file-device approval for this exact requester key and native account,
+    # plus P2's transcript proof. A view member without that approval is refused.
+    "net_mentioned_file": "view",
     "net_broker": "broker_credential",
     "net_session_lifecycle": "delete",
     # ``view``, the same row the stream plane's ``acknowledge_attention`` carries
@@ -737,6 +827,12 @@ OP_CAPABILITY: dict[str, str | None] = {
     "net_session_create_lookup": "prompt",
     "net_session_engage": "view",
     "net_session_stop": "stop",
+    # ``stop``, the legacy stop's own row, and deliberately NO new capability or
+    # grant: the idle-only stop is strictly weaker than what ``stop`` already
+    # authorises (it can only end an owner that latches itself idle, and never
+    # signals), so every member who may stop may do this, and a ``read`` member is
+    # refused at the authoriser's chokepoint exactly as for ``net_session_stop``.
+    "net_session_stop_idle": "stop",
     # ``view``, and the conservative end of the choice for the same reason the
     # three above it record theirs: a member that may WATCH a session here may
     # read the bytes its runtime would have served anyway. It adds no new
@@ -1105,6 +1201,57 @@ INNER_OP_CAPABILITY: dict[str, str] = {
     "supplement_cancel": "stop",
     "supplement_steer": "steer",
     "supplement_restart": "steer",
+    # THE OPERATOR→SUBAGENT FAMILY (docs/SUBAGENT_COMPOSER.md §3.3): five
+    # job-addressed ops on the PARENT runtime that act on ONE of its children.
+    # The rule for every row is the same, and it is the rule the parent's own
+    # verbs already follow: a peer may never do THROUGH a child what it could
+    # not do to the parent with the equivalent verb, so each child op rides
+    # EXACTLY the capability of its parent-level sibling — never a weaker one,
+    # and never a new name. Without these rows the whole family refused closed
+    # (``unknown_op``) on ``net_forward``, which the totality test named
+    # (``test_every_control_op_has_an_inner_capability``, merge-gate run
+    # 46644179023): reachable from every local surface, unreachable over a peer
+    # link. The runtime arm (session/runtime/server.py ``_CHILD_RECEIPT_OPS``)
+    # stamps a forwarded ``child_input`` with the CONNECTION's ``owner_typed``/
+    # ``mesh_origin``/``input_surface`` exactly as ``prompt``'s arm does, so the
+    # row the child receives carries the peer's taint, not the parent's (§8).
+    #
+    # ``child_input`` is ``prompt`` — the sibling of ``prompt``: operator-grade
+    # input that starts or continues the child's turn. Its ``delivery`` modes
+    # (steer/queue/both) are the parent ``prompt``'s own busy-send vocabulary,
+    # authorised on ``prompt`` there too, so the row sits at the parent's
+    # tier rather than inventing a split. Deliberately NOT weaker although a child
+    # is "smaller" than the parent: ``resume: true`` RELAUNCHES a settled child
+    # on its stored transcript and ``model`` picks what it runs on, which is
+    # the same act as prompting the parent into spawning a subagent — a member
+    # that may do that may do this, and one that may not must not reach it one
+    # family over.
+    "child_input": "prompt",
+    # ``child_set_model`` is ``prompt``, the tier of ``set_model``/``set_effort``
+    # /``peer_set_model`` — the parent verbs with the identical effect (choose
+    # what a runtime runs on and at which effort rung); the model/effort pair
+    # is validated by the parent's own switch before anything is applied.
+    "child_set_model": "prompt",
+    # ``child_recall`` is ``steer``, mirroring ``recall_steer``: it unsends ONE
+    # queued steering row from the child by ``command_id`` — the same act, one
+    # level down, and no stronger than the steer it withdraws.
+    "child_recall": "steer",
+    # ``child_pause`` is ``stop``, mirroring ``job_cancel``/``cancel_subagents``
+    # (the same child, stopped the non-resumable way): pausing a child ends its
+    # work in flight, which is ``stop``'s own word — not a driver's choice of
+    # what it runs (``prompt``). A pause is RESUMED only through ``child_input
+    # {resume: true}``, which sits on ``prompt`` above, so a ``stop``-only
+    # member cannot bounce a child.
+    "child_pause": "stop",
+    # ``child_status`` is ``view``: a read-only snapshot of ONE child (status,
+    # paused/streaming/queued/input_ready, model label, effort and its ladder,
+    # ``session_id``) — the same fields the roster rows ``frontend_sync`` and the
+    # mobile projection already carry at ``view`` (``frontend_state._with_lineage``,
+    # ``mobile/projection.py`` ``composer_facts`` fold), plus the per-model effort
+    # rungs and audio flag, which are catalogue facts about the model, not
+    # about the operator. It names no transcript content (``job_trajectory``,
+    # also ``view``, is the read for that) and mutates nothing.
+    "child_status": "view",
     # AN OP WITH NO ROW IS REFUSED WHEN FORWARDED, and that is the
     # deliberate-absence mechanism this table used for ``operator_challenge``
     # until slice (a): "it produces material a surface uses to SIGN as the
@@ -2295,3 +2442,14 @@ class HandshakeResult:
     # Keep the local MAC-covered advertisement without changing raw peer semantics.
     local_capabilities: list[str] = field(default_factory=list)
     network_name: str = ""
+    #: True iff THIS handshake authenticated the peer against its STORED key: the
+    #: listener checked the dialer's auth sig+MAC (``verify_auth``), or the dialer
+    #: checked the listener's welcome proof and that the peer is the device it
+    #: meant to reach (``verify_welcome``); a join's key is bound by the token's
+    #: fingerprint. ``RelayServer._admit_link`` refuses a link where this is False,
+    #: which is the one structural gate in front of every link consumer (mesh trust
+    #: audit G1-G4). Defaults False so a result nobody verified is never trusted.
+    #: Carried onto ``PeerLink.peer_verified`` and MAC-bound into the relay→runtime
+    #: proof's block (``network/origin.py``), so a stamp can say "verified" only for a
+    #: link whose peer identity was actually proved (mesh-origin-stamp design §2 rule 3).
+    peer_verified: bool = False

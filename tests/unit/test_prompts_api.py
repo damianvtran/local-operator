@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -415,6 +416,59 @@ def test_system_md_teaches_when_to_research_without_making_it_reflexive() -> Non
     assert "not answers or limits on your options" in text
 
 
+@pytest.mark.parametrize(
+    "flags",
+    [
+        {},
+        {"no_workspace": True, "has_workspace": False, "no_web": True, "has_web": False},
+    ],
+    ids=["workspace", "mcp-only"],
+)
+def test_system_md_stops_research_at_sufficiency_and_fans_out_only_needed_calls(
+    flags: dict[str, bool],
+) -> None:
+    """Research economy: a stopping rule and a fan-out criterion, in every arm.
+
+    A paired cost run against Claude Code on the same short research tasks
+    measured ~91 tool calls here against ~60 there, at equal accuracy: sibling
+    searches and fetches batched speculatively ("Parallelize independent work:
+    batch calls" read as "fire everything that might help") and claims
+    re-verified after a read source already supported them. Contract:
+    - parallelism survives, but only for calls needed whatever the others
+      return — the criterion that excludes speculative fan-out while keeping
+      independent file reads concurrent on long coding tasks;
+    - one read source settles a claim, with exactly three reopeners (conflict,
+      staleness, a task that requires more) so dates and status are not taken
+      from one stale page. The third used to read "corroboration is
+      requested", and a paired long-task research run showed the economy rule
+      outranking the task's own per-item citation requirement: asked to cite,
+      for each of 28 PEPs, a fetched page showing that PEP's header, the agent
+      cited one aggregate index for all 28 (1/28 cites, both reps). A paired
+      probe showed that "the task requires more, e.g. per-item sources" alone
+      did not move it (the index "lists each PEP's header fields", so it
+      counted as a per-item source: 0/28), while also saying what per item
+      means — the item's own page, not an index — did (15 per-PEP pages
+      fetched before the probe's spend cap). A task's stated sources are part
+      of the claim;
+    - "cross-check other sources" is gone from the truncation rule, which keeps
+      its paging instruction (PR #4375 B1).
+    The savings are unproven until a live paired run; this pins the wording.
+    """
+    text = " ".join(render_template("system.md", dict(flags)).split())
+    assert "**Parallelize only calls needed whatever the others return**" in text
+    assert "batch calls" not in text
+    assert (
+        "Start with a fast overview, then drill down into every gap, anomaly or large "
+        "contributor until the full task is verified complete; per item means its own "
+        "page, not an index."
+    ) in text
+    assert "corroboration is requested" not in text
+    assert (
+        "Page through a capped or truncated result before calling a list or count complete."
+    ) in text
+    assert "cross-check other sources" not in text
+
+
 def test_system_md_makes_deciding_the_default_and_asking_the_exception() -> None:
     """The ask paragraph used to open on the capability and never state a brake.
 
@@ -480,7 +534,7 @@ def test_system_md_denies_the_ambiguity_escape_hatch_to_technical_forks() -> Non
     assert "the words of the request have two plausible readings" in text
     # And the leak is closed by name.
     assert "not that you have found several ways to build it" in text
-    assert "Two technical approaches is a choice you are equipped to make" in text
+    assert "Two technical approaches is your choice; take the reversible one" in text
     # The tie-breaker that keeps a close call from becoming a question anyway:
     # uncertainty is discharged into a reversible choice plus a note, which is
     # the behaviour the picker was being misused to get.
@@ -586,10 +640,15 @@ def test_bridge_clause_is_membership_gated_and_costs_nothing_when_absent() -> No
     coordinates. There is deliberately no ``no_bridge`` negation — the tool is
     either there (usage prose) or absent (no clause at all).
     """
-    solo = build_system_blocks(TOOLS, SKILLS, ENV, DATE)[0]
+    # ``sessions`` is held on both sides because the clause is INLINE on the
+    # peer-sessions sentence (its paragraph's line break is gated on that
+    # paragraph existing — ``TOOL_GATED_PROSE_FLAGS``); every session that can
+    # hold ``bridge`` is a top-level one that holds ``sessions`` too.
+    peers = [*TOOLS, _tool("sessions", "Sessions.")]
+    solo = build_system_blocks(peers, SKILLS, ENV, DATE)[0]
     assert "guide://team-bridge" not in solo
 
-    bridged = build_system_blocks([*TOOLS, _tool("bridge", "Agent bridge.")], SKILLS, ENV, DATE)[0]
+    bridged = build_system_blocks([*peers, _tool("bridge", "Agent bridge.")], SKILLS, ENV, DATE)[0]
     assert "guide://team-bridge" in bridged
     assert "never a second channel for the same ask" in bridged
     assert "(`guide://team-bridge`), as a peer;" in bridged
@@ -737,6 +796,12 @@ def test_inventory_block_matches_default_tool_order(monkeypatch: pytest.MonkeyPa
     from local_operator.tools import audio_tool
 
     monkeypatch.setattr(audio_tool.audio_availability, "voiceover_reachable", lambda *a, **k: True)
+    # ``guard`` (Radient Guard, slice L2b) is createIf-gated on the machine's
+    # cached Team membership plus an org-raised consent store, which a bare CI
+    # host does not hold: presence-only, as above (review R1-1).
+    from local_operator.tools import guard_tool
+
+    monkeypatch.setattr(guard_tool, "_gate", lambda: (True, False))
     monkeypatch.setattr(
         audio_tool.audio_availability, "sound_effect_reachable", lambda *a, **k: True
     )
@@ -807,6 +872,13 @@ def test_inventory_block_matches_default_tool_order(monkeypatch: pytest.MonkeyPa
             # The music trio also needs the session's ``music_job_v1`` journal
             # door — presence-only, never called by an ordering test.
             journal_music_job=_music_journal_for_blocks,
+            # ``integrations`` is createIf-gated on ``ask_user`` (above), the
+            # session's consent seam, and a Team Integrations client door (or a
+            # persisted bridge login a bare CI host does not hold) — both
+            # presence-only here (the factory field is typed Callable, hence the
+            # lambda), never called by an ordering test.
+            integration_consent=object(),
+            integrations_client_factory=lambda: object(),
         )
     )
     blocks = build_system_blocks(tools, "", ENV, DATE)
@@ -877,7 +949,7 @@ def test_system_md_scopes_the_peer_gate_to_spawning_and_names_restart_cutoffs() 
     does not end a turn."""
     flat = " ".join(render_template("system.md", {}).split())
     assert "list or inspect sessions any time, and to spawn one only when the user asked" in flat
-    assert "cause (limits/auth/provider/network/context/restart/update) and recovery" in flat
+    assert "cause (limits/auth/provider/network/context/restart/update) and the recovery" in flat
     # The tool-first steer: `sessions` owns list/inspect/resume/stop/peek and
     # is the default route; the messaging negative stays, and `lop exec` is the
     # CLI fallback for a human's terminal — NOT a blanket ban, which would
@@ -1403,6 +1475,9 @@ may block for hours.
 
 - Prefer to PROCEED with what you have, or finish the turn with a clear
   statement of what you would have asked, over calling `ask`.
+  Except an authorization or decision only the operator can give: that is
+  either an open `ask` or an open question stated in your closing — never an
+  unstated hold.
 - That statement is a decision you already took and the fact that would change
   it, not a question left hanging.
 - Do not take an irreversible or destructive action to avoid asking; when the
@@ -1427,7 +1502,7 @@ arrives later as a turn of its own.
 - A receipt is not consent: until the answer arrives, do not run anything the
   ask was meant to authorise.
 - Do not idle on it. Continue with work that does not depend on the answer; if
-  nothing else remains, end the turn saying what is queued.
+  nothing else remains, end the turn without repeating the visible ask.
 - The question is presented even if nobody is looking at this exact moment. It
   waits; it is not lost. A slow answer is not a refusal, and it is not a reason
   to decide on the operator's behalf.
@@ -1442,6 +1517,9 @@ blocks this turn.
 
 - Prefer to PROCEED with what you have, or finish the turn with a clear
   statement of what you would have asked, over calling `ask`.
+  Except an authorization or decision only the operator can give: that is
+  either an open `ask` or an open question stated in your closing — never an
+  unstated hold.
 - That statement is a decision you already took and the fact that would change
   it, not a question left hanging.
 - Do not take an irreversible or destructive action to avoid asking; when the
@@ -1468,7 +1546,7 @@ def test_a_detached_session_is_not_told_the_operator_is_unavailable() -> None:
         [], "", "env", "2026-01-01", interactive=False, channel=CHANNEL_ASK
     )
 
-    assert detached[-1].endswith("\n\n" + UNATTACHED_INTERACTIVITY_QUEUED)
+    assert detached[-1].endswith(UNATTACHED_INTERACTIVITY_QUEUED)
     # Belt and braces on the two claims this block may never make again, in
     # either casing: a reader of this file should not have to diff literals to
     # find out that the text says nothing about a screen.
@@ -1491,7 +1569,7 @@ def test_an_attached_session_is_told_a_question_will_be_presented() -> None:
         [], "", "env", "2026-01-01", interactive=True, channel=CHANNEL_ASK
     )
 
-    assert attached[-1].endswith("\n\n" + ATTACHED_INTERACTIVITY_QUEUED)
+    assert attached[-1].endswith(ATTACHED_INTERACTIVITY_QUEUED)
     # The positive text says the question WAITS; it never claims the operator is
     # looking at this moment, which is the fact the block cannot know.
     assert "screen" not in attached[-1].lower()
@@ -1516,8 +1594,8 @@ def test_the_queued_interactivity_bodies_replace_the_blocking_claim(
     detached = build_system_blocks(
         [], "", "env", "2026-01-01", interactive=False, channel=CHANNEL_ASK
     )
-    assert attached[-1].endswith("\n\n" + ATTACHED_INTERACTIVITY_QUEUED)
-    assert detached[-1].endswith("\n\n" + UNATTACHED_INTERACTIVITY_QUEUED)
+    assert attached[-1].endswith(ATTACHED_INTERACTIVITY_QUEUED)
+    assert detached[-1].endswith(UNATTACHED_INTERACTIVITY_QUEUED)
     assert "parked for hours" not in attached[-1]
     assert "may block for hours" not in detached[-1]
     # The KILL-SWITCH arm still ships the old bytes, byte for byte: the switch
@@ -1525,14 +1603,14 @@ def test_the_queued_interactivity_bodies_replace_the_blocking_claim(
     # describes it), so the other arm must remain reachable and unchanged.
     monkeypatch.setattr(policy, "NONBLOCKING_ASK", False)
     inline = build_system_blocks([], "", "env", "2026-01-01", interactive=True, channel=CHANNEL_ASK)
-    assert inline[-1].endswith("\n\n" + ATTACHED_INTERACTIVITY)
+    assert inline[-1].endswith(ATTACHED_INTERACTIVITY)
     # ...and the DETACHED body on the same arm, so neither blocking literal is
     # left unpinned once the queued pair becomes the default: the kill switch
     # has to restore BOTH, or an operator who takes it gets half the old voice.
     inline_detached = build_system_blocks(
         [], "", "env", "2026-01-01", interactive=False, channel=CHANNEL_ASK
     )
-    assert inline_detached[-1].endswith("\n\n" + UNATTACHED_INTERACTIVITY)
+    assert inline_detached[-1].endswith(UNATTACHED_INTERACTIVITY)
 
 
 def test_the_shipped_default_renders_the_queued_arm() -> None:
@@ -1554,7 +1632,7 @@ def test_the_shipped_default_renders_the_queued_arm() -> None:
     text = build_system_blocks([], "", "env", "2026-01-01", interactive=True, channel=CHANNEL_ASK)[
         -1
     ]
-    assert text.endswith("\n\n" + ATTACHED_INTERACTIVITY_QUEUED)
+    assert text.endswith(ATTACHED_INTERACTIVITY_QUEUED)
     assert "parked for hours" not in text
 
 
@@ -1575,8 +1653,8 @@ def test_the_queue_does_not_move_the_hub_or_no_channel_bodies(
     nothing = build_system_blocks(
         [], "", "env", "2026-01-01", interactive=False, channel=CHANNEL_NONE
     )
-    assert child[-1].endswith("\n\n" + CHILD_ATTACHED_INTERACTIVITY)
-    assert nothing[-1].endswith("\n\n" + NO_CHANNEL_UNATTACHED_INTERACTIVITY)
+    assert child[-1].endswith(CHILD_ATTACHED_INTERACTIVITY)
+    assert nothing[-1].endswith(NO_CHANNEL_UNATTACHED_INTERACTIVITY)
 
 
 def test_system_md_ships_the_ask_paragraph_for_the_process_mode(
@@ -1671,7 +1749,7 @@ def test_interactivity_costs_the_same_whatever_the_attach_churn() -> None:
     )
 
     assert attached_last == attached_first
-    assert attached_last[-1].endswith("\n\n" + ATTACHED_INTERACTIVITY_QUEUED)
+    assert attached_last[-1].endswith(ATTACHED_INTERACTIVITY_QUEUED)
 
 
 #: The child's two bodies, VERBATIM, for the same reason as the pair above.
@@ -1699,6 +1777,9 @@ surface attaches: it waits, unread.
 
 - Prefer to PROCEED with what you have, or finish the turn with a clear
   statement of what you would have asked, over stalling on a question.
+  Except an authorization or decision only the operator can give: if you have
+  not surfaced it, state it in your closing as an open question (what you need,
+  what you did meanwhile) — never an unstated hold.
 - That statement is a decision you already took and the fact that would change
   it, not a question left hanging.
 - Do not take an irreversible or destructive action to avoid asking; when the
@@ -1717,8 +1798,8 @@ An interface is attached to the session this run belongs to, but this run has no
 way to put a question in front of the operator: no ask hook is wired into this
 session, and it holds no channel to one that is.
 
-- Say what you would have asked in your report — the question and the fact that
-  would change your answer — and proceed on the best reading you have.
+- For a new question, say what you would have asked in your report — the question
+  and the fact that would change your answer — and proceed on the best reading you have.
 - Stating the question is not losing it: the operator reads this conversation
   when they return.
 - Write for a reader who may answer minutes later: say what you need and what
@@ -1731,6 +1812,9 @@ run has no way to put a question in front of the operator.
 
 - Prefer to PROCEED with what you have, or finish the turn with a clear
   statement of what you would have asked, over stalling on a question.
+  Except an authorization or decision only the operator can give: if you have
+  not surfaced it, state it in your closing as an open question (what you need,
+  what you did meanwhile) — never an unstated hold.
 - That statement is a decision you already took and the fact that would change
   it, not a question left hanging.
 - Do not take an irreversible or destructive action to avoid asking; when the
@@ -1776,14 +1860,14 @@ def test_a_delegated_child_is_told_the_route_it_actually_has() -> None:
     attached = build_system_blocks(
         child_tools, "", "env", "2026-01-01", interactive=True, channel=CHANNEL_HUB
     )
-    assert attached[-1].endswith("\n\n" + CHILD_ATTACHED_INTERACTIVITY)
+    assert attached[-1].endswith(CHILD_ATTACHED_INTERACTIVITY)
     assert "`ask`" not in attached[-1]
     assert "attached to this session" not in attached[-1]
 
     detached = build_system_blocks(
         child_tools, "", "env", "2026-01-01", interactive=False, channel=CHANNEL_HUB
     )
-    assert detached[-1].endswith("\n\n" + CHILD_UNATTACHED_INTERACTIVITY)
+    assert detached[-1].endswith(CHILD_UNATTACHED_INTERACTIVITY)
     assert "`ask`" not in detached[-1]
 
 
@@ -1803,7 +1887,7 @@ def test_a_session_with_no_channel_promises_no_presentation() -> None:
         interactive=True,
         channel=CHANNEL_NONE,
     )
-    assert attached[-1].endswith("\n\n" + NO_CHANNEL_ATTACHED_INTERACTIVITY)
+    assert attached[-1].endswith(NO_CHANNEL_ATTACHED_INTERACTIVITY)
     body = attached[-1]
     assert "`ask`" not in body and "`hub`" not in body
     assert "WILL be presented" not in body
@@ -1816,7 +1900,7 @@ def test_a_session_with_no_channel_promises_no_presentation() -> None:
         interactive=False,
         channel=CHANNEL_NONE,
     )
-    assert detached[-1].endswith("\n\n" + NO_CHANNEL_UNATTACHED_INTERACTIVITY)
+    assert detached[-1].endswith(NO_CHANNEL_UNATTACHED_INTERACTIVITY)
 
 
 def test_an_unstated_channel_is_read_off_the_tool_inventory() -> None:
@@ -1832,12 +1916,12 @@ def test_an_unstated_channel_is_read_off_the_tool_inventory() -> None:
     with_ask = build_system_blocks(
         [_tool("ask", "Ask the user.")], "", "env", "2026-01-01", interactive=True
     )
-    assert with_ask[-1].endswith("\n\n" + ATTACHED_INTERACTIVITY_QUEUED)
+    assert with_ask[-1].endswith(ATTACHED_INTERACTIVITY_QUEUED)
 
     parent_with_hub = build_system_blocks(
         [_tool("hub", "Message a subagent.")], "", "env", "2026-01-01", interactive=True
     )
-    assert parent_with_hub[-1].endswith("\n\n" + NO_CHANNEL_ATTACHED_INTERACTIVITY)
+    assert parent_with_hub[-1].endswith(NO_CHANNEL_ATTACHED_INTERACTIVITY)
     assert "delegated from" not in parent_with_hub[-1]
 
 
@@ -2062,3 +2146,296 @@ def test_marker_shaped_content_degrades_granularity_but_never_bytes() -> None:
     for text in texts:
         sections = split_tail_sections(text)
         assert assemble_system_block_sections(3, sections) == text, text
+
+
+# ---------------------------------------------------------------------------
+# Tool-gated prose (TOOL_GATED_PROSE_FLAGS): prose about a tool ships only
+# with the tool, and a session holding every tool keeps its exact bytes.
+# ---------------------------------------------------------------------------
+
+from local_operator.prompts_api import (  # noqa: E402
+    CAPABILITY_CLASS_FLAGS,
+    TOOL_GATED_PROSE_FLAGS,
+)
+
+_GATED_TOOL_NAMES = sorted(
+    {name for names in TOOL_GATED_PROSE_FLAGS.values() for name in names}
+    | {name for names in CAPABILITY_CLASS_FLAGS.values() for name in names}
+)
+
+
+def _gated_blocks(names: list[str], **kwargs: Any) -> list[str]:
+    from local_operator.harness.intent import apply_intent_schema
+    from local_operator.prompts_api import build_system_blocks
+
+    tools = [_tool(name, f"{name} tool") for name in names]
+    for tool in tools:
+        # The production shape (``apply_intent_schema`` runs on every tool), so
+        # the schema-derived ``has_intent`` keeps the ``i`` rule like a session.
+        tool.parameters = apply_intent_schema(tool.parameters)
+    return build_system_blocks(
+        tools,
+        skills_block="",
+        env_details="env",
+        date_str="2026-01-01",
+        host_has_browser=True,
+        host_has_console=True,
+        **kwargs,
+    )
+
+
+def test_a_session_holding_every_gated_tool_renders_the_ungated_bytes() -> None:
+    """The byte-identity guarantee: with every gated tool held, block 0 equals
+    the render a caller gets by never mentioning the flags at all (absent
+    means True: the template's historical, unconditional prose)."""
+    from local_operator.prompts_api import TOOL_GATED_PROSE_FLAGS, render_template
+
+    gated = _gated_blocks(_GATED_TOOL_NAMES)[0]
+    plain = render_template(
+        "system.md",
+        {"has_browser": False, "no_browser": False, "has_console": False, "no_console": False},
+    )
+    stated = render_template(
+        "system.md",
+        {
+            "has_browser": False,
+            "no_browser": False,
+            "has_console": False,
+            "no_console": False,
+            **{flag: True for flag in TOOL_GATED_PROSE_FLAGS},
+        },
+    )
+    assert plain == stated
+    # build_system_blocks appends its own sections AFTER the template render, so
+    # the gated session's head must begin with the whole ungated render (its
+    # trailing blank lines normalised to the one before the state section).
+    assert gated.startswith(plain.rstrip("\n") + "\n\n## Session state updates")
+    for marker in (
+        "## Library",
+        "Keep the todo list honest",
+        "Subagents: `task` delegates",
+        "Other `lop` sessions:",
+        "Session tags (`tags`)",
+        "`eval` persists Python state",
+        "Reach for `ask` only when",
+        "Once that bar is met, `ask` is the only channel",
+        "nobody — use `ask` when the user must decide.",
+        "`wake` schedules a follow-up",
+    ):
+        assert marker in gated, marker
+    assert "No `ask` tool in this session" not in gated
+
+
+def test_absent_tools_drop_their_prose_and_keep_the_deciding_guidance() -> None:
+    head = _gated_blocks(["read", "bash"])[0]
+    for absent in (
+        "## Library",
+        "Keep the todo list honest",
+        "Subagents: `task` delegates",
+        "Other `lop` sessions:",
+        "Session tags (`tags`)",
+        "`eval` persists Python state",
+        "`wake` schedules a follow-up",
+        "`no_reply` and write nothing",
+        "Reach for `ask` only when",
+        "Treat every `ask` as QUEUED",
+    ):
+        assert absent not in head, absent
+    assert "No `ask` tool in this session: decide yourself and state assumptions" in head
+    assert "Deciding is your job" in head
+    assert "Authorization never extends to a destructive or irreversible step" in head
+    # No stray blank-line runs where whole paragraphs dropped out. Scoped to the
+    # gated region: the role-restricted browser/console arm below ``###
+    # Resources`` has its own (pre-existing) blank line.
+    assert "\n\n\n" not in head[: head.index("### Resources")]
+
+
+def test_a_deferred_tool_counts_as_held_for_its_prose() -> None:
+    """Deferred = callable via ``read tool://<name>``, so its usage prose stays."""
+    head = _gated_blocks(["read", "library", "todo"], deferred_tools=("library", "todo"))[0]
+    assert "## Library" in head
+    assert "Keep the todo list honest" in head
+
+
+def test_has_ask_and_no_ask_cannot_both_be_true() -> None:
+    from local_operator.prompts_api import render_template
+
+    with pytest.raises(ValueError, match="has_ask and no_ask"):
+        render_template("system.md", {"has_ask": True, "no_ask": True})
+
+
+#: A sentence end glued to the next sentence: ``.``/``)``/a closing backtick
+#: straight into a capital or an opening backtick, with the separating space
+#: dropped (``…`guide://agents`.Coordination…``). The space checks below cannot
+#: see that failure, because a MISSING space leaves no double, leading or
+#: trailing one (PR #4326 review R3).
+_GLUED_JOIN = re.compile(r"[.)`][A-Z`]")
+
+
+def _join_defects(text: str) -> list[str]:
+    """Every badly joined line in the gated inline region of a rendered system.md."""
+    # The gated inline joins all live between these headings; the safety list
+    # above them indents its continuation lines on purpose.
+    region = text[text.index("## Tools") : text.index("### Resources")]
+    defects = []
+    for line in region.splitlines():
+        if "  " in line or line.startswith(" ") or line.endswith(" "):
+            defects.append(f"spacing: {line!r}")
+        if glued := _GLUED_JOIN.search(line):
+            defects.append(f"glued at {glued.start()}: {line!r}")
+    return defects
+
+
+def test_every_gated_flag_combination_joins_its_sentences_cleanly() -> None:
+    """REGRESSION (#4318 review R3): the inline peer sentences carried their
+    separating spaces unconditionally, so ``has_bridge`` without
+    ``has_sessions`` rendered a line starting with a space (or a double space
+    after the subagents sentence). Every combination of the tool-gated flags,
+    plus ``has_bridge`` and ``has_notify`` which share those lines, must join
+    with single spaces: no double space, no leading or trailing space, and no
+    sentence glued to the next one."""
+    import itertools
+
+    from local_operator.prompts_api import render_template
+
+    flags = [*sorted(TOOL_GATED_PROSE_FLAGS), "has_bridge", "has_notify"]
+    base = {"has_browser": False, "no_browser": False, "has_console": False, "no_console": False}
+    for combo in itertools.product([False, True], repeat=len(flags)):
+        text = render_template("system.md", {**base, **dict(zip(flags, combo, strict=True))})
+        assert _join_defects(text) == [], combo
+
+
+def test_the_join_check_sees_a_dropped_separator() -> None:
+    """Negative control for the check above: forcing the bridge sentence's
+    conditional space off (``has_bridge_joins=False``) while the subagents
+    sentence precedes it glues the two, and only the glued-join pattern sees
+    it, since no spacing rule is broken."""
+    from local_operator.prompts_api import render_template
+
+    base = {"has_browser": False, "no_browser": False, "has_console": False, "no_console": False}
+    glued = render_template(
+        "system.md",
+        {**base, "has_subagents": True, "has_bridge": True, "has_bridge_joins": False},
+    )
+    defects = _join_defects(glued)
+    assert defects and all(defect.startswith("glued at") for defect in defects), defects
+    assert any(".Coordination with" in defect for defect in defects), defects
+
+
+def test_wake_and_ask_clauses_render_only_with_their_tools() -> None:
+    """REGRESSION (#4318 review R4): the todo paragraph told every session to
+    "arm a wake or monitor" and the notify sentence named ``ask``, whether or
+    not either tool was held."""
+    from local_operator.prompts_api import render_template
+
+    base = {"has_browser": False, "no_browser": False, "has_console": False, "no_console": False}
+    wake = (
+        "; arm a monitor (or one wake) only\n"
+        "when waiting on a real external event — never loop wakes over blocked work."
+    )
+    ask_clause = "or what you `ask` (ask notifies)"
+
+    held = render_template("system.md", {**base, "has_notify": True})
+    assert wake in held and ask_clause in held
+
+    bare = render_template(
+        "system.md", {**base, "has_notify": True, "has_wake_monitor": False, "has_ask": False}
+    )
+    assert "arm a monitor" not in bare
+    assert "Re-check each `block`ed item before finishing." in bare
+    assert "state it in your first closing on that gate" in bare
+    assert "(ask notifies)" not in bare
+    assert "never progress. Its title must say what happened" in bare
+
+
+# ---------------------------------------------------------------------------
+# Operator-gated items must never be parked silently
+#
+# Incident: a manager closed turns with "Nothing needs you right now" while
+# approval items that only the operator could give sat parked as "intentional
+# holds", with no `ask` queued and no mention in the closing. Two prompt
+# defects made that the path of least resistance: the "Prefer to PROCEED ...
+# over calling `ask`" bullet had no exception for decisions that are the
+# operator's alone, and the todo guidance accounted for `block`ed items "with a
+# wake armed" — which reads as sufficient for an operator wait. The tests below
+# pin the carve-out in EVERY variant of the bullet, and the system.md rule.
+# ---------------------------------------------------------------------------
+
+_OPERATOR_ONLY_CARVE_OUT = "Except an authorization or decision only the operator can give"
+
+
+def _proceed_bullet_variants() -> dict[str, str]:
+    """Every detached body that carries the PROCEED bullet, via the real selector.
+
+    Going through ``_interactivity_block`` (not the constants) means a variant
+    added to the selector later is picked up here without editing this list.
+    """
+    from local_operator.prompts_api import CHANNEL_ASK, CHANNEL_HUB, CHANNEL_NONE
+    from local_operator.prompts_api import _interactivity_block as block
+
+    return {
+        "ask (blocking)": block(False, CHANNEL_ASK, queued_ask=False),
+        "ask (queued)": block(False, CHANNEL_ASK, queued_ask=True),
+        "hub (subagent)": block(False, CHANNEL_HUB, queued_ask=False),
+        "none": block(False, CHANNEL_NONE, queued_ask=False),
+    }
+
+
+def _proceed_bullet(body: str) -> str:
+    return body.split("Prefer to PROCEED", 1)[1].split("\n- ", 1)[0]
+
+
+@pytest.mark.parametrize("variant", sorted(_proceed_bullet_variants()))
+def test_every_proceed_bullet_exempts_operator_only_decisions(variant: str) -> None:
+    bullet = _proceed_bullet(_proceed_bullet_variants()[variant])
+    # The carve-out sits inside the PROCEED bullet itself, not in a later bullet
+    # a model could read as a separate, optional point.
+    assert _OPERATOR_ONLY_CARVE_OUT in bullet, variant
+    assert "unstated hold" in bullet, variant
+    # What "stated" means must be concrete: the closing, where the operator reads.
+    assert "in your closing" in bullet, variant
+
+
+def test_proceed_carve_out_only_offers_ask_where_the_run_holds_one() -> None:
+    """A run with no ask hook must not be told to `ask` (it cannot)."""
+    variants = _proceed_bullet_variants()
+    for name in ("ask (blocking)", "ask (queued)"):
+        assert "open `ask`" in _proceed_bullet(variants[name]), name
+    for name in ("hub (subagent)", "none"):
+        bullet = _proceed_bullet(variants[name])
+        assert "`ask`" not in bullet, name
+        assert "if you have not surfaced it" in " ".join(bullet.split()), name
+
+
+@pytest.mark.parametrize("has_ask", [True, False])
+@pytest.mark.parametrize("has_wake", [True, False])
+def test_todo_prompt_surfaces_an_operator_block_once(has_ask: bool, has_wake: bool) -> None:
+    rendered = render_template(
+        "system.md",
+        {
+            "has_todo": True,
+            "has_ask": has_ask,
+            "no_ask": not has_ask,
+            "has_wake_monitor": has_wake,
+        },
+    )
+    todo = " ".join(rendered.split("Keep the todo list honest", 1)[1].split("\n\n", 1)[0].split())
+    assert "operator-only decision not yet raised with the operator" in todo
+    assert "Do not repeat an unchanged decision already raised with the operator." in todo
+    assert "Re-check each `block`ed item" in todo
+    assert (
+        "arm a monitor (or one wake) only when waiting on a real external event"
+        " — never loop wakes over blocked work" in todo
+    ) == has_wake
+    assert ("a wake is no substitute" in todo) == (has_ask and has_wake)
+    if has_ask:
+        assert "use `ask` once, now" in todo
+        assert "closing" not in todo
+    else:
+        assert "state it in your first closing on that gate" in todo
+        assert "`ask`" not in todo
+
+    # The rule belongs to the todo paragraph: no todo tool, no `block`.
+    assert "Re-check each `block`ed item" not in render_template(
+        "system.md", {"has_todo": False, "has_ask": has_ask, "no_ask": not has_ask}
+    )

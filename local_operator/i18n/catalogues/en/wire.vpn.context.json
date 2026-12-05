@@ -1,0 +1,167 @@
+{
+  "wire.vpn.alert.expiring.body": {
+    "role": "inbox notification body",
+    "tone": "plain, concise",
+    "placeholders": {
+      "minutes": "non-negative whole number of minutes remaining before server session cap"
+    },
+    "note": "Sent once per VPN session when approaching the configured timeout cap. Keep {minutes} verbatim."
+  },
+  "wire.vpn.alert.expiring.title": {
+    "role": "inbox notification title",
+    "tone": "terse",
+    "placeholders": {
+      "profile": "user-configured VPN profile name"
+    },
+    "note": "Keep VPN and {profile} verbatim."
+  },
+  "wire.vpn.alert.needs_person.body": {
+    "role": "inbox notification body",
+    "tone": "plain, reassuring",
+    "note": "Keep AWS VPN Client and MFA verbatim. The user needs to reconnect manually once in the named app. Sign-in or MFA may or may not be required; do not promise a prompt."
+  },
+  "wire.vpn.alert.needs_person.title": {
+    "role": "inbox notification title",
+    "tone": "terse",
+    "placeholders": {
+      "profile": "user-configured VPN profile name"
+    },
+    "note": "Keep VPN and {profile} verbatim. Manual reconnection is needed; do not imply that the user necessarily needs to sign in."
+  },
+  "wire.vpn.defer_while_active_s.help": {
+    "role": "setting help",
+    "tone": "plain",
+    "note": "Keep 0 and 600 as digits and SSO verbatim. Explains the focus-theft guard before opening a browser reconnect."
+  },
+  "wire.vpn.defer_while_active_s.label": {
+    "role": "setting label",
+    "tone": "terse",
+    "maxCells": 29,
+    "note": "Label for vpn.defer_while_active_s (seconds). Must fit the 29-cell settings label column."
+  },
+  "wire.vpn.enabled.choice.false.description": {
+    "role": "choice description",
+    "tone": "terse",
+    "note": "Short description shown next to the Off choice for vpn.enabled."
+  },
+  "wire.vpn.enabled.choice.true.description": {
+    "role": "choice description",
+    "tone": "terse",
+    "note": "Short description shown next to the On choice for vpn.enabled."
+  },
+  "wire.vpn.enabled.help": {
+    "role": "setting help",
+    "tone": "plain, reassuring",
+    "note": "Safety fact that must survive translation: turning this off stops the background supervisor WITHOUT disconnecting active VPN tunnels."
+  },
+  "wire.vpn.enabled.label": {
+    "role": "setting label",
+    "tone": "terse",
+    "maxCells": 29,
+    "note": "Row label for the master opt-in toggle vpn.enabled (default off). Must fit 29 cells."
+  },
+  "wire.vpn.error.cidr_format": {
+    "role": "CLI validation error",
+    "tone": "plain, technical",
+    "placeholders": {
+      "value": "raw --cidr argument supplied by the user"
+    },
+    "note": "Keep --cidr, CIDR, 10.0.0.0/16, and {value} verbatim."
+  },
+  "wire.vpn.error.cidr_invalid": {
+    "role": "CLI validation error",
+    "tone": "plain, technical",
+    "placeholders": {
+      "value": "raw --cidr argument supplied by the user"
+    },
+    "note": "Keep --cidr and {value} verbatim."
+  },
+  "wire.vpn.error.defer_while_active": {
+    "role": "CLI validation error",
+    "tone": "plain, technical",
+    "placeholders": {
+      "value": "invalid value supplied for --defer-while-active",
+      "min": "minimum allowed integer seconds",
+      "max": "maximum allowed integer seconds"
+    },
+    "note": "Keep --defer-while-active, {value}, {min}, and {max} verbatim."
+  },
+  "wire.vpn.error.dns": {
+    "role": "CLI validation error",
+    "tone": "plain, technical",
+    "placeholders": {
+      "value": "raw --dns argument supplied by the user"
+    },
+    "note": "Keep --dns, IP, and {value} verbatim."
+  },
+  "wire.vpn.error.kickstart_failed": {
+    "role": "service sync error detail",
+    "tone": "plain, technical",
+    "placeholders": {
+      "detail": "truncated launchctl stderr or stdout error detail"
+    },
+    "note": "Keep launchctl, VPN, and {detail} verbatim."
+  },
+  "wire.vpn.error.kickstart_no_pid": {
+    "role": "service sync error detail",
+    "tone": "plain, technical",
+    "note": "Keep launchctl and VPN verbatim. Reported when kickstart returned 0 but no process PID appeared before timeout."
+  },
+  "wire.vpn.error.timeout_hours": {
+    "role": "CLI validation error",
+    "tone": "plain, technical",
+    "placeholders": {
+      "value": "invalid value supplied for --timeout-hours",
+      "max": "maximum allowed timeout hours"
+    },
+    "note": "Keep --timeout-hours, 0, {value}, and {max} verbatim."
+  },
+  "wire.vpn.prevent_idle_sleep.choice.false.description": {
+    "role": "choice description",
+    "tone": "terse",
+    "note": "Short description shown next to the Off choice for vpn.prevent_idle_sleep."
+  },
+  "wire.vpn.prevent_idle_sleep.choice.true.description": {
+    "role": "choice description",
+    "tone": "terse",
+    "note": "Short description shown next to the On choice for vpn.prevent_idle_sleep."
+  },
+  "wire.vpn.prevent_idle_sleep.help": {
+    "role": "setting help",
+    "tone": "plain",
+    "note": "Keep macOS and caffeinate verbatim (OS tool name). Must keep the boundary that it does not override closing the laptop lid."
+  },
+  "wire.vpn.prevent_idle_sleep.label": {
+    "role": "setting label",
+    "tone": "terse",
+    "maxCells": 29,
+    "note": "Row label for vpn.prevent_idle_sleep (default off). Keep macOS verbatim; must fit 29 cells."
+  },
+  "wire.vpn.profiles.help": {
+    "role": "setting help",
+    "tone": "plain",
+    "note": "Keep `lop vpn discover`, `AWS VPN Client`, and the example profile names verbatim or clearly marked as examples."
+  },
+  "wire.vpn.profiles.label": {
+    "role": "setting label",
+    "tone": "terse",
+    "maxCells": 29,
+    "note": "Row label for the comma-separated vpn.profiles text input. Must fit 29 cells."
+  },
+  "wire.vpn.profiles.placeholder": {
+    "role": "setting input placeholder",
+    "tone": "example value",
+    "note": "Ghost placeholder illustrating comma-separated VPN profile names; keep the comma-separated format."
+  },
+  "wire.vpn.section.description": {
+    "role": "settings section description",
+    "tone": "plain, reassuring",
+    "note": "Must preserve three facts: opt-in (off by default), never bypasses MFA, never drops live tunnels."
+  },
+  "wire.vpn.section.title": {
+    "role": "settings section title",
+    "tone": "terse",
+    "width": "short section header",
+    "note": "Keep VPN verbatim. Short header for the VPN keep-alive settings section."
+  }
+}

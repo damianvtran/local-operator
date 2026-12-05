@@ -40,6 +40,7 @@ from typing import Any, Literal
 
 import yaml
 from pydantic import TypeAdapter, ValidationError
+from pydantic.json_schema import GenerateJsonSchema
 from typing_extensions import TypeForm
 
 from local_operator.harness.types import AgentMessage, FinalResponseCheck, Message
@@ -397,9 +398,19 @@ class OutputContract:
         """The format's payload clause, shared by the system block and the
         retry instruction (review R-5)."""
         if self.format == "json":
+            # Compact and unfenced on purpose: the final answer is output
+            # tokens (the priciest kind) and is cache-written into the next
+            # turn, so indentation is pure cost. A paired cost run measured a
+            # fenced, indent-2 JSON answer at 11,591 tokens against 10,036 for
+            # the same values compact (~13%). The DECODER is deliberately not
+            # tightened: a fenced or pretty-printed answer still parses
+            # (``_iter_candidates`` tries fences first), so a model that ignores
+            # this costs tokens, never a retry. That tolerance is why the
+            # clause no longer advertises fences — advertising them invited the
+            # verbose shape. YAML/TOML keep theirs: they have no compact form.
             return (
-                "exactly one JSON value and nothing else; a fenced ```json "
-                "block is also accepted"
+                "exactly one JSON value, compact (no indentation, line breaks "
+                "or code fence), and nothing else"
             )
         if self.format == "yaml":
             return (
@@ -424,8 +435,13 @@ class OutputContract:
             if clause:
                 lines.append(f"- {clause}")
             return "\n".join(lines)
+        # A serialization requirement is not a reason to reopen evidence gathering.
         lines = [
-            "Output contract: the final response for this session is enforced.",
+            "Final response format (not additional task requirements):",
+            "Follow the task’s instructions for gathering evidence and deciding when to stop. "
+            "Once the task is done, use the format below. Do not gather more evidence merely to "
+            "satisfy this format; keep the task’s rules for unknown or unavailable information. "
+            "Do not re-read unchanged evidence to format the answer.",
             f"- Format: {self.format}. The final response must be {self._payload_shape()}.",
         ]
         schema_block = self._schema_announcement()
@@ -439,16 +455,89 @@ class OutputContract:
         A type schema is announced as its GENERATED JSON Schema: the model is
         shown the same shape a raw mapping would give it, in the vocabulary
         ``json.dumps`` can carry.
+
+        COMPACT separators, deliberately: this block rides every request of the
+        session (it joins the system prefix), and ``indent=2`` whitespace was
+        roughly half the schema's characters for a model that reads minified
+        JSON exactly as well. Key order is unchanged (no ``sort_keys``) so the
+        caller's property order — often meaningful to the model — survives.
         """
         if self._type_adapter is not None:
             return "- It must validate against this schema (JSON Schema): " + json.dumps(
-                self._type_adapter.json_schema(), indent=2
+                _display_schema(self._type_adapter.json_schema(schema_generator=_DisplayGenerator)),
+                separators=_COMPACT_JSON,
             )
         if self._json_validator is not None:
             return "- It must validate against this schema (JSON Schema): " + json.dumps(
-                _plain(self.schema), indent=2
+                _plain(self.schema), separators=_COMPACT_JSON
             )
         return ""
+
+
+#: ``json.dumps`` separators for the schema announcement (see
+#: ``OutputContract._schema_announcement``): no padding after ``,``/``:``.
+_COMPACT_JSON = (",", ":")
+
+
+class _GeneratedTitle(str):
+    """Distinguish generated titles even from explicit titles with identical text."""
+
+
+class _DisplayGenerator(GenerateJsonSchema):
+    def get_title_from_name(self, name: str) -> str:
+        return _GeneratedTitle(super().get_title_from_name(name))
+
+
+def _display_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    """Compact only the announcement. Preserve property order for byte-stable prefixes.
+
+    Raw schemas never enter here. Custom Pydantic hooks can emit arbitrary refs;
+    only ordinary whole-definition references are safe without pointer analysis.
+    """
+
+    def safe(node: Any) -> bool:
+        if isinstance(node, list):
+            return all(safe(v) for v in node)
+        if not isinstance(node, dict):
+            return True
+        return all(
+            k not in {"$dynamicRef", "$id", "$schema"}
+            and (k != "$ref" or isinstance(v, str) and re.fullmatch(r"#/\$defs/[\w.-]+", v))
+            and safe(v)
+            for k, v in node.items()
+        )
+
+    def visit(node: Any, name: str | None = None) -> Any:
+        if not isinstance(node, dict):
+            return node
+        out = dict(node)
+        if (
+            name is not None
+            and isinstance(out.get("title"), _GeneratedTitle)
+            and out["title"] == name.title().replace("_", " ").strip()
+        ):
+            del out["title"]
+        union = out.get("anyOf")
+        if (
+            isinstance(union, list)
+            and len(union) == 2
+            and "type" not in out
+            and union[1] == {"type": "null"}
+            and any(union[0] == {"type": t} for t in ("boolean", "integer", "number", "string"))
+        ):
+            del out["anyOf"]
+            out["type"] = [union[0]["type"], "null"]
+        # Do not descend into literal data (default, enum, examples, etc.).
+        for key in ("properties", "$defs"):
+            if isinstance(out.get(key), dict):
+                out[key] = {
+                    k: visit(v, k if key == "properties" else None) for k, v in out[key].items()
+                }
+        if "items" in out:
+            out["items"] = visit(out["items"])
+        return out
+
+    return visit(schema) if safe(schema) else schema
 
 
 def decode_output(text: str, format: str) -> Any:

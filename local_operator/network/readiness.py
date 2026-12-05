@@ -110,6 +110,20 @@ CAPABILITY_SERVE_DAEMON = "serve_daemon"
 #: operator met that refusal on lop-remote-node-2 with ``ready`` reporting the
 #: peer fine: the report names the owner's decision before anyone hits it.
 CAPABILITY_MODEL_SWITCH = "model_switch"
+#: (k) THIS device's GitHub lend is served from a gh CLI login (lend honesty,
+#: 2026-11-19). The gh arm is the account's full user token; the only thing
+#: holding a borrower to the designated repositories is the git-side fence. The
+#: operator kept that login on purpose (node2), so this is a WARN that states the
+#: exposure, never a refusal and never a gate.
+CAPABILITY_GITHUB_BROAD_TOKEN = "github_broad_token"
+
+#: The gh arm's spelling, mirrored from ``credentials.github.SOURCE_GH`` so the
+#: renderer needs no import of the credentials module at module load; a unit test
+#: pins the two together.
+GITHUB_SOURCE_GH = "gh"
+
+#: The one sentence both surfaces print (``ready`` row detail, credentials ledger).
+GITHUB_BROAD_TOKEN_NOTE = "a broad user token (gh CLI login) sits behind a git-only repo fence"
 #: (k) the operator's custom instructions: did this peer keep its own copy over
 #: another device's (``definitions._apply_operator_instructions_locked``)? Added
 #: 2026-11-11 (PR #3829 review round 1, R1-2): that refusal used to show only in
@@ -194,6 +208,9 @@ NON_GATING_EQUIPMENT: frozenset[str] = frozenset(
         # will run work — on the wrong build, or until the next reboot. Warn with
         # the remedy; the update/restart path is its point of use.
         CAPABILITY_SERVE_DAEMON,
+        # A gh-served GitHub lend is the operator's deliberate choice; the row
+        # names the broad token, it never fails onboarding.
+        CAPABILITY_GITHUB_BROAD_TOKEN,
         # Turns on the borrowed model still run; only switching is refused, and
         # widening the share is the owner's access decision, never a gate here.
         CAPABILITY_MODEL_SWITCH,
@@ -1442,10 +1459,16 @@ def shareable_lines(rows: Iterable[Mapping[str, Any]]) -> list[str]:
     lines = ["shareable here:"]
     for row in materialized:
         if "provider" in row:
+            # ``label`` when the row carries one (the github row names its serving
+            # arm there; ``kind`` stays the stable machine field).
             lines.append(
-                f"  {row.get('provider')}  {row.get('kind')}  "
+                f"  {row.get('provider')}  {row.get('label') or row.get('kind')}  "
                 f"login held — share: {row.get('remedy') or ''}"
             )
+            if row.get("source") == GITHUB_SOURCE_GH:
+                # The same caution the ``ready`` row gives (lend honesty,
+                # 2026-11-19), at the place a share is decided.
+                lines.append(f"      {GITHUB_BROAD_TOKEN_NOTE}")
             # ONE CAUTION LINE, RADIENT ONLY (design review round 1, D1): the org
             # login is the family's person-scoped account — it can publish and
             # delete teams and agents — and its row was otherwise word-for-word the
@@ -2061,7 +2084,7 @@ MAX_TIER_PIN_NAME_CHARS = 64
 class _ScannedRegistry:
     """An ``AgentRegistry`` frozen at the scan it was built with, for one probe.
 
-    Forwards every read, but has no ``refresh_now`` (``_row_effort_tier`` skips
+    Forwards every read, but has no ``refresh_now`` (``_routing_profile`` skips
     the per-launch refresh when the attribute is absent) and answers
     ``require_complete_metadata`` from one check made here, so resolving N roles
     costs one tree scan, not N. Valid only because the probe is a single
@@ -2086,6 +2109,55 @@ class _ScannedRegistry:
         return getattr(self._registry, name)
 
 
+def _role_suggestion_still_possible(root: Path, selector: str) -> bool:
+    """Check what can be ruled out without a shared catalogue refresh or login.
+
+    When access or spec construction cannot be proved on a read-only probe,
+    report the unresolved tier as a *fallback* — not a certain launch refusal.
+    """
+    from local_operator.model.configure import (
+        ModelSelectionRefused,
+        require_offered_model,
+    )
+    from local_operator.providers.registry import (
+        credential_provider_id,
+        get_provider_definition,
+        resolve_env_key,
+    )
+
+    provider, _, model_id = selector.partition("/")
+    try:
+        require_offered_model(provider, model_id, root=root)
+    except ModelSelectionRefused as exc:
+        # A cold borrower may learn its OpenAI ids during launch preparation.
+        if provider != "openai" or exc.code != "model_unknown":
+            return False
+    definition = get_provider_definition(provider)
+    if definition is None:
+        return False
+    from local_operator.config import read_config_values
+    from local_operator.providers.local import (
+        LOCAL_PROVIDER_IDS,
+        configured_local_providers,
+    )
+
+    if provider in LOCAL_PROVIDER_IDS:
+        values = read_config_values(root)
+        return values is None or provider in configured_local_providers(values)
+    if definition.allows_missing_api_key or resolve_env_key(provider):
+        return True
+    if (
+        has_local_provider_credential(root, credential_provider_id(provider), read_only=True)
+        is not False
+    ):
+        return True
+    if provider == "openai":
+        # A receipt may expire, or the owner may need to refresh it. Do not
+        # borrow or contact that owner from this read-only fact.
+        return True
+    return False
+
+
 def subagent_tier_pins_fact(root: Path) -> dict[str, Any] | None:
     """The role-pinned effort tiers this device cannot resolve, by tier.
 
@@ -2097,9 +2169,10 @@ def subagent_tier_pins_fact(root: Path) -> dict[str, Any] | None:
     through this report.
 
     Resolved through the launch's own resolver (``resolve_member_model`` over
-    this root's ``read_effort_tier_targets``), never a second parser, so the row
-    says "designer cannot launch" exactly when a ``task(agent='designer')``
-    there would refuse. Only a role's OWN pin counts (``tier_source == "row"``):
+    this root's ``read_effort_tier_targets``), never a second tier parser. If an
+    eligible role suggestion could bypass the tier, report it in
+    ``fallback_roles`` instead; an offline diagnostic cannot promise it will
+    be available for a particular launch. Only a role's OWN pin counts:
     a launch tier or a roster slot is chosen per call, and the inherit sentinel
     names no tier. ``None`` when the registry or config cannot be read — a
     readiness answer never fails on it.
@@ -2131,7 +2204,7 @@ def subagent_tier_pins_fact(root: Path) -> dict[str, Any] | None:
         # migrate the peer's role store as a side effect of reading it.
         # ONE SCAN FOR EVERY ROLE (review round 1, M1). ``resolve_member_model``
         # is the launch's resolver, and a launch re-reads the registry per call
-        # (``_row_effort_tier`` → ``refresh_now``; ``require_complete_metadata``
+        # (``_routing_profile`` → ``refresh_now``; ``require_complete_metadata``
         # rescans an incomplete tree). Here that ran once PER ROLE: 60 rescans of
         # 72 agent.yml files took 7.6-8.8 s, past ``READINESS_OP_TIMEOUT_S``, so
         # the viewer lost EVERY row for the peer, on the link reader thread. An
@@ -2163,8 +2236,20 @@ def subagent_tier_pins_fact(root: Path) -> dict[str, Any] | None:
             str(resolution.tier),
             {"tier": str(resolution.tier), "roles": [], "missing": True},
         )
-        if len(entry["roles"]) < MAX_TIER_PIN_ROLES:
-            entry["roles"].append(name[:MAX_TIER_PIN_NAME_CHARS])
+        # Keep role names only on the wire. An unresolved fallback tier
+        # still matters (e.g. a replica cannot take a local suggestion), but
+        # an ordinary launch may not need it at all.
+        group = "roles"
+        if resolution.suggestion:
+            try:
+                possible = _role_suggestion_still_possible(root, resolution.suggestion)
+            except Exception:  # noqa: BLE001 — no offline proof of ineligibility
+                possible = True
+            if possible:
+                group = "fallback_roles"
+        role_names = entry.setdefault(group, [])
+        if len(role_names) < MAX_TIER_PIN_ROLES:
+            role_names.append(name[:MAX_TIER_PIN_NAME_CHARS])
         entry["missing"] = entry["missing"] and bool(resolution.unavailable_quiet)
     return {"unresolved": [by_tier[tier] for tier in sorted(by_tier)]}
 
@@ -2190,7 +2275,10 @@ def subagent_tier_pins_row(
         and isinstance(entry.get("tier"), str)
         and entry.get("tier")
         and isinstance(entry.get("roles"), list)
-        and entry.get("roles")
+        and (
+            entry.get("roles")
+            or (isinstance(entry.get("fallback_roles"), list) and entry["fallback_roles"])
+        )
     ][:MAX_TIER_PIN_ROLES]
     if not entries:
         return None
@@ -2230,23 +2318,42 @@ def subagent_tier_pins_row(
     observed: list[dict[str, Any]] = []
     for entry in entries:
         tier = str(entry["tier"])[:MAX_TIER_PIN_NAME_CHARS]
-        roles = [str(role)[:MAX_TIER_PIN_NAME_CHARS] for role in entry["roles"]][
-            :MAX_TIER_PIN_ROLES
+        roles = [
+            str(role)[:MAX_TIER_PIN_NAME_CHARS] for role in entry["roles"][:MAX_TIER_PIN_ROLES]
         ]
         missing = entry.get("missing") is not False
         state = "is not configured" if missing else "is configured but unusable"
-        clauses.append(f"tier '{tier}' {state} (pinned by {', '.join(roles)})")
+        fallback_roles = entry.get("fallback_roles")
+        fallback = (
+            [str(role)[:MAX_TIER_PIN_NAME_CHARS] for role in fallback_roles[:MAX_TIER_PIN_ROLES]]
+            if isinstance(fallback_roles, list)
+            else []
+        )
+        if roles:
+            clauses.append(f"tier '{tier}' {state} (pinned by {', '.join(roles)})")
+        if fallback:
+            clauses.append(f"fallback tier '{tier}' {state} (for {', '.join(fallback)})")
         remedies.append(
             unconfigured_remedy(tier)
             if missing
             else f"Correct subagents.models.{tier} on {peer_label} to a provider/model id"
         )
-        observed.append({"tier": tier, "roles": roles, "missing": missing})
+        observation = {"tier": tier, "roles": roles, "missing": missing}
+        if fallback:
+            observation["fallback_roles"] = fallback
+        observed.append(observation)
     detail = (
         f"{peer_label} cannot launch subagents whose role pins an effort tier it "
         f"cannot resolve: {'; '.join(clauses)}. Sessions there still run, but "
         "those roles refuse to launch."
     )
+    if any("fallback_roles" in entry for entry in observed):
+        # i18n: ignore existing English-only mesh diagnostics; identifiers are wire facts
+        detail = (
+            f"{peer_label} has unresolved subagent tiers: {'; '.join(clauses)}. "
+            "A role with a suggestion can launch if its suggestion is eligible; otherwise "
+            "it needs its fallback tier. Roles without a suggestion need their pinned tier."
+        )
     return _capability_row(
         device_id=member.device_id,
         device_name=peer_label,
@@ -3262,6 +3369,47 @@ def local_serve_daemon_rows(root: Path, *, device_id: str = "") -> list[dict[str
     ]
 
 
+def local_github_source_rows(
+    root: Path, *, device_id: str = "", home: Path | None = None
+) -> list[dict[str, Any]]:
+    """A WARN row when THIS device's GitHub ladder resolves to the gh arm, else nothing.
+
+    Lend honesty (2026-11-19): the App and token arms are scoped credentials, but
+    the gh arm serves the account's full user token, and the only boundary a
+    borrower meets is the git-side designated-repository fence. Non-gating
+    (``NON_GATING_EQUIPMENT``), so it reads ``warn`` and never changes the verdict.
+    Empty for every other answer — including an unreadable ladder — so a device
+    not served by gh keeps its report byte-for-byte. Names only; no token is read.
+    """
+    from local_operator.network.credentials import github as github_mod
+
+    try:
+        source = github_mod.resolve_source(root, home=home)
+    except Exception:  # noqa: BLE001 — a broken ladder read states nothing here
+        return []
+    if source != github_mod.SOURCE_GH:
+        return []
+    return [
+        _capability_row(
+            device_id=device_id,
+            device_name=THIS_DEVICE_LABEL,
+            capability=CAPABILITY_GITHUB_BROAD_TOKEN,
+            ok=False,
+            code=CAPABILITY_GITHUB_BROAD_TOKEN,
+            detail=(
+                f"GitHub is served from the {github_mod.GH_SOURCE_LABEL}: "
+                f"{GITHUB_BROAD_TOKEN_NOTE}"
+            ),
+            remedies=(
+                "store a fine-grained token (GITHUB_TOKEN) or a GitHub App key to serve "
+                "a narrower credential instead",
+            ),
+            source=SOURCE_LOCAL,
+            observed={"source": source, "label": github_mod.GH_SOURCE_LABEL},
+        )
+    ]
+
+
 # ---------------------------------------------------------------------------
 # This side's own credential facts (the composer's half)
 # ---------------------------------------------------------------------------
@@ -3886,6 +4034,24 @@ def _github_observed(fact: Any) -> dict[str, Any]:
     return {"source": fact.get("source")}
 
 
+def _viewer_github_source(viewer: Any) -> tuple[Mapping[str, Any] | None, str]:
+    """THIS device's GitHub ladder: ``(fact, source)``, read once per question.
+
+    Shared by the git row (:func:`_github_push_clause`) and the tooling row
+    (:func:`_github_push_covered`) so the two cannot disagree about whether this
+    device can fund a share it is named the source of (PR #4497 review R1-1: the
+    tooling row skipped this read and went green on a share the git row, in the
+    same report, said would be refused). ``source`` is a ladder arm, ``""`` when
+    the ladder is empty, or :data:`SOURCE_UNKNOWN` when there is no root to read
+    (a viewer double, an offline reader) — never a guess.
+    """
+    own_root = getattr(viewer, "root", None) if viewer is not None else None
+    local = github_fact(own_root) if own_root is not None else None
+    if not isinstance(local, Mapping):
+        return None, SOURCE_UNKNOWN
+    return local, str(local.get("source") or "")
+
+
 def _github_push_clause(
     facts: Mapping[str, Any], *, member: Any, viewer: Any, peer_label: str
 ) -> str:
@@ -3978,11 +4144,7 @@ def _github_push_clause(
             # at ``no_source`` when ``github.source_present`` is False, so claiming
             # a grant here without checking the ladder was the same lie the MCP
             # branch had — with a sentence that read MORE confident than before.
-            own_root = getattr(viewer, "root", None)
-            local = github_fact(own_root) if own_root is not None else None
-            source_here = (
-                str(local.get("source") or "") if isinstance(local, Mapping) else SOURCE_UNKNOWN
-            )
+            local, source_here = _viewer_github_source(viewer)
             if source_here in (SOURCE_UNKNOWN, github_mod.SOURCE_UNREADABLE):
                 return (
                     f"the share for github names this device as {peer_label}'s source, "
@@ -4459,7 +4621,83 @@ def _tooling_install_remedy(
     return sentence + ", then re-check"
 
 
-def tooling_row(member: Any, facts: Mapping[str, Any], *, peer_label: str) -> dict[str, Any]:
+def _github_push_covered(
+    facts: Mapping[str, Any], *, member: Any, viewer: Any
+) -> tuple[bool | None, str, str]:
+    """Would a push on this peer get a GitHub credential WITHOUT a gh login there?
+
+    Returns ``(covered, how, owner)``. ``covered`` is ``True`` only for a credential
+    this report can stand behind, ``False`` for a known gap, ``None`` when a fact it
+    needs cannot be read (no viewer, an older peer, an unreadable store). ``how``
+    picks the sentence, because the states are different facts: ``"app"``/
+    ``"token"`` (the peer's own ladder arm — the git row calls that "not a brokered
+    grant", so this row must not call it "granted"), ``"share_here"`` (this device
+    is the share's source AND its ladder can fund it), ``"share_elsewhere"``
+    (another device is the source; this report cannot read that device's store, so
+    it states the share, not that pushes work), ``"unfunded_here"`` /
+    ``"unreadable_here"`` (this device is the source but has nothing to lend / its
+    ladder cannot be read), or ``""`` (no share for this peer).
+
+    Reads the same facts as :func:`_github_push_clause` — the peer's own ladder,
+    the github placement's holders, and (owner = this device) this device's ladder
+    via :func:`_viewer_github_source` — so the tooling and git rows of one report
+    cannot disagree (PR #4497 review R1-1 / QA Q1).
+    """
+    from local_operator.network.credentials import github as github_mod
+
+    fact = facts.get("github")
+    source = str(fact.get("source") or "") if isinstance(fact, Mapping) else SOURCE_UNKNOWN
+    if source in (github_mod.SOURCE_APP, github_mod.SOURCE_TOKEN):
+        return True, source, ""
+    if viewer is not None:
+        placement = viewer.placement(provider=github_mod.GITHUB_KEY)
+        placement = placement if isinstance(placement, Mapping) else {}
+        placement_owner = str(placement.get("owner_device") or "")
+        if placement_owner and str(getattr(member, "device_id", "")) in (_holder_names(placement)):
+            owner = _owner_label(placement, fallback=placement_owner) or placement_owner
+            if placement_owner != str(getattr(viewer, "device_id", "")):
+                return True, "share_elsewhere", owner
+            # THE OWNER MUST BE ABLE TO LEND: a share whose source is an empty
+            # ladder is refused at ``no_source`` on every borrow, so a holder entry
+            # alone is not a credential the peer can use.
+            _, source_here = _viewer_github_source(viewer)
+            if source_here in (
+                github_mod.SOURCE_APP,
+                github_mod.SOURCE_TOKEN,
+                github_mod.SOURCE_GH,
+            ):
+                return True, "share_here", owner
+            if not source_here:
+                return False, "unfunded_here", owner
+            return None, "unreadable_here", owner
+    if viewer is None or source in (SOURCE_UNKNOWN, github_mod.SOURCE_UNREADABLE):
+        return None, "", ""
+    return False, "", ""
+
+
+def _github_share_remedy(viewer: Any, peer_label: str) -> str:
+    """The share verb, addressed to a device the reader can find (design D5).
+
+    "the device that holds a GitHub login" did not say which device; when this
+    device's own ladder can lend, the answer is "this device".
+    """
+    from local_operator.network.credentials import github as github_mod
+
+    _, source_here = _viewer_github_source(viewer)
+    where = (
+        "on this device"
+        if source_here in (github_mod.SOURCE_APP, github_mod.SOURCE_TOKEN, github_mod.SOURCE_GH)
+        else "on a device signed in to GitHub"
+    )
+    return (
+        f"{where}, run `lop network credential share github --with {peer_label}` so "
+        "pushes and PR writes there get a granted credential"
+    )
+
+
+def tooling_row(
+    member: Any, facts: Mapping[str, Any], *, peer_label: str, viewer: Any = None
+) -> dict[str, Any]:
     """(g) What command-line tooling would a lane find on this peer?
 
     The 2026-10-06 request: a lane on cloud-node-1 discovered mid-task that
@@ -4538,17 +4776,107 @@ def tooling_row(member: Any, facts: Mapping[str, Any], *, peer_label: str) -> di
         clauses.append(f"has {_name_list(off_path)} installed but not on its PATH")
     if unknown:
         clauses.append(f"could not complete its tooling check for {_name_list(unknown)}")
-    if login == "absent":
-        clauses.append("has no stored GitHub CLI login")
-    elif login == "unknown":
+    if login == "unknown":
         clause = "could not read its stored GitHub CLI login"
         if login_reason:
             clause += f" ({login_reason})"
         clauses.append(clause)
-    if absent or off_path or login == "absent":
+    # A MISSING gh LOGIN IS NOT AN OUTCOME CLAIM (2026-11-23). Pushes and PR writes
+    # there use a GRANTED github credential (GH_TOKEN per command, see the network
+    # guide), not the peer's own gh login: live, a session on a node with no gh
+    # login read a private repository through `gh api` on the borrowed grant while
+    # this row said offloaded work "will fail there". So the login is its own
+    # sentence, separate from the tools tail (which is about missing binaries), and
+    # it states only facts: the peer has no CLI login of its own, and whether a
+    # GitHub credential is shared with it.
+    #
+    # PR #4497 round 1 (review R1-1/R1-3, QA Q1/Q2, design D3/D4): green only for a
+    # credential this report can stand behind, and each green states WHICH one (a
+    # share funded here, a share from another device, the peer's own arm) without
+    # opening on the missing login as a caveat; a red leads with the real gap.
+    from local_operator.network.credentials import github as github_mod
+
+    push_covered: bool | None = None
+    push_how = ""
+    login_sentence = ""  # standalone sentence (lowercase start unless a label)
+    green_clause = ""  # what follows "has the lane toolchain (...); " on a green row
+    if login == "absent":
+        push_covered, push_how, owner = _github_push_covered(facts, member=member, viewer=viewer)
+        no_login = "(its own GitHub CLI login is optional and not set up)"
+        if push_how in (github_mod.SOURCE_APP, github_mod.SOURCE_TOKEN):
+            arm = "GitHub App credential" if push_how == github_mod.SOURCE_APP else "GITHUB_TOKEN"
+            green_clause = (
+                f"pushes and PR writes there use the {arm} it holds (no GitHub CLI login "
+                "is needed)"
+            )
+        elif push_how == "share_here":
+            green_clause = (
+                "pushes and PR writes there use the GitHub credential this device shares "
+                "with it (no GitHub CLI login of its own is needed)"
+            )
+        elif push_how == "share_elsewhere":
+            # This device cannot read the owner's store: state the share, not that a
+            # push will work (the git row says the same: "decided on <owner>").
+            green_clause = (
+                f"a GitHub credential is shared with it from {owner} for pushes and PR "
+                f"writes (no GitHub CLI login of its own is needed); whether {owner} can "
+                "serve it is decided there"
+            )
+        elif push_how == "unfunded_here":
+            login_sentence = (
+                f"the share for github names this device as {peer_label}'s source, but "
+                "this device holds no GitHub credential to lend, so pushes and PR writes "
+                f"there have none to use {no_login}"
+            )
+        elif push_how == "unreadable_here":
+            login_sentence = (
+                f"the share for github names this device as {peer_label}'s source, but "
+                "this device's GitHub source could not be resolved, so whether pushes and "
+                f"PR writes there would get a credential is not known {no_login}"
+            )
+        elif push_covered is False:
+            login_sentence = (
+                f"no GitHub credential is shared with {peer_label}, so pushes and PR "
+                f"writes there have none to use {no_login}"
+            )
+        else:
+            login_sentence = (
+                f"{peer_label} has no GitHub CLI login of its own (optional); this device "
+                "cannot tell whether a GitHub credential is shared with it"
+            )
+        if green_clause and push_covered is True:
+            # Follows a sentence about this peer, so "there"/"it" resolve to it.
+            login_sentence = green_clause
+    if absent or off_path:
         tail = ": offloaded work that needs them will fail there"
-    else:
+    elif unknown or login == "unknown":
         tail = ": whether that would block offloaded work is not known"
+    else:
+        tail = ""
+    if clauses:
+        detail = f"{peer_label} " + "; ".join(clauses) + tail
+        if login_sentence:
+            # A label keeps its own case; a fixed opening word starts the sentence.
+            opener = login_sentence
+            if not opener.startswith(peer_label):
+                opener = opener[:1].upper() + opener[1:]
+            detail += f". {opener}"
+    else:
+        detail = login_sentence
+    if not clauses and push_covered is True:
+        # Only the optional login is missing and a credential this report can stand
+        # behind funds push/PR-write: a clean bill of health, no caveat first.
+        return _capability_row(
+            device_id=member.device_id,
+            device_name=peer_label,
+            capability=CAPABILITY_TOOLING,
+            ok=True,
+            detail=(
+                f"{peer_label} has the lane toolchain ({', '.join(TOOLING_TOOLS)}); " + green_clause
+            ),
+            source=SOURCE_PEER,
+            observed={"absent": [], "off_path": [], "unknown": [], "gh_login": login},
+        )
     # The code cell picks the FIRST fix in this order — an install, then a PATH
     # fix, then the login, then "could not read" last: a concrete repair a
     # reader can start on outranks a probe that could not answer.
@@ -4578,7 +4906,26 @@ def tooling_row(member: Any, facts: Mapping[str, Any], *, peer_label: str) -> di
         remedy += " (work can use that path directly meanwhile)"
         remedies.append(remedy)
     if login == "absent":
-        remedies.append(f"on {peer_label}, run `gh auth login` to sign the GitHub CLI in there")
+        # AFTER the install and PATH fixes (design D1 / QA Q3): a row red for a
+        # missing binary leads with the fix for that binary. When the login is the
+        # only gap these are the first remedies, so the credential fix leads there.
+        if push_how == "unfunded_here":
+            # The share already stands; what is missing is something for it to lend.
+            remedies.append(
+                f"on this device, set up a GitHub credential to lend to {peer_label}: "
+                + github_mod.no_source_arms()
+            )
+        elif push_how == "unreadable_here":
+            remedies.append(
+                "check that this device's secret store can be read (its GitHub source "
+                "could not be resolved), then re-check"
+            )
+        elif push_covered is not True:
+            remedies.append(_github_share_remedy(viewer, peer_label))
+        remedies.append(
+            f"optional: on {peer_label}, `gh auth login` gives that device its own GitHub "
+            "CLI login; it is not what makes pushes or PR writes work there"
+        )
     if unknown or login == "unknown":
         remedies.append(f"check the tooling on {peer_label} and re-check")
     return _capability_row(
@@ -4587,7 +4934,7 @@ def tooling_row(member: Any, facts: Mapping[str, Any], *, peer_label: str) -> di
         capability=CAPABILITY_TOOLING,
         ok=False,
         code=code,
-        detail=f"{peer_label} " + "; ".join(clauses) + tail,
+        detail=detail,
         remedies=remedies,
         source=SOURCE_PEER,
         observed={"absent": absent, "off_path": off_path, "unknown": unknown, "gh_login": login},
@@ -5292,6 +5639,11 @@ def mcp_credential_rows(
             row["observed"] = {
                 **(row.get("observed") or {}),
                 "auth_diagnostics": dict(server["auth_diagnostics"]),
+                # WHOSE STORE (2026-11-23): these diagnostics describe the PEER's
+                # own login (``server`` is an entry of the peer's ``mcp`` fact), not
+                # this device's. On a borrow they read "no usable grant" by design;
+                # naming the device stops a reader taking them as the owner's.
+                "auth_diagnostics_device": str(member.device_id),
             }
         rows.append(row)
     return rows
@@ -5411,6 +5763,86 @@ def _mcp_ref_row(
     )
 
 
+#: How long a recorded owner refusal (``auth_evidence`` state ``expired``) may be
+#: presented as the CURRENT state of the owner's login, in seconds.
+#:
+#: WHY A BOUND AT ALL (2026-11-23): an evidence row is rewritten only by the next
+#: borrow attempt — ``mcp_state.clear`` has no caller and ``retire_held`` touches
+#: ``held`` rows only — so a refusal recorded once stays on the books however the
+#: owner's login changes afterwards. Live on v0.112.5, ``ready`` printed
+#: "<owner>: sign in again" from a 54-minute-old ``interactive_required`` row while
+#: that owner's own MCP client was authenticating to the same server.
+#:
+#: WHY THIS VALUE: the refusal asks the owner for an interactive sign-in, and
+#: ``mcp.auth.INTERACTIVE_GRANT_TIMEOUT_S`` (600 s) bounds how long such a sign-in
+#: runs before it completes or is abandoned; 900 s is that window plus margin. It
+#: is derived from that constant, not from a measured re-auth distribution — none
+#: is recorded.
+#:
+#: EACH SIDE: at or under the bound the row keeps the definite "sign in again" verdict
+#: (dated). Over it — or with no recorded time — the row stays ``ok=False`` with the
+#: same ``observed_failure`` code (a failed validation NEVER reads as ``synced``),
+#: but the sentence says when the last attempt was refused and sends the operator to
+#: re-try the borrow before signing in again.
+#: Mirror of ``mcp.auth.INTERACTIVE_GRANT_TIMEOUT_S`` (review R1-4), pinned equal by
+#: ``test_fresh_window_is_derived_from_the_interactive_grant_timeout``. Not imported:
+#: ``mcp.auth`` pulls ~160 modules (measured 0.16 s) that every readiness import
+#: would then pay, and this file imports ``mcp.auth`` lazily everywhere else.
+_INTERACTIVE_GRANT_TIMEOUT_S = 600.0
+AUTH_EVIDENCE_FRESH_S = _INTERACTIVE_GRANT_TIMEOUT_S + 300.0
+
+#: How far AHEAD of this device's clock a peer's stamp may sit and still be read as
+#: skew (PR #4497 review R1-2). ``at`` is written with the PEER's clock; clamping
+#: any negative age to zero let a peer running days fast keep a refusal "fresh"
+#: ("under a minute ago") indefinitely — the stale-refusal bug again. Five minutes
+#: covers ordinary NTP drift; anything further ahead is not a time this report can
+#: date, so it takes the same UNDATED path as a missing stamp.
+AUTH_EVIDENCE_FUTURE_SKEW_S = 300.0
+
+
+def auth_evidence_observed(at: Any, *, now: float | None = None) -> dict[str, Any]:
+    """When an evidence row was observed: one reading for the sentence AND ``--json``.
+
+    Returns ``at_utc`` (ISO-8601 UTC, ``None`` when unrecorded), ``age_s`` (whole
+    seconds, ``None`` when unrecorded), ``fresh`` (inside
+    :data:`AUTH_EVIDENCE_FRESH_S`) and ``phrase`` ("16:45 UTC, 54 min ago"). The
+    CLI renders ``detail`` and ``--json`` carries the same ``detail`` plus these
+    fields, so both readers get one computation and cannot disagree.
+
+    ``at`` is the PEER's clock and ``now`` this device's: a small negative age is
+    skew, clamped to zero rather than reported as a future observation. A stamp more
+    than :data:`AUTH_EVIDENCE_FUTURE_SKEW_S` ahead is undated: ``None``/``None``/
+    ``False``/``""``, the same reading as no stamp at all (and ``null`` for both
+    JSON fields, design D6, so a reader checks for "unknown" one way).
+    """
+    from local_operator.network.credentials.types import peer_number
+
+    undated: dict[str, Any] = {"at_utc": None, "age_s": None, "fresh": False, "phrase": ""}
+    stamp = peer_number(at, default=0)
+    if stamp <= 0:
+        return undated
+    current = time.time() if now is None else now
+    if stamp - current > AUTH_EVIDENCE_FUTURE_SKEW_S:
+        return undated
+    age = max(0, int(current - stamp))
+    if age < 60:
+        ago = "under a minute ago"
+    elif age < 3600:
+        ago = f"{age // 60} min ago"
+    elif age < 48 * 3600:
+        ago = f"{age // 3600} h ago"
+    else:
+        ago = f"{age // 86400} d ago"
+    # The clock time alone is ambiguous past a day, so older rows carry the date.
+    clock = time.strftime("%H:%M UTC" if age < 86400 else "%Y-%m-%d %H:%M UTC", time.gmtime(stamp))
+    return {
+        "at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(stamp)),
+        "age_s": age,
+        "fresh": age <= AUTH_EVIDENCE_FRESH_S,
+        "phrase": f"{clock}, {ago}",
+    }
+
+
 def _mcp_credential_row(
     member: Any,
     *,
@@ -5489,19 +5921,53 @@ def _mcp_credential_row(
         owner_label = _bounded(evidence.get("owner_name") or "", 120) or _owner_label(
             placement, fallback=owner
         )
+        seen = auth_evidence_observed(evidence.get("at"))
+        observed = {
+            "server": name,
+            "url": url,
+            "auth_evidence": dict(evidence),
+            # Additive (2026-11-23): the observation time a JSON reader needs to
+            # tell a recent refusal from a recorded one; same reading as ``detail``.
+            "auth_evidence_at": seen["at_utc"],
+            "auth_evidence_age_s": seen["age_s"],
+            "auth_evidence_fresh": seen["fresh"],
+        }
+        if seen["fresh"]:
+            # Today's sentence, unchanged up to "until then" (other surfaces and
+            # tests match "<owner>: sign in again"), dated at the end.
+            detail = (
+                f"{owner_label}: sign in again — {peer_label} cannot borrow the login "
+                f"for {name} ({url}) until then (refusal observed {seen['phrase']})"
+            )
+            remedies: tuple[str, ...] = (f"sign in again on {owner_label}",)
+        else:
+            # STALE OR UNDATED: still a failure (never ``synced``), but the last
+            # recorded answer is not a live verdict on the owner's login. Only a
+            # new borrow rewrites the row, so the remedy is the member-side repair
+            # that makes one (``--repair`` borrows once and records its answer).
+            when = f"at {seen['phrase']}" if seen["phrase"] else "at a time that was not recorded"
+            # ONE ask (design D2): "re-check" read as re-running `ready`, which
+            # returns this same row; only a new borrow (the remedy's --repair)
+            # rewrites it.
+            detail = (
+                f"{peer_label}'s last borrow of the login for {name} ({url}) from "
+                f"{owner_label} was refused {when}, which may be out of date; try the "
+                f"borrow again before anyone signs in on {owner_label}"
+            )
+            remedies = (
+                f"on {peer_label}, run `lop network mcp credentials --repair` to try the "
+                f"borrow again; sign in again on {owner_label} only if it is refused again",
+            )
         return _capability_row(
             device_id=member.device_id,
             device_name=peer_label,
             capability=CAPABILITY_MCP_CREDENTIAL,
             ok=False,
             code=CODE_OBSERVED_FAILURE,
-            detail=(
-                f"{owner_label}: sign in again — {peer_label} cannot borrow the login "
-                f"for {name} ({url}) until then"
-            ),
-            remedies=(f"sign in again on {owner_label}",),
+            detail=detail,
+            remedies=remedies,
             source=SOURCE_PEER,
-            observed={"server": name, "url": url, "auth_evidence": dict(evidence)},
+            observed=observed,
         )
     if current_owner_evidence and evidence.get("state") == "held":
         # THE OFFLINE HOLD FOR MCP (2026-11-14, "Yes, GitHub and MCP"): the owner is
@@ -5554,7 +6020,12 @@ def _mcp_credential_row(
             ),
             remedies=(f"sign in again on {peer_label}",),
             source=SOURCE_PEER,
-            observed={"server": name, "url": url, "auth_diagnostics": dict(diagnostics)},
+            observed={
+                "server": name,
+                "url": url,
+                "auth_diagnostics": dict(diagnostics),
+                "auth_diagnostics_device": str(member.device_id),
+            },
         )
     if has_row is True:
         return _capability_row(
@@ -5673,7 +6144,15 @@ def _mcp_credential_row(
                     observed={"server": name, "url": url, "shareable_here": False},
                 )
             usable_lookup = getattr(viewer, "mcp_login_usable", None)
-            if callable(usable_lookup) and usable_lookup(url) is False:
+            # THIS device's own usability (tri-state; ``None`` = not readable or a
+            # viewer without the probe). Carried in ``observed`` because the row also
+            # carries the PEER's ``auth_diagnostics`` (see ``mcp_credential_rows``),
+            # which on a healthy borrow say ``usable_grant: false`` — the borrower
+            # has no login of its own. Without this field a JSON reader saw only that
+            # and read the green owner row as contradicting itself (2026-11-23).
+            local_usable = usable_lookup(url) if callable(usable_lookup) else None
+            local_usable = local_usable if isinstance(local_usable, bool) else None
+            if local_usable is False:
                 # Shareable and served, but tombstoned: ``holds_grant`` keeps it on
                 # the share path deliberately, and a borrower's own request comes
                 # back with the repair sentence. Say that here rather than a green
@@ -5694,7 +6173,12 @@ def _mcp_credential_row(
                         "so the borrow works again once this device does"
                     ],
                     source=SOURCE_LOCAL,
-                    observed={"server": name, "url": url, "shareable_here": True},
+                    observed={
+                        "server": name,
+                        "url": url,
+                        "shareable_here": True,
+                        "local_grant_usable": False,
+                    },
                 )
             return _capability_row(
                 device_id=member.device_id,
@@ -5707,7 +6191,12 @@ def _mcp_credential_row(
                     "copied and the borrow revokes with it"
                 ),
                 source=SOURCE_LOCAL,
-                observed={"server": name, "url": url, "shareable_here": True},
+                observed={
+                    "server": name,
+                    "url": url,
+                    "shareable_here": True,
+                    "local_grant_usable": local_usable,
+                },
             )
         return _capability_row(
             device_id=member.device_id,
@@ -6736,6 +7225,11 @@ def _reachability_rows(
             "attempted": attempt.detail != relay_mod.DETAIL_NOT_ATTEMPTED,
             "last_seen_at": member.last_seen_at,
         }
+        if attempt.dial_silent and not attempt.connected:
+            # The producer's attempt evidence (U3): set only for an issued
+            # connect that drew nothing. ``outcome`` cannot say it — a local
+            # OSError and an unstarted worker both classify as ``no_answer``.
+            observed["dial_silent"] = True
         if winner:
             observed["winner"] = winner
             observed["winner_verified"] = bool(winner_claim_ok)
@@ -7061,7 +7555,7 @@ def _fact_rows(
             observer_is_admin=getattr(record, "self_role", "") == "admin",
         )
         selected_row.update(row)
-    rows.append(tooling_row(member, facts, peer_label=peer_label))
+    rows.append(tooling_row(member, facts, peer_label=peer_label, viewer=viewer))
     rows.append(browser_row(member, facts, peer_label=peer_label))
     rows.append(resilience_row(member, facts, peer_label=peer_label))
     instructions_row = custom_instructions_row(
@@ -7211,6 +7705,12 @@ def compose(
         # `--peer` report, which asked about another device.
         checks.extend(
             local_serve_daemon_rows(
+                server.root,
+                device_id=server.identity.device_id if server.identity else "",
+            )
+        )
+        checks.extend(
+            local_github_source_rows(
                 server.root,
                 device_id=server.identity.device_id if server.identity else "",
             )
@@ -7398,6 +7898,20 @@ NO_IDENTITY_LINE = (
 NOTHING_TO_CHECK_LINE = "nothing to check: no networks, or no other members yet"
 
 
+def uplink_lines(check: Mapping[str, Any], state: str) -> list[str]:
+    """An ``uplink`` row (``network.uplink``) and its remedies, for ready AND doctor.
+
+    The detail is already composed, localized prose, so it is printed as written
+    and never through ``doctor_detail_words`` (whose colon parsing is for dial
+    codes). The device row has no label; a per-peer row names the peer.
+    """
+    label = str(check.get("device_name") or check.get("device_id") or "")
+    head = f"{state} uplink" + (f" {label}" if label else "")
+    lines = [f"{head}: {check.get('detail', '')}".rstrip()]
+    lines.extend(f"    - {remedy}" for remedy in check.get("remedies") or ())
+    return lines
+
+
 def render_check_lines(checks: Iterable[Mapping[str, Any]]) -> list[str]:
     """The ``ready`` rows, one loop for BOTH surfaces (CLI register + digest).
 
@@ -7434,6 +7948,10 @@ def render_check_lines(checks: Iterable[Mapping[str, Any]]) -> list[str]:
             if clause:
                 line += f" — {clause}"
             lines.append(line)
+        elif kind == "uplink":
+            # Remedies included: this branch owns the row's whole reading.
+            lines.extend(uplink_lines(check, state))
+            continue
         elif kind == "reachability":
             lines.append(
                 f"{state} {kind} {label} {check.get('endpoint', '')}: "

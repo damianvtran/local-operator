@@ -67,6 +67,15 @@ NAMELESS_CALL_RECOVERY_PROMPT = (
 )
 
 
+# An observation, not a stop or a request to poll: the task decides whether
+# the unchanged state is sufficient. Kept on replay, hidden as harness chrome.
+UNCHANGED_BATCH_OBSERVATION = (
+    "Harness observation: those tool calls returned exactly the same results as earlier. "
+    "If the task needs a later state or a different source, follow the task's instructions. "
+    "Otherwise, use the evidence already gathered and finish in the required format."
+)
+
+
 # This fixed prompt is also recognised on replay: the recovery is harness
 # chrome, never an instruction attributed to the operator.
 NO_PROGRESS_RECOVERY_PROMPT = (
