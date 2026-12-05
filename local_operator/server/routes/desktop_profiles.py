@@ -376,7 +376,7 @@ async def save_profile(
                 # account write, so no tool consent is involved.
                 scope="global",
                 expected_definition_revision=expected,
-                desktop_prose_edit=not creating and prose_only,
+                user_prose_editor="desktop" if prose_only else None,
             )
         except DefinitionRevisionMismatch as mismatch:
             raise HTTPException(

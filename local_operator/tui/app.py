@@ -42549,6 +42549,7 @@ class OperatorApp(App[None]):
                 # this save into a conversation-only row by defaulting session.
                 scope="global",
                 expected_definition_revision=revision,
+                user_prose_editor="tui",
             )
         except DefinitionRevisionMismatch:
             page.receipt(translate(keys.revision_changed()))
