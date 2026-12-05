@@ -413,7 +413,11 @@ export type TurnRun = {
  */
 export function runsOf(rows: Row[]): TurnRun[] {
 	return walkTurns(rows, (row) => row.record).map((span) => ({
-		key: span.closingAnswerId ?? rows[span.endIndex]?.record.id ?? "",
+		key:
+			span.closingAnswerId ??
+			span.quietCloseId ??
+			rows[span.endIndex]?.record.id ??
+			"",
 		opensWithUserRow: span.openingUserIndex !== null,
 		openingIndex: span.openingIndex,
 		endIndex: span.endIndex,

@@ -1,0 +1,110 @@
+{
+  "tui.subagent_composer.actor_you": {
+    "role": "Sender label on a child-page receipt row for a message the operator typed to the subagent",
+    "tone": "one word, second person",
+    "maxCells": 8,
+    "note": "Replaces the parent/subagent name on the row header when the row's marker carries actor=operator (docs/SUBAGENT_COMPOSER.md §3.2). The same word the main transcript would use for the human. No arguments."
+  },
+  "tui.subagent_composer.note.live": {
+    "role": "Footer state note on the subagent page while the child is running and the composer addresses it",
+    "tone": "lowercase, terse; two facts separated by the middle dot",
+    "maxCells": 56,
+    "note": "esc is a key name — keep it as-is. 'recalls a queued steer' means Esc lifts a message not yet delivered to the subagent back into the composer. The footer sheds this note before the scroll arrows at narrow widths; at 120 columns it must fit beside '↑↓ scroll · esc back to conversation' (about 56 cells)."
+  },
+  "tui.subagent_composer.note.paused": {
+    "role": "Footer state note on the subagent page while the child is paused",
+    "tone": "lowercase, terse",
+    "maxCells": 48,
+    "note": "States the child is paused and that pressing Enter in the composer will resume (relaunch) it with the typed text. 'resume' is the product verb for waking a settled/paused subagent."
+  },
+  "tui.subagent_composer.note.pending": {
+    "role": "Footer state note on the subagent page while the child is registered but not yet started (capacity gate)",
+    "tone": "lowercase, terse",
+    "maxCells": 40,
+    "note": "A message sent now is held and delivered when the child starts. 'it' is the subagent."
+  },
+  "tui.subagent_composer.note.settled": {
+    "role": "Footer state note on the subagent page once the child has completed, failed or been cancelled",
+    "tone": "lowercase, terse",
+    "maxCells": 48,
+    "note": "Pressing Enter will resume (relaunch) the subagent with the typed text as its follow-up instruction. Same verb as the paused note."
+  },
+  "tui.subagent_composer.note.unsupported": {
+    "role": "Footer state note on the subagent page when the attached runtime is too old to accept operator messages to subagents",
+    "tone": "lowercase, factual",
+    "maxCells": 48,
+    "note": "Shown after the owner answered 'unknown op' to a child op. 'runtime' is the long-lived lop process the terminal is attached to; 'predates' = is older than the feature."
+  },
+  "tui.subagent_composer.placeholder": {
+    "role": "Placeholder in the chat composer while it addresses a subagent instead of the main conversation",
+    "tone": "same voice as tui.composer.placeholder_default",
+    "maxCells": 40,
+    "note": "{label} is the subagent's display label (a role word like 'reviewer' or a short task name), inserted verbatim. Mirror the wording of 'Message Local Operator…' in this locale, with the label in place of the product name. Keep the trailing ellipsis."
+  },
+  "tui.subagent_composer.receipt.injected": {
+    "role": "Transcript receipt after a message was queued on a running subagent",
+    "tone": "past tense fact plus when it lands",
+    "maxCells": 70,
+    "note": "{label} is the subagent label. 'steer' is the product term for a mid-turn message; 'its next step' is the child's next tool/message boundary."
+  },
+  "tui.subagent_composer.receipt.paused": {
+    "role": "Transcript receipt after ctrl+c paused the subagent",
+    "tone": "fact plus the way back",
+    "maxCells": 70,
+    "note": "{label} is the subagent label. Resume is by sending a message from the composer."
+  },
+  "tui.subagent_composer.receipt.queued": {
+    "role": "Transcript receipt after a message was buffered for a subagent that has not started yet",
+    "tone": "fact",
+    "maxCells": 60,
+    "note": "{label} is the subagent label."
+  },
+  "tui.subagent_composer.receipt.resumed": {
+    "role": "Transcript receipt after a settled/paused subagent was relaunched with the operator's message",
+    "tone": "fact",
+    "maxCells": 60,
+    "note": "{label} is the subagent label."
+  },
+  "tui.subagent_composer.refused.child_not_live": {
+    "role": "Warning when the subagent settled between the page's paint and the send, so the send was refused",
+    "tone": "fact plus the remedy",
+    "maxCells": 72,
+    "note": "{label} is the subagent label. 'enter' is the key name — keep it. The second press sends with resume set, which relaunches the child."
+  },
+  "tui.subagent_composer.refused.generic": {
+    "role": "Warning when the runtime refused a message to the subagent for any other reason",
+    "tone": "fact",
+    "maxCells": 72,
+    "note": "{label} is the subagent label; {detail} is the runtime's own refusal clause (English, untranslated)."
+  },
+  "tui.subagent_composer.refused.model": {
+    "role": "Warning when the runtime refused a /model or /effort change on the subagent",
+    "tone": "fact",
+    "maxCells": 72,
+    "note": "{label} is the subagent label; {detail} is the runtime's own refusal clause (English, untranslated)."
+  },
+  "tui.subagent_composer.model.effort_set": {
+    "role": "Receipt after /effort or shift+tab changed the subagent's reasoning effort",
+    "tone": "fact",
+    "maxCells": 60,
+    "note": "{label} is the subagent label; {effort} is the level word as the provider names it (low/medium/high/max…), untranslated."
+  },
+  "tui.subagent_composer.model.effort_listing": {
+    "role": "Answer to a bare /effort while the composer addresses a subagent",
+    "tone": "fact",
+    "maxCells": 70,
+    "note": "{label} is the subagent label; {current} the level in force (or 'auto'); {levels} the space-separated level words. Level words are untranslated provider vocabulary."
+  },
+  "tui.subagent_composer.model.effort_unavailable": {
+    "role": "Refusal when the subagent's model has no reasoning-effort ladder",
+    "tone": "fact",
+    "maxCells": 60,
+    "note": "{label} is the subagent label."
+  },
+  "tui.subagent_composer.model.switched": {
+    "role": "Receipt after /model switched the subagent's model",
+    "tone": "fact",
+    "maxCells": 70,
+    "note": "{label} is the subagent label; {model} is the provider/model-id selector, untranslated."
+  }
+}

@@ -1990,6 +1990,10 @@ def _apply_agent_locked(
                 # wire), so a mirror update keeps the row's OWN picture -- a peer
                 # cannot set, replace or clear it. None for a fresh install.
                 avatar=getattr(local, "avatar", None),
+                # Like the label, the receiving operator's own routing choice
+                # is not a wire field and must survive successive mirror writes.
+                suggested_model=getattr(local, "suggested_model", ""),
+                suggested_effort=getattr(local, "suggested_effort", ""),
                 created_date=_parse_iso(row.get("created_date")),
                 version=str(getattr(local, "version", "") or _local_version()),
                 hosting=str(fields.get("hosting") or ""),

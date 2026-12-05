@@ -19,7 +19,7 @@ from local_operator.teams import TeamMember
     ],
 )
 def test_resolver_classifies_at_the_original_producer(monkeypatch, raw, kind):
-    monkeypatch.setattr(subagent, "_row_effort_tier", lambda *args: None)
+    monkeypatch.setattr(subagent, "_routing_profile", lambda *args: None)
     result = subagent.resolve_member_model(
         "synthetic", launch_tier="hi", tier_targets={"hi": (raw, None)}
     )
@@ -41,7 +41,7 @@ def test_resolver_classifies_at_the_original_producer(monkeypatch, raw, kind):
 
 
 def test_config_read_error_classification_preserves_diagnostic(monkeypatch):
-    monkeypatch.setattr(subagent, "_row_effort_tier", lambda *args: None)
+    monkeypatch.setattr(subagent, "_routing_profile", lambda *args: None)
 
     def broken():
         raise ValueError("RAW_ENGLISH_EXCEPTION_MARKER")

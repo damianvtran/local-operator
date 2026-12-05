@@ -41,6 +41,7 @@ from local_operator.tui import app as app_module
 from local_operator.tui.app import (
     DOUBLE_INTERRUPT_WINDOW_S,
     DOUBLE_STOP_WINDOW_S,
+    STEER_NOTICE,
     OperatorApp,
 )
 from local_operator.tui.events import (
@@ -195,7 +196,7 @@ async def _focus_composer(pilot: Any, app: OperatorApp) -> None:
     for _ in range(100):
         if isinstance(app.screen.focused, Editor):
             return
-        await pilot.pause(0.02)
+        await pilot.pause()
     raise AssertionError("the composer never took focus")
 
 
@@ -276,7 +277,7 @@ async def _booted_gate(
     for _ in range(100):
         if session.approval_handler is not None:
             return _approval_gate(session)
-        await pilot.pause(0.02)
+        await pilot.pause()
     raise AssertionError("the app never installed its approval handler")
 
 
@@ -427,7 +428,10 @@ async def test_mid_turn_submit_steers_instead_of_prompting() -> None:
         assert session.prompts == ["first task"]  # no second prompt attempted
         painted = rows(app)
         assert any("actually use pygame-ce" in row for row in painted)
-        assert any("queued" in row for row in painted)
+        # The receipt names what a steer DOES — it interrupts at the next
+        # boundary — rather than saying the text is queued for this step to
+        # finish: a steer does not wait for that.
+        assert any(STEER_NOTICE in row for row in painted)
 
 
 @pytest.mark.asyncio
@@ -520,12 +524,12 @@ async def test_approval_prompt_resolves_from_a_keystroke() -> None:
         for _ in range(100):
             if isinstance(app.screen.focused, ApprovalPrompt):
                 break
-            await pilot.pause(0.02)
+            await pilot.pause()
         prompt = app.query_one(ApprovalPrompt)
         assert app.screen.focused is prompt  # else the keys go to the composer
         # The three answers are offered as a LIST, not only as letters to aim
         # at a focused widget, and the session-wide one names its scope.
-        assert any("Allow all" in row for row in rows(app))
+        assert any("Auto-approve" in row for row in rows(app))
         # And the question is anchored in the dock, above the composer, rather
         # than in the transcript where a busy turn scrolls it out of reach.
         assert prompt.region.y > app.query_one(TranscriptView).region.y
@@ -537,9 +541,9 @@ async def test_approval_prompt_resolves_from_a_keystroke() -> None:
         # focus, which is a mount round trip rather than a synchronous step. A
         # fixed pause is a bet on that taking one frame.
         for _ in range(100):
-            if isinstance(app.screen.focused, Editor):
+            if isinstance(app.screen.focused, Editor) and not app.query(ApprovalPrompt):
                 break
-            await pilot.pause(0.02)
+            await pilot.pause()
         assert isinstance(app.screen.focused, Editor)  # focus handed back
         assert not app.query(ApprovalPrompt)  # the question is gone
         assert any("allowed" in row for row in rows(app))  # decision kept
@@ -561,7 +565,7 @@ async def test_n_denies_one_tool_and_lets_the_turn_continue() -> None:
         for _ in range(100):
             if isinstance(app.screen.focused, ApprovalPrompt):
                 break
-            await pilot.pause(0.02)
+            await pilot.pause()
 
         await pilot.press("n")
         assert await asyncio.wait_for(pending, 2) is False
@@ -745,7 +749,7 @@ async def test_allow_all_is_seen_by_an_already_queued_ask() -> None:
 
 @pytest.mark.asyncio
 async def test_lowercase_a_does_not_disarm_the_gate() -> None:
-    """ "Allow all" needs Shift: the card holds focus, and ``a`` is a letter.
+    """ "Auto-approve" needs Shift: the card holds focus, and ``a`` is a letter.
 
     A user who did not notice focus moved and kept typing their next instruction
     would otherwise hit the most common letter in English and disable the
@@ -760,7 +764,7 @@ async def test_lowercase_a_does_not_disarm_the_gate() -> None:
         for _ in range(100):
             if isinstance(app.screen.focused, ApprovalPrompt):
                 break
-            await pilot.pause(0.02)
+            await pilot.pause()
 
         await pilot.press("a")
         await pilot.pause()
@@ -796,12 +800,12 @@ async def test_approvals_command_restores_prompting() -> None:
         assert app._approve_all is True
         # The band's alarm is a bare `!` in the trailing cell now — the session
         # name took the words that used to be there.
-        assert any(row.rstrip().endswith("!") for row in rows(app))
+        assert any(row.rstrip().endswith("! auto") for row in rows(app))
 
         app._run_slash_command("/approvals ask")
         await pilot.pause()
         assert app._approve_all is False
-        assert not any(row.rstrip().endswith("!") for row in rows(app))
+        assert not any(row.rstrip().endswith("! auto") for row in rows(app))
         # And the gate really asks again.
         pending = asyncio.ensure_future(_approval_gate(session)("bash", "run: x"))
         await pilot.pause()
@@ -1613,37 +1617,25 @@ async def test_a_marker_rung_exists_between_the_words_and_the_glyph() -> None:
     [[28, 57]], peers-first two runs, floor-first none.
     """
     both: list[int] = []
-    # A fresh app per width: `screen.styles.width` does not re-run the frame
-    # decision the block makes from its own size, so an in-place resize measures
-    # the first frame over and over.
-    for width in range(90, 19, -1):
-        app = OperatorApp(lambda: _factory(SteerableSession()))
-        async with app.run_test(size=(width, 20)) as pilot:
-            await _boot(pilot, app)
-            view = app.query_one(TranscriptView)
+    # Reuse ONE mounted OperatorApp across all 71 widths via
+    # `pilot.resize_terminal` (which dispatches a real `Resize` event, unlike
+    # mutating `screen.styles.width`) and re-mount a fresh `ApprovalBlock` at
+    # each width so both resize geometry and initial mount framing match cold
+    # boots at 71x less cost.
+    app = OperatorApp(lambda: _factory(SteerableSession()))
+    async with app.run_test(size=(90, 20)) as pilot:
+        await _boot(pilot, app)
+        view = app.query_one(TranscriptView)
+        for width in range(90, 19, -1):
+            if app.size.width != width:
+                await pilot.resize_terminal(width, 20)
+                await pilot.pause()
+            assert app.size.width == width
+            await view.remove_children()
             view.append_block(ApprovalBlock("write_file", f"{OUTSIDE_MARKER} write: /etc/hosts"))
-            # Wait for the row to SETTLE, not for 50ms and not merely for it to
-            # be non-empty. A flat pause is a guess about how long a compositor
-            # pass takes, and when it lost the race the width was measured off a
-            # frame the user never sees, dropped out of `both`, and SPLIT THE
-            # BAND — so `len(runs) == 1` failed with a plausible two-run result
-            # ([49, 39, 28]) that pointed at the hazard ladder instead of at the
-            # clock. Measured ~1-2 failures in 9 full-suite runs on unmodified
-            # main, and 2 in 8 under CPU contention.
-            #
-            # Waiting for a NON-EMPTY row does not fix it, which is the trap
-            # here: instrumenting the failing sweep shows `empties=0` and ~33
-            # frames carrying the intermediate "words" rung — `?` present, `!`
-            # absent. That frame is non-empty, so a first-non-empty read accepts
-            # it and classifies the width false exactly as an unpainted frame
-            # would. The defect was never emptiness; it is reading a frame that
-            # has not finished reflowing.
-            #
-            # So the read is repeated until it stops changing: two consecutive
-            # identical rows with a pause between them. That is the same rule
-            # the rest of this suite follows — wait for the condition, not for a
-            # duration — and it holds the band under the load that splits it.
-            # The ceiling is a deadlock guard rather than a timing assumption.
+            # Wait for the row to SETTLE: two consecutive identical rows with a
+            # pause between them. The ceiling is a deadlock guard rather than a
+            # timing assumption.
             row = ""
             for _ in range(200):
                 await pilot.pause()
@@ -1659,8 +1651,8 @@ async def test_a_marker_rung_exists_between_the_words_and_the_glyph() -> None:
                     break
                 row = current
             assert row, f"the approval row never painted at width {width}"
-        if PROMPT_GLYPH in row and HAZARD_GLYPH in row:
-            both.append(width)
+            if PROMPT_GLYPH in row and HAZARD_GLYPH in row:
+                both.append(width)
 
     assert both, "no width leads with `?` and carries a separate `!`"
     # ONE band, not merely a non-empty set. Collapsing the floor rung into the
@@ -1741,27 +1733,18 @@ async def test_the_verbose_threshold_measures_this_row_s_own_clause() -> None:
     """
     detail = f"{UNRESOLVABLE_MARKER} write: '/ws/a\\x00b'"
     kept: list[int] = []
-    for width in range(66, 61, -1):
-        app = OperatorApp(lambda: _factory(SteerableSession()))
-        async with app.run_test(size=(width, 20)) as pilot:
-            await _boot(pilot, app)
-            app.query_one(TranscriptView).append_block(ApprovalBlock("write_file", detail))
-            # Read the SETTLED row, not the row after a fixed pause. This is the
-            # same rule the hazard-ladder test three functions up already
-            # follows, and for the identical reason it documents: the defect is
-            # never emptiness, it is reading a frame that has not finished
-            # reflowing. A mid-reflow frame is non-empty and sheds `allow`
-            # exactly as a genuine threshold regression would, so the flat pause
-            # cannot tell the two apart.
-            #
-            # The pause it replaced was `0.05`. Measured on this machine the row
-            # settles at 160-210ms across this width band, so the test was
-            # passing on a 3-4x overdraft that nothing enforced: it survived only
-            # because the branch's old `pause(0.25)` boot happened to leave that
-            # much slack behind it, and main's `_boot` (~67ms, condition-based)
-            # correctly stopped donating it. Polling removes the bet rather than
-            # re-tuning it. The ceiling is a deadlock guard, not a timing
-            # assumption.
+    app = OperatorApp(lambda: _factory(SteerableSession()))
+    async with app.run_test(size=(66, 20)) as pilot:
+        await _boot(pilot, app)
+        view = app.query_one(TranscriptView)
+        for width in range(66, 61, -1):
+            if app.size.width != width:
+                await pilot.resize_terminal(width, 20)
+                await pilot.pause()
+            assert app.size.width == width
+            await view.remove_children()
+            view.append_block(ApprovalBlock("write_file", detail))
+            # Read the SETTLED row, not the row after a fixed pause.
             row = ""
             for _ in range(400):
                 await pilot.pause()
@@ -1777,10 +1760,10 @@ async def test_the_verbose_threshold_measures_this_row_s_own_clause() -> None:
                     break
                 row = current
             assert row, f"the approval row never painted at width {width}"
-        if "allow" in row:
-            kept.append(width)
-        # Whatever the verb does, the clause the row measured is the one it paints.
-        assert "unresolvable" in row, (width, row)
+            if "allow" in row:
+                kept.append(width)
+            # Whatever the verb does, the clause the row measured is the one it paints.
+            assert "unresolvable" in row, (width, row)
 
     # Every width in the band keeps the verb — the point of measuring the real
     # clause. Measuring the longer clause instead sheds `allow` from 64 down,
@@ -1858,7 +1841,7 @@ async def test_a_prompt_never_eats_a_half_typed_prompt() -> None:
         for _ in range(100):
             if app.query(ApprovalPrompt):
                 break
-            await pilot.pause(0.02)
+            await pilot.pause()
         await pilot.pause()
 
         # The question is up, the draft is intact, and the caret never moved.
@@ -1904,7 +1887,7 @@ async def test_the_answer_keys_work_from_the_composer() -> None:
             for _ in range(100):
                 if app.query(ApprovalPrompt):
                     break
-                await pilot.pause(0.02)
+                await pilot.pause()
             await pilot.pause()
 
             await _focus_composer(pilot, app)
@@ -1939,7 +1922,7 @@ async def test_typing_a_steer_at_a_live_prompt_never_answers_it(
             for _ in range(100):
                 if app.query(ApprovalPrompt):
                     break
-                await pilot.pause(0.02)
+                await pilot.pause()
             await pilot.pause()
 
             await _focus_composer(pilot, app)
@@ -1988,7 +1971,7 @@ async def test_a_narrow_card_still_names_what_it_is_authorising() -> None:
         for _ in range(100):
             if app.query(ApprovalPrompt):
                 break
-            await pilot.pause(0.02)
+            await pilot.pause()
         await pilot.pause()
 
         lines = app.query(ApprovalPrompt).first().render_lines_for_test()
@@ -2001,7 +1984,7 @@ async def test_a_narrow_card_still_names_what_it_is_authorising() -> None:
         # property D9's `esc deny`-only frame failed.
         assert "y.Allow" in text, lines
         assert "n.Deny" in text, lines
-        assert "A.Allow all" in text, lines
+        assert "A.Allow + auto-approve" in text, lines
         # ...and both setting destinations are named, so the row that used to
         # carry the hint still carries an actionable sentence.
         assert "[S]session" in lines[-1] and "[G]all sessions" in lines[-1], lines
@@ -2031,7 +2014,7 @@ async def test_the_card_advertises_only_keys_that_do_something() -> None:
         for _ in range(100):
             if app.query(ApprovalPrompt):
                 break
-            await pilot.pause(0.02)
+            await pilot.pause()
         await pilot.pause()
 
         prompt = app.query(ApprovalPrompt).first()
@@ -2074,7 +2057,7 @@ async def test_a_card_that_shows_no_options_cannot_approve() -> None:
         for _ in range(100):
             if app.query(ApprovalPrompt):
                 break
-            await pilot.pause(0.02)
+            await pilot.pause()
         await pilot.pause()
 
         prompt = app.query(ApprovalPrompt).first()
@@ -2119,7 +2102,7 @@ async def test_a_prompt_hidden_by_a_shrink_comes_back_on_re_grow() -> None:
         for _ in range(100):
             if app.query(ApprovalPrompt):
                 break
-            await pilot.pause(0.02)
+            await pilot.pause()
         await pilot.pause()
         prompt = app.query(ApprovalPrompt).first()
         assert prompt.render_lines_for_test(), "no card to begin with"
@@ -2166,7 +2149,7 @@ async def test_a_held_answer_key_resolves_cleanly_on_every_second_key(
         for _ in range(100):
             if app.query(ApprovalPrompt):
                 break
-            await pilot.pause(0.02)
+            await pilot.pause()
         await pilot.pause()
         await _focus_composer(pilot, app)
         return pending
@@ -2227,7 +2210,7 @@ async def test_a_held_key_never_answers_a_question_it_was_not_meant_for(
         for _ in range(100):
             if app.query(ApprovalPrompt):
                 break
-            await pilot.pause(0.02)
+            await pilot.pause()
         await pilot.pause()
         await _focus_composer(pilot, app)
 
@@ -2271,7 +2254,7 @@ async def test_a_prompt_arriving_mid_sentence_does_not_take_the_caret() -> None:
 
         pending = asyncio.ensure_future(ask("bash", "run: rm -rf /Users/x/project/data"))
         for _ in range(10):
-            await pilot.pause(0.02)
+            await pilot.pause()
         # The question is up, and the caret has NOT moved.
         assert app.query(ApprovalPrompt), "no prompt was raised"
         assert isinstance(app.screen.focused, Editor)
@@ -2321,7 +2304,7 @@ async def test_a_resize_while_typing_never_moves_the_keyboard() -> None:
         for _ in range(100):
             if app.query(ApprovalPrompt):
                 break
-            await pilot.pause(0.02)
+            await pilot.pause()
         await pilot.pause()
         assert isinstance(app.screen.focused, Editor)
 
@@ -2362,10 +2345,10 @@ async def test_answering_one_prompt_does_not_move_the_caret_off_a_draft() -> Non
             app.request_user_choice([_ask_question("stale", "Which rollout?")])
         )
         for _ in range(12):
-            await pilot.pause(0.02)
+            await pilot.pause()
         approving = asyncio.ensure_future(ask("bash", "run: make"))
         for _ in range(20):
-            await pilot.pause(0.02)
+            await pilot.pause()
 
         editor = app.query_one(Editor)
         editor.focus()
@@ -2421,7 +2404,7 @@ async def test_nothing_takes_the_keyboard_from_someone_mid_sentence() -> None:
                 asyncio.create_task(app.request_user_choice([_ask_question("stale", "Which?")]))
             )
             for _ in range(12):
-                await pilot.pause(0.02)
+                await pilot.pause()
             futures.append(asyncio.ensure_future(ask("bash", "run: make")))
         elif approval:
             futures.append(asyncio.ensure_future(ask("bash", "run: make")))
@@ -2432,7 +2415,7 @@ async def test_nothing_takes_the_keyboard_from_someone_mid_sentence() -> None:
                 )
             )
         for _ in range(20):
-            await pilot.pause(0.02)
+            await pilot.pause()
         return futures
 
     async def _mount(app, pilot):
@@ -3128,7 +3111,7 @@ async def test_an_armed_offer_never_outranks_a_waiting_approval() -> None:
         for _ in range(100):
             if isinstance(app.screen.focused, ApprovalPrompt):
                 break
-            await pilot.pause(0.02)
+            await pilot.pause()
         assert app._live_prompt() is app._approval, "the approval is not the live prompt"
 
         # Arm the ladder exactly as a first Esc during the turn would.

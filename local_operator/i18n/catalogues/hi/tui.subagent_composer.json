@@ -1,0 +1,20 @@
+{
+  "tui.subagent_composer.actor_you": "आप",
+  "tui.subagent_composer.note.live": "इस उप-एजेंट को संदेश लिखें · esc कतार में रखा दिशा-संदेश वापस लेता है",
+  "tui.subagent_composer.note.paused": "रुका हुआ — भेजने पर यह उप-एजेंट फिर चलेगा",
+  "tui.subagent_composer.note.pending": "शुरू होने तक कतार में",
+  "tui.subagent_composer.note.settled": "भेजने पर यह उप-एजेंट फिर चलेगा",
+  "tui.subagent_composer.note.unsupported": "यह रनटाइम उप-एजेंट संदेश सुविधा से पुराना है",
+  "tui.subagent_composer.placeholder": "{label} को संदेश लिखें…",
+  "tui.subagent_composer.receipt.injected": "{label} को दिशा-संदेश भेजा — अगले चरण पर पहुँचेगा",
+  "tui.subagent_composer.receipt.paused": "{label} रुका हुआ — फिर चलाने के लिए संदेश भेजें",
+  "tui.subagent_composer.receipt.queued": "{label} के शुरू होने तक कतार में",
+  "tui.subagent_composer.receipt.resumed": "{label} आपके संदेश के साथ फिर चल पड़ा",
+  "tui.subagent_composer.refused.child_not_live": "{label} चल नहीं रहा — फिर चलाने के लिए enter दोबारा दबाएँ",
+  "tui.subagent_composer.refused.generic": "{label} ने संदेश अस्वीकार किया: {detail}",
+  "tui.subagent_composer.refused.model": "{label} ने मॉडल बदलाव अस्वीकार किया: {detail}",
+  "tui.subagent_composer.model.effort_set": "{label} का तर्क प्रयास: {effort}",
+  "tui.subagent_composer.model.effort_listing": "{label} का तर्क प्रयास: {current} — स्तर: {levels}",
+  "tui.subagent_composer.model.effort_unavailable": "{label} तर्क प्रयास के स्तर स्वीकार नहीं करता",
+  "tui.subagent_composer.model.switched": "{label} का मॉडल: {model}"
+}

@@ -40,6 +40,7 @@ from local_operator.projects import (
     HISTORY_DEFAULT_TAIL,
     MILESTONES_MAX,
     PROGRESS_MAX,
+    PROJECT_LIVE_STATUSES,
     SESSIONS_MAX,
     UPDATES_MAX,
     MilestoneEdit,
@@ -112,7 +113,7 @@ class ProjectParams(BaseModel):
     )
     progress: str | None = Field(
         default=None,
-        description="update: one dated line, not a transcript; nothing moved: op='refresh'.",
+        description="update/milestone: one dated line, not a transcript; unchanged: op='refresh'.",
     )
     tags: list[str] | None = Field(
         default=None,
@@ -159,10 +160,10 @@ class ProjectParams(BaseModel):
     attach: list[str] | None = Field(
         default=None,
         description=(
-            "update: evidence for the NEW progress line — the screenshot or "
-            "before/after frame showing a user-visible change, a chart or data "
-            "extract for a measured result, a log excerpt for a failure. Files "
-            "are copied into the project store (max 10, 5 MB each)."
+            "update/milestone: evidence for the NEW progress line — screenshot or "
+            "before/after frame for a UI change, chart/data extract for a measured "
+            "result, log excerpt for a failure. Copied into the project store "
+            "(max 10, 5 MB each)."
         ),
     )
     history: int | None = Field(
@@ -202,6 +203,21 @@ def _calling_session_id(context: ToolContext | None) -> str | None:
 def _milestone_counts(project: Project) -> str:
     done = sum(1 for m in project.milestones if m.completed_at)
     return f"M {done}/{len(project.milestones)}"
+
+
+def _all_milestones_complete_nudge(project: Project) -> str:
+    """Compact close-out prompt when every milestone is done on an in-flight row."""
+    if (
+        project.status in PROJECT_LIVE_STATUSES
+        and project.milestones
+        and all(milestone.completed_at for milestone in project.milestones)
+    ):
+        return (
+            f" All milestones complete ({_milestone_counts(project)}) — if agreed scope "
+            "is finished, set status='done' (with final evidence/key results) to close "
+            "the project."
+        )
+    return ""
 
 
 def _estimate_text(project: Project) -> str:
@@ -343,6 +359,13 @@ def _session_lines(view: dict[str, Any], context: ToolContext | None = None) -> 
 
     Identifier fields: every row's session id and title are marked spans, so
     redaction leaves the names a caller resumes or peeks by.
+
+    A row with no directory HERE is ``[missing]`` only on a device in no
+    network; otherwise its ``holder`` block (``projects._holder_resolver``,
+    cache-only) decides the line, so a session another device holds reads as
+    remote with its owner instead of as the deleted row the projects guide tells
+    agents to unlink. ``unresolved``/``unreachable`` say what the cached listing
+    could not confirm — never "deleted".
     """
     rows = view.get("sessions") or []
     if not rows:
@@ -358,7 +381,7 @@ def _session_lines(view: dict[str, Any], context: ToolContext | None = None) -> 
             busy = ", busy" if runtime.get("busy") else ""
             session_id = identifier_text(context, str(row["session_id"]))
             if not row.get("exists"):
-                lines.append(f"  - {session_id} [missing] — no session directory")
+                lines.append(_holder_line(session_id, row, context, filed=False))
                 continue
             title = identifier_text(context, str(row.get("title") or "")) or "(untitled)"
             bits = [state + busy]
@@ -376,7 +399,7 @@ def _session_lines(view: dict[str, Any], context: ToolContext | None = None) -> 
         for row in filed:
             session_id = identifier_text(context, str(row["session_id"]))
             if not row.get("exists"):
-                lines.append(f"  - {session_id} [filed] — no session directory")
+                lines.append(_holder_line(session_id, row, context, filed=True))
                 continue
             title = identifier_text(context, str(row.get("title") or "")) or "(untitled)"
             bits = ["filed"]
@@ -384,6 +407,52 @@ def _session_lines(view: dict[str, Any], context: ToolContext | None = None) -> 
                 bits.append("archived")
             lines.append(f"  - {session_id} [{' · '.join(bits)}] {title}")
     return lines
+
+
+def _holder_line(
+    session_id: str, row: dict[str, Any], context: ToolContext | None, *, filed: bool
+) -> str:
+    """One line for a linked session with no directory on this device.
+
+    No ``holder`` key (a device in no network) keeps the pre-mesh sentence
+    byte-for-byte. A filing (``filed=True``) never gets a runtime state: its
+    holder carries none, by construction in ``build_project_view``.
+    """
+    holder = row.get("holder")
+    lead = "filed · " if filed else ""
+    if not isinstance(holder, dict):
+        tag = "filed" if filed else "missing"
+        return f"  - {session_id} [{tag}] — no session directory"
+    kind = holder.get("kind")
+    device = identifier_text(
+        context, str(holder.get("device_name") or holder.get("device_id") or "")
+    )
+    if kind == "remote" and device:
+        title = identifier_text(context, str(holder.get("title") or "")) or "(untitled)"
+        bits = [f"{lead}remote", device]
+        if not filed:
+            state = str(holder.get("state") or "unknown")
+            if state == "unknown":
+                bits.append("state unknown")
+            else:
+                bits.append(state + (", busy" if holder.get("busy") else ""))
+            age = holder.get("listing_age_s")
+            if isinstance(age, (int, float)):
+                # The state is a cached listing's claim; its age is what lets a
+                # reader judge it (the cache is TTL'd, not live).
+                bits.append(f"listed {int(age)}s ago")
+        if row.get("archived"):
+            bits.append("archived")
+        return f"  - {session_id} [{' · '.join(bits)}] {title}"
+    if kind == "unreachable" and device:
+        return (
+            f"  - {session_id} [{lead}unreachable · {device}] — peer not answering; "
+            "last listing could not confirm it"
+        )
+    return (
+        f"  - {session_id} [{lead}unresolved] — not on this device; no peer listing names it "
+        "(not verified deleted)"
+    )
 
 
 def _project_edit(params: ProjectParams, *, creating: bool) -> ProjectEdit:
@@ -751,7 +820,7 @@ async def _op_update(
         tool_call_id,
         "project",
         f"updated project {identifier_text(context, repr(updated.name))} "
-        f"[{updated.status}] — {detail}.",
+        f"[{updated.status}] — {detail}.{_all_milestones_complete_nudge(updated)}",
     )
 
 
@@ -961,6 +1030,14 @@ async def _op_milestone(
     milestone_name = (params.milestone or "").strip()
     if not milestone_name:
         return _error(tool_call_id, "project", "op='milestone' needs 'milestone' (the name).")
+    if params.progress is not None and len(params.progress) > PROGRESS_MAX:
+        return _error(
+            tool_call_id,
+            "project",
+            f"project 'progress' is over the {PROGRESS_MAX}-character cap "
+            f"(submitted {len(params.progress)}) — shorten it; earlier updates stay in the "
+            "history.",
+        )
     try:
         project = registry.get_project_by_name(name)
     except ProjectRegistryLockTimeout as exc:
@@ -976,10 +1053,20 @@ async def _op_milestone(
         payload["target_date"] = params.milestone_target_date
     if "milestone_completed" in params.model_fields_set:
         payload["completed"] = params.milestone_completed
+    reporter = _calling_session_id(context) or "operator"
+    progress_arg = params.progress if "progress" in params.model_fields_set else None
     try:
         edit = MilestoneEdit(**payload)
-        project, action = registry.set_milestone(project.id, edit)
+        outcome = registry.set_milestone_with_progress(
+            project.id,
+            edit,
+            progress=progress_arg,
+            reporter=reporter,
+            attachments=params.attach or (),
+        )
     except ProjectRegistryLockTimeout as exc:
+        return _error(tool_call_id, "project", str(exc))
+    except ProjectSchemaGuardError as exc:
         return _error(tool_call_id, "project", str(exc))
     except KeyError as exc:
         missing = exc.args[0] if exc.args else exc
@@ -988,21 +1075,62 @@ async def _op_milestone(
         return _error(tool_call_id, "project", readable_error(exc))
     except Exception as exc:  # noqa: BLE001
         return _error(tool_call_id, "project", f"could not update the milestone: {exc}")
-    if action == "unchanged":
+    updated = outcome.project
+    action = outcome.action
+    if action == "unchanged" and not outcome.progress_changed:
         return _text(
             tool_call_id,
             "project",
             f"milestone {identifier_text(context, repr(milestone_name))} on "
-            f"{identifier_text(context, repr(project.name))} already read that way "
+            f"{identifier_text(context, repr(updated.name))} already read that way "
             "— nothing written.",
         )
-    return _text(
-        tool_call_id,
-        "project",
-        f"{action} milestone {identifier_text(context, repr(milestone_name))} on "
-        f"{identifier_text(context, repr(project.name))} "
-        f"({_milestone_counts(project)}).",
-    )
+    if action != "unchanged":
+        body = (
+            f"{action} milestone {identifier_text(context, repr(milestone_name))} on "
+            f"{identifier_text(context, repr(updated.name))} "
+            f"({_milestone_counts(updated)})"
+        )
+    else:
+        body = (
+            f"milestone {identifier_text(context, repr(milestone_name))} on "
+            f"{identifier_text(context, repr(updated.name))} unchanged "
+            f"({_milestone_counts(updated)})"
+        )
+    if outcome.progress_changed:
+        if outcome.progress_refreshed:
+            day = progress_date_text(updated.progress_updated_at)
+            still = (
+                f"the line still dates from {day}"
+                if day is not None
+                else "the line keeps its original date"
+            )
+            body += f"; progress refreshed ({still}, no new content)"
+        else:
+            age = reported_age(updated)
+            prog_bit = f"progress updated ({age} ago)" if age is not None else "progress cleared"
+            body += f"; {prog_bit}"
+            stored = len(params.attach or ())
+            if stored:
+                body += f", {stored} attachment{'s' if stored != 1 else ''} stored"
+            if outcome.dropped:
+                noun = "entry" if outcome.dropped == 1 else "entries"
+                body += (
+                    f"; history trimmed, {outcome.dropped} oldest text {noun} dropped "
+                    "— attached evidence is kept"
+                )
+    body += "."
+    body += _all_milestones_complete_nudge(updated)
+    if (
+        params.milestone_completed is True
+        and action in {"added", "updated"}
+        and "progress" not in params.model_fields_set
+    ):
+        body += (
+            " Note: you can include progress and attach=[...] "
+            "(screenshots/artifacts/key results) in the same op='milestone' call."
+        )
+    return _text(tool_call_id, "project", body)
 
 
 @_guard("project")
@@ -1022,12 +1150,13 @@ async def execute_project(
     needs_name = {"show", "create", "update", "refresh", "link", "unlink", "milestone"}
     if params.op in needs_name and not (params.name or "").strip():
         return _error(tool_call_id, "project", f"op={params.op!r} needs 'name'.")
-    if params.attach and params.op != "update":
+    if params.attach and params.op not in {"update", "milestone"}:
         return _error(
             tool_call_id,
             "project",
-            "attach works only with op='update': the files ride the history entry a "
-            "NEW progress line appends. Create the project first if it does not exist.",
+            "attach works only with op='update' or op='milestone': the files ride the "
+            "history entry a NEW progress line appends. Create the project first if it "
+            "does not exist.",
         )
     if params.op == "list":
         return await _op_list(context, tool_call_id)

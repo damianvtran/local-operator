@@ -1069,3 +1069,169 @@ def test_the_context_frame_memo_evicts_oldest_first(monkeypatch) -> None:
     assert retained <= cap
     assert _CONTEXT_FRAME_CACHE, "the cap evicted so aggressively that nothing is cached"
     assert len(_CONTEXT_FRAME_CACHE) < len(encoded), "nothing was evicted; the cap is not binding"
+
+
+# ---------------------------------------------------------------------------
+# Shared 64 KiB opaque PNG -> JPEG wire compression
+# ---------------------------------------------------------------------------
+
+
+def _screenshot_rgb(width: int, height: int) -> Image.Image:
+    from PIL import ImageFilter
+
+    rng = random.Random(42)
+    canvas = Image.new("RGB", (width, height), (245, 246, 248))
+    patch_w, patch_h = min(800, width), min(480, height)
+    small = Image.frombytes(
+        "RGB",
+        (max(1, patch_w // 4), max(1, patch_h // 4)),
+        rng.randbytes(max(1, patch_w // 4) * max(1, patch_h // 4) * 3),
+    )
+    patch = small.resize((patch_w, patch_h), Image.Resampling.BICUBIC).filter(
+        ImageFilter.GaussianBlur(radius=2.0)
+    )
+    canvas.paste(patch, ((width - patch_w) // 2, (height - patch_h) // 2))
+    return canvas
+
+
+def _save_img(image: Image.Image, fmt: str, **kwargs) -> bytes:
+    buf = io.BytesIO()
+    image.save(buf, format=fmt, **kwargs)
+    return buf.getvalue()
+
+
+def test_maybe_compress_opaque_png_to_jpeg_threshold_and_geometry() -> None:
+    """< 64 KiB PNG stays None; >= 64 KiB opaque screenshot compresses to
+    same-dimension quality-88 JPEG with >= 2x savings."""
+    from local_operator.imaging import (
+        PNG_WIRE_COMPRESS_MIN_BYTES,
+        maybe_compress_opaque_png_to_jpeg,
+    )
+
+    assert PNG_WIRE_COMPRESS_MIN_BYTES == 64 * 1024
+
+    below = _save_img(_screenshot_rgb(220, 124), "PNG")
+    assert len(below) < PNG_WIRE_COMPRESS_MIN_BYTES
+    assert maybe_compress_opaque_png_to_jpeg(below) is None
+
+    above = _save_img(_screenshot_rgb(320, 180), "PNG")
+    assert len(above) >= PNG_WIRE_COMPRESS_MIN_BYTES
+    jpeg = maybe_compress_opaque_png_to_jpeg(above)
+    assert jpeg is not None
+    assert len(jpeg) * 2 <= len(above)
+    with Image.open(io.BytesIO(jpeg)) as out:
+        assert out.format == "JPEG"
+        assert out.size == (320, 180)
+
+    # Generic bound_image_for_model verbatim contract stays untouched.
+    verbatim_payload, verbatim_mime, _ = bound_image_for_model(above, _sniffed(above))
+    assert verbatim_payload == above
+    assert verbatim_mime == "image/png"
+
+
+def test_maybe_compress_opaque_png_to_jpeg_protects_rgb_expanded_line_art() -> None:
+    """RGB-expanded snapcompact glyph frames and <=16-color RGB schematics stay
+    lossless PNG even when uncompressed PNG bytes exceed 64 KiB and JPEG would
+    be >10x smaller."""
+    from PIL import ImageDraw
+
+    from local_operator.compaction import snapcompact
+    from local_operator.imaging import (
+        PNG_WIRE_COMPRESS_MIN_BYTES,
+        PNG_WIRE_JPEG_QUALITY,
+        _is_low_color_line_art,
+        maybe_compress_opaque_png_to_jpeg,
+    )
+
+    # 1. Real snapcompact archive frame widened to RGB and stored uncompressed.
+    shape = snapcompact.resolve_shape("anthropic", "claude-opus-5-5")
+    text = "\n".join(
+        f"Line {i:04d}: def handle_request(ctx): return ctx.ok({i})" for i in range(180)
+    )
+    frame_l = Image.open(io.BytesIO(snapcompact.render_frame(text, shape)))
+    frame_rgb = frame_l.convert("RGB")
+    assert _is_low_color_line_art(frame_rgb) is True
+    snap_png = _save_img(frame_rgb, "PNG", compress_level=0)
+    snap_jpg = _save_img(frame_rgb, "JPEG", quality=PNG_WIRE_JPEG_QUALITY, optimize=True)
+    assert len(snap_png) >= PNG_WIRE_COMPRESS_MIN_BYTES
+    assert len(snap_jpg) * 2 <= len(snap_png)
+    assert maybe_compress_opaque_png_to_jpeg(snap_png) is None
+
+    # 2. Crisp 4-color RGB CAD/line-art diagram.
+    cad = Image.new("RGB", (600, 450), (255, 255, 255))
+    draw = ImageDraw.Draw(cad)
+    for y in range(16, 434, 18):
+        draw.line([(16, y), (584, y)], fill=(220, 225, 230), width=1)
+    for i in range(0, 360, 40):
+        draw.rectangle([24 + i, 24 + i // 2, 120 + i, 80 + i // 2], outline=(0, 0, 0), width=2)
+        draw.line([(24 + i, 24 + i // 2), (120 + i, 80 + i // 2)], fill=(180, 20, 20), width=1)
+    assert _is_low_color_line_art(cad) is True
+    cad_png = _save_img(cad, "PNG", compress_level=0)
+    cad_jpg = _save_img(cad, "JPEG", quality=PNG_WIRE_JPEG_QUALITY, optimize=True)
+    assert len(cad_png) >= PNG_WIRE_COMPRESS_MIN_BYTES
+    assert len(cad_jpg) * 2 <= len(cad_png)
+    assert maybe_compress_opaque_png_to_jpeg(cad_png) is None
+
+    # 3. Normal multi-color screenshot is NOT classified as low-color line art.
+    shot = _screenshot_rgb(640, 360)
+    assert _is_low_color_line_art(shot) is False
+    shot_png = _save_img(shot, "PNG")
+    assert maybe_compress_opaque_png_to_jpeg(shot_png) is not None
+
+
+def test_maybe_compress_opaque_png_to_jpeg_guards_transparency_modes_exif_and_bomb() -> None:
+    from local_operator.imaging import (
+        PNG_WIRE_COMPRESS_MIN_BYTES,
+        maybe_compress_opaque_png_to_jpeg,
+    )
+
+    shot = _screenshot_rgb(640, 360)
+
+    # Opaque RGBA and grayscale L/LA qualify.
+    opaque_rgba = _save_img(shot.convert("RGBA"), "PNG")
+    assert len(opaque_rgba) >= PNG_WIRE_COMPRESS_MIN_BYTES
+    assert maybe_compress_opaque_png_to_jpeg(opaque_rgba) is not None
+
+    opaque_la = _save_img(shot.convert("LA"), "PNG")
+    assert len(opaque_la) >= PNG_WIRE_COMPRESS_MIN_BYTES
+    assert maybe_compress_opaque_png_to_jpeg(opaque_la) is not None
+
+    # Semi-transparent RGBA or LA rejected.
+    trans_rgba_img = shot.convert("RGBA")
+    trans_rgba_img.putpixel((0, 0), (1, 2, 3, 254))
+    assert maybe_compress_opaque_png_to_jpeg(_save_img(trans_rgba_img, "PNG")) is None
+
+    # Palette mode P rejected.
+    pal = _save_img(shot.convert("P"), "PNG")
+    assert maybe_compress_opaque_png_to_jpeg(pal) is None
+
+    # Non-identity EXIF orientation rejected.
+    exif = Image.Exif()
+    exif[274] = 6
+    assert maybe_compress_opaque_png_to_jpeg(_save_img(shot, "PNG", exif=exif)) is None
+
+    # Pixel bomb guard rejected.
+    shot_png = _save_img(shot, "PNG")
+    assert maybe_compress_opaque_png_to_jpeg(shot_png, max_pixels=100_000) is None
+
+
+def test_is_low_color_line_art_handles_bilevel_mode_1() -> None:
+    """Pillow mode ``"1"`` reports pixel values ``(0, 1)`` from ``getcolors()``;
+    crisp bilevel line art still qualifies as full contrast while dithered
+    halftones and solid single-color mode ``"1"`` images stay rejected."""
+    from PIL import ImageDraw
+
+    from local_operator.imaging import _is_low_color_line_art
+
+    crisp = Image.new("1", (320, 200), 1)
+    draw = ImageDraw.Draw(crisp)
+    for y in range(20, 180, 20):
+        draw.line([(16, y), (304, y)], fill=0, width=1)
+    assert crisp.getcolors(maxcolors=4) is not None
+    assert _is_low_color_line_art(crisp) is True
+
+    solid = Image.new("1", (64, 64), 1)
+    assert _is_low_color_line_art(solid) is False
+
+    dithered = Image.linear_gradient("L").resize((320, 200)).convert("1")
+    assert _is_low_color_line_art(dithered) is False

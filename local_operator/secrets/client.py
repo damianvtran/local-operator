@@ -60,6 +60,7 @@ from local_operator.secrets.errors import (
 )
 from local_operator.secrets.peer import PEER_AUTHENTICATION_SUPPORTED
 from local_operator.secrets.protocol import (
+    BROKER_BIND_REFUSED_EXIT_CODE,
     PROTOCOL_VERSION,
     ROLL_WAIT_S,
     ProtocolError,
@@ -125,7 +126,10 @@ def _connect(path: Path, timeout: float = CONNECT_TIMEOUT_S) -> socket.socket:
             "this platform has no AF_UNIX sockets, so the secret broker cannot be "
             "reached; the keyfile tier needs no broker"
         )
-    connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    except PermissionError as exc:
+        raise BrokerUnavailable(f"cannot create broker connection: {exc}") from exc
     connection.settimeout(timeout)
     try:
         connection.connect(str(path))
@@ -427,16 +431,21 @@ def ensure_broker(
     from local_operator.secrets.keys import ensure_secrets_dir, secrets_dir
 
     ensure_secrets_dir(base)
-    lock_file = lock_path(base)
-    # The lock follows the socket into the short fallback directory when the
-    # config path is too deep for sun_path; that directory must exist and be
-    # ours before a lock file is opened inside it.
-    if lock_file.parent != secrets_dir(base):
-        ensure_runtime_dir(lock_file.parent)
+    try:
+        lock_file = lock_path(base)
+        # The lock follows the socket into the short fallback directory when the
+        # config path is too deep for sun_path; that directory must exist and be
+        # ours before a lock file is opened inside it.
+        if lock_file.parent != secrets_dir(base):
+            ensure_runtime_dir(lock_file.parent)
+        handle = os.open(lock_file, os.O_RDWR | os.O_CREAT, 0o600)
+    except (PermissionError, BrokerUnavailable):
+        # A denied rendezvous cannot be started; ownership/protocol failures
+        # are deliberately not treated as a missing broker.
+        return _alive(base, deadline)
     poll_until = time.monotonic() + timeout
     if deadline is not None:
         poll_until = min(poll_until, deadline)
-    handle = os.open(lock_file, os.O_RDWR | os.O_CREAT, 0o600)
     try:
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -457,10 +466,21 @@ def ensure_broker(
         # that has already given up is a side effect nobody waits for.
         if _expired(deadline):
             return False
-        _record_spawn(base, _spawn_broker(base))
+        proc = _spawn_broker(base)
+        _record_spawn(base, proc.pid)
         while time.monotonic() < poll_until:
             if _alive(base, deadline):
                 return True
+            # Wake on child exit rather than sleeping a full socket poll interval
+            # after a kernel refusal. wait() also reaps our own failed starter.
+            try:
+                status = proc.wait(timeout=max(0, min(_LOCK_POLL_S, poll_until - time.monotonic())))
+            except subprocess.TimeoutExpired:
+                continue
+            if status == BROKER_BIND_REFUSED_EXIT_CODE:
+                return _alive(base, deadline)
+            # Our child is gone, but an earlier starter may still be binding.
+            # Keep checking the socket at its normal cadence until the deadline.
             _pause(_LOCK_POLL_S, poll_until)
         return False
     finally:
@@ -679,7 +699,7 @@ def settle_spawned_broker(
     return SpawnedBrokerStop("stopped", live)
 
 
-def _spawn_broker(base: Path | None, extra_args: tuple[str, ...] = ()) -> int:
+def _spawn_broker(base: Path | None, extra_args: tuple[str, ...] = ()) -> subprocess.Popen[bytes]:
     """Launch a detached broker process.
 
     ``start_new_session`` detaches it from this process group so the daemon
@@ -754,10 +774,7 @@ def _spawn_broker(base: Path | None, extra_args: tuple[str, ...] = ()) -> int:
             env=environment,
             close_fds=True,
         )
-    # The pid is the spawn's receipt (``_record_spawn``). The ``Popen`` object
-    # itself is still dropped, exactly as before: the daemon is detached and
-    # is never waited on by its starter.
-    return process.pid
+    return process
 
 
 def _broker_identity(base: Path | None) -> tuple[str, str | None]:

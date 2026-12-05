@@ -291,6 +291,16 @@
         "effort": null,
         "delegate": true,
         "class": "proactive"
+      },
+      {
+        "sha": "d3648e8f78cdbc470d3a397d11ba4fa3b65b2092",
+        "version": "1.5.8",
+        "instructions_sha256": "22eb1a035a1e250e45ac7df50add0acee0454c7222bf11ccf921b076f02b2783",
+        "description": "Handing a request to a team or specialist, starting parallel work across agents, or asking for a status roll-up of everything in flight.",
+        "tools": null,
+        "effort": null,
+        "delegate": true,
+        "class": "proactive"
       }
     ],
     "architect": [
@@ -722,6 +732,16 @@
         "effort": null,
         "delegate": false,
         "class": null
+      },
+      {
+        "sha": "46c1f0081b492317b094d11e3fd5461ae021738b",
+        "version": "1.4.0",
+        "instructions_sha256": "f616ab4c7594d2a650f3502dd376e4268f927e96fcd2df53831554ec120e53d3",
+        "description": "Reviewing written copy before it ships: user-visible product copy (UI strings, headings, CTAs, errors, emails, notifications, help/docs), and prose for a general reader (essays, posts). Comprehension, exit-guiding errors, preserved caveats, tone, claim support, and stripping AI-isms. Never on code comments.",
+        "tools": null,
+        "effort": null,
+        "delegate": false,
+        "class": null
       }
     ],
     "designer": [
@@ -990,6 +1010,16 @@
         "version": "1.5.16",
         "instructions_sha256": "ee1b306c2a83d00e18b90a7311b8b2aaac49201b52ced1bd2fe4ed836a53f866",
         "description": "Checking how something LOOKS to the user: reviewing a screen or terminal UI, whether a layout, spacing, colour or copy reads well, making an interface nicer — a design/UX round on a user-visible change.",
+        "tools": null,
+        "effort": null,
+        "delegate": false,
+        "class": null
+      },
+      {
+        "sha": "46c1f0081b492317b094d11e3fd5461ae021738b",
+        "version": "1.6.0",
+        "instructions_sha256": "56e706bef61554e048dcd6afb7d7606056b3ce70bb264b57cbfa7e6c2c4b29c2",
+        "description": "Checking how something looks and feels to the user: reviewing a screen, web app, or terminal UI for layout, spacing, colour, anti-vibe-coding, progressive disclosure, copy, or end-to-end UX interaction flows, or making a button or UI look nicer — the default consolidated Design + UX round on a user-visible change.",
         "tools": null,
         "effort": null,
         "delegate": false,
@@ -1667,6 +1697,90 @@
         "sha": "77755b5d142f25f79c90239cea6a7ca93b68a9e5",
         "version": "1.6.17",
         "instructions_sha256": "bee43978cbec58c75963b7c07588930419178e203e1c4941f8e596ee8ed06414",
+        "description": "Coordinating and tracking multi-part work across several agents or repositories, chasing what is blocked, or producing a status roll-up or progress report.",
+        "tools": [
+          "read",
+          "glob",
+          "grep",
+          "list_variables",
+          "read_variable",
+          "bash",
+          "todo",
+          "project",
+          "web_search",
+          "web_fetch"
+        ],
+        "effort": null,
+        "delegate": true,
+        "class": null
+      },
+      {
+        "sha": "03e1d301df826a86525f5d2da76a7b0f919d3769",
+        "version": "1.6.18",
+        "instructions_sha256": "c7361ee247b50487aede6b69c472b0be996edd3820e6c5b0aee3d40edddd2546",
+        "description": "Coordinating and tracking multi-part work across several agents or repositories, chasing what is blocked, or producing a status roll-up or progress report.",
+        "tools": [
+          "read",
+          "glob",
+          "grep",
+          "list_variables",
+          "read_variable",
+          "bash",
+          "todo",
+          "project",
+          "web_search",
+          "web_fetch"
+        ],
+        "effort": null,
+        "delegate": true,
+        "class": null
+      },
+      {
+        "sha": "be2c5f802e7aeb430e345e6fbfb819eba418f91e",
+        "version": "1.6.19",
+        "instructions_sha256": "9028595563266f9acee9bdfad3dc5475fa3715f88e341385d06653a6521f7dca",
+        "description": "Coordinating and tracking multi-part work across several agents or repositories, chasing what is blocked, or producing a status roll-up or progress report.",
+        "tools": [
+          "read",
+          "glob",
+          "grep",
+          "list_variables",
+          "read_variable",
+          "bash",
+          "todo",
+          "project",
+          "web_search",
+          "web_fetch"
+        ],
+        "effort": null,
+        "delegate": true,
+        "class": null
+      },
+      {
+        "sha": "b1c422496df5dfbf61caa974862bf639664379b6",
+        "version": "1.6.20",
+        "instructions_sha256": "5a2e760ad5f72d84f9c4b858be31ab6c13f42e5bea667102db1bec696b34819b",
+        "description": "Coordinating and tracking multi-part work across several agents or repositories, chasing what is blocked, or producing a status roll-up or progress report.",
+        "tools": [
+          "read",
+          "glob",
+          "grep",
+          "list_variables",
+          "read_variable",
+          "bash",
+          "todo",
+          "project",
+          "web_search",
+          "web_fetch"
+        ],
+        "effort": null,
+        "delegate": true,
+        "class": null
+      },
+      {
+        "sha": "157eaf57f5417d0b7f007d08a49f0f75752dd187",
+        "version": "1.6.21",
+        "instructions_sha256": "46563f96f2ef0c9996213cc2a875f320df8492615a8e64469458be34bbc92a8a",
         "description": "Coordinating and tracking multi-part work across several agents or repositories, chasing what is blocked, or producing a status roll-up or progress report.",
         "tools": [
           "read",
@@ -2896,6 +3010,16 @@
         "effort": null,
         "delegate": false,
         "class": null
+      },
+      {
+        "sha": "46c1f0081b492317b094d11e3fd5461ae021738b",
+        "version": "1.4.0",
+        "instructions_sha256": "c54187a26322fa85a434815f7fbdc80f6713a7d733d5c57b48565b2bb2c76c9a",
+        "description": "Designing or reviewing terminal user interfaces: keyboard-first flows, density and box restraint in small/fixed terminals, progressive disclosure over long scrolling dumps, colour and unicode compatibility, and CLI client UX.",
+        "tools": null,
+        "effort": null,
+        "delegate": false,
+        "class": null
       }
     ],
     "ux-reviewer": [
@@ -3094,6 +3218,16 @@
         "version": "1.4.13",
         "instructions_sha256": "fb9ba9964eb9c71c59232542e7cdbec281ab6a959d38302c6b603eecdca2945b",
         "description": "Reviewing the user EXPERIENCE of a change — interaction flow, keyboard/input handling, discoverability, feedback and error messaging, copy tone, and whether a task can actually be completed smoothly — as distinct from a visual/design review of how it looks.",
+        "tools": null,
+        "effort": null,
+        "delegate": false,
+        "class": null
+      },
+      {
+        "sha": "46c1f0081b492317b094d11e3fd5461ae021738b",
+        "version": "1.5.0",
+        "instructions_sha256": "adc73dd41ca23aac731e6bc5238303911269cf64decb2192b1a5b83055eafff4",
+        "description": "Dedicated flow-only UX review when a change needs deep interaction walkthrough separate from visual design (`designer` is the default consolidated Design + UX pass): progressive disclosure, settings ergonomics, forgiving forms, keyboard/focus handling, discoverability, error recovery, stillness, and user-worded copy.",
         "tools": null,
         "effort": null,
         "delegate": false,

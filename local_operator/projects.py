@@ -44,13 +44,15 @@ from __future__ import annotations
 import errno
 import json
 import logging
+import math
 import os
 import re
 import shutil
 import tempfile
+import threading
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from datetime import date, datetime
 from pathlib import Path
@@ -1081,6 +1083,33 @@ class ProjectUpdate:
         self.dropped = dropped
 
 
+class MilestoneUpdate:
+    """What one :meth:`ProjectRegistry.set_milestone_with_progress` call did.
+
+    ``action`` is ``"added"``, ``"updated"``, ``"removed"`` or ``"unchanged"``
+    for the milestone edit itself; ``progress_changed``, ``progress_refreshed``
+    and ``dropped`` report the atomic progress/attachment update that rode the
+    same store lock acquisition.
+    """
+
+    __slots__ = ("project", "action", "progress_changed", "progress_refreshed", "dropped")
+
+    def __init__(
+        self,
+        project: Project,
+        *,
+        action: str,
+        progress_changed: bool = False,
+        progress_refreshed: bool = False,
+        dropped: int = 0,
+    ) -> None:
+        self.project = project
+        self.action = action
+        self.progress_changed = progress_changed
+        self.progress_refreshed = progress_refreshed
+        self.dropped = dropped
+
+
 def stale_after_s(config_dir: Path | str | None = None) -> float:
     """The configured staleness window, in SECONDS.
 
@@ -1578,6 +1607,52 @@ def store_error_text(exc: Exception) -> str:
     return str(exc)
 
 
+def active_projects_for_session(
+    registry: ProjectRegistry,
+    session_id: str,
+) -> list[Project]:
+    """The in-flight projects ``session_id`` WORKS ON, name-sorted.
+
+    WORK LINKS ONLY (``session_id in project.sessions``) and LIVE statuses
+    (``planning`` / ``active`` / ``qa`` / ``validation`` —
+    :data:`PROJECT_LIVE_STATUSES`). Shared by :func:`stale_projects_for_session`,
+    the warm-prefix project-sync check, and the ``todo op='done'`` receipt hint
+    so all three agree on which projects belong to this session.
+    """
+    return [
+        project
+        for project in registry.projects_for_session(session_id)
+        if session_id in project.sessions and project.status in PROJECT_LIVE_STATUSES
+    ]
+
+
+def active_projects_fingerprint(
+    projects: Sequence[Project],
+) -> tuple[tuple[str, str, int, int, int, int], ...]:
+    """Sub-second change identity of an in-flight project set.
+
+    Sorted 6-tuple per project:
+    ``(id, status, updated_ms, update_count, milestones_done, refreshed_ms)``.
+    Any mutation — status transition, milestone flip, progress append or
+    refresh — moves the fingerprint even within the same wall-clock second or
+    under a frozen test clock, retiring the ephemeral sync reminder on the next
+    render.
+    """
+    return tuple(
+        sorted(
+            (
+                project.id,
+                project.status,
+                int(round(project.updated_at * 1000)),
+                len(project.updates),
+                sum(1 for milestone in project.milestones if milestone.completed_at),
+                int(round((project.progress_refreshed_at or 0.0) * 1000)),
+            )
+            for project in projects
+        )
+    )
+
+
 def stale_projects_for_session(
     registry: ProjectRegistry,
     session_id: str,
@@ -1617,10 +1692,8 @@ def stale_projects_for_session(
     window_s = stale_after_s(registry.config_dir) if window is None else window
     return [
         project
-        for project in registry.projects_for_session(session_id)
-        if session_id in project.sessions
-        and project.status in PROJECT_LIVE_STATUSES
-        and progress_is_stale(project, now=moment, window=window_s)
+        for project in active_projects_for_session(registry, session_id)
+        if progress_is_stale(project, now=moment, window=window_s)
         and not progress_asserted_within(project, now=moment, window=window_s)
     ]
 
@@ -1850,10 +1923,23 @@ class PageCounts(NamedTuple):
 class ProjectRegistry:
     """On-disk registry of projects under ``<config_dir>/projects``."""
 
-    def __init__(self, config_dir: Path, refresh_interval: float = 5.0) -> None:
+    def __init__(
+        self, config_dir: Path, refresh_interval: float = 5.0, *, lazy: bool = False
+    ) -> None:
         self.config_dir = Path(config_dir)
         self.projects_dir = self.config_dir / "projects"
+        # Serializes in-process snapshot reads/refreshes/cache updates against
+        # concurrent worker threads (e.g. off-loop roster scans alongside
+        # event-loop mutations). Lock order with ``_persistence_lock`` is
+        # strictly flock -> ``_state_lock`` so readers never block on cross-
+        # process flock waits and deadlock is impossible.
+        self._state_lock = threading.RLock()
         self._projects: dict[str, Project] = {}
+        #: Whether :meth:`_load` has populated ``_projects`` / ``_counts`` yet.
+        #: ``lazy=True`` defers the eager full-page scan on session boot until
+        #: a full-page reader or mutator actually needs it (hot turn-1 roster
+        #: reads use :meth:`newest_projects` / :meth:`projects_fingerprint`).
+        self._loaded: bool = False
         #: The page's accounting, replaced WHOLE by every load and every
         #: create/delete — one immutable tuple, so a reader cannot see counts
         #: torn across a concurrent load (n4).
@@ -1888,7 +1974,8 @@ class ProjectRegistry:
         #: and answering the empty-store sentence to a broken store is exactly
         #: the misleading receipt the QA round flagged (Q4).
         self._load_error: OSError | None = None
-        self._load()
+        if not lazy:
+            self._load()
 
     @property
     def load_error(self) -> OSError | None:
@@ -1898,7 +1985,10 @@ class ProjectRegistry:
         again clears itself without old state (a peer surface re-reads this on
         each verb).
         """
-        return self._load_error
+        with self._state_lock:
+            if not self._loaded:
+                self._load()
+            return self._load_error
 
     def _row_files(self) -> list[_RowFile]:
         """Every row file in the store, MOST RECENTLY WRITTEN FIRST.
@@ -1957,6 +2047,10 @@ class ProjectRegistry:
         every addressed mutation fall through to the row's own file, so the cap
         never answers "not found" for a row that is on disk.
         """
+        with self._state_lock:
+            self._load_locked()
+
+    def _load_locked(self) -> None:
         loaded: dict[str, Project] = {}
         refused = 0
         try:
@@ -1973,6 +2067,7 @@ class ProjectRegistry:
             self._counts = PageCounts(on_disk=0, page=0, loaded=0, refused=0)
             self._dir_mtime_ns = self._dir_mtime()
             self._last_refresh_time = time.time()
+            self._loaded = True
             return
         page = row_files[:_MAX_ROWS]
         cache: dict[str, tuple[int, int, int, int, Project]] = {}
@@ -2037,6 +2132,7 @@ class ProjectRegistry:
         # A readable store clears the flag (see ``load_error``). Set LAST so a
         # partial load never reports itself readable mid-scan.
         self._load_error = None
+        self._loaded = True
         if hidden:
             # Once per load, with the exact counts — and the sentence a reader
             # needs to stop treating the page as the store: the rows left out
@@ -2116,17 +2212,26 @@ class ProjectRegistry:
         a sentence from more than one of them: two attribute reads could straddle
         a concurrent :meth:`_load` and report a page that never existed.
         """
-        return self._counts
+        with self._state_lock:
+            if not self._loaded:
+                self._load()
+            return self._counts
 
     @property
     def rows_on_disk(self) -> int:
         """Row files the last load found — the denominator of the page."""
-        return self._counts.on_disk
+        with self._state_lock:
+            if not self._loaded:
+                self._load()
+            return self._counts.on_disk
 
     @property
     def rows_loaded(self) -> int:
         """Rows the last load put in the snapshot."""
-        return self._counts.loaded
+        with self._state_lock:
+            if not self._loaded:
+                self._load()
+            return self._counts.loaded
 
     @property
     def truncated(self) -> bool:
@@ -2138,7 +2243,10 @@ class ProjectRegistry:
         A row the load REFUSED is not "truncated" — it is unreadable, and its
         own warning says so.
         """
-        return self._counts.truncated
+        with self._state_lock:
+            if not self._loaded:
+                self._load()
+            return self._counts.truncated
 
     def _dir_mtime(self) -> int | None:
         try:
@@ -2146,13 +2254,106 @@ class ProjectRegistry:
         except OSError:
             return None
 
+    def _is_snapshot_fresh(self) -> bool:
+        """True when the full-page snapshot is loaded and still agrees with disk."""
+        if not self._loaded:
+            return False
+        if (time.time() - self._last_refresh_time) > self._refresh_interval:
+            return False
+        return self._dir_mtime() == self._dir_mtime_ns
+
     def _refresh_if_needed(self) -> None:
-        """Reload when the interval elapsed OR a peer changed the directory."""
-        stale = (time.time() - self._last_refresh_time) > self._refresh_interval
-        if not stale and self._dir_mtime() != self._dir_mtime_ns:
-            stale = True
-        if stale:
-            self._load()
+        """Reload when unloaded, the interval elapsed, OR a peer changed the directory."""
+        with self._state_lock:
+            if not self._is_snapshot_fresh():
+                self._load()
+
+    def _parse_newest_rows(self, window: int) -> tuple[int, list[Project]]:
+        """Parse only the top ``window`` most recently written project files.
+
+        Shared by :meth:`newest_projects` and :meth:`projects_fingerprint` so
+        turn-1 roster reads on a ``lazy=True`` registry avoid parsing all
+        ``_MAX_ROWS`` files on large stores while reusing ``_row_cache`` across
+        both calls and any subsequent full :meth:`_load`.
+        """
+        with self._state_lock:
+            row_files = self._row_files()
+            candidates = row_files[:window]
+            parsed: list[Project] = []
+            for row in candidates:
+                key = (row.mtime_ns, row.ctime_ns, row.size, row.inode)
+                cached = self._row_cache.get(row.path.name)
+                if cached is not None and cached[:4] == key:
+                    parsed.append(cached[4])
+                    continue
+                child = row.path
+                try:
+                    with child.open("r", encoding="utf-8") as handle:
+                        data = json.load(handle)
+                    if not isinstance(data, dict):
+                        continue
+                    project = Project.model_validate(data)
+                    if project.id != child.name[: -len(".json")]:
+                        continue
+                    parsed.append(project)
+                    self._row_cache[child.name] = (*key, project)
+                except Exception:  # noqa: BLE001 — one bad/disappeared file must not hide the rest
+                    continue
+            # Bound ``_row_cache`` unconditionally (whether ``_loaded`` is True or
+            # False): once the recency page ages past ``_MAX_ROWS`` or rows rotate
+            # on disk, keep only the newest ``_MAX_ROWS`` entries so memory stays
+            # capped to the page budget.
+            if len(self._row_cache) > _MAX_ROWS:
+                keep = {row.path.name for row in row_files[:_MAX_ROWS]}
+                self._row_cache = {k: v for k, v in self._row_cache.items() if k in keep}
+            parsed.sort(key=lambda project: (-project.updated_at, project.name.casefold()))
+            return len(row_files), parsed
+
+    def newest_projects(self, limit: int) -> list[Project]:
+        """Return up to ``limit`` most recently updated projects without a full load.
+
+        Uses the already-loaded snapshot when fresh; otherwise parses only the
+        top ``max(limit * 4, 48)`` files by mtime (or the entire store when it
+        has ``<= max(limit * 4, 48)`` files so small/test stores keep exact
+        ``updated_at`` ordering even with synthetic mtimes).
+        """
+        if limit <= 0:
+            return []
+        with self._state_lock:
+            if self._is_snapshot_fresh():
+                ordered = sorted(
+                    self._projects.values(),
+                    key=lambda project: (-project.updated_at, project.name.casefold()),
+                )
+                return ordered[:limit]
+            window = max(limit * 4, 48)
+            try:
+                _, parsed = self._parse_newest_rows(window)
+            except OSError:
+                return []
+            return parsed[:limit]
+
+    def projects_fingerprint(self, *, window: int = 48) -> tuple[int, float]:
+        """Fast ``(count, max(updated_at))`` change detector for the roster cache.
+
+        Matches ``(len(list_projects()), max(updated_at))`` when the snapshot is
+        already fresh or the store has ``<= window`` files, and avoids triggering
+        a full ``_MAX_ROWS`` parse on a ``lazy=True`` registry for large stores.
+        """
+        with self._state_lock:
+            if self._is_snapshot_fresh():
+                return (
+                    len(self._projects),
+                    max((project.updated_at for project in self._projects.values()), default=0.0),
+                )
+            bounded_window = max(window, 48)
+            try:
+                total_files, parsed = self._parse_newest_rows(bounded_window)
+            except OSError:
+                return (0, 0.0)
+            count = len(parsed) if total_files <= bounded_window else min(total_files, _MAX_ROWS)
+            max_updated = max((project.updated_at for project in parsed), default=0.0)
+            return (count, max_updated)
 
     def refresh(self) -> None:
         """Force one bounded re-read, ignoring the snapshot interval.
@@ -2254,8 +2455,9 @@ class ProjectRegistry:
         Use :meth:`get_project`/:meth:`get_project_by_name` to address a row
         that is not here.
         """
-        self._refresh_if_needed()
-        return sorted(self._projects.values(), key=lambda project: project.name.casefold())
+        with self._state_lock:
+            self._refresh_if_needed()
+            return sorted(self._projects.values(), key=lambda project: project.name.casefold())
 
     def get_project(self, project_id: str) -> Project:
         """One project by id. Raises ``KeyError`` when the id is unknown.
@@ -2264,8 +2466,9 @@ class ProjectRegistry:
         dormant row past the page still resolves (the ordinal-502 incident).
         """
         project_id = validate_project_id(project_id)
-        self._refresh_if_needed()
-        found = self._projects.get(project_id)
+        with self._state_lock:
+            self._refresh_if_needed()
+            found = self._projects.get(project_id)
         if found is None:
             found = self._read_row_from_disk(project_id)
         if found is None:
@@ -2290,8 +2493,9 @@ class ProjectRegistry:
         store is scanned — ``op='show'`` printed "no project named …" for a row
         that was present and valid, which is a false absence, not a miss.
         """
-        self._refresh_if_needed()
-        found = self._find_cached_project_by_name(name)
+        with self._state_lock:
+            self._refresh_if_needed()
+            found = self._find_cached_project_by_name(name)
         if found is not None:
             return found
         return self._find_on_disk_by_name(name)
@@ -2394,15 +2598,16 @@ class ProjectRegistry:
         (m2). A surface that must show EVERY linked row (the chat view's
         linked-projects tab) adds :meth:`projects_linked_off_page`.
         """
-        self._refresh_if_needed()
-        return sorted(
-            (
-                p
-                for p in self._projects.values()
-                if session_id in p.sessions or session_id in p.coordination_sessions
-            ),
-            key=lambda project: project.name.casefold(),
-        )
+        with self._state_lock:
+            self._refresh_if_needed()
+            return sorted(
+                (
+                    p
+                    for p in self._projects.values()
+                    if session_id in p.sessions or session_id in p.coordination_sessions
+                ),
+                key=lambda project: project.name.casefold(),
+            )
 
     def projects_linked_off_page(self, session_id: str) -> list[Project]:
         """The rows linked to ``session_id`` that the recency page did NOT load.
@@ -2427,8 +2632,9 @@ class ProjectRegistry:
         """
         if not session_id:
             return []
-        self._refresh_if_needed()
-        on_page = set(self._projects)
+        with self._state_lock:
+            self._refresh_if_needed()
+            on_page = set(self._projects)
         try:
             row_files = self._row_files()
         except OSError:
@@ -2493,7 +2699,8 @@ class ProjectRegistry:
                         "retry after the other lop process finishes"
                     )
                 time.sleep(_LOCK_RETRY_S)
-            yield
+            with self._state_lock:
+                yield
         finally:
             if acquired:
                 _unlock(fd)
@@ -2847,86 +3054,19 @@ class ProjectRegistry:
                 if fields.status == "done" and not was_done and "completed_at" not in supplied:
                     candidate.completed_at = _today_iso()
 
-            new_text = (fields.progress or "") if "progress" in supplied else ""
-            # The classification, computed before any mutation: normalized
-            # equality is refresh, normalized difference is update, empty is
-            # clear. There is NO similarity threshold (see _normalize_progress).
-            new_normalized = _normalize_progress(new_text)
-            stored_normalized = _normalize_progress(current.progress)
-            appends = bool(new_normalized) and new_normalized != stored_normalized
-            # The attachment contract, checked BEFORE any mutation: files
-            # attach to the entry a NEW line appends, so a refresh, an identical
-            # re-send, a clear or an update without ``progress`` has nothing to
-            # carry them.
-            if attachments and not appends:
-                raise ValueError(
-                    "attachments ride a NEW progress line: send progress=<text> "
-                    "with attach in the same update (a refresh, an identical "
-                    "re-send or a clear appends no entry to carry them)"
+            progress_changed, refreshed, dropped, stored_attachments = (
+                self._apply_progress_update_locked(
+                    candidate,
+                    current,
+                    progress=fields.progress,
+                    progress_supplied="progress" in supplied,
+                    reporter=reporter,
+                    attachments=attachments,
+                    now=now,
                 )
-            stored_attachments: list[ProjectAttachment] = []
-            dropped = 0
-            if "progress" in supplied:
-                if appends:
-                    candidate.progress = new_text
-                    candidate.progress_updated_at = now
-                    candidate.progress_reported_by = reporter
-                    # The old assertion described superseded text; an append is
-                    # exactly what clears it (T3's clock rule).
-                    candidate.progress_refreshed_at = None
-                    candidate.progress_refreshed_by = ""
-                    stored_attachments = self._store_attachments(project_id, attachments, now=now)
-                    appended = [
-                        *candidate.updates,
-                        ProjectUpdateEntry(
-                            at=_utc_stamp(now),
-                            text=new_text,
-                            by=reporter,
-                            attachments=stored_attachments,
-                        ),
-                    ]
-                    # THE CAP TRIMS TEXT, NEVER EVIDENCE. An entry that carries
-                    # attachments is kept even when it is older than the newest
-                    # UPDATES_MAX entries: the entry is the only record
-                    # ATTRIBUTING a file to a history line, so dropping it
-                    # orphans the evidence from every surface — the file still
-                    # exists on disk, but no row, receipt or renderer names it.
-                    # (Deleting the ROW removes its attachment directory, which
-                    # is the one place the files themselves are reclaimed.)
-                    # Only text-only entries are dropped, oldest first, and
-                    # their count rides the receipt. Order is preserved:
-                    # protected parents stay ahead of the kept tail.
-                    keep = appended[-UPDATES_MAX:]
-                    overflow = appended[:-UPDATES_MAX]
-                    protected = [entry for entry in overflow if entry.attachments]
-                    candidate.updates = [*protected, *keep]
-                    dropped = len(overflow) - len(protected)
-                    changed = True
-                elif not new_normalized:
-                    # An empty (or whitespace-only) snippet IS "no progress
-                    # recorded": clearing the text clears BOTH pairs with it —
-                    # the freshness pair and the refresh assertion, which
-                    # described text that no longer exists — so a reader never
-                    # sees a timestamp over nothing.
-                    candidate.progress = ""
-                    candidate.progress_updated_at = None
-                    candidate.progress_reported_by = ""
-                    candidate.progress_refreshed_at = None
-                    candidate.progress_refreshed_by = ""
-                    changed = True
-                elif progress_is_stale(candidate, now=now, window=stale_after_s(self.config_dir)):
-                    # REFRESH: identical-normalized text on a stale record. No
-                    # append and the content clock is NEVER moved — the stale
-                    # badge keeps reading the truth about content age — while
-                    # the assertion pair quiets the completion check for one
-                    # window. The checker is attributed separately from the
-                    # reporter: the line's authorship did not change.
-                    candidate.progress_refreshed_at = now
-                    candidate.progress_refreshed_by = reporter
-                    changed = True
-                    refreshed = True
-                # else: identical-normalized text on a fresh record — the
-                # documented no-op, no write ("no reason to send it every turn").
+            )
+            if progress_changed:
+                changed = True
 
             # Re-validate the merged candidate through the model's own rules
             # before anything touches disk (dates order, caps, grammar).
@@ -2968,6 +3108,113 @@ class ProjectRegistry:
             # guard above and for ``delete_project``, where the row itself is
             # going away (agent review round 1, F1).
             return ProjectUpdate(saved, changed=changed, refreshed=refreshed, dropped=dropped)
+
+    def _apply_progress_update_locked(
+        self,
+        candidate: Project,
+        current: Project,
+        *,
+        progress: str | None,
+        progress_supplied: bool,
+        reporter: str,
+        attachments: Sequence[str | Path],
+        now: float,
+    ) -> tuple[bool, bool, int, list[ProjectAttachment]]:
+        """Apply refresh-vs-append, attachments, and evidence-preserving trim on ``candidate``.
+
+        Shared by :meth:`update_project` and :meth:`set_milestone_with_progress`
+        so milestone+progress updates obey the exact same classification,
+        attachment contract, and ``UPDATES_MAX`` trim rules under one store lock.
+        Returns ``(changed, refreshed, dropped, stored_attachments)``.
+        """
+        new_text = (progress or "") if progress_supplied else ""
+        if progress_supplied and len(new_text) > PROGRESS_MAX:
+            raise ValueError(
+                f"project 'progress' is over the {PROGRESS_MAX}-character cap "
+                f"(submitted {len(new_text)}) — shorten it; earlier updates stay in the history."
+            )
+        # The classification, computed before any mutation: normalized
+        # equality is refresh, normalized difference is update, empty is
+        # clear. There is NO similarity threshold (see _normalize_progress).
+        new_normalized = _normalize_progress(new_text)
+        stored_normalized = _normalize_progress(current.progress)
+        appends = bool(new_normalized) and new_normalized != stored_normalized
+        # The attachment contract, checked BEFORE any mutation: files
+        # attach to the entry a NEW line appends, so a refresh, an identical
+        # re-send, a clear or an update without ``progress`` has nothing to
+        # carry them.
+        if attachments and not appends:
+            raise ValueError(
+                "attachments ride a NEW progress line: send progress=<text> "
+                "with attach in the same update (a refresh, an identical "
+                "re-send or a clear appends no entry to carry them)"
+            )
+        stored_attachments: list[ProjectAttachment] = []
+        changed = False
+        refreshed = False
+        dropped = 0
+        if progress_supplied:
+            if appends:
+                candidate.progress = new_text
+                candidate.progress_updated_at = now
+                candidate.progress_reported_by = reporter
+                # The old assertion described superseded text; an append is
+                # exactly what clears it (T3's clock rule).
+                candidate.progress_refreshed_at = None
+                candidate.progress_refreshed_by = ""
+                stored_attachments = self._store_attachments(candidate.id, attachments, now=now)
+                appended = [
+                    *candidate.updates,
+                    ProjectUpdateEntry(
+                        at=_utc_stamp(now),
+                        text=new_text,
+                        by=reporter,
+                        attachments=stored_attachments,
+                    ),
+                ]
+                # THE CAP TRIMS TEXT, NEVER EVIDENCE. An entry that carries
+                # attachments is kept even when it is older than the newest
+                # UPDATES_MAX entries: the entry is the only record
+                # ATTRIBUTING a file to a history line, so dropping it
+                # orphans the evidence from every surface — the file still
+                # exists on disk, but no row, receipt or renderer names it.
+                # (Deleting the ROW removes its attachment directory, which
+                # is the one place the files themselves are reclaimed.)
+                # Only text-only entries are dropped, oldest first, and
+                # their count rides the receipt. Order is preserved:
+                # protected parents stay ahead of the kept tail.
+                keep = appended[-UPDATES_MAX:]
+                overflow = appended[:-UPDATES_MAX]
+                protected = [entry for entry in overflow if entry.attachments]
+                candidate.updates = [*protected, *keep]
+                dropped = len(overflow) - len(protected)
+                changed = True
+            elif not new_normalized:
+                # An empty (or whitespace-only) snippet IS "no progress
+                # recorded": clearing the text clears BOTH pairs with it —
+                # the freshness pair and the refresh assertion, which
+                # described text that no longer exists — so a reader never
+                # sees a timestamp over nothing.
+                candidate.progress = ""
+                candidate.progress_updated_at = None
+                candidate.progress_reported_by = ""
+                candidate.progress_refreshed_at = None
+                candidate.progress_refreshed_by = ""
+                changed = True
+            elif progress_is_stale(candidate, now=now, window=stale_after_s(self.config_dir)):
+                # REFRESH: identical-normalized text on a stale record. No
+                # append and the content clock is NEVER moved — the stale
+                # badge keeps reading the truth about content age — while
+                # the assertion pair quiets the completion check for one
+                # window. The checker is attributed separately from the
+                # reporter: the line's authorship did not change.
+                candidate.progress_refreshed_at = now
+                candidate.progress_refreshed_by = reporter
+                changed = True
+                refreshed = True
+            # else: identical-normalized text on a fresh record — the
+            # documented no-op, no write ("no reason to send it every turn").
+        return changed, refreshed, dropped, stored_attachments
 
     def refresh_project(self, project_id: str, *, reporter: str = "") -> ProjectUpdate:
         """Record a CHECK that the stored progress line still describes reality.
@@ -3155,16 +3402,26 @@ class ProjectRegistry:
             saved = self._save_project_locked(candidate, stored=current)
             return saved, "unlinked" if unlinked else "merged"
 
-    def set_milestone(self, project_id: str, fields: MilestoneEdit) -> tuple[Project, str]:
-        """Add, update or remove one milestone by name. Returns ``(project, action)``.
+    def set_milestone_with_progress(
+        self,
+        project_id: str,
+        fields: MilestoneEdit,
+        *,
+        progress: str | None = None,
+        reporter: str = "",
+        attachments: Sequence[str | Path] = (),
+    ) -> MilestoneUpdate:
+        """Atomically update one milestone and an optional progress line + attachments.
 
-        ``action`` is ``"added"``, ``"updated"`` or ``"removed"`` — the receipt
-        the tool and the routes report. Renaming is remove + add, documented
-        and deliberate: two names in one call is a rename vocabulary the surgical
-        op does not need.
+        Runs both mutations under ONE ``_persistence_lock()`` acquisition so a
+        milestone completion and its dated key-results line + evidence land in
+        a single atomic row write — and any validation or attachment refusal
+        aborts before the row touches disk (zero partial state).
         """
         project_id = validate_project_id(project_id)
         supplied = fields.model_fields_set
+        progress_supplied = progress is not None
+        now = _utc_now()
         with self._persistence_lock():
             self._load()
             current = self._resolve_locked(project_id)
@@ -3202,18 +3459,75 @@ class ProjectRegistry:
                     # round 1 remediation record).
                     milestone.completed_at = _today_iso() if fields.completed else None
                 if milestone.model_dump(mode="json") == before:
-                    # Nothing supplied (or nothing moved): report the truthful
-                    # no-change instead of churning ``updated_at`` on the row.
-                    return current, "unchanged"
-                candidate.milestones[index] = ProjectMilestone.model_validate(
-                    milestone.model_dump(mode="json")
+                    action = "unchanged"
+                else:
+                    candidate.milestones[index] = ProjectMilestone.model_validate(
+                        milestone.model_dump(mode="json")
+                    )
+                    action = "updated"
+            if action != "unchanged":
+                # The shared validator runs on the whole list BEFORE any
+                # attachment file is copied, so a milestone refusal never
+                # touches the attachment directory.
+                candidate.milestones = validate_milestones(candidate.milestones)
+
+            progress_changed, progress_refreshed, dropped, stored_attachments = (
+                self._apply_progress_update_locked(
+                    candidate,
+                    current,
+                    progress=progress,
+                    progress_supplied=progress_supplied,
+                    reporter=reporter,
+                    attachments=attachments,
+                    now=now,
                 )
-                action = "updated"
-            # The shared validator runs on the whole list, so the surgical op
-            # and the full-replace form cannot disagree about what is legal.
-            candidate.milestones = validate_milestones(candidate.milestones)
-            candidate.updated_at = _utc_now()
-            return self._save_project_locked(candidate, stored=current), action
+            )
+            if action == "unchanged" and not progress_changed:
+                # Nothing supplied (or nothing moved): report the truthful
+                # no-change instead of churning ``updated_at`` on the row.
+                return MilestoneUpdate(
+                    current,
+                    action="unchanged",
+                    progress_changed=False,
+                    progress_refreshed=progress_refreshed,
+                )
+            try:
+                candidate = Project.model_validate(candidate.model_dump(mode="json", by_alias=True))
+                if candidate == current:
+                    return MilestoneUpdate(
+                        current,
+                        action="unchanged",
+                        progress_changed=False,
+                        progress_refreshed=progress_refreshed,
+                    )
+                candidate.updated_at = now
+                saved = self._save_project_locked(candidate, stored=current)
+            except BaseException:
+                if stored_attachments and not self._row_references_paths(
+                    project_id, [attachment.path for attachment in stored_attachments]
+                ):
+                    self._reclaim_attachment_files(
+                        attachment.path for attachment in stored_attachments
+                    )
+                raise
+            return MilestoneUpdate(
+                saved,
+                action=action,
+                progress_changed=progress_changed,
+                progress_refreshed=progress_refreshed,
+                dropped=dropped,
+            )
+
+    def set_milestone(self, project_id: str, fields: MilestoneEdit) -> tuple[Project, str]:
+        """Add, update or remove one milestone by name. Returns ``(project, action)``.
+
+        ``action`` is ``"added"``, ``"updated"`` or ``"removed"`` — the receipt
+        the tool and the routes report. Renaming is remove + add, documented
+        and deliberate: two names in one call is a rename vocabulary the surgical
+        op does not need.
+        """
+        outcome = self.set_milestone_with_progress(project_id, fields)
+        return outcome.project, outcome.action
 
     def delete_project(self, project_id: str) -> None:
         """Permanently remove one row. Session directories are never touched."""
@@ -3259,6 +3573,7 @@ class ProjectRegistry:
             # that already happened (agent review round 1, F1).
             shutil.rmtree(self.projects_dir / "attachments" / project_id, ignore_errors=True)
             self._projects.pop(project_id, None)
+            self._row_cache.pop(f"{project_id}.json", None)
             self._dir_mtime_ns = self._dir_mtime()
 
 
@@ -3400,6 +3715,221 @@ def _pick_record(records: list[Any]) -> Any | None:
     return best
 
 
+#: The runtime vocabulary this view already speaks (``live``/``wedged``/
+#: ``stopped``), from a peer listing row's ``live_state`` token
+#: (``peer_rows._live_state``'s four words, or ``""`` for a cold/stored row).
+#: ``busy`` is True ONLY where the peer claimed a running turn; a live but idle
+#: or watched session is ``False``, and every other state is ``None`` — no
+#: claim either way, exactly like a local row with no runtime record.
+_PEER_STATES: dict[str, tuple[str, bool | None]] = {
+    "busy": ("live", True),
+    "idle": ("live", False),
+    "attached": ("live", False),
+    "wedged": ("wedged", None),
+    "": ("stopped", None),
+}
+
+
+def _holder(
+    kind: str,
+    *,
+    device_id: str | None = None,
+    device_name: str | None = None,
+    source: str | None = None,
+    title: str | None = None,
+    state: str | None = None,
+    busy: bool | None = None,
+    listing_age_s: float | None = None,
+) -> dict[str, Any]:
+    """ONE shape for every holder answer, so a renderer never branches on keys."""
+    return {
+        "kind": kind,
+        "device_id": device_id,
+        "device_name": device_name,
+        "source": source,
+        "title": title,
+        "state": state,
+        "busy": busy,
+        "listing_age_s": listing_age_s,
+    }
+
+
+def _holder_resolver(root: Path) -> Callable[[str], dict[str, Any] | None]:
+    """Who holds a linked session that has NO directory here — CACHE-ONLY.
+
+    WHY (remote-parity lane, 2026-11-25). A session minted on a peer (placement
+    ``peer``, pinned to that device) never gets a directory on this one, so the
+    view used to report it ``exists: False`` and the ``project`` tool printed
+    ``[missing] — no session directory`` — the sentence the projects guide tells
+    agents to unlink. The holder answer below lets every reader say "node2 holds
+    it" instead, from metadata this device ALREADY has and is authorized to show:
+
+    1. **Tombstones + membership** (``network.projection.read_tombstones``): a
+       session this device handed away names its new device. Honoured only when
+       that device is a CURRENT active member of one of this device's networks —
+       the same rule ``projection.locate_owner`` applies — and a tombstone naming
+       anyone else is ignored WITHOUT surfacing its device id or name.
+    2. **The peer-listing cache** (``session.peer_rows``' module cache, the one the
+       sidebar poll and ``seed_peer_row`` fill). Peeked through
+       :func:`peer_rows.cached_listing` — never ``read_listing`` /
+       ``peer_session_rows``, which DIAL the relay on a cold or expired cache. The
+       cache is keyed by root, ``""`` for a root-less caller; the ``""`` entry is
+       consulted only when ``root`` IS the default config dir, so an isolated
+       root (every test, every capture) never reads a real install's answer.
+       A row from a device outside the membership is ignored too.
+
+    Answers ``None`` (no holder block; the row stays byte-identical to the
+    pre-mesh view) on a device in no network at all. Otherwise every miss is
+    ``unresolved`` — "not here, and no peer listing names it", which is NOT proof
+    of deletion: the listing is a TTL'd cache that a process without a sidebar
+    may never have filled. A peer that did not answer the last listing (an
+    ``UnansweredPeer``, or a cached row stamped ``reachable=False``) is
+    ``unreachable``: its device is named, but no title or other row metadata
+    rides along, because the listing could not vouch for any of it.
+
+    COST INVARIANT: this is called once per :func:`build_project_view` and only
+    when some row lacks a directory; the membership, tombstone and cache reads
+    happen at most ONCE per call, lazily on the first lookup, and the whole thing
+    short-circuits on a missing ``network/networks`` directory. No relay call, no
+    runtime wake, no per-row read — the TUI composes many projects per refresh
+    (``tui/app.py``), and a dial here would put a peer's latency on that path.
+    """
+    from local_operator import paths
+
+    networks = root / "network" / "networks"
+    if not networks.is_dir():
+        return lambda _session_id: None
+
+    state: dict[str, Any] = {}
+
+    def _load() -> dict[str, Any]:
+        if state:
+            return state
+        from local_operator.network import store
+        from local_operator.network.projection import read_tombstones
+        from local_operator.session import peer_rows
+
+        try:
+            records = store.list_networks(root)
+        except Exception:  # noqa: BLE001 — an unreadable store is "no network known"
+            logger.debug("could not read network records", exc_info=True)
+            records = []
+        selves: set[str] = set()
+        members: dict[str, str] = {}
+        for record in records:
+            if record.self_device_id:
+                selves.add(record.self_device_id)
+                own = record.member(record.self_device_id)
+                if own is not None:
+                    selves.update(str(item) for item in (own.previous_ids or ()))
+            for member in record.active_members():
+                members.setdefault(member.device_id, member.name or "")
+        for device_id in selves:
+            members.pop(device_id, None)
+        if not records:
+            # An empty (or wholly unreadable) store is "in no network": the
+            # zero-peer answer, with no tombstone or cache read behind it.
+            state.update(records=False)
+            return state
+
+        rows: list[Any] = []
+        unanswered: dict[str, str] = {}
+        ages: list[float] = []
+        keys: list[Path | None] = [root]
+        try:
+            if root.resolve() == paths.config_dir().resolve():
+                keys.append(None)
+        except OSError:
+            pass
+        for key in keys:
+            cached = peer_rows.cached_listing(key)
+            if cached is None:
+                continue
+            rows.extend(cached[0])
+            for peer in cached[1]:
+                unanswered.setdefault(str(peer.device_id), str(peer.name or ""))
+            age = peer_rows.listing_age_s(key)
+            # ``inf`` is an entry only ``seed_peer_row`` wrote: never a listing,
+            # so it has no age to claim (and JSON cannot carry it).
+            if age is not None and math.isfinite(age):
+                ages.append(max(0.0, age))
+        state.update(
+            records=bool(records),
+            members=members,
+            tombstones=read_tombstones(root),
+            rows=rows,
+            unanswered=unanswered,
+            age=min(ages) if ages else None,
+        )
+        return state
+
+    def resolve(session_id: str) -> dict[str, Any] | None:
+        facts = _load()
+        if not facts["records"]:
+            return None
+        members: dict[str, str] = facts["members"]
+        unanswered: dict[str, str] = facts["unanswered"]
+
+        tombstone = facts["tombstones"].get(session_id) or {}
+        tomb_device = str(tombstone.get("device_id") or "")
+        if tomb_device not in members:
+            tomb_device = ""  # a non-member's id and name are never surfaced
+
+        listed = [
+            row
+            for row in facts["rows"]
+            if row.id == session_id
+            and row.is_remote
+            and str(row.owner_device or "") in members
+            and (not tomb_device or row.owner_device == tomb_device)
+        ]
+        if listed:
+            row = listed[0]
+            device_id = str(row.owner_device)
+            device_name = str(row.owner_device_name or "") or members.get(device_id) or None
+            if not row.reachable or device_id in unanswered:
+                return _holder(
+                    "unreachable", device_id=device_id, device_name=device_name, source="listing"
+                )
+            from local_operator.resume import UNTITLED_CONVERSATION
+
+            mapped, busy = _PEER_STATES.get(str(row.live_state or ""), ("stopped", None))
+            title = str(row.name or "")
+            return _holder(
+                "remote",
+                device_id=device_id,
+                device_name=device_name,
+                source="listing",
+                title=None if not title or title == UNTITLED_CONVERSATION else title,
+                state=mapped,
+                busy=busy,
+                listing_age_s=facts["age"],
+            )
+        if tomb_device:
+            device_name = (
+                str(tombstone.get("device_name") or "") or members.get(tomb_device) or None
+            )
+            if tomb_device in unanswered:
+                return _holder(
+                    "unreachable",
+                    device_id=tomb_device,
+                    device_name=unanswered[tomb_device] or device_name,
+                    source="tombstone",
+                )
+            # The tombstone proves WHERE, not whether it is running: "unknown",
+            # never "stopped", which would be a claim about the peer's runtime.
+            return _holder(
+                "remote",
+                device_id=tomb_device,
+                device_name=device_name,
+                source="tombstone",
+                state="unknown",
+            )
+        return _holder("unresolved")
+
+    return resolve
+
+
 def build_project_view(
     project: Project,
     *,
@@ -3432,6 +3962,13 @@ def build_project_view(
 
     ``records`` is :func:`scan_runtime_states`'s answer for a caller composing
     several projects from ONE scan (the desktop listing); ``None`` scans here.
+
+    ``exists`` keeps meaning "a session directory exists HERE". A row WITHOUT one
+    on a device in a network gains an additive ``holder`` block
+    (:func:`_holder_resolver`: which peer holds it, from cache-only metadata);
+    the top-level ``title``/``runtime`` stay as before, so every surface that
+    reads ``exists`` (TUI, desktop, mobile, ``/project``) renders unchanged until
+    it opts into ``holder``. A device in no network gets no ``holder`` key at all.
     """
     from local_operator.resume import read_title_state
     from local_operator.session.archived import archived_ids
@@ -3446,6 +3983,16 @@ def build_project_view(
         archived = archived_ids(root)
     except Exception:  # noqa: BLE001
         archived = frozenset()
+
+    resolver: Callable[[str], dict[str, Any] | None] | None = None
+
+    def holder_for(session_id: str) -> dict[str, Any] | None:
+        # Built on the first directory-less row only: an all-local project pays
+        # nothing beyond the ``is_dir`` probes it always paid.
+        nonlocal resolver
+        if resolver is None:
+            resolver = _holder_resolver(root)
+        return resolver(session_id)
 
     rows: list[dict[str, Any]] = []
     for session_id in project.sessions:
@@ -3476,6 +4023,10 @@ def build_project_view(
             "subagents": _load_subagent_summary(session_dir) if exists else None,
             "todos": _load_todo_summary(session_dir) if exists else None,
         }
+        if not exists:
+            holder = holder_for(session_id)
+            if holder is not None:
+                row["holder"] = holder
         if live and session_id in live:
             # The overlay is shallow and per field: the caller owns fresher
             # values for the fields it passes and nothing else.
@@ -3495,16 +4046,22 @@ def build_project_view(
             state = read_title_state(session_dir)
             title = state.text if state is not None else None
             created_at = session_created_at(session_dir) or None
-        rows.append(
-            {
-                "session_id": session_id,
-                "role": "coordination",
-                "exists": exists,
-                "title": title,
-                "created_at": created_at,
-                "archived": session_id in archived,
-            }
-        )
+        filed_row: dict[str, Any] = {
+            "session_id": session_id,
+            "role": "coordination",
+            "exists": exists,
+            "title": title,
+            "created_at": created_at,
+            "archived": session_id in archived,
+        }
+        if not exists:
+            holder = holder_for(session_id)
+            if holder is not None:
+                # Provenance only: WHERE the filing session lives, never its
+                # liveness — the holder's state/busy are dropped so no
+                # renderer can misread a filing as a working session.
+                filed_row["holder"] = {**holder, "state": None, "busy": None}
+        rows.append(filed_row)
 
     return {
         "project": project.model_dump(mode="json", by_alias=True),

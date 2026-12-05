@@ -71,6 +71,7 @@ from local_operator.action_class import normalize as normalize_action_class
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from local_operator.agents import AgentData, AgentRegistry
+    from local_operator.i18n.messages import Msg, RenderedMessage
     from local_operator.profile_scope import Scope
 
 logger = logging.getLogger(__name__)
@@ -254,6 +255,10 @@ class AgentProfile:
     #: Provider/model selector (``provider/model-id``) the profile pins, if any.
     model: str = ""
     hosting: str = ""
+    #: Not seed defaults or top-level chat pins: these are device-local,
+    #: optional defaults for delegated launches of this registered persona.
+    suggested_model: str = ""
+    suggested_effort: str = ""
 
     @property
     def preamble(self) -> str:
@@ -460,17 +465,20 @@ def seed_catalogue() -> list[AgentProfile]:
 # -- registry-backed profiles ----------------------------------------------
 
 
-def _agent_instructions(registry: "AgentRegistry", agent: "AgentData") -> str:
+def _agent_instructions(
+    registry: "AgentRegistry", agent: "AgentData", *, strict: bool = False
+) -> str:
     """The agent's own ``system_prompt.md``, bounded, or ''.
 
-    Never raises: a profile whose instructions cannot be read still names a
-    valid role with a valid tool surface, and losing the delegation over a
-    read error would be a worse outcome than running it with less guidance.
+    Ordinary delegation is best effort. A move verifies the authored
+    revision, so it cannot substitute an empty body for a failed read.
     """
 
     try:
         return (registry.get_agent_system_prompt(agent.id) or "")[:MAX_INSTRUCTIONS_CHARS]
-    except Exception:  # noqa: BLE001 - guidance is best-effort
+    except Exception:  # noqa: BLE001 - ordinary guidance is best-effort
+        if strict:
+            raise
         logger.warning("could not read instructions for agent %s", agent.id)
         return ""
 
@@ -528,7 +536,9 @@ def is_specialist(agent: "AgentData") -> bool:
     )
 
 
-def profile_from_agent(registry: "AgentRegistry", agent: "AgentData") -> AgentProfile:
+def profile_from_agent(
+    registry: "AgentRegistry", agent: "AgentData", *, strict_instructions: bool = False
+) -> AgentProfile:
     """Convert a registered agent into a role profile.
 
     ``when_to_use`` and the tool surface are carried in the agent's tags with a
@@ -546,10 +556,12 @@ def profile_from_agent(registry: "AgentRegistry", agent: "AgentData") -> AgentPr
         label=str(getattr(agent, "label", "") or ""),
         description=str(agent.description or ""),
         tags=list(agent.tags or []),
-        instructions=_agent_instructions(registry, agent),
+        instructions=_agent_instructions(registry, agent, strict=strict_instructions),
         agent_id=agent.id,
         model=agent.model,
         hosting=str(agent.hosting or ""),
+        suggested_model=agent.suggested_model,
+        suggested_effort=agent.suggested_effort,
     )
 
 
@@ -563,6 +575,8 @@ def profile_from_definition(
     agent_id: str,
     model: str | None,
     hosting: str,
+    suggested_model: str = "",
+    suggested_effort: str = "",
 ) -> AgentProfile:
     """Project authored values without inventing a registry or reading live state.
 
@@ -609,10 +623,77 @@ def profile_from_definition(
         agent_id=agent_id,
         model=str(model or ""),
         hosting=hosting,
+        suggested_model=suggested_model,
+        suggested_effort=suggested_effort,
     )
 
 
+@dataclass(frozen=True)
+class AgentFact:
+    """Stable meaning beside raw data; translated display text is never a tag.
+
+    Settings keeps these immutable facts across language switches, while older
+    listing consumers receive only the localized string adapter below.
+    """
+
+    code: str
+    value: str
+
+
+AgentFacts = tuple[AgentFact, ...]
+
+
+def agent_fact_message(fact: AgentFact) -> Msg | str:
+    """Return typed copy for exact known semantics, otherwise the raw value.
+
+    In particular a model called ``proactive`` is NOT an action-class marker.
+    Effort's configured tier remains an opaque identifier inside keyed prose.
+    """
+    from local_operator.i18n.keys import tui_authoring, tui_small, wire_agent_badges
+
+    known = {
+        ("kind", "role"): tui_authoring.role,
+        ("kind", "specialist"): tui_authoring.specialist,
+        ("source", "packaged"): wire_agent_badges.packaged,
+        ("action_class", "proactive"): tui_authoring.proactive,
+        ("scope", "session"): tui_authoring.scope_conversation,
+    }
+    helper = known.get((fact.code, fact.value))
+    if helper is not None:
+        return helper()
+    if fact.code == "effort":
+        return tui_small.model_picker_effort(value=fact.value)
+    return fact.value
+
+
+def agent_fact_record(fact: AgentFact) -> RenderedMessage:
+    """Resolve raw copy with actual-source provenance, before terminal fitting."""
+    from local_operator.i18n.messages import RenderedMessage
+    from local_operator.i18n.text import tr_record
+
+    message = agent_fact_message(fact)
+    if isinstance(message, str):
+        return RenderedMessage(message, None)
+    namespace = "tui.authoring"
+    if fact.code == "effort":
+        namespace = "tui.small"
+    elif (fact.code, fact.value) == ("source", "packaged"):
+        namespace = "wire.agent_badges"
+    return tr_record(namespace)(message)
+
+
 def agent_listing_rows(registry: Any | None) -> list[tuple[str, str, str, str]]:
+    """Legacy four-string contract, projected once from the ONE enumeration.
+
+    No terminal controls enter routed agent_list triples or picker identifiers.
+    """
+    return [
+        (name, label, " · ".join(agent_fact_record(f).text for f in facts), summary)
+        for name, label, facts, summary in agent_listing_facts(registry)
+    ]
+
+
+def agent_listing_facts(registry: Any | None) -> list[tuple[str, str, AgentFacts, str]]:
     """``(name, label, kind-facts, summary)`` per role/specialist, roles first.
 
     ONE enumeration feeding the listing block, the argument picker AND the
@@ -642,25 +723,17 @@ def agent_listing_rows(registry: Any | None) -> list[tuple[str, str, str, str]]:
     """
     from local_operator.action_class import class_from_tags
     from local_operator.action_class import normalize as normalize_action_class
-
-    # The scope token is USER COPY and localized at build time; this function is
-    # the ONE enumeration the TUI, the argument picker and a detached runtime all
-    # paint, so a locally-worded token here is what keeps those surfaces in one
-    # language (S2 design §3.3).
-    from local_operator.i18n.keys import tui_authoring as author_keys
-    from local_operator.i18n.text import tr
     from local_operator.profile_scope import row_scope
 
-    session_token = tr("tui.authoring")(author_keys.scope_conversation())
-    rows: list[tuple[str, str, str, str]] = []
+    rows: list[tuple[str, str, AgentFacts, str]] = []
     seen: set[str] = set()
     if registry is not None and hasattr(registry, "list_agents"):
         try:
             agents = list(registry.list_agents())
         except Exception:
             agents = []
-        roles: list[tuple[str, str, str, str]] = []
-        specialists: list[tuple[str, str, str, str]] = []
+        roles: list[tuple[str, str, AgentFacts, str]] = []
+        specialists: list[tuple[str, str, AgentFacts, str]] = []
         for agent in agents:
             try:
                 key = str(getattr(agent, "name", "") or "").strip().lower()
@@ -676,7 +749,7 @@ def agent_listing_rows(registry: Any | None) -> list[tuple[str, str, str, str]]:
                     continue
                 if is_role(agent):
                     profile = profile_from_agent(registry, agent)
-                    facts = "role"
+                    facts = (AgentFact("kind", "role"),)
                     # The CLASS leads the optional facts (design round 1, D1):
                     # the settings pane truncates this line to 27 cells, and a
                     # marker appended after a configured role's model/effort was
@@ -684,36 +757,40 @@ def agent_listing_rows(registry: Any | None) -> list[tuple[str, str, str, str]]:
                     # where the class is visible could not show it on exactly the
                     # agents that carry config detail.
                     if normalize_action_class(profile.action_class) == PROACTIVE_CLASS:
-                        facts += " · proactive"
+                        facts += (AgentFact("action_class", "proactive"),)
                     # The store this row lives in, after the class token (design
                     # round 1, D1 keeps the class first because it is the fact a
                     # narrow pane must not lose). Only a CONVERSATION row is
                     # marked: the account is the default a reader already assumes,
                     # and marking every existing row would rewrite every listing.
                     if row_scope(registry, agent) == "session":
-                        facts += f" · {session_token}"
+                        facts += (AgentFact("scope", "session"),)
                     # Model/effort are facts a user picks a hat by; the rest of
                     # the profile is what the attach applies.
                     if profile.model:
-                        facts += f" · {profile.model}"
+                        facts += (AgentFact("model", profile.model),)
                     if profile.effort:
-                        facts += f" · effort {profile.effort}"
+                        facts += (AgentFact("effort", profile.effort),)
                     summary = (profile.when_to_use or profile.description or "").strip()
                     roles.append((profile.name, profile.label, facts, summary))
                     seen.add(profile.name.lower())
                 elif is_specialist(agent):
                     summary = str(agent.description or "").strip()
                     class_fact = (
-                        " · proactive" if class_from_tags(agent.tags) == PROACTIVE_CLASS else ""
+                        (AgentFact("action_class", "proactive"),)
+                        if class_from_tags(agent.tags) == PROACTIVE_CLASS
+                        else ()
                     )
                     scope_fact = (
-                        f" · {session_token}" if row_scope(registry, agent) == "session" else ""
+                        (AgentFact("scope", "session"),)
+                        if row_scope(registry, agent) == "session"
+                        else ()
                     )
                     specialists.append(
                         (
                             str(agent.name),
                             str(getattr(agent, "label", "") or ""),
-                            f"specialist{class_fact}{scope_fact}",
+                            (AgentFact("kind", "specialist"),) + class_fact + scope_fact,
                             summary,
                         )
                     )
@@ -722,7 +799,7 @@ def agent_listing_rows(registry: Any | None) -> list[tuple[str, str, str, str]]:
                 continue
         rows.extend(sorted(roles, key=lambda row: row[0].lower()))
         rows.extend(sorted(specialists, key=lambda row: row[0].lower()))
-    seeds: list[tuple[str, str, str, str]] = []
+    seeds: list[tuple[str, str, AgentFacts, str]] = []
     for seed_name in list_seeds():
         if seed_name.lower() in seen:
             continue
@@ -730,9 +807,9 @@ def agent_listing_rows(registry: Any | None) -> list[tuple[str, str, str, str]]:
         if profile is None:
             continue
         summary = (profile.when_to_use or profile.description or "").strip()
-        seed_facts = "role · packaged"
+        seed_facts = (AgentFact("kind", "role"), AgentFact("source", "packaged"))
         if normalize_action_class(profile.action_class) == PROACTIVE_CLASS:
-            seed_facts += " · proactive"
+            seed_facts += (AgentFact("action_class", "proactive"),)
         seeds.append((profile.name, profile.label, seed_facts, summary))
     rows.extend(sorted(seeds, key=lambda row: row[0].lower()))
     return rows
@@ -815,6 +892,7 @@ def resolve_profile(
     *,
     registry: Any = None,
     strict_registry: bool = False,
+    strict_instructions: bool = False,
 ) -> AgentProfile | None:
     """Resolve a role NAME to a profile: registry first, then packaged seeds.
 
@@ -900,15 +978,25 @@ def resolve_profile(
         # ordinary chat agents, and honouring one of those would hand a child
         # the full write inventory under a role's name.
         if agent is not None and is_role(agent):
-            return profile_from_agent(registry, agent)
+            return profile_from_agent(registry, agent, strict_instructions=strict_instructions)
     return load_seed(key)
 
 
 def resolve_profile_or_specialist(
+    name: str | None, *, registry: Any = None
+) -> tuple[str | None, AgentProfile | None, str, str]:
+    kind, profile, prompt, display, _ = resolve_profile_or_specialist_identity(
+        name, registry=registry
+    )
+    return kind, profile, prompt, display
+
+
+def resolve_profile_or_specialist_identity(
     name: str | None,
     *,
     registry: Any = None,
-) -> tuple[str | None, "AgentProfile | None", str, str]:
+    strict: bool = False,
+) -> tuple[str | None, AgentProfile | None, str, str, str | None]:
     """Resolve a NAME to an attachable persona, priority order fixed HERE.
 
     The SINGLE source of truth for how a name becomes a persona, shared by
@@ -933,7 +1021,7 @@ def resolve_profile_or_specialist(
        ``None``), so ``reviewer`` and friends still resolve on a fresh machine
        with no registry row of that name.
 
-    Returns ``(kind, profile, specialist_prompt, display_name)`` where ``kind``
+    Returns ``(kind, profile, specialist_prompt, display_name, registry_id)`` where ``kind``
     is ``"role"``/``"seed"`` (``profile`` set, ``specialist_prompt`` empty),
     ``"specialist"`` (``profile`` ``None``, ``specialist_prompt`` set), or
     ``None`` (nothing attachable by that name — ``profile`` ``None`` and both
@@ -948,21 +1036,24 @@ def resolve_profile_or_specialist(
 
     key = (name or "").strip()
     if not key:
-        return (None, None, "", "")
-    profile = resolve_profile(key, registry=registry)
+        return (None, None, "", "", None)
+    profile = resolve_profile(
+        key, registry=registry, strict_registry=strict, strict_instructions=strict
+    )
     if profile is not None and profile.agent_id is not None:
-        return ("role", profile, "", profile.name)
+        return ("role", profile, "", profile.name, profile.agent_id)
     if registry is not None:
         try:
             specialist = registry.get_agent_by_name(key)
             if specialist is not None and is_specialist(specialist):
                 prompt = (registry.get_agent_system_prompt(specialist.id) or "").strip()
-                return ("specialist", None, prompt, str(specialist.name))
-        except Exception:  # noqa: BLE001 - registry problems mean "not found"
-            pass
+                return ("specialist", None, prompt, str(specialist.name), str(specialist.id))
+        except Exception:  # noqa: BLE001 - best-effort for non-authority lookups
+            if strict:
+                raise
     if profile is not None:
-        return ("seed", profile, "", profile.name)
-    return (None, None, "", "")
+        return ("seed", profile, "", profile.name, None)
+    return (None, None, "", "", None)
 
 
 def classify_name(

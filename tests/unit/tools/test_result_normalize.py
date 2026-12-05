@@ -1,0 +1,153 @@
+"""Exact-byte table rendering, including literal values that cannot go via float."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from local_operator.tools.result_normalize import (
+    normalize_tool_text,
+    render_result_text,
+)
+
+
+@pytest.mark.parametrize("keyed", [False, True])
+@pytest.mark.parametrize("window", [False, True])
+def test_template_round_trip(keyed: bool, window: bool) -> None:
+    # Include cases where float re-emission would lose digits or change spelling.
+    template = '{ "pep_number" : %s, "source_url" : %s, "exact_values" : %s }'
+    records = []
+    for i in range(13):
+        fields = (
+            str(i),
+            f'"https://example.org/{i}/"',
+            '[false,null,1.200e+34,0.12345678901234567890123456789,"é"]',
+        )
+        records.append((f'"id-{i}": ' if keyed else "") + template % fields)
+    boundary = (
+        "},\n" if window else "{\n" if keyed else "[\n",
+        (',\n"id-' if keyed else ',\n{ "pep') if window else "\n}" if keyed else "\n]",
+    )
+    source = boundary[0] + ",\n".join(records) + boundary[1]
+    page = {
+        "url": "https://example.org/data.json",
+        "offset": 17,
+        "total_chars": len(source) + 55,
+        "content": source,
+    }
+    text = json.dumps(page) if window else source
+    result = normalize_tool_text(text, text_rendering=True)
+    assert normalize_tool_text(result, text_rendering=True) == result
+    table = result.split("\n\n", 1)[1] if window else result
+    assert len(table.encode()) < len(source.encode()) and len(table) < len(source)
+    assert _expand(table) == source
+
+
+def _expand(table: str) -> str:
+    """Independent inverse: the displayed bytes alone describe both cuts and all slots."""
+    prefix, inner = table.split(
+        "JSON records (first object defines columns; following arrays are rows):\n"
+    )
+    inner, window, suffix = inner.partition("\nEnd JSON records.\n")
+    decoder = json.JSONDecoder()
+
+    def skip(pos: int) -> int:
+        while pos < len(inner) and inner[pos] in " \r\n\t":
+            pos += 1
+        return pos
+
+    pos = skip(0)
+    keyed = inner[pos] == ('"' if window else "{")
+    if not window:
+        pos = skip(pos + 1)
+    skeleton: list[str] = []
+    pieces = [prefix]
+    literal = 0
+    while pos < len(inner) and inner[pos] not in "}]":
+        if keyed:
+            _, pos = decoder.raw_decode(inner, pos)
+            pos = skip(skip(pos) + 1)
+        if not skeleton:
+            assert inner[pos] == "{"
+            start = pos
+            pos = skip(pos + 1)
+            while True:
+                _, pos = decoder.raw_decode(inner, pos)
+                pos = skip(skip(pos) + 1)
+                skeleton.append(inner[start:pos])
+                _, start = decoder.raw_decode(inner, pos)
+                pos = skip(start)
+                if inner[pos] == "}":
+                    pos += 1
+                    skeleton.append(inner[start:pos])
+                    break
+                pos = skip(pos + 1)
+        else:
+            assert inner[pos] == "["
+            pieces.append(inner[literal:pos])
+            pos += 1
+            for part in skeleton[:-1]:
+                pieces.append(part)
+                _, end = decoder.raw_decode(inner, pos)
+                pieces.append(inner[pos:end])
+                pos = end + 1
+            pieces.append(skeleton[-1])
+            literal = pos
+        pos = skip(pos)
+        if pos < len(inner) and inner[pos] == ",":
+            pos = skip(pos + 1)
+    return "".join([*pieces, inner[literal:], suffix])
+
+
+@pytest.mark.parametrize(
+    "row", [r'{"a":1,"\u0061":2}', '{"key":{"x":0,"x":1}}', '{"key":NaN}', '{"a":1}, {"b":2}']
+)
+def test_ambiguous_or_nonuniform_declines(row: str) -> None:
+    text = "[" + ",".join([row] * 80) + "]"
+    assert render_result_text(text) == text
+
+
+def test_non_tables_and_marker_collisions_are_literal() -> None:
+    rows = json.dumps([{"lengthy_column_name": i} for i in range(20)])
+    for text in (
+        f"```json\n{rows}\n```",
+        "let data = " + rows + ";",
+        "Prose.\n" + rows,
+        '{"lengthy_column_name": 4}',
+        "{" + ",".join(['"id": {"column":1}'] * 30) + "}",
+    ):
+        assert render_result_text(text) == text
+
+
+def test_opaque_boundaries_and_large_inputs_are_not_searched_for_rows() -> None:
+    rows = ",".join(f'{{"lengthy_column_name":{i}}}' for i in range(50))
+    for source in (
+        "prose}," + rows + ',{"foo',
+        "}," + rows + ",code()",
+        "}," + rows + ',{"lengthy',
+    ):
+        page = {
+            "content": source,
+            "url": "https://example.org/slice.json",
+            "offset": 100,
+            "total_chars": 99999,
+        }
+        result = render_result_text(json.dumps(page)).split("\n\n", 1)[1]
+        if source.startswith("},") and source.endswith('{"lengthy'):
+            assert result != source and _expand(result) == source
+        else:
+            assert result == source
+    huge = "[" + ",".join([rows] * 100) + "]"
+    assert render_result_text(huge) == huge
+
+
+@pytest.mark.parametrize("indent", ["    ", "\t", " \t", "  \t", "   \t"])
+@pytest.mark.parametrize("keyed", [True, False])
+def test_blank_lines_before_indented_json_are_literal(indent: str, keyed: bool) -> None:
+    rows = [{"lengthy_column_name": i} for i in range(30)]
+    data = {str(i): row for i, row in enumerate(rows)} if keyed else rows
+    source = json.dumps(data, indent=2)
+    assert render_result_text(source) != source  # otherwise preservation tests nothing
+    text = "\n \t\n" + indent + source.replace("\n", "\n" + indent)
+    assert render_result_text(text) == text

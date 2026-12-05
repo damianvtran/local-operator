@@ -41,7 +41,9 @@ from tests.unit.team_bridge.test_owner_audit_isolation import (
     ROOT,
     TENANT,
     _hub_answer,
+    _rename_witness,
 )
+from tests.unit.team_bridge.test_tool_ack_progress import StubHub
 
 TAKE_UP_BODY = "a screened teammate body"
 
@@ -63,7 +65,7 @@ def _owner() -> OwnerSnapshot:
         account_id="acc_1",
         tenant_id=TENANT,
         endpoint_id="bep_1",
-        canonical_base_url="https://hub.example",
+        canonical_base_url="https://hub.example/v1",
         enrollment_generation=1,
     )
 
@@ -74,6 +76,8 @@ def _hub(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
             200, json={"msg": "ok", "result": {"message": {"body": {"text": TAKE_UP_BODY}}}}
         )
+    if request.url.path == f"/v1/messaging/conversations/{CID}/rename":
+        return _hub_answer(request)
     if request.method == "POST" and "/conversations" not in request.url.path:
         # The pair lane (``send``/``reply``) confirms with a 201 and the new message's id.
         return httpx.Response(201, json={"msg": "ok", "result": {"message": {"id": "bmsg_9"}}})
@@ -101,9 +105,12 @@ def _runtime(tmp_path: Path, handler: Any = _hub) -> BridgeRuntime:
 async def _classify(runtime: BridgeRuntime, args: dict[str, Any]) -> tuple[Message, bool, bool]:
     """Run one call through the tool; return the live message and its two verdicts."""
 
-    tool = build_bridge_tool(ToolContext(bridge_runtime=runtime))
+    # Use the host witness seam: the rename driver must succeed on the exact
+    # latest operator command, not classify an early refusal as a harmless op.
+    context = ToolContext(bridge_runtime=runtime, owner_turn_witness=_rename_witness)
+    tool = build_bridge_tool(context)
     assert tool is not None
-    result = await tool.execute("call_1", args, None, None, ToolContext(bridge_runtime=runtime))
+    result = await tool.execute("call_1", args, None, None, context)
     message = Message.tool_result(result)
     payload = message.model_dump(mode="json", exclude_none=True)
     payload["kind"] = "message"
@@ -129,15 +136,29 @@ def test_the_driver_table_covers_every_op() -> None:
 async def test_a_real_call_of_each_op_is_classified_as_expected(tmp_path: Path, op: str) -> None:
     # The shared reads need the durable chief of staff (a task session is refused).
     aida_state.write_state(tmp_path, {"session_id": "sess_1"})
-    runtime = _runtime(tmp_path)
+    # Progress ACKs require a matching delivery.state, not the generic send
+    # receipt _hub returns. Reuse the state machine so the taint assertion
+    # exercises confirmed working→done rather than a locally held claim.
+    ack_hub = StubHub()
+    runtime = _runtime(tmp_path, ack_hub if op == "ack" else _hub)
     if op == "ack":
-        # ``done`` needs a live claim by this session; claim it with the real op first.
-        await _classify(runtime, {"op": "ack", "message_id": "bmsg_1", "state": "working"})
+        working, _, _ = await _classify(
+            runtime, {"op": "ack", "message_id": "bmsg_1", "state": "working"}
+        )
+        working_details = (working.provider_payload or {})["details"]
+        assert working_details["ok"] is True
+        assert working_details["hub_ack"] == "confirmed"
     message, live, durable = await _classify(runtime, _args(op))
     details = (message.provider_payload or {}).get("details") or {}
     # Not vacuous: the op ran to its success shape, it was not refused before it started.
     assert details.get("ok") is True, (op, details)
     assert live is durable is OP_LATCHES[op], (op, details)
+    if op == "ack":
+        assert details["hub_ack"] == "confirmed"
+        assert [post["state"] for post in ack_hub.posts] == ["working", "done"]
+        assert ack_hub.state_events == ["read", "working", "done"]
+        assert all("screening" not in post for post in ack_hub.posts)
+        assert len({post["client_ref"] for post in ack_hub.posts}) == 2
 
 
 @pytest.mark.asyncio

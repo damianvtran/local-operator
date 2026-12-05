@@ -28,6 +28,8 @@ def _clean_cache(monkeypatch):
     monkeypatch.setattr(gh_credentials, "_client_for", lambda root: None)
     monkeypatch.delenv("GH_TOKEN", raising=False)
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.delenv("GITEA_TOKEN", raising=False)
+    monkeypatch.delenv("CODEBERG_TOKEN", raising=False)
     yield
     credentials._reset_for_tests()
 
@@ -526,3 +528,111 @@ def test_borrows_are_attributed_to_code_requests(tmp_path: Path, monkeypatch) ->
     monkeypatch.setattr(gh_credentials, "_client_for", lambda root: client)
     credentials.resolve("github.com", "github", home=home)
     assert client.session_ids == ["code_requests"]
+
+
+# ---------------------------------------------------------------------------
+# Gitea / Forgejo / Codeberg credentials (~/.config/tea/config.yml + canonical)
+# ---------------------------------------------------------------------------
+
+
+def _write_tea_config(home: Path, text: str) -> Path:
+    cfg = home / ".config" / "tea"
+    cfg.mkdir(parents=True, exist_ok=True)
+    path = cfg / "config.yml"
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def test_gitea_resolves_per_host_token_from_tea_config_case_insensitively(
+    tmp_path: Path,
+) -> None:
+    _write_tea_config(
+        tmp_path,
+        """
+logins:
+  - name: cb-secondary
+    url: https://Codeberg.ORG/
+    token: tea_secondary_token_111
+    default: false
+  - name: cb-primary
+    url: https://codeberg.org:443
+    token: tea_primary_token_222
+    default: true
+  - name: corp
+    url: https://git.corp.example:8443/
+    token: tea_corp_token_333
+    default: false
+""",
+    )
+    token = credentials.resolve("codeberg.org", "gitea", home=tmp_path)
+    assert token.source == "tea" and token.value == "tea_primary_token_222"
+    assert "tea_primary_token_222" not in repr(token)
+    assert "tea_primary_token_222" != str(token)
+
+    corp = credentials.resolve("git.corp.example:8443", "gitea", home=tmp_path)
+    assert corp.source == "tea" and corp.value == "tea_corp_token_333"
+
+    # A different port on the same hostname does NOT match.
+    with pytest.raises(credentials.CredentialError) as caught:
+        credentials.resolve("git.corp.example", "gitea", home=tmp_path)
+    assert caught.value.kind == "absent"
+    assert "tea login add --url https://git.corp.example" in caught.value.message
+    assert "tea_corp_token_333" not in caught.value.message
+
+
+def test_gitea_token_env_and_store_are_canonical_host_only(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(credentials, "_store_secret_named", lambda name, cfg: "")
+    monkeypatch.setenv("GITEA_TOKEN", "gitea_com_env_secret_1")
+    monkeypatch.setenv("CODEBERG_TOKEN", "codeberg_org_env_secret_2")
+
+    gitea_tok = credentials.resolve("gitea.com", "gitea", home=tmp_path)
+    assert gitea_tok.source == "env" and gitea_tok.value == "gitea_com_env_secret_1"
+
+    cb_tok = credentials.resolve("codeberg.org", "gitea", home=tmp_path)
+    assert cb_tok.source == "env" and cb_tok.value == "codeberg_org_env_secret_2"
+
+    # Neither canonical token may ever vouch for a self-hosted host.
+    with pytest.raises(credentials.CredentialError) as caught:
+        credentials.resolve("evil.example.invalid", "gitea", home=tmp_path)
+    assert caught.value.kind == "absent"
+    assert "tea login add" in caught.value.message
+
+    # And GITEA_TOKEN never vouches for codeberg.org (nor vice versa).
+    credentials._reset_for_tests()
+    monkeypatch.delenv("CODEBERG_TOKEN", raising=False)
+    with pytest.raises(credentials.CredentialError) as caught_cb:
+        credentials.resolve("codeberg.org", "gitea", home=tmp_path)
+    assert caught_cb.value.kind == "absent"
+    assert "tea login add" in caught_cb.value.message
+
+    # Secret store fallback obeys the same canonical-host-only rule.
+    credentials._reset_for_tests()
+    monkeypatch.delenv("GITEA_TOKEN", raising=False)
+    store = {"GITEA_TOKEN": "store_gitea_tok", "CODEBERG_TOKEN": "store_cb_tok"}
+    monkeypatch.setattr(credentials, "_store_secret_named", lambda name, cfg: store.get(name, ""))
+    assert credentials.resolve("gitea.com", "gitea", home=tmp_path).source == "secret-store"
+    assert credentials.resolve("codeberg.org", "gitea", home=tmp_path).value == "store_cb_tok"
+    with pytest.raises(credentials.CredentialError):
+        credentials.resolve("selfhosted.example", "gitea", home=tmp_path)
+
+
+def test_gitea_resolved_token_is_registered_for_scrubbing(tmp_path: Path) -> None:
+    _write_tea_config(
+        tmp_path,
+        "logins:\n  - name: gitea\n    url: https://gitea.com\n    token: tea_scrubme_token_777\n",
+    )
+    credentials.resolve("gitea.com", "gitea", home=tmp_path)
+    from local_operator.mcp import redaction
+
+    scrubbed = redaction.scrub("header token tea_scrubme_token_777 end")
+    assert "tea_scrubme_token_777" not in scrubbed
+    assert "header" in scrubbed and "end" in scrubbed
+
+
+def test_gitea_malformed_tea_config_is_unusable_and_leaks_nothing(tmp_path: Path) -> None:
+    _write_tea_config(tmp_path, "logins: [not: valid: yaml: secret_leak_marker\n")
+    with pytest.raises(credentials.CredentialError) as caught:
+        credentials.resolve("git.corp.example", "gitea", home=tmp_path)
+    assert caught.value.kind == "unusable"
+    assert "secret_leak_marker" not in caught.value.message
+    assert "tea login add" in caught.value.message

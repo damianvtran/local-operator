@@ -38,6 +38,7 @@ def isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         return artifact
 
     monkeypatch.setattr(update, "_download_candidate_artifact", download)
+    monkeypatch.setattr(update, "_verify_candidate_runtime", lambda _generation: None)
     return tmp_path
 
 
@@ -420,6 +421,60 @@ def test_real_downloader_checks_hash_before_uv(
     assert not list((other / "artifact").iterdir())
 
 
+@pytest.mark.parametrize("duration", [65, 241], ids=["slow-progress", "over-deadline"])
+def test_real_downloader_bounds_progressing_transfer(
+    isolated: Path, monkeypatch: pytest.MonkeyPatch, duration: int
+) -> None:
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    import httpx
+
+    elapsed = 0
+    chunk = b"wheel data"
+
+    @contextmanager
+    def stream(*args: Any, **kwargs: Any):
+        assert kwargs["timeout"] == 5.0
+        assert kwargs["follow_redirects"] is False
+
+        class Response:
+            def raise_for_status(self) -> None:
+                pass
+
+            def iter_bytes(self):
+                nonlocal elapsed
+                # One chunk per second keeps making progress well inside the
+                # read timeout, while total elapsed time can exceed the deadline.
+                for elapsed in range(1, duration + 1):
+                    yield chunk
+
+        yield Response()
+
+    monkeypatch.setattr(update, "time", SimpleNamespace(monotonic=lambda: 1000 + elapsed))
+    monkeypatch.setattr(httpx, "stream", stream)
+    candidate = isolated / "candidate"
+    candidate.mkdir()
+    payload = chunk * duration
+    evidence = update.PublicationEvidence(
+        "0.70.7",
+        "exact",
+        "tiny.whl",
+        "https://files.pythonhosted.org/test.whl",
+        hashlib.sha256(payload).hexdigest(),
+        0,
+    )
+    if duration == 65:
+        path = _REAL_DOWNLOAD(candidate, evidence)
+        assert path.read_bytes() == payload
+        assert list(path.parent.iterdir()) == [path]
+    else:
+        with pytest.raises(update.UpdateError, match="time/size bound"):
+            _REAL_DOWNLOAD(candidate, evidence)
+        assert elapsed == duration
+        assert not list((candidate / "artifact").iterdir())
+
+
 def test_real_downloader_size_bound_is_fail_closed(
     isolated: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -725,6 +780,33 @@ def test_actual_mesh_capture_cancel_reaps_owned_worker(
     assert record is not None and tx.owner_alive(record["worker"]) is False
     print(f"ACTUAL mesh cancellation worker={record['worker']['pid']} alive=False")
     update._discard_candidate(candidate, nonce)
+
+
+def test_run_installer_captures_tail_64kib_preserving_late_dependency_error() -> None:
+    """Verbose download output past 64 KiB must not hide a dependency error at the tail."""
+    from local_operator import install_health
+
+    chunks: list[str] = []
+    code = tx.run_installer(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys; "
+                "sys.stdout.write(('Downloading wheel line padding 0123456789\\n') * 2500); "
+                "sys.stderr.write("
+                "'error: ResolutionImpossible: opentelemetry-api 1.46.0 is unsatisfiable\\n'"
+                "); "
+                "sys.exit(1)"
+            ),
+        ],
+        on_output=chunks.append,
+    )
+    assert code == 1
+    captured = "".join(chunks)
+    assert len(captured.encode("utf-8")) <= 65536
+    assert "ResolutionImpossible: opentelemetry-api 1.46.0 is unsatisfiable" in captured
+    assert install_health.looks_like_dependency_failure(captured)
 
 
 def test_actual_mesh_capture_owner_crash_keeps_live_worker_candidate(isolated: Path) -> None:

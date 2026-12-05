@@ -24,9 +24,11 @@
  */
 import { contentDir } from "../lib/content-direction";
 import { flushSync } from "react-dom";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { HttpError, setSessionPin, setSessionTemporary, startSession } from "../api";
 import { AskDock } from "../components/ask-dock";
+import { AskChipHostProvider } from "../components/ask-id";
+import { askChipFacts } from "../lib/ask-chip";
 import { AsksSheet } from "../components/asks-sheet";
 import { ModelSheet } from "../components/model-sheet";
 import { Composer, ComposerFrame } from "../components/composer";
@@ -37,7 +39,6 @@ import { PendingCard } from "../components/pending-card";
 import { SubagentsPanel } from "../components/subagents-panel";
 import { TodosPanel } from "../components/todos-panel";
 import { Transcript, TranscriptSkeleton } from "../components/transcript";
-import { WorkingLine } from "../components/working-line";
 import { SessionHealthControl, useResume } from "../components/session-health";
 import { sessionHealth } from "../lib/session-health";
 import { AboveComposerStack } from "../components/above-composer";
@@ -67,6 +68,7 @@ import {
 	getDraft,
 	messageRuntime,
 	noteViewedSession,
+	projectionRevealEpoch,
 	recordTemporaryTombstone,
 	setDraft,
 	useCapabilities,
@@ -75,6 +77,7 @@ import {
 	retainSessionListStream,
 	usePinMarks,
 	useProjection,
+	useAskChipSettled,
 	useLocaleSnapshot,
 	useRouteTitle,
 	useSessions,
@@ -558,6 +561,28 @@ export function SessionScreen({
 	   time, without a word to learn it from). `answerableAsks` is the whole
 	   outstanding set: it is what the open policy's dismissal memory records. */
 	const answerableAsks = outstandingAsks(projection?.asks);
+	/* THE CHIP'S OWN READING OF THIS SESSION'S ASKS. The live frame, the settled
+	 * receipts the transcript already drew, and (after the sheet has been opened
+	 * once) the aggregate it last read — for `withdrawn`, the one settled state no
+	 * receipt carries. Ids of other conversations are dropped inside the rule.
+	 *
+	 * `open` is the chip's ONE action: open the asks sheet on that ask. It goes
+	 * through the same door as the dock so the open policy and the Back entry see
+	 * one kind of open, and it names the ask so the sheet can land on it. */
+	const chipSettled = useAskChipSettled();
+	const chipFacts = useMemo(
+		() =>
+			askChipFacts(
+				{
+					frame: projection?.asks,
+					transcript: projection?.transcript,
+					settled: chipSettled,
+				},
+				sessionId,
+			),
+		[projection?.asks, projection?.transcript, chipSettled, sessionId],
+	);
+	const [askJump, setAskJump] = useState<string | null>(null);
 	const [modelsOpen, setModelsOpen] = useState(false);
 	/* The model sheet's search text lives HERE (UX round 2, U5): a fresh open
 	   clears it, while the effort view's back control returns to the same sheet
@@ -612,11 +637,27 @@ export function SessionScreen({
 	   view's pending decision, so a frame that lands afterwards cannot open a sheet
 	   over them a second time (clause 6: opening by policy is not pressing the
 	   door, and pressing the door is not something the policy gets to repeat). */
-	const openAsks = useCallback(() => {
+	const openSheet = useCallback(() => {
 		askOpenPolicy.noteUserOpened(sessionId);
 		claimAsksEntry();
 		setAsksOpen(true);
 	}, [sessionId, claimAsksEntry]);
+	/* THE DOCK, THE DRAWER AND A CHIP ALL REACH THIS ONE DOOR. A chip names its ask
+	   immediately after, so a chip press uses `openAskAt` below; the plain door
+	   must clear any earlier jump or a later open would land on the ask the LAST
+	   chip named. */
+	const openAsks = useCallback(() => {
+		setAskJump(null);
+		openSheet();
+	}, [openSheet]);
+	const openAskAt = useCallback(
+		(askId: string) => {
+			setAskJump(askId);
+			openSheet();
+		},
+		[openSheet],
+	);
+	const chipHost = useMemo(() => ({ facts: chipFacts, open: openAskAt }), [chipFacts, openAskAt]);
 	/* THE POLICY'S OWN OPEN. The same sheet and the same Back behaviour as the
 	   door, minus the "a user pressed it" bookkeeping. The entry is claimed only if
 	   this history entry does not already carry one: React's StrictMode (the dev
@@ -644,6 +685,7 @@ export function SessionScreen({
 	}, [claimAsksEntry]);
 	const closeAsks = useCallback(() => {
 		noteAsksDismissed();
+		setAskJump(null);
 		setAsksOpen(false);
 		/* Give the entry back when the user closes by hand (✕, scrim, Escape), so
 		   the next Back is not eaten by a sheet that is already closed. */
@@ -665,6 +707,7 @@ export function SessionScreen({
 			const here =
 				landed.name === "session" && landed.sessionId === sessionId && landed.jobId === undefined;
 			if (here) noteAsksDismissed();
+			setAskJump(null);
 			setAsksOpen(false);
 		};
 		window.addEventListener("popstate", onPop);
@@ -810,8 +853,8 @@ export function SessionScreen({
 
 	   The projection arrives over SSE, so the first frames of a cold open have
 	   no session data at all. This branch used to paint a header and one centred
-	   sentence, then mount the header, the transcript, the working line and the
-	   composer in a single commit when the projection landed — a full-layout
+	   sentence, then mount the header, transcript and composer in a single
+	   commit when the projection landed — a full-layout
 	   swap in which the composer APPEARED rather than being filled. Reserve the
 	   column instead: the same header row, the same transcript box (`flex-1`,
 	   holding a status line instead of rows) and the composer's box
@@ -979,34 +1022,38 @@ export function SessionScreen({
 					</p>
 				</div>
 			) : (
-				<Transcript
-					pid={sessionId}
-					entries={projection.transcript}
-					peerCycles={projection.peer_cycles === 1}
-					headPinned={projection.transcript_head_pinned}
-					pending={pendingEchoes}
-					streaming={projection.streaming}
-					topInset={0}
-					supplements={projection.supplements}
-					projectionPid={projection.pid}
-					/* A frame with no rows yet but a turn running (the first frame of a
-					   switch, or a decode that dropped every row) used to paint only the
-					   top hairline — a blank column that reads as broken. */
-					emptyContent={projection.streaming ? <TranscriptSkeleton /> : undefined}
-				/>
-			)}
+				<AskChipHostProvider value={chipHost}>
+					<Transcript
+						pid={sessionId}
+						entries={projection.transcript}
+						inlineUi={projection.inline_ui}
+						peerCycles={projection.peer_cycles === 1}
+						headPinned={projection.transcript_head_pinned}
+						hasOlder={projection.transcript_has_older}
+						pending={pendingEchoes}
+						streaming={projection.streaming}
+						activeBlocked={!connected || Boolean(blocking)}
+						activeFallbackElapsedS={projection.activity_started_s}
+						liveThinkingBar
+						revealEpoch={projectionRevealEpoch(projection, connected)}
+						topInset={0}
+						supplements={projection.supplements}
+						projectionPid={projection.pid}
+						/* A frame with no rows yet but a turn running (the first frame of a
+						   switch, or a decode that dropped every row) used to paint only the
+						   top hairline — a blank column that reads as broken.
 
-			{/* THE WORKING LINE LIVES HERE, NOT IN THE TRANSCRIPT'S SCROLLING TAIL. It
-			    carries the turn's Stop, and a control inside the scroller is out of
-			    reach whenever the reader has scrolled up or the keyboard has shrunk
-			    the column. As a `shrink-0` sibling at a fixed 44 px it is always on
-			    screen while a turn is alive; the transcript above takes whatever
-			    height is left. */}
-			{projection.streaming ? (
-				<div className="shrink-0">
-					<WorkingLine activity={projection.activity} startedS={projection.activity_started_s} stopPid={sessionId} />
-				</div>
-			) : null}
+						   BOTTOM-ANCHORED WITH THE ROWS (review round 1, m4 on PR #4584).
+						   The transcript's D1 spacer puts this skeleton on the bottom edge
+						   too, and that is kept on purpose: the pre-projection skeleton
+						   above (`justify-end`) already hangs from the bottom, and the first
+						   row lands on the bottom edge, so a top-stacked skeleton here would
+						   swap top → bottom at the first row, the same jump D1 removed. */
+						emptyContent={projection.streaming ? <TranscriptSkeleton /> : undefined}
+						/* The transcript presents inline intent; the composer owns the fixed Stop. */
+					/>
+				</AskChipHostProvider>
+			)}
 
 			{/* EVERYTHING BETWEEN THE TRANSCRIPT AND THE COMPOSER sits in ONE slot
 			    with one gap and one inset (`components/above-composer.tsx`), never
@@ -1132,6 +1179,7 @@ export function SessionScreen({
 				open={asksOpen}
 				onClose={closeAsks}
 				currentSessionId={sessionId}
+				jumpAsk={askJump}
 			/>
 			</>}
 		</div>

@@ -26,6 +26,84 @@ _DATE_SUFFIX_RE = re.compile(r"-\d{8}$")
 #: alone — only a dash that is standing in for a decimal point is rewritten.
 _DOTTED_VERSION_RE = re.compile(r"(?<=\d)-(?=\d)")
 
+# Recognize published GPT-6.2 Responses families and later minors in those
+# families, including snapshots. A lookalike, fine-tune, or future major is
+# not evidence the endpoint implements the same instruction placement.
+_OPENAI_DEVELOPER_INSTRUCTIONS_RE = re.compile(
+    r"gpt-6\.(?:[2-9]|[1-9][0-9]+)-(?:astra|sol)(?:-\d{4}-\d{2}-\d{2})?$"
+)
+
+
+#: Recognizes versioned Gemini ids on the cleaned final path segment:
+#: ``gemini-4-neon`` -> ``(4, 0)``, ``gemini-2.5-pro`` -> ``(2, 5)``,
+#: ``gemini-10-ultra`` -> ``(10, 0)``. Anchored and bounded by ``-`` or end so
+#: ``gemma-3-27b``, ``xgemini-4`` and ``gemini-exp-1206`` do not match.
+_GEMINI_VERSION_RE = re.compile(r"^gemini-(\d+)(?:\.(\d+))?(?:-|$)")
+
+#: Recognizes any Gemini family id on the cleaned final path segment, including
+#: unversioned experimental ids (``gemini-exp-1206``) while excluding sibling
+#: families (``gemma-3-27b``), substrings (``xgemini-4``, ``my-gemini-proxy``),
+#: and opaque auto-routers (``openrouter/auto``, ``radient/auto``).
+_GEMINI_FAMILY_RE = re.compile(r"^gemini(?:$|[-.])")
+
+
+def _strip_gemini_segment(model_id: str) -> str:
+    """Return the bare, lowercased model segment without route/variant/version tags.
+
+    Strips vendor/resource prefixes (``google/``, ``models/``,
+    ``publishers/google/models/``), router variant suffixes (``:nitro``,
+    ``:free``, ``:floor``, ``:thinking``), and Vertex version pins (``@001``,
+    ``@default``) so every Gemini check agrees on the exact weights family
+    regardless of which hosting or aggregator spells the id.
+    """
+    segment = model_id.rsplit("/", 1)[-1].strip().casefold()
+    segment = segment.split(":", 1)[0]
+    segment = segment.split("@", 1)[0].strip()
+    return segment
+
+
+def gemini_model_version(model_id: str) -> tuple[int, int] | None:
+    """Return ``(major, minor)`` for a versioned Gemini model id, else ``None``.
+
+    Minor defaults to ``0`` when absent (``gemini-4-neon`` -> ``(4, 0)``).
+    Unversioned experimental ids (``gemini-exp-1206``), non-Gemini families
+    (``gemma-3-27b``), and opaque routers (``openrouter/auto``) return ``None``.
+    """
+    match = _GEMINI_VERSION_RE.match(_strip_gemini_segment(model_id))
+    if match is None:
+        return None
+    major = int(match.group(1))
+    minor = int(match.group(2)) if match.group(2) is not None else 0
+    return (major, minor)
+
+
+def is_gemini_model(model_id: str) -> bool:
+    """Whether ``model_id`` identifies a Gemini model across any hosting/router."""
+    return _GEMINI_FAMILY_RE.match(_strip_gemini_segment(model_id)) is not None
+
+
+def is_gemini_2_5_or_later(model_id: str) -> bool:
+    """Whether ``model_id`` is a versioned Gemini 2.5 or later model."""
+    ver = gemini_model_version(model_id)
+    return ver is not None and ver >= (2, 5)
+
+
+def is_gemini_3_or_later(model_id: str) -> bool:
+    """Whether ``model_id`` is a versioned Gemini 3.0 or later model."""
+    ver = gemini_model_version(model_id)
+    return ver is not None and ver >= (3, 0)
+
+
+def is_gemini_4_or_later(model_id: str) -> bool:
+    """Whether ``model_id`` is a versioned Gemini 4.0 or later model."""
+    ver = gemini_model_version(model_id)
+    return ver is not None and ver >= (4, 0)
+
+
+def openai_developer_instructions_model(model_id: str) -> bool:
+    """Model half of the Responses developer-instruction capability check."""
+    return _OPENAI_DEVELOPER_INSTRUCTIONS_RE.fullmatch(model_id.lower()) is not None
+
 
 def normalised_id(model_id: str) -> str:
     """A model id in the one spelling both sides of a match can agree on.

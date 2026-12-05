@@ -344,6 +344,13 @@ accept a per-item token-bound receipt with fresh post-update input. Readable
 history remains available. The banner lane may use a short bounded grace and
 must re-check read state before delivery; presence alone never clears it.
 
+**VPN keep-alive alerts are global inbox items.** The VPN supervisor claims one
+alert per manual-action breaker. A distinct breaker updates the same keyed row,
+starting a new unread revision even when the wording is identical; an explicitly
+dismissed row remains dismissed under the usual inbox policy. The VPN item has
+no transcript anchor, so opening a conversation cannot mark it seen. Use the
+inbox's explicit read action. A stored item does not prove a banner was shown.
+
 **In-view auto-read is the per-result rule applied to items.** A surface may mark
 an item read without a gesture only through `POST /v1/desktop/notifications/seen`,
 and only per item: the item's own rendered `revision` and `anchor_id`, rendered,

@@ -27,7 +27,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, Mapping, NewType, TypedDict
 
@@ -65,6 +65,7 @@ __all__ = [
     "validate_send_recipient",
     "SCREENING_CATEGORIES",
     "ACK_TARGETS",
+    "RECEIPT_ACK_TARGETS",
     "AckTarget",
     "ConversationFeedRef",
     "FeedSeq",
@@ -83,6 +84,13 @@ __all__ = [
     "project_message_ref",
     "INTEGRATION_SENDER_KIND",
     "sender_class",
+    "VAULT_ID_PATTERN",
+    "VAULT_ITEM_ID_PATTERN",
+    "VAULT_ITEMS_MAX_PER_MESSAGE",
+    "VaultItemPill",
+    "validate_vault_items",
+    "parse_vault_item_pills",
+    "format_vault_item_hints",
 ]
 
 #: The minted conversation-id family: ``bcv_`` + 8..64 lowercase base36 chars.
@@ -99,6 +107,127 @@ CONVERSATION_ID_PATTERN = r"^bcv_[0-9a-z]{8,64}$"
 #: ``%`` or ``?``), not to re-implement the hub's mint.
 ATTACHMENT_ID_PATTERN = r"^batt_[0-9A-Za-z-]{8,64}$"
 
+#: Radient Vault item reference carrier on Team Bridge messages (VAULT.md §10.1,
+#: C4 Addendum S-10). Shape-only validation: never probes Vault existence and
+#: never carries plaintext values.
+VAULT_ID_PATTERN = r"^vlt_[0-9a-f]{24}$"
+VAULT_ITEM_ID_PATTERN = r"^vit_[0-9a-f]{24}$"
+VAULT_ITEMS_MAX_PER_MESSAGE = 10
+_VAULT_ID_RE = re.compile(VAULT_ID_PATTERN)
+_VAULT_ITEM_ID_RE = re.compile(VAULT_ITEM_ID_PATTERN)
+
+
+@dataclass(frozen=True)
+class VaultItemPill:
+    """One structured Radient Vault item reference on an incoming Bridge message.
+
+    Carries ONLY identifiers (never plaintext credentials, names, or secrets).
+    """
+
+    vault_id: str
+    item_id: str
+    kind: Literal["vault_item"] = "vault_item"
+
+    def to_dict(self) -> dict[str, str]:
+        return {"kind": "vault_item", "vault_id": self.vault_id, "item_id": self.item_id}
+
+    def agent_hint(self) -> str:
+        return (
+            f"Vault item: vault_id={self.vault_id} item_id={self.item_id} "
+            f'(use secret(op="vault_resolve", vault_id="{self.vault_id}", '
+            f'item_id="{self.item_id}"))'
+        )
+
+
+def validate_vault_items(items: Any) -> list[dict[str, str]]:
+    """Validate outgoing ``vault_items`` refs: 1..10 distinct ``{vault_id, item_id}`` pairs.
+
+    Returns ``[]`` when ``items`` is ``None`` or empty so callers can omit the
+    key from JSON payloads for wire backward compatibility. Refuses unknown keys
+    (so no plaintext secret field can be smuggled), malformed ids, duplicates,
+    or more than :data:`VAULT_ITEMS_MAX_PER_MESSAGE` items.
+    """
+
+    if items is None:
+        return []
+    if isinstance(items, (str, bytes, Mapping)) or not isinstance(items, Sequence):
+        raise TeamBridgeTypeError("vault_items must be a list of {vault_id, item_id} objects")
+    if not items:
+        return []
+    if len(items) > VAULT_ITEMS_MAX_PER_MESSAGE:
+        raise TeamBridgeTypeError(f"at most {VAULT_ITEMS_MAX_PER_MESSAGE} vault_items per message")
+    out: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for entry in items:
+        if not isinstance(entry, Mapping):
+            raise TeamBridgeTypeError("each vault_item must be a {vault_id, item_id} object")
+        keys = set(entry.keys())
+        if keys == {"kind", "vault_id", "item_id"}:
+            if entry.get("kind") != "vault_item":
+                raise TeamBridgeTypeError("vault_item kind must be 'vault_item'")
+        elif keys != {"vault_id", "item_id"}:
+            raise TeamBridgeTypeError("each vault_item must contain only vault_id and item_id")
+        vault_id = entry.get("vault_id")
+        item_id = entry.get("item_id")
+        if (
+            not isinstance(vault_id, str)
+            or not isinstance(item_id, str)
+            or _VAULT_ID_RE.fullmatch(vault_id) is None
+            or _VAULT_ITEM_ID_RE.fullmatch(item_id) is None
+        ):
+            raise TeamBridgeTypeError(
+                "vault_items require valid vault_id (vlt_<24 hex>) and item_id (vit_<24 hex>)"
+            )
+        pair = (vault_id, item_id)
+        if pair in seen:
+            raise TeamBridgeTypeError("vault_items must not contain duplicate (vault_id, item_id)")
+        seen.add(pair)
+        out.append({"vault_id": vault_id, "item_id": item_id})
+    return out
+
+
+def parse_vault_item_pills(raw: Any) -> tuple[VaultItemPill, ...]:
+    """Parse incoming ``vault_items: [{kind:'vault_item', vault_id, item_id}]``.
+
+    Drops malformed or unknown-kind entries instead of crashing a page read,
+    strips any extra keys so plaintext can never pass through, deduplicates by
+    ``(vault_id, item_id)``, and enforces :data:`VAULT_ITEMS_MAX_PER_MESSAGE`.
+    """
+
+    if not isinstance(raw, list) or not raw:
+        return ()
+    pills: list[VaultItemPill] = []
+    seen: set[tuple[str, str]] = set()
+    for entry in raw:
+        if not isinstance(entry, Mapping):
+            continue
+        if entry.get("kind") != "vault_item":
+            continue
+        vault_id = entry.get("vault_id")
+        item_id = entry.get("item_id")
+        if (
+            not isinstance(vault_id, str)
+            or not isinstance(item_id, str)
+            or _VAULT_ID_RE.fullmatch(vault_id) is None
+            or _VAULT_ITEM_ID_RE.fullmatch(item_id) is None
+        ):
+            continue
+        pair = (vault_id, item_id)
+        if pair in seen:
+            continue
+        seen.add(pair)
+        pills.append(VaultItemPill(vault_id=vault_id, item_id=item_id))
+        if len(pills) >= VAULT_ITEMS_MAX_PER_MESSAGE:
+            break
+    return tuple(pills)
+
+
+def format_vault_item_hints(pills: Sequence[VaultItemPill]) -> str:
+    """Render agent-facing resolve instructions for parsed Vault item pills."""
+
+    return "\n".join(pill.agent_hint() for pill in pills)
+
+
 #: The conversation-message id family (``bcmsg_`` + lowercase base36), and the
 #: kind token the feed ref uses to carry a conversation delivery. Both are
 #: shared by the projection and the parser so a ref cannot be written in one
@@ -108,10 +237,21 @@ CONVERSATION_FEED_KIND = "conversation_id"
 CONVERSATION_FEED_TYPE = "message_available"
 
 #: §6.2's closed ack states for ONE recipient advancing their own delivery:
-#: unread→read (with an allow verdict) or unread/held→blocked (with a reject
-#: verdict). working/done are NOT H2 acks (no automatic progression exists).
-ACK_TARGETS = ("read", "blocked")
-AckTarget = Literal["read", "blocked"]
+#: unread→read (with an allow verdict), unread/held→blocked (with a reject
+#: verdict), then read→working→done. The connector posts only the first two
+#: (automatic, screening-gated); working/done are posted by the receiving
+#: agent itself through ``bridge(op="ack")`` so the hub's append-only
+#: ``state_events`` audit shows the request being worked and finished (Team
+#: Bridge requirements #2/#4). Before this they were a local SQLite claim only
+#: and the hub row stayed at ``read`` forever.
+ACK_TARGETS = ("read", "blocked", "working", "done")
+AckTarget = Literal["read", "blocked", "working", "done"]
+#: The targets that carry (and must carry) a screening verdict. working/done
+#: carry none: the hub gates working on the allow verdict it already STORED at
+#: read (agent-server ``bridge_ack_service.go``), so re-sending a tuple would
+#: only add a way to disagree with the record. Kept distinct from
+#: ``ACK_TARGETS`` so the store's receipt rule cannot widen by accident.
+RECEIPT_ACK_TARGETS = ("read", "blocked")
 
 _SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
 _CANONICAL_DECIMAL = re.compile(r"^(0|[1-9][0-9]*)$")

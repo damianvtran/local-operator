@@ -4477,11 +4477,26 @@ def test_arming_with_the_real_probe_installs_it(
 #: real argv: that is the whole point of the cell.
 _SPIN_SITECUSTOMIZE = """\
 import threading
+import time
+
+from local_operator.session.runtime import types as _rt_types
+
+# Scale the runtime's heartbeat cadence inside the spawned child so the entry
+# point still reads ``LOP_RUNTIME_STALL_SECONDS`` and still enforces the
+# ``MIN_BOUND_FLOOR_TICKS * HEARTBEAT_INTERVAL_S`` floor (3 x 2.5 s = 7.5 s)
+# while finishing both positive and negative runs in ~25 s instead of 3+ min.
+_rt_types.HEARTBEAT_INTERVAL_S = 2.5
+_rt_types.HEARTBEAT_TIMEOUT_S = 7.5
+_rt_types.LIVE_FRESHNESS_BUDGET_S = 2.5
 
 
 def _spin() -> None:
     while True:
-        sum(range(200_000))
+        sum(range(300_000))
+        # Short yield keeps the GIL from starving boot imports or the runtime's
+        # heartbeat loops while still burning ~45-50% of a core (well above
+        # PROGRESS_CPU_FLOOR = 5% even under macOS/Windows timer coalescing).
+        time.sleep(0.002)
 
 
 threading.Thread(target=_spin, daemon=True, name="stall-rig-spin").start()
@@ -4537,11 +4552,12 @@ def test_a_real_runtime_child_fires_the_progress_leg(
     proof of BOTH wiring lines, because with no probe and no published handle the
     probe answers "in flight" forever and no progress fire is reachable.
 
-    A ``slow`` cell by construction: the operator-facing bound floors at 45 s
-    (``MIN_BOUND_FLOOR_TICKS`` x ``HEARTBEAT_INTERVAL_S``), so the positive needs
-    its bound plus a boot and the negative has to outlast it. That floor is the
-    reason the bound cannot be shortened here — ``arm`` itself is unfloored, but
-    the entry point reads the environment, which is the path under test.
+    A ``slow`` cell by construction: the operator-facing bound floors at
+    ``MIN_BOUND_FLOOR_TICKS`` x ``HEARTBEAT_INTERVAL_S`` (45 s in production;
+    scaled to 3 x 2.5 s = 7.5 s inside the child via ``_SPIN_SITECUSTOMIZE`` so
+    the entry point still reads ``LOP_RUNTIME_STALL_SECONDS`` and still applies
+    the real floor check without burning 3+ minutes per shard). The positive
+    needs its bound plus a boot and the negative has to outlast it.
     """
     from local_operator.session.runtime import launch as launch_module
     from tests.unit.session.runtime.test_runtime_detachment import (
@@ -4554,7 +4570,11 @@ def test_a_real_runtime_child_fires_the_progress_leg(
     )
 
     monkeypatch.setattr(launch_module, "_spawn_interpreter", lambda: sys.executable)
-    bound_s = 45.0
+    # ``_SPIN_SITECUSTOMIZE`` scales ``HEARTBEAT_INTERVAL_S`` to 2.5 s inside
+    # the child, so ``MIN_BOUND_FLOOR_TICKS * HEARTBEAT_INTERVAL_S`` floors at
+    # 7.5 s and an operator-supplied 8 s bound passes through the real env path
+    # and floor check unchanged.
+    bound_s = 8.0
     spawned: list[tuple[Any, Path]] = []
 
     def spawn_body(body: str, name: str) -> tuple[Any, Path, Path]:

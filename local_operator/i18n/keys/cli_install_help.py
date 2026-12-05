@@ -9,6 +9,18 @@ from __future__ import annotations
 from ..messages import Msg
 
 
+def check() -> Msg:
+    return Msg("cli.install_help.check", {})
+
+
+def force() -> Msg:
+    return Msg("cli.install_help.force", {})
+
+
+def generation() -> Msg:
+    return Msg("cli.install_help.generation", {})
+
+
 def install() -> Msg:
     return Msg("cli.install_help.install", {})
 
@@ -21,8 +33,20 @@ def migrate() -> Msg:
     return Msg("cli.install_help.migrate", {})
 
 
+def no_services() -> Msg:
+    return Msg("cli.install_help.no_services", {})
+
+
 def prune() -> Msg:
     return Msg("cli.install_help.prune", {})
+
+
+def repair() -> Msg:
+    return Msg("cli.install_help.repair", {})
+
+
+def rollback() -> Msg:
+    return Msg("cli.install_help.rollback", {})
 
 
 def status() -> Msg:

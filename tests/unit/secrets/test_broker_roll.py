@@ -134,7 +134,7 @@ def keyfile_store(config_root: Path) -> bytes:
 
 def _start_old_broker(config_root: Path, reaper: Reaper) -> int:
     """A REAL detached broker on the tmp store — the one a roll replaces."""
-    pid = client._spawn_broker(config_root)
+    pid = client._spawn_broker(config_root).pid
     reaper.add(pid)
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline:

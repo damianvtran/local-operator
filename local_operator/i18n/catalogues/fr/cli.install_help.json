@@ -3,5 +3,11 @@
   "cli.install_help.prune": "Supprimer les générations d’installation depuis lesquelles rien ne tourne",
   "cli.install_help.keep": "Combien de générations non référencées conserver (par défaut : %(default)s ; 0 ou plus). Une génération nommée par une session active ou enregistrée, et celle vers laquelle pointe `current`, ne sont jamais supprimées",
   "cli.install_help.migrate": "Copier cette installation dans l’arborescence des générations et y faire pointer `current`",
-  "cli.install_help.status": "Afficher l’arborescence d’installation : pointeur, générations et ce qu’un nouveau `lop` chargerait"
+  "cli.install_help.status": "Afficher l’arborescence d’installation : pointeur, générations et ce qu’un nouveau `lop` chargerait",
+  "cli.install_help.check": "Vérifier la cohérence des dépendances et exécuter un contrôle `/health` du serveur dans le processus sur l’installation actuelle",
+  "cli.install_help.repair": "Reconstruire ou réinstaller proprement les dépendances quand l’installation actuelle est endommagée, avec retour arrière vers une génération saine si la reconstruction échoue",
+  "cli.install_help.rollback": "Faire de nouveau pointer `current` vers une génération d’installation précédente vérifiée saine sans supprimer aucune génération",
+  "cli.install_help.force": "Exécuter la réinstallation de réparation même si l’installation actuelle réussit déjà les vérifications d’état",
+  "cli.install_help.generation": "Nom facultatif du répertoire de génération vers lequel revenir (par défaut : la génération précédente vérifiée saine la plus récente)",
+  "cli.install_help.no_services": "Ne pas actualiser les daemons `lop serve` en cours d’exécution ni les services supervisés après une réparation ou un retour arrière"
 }

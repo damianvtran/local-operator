@@ -85,7 +85,7 @@ import shlex
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, Mapping, Sequence
 
@@ -156,6 +156,7 @@ WINDOWS_TEST_PATHS = frozenset(
         "tests/unit/test_agent_import_boundary.py",
         "tests/unit/server/test_edit_workspace_boundary.py",
         "tests/unit/network/test_credentials_private_paths.py",
+        "tests/unit/network/test_mobility_windows.py",
         # The receiver's native Windows step (`Verify the Team Bridge receiver's
         # Windows arm`): a test-only change to it must still reach Windows.
         "tests/unit/team_bridge/test_connector_platforms.py",
@@ -236,6 +237,7 @@ PACKAGING_SCRIPTS = frozenset(
         "scripts/slim_wheel.py",
         "scripts/check_dist_size.py",
         "scripts/smoke_wheel.py",
+        "scripts/smoke_team_session_upgrade.py",
     }
 )
 
@@ -249,6 +251,71 @@ PACKAGING_SCRIPTS = frozenset(
 #: live", so a category nobody enumerated here arms the flag rather than
 #: silencing it.
 PACKAGING_INERT_CATEGORIES = frozenset({CAT_DOCS, CAT_TESTS})
+
+#: Product paths whose edits can change packaging, package data, entry points,
+#: server startup (e.g. PEP 649 on 3.14), or persisted team-session upgrade smoke.
+PACKAGING_PYTHON_PREFIXES: tuple[str, ...] = (
+    "local_operator/server/",
+    "local_operator/session/",
+    "local_operator/mobile/",
+    "local_operator/i18n/",
+    "local_operator/skills/",
+    "local_operator/guides/",
+    "local_operator/agent_seeds/",
+    "local_operator/prompts_md/",
+)
+PACKAGING_PYTHON_FILES: frozenset[str] = frozenset(
+    {
+        "local_operator/__init__.py",
+        "local_operator/__main__.py",
+        "local_operator/cli.py",
+        "local_operator/paths.py",
+        "local_operator/config.py",
+    }
+)
+
+#: OS/filesystem-boundary product paths that exercise Windows native semantics.
+WINDOWS_PYTHON_PREFIXES: tuple[str, ...] = (
+    "local_operator/operator/",
+    "local_operator/secrets/",
+    "local_operator/network/",
+    "local_operator/team_bridge/",
+    "local_operator/server/",
+    "local_operator/agents/",
+    "local_operator/tools/",
+)
+WINDOWS_PYTHON_FILES: frozenset[str] = frozenset(
+    {
+        "local_operator/__init__.py",
+        "local_operator/cli.py",
+        "local_operator/paths.py",
+        "local_operator/config.py",
+    }
+)
+
+#: OS/platform-boundary product paths that exercise cross-platform probes.
+XPLAT_PYTHON_PREFIXES: tuple[str, ...] = (
+    "local_operator/operator/",
+    "local_operator/secrets/",
+    "local_operator/network/",
+    "local_operator/team_bridge/",
+    "local_operator/mobile/",
+    "local_operator/tunnels/",
+    "local_operator/wake/",
+    "local_operator/notifications/",
+    "local_operator/session/runtime/",
+    "local_operator/tools/",
+)
+XPLAT_PYTHON_FILES: frozenset[str] = frozenset(
+    {
+        "local_operator/__init__.py",
+        "local_operator/cli.py",
+        "local_operator/paths.py",
+        "local_operator/config.py",
+        "local_operator/tui/app.py",
+        "local_operator/session_factory.py",
+    }
+)
 
 #: What the two `xplat-probe-*` jobs read from `scripts/`. The battery
 #: (`scripts/xplat_probe.py`) is stdlib-only and self-driving, so `scripts/**`
@@ -424,22 +491,17 @@ FLAGS = (
 #: `guards` is the PR-path slice of the unit suite and takes the `unit` flag the
 #: moved matrix used.
 JOB_FLAGS: dict[str, tuple[str, ...]] = {
-    "lint": ("lint",),
+    "lint": ("lint", "i18n", "budget"),
     "type-check": ("types",),
-    "context-budget": ("budget",),
-    "filesystem-boundaries-windows": ("windows",),
     "xplat-probe-linux": ("xplat",),
-    "xplat-probe-windows": ("xplat",),
+    "xplat-probe-windows": ("windows", "xplat"),
     "test": ("unit",),
     "guards": ("unit",),
     "pip-audit": ("audit",),
     "tui-e2e": ("tui",),
-    "cli-sanity": ("cli",),
-    "server-sanity": ("server",),
+    "live-sanity": ("cli", "server"),
     "packaging-smoke-build": ("packaging",),
     "packaging-smoke": ("packaging",),
-    "source-import-314": ("unit",),
-    "i18n": ("i18n",),
 }
 
 #: Jobs that take no scope flag, each with the reason. Everything in `ci.yml`
@@ -447,14 +509,10 @@ JOB_FLAGS: dict[str, tuple[str, ...]] = {
 #: price unnoticed (asserted A1).
 UNGATED_JOBS: dict[str, str] = {
     "changes": (
-        "always runs: it IS the classifier, and every gated job `needs:` it, so "
-        "an event condition here would collaterally skip the whole workflow on "
-        "push to main (D7)"
-    ),
-    "version-bump-guard": (
-        "gated on the EVENT (pull_request), not on a scope flag: it must not "
-        "become able to be skipped by the classifier whose output a PR could "
-        "influence, and one check name per fact is the honest checks list (D12)"
+        "always runs: it IS the classifier (and runs the stdlib PR version-bump "
+        "guard step on pull_request), and every gated job `needs:` it, so an "
+        "event condition here would collaterally skip the whole workflow on push "
+        "to main (D7)"
     ),
     "ci-gate": (
         "`if: always()` aggregate of every ci.yml job, the single required "
@@ -469,10 +527,15 @@ UNGATED_JOBS: dict[str, str] = {
         "started by another label and let a red PR merge — may gate it"
     ),
     "coverage-report": (
-        "no `if:` at all, `needs: test` only: GitHub's 'a skipped need skips the "
-        "dependent' is the wanted behaviour — a docs-only PR must never combine "
-        "zero shard artifacts, and an `always()` added for symmetry would go red "
-        "on an empty combine (D6)"
+        "gated on non-PR coverage runs (`needs: test`, no `always()`): a docs-only "
+        "or tiered PR run never combines zero shard artifacts, while nightly and "
+        "release full-matrix runs combine coverage and enforce the 80% gate (D6)"
+    ),
+    "update-test-cache": (
+        "gated on `main` test-recording runs (`needs: test`, no `always()`): merges "
+        "Python 3.13 shard dependency fragments into the shared default-branch "
+        "gzipped test cache so PRs and 6-hourly batches inherit warm results "
+        "read-only, and immediately prunes older generations"
     ),
 }
 
@@ -511,7 +574,13 @@ COST_GATES: dict[str, str] = {
 #: skips, i.e. silently disarmed on the most common PR in the repo. The UI repo
 #: needs one permissive pair (`npx-sanity-check` → `audit`), which is where this
 #: allowlist earns its keep.
-PERMISSIVE_DEPS: dict[tuple[str, str], str] = {}
+PERMISSIVE_DEPS: dict[tuple[str, str], str] = {
+    ("live-sanity", "pip-audit"): (
+        "pip-audit is gated to dependency manifests and lockfiles (pyproject.toml, "
+        "uv.lock, .github/**) plus nightly runs, while live-sanity runs on product "
+        "code diffs; a skipped pip-audit must not disarm live CLI/server sanity"
+    ),
+}
 
 #: job id -> the commands a developer runs for that job, in CI order. These are
 #: the LOCAL, safe spellings: `python -m` for a module the interpreter owns
@@ -563,7 +632,6 @@ JOB_COMMANDS: dict[str, tuple[str, ...]] = {
         # paths-gated extension workflow does not run.
         ".venv/bin/python -m local_operator.browser_bridge.gen_ts --check",
     ),
-    "context-budget": (".venv/bin/python scripts/bench_context_budget.py --verbose",),
     # The guard list is read from `scripts/affected_tests.py` (GUARD_TESTS),
     # the same source ci.yml's `guards` job reads; `--run` bounds and reaps it.
     "guards": (".venv/bin/python scripts/affected_tests.py --guards --run",),
@@ -592,12 +660,20 @@ JOB_COMMANDS: dict[str, tuple[str, ...]] = {
     # is deliberately not wired into `--run`: see `scripts/xplat/README.md`.
     "xplat-probe-linux": (".venv/bin/python scripts/xplat_probe.py",),
     "xplat-probe-windows": (".venv/bin/python scripts/xplat_probe.py",),
-    # The i18n gate: regenerate-and-diff plus the ratchet/parity checker. Both
-    # are stdlib-only (and the generator additionally needs the runner's
-    # Node), which is why this job is the cheapest real gate in the workflow.
+}
+
+#: Conditional sub-checks folded into `ci.yml`'s consolidated `lint` job that
+#: run locally under `make check-changed` only when their scope flag is true.
+#: Kept separate from `JOB_COMMANDS["lint"]` so `scope_plan`'s `.`-marker
+#: narrowing stays strictly scoped to `flake8`/`black`/`isort`.
+LINT_FLAG_COMMANDS: dict[str, tuple[str, ...]] = {
     "i18n": (
         ".venv/bin/python scripts/i18n/generate.py --check",
         ".venv/bin/python scripts/i18n/check.py",
+    ),
+    "budget": (
+        ".venv/bin/python scripts/bench_context_budget.py --verbose",
+        ".venv/bin/python scripts/bench_context_budget.py --verbose --kind child",
     ),
 }
 
@@ -606,17 +682,10 @@ JOB_COMMANDS: dict[str, tuple[str, ...]] = {
 #: rather than silently absent.
 
 LOCAL_EXCLUSIONS: dict[str, str] = {
-    "filesystem-boundaries-windows": (
-        "native Windows drive/junction semantics; the job exists precisely "
-        "because a POSIX test with os.name mocked is not evidence (ci.yml "
-        "'Canonical containment must use native Windows drive/junction "
-        "semantics')"
+    "live-sanity": (
+        "live-LLM job (consolidated CLI + server sanity): needs OPENROUTER_API_KEY "
+        "and spends real tokens, so it is never part of a default local run"
     ),
-    "cli-sanity": (
-        "live-LLM job: needs OPENROUTER_API_KEY and spends real tokens, so it "
-        "is never part of a default local run"
-    ),
-    "server-sanity": ("live-LLM job: same secrets and spend as cli-sanity"),
     "pip-audit": (
         "no faithful local spelling. CI is `pypa/gh-action-pip-audit@v1.1.0`, "
         "which does `pip install .` and then runs `pip-audit … --desc "
@@ -642,12 +711,6 @@ LOCAL_EXCLUSIONS: dict[str, str] = {
         "means a wheel build plus up to three installs (~17 MB each) on a "
         "shared disk. Run scripts/smoke_wheel.py --wheel <wheel> by hand when "
         "changing the packaging or the server start path."
-    ),
-    "source-import-314": (
-        "the 3.14 interpreter is not guaranteed on every development host; the "
-        "same import is exercised against the built artifact by "
-        'packaging-smoke on 3.14 in CI. Run `python -c "import '
-        'local_operator.server.app"` under 3.14 locally when it is available.'
     ),
 }
 
@@ -851,7 +914,10 @@ FLAG_REASONS: dict[str, str] = {
 #: Modelled here rather than left implicit because the `--summary` job list is
 #: the only place the ACTUAL per-run job set is written down (D13); a plan that
 #: listed a job as running when GitHub will skip it would be a false report.
-INHERITS_SKIP: dict[str, tuple[str, ...]] = {"coverage-report": ("test",)}
+INHERITS_SKIP: dict[str, tuple[str, ...]] = {
+    "coverage-report": ("test",),
+    "update-test-cache": ("test",),
+}
 
 
 class ScopeError(RuntimeError):
@@ -947,37 +1013,42 @@ def flags_for(
 
     live = any(cat not in PY_INERT_CATEGORIES for cat in cats)
     unit = live
-    # SUBSET, not "is any category live": `unit` is deliberately live for
-    # `tests/**` (a changed test must run), but a tests-only diff has nothing
-    # the wheel is built from, so packaging must not inherit `live`.
-    packaging = not cats <= PACKAGING_INERT_CATEGORIES or bool(path_set & PACKAGING_SCRIPTS)
-    # `cli == server == audit` deliberately (see PERMISSIVE_DEPS): the two
-    # live-LLM jobs `need:` pip-audit, so an `audit` narrower than `cli` would
-    # let a `local_operator/**`-only diff skip the audit and therefore skip the
-    # sanity jobs that depend on it. `CLI_SANITY_SCRIPTS` is shared by all three
-    # so the equality survives the named-script widening (R2), and `cli` still
-    # implies `lint`/`types`/`unit` because that script is not inert.
+    # Packaging smoke runs on manifest/lock/CI/web/i18n/packaging-scripts/other,
+    # non-.py shipped package data under local_operator/, or server/session/CLI/
+    # entry-point modules (full wheel smoke still runs on release-gate.yml and
+    # nightly ci.yml).
+    packaging = (
+        bool(cats & {CAT_MANIFEST, CAT_DEPS_LOCK, CAT_CI, CAT_WEB, CAT_I18N, CAT_OTHER})
+        or bool(path_set & PACKAGING_SCRIPTS)
+        or any(
+            (p.startswith("local_operator/") and not p.endswith(".py"))
+            or p in PACKAGING_PYTHON_FILES
+            or p.startswith(PACKAGING_PYTHON_PREFIXES)
+            for p in path_set
+        )
+    )
     cli = bool(cats & {CAT_PYTHON, CAT_MANIFEST, CAT_DEPS_LOCK, CAT_CI, CAT_OTHER}) or bool(
         path_set & CLI_SANITY_SCRIPTS
     )
-    audit = cli
+    # `pip-audit` audits installed dependencies (pyproject.toml / uv.lock / CI),
+    # not Python source edits; PERMISSIVE_DEPS allows live-sanity to run when
+    # pip-audit is deliberately skipped.
+    audit = bool(cats & {CAT_MANIFEST, CAT_DEPS_LOCK, CAT_CI, CAT_OTHER})
+    # Native Windows filesystem/Task-Scheduler boundary checks: run when Windows
+    # boundary tests/conftest/loaded helpers, manifest/gate-config/CI, or OS/fs-
+    # sensitive product subtrees change (plus nightly ci.yml).
     windows = (
-        CAT_PYTHON in cats
-        or bool(cats & {CAT_CI, CAT_MANIFEST, CAT_GATE_CONFIG, CAT_OTHER})
+        bool(cats & {CAT_CI, CAT_MANIFEST, CAT_GATE_CONFIG, CAT_OTHER})
         or bool(path_set & (WINDOWS_TEST_PATHS | WINDOWS_CONFTEST_PATHS | WINDOWS_LOADED_PATHS))
+        or any(p in WINDOWS_PYTHON_FILES or p.startswith(WINDOWS_PYTHON_PREFIXES) for p in path_set)
     )
-    # `CAT_PYTHON` is the broad half on purpose: the battery AST-scans every
-    # `local_operator/**/*.py` for POSIX-only module-level imports and then
-    # imports EVERY module it can walk (`pkgutil.walk_packages`), so a change to
-    # any file in the package is a change to what the battery measures — a
-    # narrower predicate would skip the legs on exactly the PRs they exist for.
-    # `CAT_DEPS_LOCK` is absent because these jobs install from
-    # `pyproject.toml` (`pip install -e ".[dev]"`), not from `uv.lock`, and
-    # `CAT_GATE_CONFIG` because neither leg runs a linter or the Makefile.
+    # Cross-platform probe battery: run when probe inputs, manifest/CI, or OS/
+    # platform-boundary product subtrees change (plus nightly ci.yml).
     xplat = (
-        bool(cats & {CAT_PYTHON, CAT_MANIFEST, CAT_CI, CAT_OTHER})
+        bool(cats & {CAT_MANIFEST, CAT_CI, CAT_OTHER})
         or bool(path_set & (XPLAT_SCRIPT_INPUTS | XPLAT_TEST_INPUTS))
         or any(p.startswith(XPLAT_SCRIPT_PREFIXES) for p in path_set)
+        or any(p in XPLAT_PYTHON_FILES or p.startswith(XPLAT_PYTHON_PREFIXES) for p in path_set)
     )
     budget = bool(cats & {CAT_PYTHON, CAT_MANIFEST, CAT_DEPS_LOCK}) or bool(
         path_set & BUDGET_SCRIPTS
@@ -1178,7 +1249,7 @@ def job_plan(flags: Mapping[str, bool]) -> dict[str, str]:
     """job id -> 'run' | 'skip' for the whole workflow, in ci.yml order."""
     plan: dict[str, str] = {job: "run" for job in UNGATED_JOBS}
     for job, job_flags in JOB_FLAGS.items():
-        plan[job] = "run" if all(flags[f] for f in job_flags) else "skip"
+        plan[job] = "run" if any(flags[f] for f in job_flags) else "skip"
     for job, dependencies in INHERITS_SKIP.items():
         if any(plan.get(dependency) == "skip" for dependency in dependencies):
             plan[job] = "skip"
@@ -1862,9 +1933,16 @@ def _dynamic_call_target(node: ast.Call) -> tuple[str, str] | None:
     a name the parser cannot see. An empty literal head (`f"{pkg}.x"`) is
     computed, not a prefix: nothing about it is known.
     """
-    target = ast.unparse(node.func)
-    if not target.endswith(_DYNAMIC_IMPORT_NAMES):
-        return None
+    func = node.func
+    if isinstance(func, ast.Name):
+        if not func.id.endswith(_DYNAMIC_IMPORT_NAMES):
+            return None
+    elif isinstance(func, ast.Attribute):
+        if not func.attr.endswith(_DYNAMIC_IMPORT_NAMES):
+            return None
+    else:
+        if not ast.unparse(func).endswith(_DYNAMIC_IMPORT_NAMES):
+            return None
     if not node.args:
         return None
     argument = node.args[0]
@@ -1921,6 +1999,38 @@ def _assignments(tree: ast.AST) -> Mapping[str, ast.expr]:
     return found
 
 
+_BODY_NODE_TYPES: frozenset[type[ast.AST]] = frozenset(
+    t
+    for name in (
+        "Module",
+        "ClassDef",
+        "FunctionDef",
+        "AsyncFunctionDef",
+        "If",
+        "For",
+        "AsyncFor",
+        "While",
+        "With",
+        "AsyncWith",
+        "Try",
+        "TryStar",
+        "ExceptHandler",
+        "match_case",
+    )
+    if (t := getattr(ast, name, None)) is not None
+)
+_INTERESTING_REF_NODE_TYPES: frozenset[type[ast.AST]] = _BODY_NODE_TYPES | frozenset(
+    {
+        ast.Assign,
+        ast.AnnAssign,
+        ast.Import,
+        ast.ImportFrom,
+        ast.Constant,
+        ast.Call,
+    }
+)
+
+
 def _references(rel: str, source: str) -> _References:
     """Extract a file's module references WITHOUT importing it.
 
@@ -1942,17 +2052,74 @@ def _references(rel: str, source: str) -> _References:
     fail-closed direction here.
     """
     tree = ast.parse(source, filename=rel)
-    assignments = _assignments(tree)
     package = _package_parts(rel)
+    assignments: dict[str, ast.expr] = {}
     modules: set[str] = set()
     submodules: set[tuple[str, str]] = set()
     prefixes: set[str] = set()
     unnamed: list[str] = []
     literals: set[str] = set()
-    scans: list[_Scan] = []
-    docstrings = _docstring_nodes(tree)
+    scan_calls: list[ast.Call] = []
+    docstrings: set[int] = set()
+    # Single breadth-first AST traversal collects assignments, docstring IDs,
+    # imports, string literals, and candidate scan/dynamic-import calls instead
+    # of walking the full tree three separate times per file. Because `ast.walk`
+    # yields parents before their child nodes, a body's leading docstring
+    # `Constant` is always recorded before it is visited.
+    body_types = _BODY_NODE_TYPES
+    interesting_types = _INTERESTING_REF_NODE_TYPES
+    dotted_match = DOTTED_NAME_RE.match
+    py_path_match = PY_PATH_RE.match
+    scan_apis = _SCAN_APIS
     for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
+        node_type = type(node)
+        if node_type not in interesting_types:
+            continue
+        if node_type in body_types:
+            body = getattr(node, "body", None)
+            if isinstance(body, list) and body:
+                first = body[0]
+                if (
+                    isinstance(first, ast.Expr)
+                    and isinstance(first.value, ast.Constant)
+                    and isinstance(first.value.value, str)
+                ):
+                    docstrings.add(id(first.value))
+            continue
+        if isinstance(node, ast.Constant):
+            val = node.value
+            if isinstance(val, str) and "." in val and id(node) not in docstrings:
+                if dotted_match(val) or (
+                    val.endswith((".py", ".pyi", ".pyo")) and py_path_match(val)
+                ):
+                    literals.add(val)
+        elif isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Attribute):
+                if func.attr in scan_apis:
+                    scan_calls.append(node)
+            elif isinstance(func, ast.Name):
+                if func.id in scan_apis:
+                    scan_calls.append(node)
+            dynamic = _dynamic_call_target(node)
+            if dynamic is None:
+                continue
+            kind, value = dynamic
+            if kind == "module":
+                modules.add(value)
+            elif kind == "prefix":
+                prefixes.add(value)
+            else:
+                unnamed.append(f"{rel}:{node.lineno}: {value}")
+        elif isinstance(node, ast.Assign):
+            if len(node.targets) == 1:
+                target = node.targets[0]
+                if isinstance(target, ast.Name):
+                    assignments.setdefault(target.id, node.value)
+        elif isinstance(node, ast.AnnAssign):
+            if isinstance(node.target, ast.Name) and node.value is not None:
+                assignments.setdefault(node.target.id, node.value)
+        elif isinstance(node, ast.Import):
             modules.update(alias.name for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
             if node.level:
@@ -1972,25 +2139,9 @@ def _references(rel: str, source: str) -> _References:
             for alias in node.names:
                 if alias.name != "*":
                     submodules.add((base, alias.name))
-        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-            if id(node) in docstrings:
-                continue
-            if DOTTED_NAME_RE.match(node.value) or PY_PATH_RE.match(node.value):
-                literals.add(node.value)
-        elif isinstance(node, ast.Call):
-            scan = _directory_scan(node, assignments)
-            if scan is not None:
-                scans.append(scan)
-            dynamic = _dynamic_call_target(node)
-            if dynamic is None:
-                continue
-            kind, value = dynamic
-            if kind == "module":
-                modules.add(value)
-            elif kind == "prefix":
-                prefixes.add(value)
-            else:
-                unnamed.append(f"{rel}:{node.lineno}: {value}")
+    scans = [
+        scan for call in scan_calls if (scan := _directory_scan(call, assignments)) is not None
+    ]
     return _References(
         modules=frozenset(modules),
         submodules=tuple(sorted(submodules)),
@@ -2038,6 +2189,37 @@ class ImportGraph:
     #: Dynamically loaded modules whose name the parser cannot see.
     unnamed: tuple[str, ...]
     unreadable: tuple[str, ...]
+    #: Cached sorted union of `unnamed` and `unplaced_scans` so repeated
+    #: barrier queries across thousands of files stay O(1).
+    _unresolved_sites: tuple[str, ...] = field(init=False, repr=False, compare=False)
+    #: Pre-merged reverse adjacency (`importers | referrers`) and conftest set
+    #: so repeated `dependents()` / `_select_tests()` queries avoid rebuilding
+    #: tuples and scanning thousands of paths with `Path(rel).name`.
+    _reverse_edges: Mapping[str, tuple[str, ...]] = field(init=False, repr=False, compare=False)
+    _conftests: frozenset[str] = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "_unresolved_sites", tuple(sorted((*self.unnamed, *self.unplaced_scans)))
+        )
+        reverse_edges: dict[str, tuple[str, ...]] = {}
+        for key in set(self.importers) | set(self.referrers):
+            imp = self.importers.get(key)
+            ref = self.referrers.get(key)
+            if imp and ref:
+                reverse_edges[key] = tuple(imp | ref)
+            elif imp:
+                reverse_edges[key] = tuple(imp)
+            elif ref:
+                reverse_edges[key] = tuple(ref)
+        object.__setattr__(self, "_reverse_edges", reverse_edges)
+        object.__setattr__(
+            self,
+            "_conftests",
+            frozenset(
+                rel for rel in self.files if rel == "conftest.py" or rel.endswith("/conftest.py")
+            ),
+        )
 
     def unresolved_sites(self) -> tuple[str, ...]:
         """Every reference this graph carries and cannot resolve.
@@ -2050,7 +2232,7 @@ class ImportGraph:
         of false greens (#1322 rounds 1-4; rounds 3 and 4 both came through the
         `.py`-only subset of exactly this set).
         """
-        return tuple(sorted((*self.unnamed, *self.unplaced_scans)))
+        return self._unresolved_sites
 
     def dependents(self, seeds: Iterable[str]) -> frozenset[str]:
         """Every file that transitively imports or NAMES a seed (seeds excluded).
@@ -2061,15 +2243,17 @@ class ImportGraph:
         narrowed `type-check` must name, because a change can only break the
         types of a file that depends on it.
         """
+        seed_set = set(seeds)
         seen: set[str] = set()
-        queue = [seed for seed in seeds if seed in self.files]
+        queue = [seed for seed in seed_set if seed in self.files]
+        reverse_edges = self._reverse_edges
         while queue:
             rel = queue.pop()
-            for dependent in (*self.importers.get(rel, ()), *self.referrers.get(rel, ())):
+            for dependent in reverse_edges.get(rel, ()):
                 if dependent not in seen:
                     seen.add(dependent)
                     queue.append(dependent)
-        return frozenset(seen - set(seeds))
+        return frozenset(seen - seed_set)
 
     def name_referrers(self, rel: str) -> tuple[str, ...]:
         """Files whose string constants name `rel` — a path or a module name."""
@@ -2196,6 +2380,33 @@ def build_import_graph(root: Path) -> ImportGraph:
     """Parse the covered trees into an `ImportGraph`. Never imports them."""
     files, unreadable = _graph_files(root)
     basenames = _repo_basenames(files)
+    # Per-call filesystem lookup caches eliminate hundreds of thousands of
+    # repeated stat() syscalls for common modules/paths across ~4,600 files
+    # while keeping exact semantics.
+    dir_cache: dict[str, bool] = {}
+    resolve_cache: dict[str, str | None] = {}
+    name_cache: dict[str, tuple[str, ...]] = {}
+
+    def cached_is_dir(base: str) -> bool:
+        hit = dir_cache.get(base)
+        if hit is None:
+            base_dir = root.joinpath(*base.split(".")) if base else root
+            hit = base_dir.is_dir()
+            dir_cache[base] = hit
+        return hit
+
+    def cached_resolve(name: str) -> str | None:
+        if name not in resolve_cache:
+            resolve_cache[name] = _resolve_module(root, name)
+        return resolve_cache[name]
+
+    def cached_name_target(literal: str) -> tuple[str, ...]:
+        hit = name_cache.get(literal)
+        if hit is None:
+            hit = _name_target(root, literal, basenames)
+            name_cache[literal] = hit
+        return hit
+
     imports: dict[str, set[str]] = {}
     prefixes: dict[str, set[str]] = {}
     literals_by_file: dict[str, frozenset[str]] = {}
@@ -2213,16 +2424,7 @@ def build_import_graph(root: Path) -> ImportGraph:
             continue
         named = set(refs.modules)
         for base, alias in refs.submodules:
-            # `from scripts import tool` names a SUBMODULE when `scripts` is a
-            # package — including a namespace package, which is how this repo's
-            # `scripts/` and `tests/` trees work (no `__init__.py`, importable
-            # because they are on sys.path). Only a package can hold a submodule,
-            # though: `from x import name` where `x` is a MODULE names an
-            # attribute of it, and treating that as a module invents edges (on a
-            # case-insensitive filesystem `from .alpha import ALPHA` resolves
-            # `local_operator.ALPHA` onto `local_operator/alpha.py`).
-            base_dir = root.joinpath(*base.split(".")) if base else root
-            if base_dir.is_dir():
+            if cached_is_dir(base):
                 named.add(f"{base}.{alias}" if base else alias)
         if refs.prefixes or refs.unnamed:
             # A file that imports by name is the one case where a dotted string
@@ -2231,7 +2433,7 @@ def build_import_graph(root: Path) -> ImportGraph:
         targets = {
             target
             for name in named
-            if (target := _resolve_module(root, name)) is not None and target != rel
+            if (target := cached_resolve(name)) is not None and target != rel
         }
         imports[rel] = targets
         literals_by_file[rel] = refs.literals
@@ -2244,32 +2446,17 @@ def build_import_graph(root: Path) -> ImportGraph:
     for rel, targets in imports.items():
         for target in targets:
             importers.setdefault(target, set()).add(rel)
-    # Name edges (see `ImportGraph.referrers`): a file whose string constants
-    # name another covered file can reach it at run time with no import to find.
-    # Every covered file's literals are resolved, not just the importing ones —
-    # a test naming `scripts/visual_gallery.py` imports nothing, so an
-    # imports-only graph has no edge at all for the file it executes.
     referrers: dict[str, set[str]] = {}
-    #: A name the parser SAW and could not place is recorded, not ignored. Price it
-    #: first and it is the four rounds of #1322 all over again; record it and the
-    #: test jobs run whole-tree while it exists. Two shapes count here, both of them
-    #: "computed path" classes from that decision: a path-shaped constant that
-    #: resolves to no covered file (`ROOT / name`, `f"{dir}/x.py"`, a spelling built
-    #: at run time), and a dotted name that looks like it points INTO this repository
-    #: (`local_operator.…`, `tests.…`, `scripts.…` — hence `_REPO_PACKAGE_HEADS`)
-    #: yet resolves to no covered module. A dotted name outside those heads is not
-    #: recorded: it cannot name a file this graph covers, so it cannot make a
-    #: selection incomplete.
     unresolved_names: list[str] = []
     for rel, literals in literals_by_file.items():
         for literal in literals:
-            targets = _name_target(root, literal, basenames)
+            targets = cached_name_target(literal)
             for target in targets:
                 if target != rel:
                     referrers.setdefault(target, set()).add(rel)
             if targets or not _looks_like_a_repo_name(literal):
                 continue
-            if any(_name_target(root, head, basenames) for head in _dotted_prefixes(literal)):
+            if any(cached_name_target(head) for head in _dotted_prefixes(literal)):
                 # `mock.patch("local_operator.api.Client.method")`: the name is a
                 # module plus attributes, and the MODULE resolves. Not a hole.
                 continue
@@ -2594,10 +2781,17 @@ def _test_barriers(
         )
     unresolved = graph.unresolved_sites()
     if unresolved:
+        # Format only the displayed head instead of splitting every unresolved
+        # site in the repository (avoids O(N*U) work across full-tree checks).
+        limit = 3
+        head = [site.split(": ", 1)[0] for site in unresolved[:limit]]
+        sample = ", ".join(head)
+        if len(unresolved) > limit:
+            sample = f"{sample}, +{len(unresolved) - limit} more"
         reasons.append(
             f"the graph carries {len(unresolved)} reference(s) it cannot place — "
             f"{len(graph.unplaced_scans)} directory scans + {len(graph.unnamed)} "
-            f"computed names, at {_sample([site.split(': ', 1)[0] for site in unresolved])} — "
+            f"computed names, at {sample} — "
             f"so no selection of {len(universe)} test file(s) can be proven complete"
         )
     return reasons
@@ -2642,7 +2836,7 @@ def _select_tests(
             conftest_namers.update(
                 referrer
                 for referrer in named_by
-                if Path(referrer).name == "conftest.py" and referrer not in in_universe
+                if referrer in graph._conftests and referrer not in in_universe
             )
     # The same obligation by the other road: a conftest that IMPORTS the changed
     # module (or one that imports something which does) does reach `dependents()`,
@@ -2651,11 +2845,8 @@ def _select_tests(
     # it by DIRECTORY. Left alone that selection is empty and the run is green while
     # the conftest's own fixtures fail (#1322 review round 1, F.1: a MAJOR for
     # exactly that reason — it is reachable the moment no unresolved site is left).
-    conftest_importers = {
-        rel
-        for rel in graph.dependents(reachable_seeds)
-        if Path(rel).name == "conftest.py" and rel not in in_universe
-    }
+    dependents = graph.dependents(reachable_seeds)
+    conftest_importers = (dependents & graph._conftests) - in_universe
     conftest_tests: set[str] = set()
     for conftest in sorted(conftest_namers | conftest_importers):
         parent = Path(conftest).parent.as_posix()
@@ -2671,7 +2862,7 @@ def _select_tests(
             "and pytest runs that conftest for every test "
             f"under {parent}, so those {len(scoped)} test file(s) are selected"
         )
-    reachable = set(graph.dependents(reachable_seeds)) | reachable_seeds | conftest_tests
+    reachable = set(dependents) | reachable_seeds | conftest_tests
     selected = tuple(rel for rel in universe if rel in reachable)
     return selected, notes
 
@@ -3004,6 +3195,27 @@ def _command_bound(command: str) -> str | None:
     if wrapped and "--timeout" in tokens:
         return f"--timeout {tokens[tokens.index('--timeout') + 1]}s"
     return None
+
+
+def _commands_for_run(
+    selected: Sequence[str],
+    flags: Mapping[str, bool],
+    scoped: Mapping[str, Sequence[str]] | None,
+) -> dict[str, tuple[str, ...]]:
+    """Build per-job local commands, appending conditional `lint` sub-checks."""
+    result: dict[str, tuple[str, ...]] = {}
+    for job in selected:
+        if job == "lint":
+            lint_cmds: list[str] = []
+            if flags.get("lint", False):
+                lint_cmds.extend((scoped or JOB_COMMANDS)[job])
+            for flag, extra in LINT_FLAG_COMMANDS.items():
+                if flags.get(flag, False):
+                    lint_cmds.extend(extra)
+            result[job] = tuple(lint_cmds)
+        else:
+            result[job] = tuple((scoped or JOB_COMMANDS)[job])
+    return result
 
 
 def run_jobs(
@@ -3353,7 +3565,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.dry_run:
             print("dry run: no gate was executed")
             return 0
-        return run_jobs(selected, root, scope.commands() if scope else None)
+        run_cmds = _commands_for_run(selected, flags, scope.commands() if scope else None)
+        return run_jobs(selected, root, run_cmds)
     return 0
 
 

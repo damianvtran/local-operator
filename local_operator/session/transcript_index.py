@@ -137,7 +137,21 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterator
 from uuid import uuid4
 
+from local_operator.harness.intent import INTENT_FIELD, sanitize_intent
 from local_operator.session import open_trace
+from local_operator.session.condensed_projection import (
+    CondensedRunSummary,
+    CondenseRecord,
+    RawRunRow,
+    durable_record_from_entry,
+    is_image_gen_tool,
+    is_quiet_turn_close,
+    is_statement_row,
+    is_terminal_marker,
+    paints_something,
+    project_run,
+    tool_op,
+)
 from local_operator.session.runtime.engagement import TRANSCRIPT_FILENAME
 
 if TYPE_CHECKING:
@@ -191,7 +205,31 @@ CROSS_SESSION_TOOL_NAME = "send"
 #: Version-7 caches may already hold those now-invisible hits in their frozen
 #: prefix. Even an unchanged journal or an incremental append must rederive
 #: them under the new visibility rule, not offer jumps to hidden notices.
-TRANSCRIPT_INDEX_VERSION = 8
+#: 9: adds ``condensed_runs`` (precomputed per-run desktop condensed summaries)
+#: and ``tail_facts`` (witnessed byte-range pointers for frontend checkpoint,
+#: spend, usage, and model-selection evidence). Preserves ``naming`` via
+#: ``preserved_naming`` when v8 caches are discarded.
+#: 10: populates bounded, deduplicated tool ``intents`` (and cross-session
+#: split) on each ``CondensedSegmentSummary`` inside ``condensed_runs``.
+#: Discards v9 caches on rebuild while preserving ``naming`` via
+#: ``preserved_naming``.
+#: 11: reprojects ``condensed_runs`` under the unified single-tier rules
+#: (paintable between-call prose stays visible and splits segments in
+#: ``by-turn`` mode; failed/stopped/not-run tools, mid-turn compaction,
+#: image-bearing ``read`` calls, and non-error ``hub_message`` receipts roll
+#: into their enclosing tool group). Discards v10 caches on rebuild while
+#: preserving ``naming`` via ``preserved_naming``.
+#: 12: populates ``receipt_sender`` on single-receipt collapsed
+#: ``CondensedSegmentSummary`` entries (``peer``, ``hub_message``, and
+#: ``team_bridge_message``) so collapsed single-receipt bars display
+#: ``Message from <sender>`` directly from persisted condensed history.
+#: Discards v11 caches on rebuild while preserving ``naming`` via
+#: ``preserved_naming``.
+#: 13: keeps ``ask_response`` and ``ask_timeout`` visible outside collapsed
+#: tool groups via ``stays_visible_while_collapsed`` (matching Desktop
+#: ``turn-collapse-model.ts``). Discards v12 caches on rebuild while preserving
+#: ``naming`` via ``preserved_naming``.
+TRANSCRIPT_INDEX_VERSION = 13
 
 #: Per-doc cap on stored message text. A match beyond the cap is a stated miss.
 DOC_TEXT_CAP = 32 * 1024
@@ -285,6 +323,28 @@ _FIRST_PAINT_WAIT_S = 0.2
 #: The spread is this host, not the code. The wait is only worth paying when the
 #: scan can land inside it.
 _FIRST_PAINT_SCAN_BYTES_PER_S = 24 << 20
+
+#: How fast a cold ``refresh_index`` DECODES the index document (one
+#: ``json.loads`` plus typing), as opposed to scanning journal rows. The paint
+#: hold converts hydration bytes to scan-rate-equivalent bytes with this before
+#: summing them under the one :func:`scan_payable_in_budget` budget
+#: (:func:`_paint_refresh_cost`).
+#:
+#: MEASURED, THE FAST END ON PURPOSE (first-paint S1, 2026-11-24). Observed
+#: decode rates of real indexes: 58.5 MB/s (90 MB in 1,539 ms, installed
+#: v0.112.9, architect spike), ~63 MB/s (19 MB, 302 ms loop stall, same spike)
+#: and 50.5 MB/s (19.13 MB in 379 ms on a loaded host, #3111). The asymmetry
+#: argued at :data:`_FIRST_PAINT_SCAN_BYTES_PER_S` applies here too: set too
+#: high, a decode that misses the wait is not deferred and the open pays it
+#: exactly as before this rate existed; set too LOW, a fallback whose decode
+#: would have landed inside the wait is deferred and its ``ready`` frame becomes
+#: ``building`` -- the "stranded fallback" #3111 forbade
+#: (``test_disk_fallback_keeps_original_admission_and_derives_all_facts``).
+#: Pricing hydration at the 24 MB/s SCAN rate did exactly that to 6 MB indexes,
+#: so this is the fastest observed figure, rounded up: with nothing to rederive
+#: an index defers only above ~12.8 MB, a size whose decode (>= ~200 ms at every
+#: measured rate) cannot fit the first-paint wait.
+_HYDRATION_DECODE_BYTES_PER_S = 64 << 20
 
 
 # ---------------------------------------------------------------------------
@@ -824,6 +884,72 @@ def valid_source_projection_facts(facts: Any, scan: ScanState, rows: dict[str, A
     return last == rows
 
 
+def default_tail_facts() -> dict[str, Any]:
+    """Empty tail-fact byte-range pointers proven across a scanned journal."""
+    return {
+        "frontend_checkpoint": None,
+        "frontend_checkpoint_seq": None,
+        "spend": None,
+        "spend_seq": None,
+        "usage": None,
+        "selection_ranges": [],
+        "selection_complete": True,
+        "last_shrink_offset": None,
+    }
+
+
+def _valid_byte_range(value: Any, size: int) -> bool:
+    return (
+        isinstance(value, (list, tuple))
+        and len(value) == 2
+        and type(value[0]) is int
+        and type(value[1]) is int
+        and 0 <= value[0] < value[1] <= size
+    )
+
+
+def _valid_tail_facts(raw: Any, size: int) -> dict[str, Any] | None:
+    """Validate persisted ``tail_facts`` against the scanned journal size."""
+    if not isinstance(raw, dict):
+        return None
+    out = default_tail_facts()
+    for key in ("frontend_checkpoint", "spend", "usage"):
+        val = raw.get(key)
+        if val is None:
+            out[key] = None
+        elif _valid_byte_range(val, size):
+            out[key] = [int(val[0]), int(val[1])]
+        else:
+            return None
+    for seq_key in ("frontend_checkpoint_seq", "spend_seq"):
+        sval = raw.get(seq_key)
+        if sval is None:
+            out[seq_key] = None
+        elif type(sval) is int and sval >= 0:
+            out[seq_key] = sval
+        else:
+            return None
+    raw_sel = raw.get("selection_ranges")
+    if not isinstance(raw_sel, list):
+        return None
+    sel_out: list[list[int]] = []
+    for item in raw_sel:
+        if not _valid_byte_range(item, size):
+            return None
+        sel_out.append([int(item[0]), int(item[1])])
+    out["selection_ranges"] = sel_out
+    sel_complete = raw.get("selection_complete")
+    out["selection_complete"] = sel_complete if isinstance(sel_complete, bool) else False
+    shrink_off = raw.get("last_shrink_offset")
+    if shrink_off is None:
+        out["last_shrink_offset"] = None
+    elif type(shrink_off) is int and 0 <= shrink_off <= size:
+        out["last_shrink_offset"] = shrink_off
+    else:
+        return None
+    return out
+
+
 @dataclass
 class TranscriptIndex:
     """The parsed cache: checkpoints, message docs, and the scan's own facts."""
@@ -839,6 +965,13 @@ class TranscriptIndex:
     #: without one — and so the field's arrival is not a second constructor
     #: arity every existing call site has to learn.
     runs: list[RunRecord] = field(default_factory=list)
+    #: Compact per-run condensed projection summaries (v9+), persisted in the
+    #: SQLite read-model ``condensed_runs`` table for O(1) condensed page reads.
+    condensed_runs: list[CondensedRunSummary] = field(default_factory=list)
+    #: Witnessed byte-range pointers for ``frontend_state_checkpoint_v1``,
+    #: ``session_spend.v1``, newest post-shrink ``usage``, and ``selected_model``
+    #: rows (v9+). Eliminates whole-file absence scans on cold opens.
+    tail_facts: dict[str, Any] = field(default_factory=default_tail_facts)
     #: Opaque scan lineage: append preserves it, rebuild/cache loss remints it.
     #: Equality only; response freshness belongs to the caller's request fence.
     journal_generation: str = ""
@@ -1013,6 +1146,18 @@ def _index_from_raw(raw: dict[str, Any] | None) -> TranscriptIndex | None:
         if isinstance(raw_runs, list)
         else []
     )
+    raw_condensed = raw.get("condensed_runs")
+    if not isinstance(raw_condensed, list):
+        return None
+    parsed_condensed: list[CondensedRunSummary] = []
+    for item in raw_condensed:
+        parsed_item = CondensedRunSummary.from_payload(item)
+        if parsed_item is None:
+            return None
+        parsed_condensed.append(parsed_item)
+    tail_facts = _valid_tail_facts(raw.get("tail_facts"), size)
+    if tail_facts is None:
+        return None
     return TranscriptIndex(
         checkpoints=parsed_checkpoints,
         messages=parsed_messages,
@@ -1022,6 +1167,8 @@ def _index_from_raw(raw: dict[str, Any] | None) -> TranscriptIndex | None:
         naming=naming if isinstance(naming, dict) else {},
         scan=scan,
         runs=parsed_runs,
+        condensed_runs=parsed_condensed,
+        tail_facts=tail_facts,
         journal_generation=(
             raw["journal_generation"] if isinstance(raw.get("journal_generation"), str) else ""
         ),
@@ -1113,7 +1260,7 @@ _STORE_MIN_BYTES = 1 << 20
 #: The list sections a frame carries a suffix of. Each is ordered by ``seq``
 #: (``first_seq`` for runs) and an incremental refresh keeps a PREFIX of each and
 #: re-derives the rest — exactly the shape a ``(keep, tail)`` frame encodes.
-_LIST_SECTIONS = ("checkpoints", "messages", "runs", "source_projection_facts")
+_LIST_SECTIONS = ("checkpoints", "messages", "runs", "condensed_runs", "source_projection_facts")
 
 #: Store file ids are writer-minted uuid hex; anything else in a head is refused
 #: rather than joined into a path.
@@ -1265,6 +1412,7 @@ def _head(index: "TranscriptIndex", store: dict[str, Any]) -> dict[str, Any]:
         "store": store,
         "coverage": index.coverage,
         "naming": index.naming,
+        "tail_facts": index.tail_facts,
     }
 
 
@@ -1634,7 +1782,9 @@ def _remember_parse(
     path: Path, identity: tuple[int, int, int], index: "TranscriptIndex", raw: dict[str, Any]
 ) -> None:
     """Memoise a parsed or just-written publication under its head identity."""
-    small = {key: raw[key] for key in (*_HEAD_KEYS, "coverage", "naming") if key in raw}
+    small = {
+        key: raw[key] for key in (*_HEAD_KEYS, "coverage", "naming", "tail_facts") if key in raw
+    }
     store = raw.get("store") if isinstance(raw.get("store"), dict) else None
     if store is not None:
         small["store"] = store
@@ -1885,6 +2035,8 @@ def _document(index: TranscriptIndex) -> dict[str, Any]:
         "checkpoints": [c.to_payload() for c in index.checkpoints],
         "messages": [m.to_payload() for m in index.messages],
         "runs": [r.to_payload() for r in index.runs],
+        "condensed_runs": [c.to_payload() for c in index.condensed_runs],
+        "tail_facts": index.tail_facts,
         "naming": index.naming,
         "journal_rows": index.journal_rows,
         "journal_ranges": index.journal_ranges,
@@ -1906,6 +2058,26 @@ def _read_resume_head(
 ) -> tuple[dict[str, Any], ScanState, str, int] | None:
     """``(sig, scan, journal_generation, document_bytes)`` from the first bytes.
 
+    See :func:`_resume_head_and_identity`, which also returns the head's
+    ``(ino, size, mtime_ns)`` from the same descriptor.
+    """
+    return _resume_head_and_identity(config_dir, session_id)[0]
+
+
+def _resume_head_and_identity(
+    config_dir: str | Path, session_id: str
+) -> tuple[tuple[dict[str, Any], ScanState, str, int] | None, tuple[int, int, int] | None]:
+    """``(head, identity)``: :func:`_read_resume_head`'s tuple plus the head file's
+    ``(ino, size, mtime_ns)`` from the SAME ``fstat``.
+
+    The identity is what the parse memo (``_PARSED``) is keyed by, so the paint
+    hold can tell "this process already holds this exact publication parsed"
+    (hydration costs nothing) from "a refresh would decode the whole document"
+    without a second path lookup on the event loop (see
+    ``test_the_paint_cost_does_not_stat_the_cache``). ``identity`` is ``None``
+    only when the file could not be opened; ``head`` is ``None`` whenever the
+    head cannot be vouched for, as documented below.
+
     ``document_bytes`` comes from the SAME open descriptor's ``fstat``. The paint
     hold runs on the event loop, so the hydration charge it needs must not cost a
     second path lookup (``stat``) on that loop: the bounded head read is already
@@ -1926,10 +2098,12 @@ def _read_resume_head(
     """
     try:
         with index_path(config_dir, session_id).open("rb") as handle:
-            size = os.fstat(handle.fileno()).st_size
+            st = os.fstat(handle.fileno())
             head = handle.read(_RESUME_HEAD_BYTES)
     except OSError:
-        return None
+        return None, None
+    size = st.st_size
+    identity = (st.st_ino, st.st_size, st.st_mtime_ns)
     # A cut multibyte character can only sit at the END of the read, past the
     # fields this decodes; ``ignore`` keeps the prefix intact.
     text = head.decode("utf-8", errors="ignore")
@@ -1939,13 +2113,13 @@ def _read_resume_head(
     try:
         for expected in _HEAD_KEYS:
             if position < 0:
-                return None
+                return None, identity
             key, position = decoder.raw_decode(text, position)
             if key != expected or text[position : position + 1] != ":":
-                return None
+                return None, identity
             values[key], position = decoder.raw_decode(text, position + 1)
             if text[position : position + 1] != ",":
-                return None
+                return None, identity
             position += 1
         # A store head names its snapshot and committed delta right after the
         # resume head; a cold refresh decodes all three, so that is the
@@ -1956,7 +2130,7 @@ def _read_resume_head(
                 store, position = decoder.raw_decode(text, position + 1)
                 size = _hydration_bytes(size, store)
     except ValueError:
-        return None
+        return None, identity
     sig = values["sig"]
     scan = ScanState.from_payload(values["scan"])
     generation = values["journal_generation"]
@@ -1966,8 +2140,8 @@ def _read_resume_head(
         or scan is None
         or not isinstance(generation, str)
     ):
-        return None
-    return sig, scan, generation, size
+        return None, identity
+    return (sig, scan, generation, size), identity
 
 
 def _rederive_bytes(
@@ -2006,13 +2180,70 @@ def _cached_refresh_cost(
     A validated resident HIT bypasses refresh in the consumers; charging it here
     as resident would exempt work that ``refresh_index`` actually still does.
     """
-    head = _read_resume_head(config_dir, session_id)
+    return _refresh_cost_and_identity(config_dir, session_id, journal)[:3]
+
+
+def _refresh_cost_and_identity(
+    config_dir: str | Path, session_id: str, journal: os.stat_result
+) -> tuple[bool, int | None, int, tuple[int, int, int] | None]:
+    """:func:`_cached_refresh_cost` plus the head identity its one read saw."""
+    head, identity = _resume_head_and_identity(config_dir, session_id)
     if head is None:
         # No head means no document this build can vouch for; the pre-head rule
         # (whatever a fresh reader sees) is the caller's fallback, not ours.
-        return _stat_or_none(index_path(config_dir, session_id)) is not None, None, 0
+        return _stat_or_none(index_path(config_dir, session_id)) is not None, None, 0, None
     rederive = _rederive_bytes(journal, *head[:3])
-    return True, rederive, head[3]
+    return True, rederive, head[3], identity
+
+
+def _paint_refresh_cost(
+    config_dir: str | Path, session_id: str, journal: os.stat_result
+) -> tuple[bool, int | None, int]:
+    """``(has_previous, rederive_bytes, hydration_bytes)`` for the paint hold.
+
+    ``hydration_bytes`` is 0 on a parse-memo hit, else the document's decode
+    expressed in scan-rate bytes (:data:`_HYDRATION_DECODE_BYTES_PER_S`).
+
+    WHY (first-paint S1, 2026-11-24). ``refresh_index`` decodes the whole index
+    document (``_read_indexed`` -> ``_read_raw`` -> one ``json.loads``) unless
+    this process's parse memo already holds the publication on disk. That decode
+    is a single C call: it holds the GIL for its whole length even in a worker
+    thread, so it cannot pause for an open the way the row scan does. Measured on
+    the installed v0.112.9: a 90 MB index parsed in 1,539 ms and froze the event
+    loop 1,653 ms under ``asyncio.to_thread``; a 19 MB one, 302 ms. An ACTIVE
+    conversation's index is republished by its live runtime (another process)
+    after every turn, so the desktop server's memo goes stale between visits and
+    the next open's refresh re-decoded it beside the first frame -- ``index_wait``
+    (bounded at 120 ms) measured 1,150 ms on the 463 MB conversation. The three
+    paint-hold decisions used to compute this hydration figure and drop it.
+
+    WHY ONLY ON A MEMO MISS. A memo hit (the head's ``(ino, size, mtime_ns)`` is
+    the one this process last parsed or wrote) is served by ``_read_indexed``
+    without reading the document, so charging it would defer refreshes that cost
+    almost nothing -- trading a ``ready`` frame for nothing. The identity comes
+    from the SAME ``fstat`` as the head read, so this adds no ``stat`` on the
+    loop; the memo lookup is one dict get under ``_PARSED_LOCK``, the same thing
+    :func:`_store_state` already does on the loop.
+
+    Kept apart from :func:`_cached_refresh_cost`, which deliberately prices the
+    refresh's disk read regardless of what is resident (its callers price the
+    document, not this process's memo).
+    """
+    has_previous, rederive, hydration, identity = _refresh_cost_and_identity(
+        config_dir, session_id, journal
+    )
+    if hydration and identity is not None:
+        with _PARSED_LOCK:
+            memo = _PARSED.get(str(index_path(config_dir, session_id)))
+        if memo is not None and memo[0] == identity:
+            return has_previous, rederive, 0
+    # Express the decode in scan-rate bytes so it shares the ONE budget with
+    # rederivation (see _HYDRATION_DECODE_BYTES_PER_S for why not 1:1).
+    return (
+        has_previous,
+        rederive,
+        hydration * _FIRST_PAINT_SCAN_BYTES_PER_S // _HYDRATION_DECODE_BYTES_PER_S,
+    )
 
 
 def _sweep_missing(config_dir: str | Path) -> None:
@@ -2188,6 +2419,21 @@ class _Row:
     #: notice (an anchor is what makes it renderable at all), or a
     #: ``session_incident``, which the renderer paints at ``level: "error"``.
     terminal: bool = False
+    #: Desktop condensed projection record for this row (``None`` for unpaintable
+    #: / bookkeeping rows). Built from the already-parsed JSON entry in ``_classify``.
+    condense_record: CondenseRecord | None = None
+    #: Tool call ids declared on an assistant row (preserves ``argsByCall`` across
+    #: collapsed segment spans and pinned tool rows).
+    declared_call_ids: tuple[str, ...] = ()
+    #: Non-empty ``tool_op(args)`` values keyed by ``tool_call_id`` on an assistant row.
+    declared_call_ops: dict[str, str] | None = None
+    #: Sanitized ``arguments["i"]`` intent strings keyed by ``tool_call_id`` on an assistant row.
+    declared_call_intents: dict[str, str] | None = None
+    #: Tail-fact discriminator for cold-open pointer tracking:
+    #: ``"frontend_checkpoint" | "spend" | "selected_model" | "shrink" | None``.
+    tail_fact_kind: str | None = None
+    #: True iff this message row carries a parseable ``usage`` payload.
+    has_valid_usage: bool = False
 
 
 def _head_id(head: bytes) -> str:
@@ -2226,7 +2472,10 @@ def _skip_eligible(head: bytes) -> bool:
         return b'"role":"tool"' in head and b'"kind":"custom"' not in head
     if b'"type":"custom"' in head:
         return (
-            _ATTENTION_STARTED.encode() not in head and _COMPLETION_ATTENTION.encode() not in head
+            _ATTENTION_STARTED.encode() not in head
+            and _COMPLETION_ATTENTION.encode() not in head
+            and b'"supplement_v1"' not in head
+            and b'"tool_call_diff_binding_v1"' not in head
         )
     return b'"type":"compaction"' in head or b'"type":"prune"' in head
 
@@ -2401,6 +2650,13 @@ def _row_is_invisible(entry: dict[str, Any]) -> bool:
     )
 
 
+_DROPPED_TOOL_CALL_ID_RE = re.compile(rb'(?<!\\)"tool_call_id"\s*:\s*"([^"\\]+)"')
+_DROPPED_TOOL_NAME_RE = re.compile(rb'(?<!\\)"tool_name"\s*:\s*"([^"\\]+)"')
+_DROPPED_INLINE_DATA_RE = re.compile(rb'(?<!\\)"data"\s*:\s*"[^"]')
+_DROPPED_ATTACHMENT_RE = re.compile(rb'(?<!\\)"attachment"\s*:\s*"[^"]')
+_DROPPED_SCAN_OVERLAP = 256
+
+
 def _carries_send_marker(pieces: list[bytes]) -> bool:
     """Whether a line's bytes, already in hand, say this is a ``send`` result.
 
@@ -2411,9 +2667,118 @@ def _carries_send_marker(pieces: list[bytes]) -> bool:
     return any(_SEND_MARKER in piece for piece in pieces)
 
 
+def _scan_dropped_tool_bytes(
+    buf: bytes,
+    *,
+    tool_call_id: str,
+    tool_name: str,
+    has_inline_media: bool,
+) -> tuple[str, str, bool]:
+    """Extract ``(tool_call_id, tool_name, has_inline_media)`` from streamed dropped tool bytes.
+
+    Runs only on >2 MiB tool rows whose body is dropped so the condensed
+    projection preserves ``first_id`` (``tool:<call_id>``), ``tool_name``, and
+    the legacy inline-base64 pin without holding the multi-megabyte line in RAM.
+    """
+    for m in _DROPPED_TOOL_CALL_ID_RE.finditer(buf):
+        tool_call_id = m.group(1).decode("utf-8", errors="replace")
+    for m in _DROPPED_TOOL_NAME_RE.finditer(buf):
+        tool_name = m.group(1).decode("utf-8", errors="replace")
+    if not has_inline_media:
+        for m in _DROPPED_INLINE_DATA_RE.finditer(buf):
+            ctx = buf[max(0, m.start() - 256) : min(len(buf), m.end() + 256)]
+            if b'"type":"document"' not in ctx and not _DROPPED_ATTACHMENT_RE.search(ctx):
+                has_inline_media = True
+                break
+    return tool_call_id, tool_name, has_inline_media
+
+
 def is_tool_head(head: bytes) -> bool:
     """Whether a row's HEAD (the bytes before its body) declares a tool result."""
     return b'"role":"tool"' in head
+
+
+_FRONTEND_CHECKPOINT_TYPE = "frontend_state_checkpoint_v1"
+_SESSION_SPEND_TYPE = "session_spend.v1"
+_SELECTED_MODEL_TYPE = "selected_model"
+_MAX_TRACKED_SELECTION_RANGES = 32
+
+
+def _tail_fact_kind_from_head(head: bytes) -> str | None:
+    """Tail-fact discriminator from raw line head bytes when a large row's body was dropped."""
+    if b'"type":"compaction"' in head or b'"type":"prune"' in head:
+        return "shrink"
+    if b'"type":"custom"' in head:
+        if b'"frontend_state_checkpoint_v1"' in head:
+            return "frontend_checkpoint"
+        if b'"session_spend.v1"' in head:
+            return "spend"
+        if b'"selected_model"' in head:
+            return "selected_model"
+    return None
+
+
+def _tail_fact_kind_from_entry(entry: dict[str, Any]) -> tuple[str | None, bool]:
+    """Return ``(tail_fact_kind, has_valid_usage)`` for a parsed journal entry."""
+    etype = entry.get("type")
+    payload = entry.get("payload")
+    payload_map = payload if isinstance(payload, dict) else {}
+    provider = payload_map.get("provider_payload")
+    provider_map = provider if isinstance(provider, dict) else {}
+
+    # Shrink check matches `transcript.read_cold_tail` and `usages_since_newest_shrink`
+    if (
+        etype in ("compaction", "prune")
+        or provider_map.get("__shrunk")
+        or (etype == "message" and provider_map.get("pruned"))
+    ):
+        return "shrink", False
+
+    if etype == "custom":
+        ctype = payload_map.get("custom_type")
+        if ctype == _FRONTEND_CHECKPOINT_TYPE:
+            return "frontend_checkpoint", False
+        if ctype == _SESSION_SPEND_TYPE:
+            return "spend", False
+        if ctype == _SELECTED_MODEL_TYPE:
+            return "selected_model", False
+        return None, False
+
+    if etype == "message":
+        raw_usage = payload_map.get("usage")
+        if isinstance(raw_usage, dict):
+            from local_operator.session.usage_seed import parse_usage
+
+            return None, parse_usage(raw_usage) is not None
+    return None, False
+
+
+def _declared_calls_from_payload(
+    payload: dict[str, Any],
+) -> tuple[tuple[str, ...], dict[str, str] | None, dict[str, str] | None]:
+    """Extract declared ``tool_calls`` ids, non-empty ``tool_op`` values, and intents."""
+    raw_calls = payload.get("tool_calls")
+    if not isinstance(raw_calls, list) or not raw_calls:
+        return (), None, None
+    ids: list[str] = []
+    ops: dict[str, str] = {}
+    intents: dict[str, str] = {}
+    for call in raw_calls:
+        if not isinstance(call, dict):
+            continue
+        cid = call.get("id")
+        if not isinstance(cid, str) or not cid:
+            continue
+        ids.append(cid)
+        args = call.get("arguments")
+        if isinstance(args, dict):
+            op = tool_op(args)
+            if op:
+                ops[cid] = op
+            intent = sanitize_intent(args.get(INTENT_FIELD))
+            if intent:
+                intents[cid] = intent
+    return tuple(ids), (ops or None), (intents or None)
 
 
 def _classify(
@@ -2423,6 +2788,8 @@ def _classify(
     head: bytes,
     line: bytes | None,
     dropped_tool_name: str = "",
+    dropped_tool_call_id: str = "",
+    dropped_has_inline_media: bool = False,
 ) -> _Row:
     """One complete line -> a :class:`_Row` (dropped bodies classify from head)."""
     id_ = _head_id(head)
@@ -2433,10 +2800,34 @@ def _classify(
         # on the wire (the marker a transcript pins) while ``other`` is where the
         # rows no client ever sees land — and the run partition must treat the
         # two differently.
+        tf_kind = _tail_fact_kind_from_head(head)
+        cond_rec: CondenseRecord | None = None
         if is_tool_head(head):
             kind = "tool"
+            tcid = dropped_tool_call_id or id_
+            rec_id = f"tool:{tcid}" if dropped_tool_call_id else id_
+            cond_rec = CondenseRecord(
+                kind="tool",
+                id=rec_id,
+                entry_id=id_,
+                seq=ordinal,
+                ts=float(round(ts * 1000.0)),
+                tool_name=dropped_tool_name,
+                tool_call_id=tcid,
+                body_dropped=True,
+                is_image_gen=is_image_gen_tool(dropped_tool_name),
+                has_inline_media=dropped_has_inline_media,
+            )
         elif b'"type":"compaction"' in head:
             kind = "compaction"
+            cond_rec = CondenseRecord(
+                kind="compaction",
+                id=id_,
+                entry_id=id_,
+                seq=ordinal,
+                ts=float(round(ts * 1000.0)),
+                text="Context compacted",
+            )
         else:
             kind = "other"
         return _Row(
@@ -2456,6 +2847,8 @@ def _classify(
                 "source_class": "opaque",
                 "flags": ["opaque_causal" if kind == "tool" else "global_unknown"],
             },
+            condense_record=cond_rec,
+            tail_fact_kind=tf_kind,
         )
     fact = source_projection_fact(None, ordinal)
 
@@ -2474,6 +2867,7 @@ def _classify(
             ordinal=ordinal, offset=line_start, end=line_end, id=id_, ts=ts, kind="other"
         )
     fact = source_projection_fact(entry, ordinal)
+    tf_kind, valid_usage = _tail_fact_kind_from_entry(entry)
     id_ = entry.get("id") if isinstance(entry.get("id"), str) else id_
     if _row_is_invisible(entry):
         # F5: A ROW THE CLIENT NEVER RECEIVES IS NOT WORK. The page is filtered
@@ -2490,6 +2884,8 @@ def _classify(
             id=id_,
             ts=ts,
             kind="other",
+            tail_fact_kind=tf_kind,
+            has_valid_usage=valid_usage,
         )
     if not id_:
         id_ = str(entry.get("id", ""))
@@ -2498,6 +2894,7 @@ def _classify(
             ts = float(entry.get("ts", 0.0))
         except (TypeError, ValueError):
             ts = 0.0
+    cond_rec = durable_record_from_entry(entry, seq=ordinal)
     etype = entry.get("type")
     if etype == "compaction":
         # Classified before the payload branches: a compaction is a transcript
@@ -2510,6 +2907,9 @@ def _classify(
             id=id_,
             ts=ts,
             kind="compaction",
+            condense_record=cond_rec,
+            tail_fact_kind=tf_kind,
+            has_valid_usage=valid_usage,
         )
     payload = entry.get("payload")
     if not isinstance(payload, dict):
@@ -2530,6 +2930,9 @@ def _classify(
                 # second terminal-marker arm (``boundaryKindOf``'s ``custom``
                 # case). Every other custom is an info-level statement.
                 terminal=inject_type == _SESSION_INCIDENT,
+                condense_record=cond_rec,
+                tail_fact_kind=tf_kind,
+                has_valid_usage=valid_usage,
             )
         role = payload.get("role")
         if role == "user" or role == "assistant":
@@ -2544,7 +2947,13 @@ def _classify(
                     id=id_,
                     ts=ts,
                     kind="other",
+                    condense_record=cond_rec,
+                    tail_fact_kind=tf_kind,
+                    has_valid_usage=valid_usage,
                 )
+            declared_ids, declared_ops, declared_intents = (
+                _declared_calls_from_payload(payload) if role == "assistant" else ((), None, None)
+            )
             return make_row(
                 ordinal=ordinal,
                 offset=line_start,
@@ -2553,6 +2962,12 @@ def _classify(
                 ts=ts,
                 kind=str(role),
                 text=text,
+                condense_record=cond_rec,
+                declared_call_ids=declared_ids,
+                declared_call_ops=declared_ops,
+                declared_call_intents=declared_intents,
+                tail_fact_kind=tf_kind,
+                has_valid_usage=valid_usage,
             )
         if role == "tool":
             return make_row(
@@ -2567,9 +2982,20 @@ def _classify(
                 tool_call_id=str(payload.get("tool_call_id") or ""),
                 tool_name=str(payload.get("tool_name") or ""),
                 **_tool_fault_fields(payload),
+                condense_record=cond_rec,
+                tail_fact_kind=tf_kind,
+                has_valid_usage=valid_usage,
             )
         return make_row(
-            ordinal=ordinal, offset=line_start, end=line_end, id=id_, ts=ts, kind="other"
+            ordinal=ordinal,
+            offset=line_start,
+            end=line_end,
+            id=id_,
+            ts=ts,
+            kind="other",
+            condense_record=cond_rec,
+            tail_fact_kind=tf_kind,
+            has_valid_usage=valid_usage,
         )
     if etype == "custom":
         custom_type = payload.get("custom_type")
@@ -2586,6 +3012,9 @@ def _classify(
                 ts=ts,
                 kind="start",
                 token=token,
+                condense_record=cond_rec,
+                tail_fact_kind=tf_kind,
+                has_valid_usage=valid_usage,
             )
         if custom_type == _COMPLETION_ATTENTION:
             details = payload.get("details")
@@ -2619,8 +3048,21 @@ def _classify(
                 marker_kind=marker_kind,
                 eligible=eligible,
                 terminal=anchored and marker_kind in _TERMINAL_MARKER_KINDS,
+                condense_record=cond_rec,
+                tail_fact_kind=tf_kind,
+                has_valid_usage=valid_usage,
             )
-    return make_row(ordinal=ordinal, offset=line_start, end=line_end, id=id_, ts=ts, kind="other")
+    return make_row(
+        ordinal=ordinal,
+        offset=line_start,
+        end=line_end,
+        id=id_,
+        ts=ts,
+        kind="other",
+        condense_record=cond_rec,
+        tail_fact_kind=tf_kind,
+        has_valid_usage=valid_usage,
+    )
 
 
 class _RowReader:
@@ -2632,9 +3074,17 @@ class _RowReader:
     :data:`_MAX_KEPT_LINE_BYTES` and only their head is kept.
     """
 
-    def __init__(self, path: Path, start_offset: int, start_ordinal: int) -> None:
+    def __init__(
+        self,
+        path: Path,
+        start_offset: int,
+        start_ordinal: int,
+        *,
+        stop_offset: int | None = None,
+    ) -> None:
         self._path = path
         self._start_offset = start_offset
+        self._stop_offset = stop_offset
         self._next_ordinal = start_ordinal
         #: Complete rows yielded.
         self.rows = 0
@@ -2666,8 +3116,18 @@ class _RowReader:
             # Per-ROW state, reset after each yield below: it has to exist before
             # the first row streams, which is why it is initialised here too.
             send_attr = False
+            dropped_tool_call_id = ""
+            dropped_tool_name = ""
+            dropped_has_inline_media = False
+            dropped_overlap = b""
             while True:
-                chunk = handle.read(_CHUNK_BYTES)
+                if self._stop_offset is not None:
+                    remaining = self._stop_offset - handle.tell()
+                    if remaining <= 0:
+                        break
+                    chunk = handle.read(min(_CHUNK_BYTES, remaining))
+                else:
+                    chunk = handle.read(_CHUNK_BYTES)
                 if not chunk:
                     break
                 self.input_bytes += len(chunk)
@@ -2684,10 +3144,37 @@ class _RowReader:
                                 parts.append(piece)
                                 if line_len > _MAX_KEPT_LINE_BYTES and _skip_eligible(head):
                                     send_attr = send_attr or _carries_send_marker(parts)
+                                    if is_tool_head(head):
+                                        joined = b"".join(parts)
+                                        (
+                                            dropped_tool_call_id,
+                                            dropped_tool_name,
+                                            dropped_has_inline_media,
+                                        ) = _scan_dropped_tool_bytes(
+                                            joined,
+                                            tool_call_id=dropped_tool_call_id,
+                                            tool_name=dropped_tool_name,
+                                            has_inline_media=dropped_has_inline_media,
+                                        )
+                                        dropped_overlap = joined[-_DROPPED_SCAN_OVERLAP:]
                                     dropped = True
                                     parts.clear()
-                            elif _SEND_MARKER in piece:
-                                send_attr = True
+                            else:
+                                if _SEND_MARKER in piece:
+                                    send_attr = True
+                                if is_tool_head(head):
+                                    scan_buf = dropped_overlap + piece
+                                    (
+                                        dropped_tool_call_id,
+                                        dropped_tool_name,
+                                        dropped_has_inline_media,
+                                    ) = _scan_dropped_tool_bytes(
+                                        scan_buf,
+                                        tool_call_id=dropped_tool_call_id,
+                                        tool_name=dropped_tool_name,
+                                        has_inline_media=dropped_has_inline_media,
+                                    )
+                                    dropped_overlap = scan_buf[-_DROPPED_SCAN_OVERLAP:]
                         break
                     piece = chunk[pos:newline]
                     pos = newline + 1
@@ -2699,22 +3186,44 @@ class _RowReader:
                             parts.append(piece)
                             if line_len > _MAX_KEPT_LINE_BYTES and _skip_eligible(head):
                                 send_attr = send_attr or _carries_send_marker(parts)
+                                if is_tool_head(head):
+                                    joined = b"".join(parts)
+                                    (
+                                        dropped_tool_call_id,
+                                        dropped_tool_name,
+                                        dropped_has_inline_media,
+                                    ) = _scan_dropped_tool_bytes(
+                                        joined,
+                                        tool_call_id=dropped_tool_call_id,
+                                        tool_name=dropped_tool_name,
+                                        has_inline_media=dropped_has_inline_media,
+                                    )
+                                    dropped_overlap = joined[-_DROPPED_SCAN_OVERLAP:]
                                 dropped = True
                                 parts.clear()
-                        elif _SEND_MARKER in piece:
-                            send_attr = True
-                    if dropped and is_tool_head(head) and send_attr:
-                        # A DROPPED BODY STILL BELONGS TO A ``send``, and the
-                        # desktop hides the row by its NAME — which rides BEYOND
-                        # the head on a row this large, so it is not in ``head``.
-                        # The stream is already in hand (the reader sees every
-                        # chunk of the line while dropping it), so the marker is
-                        # caught as it goes past rather than by re-reading the
-                        # file. Without it the dropped ``send`` was an action the
-                        # facts counted but the cross-session split did not, and
-                        # the desktop's subtraction left a hidden action in the
-                        # bar (UI review round 2, M2).
-                        tool_name_override = CROSS_SESSION_TOOL_NAME
+                        else:
+                            if _SEND_MARKER in piece:
+                                send_attr = True
+                            if is_tool_head(head):
+                                scan_buf = dropped_overlap + piece
+                                (
+                                    dropped_tool_call_id,
+                                    dropped_tool_name,
+                                    dropped_has_inline_media,
+                                ) = _scan_dropped_tool_bytes(
+                                    scan_buf,
+                                    tool_call_id=dropped_tool_call_id,
+                                    tool_name=dropped_tool_name,
+                                    has_inline_media=dropped_has_inline_media,
+                                )
+                                dropped_overlap = scan_buf[-_DROPPED_SCAN_OVERLAP:]
+                    if dropped and is_tool_head(head):
+                        # Preserve the real tool_name (with ``send_attr`` fallback for
+                        # UI review round 2, M2) plus ``tool_call_id`` and inline
+                        # base64 pin (R1-8).
+                        tool_name_override = dropped_tool_name or (
+                            CROSS_SESSION_TOOL_NAME if send_attr else ""
+                        )
                     else:
                         tool_name_override = ""
                     row = _classify(
@@ -2724,6 +3233,8 @@ class _RowReader:
                         head,
                         None if dropped else b"".join(parts),
                         dropped_tool_name=tool_name_override,
+                        dropped_tool_call_id=dropped_tool_call_id if dropped else "",
+                        dropped_has_inline_media=dropped_has_inline_media if dropped else False,
                     )
                     self.rows += 1
                     self._next_ordinal += 1
@@ -2749,6 +3260,10 @@ class _RowReader:
                     head = b""
                     dropped = False
                     send_attr = False
+                    dropped_tool_call_id = ""
+                    dropped_tool_name = ""
+                    dropped_has_inline_media = False
+                    dropped_overlap = b""
             if line_len > 0:
                 self.torn = True
             self.st = os.fstat(handle.fileno())
@@ -2823,10 +3338,43 @@ class _RunBuilder:
         self.last_id = row.id
 
 
+def _clip_tail_facts(previous: dict[str, Any] | None, window_offset: int) -> dict[str, Any]:
+    """Keep only tail-fact pointers strictly before ``window_offset`` for incremental scans."""
+    if not isinstance(previous, dict) or window_offset <= 0:
+        return default_tail_facts()
+    out = default_tail_facts()
+    for key in ("frontend_checkpoint", "spend", "usage"):
+        val = previous.get(key)
+        if isinstance(val, (list, tuple)) and len(val) == 2 and val[1] <= window_offset:
+            out[key] = [int(val[0]), int(val[1])]
+            if key in ("frontend_checkpoint", "spend"):
+                sval = previous.get(f"{key}_seq")
+                if type(sval) is int and sval >= 0:
+                    out[f"{key}_seq"] = sval
+    raw_sel = previous.get("selection_ranges")
+    if isinstance(raw_sel, list):
+        out["selection_ranges"] = [
+            [int(item[0]), int(item[1])]
+            for item in raw_sel
+            if isinstance(item, (list, tuple)) and len(item) == 2 and item[1] <= window_offset
+        ]
+    out["selection_complete"] = bool(previous.get("selection_complete", True))
+    shrink_off = previous.get("last_shrink_offset")
+    if isinstance(shrink_off, int) and shrink_off < window_offset:
+        out["last_shrink_offset"] = shrink_off
+    return out
+
+
 class _Derivation:
     """Accumulates the scan's raw facts and derives checkpoints and docs."""
 
-    def __init__(self, carry: RunRecord | None = None) -> None:
+    def __init__(
+        self,
+        carry: RunRecord | None = None,
+        *,
+        prior_tail_facts: dict[str, Any] | None = None,
+        has_prior_condensed_runs: bool = False,
+    ) -> None:
         # THE CARRIED RUN (see ``_scan_incremental``): an incremental scan
         # re-derives from a resume window, and a steered run can straddle that
         # window — its opening user row lies above it while the window sits on
@@ -2859,6 +3407,25 @@ class _Derivation:
             self._open_run.last_seq = carry.last_seq
             self._open_run.end_ts = carry.end_ts
             self._open_run.last_id = carry.last_id
+        # Tail-fact byte-range pointers maintained incrementally for cold-open proofs
+        self.tail_facts: dict[str, Any] = (
+            dict(prior_tail_facts) if prior_tail_facts is not None else default_tail_facts()
+        )
+        if "selection_ranges" in self.tail_facts:
+            self.tail_facts["selection_ranges"] = list(self.tail_facts["selection_ranges"])
+        # Condensed run projection accumulator (mirrors desktop `walkTurns` closure rules)
+        self._condensed_runs: list[CondensedRunSummary] = []
+        self._has_prior_condensed_runs = has_prior_condensed_runs
+        self._cond_rows: list[RawRunRow] = []
+        self._cond_call_ops: dict[str, str] = {}
+        self._cond_call_intents: dict[str, str] = {}
+        self._cond_opens_with_user = False
+        self._cond_last_painter: CondenseRecord | None = None
+        self._cond_saw_terminal = False
+        self._cond_saw_quiet_close = False
+        self._cond_saw_work = False
+        self._cond_last_work_seq = -1
+        self._cond_complete = True
         self.users: list[_Row] = []
         self.user_ords: list[int] = []
         self.messages: list[MessageDoc] = []
@@ -2875,6 +3442,153 @@ class _Derivation:
         self._last_start_le_user: tuple[int, int] | None = None
         self._last_user: tuple[int, int] | None = None
         self._last_marker: tuple[int, int] | None = None
+
+    def _cond_closed(self) -> bool:
+        """Exact desktop ``walkTurns`` closure predicate for condensed run boundaries."""
+        if not self._cond_rows:
+            return True
+        settled_tail = (
+            self._cond_last_painter is not None
+            and self._cond_last_painter.kind == "assistant"
+            and not self._cond_last_painter.streaming
+            and not self._cond_last_painter.calls_tools
+        )
+        nothing_has_run_yet = (not self._cond_opens_with_user) and (not self._cond_saw_work)
+        return (
+            self._cond_saw_terminal
+            or self._cond_saw_quiet_close
+            or settled_tail
+            or nothing_has_run_yet
+        )
+
+    def _flush_condensed_run(self, *, is_tail_run: bool, settled: bool) -> None:
+        if not self._cond_rows:
+            return
+        older = self._has_prior_condensed_runs or bool(self._condensed_runs)
+        summary = project_run(
+            self._cond_rows,
+            settled=settled,
+            is_tail_run=is_tail_run,
+            older_rows_exist=older,
+            complete=self._cond_complete,
+        )
+        if summary is not None:
+            self._condensed_runs.append(summary)
+        self._cond_rows = []
+        self._cond_call_ops.clear()
+        self._cond_call_intents.clear()
+        self._cond_opens_with_user = False
+        self._cond_last_painter = None
+        self._cond_saw_terminal = False
+        self._cond_saw_quiet_close = False
+        self._cond_saw_work = False
+        self._cond_last_work_seq = -1
+        self._cond_complete = True
+
+    def seed_condensed_row(self, row: _Row) -> None:
+        """Feed one pre-window row from a straddling run into the condensed accumulator."""
+        self._track_condensed_run(row)
+
+    def _track_condensed_run(self, row: _Row) -> None:
+        rec = row.condense_record
+        if rec is None:
+            return
+        if row.declared_call_ops:
+            self._cond_call_ops.update(row.declared_call_ops)
+        if row.declared_call_intents:
+            self._cond_call_intents.update(row.declared_call_intents)
+        if rec.kind == "tool":
+            patched_op = (
+                self._cond_call_ops[rec.tool_call_id]
+                if (not rec.tool_op and rec.tool_call_id in self._cond_call_ops)
+                else rec.tool_op
+            )
+            # Match durable_record_from_entry precedence: assistant tool_calls["i"]
+            # overrides any fallback intent carried on the tool row itself.
+            patched_intent = (
+                self._cond_call_intents[rec.tool_call_id]
+                if rec.tool_call_id in self._cond_call_intents
+                else rec.intent
+            )
+            if patched_op != rec.tool_op or patched_intent != rec.intent:
+                rec = replace(rec, tool_op=patched_op, intent=patched_intent)
+
+        raw_item = RawRunRow(
+            seq=row.ordinal,
+            entry_id=row.id,
+            ts_s=row.ts,
+            record=rec,
+            declared_call_ids=row.declared_call_ids,
+        )
+
+        if rec.kind == "user":
+            if not self._cond_rows or self._cond_closed():
+                self._flush_condensed_run(is_tail_run=False, settled=True)
+                self._cond_opens_with_user = True
+            self._cond_rows.append(raw_item)
+            return
+
+        if not self._cond_rows:
+            self._cond_opens_with_user = False
+        self._cond_rows.append(raw_item)
+        if row.body_dropped:
+            self._cond_complete = False
+        if paints_something(rec) and not is_statement_row(rec):
+            self._cond_last_painter = rec
+        if is_terminal_marker(rec):
+            self._cond_saw_terminal = True
+        if is_quiet_turn_close(rec):
+            self._cond_saw_quiet_close = True
+        if rec.kind in ("tool", "assistant"):
+            self._cond_saw_work = True
+            self._cond_last_work_seq = row.ordinal
+
+    def _track_tail_facts(self, row: _Row) -> None:
+        tf = row.tail_fact_kind
+        if tf == "frontend_checkpoint":
+            self.tail_facts["frontend_checkpoint"] = [row.offset, row.end]
+            self.tail_facts["frontend_checkpoint_seq"] = row.ordinal
+        elif tf == "spend":
+            self.tail_facts["spend"] = [row.offset, row.end]
+            self.tail_facts["spend_seq"] = row.ordinal
+        elif tf == "selected_model":
+            ranges = self.tail_facts["selection_ranges"]
+            # Maintain a sliding window of the NEWEST ``_MAX_TRACKED_SELECTION_RANGES``
+            # entries (evicting oldest on overflow) and mark ``selection_complete=False``
+            # so cold-tail readers never resolve stale switches from truncated history.
+            if len(ranges) >= _MAX_TRACKED_SELECTION_RANGES:
+                del ranges[: len(ranges) - _MAX_TRACKED_SELECTION_RANGES + 1]
+                self.tail_facts["selection_complete"] = False
+            ranges.append([row.offset, row.end])
+        elif tf == "shrink":
+            self.tail_facts["usage"] = None
+            self.tail_facts["last_shrink_offset"] = row.offset
+        if row.has_valid_usage and tf != "shrink":
+            self.tail_facts["usage"] = [row.offset, row.end]
+
+    def emit_condensed_runs(
+        self,
+        *,
+        prior_condensed_runs: list[CondensedRunSummary] | None = None,
+    ) -> list[CondensedRunSummary]:
+        """Finalize the tail condensed run and return all condensed runs in order."""
+        if self._cond_rows:
+            resolvable = [ordinal for ordinal, token, _, _ in self.markers if token in self.starts]
+            last_marker_ordinal = resolvable[-1] if resolvable else -1
+            last_start_ordinal = max(self.starts.values(), default=-1)
+            first_seq = self._cond_rows[0].seq
+            if last_start_ordinal >= 0 or last_marker_ordinal >= 0:
+                tail_settled = (
+                    last_marker_ordinal > last_start_ordinal
+                    and last_marker_ordinal >= self._cond_last_work_seq
+                    and last_marker_ordinal >= first_seq
+                )
+            else:
+                # Legacy / markerless journal: settled iff the tail run closed cleanly
+                # (settled non-tool-calling assistant, quiet close, or terminal marker).
+                tail_settled = self._cond_closed() and self._cond_saw_work
+            self._flush_condensed_run(is_tail_run=True, settled=tail_settled)
+        return list(prior_condensed_runs or []) + self._condensed_runs
 
     def _run_closed(self) -> bool:
         """The client's closure test, evaluated as its own ``walkTurns`` does.
@@ -2911,6 +3625,8 @@ class _Derivation:
 
     def consume(self, row: _Row) -> None:
         kind = row.kind
+        self._track_tail_facts(row)
+        self._track_condensed_run(row)
         self._track_run(row)
         self._prev_row = row
         if kind == "user":
@@ -3462,6 +4178,7 @@ def _scan_full(path: Path, naming_raw: dict[str, Any] | None) -> TranscriptIndex
         state.consume(row)
     _assert_same_file(reader)
     checkpoints, messages, runs = state.emit(prior_checkpoints=[], prior_messages=[], turn_base=0)
+    condensed_runs = state.emit_condensed_runs(prior_condensed_runs=[])
     naming = preserved_naming(naming_raw, {c.id for c in checkpoints if c.kind == KIND_USER})
     window_offset, window_rows = state.window()
     return TranscriptIndex(
@@ -3484,6 +4201,8 @@ def _scan_full(path: Path, naming_raw: dict[str, Any] | None) -> TranscriptIndex
         source_projection_facts=source_facts,
         naming=naming,
         runs=runs,
+        condensed_runs=condensed_runs,
+        tail_facts=state.tail_facts,
         scan=ScanState(
             rows=reader.rows,
             offset=reader.last_end,
@@ -3519,8 +4238,42 @@ def _scan_incremental(
     carry = straddle if straddle is not None and window_rows > straddle.first_seq else None
     cut = carry.first_seq if carry is not None else window_rows
     keep_runs = [r for r in previous.runs if r.last_seq < cut]
+    # Condensed runs: keep all prior condensed runs strictly before the re-derived
+    # region EXCEPT the last prior condensed run (which might still be extended by
+    # a wake/peer/steer continuation in `[window_rows..]` or transition from tail
+    # `qg:` key to non-tail `seg:` key when a new user run opens after it).
+    seed_condensed_run: CondensedRunSummary | None = None
+    keep_condensed: list[CondensedRunSummary] = []
+    if previous.condensed_runs:
+        first_affected_idx = len(previous.condensed_runs) - 1
+        for idx, cr in enumerate(previous.condensed_runs):
+            if cr.last_seq >= window_rows:
+                first_affected_idx = idx
+                break
+        keep_condensed = list(previous.condensed_runs[:first_affected_idx])
+        candidate = previous.condensed_runs[first_affected_idx]
+        if candidate.first_seq < window_rows:
+            seed_condensed_run = candidate
     reader = _RowReader(path, window_offset, window_rows)
-    state = _Derivation(carry=carry)
+    state = _Derivation(
+        carry=carry,
+        prior_tail_facts=_clip_tail_facts(previous.tail_facts, window_offset),
+        has_prior_condensed_runs=bool(keep_condensed),
+    )
+    if seed_condensed_run is not None:
+        seed_span = previous.journal_ranges.get(seed_condensed_run.first_id)
+        if seed_span is not None and seed_span[0] < window_offset:
+            seed_reader = _RowReader(
+                path,
+                seed_span[0],
+                seed_condensed_run.first_seq,
+                stop_offset=window_offset,
+            )
+            for srow in seed_reader:
+                if yield_to is not None:
+                    yield_to()
+                state.seed_condensed_row(srow)
+            _assert_same_file(seed_reader)
     # This is a suffix RE-READ, not merely an append. Retain only the prefix
     # before the reader's ordinal resume point; derive suffix ids in this same
     # verified view so stale suffix mappings cannot survive a re-derivation.
@@ -3544,6 +4297,7 @@ def _scan_incremental(
         turn_base=turn_base,
         prior_runs=keep_runs,
     )
+    condensed_runs = state.emit_condensed_runs(prior_condensed_runs=keep_condensed)
     naming = preserved_naming(naming_raw, {c.id for c in checkpoints if c.kind == KIND_USER})
     new_window_offset, new_window_rows = state.window()
     return TranscriptIndex(
@@ -3566,6 +4320,8 @@ def _scan_incremental(
         source_projection_facts=source_facts,
         naming=naming,
         runs=runs,
+        condensed_runs=condensed_runs,
+        tail_facts=state.tail_facts,
         scan=ScanState(
             # THE JOURNAL'S TOTAL, NOT THIS READ'S: the reader re-read only the
             # suffix starting at ordinal ``window_rows``, so the rows before it
@@ -3930,8 +4686,9 @@ def scan_payable_in_budget(
     resume head) or chose not to (the manifest wager -- see the note at its call
     in :func:`checkpoints_view`), preserving the old unknown-rederivation
     allowance. Callers that have proven a complete request projection can use
-    ``hydration_bytes`` to account its avoided disk work. Generic shared-flight
-    predicates deliberately retain original admission (see _defer_for_paint).
+    ``hydration_bytes`` to account its avoided disk work. The paint-hold
+    predicates pass it only for a parse-memo miss (see :func:`_paint_refresh_cost`
+    and the note in :func:`_defer_for_paint`).
     """
     # Hydration and rederivation spend ONE budget, not two independent wagers.
     # Use the existing planning rate for both; this is a scheduling estimate,
@@ -4161,13 +4918,17 @@ def _yield_to_other_opens(
             if journal is None:
                 unpayable = False
             else:
-                has_previous, rederive, _hydration = _cached_refresh_cost(
+                # Hydration counts here too (memo miss only), so this pause and
+                # ``refresh_paused_for_paint`` -- which mirrors it -- keep
+                # agreeing with ``_defer_for_paint`` about what is unpayable.
+                has_previous, rederive, hydration = _paint_refresh_cost(
                     config_dir, session_id, journal
                 )
                 unpayable = not scan_payable_in_budget(
                     journal.st_size,
                     has_previous=has_previous,
                     rederive_bytes=rederive,
+                    hydration_bytes=hydration,
                     wait_s=_FIRST_PAINT_WAIT_S,
                 )
         return unpayable
@@ -4267,11 +5028,12 @@ def refresh_paused_for_paint(config_dir: str | Path, session_id: str) -> bool:
     journal = _stat_or_none(_journal_path(config_dir, session_id))
     if journal is None:
         return False
-    has_previous, rederive, _hydration = _cached_refresh_cost(config_dir, session_id, journal)
+    has_previous, rederive, hydration = _paint_refresh_cost(config_dir, session_id, journal)
     return not scan_payable_in_budget(
         journal.st_size,
         has_previous=has_previous,
         rederive_bytes=rederive,
+        hydration_bytes=hydration,
         wait_s=_FIRST_PAINT_WAIT_S,
     )
 
@@ -4293,17 +5055,34 @@ def _defer_for_paint(config_dir: str | Path, session_id: str) -> asyncio.Event |
     journal = _stat_or_none(_journal_path(config_dir, session_id))
     if journal is None:
         return None
-    # Keep ORIGINAL fallback admission here. Hydration is real work (reported
-    # separately by the cost helper), but this shared flight does not know which
-    # complete facts its callers acquired. A summary/previous successful read is
-    # not enough to strand a later corrupt/stale fallback behind its own hold.
-    # Ready projection consumers return their materialized result WITHOUT
-    # scheduling hydration; only that request has the capability proof.
-    has_previous, rederive, _hydration = _cached_refresh_cost(config_dir, session_id, journal)
+    # HYDRATION COUNTS, BUT ONLY WHEN THIS PROCESS WOULD ACTUALLY DECODE
+    # (first-paint S1, 2026-11-24). #3111 left this admission on rederivation
+    # alone: ready read-model consumers never reach here (they answer WITHOUT
+    # scheduling a refresh), so this flight serves only FALLBACKS -- missing,
+    # stale or corrupt projections -- and #3111's rule was that readiness is
+    # never traded for latency: a fallback must keep the original admission
+    # and wait, never be stranded behind a hold deferred for a request that
+    # failed. That rule still holds here, because the deferral below remains
+    # "unpayable by ``scan_payable_in_budget``", the same predicate the frame's
+    # wait is planned with, with the decode priced at its FASTEST measured rate
+    # (:data:`_HYDRATION_DECODE_BYTES_PER_S`): a refresh it refuses could not
+    # have landed inside the first-paint wait, so that frame was ``building``
+    # either way (#3111's own HIT cells answered ``building`` 6/6 after paying
+    # the wait), while a decode that could land is still admitted and waited
+    # for (``test_disk_fallback_keeps_original_admission_and_derives_all_facts``). What
+    # changes is who pays the decode: the open no longer loses its event loop
+    # to a GIL-holding ``json.loads`` (1.6 s on a 90 MB index); the fallback
+    # serves ``building`` at once and the refresh starts when the snapshot is
+    # written, bounded by :data:`_PAINT_HOLD_CEILING_S` like any deferral.
+    # A memo HIT charges nothing (see :func:`_paint_refresh_cost`), so a
+    # refresh this process can serve from its parse keeps the original
+    # admission exactly.
+    has_previous, rederive, hydration = _paint_refresh_cost(config_dir, session_id, journal)
     if scan_payable_in_budget(
         journal.st_size,
         has_previous=has_previous,
         rederive_bytes=rederive,
+        hydration_bytes=hydration,
         wait_s=_FIRST_PAINT_WAIT_S,
     ):
         return None

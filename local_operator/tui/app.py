@@ -74,6 +74,7 @@ from textual.geometry import Region, Size
 
 # Aliased: `Message` in this module is the harness's conversation message.
 from textual.message import Message as TextualMessage
+from textual.reactive import Reactive
 from textual.screen import Screen
 from textual.timer import Timer
 from textual.widget import Widget
@@ -97,6 +98,7 @@ from local_operator.cross_session import SEND_TOOL_NAME, cross_session_hidden
 # cannot drift on which writes may loosen a live gate (issue #1282). Pure and
 # import-cheap: `harness.approval` pulls in `inspect` and nothing else.
 from local_operator.harness.approval import (
+    AUTO_MODE_EFFECT,
     LOOSENING_KEPT_BY_ASK_NOTICE,
     LOOSENING_REFUSED_NOTICE,
     REARM_KEPT_BY_AUTO_NOTICE,
@@ -148,7 +150,9 @@ from local_operator.harness.wake import WAKE_PROMPT_MESSAGE_TYPE
 from local_operator.i18n.keys import tui_app as _x
 from local_operator.i18n.keys import tui_asks as _ask_keys
 from local_operator.i18n.keys import tui_boot_prompt as _boot_prompt_keys
+from local_operator.i18n.keys import tui_busy_delivery as _busy_keys
 from local_operator.i18n.keys import tui_library
+from local_operator.i18n.keys import tui_model_persistence as _model_persistence_keys
 from local_operator.i18n.keys import tui_notification_kinds as _kind_keys
 from local_operator.i18n.keys import tui_projects as _pc
 from local_operator.i18n.keys import tui_projects_edit as _pe
@@ -157,12 +161,13 @@ from local_operator.i18n.keys import tui_setup_cues as _setup_keys
 from local_operator.i18n.keys import tui_small as _small_keys
 from local_operator.i18n.keys import tui_sound as _sound_keys
 from local_operator.i18n.keys import tui_status_command as _sc_keys
+from local_operator.i18n.keys import tui_subagent_composer
 from local_operator.i18n.keys import tui_tags as _tag_keys
 from local_operator.i18n.keys import tui_update as _upd
 from local_operator.i18n.keys import tui_welcome
 from local_operator.i18n.keys import wire_language_receipts as _lang_keys
 from local_operator.i18n.messages import Msg
-from local_operator.i18n.text import register_refresh, tr
+from local_operator.i18n.text import active_locale, register_refresh, tr
 from local_operator.logger import current_log_file
 
 # The `/mcp` verb helpers live with the verbs they serve, so the terminal and
@@ -261,7 +266,8 @@ from local_operator.tui.ask_open_policy import (
     read_queue,
 )
 from local_operator.tui.autocomplete import ArgumentChoice, SlashCommand
-from local_operator.tui.bridge_card_body import card_body_loader
+from local_operator.tui.bridge_card_body import card_body_loader, card_conversation
+from local_operator.tui.busy_delivery import busy_delivery_mode
 from local_operator.tui.command_palette import (
     OperatorCommandPalette,
     OperatorCommandProvider,
@@ -360,6 +366,7 @@ from local_operator.tui.notify import (
     remote_park_banner,
     remote_park_card,
 )
+from local_operator.tui.provider_state import ProviderStateRow, provider_state_label
 from local_operator.tui.quota_notice import await_prewarm, start_prewarm
 from local_operator.tui.session_catalog import CatalogEntry, SidebarSettings
 from local_operator.tui.session_drafts import SessionDraftStore
@@ -391,7 +398,7 @@ from local_operator.tui.session_presentation import (
     tool_result_image_blocks,
 )
 from local_operator.tui.session_workspace import SessionWorkspace
-from local_operator.tui.settings import settings_get
+from local_operator.tui.settings import settings_get, transcript_display_mode
 from local_operator.tui.terminal_modes import (
     InBandResizeReclaimer,
     pixel_mouse_gate_installed,
@@ -420,7 +427,6 @@ from local_operator.tui.widgets.ask_picker import (
     AskPickerScreen,
 )
 from local_operator.tui.widgets.ask_queue import (
-    ASK_TOGGLE_KEY,
     SCOPE_FLEET,
     SCOPE_SESSION,
     STATUS_OPEN,
@@ -439,7 +445,6 @@ from local_operator.tui.widgets.command_picker import (
 from local_operator.tui.widgets.copy_picker import CopyPickerScreen
 from local_operator.tui.widgets.editor import (
     ASIDE_PLACEHOLDER,
-    READ_ONLY_PLACEHOLDER,
     SHELL_PLACEHOLDER,
     ArgumentHighlightChanged,
     ArgumentQueryOpened,
@@ -449,6 +454,7 @@ from local_operator.tui.widgets.editor import (
     EditorCopied,
     EditorCopyStale,
     EditorDraftStarted,
+    EditorPageRequested,
     EditorPasteAttached,
     EditorPasteEmpty,
     EditorQuit,
@@ -466,6 +472,7 @@ from local_operator.tui.widgets.editor import (
     StopRequested,
     credential_payloads,
     expand_pastes,
+    read_only_placeholder,
     resolve_markers,
     substitute_credentials,
 )
@@ -490,7 +497,7 @@ from local_operator.tui.widgets.library_view import (
     LibraryViewLibrarianRequested,
 )
 from local_operator.tui.widgets.link_picker import LinkPickerScreen
-from local_operator.tui.widgets.model_picker import ModelRow
+from local_operator.tui.widgets.model_picker import PERSIST_CLAUSE_MARKER, ModelRow
 from local_operator.tui.widgets.move_picker import MovePickerScreen
 from local_operator.tui.widgets.move_workset_confirm import MoveWorkingSetConfirmScreen
 from local_operator.tui.widgets.network_panel import NetworkCommandRequested
@@ -662,6 +669,10 @@ _t_sound = tr("tui.sound")
 #: The queued-ask surfaces' own namespace (R5). Read through the binding at every
 #: use site, never copied: a language move re-materialises the catalogue.
 _t_asks = tr("tui.asks")
+#: Busy-send delivery notices (steer/queue/both). Its own namespace so a
+#: translation of one mode cannot stale the others' passed rows; read through
+#: the binding at every use so a language move re-materialises it.
+_t_busy = tr("tui.busy_delivery")
 #: First-run setup cues (the composer placeholder and the no-provider cue). Read
 #: through the binding at every use, never copied: ``_reload_setup_cues`` re-points
 #: the two module constants below on a live language move.
@@ -724,6 +735,7 @@ _te_projects = tr("tui.projects")
 if TYPE_CHECKING:  # keeps the provider graph off the TUI's runtime import path
     from pathlib import Path
 
+    from local_operator.agent_profiles import AgentFacts
     from local_operator.herdr import HerdrReporter
     from local_operator.info.collect import LiveState
     from local_operator.multiplexer import SessionBroadcast
@@ -802,8 +814,52 @@ RESTORED_COST_PREFIX = LOWER_BOUND_MARK
 #: things internally — a turn contains several steps, which is exactly why the
 #: deferred case exists — and the UI teaches neither, so a pair that used both
 #: made the reader translate. All four now describe what the user observes.
-QUEUED_STEER_NOTICE = "queued — sends when this step finishes"
+#:
+#: The waiting text names its MODE, because one line for every mode was false
+#: for two of the three: a steer does not wait for the step to finish (it
+#: interrupts the turn at its next boundary), and a `both` send may steer
+#: instead of waiting. Each mode's row says what that message will actually do.
+#:
+#: "may stop a running tool" rather than "stops" for the steer: a streaming
+#: model or a tool the runtime cannot interrupt is not actually stopped, and the
+#: row must not promise more than the interrupt does.
+STEER_NOTICE = _t_busy(_busy_keys.steer_notice())
+#: Not a mode: what a QUEUE or BOTH row becomes once a steer waits BESIDE it.
+#: Any waiting steer makes every waiting queue/both message urgent — the drain
+#: takes the whole queue together at the next boundary (`_has_urgent_steering`
+#: tests the whole queue, not the newest entry) — so those rows stop promising
+#: a wait this turn will not see out and say where the message is going
+#: instead. Derived from the queue on every append and recall
+#: (`_refresh_busy_receipts`) rather than stored event by event, so recalling
+#: the steer reverts the rows it had joined.
+STEER_JOINED_NOTICE = _t_busy(_busy_keys.steer_joined_notice())
 SENT_STEER_NOTICE = "sent — the agent has it now"
+#: The post-send receipts for the two non-urgent delivery modes (``queue``
+#: and ``both``). One string per mode, both in the same family: from the
+#: reader's side both are one fact while the message waits — the tools are
+#: NOT interrupted. What differs is what the wait promises: ``queue``
+#: promises it forever, ``both`` promises it may steer if the wait runs
+#: long, and each notice says which.
+#:
+#: HEIGHT baseline: the string these replace, ``queued — sends when this step
+#: finishes`` (38 cells of body), is the shipped height every waiting receipt
+#: is still measured against. None of the four waiting states may render
+#: TALLER than it at a supported width (40 up), which is the direction that
+#: pushes the transcript below down; the deferred row is pinned separately (one
+#: row taller at 48-52 columns), since this change does not touch its copy.
+#: Some render a row shorter, which is harmless because
+#: the transcript spaces blocks by a gap rather than pinning rows. The submit
+#: swap and the in-place restate both happen under the user's eyes, so the
+#: changed row must not grow. Below 40 columns nothing is pinned: the app
+#: supports widths from 40 up. `tests/unit/tui/test_busy_delivery.py` measures
+#: each string against that baseline per width. "queued" leads because the
+#: row's job is to say the message is waiting, so it must read as the same
+#: family as the row it replaces rather than a different kind of row.
+QUEUED_WAIT_NOTICE = _t_busy(_busy_keys.queue_notice())
+#: Its own family member for the same reason: a `both` send that steers
+#: settles through the same `SENT_STEER_NOTICE` on delivery, and while it
+#: waits it says it waits first.
+BOTH_WAIT_NOTICE = _t_busy(_busy_keys.both_notice())
 #: Printed under a ``/model`` switch made WHILE a turn is running, and only
 #: then. The request already streaming cannot be re-targeted, so for a few
 #: seconds the band names the new model while the old one is visibly still
@@ -1752,6 +1808,11 @@ TEMPORARY_BAND_TICK_S = 30.0
 #: that a sign-in completed in another window withdraws the card while the user
 #: is still looking at the app.
 TUNNEL_PARK_POLL_S = 5.0
+#: How often the band re-reads Radient Guard's local state. The prompt queue only
+#: changes at an admission point (sign-in, daemon start, the 6 h tick) or on an
+#: answer, so this bounds how late the badge appears, nothing else; it is a UX
+#: cadence, not a correctness bound.
+GUARD_POLL_S = 30.0
 
 #: How often the park watch looks while the SIDEBAR IS CLOSED (see
 #: `_watch_remote_parks`). Five seconds is the tunnel park's own cadence: the
@@ -4375,6 +4436,15 @@ class Band(Chrome):
     other's reasons.
     """
 
+    #: NO AUTO LINK STYLING (PR #4558 design D1). The band's `!` carries an
+    #: ``@click`` meta (the one-click way back to ``ask``), and Textual's
+    #: ``auto_links`` repaints any ``@click`` segment in ``$link-color`` —
+    #: measured turning the alarm's danger red (225,121,113) into link grey
+    #: (212,212,210), i.e. the one alarm in the band lost its ink the moment it
+    #: became actionable. The click itself rides the segment meta and is
+    #: unaffected; only the style override is switched off.
+    auto_links: Reactive[bool] = Reactive(False)
+
     class BoxChanged(TextualMessage):
         """The band's content box is a different size than it was."""
 
@@ -4491,6 +4561,13 @@ class TranscriptScreen(Screen[None]):
 
     def action_copy_text(self) -> None:
         raise SkipAction()
+
+    def on_screen_resume(self) -> None:
+        # Flush any splash info updates that were deferred while a modal covered
+        # this screen so the splash catches up immediately on modal dismiss
+        # without having triggered background repaints through the modal.
+        for welcome in self.query(WelcomeView):
+            welcome.flush_deferred_info()
 
     #: How many cells LEFT of the 1-cell scrollbar still count as "grabbing the
     #: bar". The bar is deliberately 1 cell (D4/D21/D27) so it never reads as a
@@ -4737,9 +4814,14 @@ def _reload_setup_cues() -> None:
     a language change has to re-materialise them; every use site reads the module
     global at call time and therefore sees the moved text.
     """
-    global SETUP_PLACEHOLDER, AIDA_NO_PROVIDER_CUE
+    global SETUP_PLACEHOLDER, AIDA_NO_PROVIDER_CUE, QUEUED_WAIT_NOTICE, BOTH_WAIT_NOTICE
+    global STEER_NOTICE, STEER_JOINED_NOTICE
     SETUP_PLACEHOLDER = _t_setup(_setup_keys.setup_placeholder(command=RECOMMENDED_LOGIN_COMMAND))
     AIDA_NO_PROVIDER_CUE = _t_setup(_setup_keys.no_provider_cue(command=RECOMMENDED_LOGIN_COMMAND))
+    QUEUED_WAIT_NOTICE = _t_busy(_busy_keys.queue_notice())
+    BOTH_WAIT_NOTICE = _t_busy(_busy_keys.both_notice())
+    STEER_NOTICE = _t_busy(_busy_keys.steer_notice())
+    STEER_JOINED_NOTICE = _t_busy(_busy_keys.steer_joined_notice())
 
 
 register_refresh(_reload_setup_cues)
@@ -4951,7 +5033,6 @@ class OperatorApp(App[None]):
 
     BINDINGS = [
         Binding("ctrl+c", "interrupt", "Interrupt", show=False),
-        Binding("ctrl+l", "clear_transcript", "Clear transcript", show=False),
         # The two REMAPPABLE bindings. Their `id` is deliberately the same
         # string as the config key and the tip lookup — see
         # `local_operator.keymap`, which owns that vocabulary and from which
@@ -4978,7 +5059,14 @@ class OperatorApp(App[None]):
         # rather than destructive — and the settings page warns about that
         # class of key at the moment of the decision.
         *(
-            Binding(action.default, action.action, action.label, show=False, id=action.id)
+            Binding(
+                action.default,
+                action.action,
+                action.label,
+                show=False,
+                priority=action.priority,
+                id=action.id,
+            )
             for action in _keymap.KEY_ACTIONS
             # `scope == "app"` ONLY. A desktop-scoped action is not a Textual
             # binding — it has no `action_*` method and its key is an Electron
@@ -4987,42 +5075,27 @@ class OperatorApp(App[None]):
             # break the anti-drift test's "desktop ids are not bindings" half
             # (`test_keymap.py`). The registry is generic over scope; THIS is
             # the one place the app says which half it drives.
+            #
+            # `priority` comes from the ROW, not from a literal here: a remap
+            # re-keys the Binding but must not change its precedence, and the
+            # registry is the only place both halves survive a `set_keymap`.
             if action.scope == "app"
         ),
-        # Open the aside WITHOUT spending the composer's contents, which is the
-        # gesture `/btw <question>` cannot offer: submitting a slash command
-        # consumes the whole line, so a user who is half way through a prompt
-        # when the side question occurs to them would have to delete their
-        # draft to ask it. The draft is stashed and Esc puts it back.
+        # `keymap.command_palette` above is deliberately PRIORITY and the only
+        # declaration of that action, which is what makes ctrl+p remappable:
+        # Textual injects its own `Binding(COMMAND_PALETTE_BINDING, ...,
+        # priority=True)` at App construction only while NO binding carries
+        # the action (textual 8.2.8 `App.__init__`, measured). Declaring ours
+        # suppresses the injection, and `action_command_palette` overrides the
+        # framework action with the keyed palette screen. Before this, the
+        # comment here said an app binding on ctrl+p could never fire; that
+        # was true only of a binding that did NOT name this action.
         #
-        # Ctrl+B is navigation across platforms; F8 keeps Aside independent of
-        # terminal modifier encoding and leaves every TextArea editing key alone.
-        # Queued asks, on a FUNCTION key for the same reason as f8/f9/f10
-        # below: every `ctrl+<letter>` is spoken for. The bar's own Enter
-        # binding cannot be the only route, because nothing focuses a bar the
-        # user cannot see is focusable — measured in round 1, tab six times and
-        # shift+tab all stayed in the Editor, so a keyboard-only user could not
-        # answer a queued ask at all (UX U5). Non-priority, so a live picker
-        # keeps first refusal on the key.
-        #
-        # The key is NOT f7, which is the neighbour this row would suggest:
-        # TextArea binds f6/f7 itself (measured in Textual 8.2.8), so the one
-        # surface that most needs the route — the focused composer — swallowed
-        # it. `ASK_TOGGLE_KEY` is the single spelling, shared with the bar's own
-        # copy so the two cannot drift onto different keys.
-        Binding(ASK_TOGGLE_KEY, "toggle_asks", "Queued asks", show=False),
-        Binding("f8", "aside", "Aside", show=False),
-        Binding("ctrl+b", "toggle_sidebar", "Sessions", show=False),
-        Binding("f9", "focus_sidebar", "Focus sessions", show=False),
-        # Pin/unpin the session under the pointer (else under the sidebar's
-        # cursor). A FUNCTION key, continuing f8/f9: `ctrl+p` is NOT free —
-        # Textual's App injects `Binding(COMMAND_PALETTE_BINDING, ...,
-        # priority=True)` and that constant is `ctrl+p` on textual 8.2.8, so an
-        # app binding there never fires and the palette opens instead (measured
-        # in a pilot; see docs/design/keymap.md §E.4 clause 5). Every
-        # `ctrl+<letter>` is claimed. Non-priority, so a focused picker keeps
-        # first refusal.
-        Binding("f10", "toggle_pin", "Pin session", show=False),
+        # The remaining app-scope chords (f8 aside, ctrl+b sidebar, f9 focus,
+        # f10 pin, f4 queued asks, ctrl+t todos, ctrl+g subagents, ctrl+f fork)
+        # are registry rows now too; their audits — why a FUNCTION key, why
+        # every `ctrl+<letter>` was spoken for, why f4 is not f7 — live on the
+        # rows in `local_operator/keymap.py`.
         # The `? Keys` legend (issue #1944). NON-PRIORITY, and that is the
         # design: a focused typist keeps first refusal on the character — the
         # composer's TextArea stops every printable before any non-priority
@@ -5049,13 +5122,12 @@ class OperatorApp(App[None]):
         # leaves `ctrl+shift+up`/`ctrl+shift+down`, which nothing in
         # `local_operator/` binds and `TextArea` does not claim. `priority`
         # because the composer holds focus in the common case and must not
-        # swallow them.
-        Binding(
-            "ctrl+shift+up", "switch_session(-1)", "Previous session", show=False, priority=True
-        ),
-        Binding("ctrl+shift+down", "switch_session(1)", "Next session", show=False, priority=True),
+        # swallow them. The pair and their `priority` are `keymap.prev_session`
+        # / `keymap.next_session` rows now.
         # Textual decodes Kitty's Super modifier. Terminals that intercept Cmd+B
         # never deliver it, so Ctrl+B and /sidebar remain unconditional routes.
+        # This extra is DELIBERATELY not remappable: it is an alternate for the
+        # same action, and the registry stores one value per action.
         *(
             [Binding("super+b", "toggle_sidebar", "Sessions", show=False)]
             if sys.platform == "darwin"
@@ -5064,8 +5136,9 @@ class OperatorApp(App[None]):
         # Promote the aside exchange into the conversation. Only meaningful
         # while the card is open, and the action says so rather than the
         # binding: a key that silently does nothing elsewhere is worse than one
-        # that explains itself.
-        Binding("ctrl+f", "fork_aside", "Fork aside into the chat", show=False),
+        # that explains itself. `keymap.fork_aside` (ctrl+f) is a registry row;
+        # its old soft warning against ctrl+f is gone because TextArea binds no
+        # ctrl+f (measured, textual 8.2.8).
         # Esc is the key a user reaches for to make the agent stop, so it is the
         # same stop as Ctrl+C rather than a second, weaker notion of "pause" the
         # engine has no concept of.
@@ -5093,7 +5166,10 @@ class OperatorApp(App[None]):
         # moves by Tab, by click, and by the `ToolCard` actions that call
         # `screen.focus_next`/`focus_previous` directly rather than through the
         # key.
-        Binding("shift+tab", "cycle_effort", "Cycle reasoning effort", show=False, priority=True),
+        #
+        # `priority` and the key itself are the `keymap.cycle_effort` row's;
+        # the delegation to `_team_form`/`_agent_form` is dispatch INSIDE the
+        # action, unchanged by whichever key the user picks.
         # Expand/collapse the dock's todo list between the current-work preview
         # (active phase + a few following, settled phases auto-hidden) and every
         # phase and item. `ctrl+t` mnemonic: todos.
@@ -5104,11 +5180,11 @@ class OperatorApp(App[None]):
         # in `local_operator/tui/`, and Textual's `TextArea` binds
         # ctrl+a/e/w/d/x/k/f/u but not ctrl+t, so the composer keeps every
         # editing key it had.
-        Binding("ctrl+t", "toggle_todos", "Expand/collapse todos", show=False),
-        # The subagent dock's density cycle (full → summary → hidden, with the
-        # overflow roster as a stop inside full). `ctrl+g` is free in the app
-        # and TextArea, and bubbles so an active picker keeps first refusal.
-        Binding("ctrl+g", "toggle_subagents", "Cycle the subagent panel", show=False),
+        #
+        # Both chords below are registry rows now (`keymap.toggle_todos`,
+        # `keymap.toggle_subagents`); the audits above still describe the
+        # shipped defaults, and `priority=False` on those rows keeps the
+        # bubbling behaviour the paragraphs argue for.
         Binding("p", "subagent_parent", "Parent subagent", show=False),
         Binding("left_square_bracket", "subagent_peer(-1)", "Previous peer", show=False),
         Binding("right_square_bracket", "subagent_peer(1)", "Next peer", show=False),
@@ -5185,7 +5261,8 @@ class OperatorApp(App[None]):
         # `down`, `pageup`, `pagedown` and `home`/`end` are TextArea cursor
         # bindings, `tab` never leaves the composer, `shift+tab` is effort
         # cycling (priority), and `ctrl+up`/`ctrl+down` page the todo overflow.
-        # So without a chord of its own, "scroll up to load" was mouse-only.
+        # Plain page keys now fall through from the editor at its draft
+        # boundaries; these chords still jump straight to either endpoint.
         #
         # `ctrl+home`/`ctrl+end` because TextArea binds NEITHER (audited
         # against textual 8.2.8: it binds `home,ctrl+a` and `end,ctrl+e` for
@@ -5196,9 +5273,14 @@ class OperatorApp(App[None]):
         # an open picker keeps first refusal on the key, exactly like the
         # other composer-adjacent chords. `home` jumps to the oldest row
         # (mounting one page, then further pages per press once the head is
-        # still deferred); `end` returns to the live tail.
-        Binding("ctrl+home", "transcript_home", "Transcript top", show=False),
-        Binding("ctrl+end", "transcript_end", "Transcript end", show=False),
+        # still deferred); `end` returns to the live tail. `alt+g`/
+        # `alt+shift+g` are the mnemonic pair, on the same bindings rather
+        # than as two remappable rows: the top/bottom actions are FIXED (like
+        # ctrl+home/end always were), which keeps `wire.settings.keymap` two
+        # rows and eight translations shorter, and a user who needs another
+        # chord already has the four remappable scroll rows for row movement.
+        Binding("ctrl+home,alt+g", "transcript_home", "Transcript top", show=False),
+        Binding("ctrl+end,alt+shift+g", "transcript_end", "Transcript end", show=False),
     ]
 
     def __init__(
@@ -5211,7 +5293,34 @@ class OperatorApp(App[None]):
         warm_session_imports: bool = True,
         start_temporary: bool = False,
     ) -> None:
+        # Dark is the product's island night and the fallback: `theme_name`
+        # arrives from config.yml, and a saved name a build no longer ships
+        # (downgrade, hand-edited config) must not keep the app from booting.
+        # `set_theme` deliberately raises for CODE handing it a bad name; a
+        # CONFIG value is user data, and user data degrades gracefully.
+        #
+        # Set BEFORE `super().__init__()` because Textual's `App.__init__`
+        # immediately constructs `Stylesheet(variables=self.get_css_variables())`.
+        # Setting the theme afterwards previously relied on `on_mount()` assigning
+        # `self.ansi_theme_dark`, which triggered `watch_ansi_theme_dark` ->
+        # `call_next(refresh_css)` and re-parsed the full `local_operator.tcss`
+        # plus restyled the entire DOM a second time on every startup.
+        try:
+            theme_mod.set_theme(theme_name)
+        except KeyError:
+            theme_mod.set_theme(theme_mod.DEFAULT_THEME)
         super().__init__()
+        # Seed the brand ANSI palette without firing `watch_ansi_theme_dark`:
+        # `App.__init__` builds `ANSIToTruecolor` from Textual's default
+        # `MONOKAI` reactive before subclasses run, and assigning the reactive
+        # normally schedules a full `refresh_css()` / `Stylesheet.reparse()` on
+        # the first tick. Updating the reactive silently and refreshing the
+        # truecolor filter applies the identical ANSI mapping with zero second
+        # stylesheet parse.
+        brand_ansi = _brand_terminal_theme()
+        self.set_reactive(OperatorApp.ansi_theme_dark, brand_ansi)
+        if self.current_theme.dark:
+            self._refresh_truecolor_filter(brand_ansi)
         # TEMPORARY CHATS (``tui/temporary_chat.py``). ``_temporary_pending``
         # holds the first prompt for the NEXT session bound (``lop --temporary``
         # and ``/new temporary [prompt]``): the mark needs the session's id,
@@ -5224,15 +5333,6 @@ class OperatorApp(App[None]):
         self._interaction = SessionInteraction(None)
         self._interactions: dict[int, SessionInteraction] = {}
         self._event_sources: dict[EventController, SessionInteraction] = {}
-        # Dark is the product's island night and the fallback: `theme_name`
-        # arrives from config.yml, and a saved name a build no longer ships
-        # (downgrade, hand-edited config) must not keep the app from booting.
-        # `set_theme` deliberately raises for CODE handing it a bad name; a
-        # CONFIG value is user data, and user data degrades gracefully.
-        try:
-            theme_mod.set_theme(theme_name)
-        except KeyError:
-            theme_mod.set_theme(theme_mod.DEFAULT_THEME)
         self._session_factory = session_factory
         # CLI factories only construct a remote facade. Warming the owner stack
         # here duplicates the child process's work and delays eager engagement.
@@ -5369,6 +5469,10 @@ class OperatorApp(App[None]):
         #: card's is "has this park been announced?", the rung's is "is remote
         #: access off right now?" — and only the second must survive a dismissal.
         self._tunnel_parked = False
+        #: The Radient Guard badge the band carries ("" = none). Guard RFC v0.9
+        #: §5.2.3: a pending prompt is a one-line notice plus this badge, never a
+        #: card inside a turn (see `_poll_guard`).
+        self._guard_badge = ""
         #: `(device id, session id) -> parked kind` for parks on PEER devices
         #: this app has seen. The edge rule is `session.peer_rows.park_edges`:
         #: a key that appears, or whose kind changed, is a new episode; a key
@@ -5869,6 +5973,45 @@ class OperatorApp(App[None]):
         self._held_steer_blocks: list[
             tuple[Message, UserBlock, list[ImageBlock], NoticeBlock, dict[int, Marked]]
         ] = []
+        #: The subagent the composer ADDRESSES while its page is open, or
+        #: ``None`` for the conversation itself (docs/SUBAGENT_COMPOSER.md §4).
+        #: Set by `_set_composer_target`, which is the one writer: the view's
+        #: `job_id` is where the reader is LOOKING and this is where Enter GOES,
+        #: and the two are kept equal by construction (open/retarget/close all
+        #: pass through that method) rather than read off each other.
+        self._composer_target: str | None = None
+        #: Per-target drafts: the half-typed prompt and its attachments for the
+        #: conversation (`None`) and for each child page, so a reader who hops
+        #: into a child to ask it something and comes back finds their own
+        #: draft exactly as they left it — and never sends a child's draft to
+        #: the parent or the other way round.
+        self._composer_drafts: dict[str | None, tuple[str, dict[int, Marked]]] = {}
+        #: The last `child_status` payload per child (model, effort rungs,
+        #: liveness), fetched when the composer targets the child and after
+        #: every `child_set_model` ack. Effort rungs are per-model and the
+        #: roster frames deliberately omit them (§3.5), so `/effort` and the
+        #: effort cycle read them from here.
+        self._child_composer_status: dict[str, dict[str, Any]] = {}
+        #: Operator steers to children the composer sent and the child has
+        #: not yet drained: (job id, the Message the queue holds, attachments,
+        #: the text as TYPED). Esc on the child's page recalls the newest one
+        #: (`child_recall`), lifting it back into the composer and taking its
+        #: echo row off the page — the child-page twin of `_held_steer_blocks`.
+        #: The typed text is held separately because the owner `Session`
+        #: hands this very Message to `comms.operator_input`, which rewrites
+        #: its text into the model-facing `<operator-message>` envelope in
+        #: place; reloading `message.text` on Esc put that XML in the composer
+        #: (review round 1, M3).
+        self._held_child_steers: list[tuple[str, Message, dict[int, Marked], str]] = []
+        #: Display labels learnt from a resume ack, keyed by the NEW job id: the
+        #: follower's roster names the relaunched job only on its next frame,
+        #: and until then the placeholder would read the raw id (round 1, n2).
+        self._child_label_hints: dict[str, str] = {}
+        #: Children whose NEXT send carries ``resume=True`` because the owner
+        #: answered ``child_not_live (resumable)`` to the last one: the child
+        #: settled between the page's paint and the press, the refusal row said
+        #: "press enter again to resume", and this is what makes that true.
+        self._child_resume_armed: set[str] = set()
         #: The one `UNSENT_RUNTIME_NOTICE` row currently on screen, if any.
         #:
         #: HELD SO THE STATE DOES NOT STACK. The row describes a STANDING fact —
@@ -6357,6 +6500,13 @@ class OperatorApp(App[None]):
         #: sidebar mark (`_fleet_marks`) count ANSWERABLE rows only, so neither a
         #: settled nor a timed-out row inflates a count of what is still owed.
         self._ask_rows: list[AskRow] = []
+        #: ``{ask_id: status}`` of THIS conversation's asks, handed to every
+        #: assistant block so a cited id in the agent's prose can be painted as a
+        #: link with its state (``tui/ask_ink.py``). A copy of the statuses rather
+        #: than the block reading `_ask_rows` itself: a widget reaching into the
+        #: app's fold is the second reader that drifts, and the map is also what
+        #: an equal-check compares to decide whether a repaint is owed.
+        self._ask_mark_states: dict[str, str] = {}
         #: Which queue the ONE expanded list is reading: this conversation's, or
         #: every conversation's. Set by the DOOR the user came through — the bar
         #: (session) or the sidebar's fleet note (fleet) — and never by the list
@@ -7001,6 +7151,7 @@ class OperatorApp(App[None]):
         # The count has no event to hang off (see JOB_POLL_INTERVAL_S).
         self.set_interval(JOB_POLL_INTERVAL_S, self._poll_subagents)
         self.set_interval(1.0, self._poll_completion_attention)
+        self.set_interval(JOB_POLL_INTERVAL_S, self._poll_goal_recovery)
         self.set_interval(TEMPORARY_BAND_TICK_S, self._tick_temporary_band)
         self.set_interval(TERMINAL_LIFECYCLE_CHECK_S, self._check_terminal_frontend)
         # Prime the reader observation while mount still owns a known-live
@@ -12878,7 +13029,9 @@ class OperatorApp(App[None]):
             self._markdown_theme_pushed = True
         except Exception:
             pass  # headless consoles without a pushable theme keep defaults
-        self.ansi_theme_dark = _brand_terminal_theme()
+        # `ansi_theme_dark` and the ANSI-to-truecolor filter were already seeded
+        # in `__init__` so mount avoids a redundant `watch_ansi_theme_dark` ->
+        # `refresh_css()` full stylesheet reparse.
         self._sync_row_density_class()
 
         transcript = self._transcript_view()
@@ -12938,6 +13091,12 @@ class OperatorApp(App[None]):
         # then removed. Straight after the band exists, before the first
         # session is asked for.
         self._apply_composer_settings()
+        # The stored transcript layout, for the same reason and at the same
+        # point: the view starts on the class default, and until now only a
+        # CHANGE reached it. A setting that says "By response" survived on disk
+        # but the transcript drew By turn until the next `/transcript` press —
+        # the page and the command each stated a mode the boot frame ignored.
+        self._apply_transcript_display()
         # Attached AFTER the first `update`, so the first STABLE title already
         # carries the working directory it falls back to while the conversation
         # is unnamed. Attaching first would leave a bare `lo ›` on screen for
@@ -12979,6 +13138,7 @@ class OperatorApp(App[None]):
         # The count has no event to hang off (see JOB_POLL_INTERVAL_S).
         self.set_interval(JOB_POLL_INTERVAL_S, self._poll_subagents)
         self.set_interval(1.0, self._poll_completion_attention)
+        self.set_interval(JOB_POLL_INTERVAL_S, self._poll_goal_recovery)
         self.set_interval(TEMPORARY_BAND_TICK_S, self._tick_temporary_band)
         self.set_interval(TERMINAL_LIFECYCLE_CHECK_S, self._check_terminal_frontend)
         # Prime the reader observation while mount still owns a known-live
@@ -12994,6 +13154,17 @@ class OperatorApp(App[None]):
         # for this, and the notice and the band rung are the only places the
         # terminal admits it.
         self.set_interval(TUNNEL_PARK_POLL_S, self._poll_tunnel_park)
+        # Radient Guard's passive indicator (RFC v0.9 slice L2b). Local reads
+        # only (the cached membership record, then the Guard SQLite files when
+        # they exist); a non-Team account returns at the first, memoised read.
+        try:
+            from local_operator.guard.work_runtime import ensure_work_runtime_sinks
+
+            ensure_work_runtime_sinks()
+        except Exception:  # noqa: BLE001 -- Guard telemetry never blocks TUI boot
+            pass
+        self.set_interval(GUARD_POLL_S, self._poll_guard)
+        self.call_after_refresh(self._poll_guard)
         # ALWAYS ON, and deliberately NOT the sidebar's timer: that poll is
         # registered paused and pauses whenever the list is closed, which is the
         # app's DEFAULT state (`tui.sidebar_visible` = False) — hanging the park
@@ -14630,6 +14801,16 @@ class OperatorApp(App[None]):
         except Exception:  # noqa: BLE001 — a surface start never fails for this
             pass
 
+    async def _vpn_service_sync(self) -> None:
+        """Reconcile the opt-in VPN keep-alive supervisor off the UI thread."""
+        try:
+            from local_operator.paths import config_dir
+            from local_operator.vpn.install import sync_vpn_service
+
+            await asyncio.to_thread(sync_vpn_service, config_dir())
+        except Exception:  # noqa: BLE001 — best-effort live sync never fails TUI
+            pass
+
     async def _boot_session(self) -> None:
         """Await the session factory; on failure surface + offer /reload."""
         # Built as its own future and adopted from THIS frame: if the app quits
@@ -14701,27 +14882,8 @@ class OperatorApp(App[None]):
         self._report_degraded_attach(session)
         self._submit_boot_prompt(session)
         self._submit_aida_prompt(session)
-        # TRIGGER 3, on the other owning host: a goal whose continuation was in
-        # flight when this terminal closed is re-engaged ONCE, here, where the
-        # restored record is readable and the session is current.
-        #
-        # Why this host needed its own wiring rather than inheriting the
-        # runtime's: `GoalJudge.rearm_on_resume` was called from exactly one
-        # place (`ServingSessionHandle.rearm_goal_judge`, wired once per boot in
-        # `server.py`), and the TUI builds its own driver whose ONLY caller was
-        # the turn-end hook. So a local session killed mid-continuation reopened
-        # with the goal reading `active` and the judge reading `continuing` and
-        # nothing to re-engage it until the user happened to type — the
-        # "silently sitting inert" case, in exactly the app-reopened shape the
-        # operator named (agent review round 1, MAJOR-1; reproduced: `judge_calls
-        # after boot = 0`, no prompt admitted).
-        #
-        # Once per BOOT and not per adoption: a sidebar switch re-adopts, and the
-        # record's state has moved on by then in every settled case — this is the
-        # restart prologue the runtime runs, not a rule about focus. The driver's
-        # own guard (RULINGS R3) refuses anything but `continuing`/`judging`, and
-        # its in-flight claim refuses a second run, so a re-arm that lands on a
-        # goal nothing was spending on is a no-op by construction.
+        # Only the local owner can spend; an attached TUI leaves retries to
+        # the runtime, including on boot.
         self._rearm_goal_judge_on_boot(session)
         # Bring the runtime up NOW rather than on the first keystroke. A cold
         # viewer can only paint what it reads off disk — the cwd and the
@@ -20317,7 +20479,20 @@ class OperatorApp(App[None]):
         """
         session_id = self._resumable_session_id()
         archived = session_id in self._archived_ids() if session_id else False
-        return [entry for entry in SLASH_COMMANDS if entry.name != "unarchive" or archived]
+        offered = [entry for entry in SLASH_COMMANDS if entry.name != "unarchive" or archived]
+        # The registry's descriptions are rendered ONCE (at import, or on a
+        # locale move) and some name a hotkey — `/effort` says "shift+tab
+        # cycles". The picker must not keep naming a key the user remapped, so
+        # the rows handed to the composer carry the live spelling; a row whose
+        # text does not change is returned as the SAME object, because the
+        # frozen dataclass is compared by value in several tests (R2).
+        live: list[SlashCommand] = []
+        for entry in offered:
+            text = _keymap.substitute_keys(entry.description, self._keymap)
+            live.append(
+                entry if text == entry.description else dataclasses.replace(entry, description=text)
+            )
+        return live
 
     def _refresh_offered_commands(self) -> None:
         """Re-hand the composer the filtered list. Silent when there is no editor."""
@@ -21210,6 +21385,81 @@ class OperatorApp(App[None]):
         except Exception:
             return {}
 
+    def _busy_delivery_mode(self) -> str:
+        """The configured busy-send delivery mode, ``steer`` when unset/unreadable.
+
+        Read at SUBMIT time rather than cached at boot, for the same reason
+        ``_config_values`` holds: a LIVE-scope edit must take effect on the very
+        next send in this session. The fallback lives in
+        :mod:`local_operator.tui.busy_delivery` beside the predicate, so a
+        hand-edited ``delivery.busy_default: "sometimes"`` reads as the default rather
+        than reaching the engine as an unknown value the wire would refuse.
+        """
+        return busy_delivery_mode(self._config_values())
+
+    def _busy_notice(self, mode: str) -> str:
+        """The post-send receipt for one busy-send delivery mode."""
+        if mode == "queue":
+            return QUEUED_WAIT_NOTICE
+        if mode == "both":
+            return BOTH_WAIT_NOTICE
+        return STEER_NOTICE
+
+    def _refresh_busy_receipts(self) -> None:
+        """Bring every WAITING receipt's text up to date with the queue's state.
+
+        Derived, never event-driven: the one fact that changes an already
+        painted row is "a steer is waiting beside it", and that fact is read
+        from ``_queued_steer_notices`` itself. A steer row makes every waiting
+        queue/both row say it goes out with the steer (the engine drains the
+        whole queue at the next boundary, so that is what happens); removing
+        the steer — Esc recall, or the undeliverable lift — reverts them to
+        their own mode's promise. Restating only on a text CHANGE keeps the
+        no-op calls from re-building every row on each submit.
+
+        A steer row never restates here: its own receipt already says it
+        interrupts, and the joined wording describes where the WAITING message
+        goes, not what the steer does.
+        """
+        joined = any(block.busy_mode == "steer" for block in self._queued_steer_notices)
+        for block in self._queued_steer_notices:
+            if block.busy_mode == "steer":
+                continue
+            own = BOTH_WAIT_NOTICE if block.busy_mode == "both" else QUEUED_WAIT_NOTICE
+            text = STEER_JOINED_NOTICE if joined else own
+            if block.text() != text:
+                block.restate(text, "note")
+
+    class _DeliverySteer(Protocol):
+        # The delivery-aware twin of SessionProtocol.steer_message. The protocol
+        # deliberately omits the kwarg (older handles keep the legacy shape),
+        # so the call below routes through this narrow cast after the probe.
+        def steer_message(self, message: Any, delivery: str | None = None) -> None: ...
+
+    @staticmethod
+    def _steer_takes_delivery(session: Any) -> bool:
+        """Whether ``session.steer_message`` takes the ``delivery`` keyword.
+
+        The literal-parameter probe the server's ``_takes_delivery`` applies at
+        the wire: a session that predates the keyword must keep the legacy call
+        shape, so a `queue`/`both` preference can never throw a TypeError on
+        an old handle. An unreadable signature answers False (the conservative
+        side).
+        """
+        try:
+            parameters = inspect.signature(session.steer_message).parameters
+        except (TypeError, ValueError):
+            return False
+        return "delivery" in parameters
+
+    @classmethod
+    def _steer_message_with_delivery(cls, session: Any, message: Any, mode: str) -> None:
+        # Reached only when _steer_takes_delivery is true, so this cast is
+        # checked at runtime by the probe — SessionProtocol omits the kwarg
+        # so old doubles stay valid, hence the cast rather than the protocol.
+        steer = cast("OperatorApp._DeliverySteer", session)
+        steer.steer_message(message, delivery=mode)
+
     def session_cwd(self) -> str:
         """The session's working directory, falling back to the process's.
 
@@ -21884,7 +22134,10 @@ class OperatorApp(App[None]):
         else:
             # "MEMBERS", never "roles" (R6): the count comes from member_count(),
             # which excludes the manager, and every sibling surface says members.
-            parts.append(f"{slots} {'member' if slots == 1 else 'members'}")
+            # Keyed with an ICU plural (not a hand-rolled `s`) so every locale
+            # picks its own plural arm; `shown` stays the raw count, matching
+            # `skills_led_by` beside it.
+            parts.append(_t(_x.skills_member_count(count=slots, shown=str(slots))))
         if registry is None:
             registry = self._team_registry()
         # Only a CONVERSATION row is marked: the account is the default a reader
@@ -22712,8 +22965,9 @@ class OperatorApp(App[None]):
         routed ``/agent`` must send the same rows: a session with no TUI had
         only the ``noop`` the terminal's own resolver drew, so the phone's sheet
         offered ``/agent`` and the tap delivered nothing (review round 1,
-        R1-2/U2). This method stays as the app's seam — the settings pane and the
-        picker read it — and is a delegate rather than a copy.
+        R1-2/U2). This stays as the app's legacy string seam for listings and
+        the picker. Settings instead retains unrendered facts from that same
+        enumeration so a language repaint never needs to reread the registry.
         """
         session = self._session
         registry = getattr(session, "agent_registry", None) if session is not None else None
@@ -24729,6 +24983,41 @@ class OperatorApp(App[None]):
                 notice("copied — note that answer was cut off before it finished", "warning")
 
         self.push_screen(CopyPickerScreen(targets), _copy_choice)
+
+    def _cmd_ask(self, arg: str, notice: NoticeFn) -> None:
+        """``/ask [<id>]`` — open the ask list, on one ask when an id is given.
+
+        Without an id this is f4's OPEN half: the list appears (or is
+        re-pointed at this conversation if it was reading another scope), which
+        is the typed route for a user whose hands are already on the composer.
+        The toggle half is the key's own: a typed command that CLOSED the
+        surface would be a surprise, and the list is the receipt either way.
+
+        With an id, both spellings are taken (``a-745e`` and ``745e``): the
+        suffix is what a person reads off a row or a sentence, and retyping the
+        prefix to satisfy a parser is friction with no upside. The reveal
+        itself is :meth:`_reveal_ask`, shared with a click on a cited id, so the
+        two doors cannot land on different rows or say different things about a
+        settled one.
+
+        An id from ANOTHER conversation is not looked up (Q1, decided): ids are
+        unique per conversation only, so a fleet-wide search would open a
+        stranger's question from a cited token — and the not-found sentence says
+        "in this conversation" for exactly that reason.
+
+        The NOT-FOUND sentence quotes what was TYPED (`/ask zzz` says "No ask
+        zzz …", not an `a-` prefix the user never wrote): the prefix is accepted
+        as a convenience, and inventing it back in the refusal would point at an
+        id nobody asked for. The lookup uses the normalised id either way.
+        """
+        typed = arg.strip()
+        token = typed.lower()
+        if not token:
+            self._expand_asks()
+            return
+        if not token.startswith("a-"):
+            token = f"a-{token}"
+        self._reveal_ask(token, shown=typed)
 
     def _cmd_links(self, notice: NoticeFn) -> None:
         """``/links`` — pick a URL out of the conversation and open it.
@@ -26855,6 +27144,7 @@ class OperatorApp(App[None]):
                 message.attachments,
                 sent=sent,
                 typed=text,
+                delivery=message.delivery,
             )
         finally:
             source.turn.submitted_draft = None
@@ -27797,6 +28087,28 @@ class OperatorApp(App[None]):
                 self._append_block(NoticeBlock("draft cleared — ↑ to recover", "note"))
                 return
 
+        # STOP ON A CHILD'S PAGE = PAUSE THAT CHILD (docs/SUBAGENT_COMPOSER.md
+        # §4, §9). Two-stage, the way the conversation already stages Esc: the
+        # first press on a page whose child is live pauses the child and stays
+        # on the page (the pause is resumable from this very composer); the
+        # parent's own interrupt is reached only when the child is NOT live —
+        # or by a second press, now that nothing on the page is running. The
+        # press is absorbed WITHOUT arming the exit ladder, for the reason the
+        # draft rung gives: a reflexive double-tap on a live child must never
+        # quit the app.
+        target = self._composer_target
+        if (
+            target is not None
+            and self._subagent_view is not None
+            and self._child_composer_live(target)
+        ):
+            self._pause_child(target)
+            self._last_interrupt_at = 0.0
+            if self._exit_hint is not None:
+                self._transcript_view().remove_block(self._exit_hint)
+                self._exit_hint = None
+            return
+
         now = time.monotonic()
         if now - self._last_interrupt_at < DOUBLE_INTERRUPT_WINDOW_S:
             self._interrupt()  # stop the work before dropping the terminal
@@ -28030,6 +28342,13 @@ class OperatorApp(App[None]):
         if self._close_aside():
             return
         if self._subagent_view is not None and self._session is not None:
+            # Esc on a child's page recalls the newest queued operator steer
+            # FIRST (docs/SUBAGENT_COMPOSER.md §4) — the same precedence the
+            # conversation gives `_recall_queued_steers` below: a message not
+            # yet delivered is the cheapest thing the key can take back, and a
+            # press that climbed the page instead would leave it in flight.
+            if self._recall_child_steer():
+                return
             comms = getattr(self._session, "_subagent_comms", None)
             parent = comms.parent(self._subagent_view.job_id) if comms is not None else None
             if parent is not None:
@@ -28667,6 +28986,11 @@ class OperatorApp(App[None]):
                 taint_raised=taint_raised,
             )
             self._approval = prompt
+            # The LIVE transcript card for this call is still `running`, so the
+            # fold's derive can only learn about the gate by re-reading the
+            # session's pending ids. Ask it to, at BOTH edges: a collapse while
+            # the prompt is open must never hide the row the prompt names.
+            self._refresh_tool_fold()
             # The QUESTION goes in the dock, where it cannot scroll away from
             # the turn it is blocking and where it reliably owns its own answer
             # keys. The transcript gets a RECEIPT instead, and only once the
@@ -28696,6 +29020,7 @@ class OperatorApp(App[None]):
             if self._approval is prompt:
                 self._approval = None
             self._unmount_prompt(prompt)
+            self._refresh_tool_fold()
             if self._is_current(source):
                 self._notify_mobile_approval_settled(prompt)
                 # THE BAND SAID WHICH SENTENCE THE CARD OWED; the card is gone
@@ -29016,6 +29341,9 @@ class OperatorApp(App[None]):
             # cleared HERE rather than left to go stale on a switch flipped
             # mid-session.
             self._ask_rows = []
+            # No asks, no citations to decorate: the prose goes plain again (the
+            # defined empty state — never a stale mark over a queue that is gone).
+            self._sync_ask_prose_marks()
             # A session `x` mark rides only on `_ask_rows`; with the rows gone no
             # snapshot would ever sweep it (#2481 review round 3, m2).
             for ask_id in list(self._ask_dismiss_in_flight):
@@ -29032,6 +29360,11 @@ class OperatorApp(App[None]):
             self._paint_sidebar_asks()
             return
         self._ask_rows = list(rows)
+        # The prose marks are a PAINT-TIME reading of this same frame (§3): hand
+        # the transcript the statuses before anything else reads them, so the
+        # message under the reader's eyes turns its `●` into `✓` in the frame the
+        # answer arrives rather than on the next unrelated repaint.
+        self._sync_ask_prose_marks()
         # A session-scope `x` holds its row in flight until the row stops being a
         # thing the gesture can act on: ABSENT from this frame (the old sweep —
         # the row left the queue), or PRESENT, SETTLED and NOT LAPSED (SA-D8) —
@@ -29813,11 +30146,18 @@ class OperatorApp(App[None]):
         state that genuinely changes what Enter does has one place to go.
         """
         if editor.read_only:
-            return READ_ONLY_PLACEHOLDER
+            return read_only_placeholder()
         if self._aside_is_open():
             return ASIDE_PLACEHOLDER
         if editor.shell_mode:
             return SHELL_PLACEHOLDER
+        if self._composer_target is not None and self._subagent_view is not None:
+            # The composer ADDRESSES a child (docs/SUBAGENT_COMPOSER.md §4):
+            # the one line a reader has to learn where Enter goes names the
+            # child, in the resting placeholder's own voice.
+            return self._child_composer_text(
+                tui_subagent_composer.placeholder(label=self._composer_target_label())
+            )
         if self._setup_state:
             # The setup state's ONE action, where the eye already is (audit
             # D7): the composer said "Message Local Operator…" while every send
@@ -29903,7 +30243,11 @@ class OperatorApp(App[None]):
             return ASK_SECRET_REFUSAL_OPEN_CARD
         if self._ask_list is not None:
             return ASK_SECRET_REFUSAL_OPEN_LIST
-        return ASK_SECRET_REFUSAL_CLOSED
+        # The closed surface advertises the toggle's key; the two open-surface
+        # sentences name no chord. Substituted HERE rather than templated so the
+        # shipped sentence is byte-identical at the default (the test that pins
+        # "f4" keeps passing) and only a remap changes it (R2).
+        return _keymap.substitute_keys(ASK_SECRET_REFUSAL_CLOSED, self._keymap)
 
     def _say_ask_secret_refusal(self) -> None:
         """Say where a credential goes — ONE row, restated while the state lasts."""
@@ -30923,6 +31267,76 @@ class OperatorApp(App[None]):
             return None
         return next((item for item in self._ask_fleet_rows if item.ask_id == ask_id), None)
 
+    def _reveal_ask(self, ask_id: str, *, shown: str | None = None) -> None:
+        """Open the ask list with the cursor on ``ask_id`` — the ONE reveal.
+
+        ``/ask <id>`` and a click on a cited id in prose are the same gesture:
+        bring the list up on that row (design §5.2/§5.4). The lookup is THIS
+        conversation's rows only, and that is a decision rather than an
+        omission: ids are unique per conversation, the same ``a-745e`` names a
+        different ask in another log, and a route that searched the fleet would
+        open a stranger's question from a cited id (Q1, decided).
+
+        A SETTLED row lands on the All half with a sentence saying so: the list
+        opens on All, but a reader arriving from prose has no reason to know the
+        row they asked for is a finished one, and a bare highlight on a chip row
+        reads as "still open" unless it says otherwise.
+
+        THE REVEAL RETURNS THE LIST TO THIS CONVERSATION (QA round 1, Q3), with
+        ``_expand_asks``' own shape. A FLEET list already on screen would
+        otherwise re-point INSIDE fleet scope, where the highlight is the first
+        row with that id — another conversation's, because ids are unique per
+        session only — and the cursor would land on a question this user was
+        never asked, one ``enter`` away from answering it. The rows the reveal
+        resolved are this conversation's, so the surface it lands on has to be
+        that same queue.
+        """
+        row = next((item for item in self._ask_rows if item.ask_id == ask_id), None)
+        if row is None:
+            self._notice(_t_asks(_ask_keys.list_no_such_ask(ask_id=shown or ask_id)), "warning")
+            return
+        if self._ask_scope == SCOPE_FLEET or self._ask_fleet_rows:
+            self._ask_scope = SCOPE_SESSION
+            self._ask_fleet_rows = []
+            self._sync_ask_tick()
+        self._mount_ask_list(highlight=ask_id)
+        listing = self._ask_list
+        if row.settled and listing is not None:
+            listing.action_filter_all()
+            self._notice(_t_asks(_ask_keys.list_showing_all_settled(ask_id=ask_id)))
+
+    def action_open_ask_id(self, ask_id: str) -> None:
+        """A clicked cited id in agent prose opens its ask (design §5.4).
+
+        The target rides as Textual action meta on the painted span, so this is
+        reached by the app's own click broker — no rich ``link=`` and no OSC-8
+        URL ever leaves the frame for a terminal to offer to a desktop.
+        """
+        self._reveal_ask(ask_id)
+
+    def _sync_ask_prose_marks(self) -> None:
+        """Hand every assistant block the asks its prose may cite (§3).
+
+        The mark beside a cited id is STATE AT PAINT TIME, so the decision lives
+        here, at the one seam that already holds this conversation's asks, and
+        never inside a block — a block cannot know a queue, and two readers of
+        the same fold is how a prose mark and the list row come to disagree.
+
+        A status map rather than the rows: the blocks need nothing else, and the
+        map's equality is what makes a repaint a real change instead of one per
+        snapshot.
+        """
+        states = {row.ask_id: row.status for row in self._ask_rows}
+        if states == self._ask_mark_states:
+            return
+        self._ask_mark_states = states
+        try:
+            view = self.query_one(TranscriptView)
+        except Exception:  # noqa: BLE001 — a snapshot can land before the transcript mounts
+            return
+        for block in view.query(AssistantBlock):
+            block.set_ask_states(states)
+
     def on_ask_queue_list_picked(self, message: AskQueueList.Picked) -> None:
         """Enter on a list row: mount that ask's card, which takes the keyboard."""
         message.stop()
@@ -30945,6 +31359,23 @@ class OperatorApp(App[None]):
         # The list owns the two-choice card, so a reason arrives set for an OPEN
         # ask and unset for a lapsed one; both end in the same door.
         self._dismiss_ask(message.ask_id, reason=message.reason)
+
+    def on_ask_queue_list_copied(self, message: AskQueueList.Copied) -> None:
+        """`y` on a list row: the id goes to the clipboard, with its receipt.
+
+        ``copy_to_clipboard`` directly rather than ``_put_on_clipboard``: that
+        helper's receipt reports the SHAPE of a selection (characters, lines),
+        and here the payload is one id the reader asked for by name — the
+        receipt that helps is the id itself, which is also what a locale
+        translates. One write either way: the same OSC 52 call every copy
+        gesture in this app shares.
+        """
+        message.stop()
+        self.copy_to_clipboard(message.ask_id)
+        self.query_one(Toast).show(
+            _t_asks(_ask_keys.list_copied_id(ask_id=message.ask_id)),
+            yield_to_actionable=True,
+        )
 
     def _notify_mobile_title(self, name: str) -> None:
         """Push a title (generated, renamed, or provisional) to the phone.
@@ -31102,6 +31533,8 @@ class OperatorApp(App[None]):
             on_set_global_auto=(
                 None if bridge_latched else partial(self._set_global_auto_for_card, source)
             ),
+            # Tightening is never refused, latched or not: the way back stays.
+            on_set_session_ask=partial(self._set_session_ask_for_card, source),
             person_only=bridge_latched,
             notice=bridge_card_notice(source.session) if bridge_latched else "",
         )
@@ -31778,7 +32211,7 @@ class OperatorApp(App[None]):
             # screen asserting something no longer true.
             self._append_block(
                 NoticeBlock(
-                    "tool approvals: auto — /approvals ask restores prompting",
+                    "tool approvals: auto — click ! auto or /approvals ask to restore prompting",
                     "warning",
                 )
             )
@@ -31903,6 +32336,16 @@ class OperatorApp(App[None]):
         # leaves the user looking at a question whose subject is gone.
         self._close_aside()
         self._clear_transcript()
+
+    def action_approvals_ask(self) -> None:
+        """Click on the band's `!`: switch this session back to asking.
+
+        Exactly ``/approvals ask`` — the same handler, the same receipt — so a
+        click and the typed command cannot drift. Session scope only: the saved
+        default is a separate, deliberate ``/approvals default ask``, and a
+        click on a status glyph must not rewrite ``config.yml``.
+        """
+        self._cmd_approvals("ask", self._notice)
 
     def _cmd_approvals(self, arg: str, notice: NoticeFn) -> None:
         """``/approvals [default] [ask|auto]`` — the mode, and how long it lasts.
@@ -32059,7 +32502,7 @@ class OperatorApp(App[None]):
                 else " — /approvals default auto saves it for new sessions"
             )
             notice(
-                "tool approvals: auto — every tool runs without asking (this session)" + save_hint,
+                f"tool approvals: auto — {AUTO_MODE_EFFECT} (this session)" + save_hint,
                 "warning",
             )
         else:
@@ -32129,7 +32572,7 @@ class OperatorApp(App[None]):
         on_disk = self._configured_approvals_mode()
         saved = on_disk if on_disk is not None else mode_word(self._approvals_default_auto)
         effect = (
-            "every tool runs without asking"
+            AUTO_MODE_EFFECT
             if self._approve_all
             else "write and command tools prompt before running"
         )
@@ -32451,6 +32894,34 @@ class OperatorApp(App[None]):
             )
         return ApprovalSettingOutcome(kind="ok", mode="auto", provenance="session")
 
+    def _set_session_ask_for_card(
+        self, source: SessionInteraction
+    ) -> ApprovalSettingOutcome | None:
+        """The card's `S` while this session is auto: back to asking (R1-M2).
+
+        The mirror of :meth:`_set_session_auto_for_card` — same record, same
+        routing to an owner elsewhere, and the card stays PARKED. No latch
+        check: tightening needs no authority and is never refused.
+        """
+        if self._gate_is_owned_elsewhere():
+            card = self._approval
+            if card is None:
+                return ApprovalSettingOutcome(kind="refused", mode="auto", provenance="session")
+            self.run_worker(
+                self._route_approvals_setting(card, "ask", "session"),
+                thread=False,
+                group="session",
+            )
+            return None
+        self._explicit_approvals_mode = "ask"
+        self._set_approve_all(False)
+        problem = self._persist_approval_override(source, "ask")
+        if problem:
+            return ApprovalSettingOutcome(
+                kind="applied-unsaved", mode="ask", provenance="session", reason=problem
+            )
+        return ApprovalSettingOutcome(kind="ok", mode="ask", provenance="session")
+
     def _set_global_auto_for_card(
         self, source: SessionInteraction
     ) -> ApprovalSettingOutcome | None:
@@ -32660,23 +33131,22 @@ class OperatorApp(App[None]):
         data = (outcome or {}).get("data") or {}
         ok = data.get("ok")
         saved = data.get("approval_saved_for_resume", True)
+        # The receipt's first words name the mode it switched TO; the `S`-as-ask
+        # route (R1-M2) expects "tool approvals: ask", not "...: auto".
+        said = "tool approvals: ask" if argument == "ask" else "tool approvals: auto"
         if ok is None:
             # Fallback for an owner built before the structured outcome. The
             # runtime's DEFAULT-write failure receipt also begins
             # "tool approvals: auto", which is exactly how a failed loosening
             # used to be painted as saved; the failure family names itself, so
             # its absence is part of the evidence, not decoration.
-            if text.startswith("tool approvals: auto") and "NOT saved for resume" in text:
+            if text.startswith(said) and "NOT saved for resume" in text:
                 # A session switch whose live half took and whose record did
                 # not. It is NOT a plain failure — the gate moved — so it gets
                 # the applied-and-unsaved sentence rather than "unchanged".
                 ok, saved = True, False
             else:
-                ok = (
-                    text.startswith("tool approvals: auto")
-                    and "NOT saved" not in text
-                    and "NOT applied" not in text
-                )
+                ok = text.startswith(said) and "NOT saved" not in text and "NOT applied" not in text
         if not ok:
             failure = "NOT saved" in text or "NOT applied" in text
             card.show_setting_outcome(
@@ -32689,7 +33159,7 @@ class OperatorApp(App[None]):
                 ),
             )
             return
-        mode = str(data.get("approval_mode") or "auto")
+        mode = str(data.get("approval_mode") or ("ask" if argument == "ask" else "auto"))
         provenance = str(
             data.get("approval_provenance") or ("session" if scope == "session" else "global")
         )
@@ -32885,13 +33355,35 @@ class OperatorApp(App[None]):
             self._welcome = self._ensure_welcome_view()
         if self._welcome is not None:
             self._welcome.set_visible(visible)
-        self._sync_boot_layout_class()
+        # Batch `boot` and `boot-card` class transitions into a single
+        # `screen.update_node_styles()` cascade instead of paying two full-DOM
+        # `Stylesheet.apply()` sweeps (one when adding/removing `boot`, a second
+        # when `_sync_boot_layout` -> `_sync_boot_card` adds/removes
+        # `boot-card`). Flush the batched style update BEFORE
+        # `_sync_boot_column_width` and `_sync_boot_layout` so their reads of
+        # `transcript.styles.gutter` and dock child gutters/margins see the
+        # resolved styles of the new class state.
+        screen = self.screen
+        classes_before = frozenset(screen.classes)
+        self._sync_boot_layout_class(update=False)
         if not visible:
             # The card is gone for good once the conversation starts, so every
             # boot notice sheds the column back to the spine NOW rather than on
             # the next resize — `_sync_boot_card`, the other reconciliation
             # point, does not run on this transition.
-            self.screen.remove_class(BOOT_CARD_CLASS)
+            screen.remove_class(BOOT_CARD_CLASS, update=False)
+        else:
+            box = self._boot_lane_width(self.size.width)
+            card = boot_card_width(box)
+            card_up = (
+                screen.has_class(BOOT_LAYOUT_CLASS)
+                and not self._prompt_is_live()
+                and box - card >= BOOT_CARD_MIN_INSET
+            )
+            screen.set_class(card_up, BOOT_CARD_CLASS, update=False)
+        if frozenset(screen.classes) != classes_before:
+            screen.update_node_styles()
+        if not visible:
             self._sync_boot_column_width(self.size.width)
         self._sync_boot_layout()
 
@@ -32976,7 +33468,7 @@ class OperatorApp(App[None]):
         except Exception:  # noqa: BLE001 — density is cosmetic; never fail a boot for it
             logger.debug("settings: row density class not applied", exc_info=True)
 
-    def _sync_boot_layout_class(self) -> None:
+    def _sync_boot_layout_class(self, *, update: bool = True) -> None:
         """Put ``Screen.boot`` on only while no full-page MODE is up.
 
         ``Screen.boot`` is not a decoration on the conversation layout, it is a
@@ -33041,7 +33533,7 @@ class OperatorApp(App[None]):
             and self._library_view is None
             and self._notifications_view is None
         )
-        self.screen.set_class(boot, BOOT_LAYOUT_CLASS)
+        self.screen.set_class(boot, BOOT_LAYOUT_CLASS, update=update)
 
     def _start_terminal_title(self) -> None:
         """Take over the window/tab title and hand it to the status band.
@@ -36009,6 +36501,7 @@ class OperatorApp(App[None]):
         *,
         sent: str | None = None,
         typed: str = "",
+        delivery: str | None = None,
     ) -> None:
         """Paint one user prompt and dispatch it.
 
@@ -36039,6 +36532,29 @@ class OperatorApp(App[None]):
         images = images or []
         sent = text if sent is None else sent
         named = typed or text
+        # Durable one-way Guard work seal: block new turns on a finished session.
+        if self._session is not None:
+            try:
+                from local_operator.guard.session_scope import is_session_sealed
+                from local_operator.paths import config_dir
+
+                if is_session_sealed(config_dir(), self._session.session_id):
+                    self._system_notice(
+                        "This Guard work session is finished and read-only. "
+                        "Use /new to continue in a fresh unshared session."
+                    )
+                    return
+            except Exception:  # noqa: BLE001
+                pass
+        # The composer ADDRESSES a child while its page is open
+        # (docs/SUBAGENT_COMPOSER.md §4): the row is painted on that page and
+        # the message goes to the child, never to the conversation under it.
+        # Decided before any main-transcript paint so a child send leaves the
+        # parent transcript byte-identical.
+        target = self._composer_target
+        if target is not None and self._subagent_view is not None:
+            self._submit_to_child(target, text, images, attachments, sent=sent, delivery=delivery)
+            return
         user_block = UserBlock(text, len(images))
         self._append_block(user_block)
         # The pictures themselves, under the prompt that cites them. The
@@ -36057,6 +36573,18 @@ class OperatorApp(App[None]):
         # review round 2 (F9) fixed once already. `named` is `text` wherever
         # nothing was collapsed, so every other caller is unchanged.
         image_blocks = self._append_image_blocks(images, marker_text=named)
+        # SENDING is a request for the live tail: a reader who scrolled up to
+        # re-read history is carried to the row they just sent and stays on the
+        # follow from then on (typing alone never moves the view). Every sender
+        # funnels through here, so this is the one hook. `follow_tail`
+        # re-acquires the anchor outright; on a windowed resume the tail page
+        # may still be deferred, so `end`'s action is the better ask — it
+        # requests that page through the app's own hook and then follows.
+        transcript = self._transcript_view()
+        if self._resume_pending_tail:
+            transcript.action_scroll_end()
+        else:
+            transcript.follow_tail()
         if self._session is None:
             # Through the helper: after a bare /stop the honest answer is the
             # reopen command, not "still starting" (measured: the first
@@ -36095,8 +36623,57 @@ class OperatorApp(App[None]):
             # contents by identity to know which transcript blocks the user
             # took back (`_recall_queued_steers`), so the app and the queue
             # must share one Message rather than each building their own.
+            from local_operator.session.session import stamp_tui_composer_steer
+
             steer_message = Message.user(sent, images)
-            session.steer_message(steer_message)
+            # The delivery mode: only `queue`/`both` ride the keyword, and only
+            # when this session's handle takes it. `steer` keeps the legacy call
+            # shape so a pre-feature session sees byte-identical calls.
+            #
+            # A mode the handle cannot honour is REFUSED, never downgraded:
+            # falling through to the legacy call would queue the message as an
+            # URGENT steer while the row below reads "queued — waits", the
+            # silent downgrade the modes exist to prevent (the server's
+            # `_takes_delivery` exists for the same reason one layer down).
+            # The refusal keeps the user row and parks the payload on a
+            # failure record (``_mark_send_failed``), so `edit` returns the
+            # text to the composer — the same posture as the no-session arm
+            # above, which is why this arm reuses it.
+            # The chord the operator pressed wins over the configured
+            # default for THIS send only (D9); a plain Enter falls back to
+            # the live LIVE-scope setting. Either way the refusal below is
+            # the same: a mode the handle cannot honour is refused, never
+            # downgraded — a chorded queue against a legacy handle must not
+            # become an urgent steer under a "queued" row.
+            mode = delivery or self._busy_delivery_mode()
+            if mode != "steer" and not OperatorApp._steer_takes_delivery(session):
+                from local_operator.session.runtime.types import (
+                    BUSY_DELIVERY_UNSUPPORTED,
+                )
+
+                self._mark_send_failed(
+                    self._interaction,
+                    blocks=(user_block, image_blocks),
+                    text=text,
+                    sent=sent,
+                    typed=typed,
+                    images=images,
+                    accepted=self._interaction.turn.submitted_draft,
+                    failure_class="busy-delivery-unsupported",
+                    sentence=BUSY_DELIVERY_UNSUPPORTED,
+                    kind="warning",
+                    # No resend: re-pushing the same mode against the same
+                    # legacy handle fails identically — a resend here cannot
+                    # succeed, so it is not offered (D9). `edit` alone returns
+                    # the text, where a plain Enter (steer) can still send it.
+                    can_send_again=False,
+                )
+                return
+            stamp_tui_composer_steer(steer_message)
+            if mode != "steer":
+                OperatorApp._steer_message_with_delivery(session, steer_message, mode)
+            else:
+                session.steer_message(steer_message)
             # "boundary" is engine vocabulary the UI never defines, and this is
             # the line answering "did my text just get thrown away?" — so it says
             # when it will be sent, in the tense it will be sent in, at the
@@ -36104,20 +36681,29 @@ class OperatorApp(App[None]):
             # the user is waiting for, and below `warning`, which is an alarm this
             # is not. Three warning-tinted rows on one frame for routine receipts
             # is how the loudest ink in the palette stops meaning anything.
-            # Held, not just appended: this row is a promise about the future
-            # ("sends when this step finishes") and the reference is what lets
-            # `on_steering_delivered` settle it into a statement of fact once
-            # the engine actually takes the message. Without that, the row went
-            # on saying `queued` for the rest of the session and the agent's
-            # eventual reply was the only evidence it had ever been delivered.
+            # Held, not just appended: this row is a promise about the turn
+            # ("steering — may stop a running tool") and the reference is what
+            # lets `on_steering_delivered` settle it into a statement of fact
+            # once the engine actually takes the message. Without that, the row
+            # went on saying the message was on its way for the rest of the
+            # session and the agent's eventual reply was the only evidence it
+            # had ever been delivered.
             #
             # A LIST because a user can queue several messages while one tool
             # runs, and the engine delivers whatever has accumulated at the next
             # boundary — all of them, together. Settling only the newest would
             # leave the earlier rows lying.
-            queued = NoticeBlock(QUEUED_STEER_NOTICE, "note")
+            queued = NoticeBlock(self._busy_notice(mode), "note")
+            # The mode rides ON the row (`NoticeBlock.busy_mode`) so a later
+            # steer's arrival can restate it: the joined wording depends on a
+            # fact that does not exist when the row is built.
+            queued.busy_mode = mode
             self._append_block(queued)
             self._queued_steer_notices.append(queued)
+            # A queue/both row submitted WHILE a steer waits starts joined, and
+            # a steer arriving beside existing rows joins them: both are the
+            # same derivation over the list this row just joined.
+            self._refresh_busy_receipts()
             # The session will announce this steer as a user MessageStartEvent
             # when the drain actually takes it (the mobile→TUI echo channel).
             # The row is already on screen — registered here so that event is
@@ -40212,9 +40798,11 @@ class OperatorApp(App[None]):
                         exclusive=False,
                     )
             # Retargeting is opening another child's page; it owes the same
-            # fetch a first open does.
+            # fetch a first open does — and the composer follows the page, with
+            # the previous child's draft parked under its own key.
             self._load_subagent_trajectory(job_id)
             self._refresh_subagent_view(job_id)
+            self._set_composer_target(job_id)
             return
         # Captured before anything is blurred: this is where Esc puts the
         # user back, and it is almost always the composer.
@@ -40236,7 +40824,11 @@ class OperatorApp(App[None]):
         self._sync_boot_layout_class()
         self._sync_boot_layout()
         self._sync_subagent_compact_layout(self.size.height)
-        self._set_composer_read_only(True)
+        # The composer stays LIVE and addresses the child (docs/SUBAGENT_COMPOSER.md
+        # §4): the page is where the reader is looking, so it is where Enter
+        # goes. The read-only treatment this line used to apply is now the org
+        # chart's and the projects page's alone.
+        self._set_composer_target(job_id)
         # A follower has no trajectory until it asks for one: attach snapshots
         # omit retained events because they overflow the control socket's line
         # limit. Started before the first paint so the fetch overlaps the
@@ -40340,7 +40932,9 @@ class OperatorApp(App[None]):
         # still be mounted underneath this one.
         self._sync_boot_layout_class()
         self._sync_boot_layout()
-        self._set_composer_read_only(False)
+        # Back to the conversation: the child's draft is parked under its job
+        # id and the parent's own draft comes back into the buffer.
+        self._set_composer_target(None)
         if self._todo_panel is not None and self._session is not None:
             self._todo_panel.sync(self._session)
         # The band goes back to describing THIS session. Dropping the overlay
@@ -41214,7 +41808,7 @@ class OperatorApp(App[None]):
         self._open_settings_view()
 
     def action_command_palette(self) -> None:
-        """Open the app's command palette (``ctrl+p``).
+        """Open the app's command palette (``ctrl+p`` by default).
 
         Overrides Textual's action of the same name for one reason: the
         framework pushes a bare ``CommandPalette``, whose placeholder and
@@ -41223,9 +41817,11 @@ class OperatorApp(App[None]):
         catalogue; every other behaviour (keys, list, selection, dismissal) is
         inherited unchanged.
 
-        The binding itself is Textual's ``COMMAND_PALETTE_BINDING`` (``ctrl+p``
-        on 8.2.8), injected at runtime — see ``docs/design/keymap.md`` §E.4
-        clause 5 for why an app binding cannot claim that key.
+        The binding is the app's OWN `keymap.command_palette` row (`ctrl+p`
+        shipped). Declaring that action in ``BINDINGS`` is what suppresses
+        Textual's injected `COMMAND_PALETTE_BINDING` binding — the injection
+        runs only while no binding carries the action — so the key is now
+        remappable; see ``docs/design/keymap.md`` §L.
         """
         if self.use_command_palette and not palette_is_open(self):
             self.push_screen(OperatorCommandPalette(id="--command-palette"))
@@ -41409,7 +42005,7 @@ class OperatorApp(App[None]):
         view.load(
             teams=self._settings_team_rows(),
             agents=self._settings_agent_rows(),
-            providers=self._settings_provider_rows(),
+            provider_states=self._settings_provider_rows(),
             provider_catalogue=self._settings_provider_catalogue(),
             model_catalogue=self._settings_model_catalogue(),
         )
@@ -41445,8 +42041,19 @@ class OperatorApp(App[None]):
                         aliases = tuple(str(alias) for alias in (getattr(row, "aliases", ()) or ()))
                         details[name.casefold()] = (
                             display_form(name, str(getattr(row, "label", "") or "")),
-                            (getattr(row, "description", "") or "").strip() or "no description",
-                            f"alias: {', '.join(aliases)}" if aliases else "",
+                            # Resolved to finished strings here, so the page
+                            # cannot re-translate them itself: `_apply_language`
+                            # re-runs this method and hands the rows back via
+                            # `SettingsView.set_teams` on a live switch. Aliases
+                            # are user-typed identifiers, so only the label is
+                            # copy — the joined names pass through untouched.
+                            (getattr(row, "description", "") or "").strip()
+                            or _t(_x.skills_team_no_description()),
+                            (
+                                _t(_x.skills_team_aliases(aliases=", ".join(aliases)))
+                                if aliases
+                                else ""
+                            ),
                         )
                 except Exception:  # noqa: BLE001 — labels are optional, rows are not
                     logger.debug("settings: team labels unavailable", exc_info=True)
@@ -41454,7 +42061,7 @@ class OperatorApp(App[None]):
                 display, summary, alias_fact = details.get(
                     team.name.casefold(), (team.name, team.description or "", "")
                 )
-                facts = team.detail or "team"
+                facts = team.detail or _t(_x.skills_team_fallback_facts())
                 if alias_fact:
                     facts = f"{facts} · {alias_fact}"
                 rows.append((display, facts, summary))
@@ -41462,36 +42069,41 @@ class OperatorApp(App[None]):
             logger.debug("settings: team rows unavailable", exc_info=True)
         return rows
 
-    def _settings_agent_rows(self) -> list[tuple[str, str, str]]:
+    def _settings_agent_rows(self) -> list[tuple[str, AgentFacts, str]]:
         """Agents as ``(display, facts, summary)`` for the settings pane.
 
-        The SAME shape ``_settings_team_rows`` returns, so the pane renders
-        both listings through one row renderer rather than carrying a second
-        layout for a second registry. The display form is UNBOUNDED here
+        Keep stable agent facts in this in-process snapshot: settings resolves
+        labels at paint time on language switches, without registry I/O. Teams
+        retain their legacy string adapter and the shared row layout.
+        The display form is UNBOUNDED here
         (mirroring the team pane): the pane truncates cells itself and the
         composed form is what a reader compares against the picker. Never
         raises: a broken registry renders as an empty list, and a settings
         page that crashed on a bad row would be unreachable exactly when it is
         needed.
         """
-        rows: list[tuple[str, str, str]] = []
+        from local_operator.agent_profiles import agent_listing_facts
+
+        rows: list[tuple[str, AgentFacts, str]] = []
         try:
-            for name, label, facts, summary in self._agent_profile_rows():
+            session = self._session
+            registry = getattr(session, "agent_registry", None) if session is not None else None
+            for name, label, facts, summary in agent_listing_facts(registry):
                 rows.append((self._agent_display_form(name, label), facts, summary))
         except Exception:  # noqa: BLE001 — a bad registry must not break the page
             logger.debug("settings: agent rows unavailable", exc_info=True)
         return rows
 
-    def _settings_provider_rows(self) -> list[tuple[str, str]]:
-        """Logged-in providers as ``(id, state)`` for the settings pane.
+    def _settings_provider_rows(self) -> list[ProviderStateRow]:
+        """Logged-in providers as immutable coded rows for the settings pane.
 
         The states come from the controller's ONE view (``view_rows``, through
-        :data:`_VIEW_STATE_COPY`) rather than a locally-invented vocabulary, so
+        the presentation resolver) rather than a locally-invented vocabulary, so
         this pane, ``/provider``, the ``/login`` picker and the desktop's census
         keep describing one situation with one set of words — the drift this
         surface already records having had.
         """
-        rows: list[tuple[str, str]] = []
+        rows: list[ProviderStateRow] = []
         providers = self._providers
         if providers is None:
             return rows
@@ -41505,7 +42117,7 @@ class OperatorApp(App[None]):
                     # the narrower "who am I logged in as", which is the half
                     # that bears on which default model will work.
                     continue
-                rows.append((definition.id, _VIEW_STATE_COPY[row.state]))
+                rows.append(ProviderStateRow(definition.id, row.state))
         except Exception:  # noqa: BLE001 — never crash the page on a store read
             logger.debug("settings: provider rows unavailable", exc_info=True)
         return rows
@@ -41821,6 +42433,8 @@ class OperatorApp(App[None]):
         Only installed profile rows are editable. A packaged starter is a
         discoverable template, not permission to create a shadow registry row.
         """
+        from dataclasses import fields
+
         from local_operator.agent_profiles import is_role, is_specialist, load_seed
         from local_operator.harness.subagent import configured_effort_tiers
         from local_operator.hub_sync.definition import definition_revision
@@ -41856,13 +42470,11 @@ class OperatorApp(App[None]):
                 return
             assert data is not None
             revision = definition_revision("agent", str(row.id), data)
-            initial = AgentDraft(
-                **{
-                    **data,
-                    "tools": ", ".join(data["tools"] or []),
-                    "effort": data["effort"] or "inherit",
-                }
-            )
+            # CAS signs the whole definition, including metadata this form cannot edit.
+            draft_fields = {field.name: data[field.name] for field in fields(AgentDraft)}
+            draft_fields["tools"] = ", ".join(data["tools"] or [])
+            draft_fields["effort"] = data["effort"] or "inherit"
+            initial = AgentDraft(**draft_fields)
         if self._agent_form is not None:
             # Do not discard an existing draft when an integration invokes a
             # second command while the full-page editor owns the keyboard.
@@ -41937,6 +42549,7 @@ class OperatorApp(App[None]):
                 # this save into a conversation-only row by defaulting session.
                 scope="global",
                 expected_definition_revision=revision,
+                user_prose_editor="tui",
             )
         except DefinitionRevisionMismatch:
             page.receipt(translate(keys.revision_changed()))
@@ -43144,6 +43757,12 @@ class OperatorApp(App[None]):
                     thread=False,
                     group="bridge-receiver-setting",
                 )
+            if message.key.startswith("vpn."):
+                self.run_worker(
+                    self._vpn_service_sync(),
+                    thread=False,
+                    group="vpn-service-setting",
+                )
             if message.key.startswith("notifications.sound."):
                 self._audition_sound_commit(message.key, message.value)
             if message.key == "tui.theme" and message.value:
@@ -43523,14 +44142,34 @@ class OperatorApp(App[None]):
             cost = "$—"
         else:
             cost = ""
+        # The COMPOSER's reading wins over the roster's when the page is the
+        # composer's target (docs/SUBAGENT_COMPOSER.md §4): `child_status` is
+        # the live spec after an operator `/model` or `/effort`, while the
+        # job row's `model_label`/`effort` are launch-time records that an
+        # operator switch does not rewrite. Fetched on demand, so until it
+        # lands the roster's reading stands.
+        model_label = stats.model_label
+        effort = str(getattr(job, "effort", None) or "")
+        composer_status = (
+            self._child_composer_status.get(job_id) if job_id == self._composer_target else None
+        )
+        if composer_status:
+            live_label = str((composer_status.get("model") or {}).get("label") or "")
+            if live_label:
+                model_label = live_label
+            effort = str(composer_status.get("effort") or "") or effort
         self._status.set_subagent(
             SubagentBand(
-                model_label=stats.model_label,
+                model_label=model_label,
                 requested_model_label=stats.requested_model_label,
                 label=strip_control_sequences(str(getattr(job, "label", "") or "")),
                 context_tokens=stats.context_tokens,
                 context_window=stats.context_window,
                 cost=cost,
+                # `⇢` marks the model/effort cells as the CHILD's — the one the
+                # composer now addresses — so the band never reads as the
+                # parent's while a send would go somewhere else (§4).
+                addressed=job_id == self._composer_target,
                 # The child's own effort tier, recorded at launch on
                 # `AsyncJob.effort`. Carried so the band names the level even
                 # for a child on a DIFFERENT model than the parent — the case
@@ -43539,7 +44178,7 @@ class OperatorApp(App[None]):
                 # recorded, and the band then falls back to inherit-if-same-
                 # model. Role is deliberately NOT carried: it is an identity
                 # fact the page title owns, not a property of the model segment.
-                effort=str(getattr(job, "effort", None) or ""),
+                effort=effort,
                 # No duration. The page's title carries the child's age three
                 # rows above this, and the band's right group was otherwise
                 # reproducing the row beneath it cell for cell. The band keeps
@@ -43586,6 +44225,493 @@ class OperatorApp(App[None]):
             # `Screen.subagent` chevron rule then states the same thing a
             # second time, because it is a property of the MODE.
             self.screen.set_focus(None)
+
+    # ------------------------------------------------------------------
+    # Composer → subagent (docs/SUBAGENT_COMPOSER.md §4)
+    # ------------------------------------------------------------------
+
+    def _set_composer_target(self, job_id: str | None) -> None:
+        """Point the composer at one child (or back at the conversation).
+
+        The ONE writer of ``_composer_target``. Parks the outgoing target's
+        draft — text and attachment map — under its own key and restores the
+        incoming target's, so a reader who hops into a child to ask it
+        something and comes back finds their own draft exactly as they left it,
+        and can never send a child's draft to the parent or vice versa.
+
+        Gives the composer back if an earlier mode left it read-only: the
+        subagent page used to hold it inert, and the aside's docstring still
+        describes that; this method is what replaced the greying. Focus goes to
+        the composer when a child is targeted — the page is where the reader is
+        looking and now also where Enter goes, so the caret belongs there. The
+        cost is that the footer's letter hints (`p`/`c`/`r`/`[`/`]`) become
+        mouse targets while the composer holds the caret; Esc still climbs.
+        """
+        try:
+            editor = self._editor()
+        except Exception:
+            return  # a stripped harness with no composer
+        previous = self._composer_target
+        if previous == job_id:
+            if job_id is not None:
+                # Re-opened on the same child (the 1 Hz refresh path): keep
+                # the draft, refresh only what the status strip reads.
+                self._fetch_child_composer_status(job_id)
+            return
+        # Park the OUTGOING draft only when it carries something: the dict is
+        # per child and children settle and are swept, so an empty entry per
+        # page visited would be a leak with no reader.
+        outgoing = (editor.text, editor.attachments())
+        if outgoing[0] or outgoing[1]:
+            self._composer_drafts[previous] = outgoing
+        else:
+            self._composer_drafts.pop(previous, None)
+        editor.clear_content()
+        self._composer_target = job_id
+        if editor.read_only or not editor.can_focus:
+            editor.read_only = False
+            editor.can_focus = True
+        draft_text, draft_attachments = self._composer_drafts.pop(job_id, ("", {}))
+        editor.load_text(draft_text)
+        # AFTER `load_text`: adoption re-keys onto the markers now in the
+        # buffer (same order `_close_aside` restores a stashed draft in).
+        editor.adopt_attachments(draft_attachments)
+        editor.placeholder = self._composer_placeholder_for(editor)
+        if job_id is not None:
+            self._fetch_child_composer_status(job_id)
+            # Focus moves to the composer only on a FIRST open (the page's
+            # mount hook, `focus_composer_for_page`). A RETARGET keeps the
+            # focus where the reader put it: a reader stepping siblings with
+            # `[`/`]` from the body must not have the second press land in the
+            # composer as a typed bracket, and a reader typing in the composer
+            # keeps the caret the same way.
+            if previous is None and self.focused is not editor:
+                editor.focus()
+
+    def focus_composer_for_page(self, view: SubagentView) -> bool:
+        """``SubagentView.on_mount``'s focus hook: the caret goes to the composer.
+
+        True when the composer took focus (the page then leaves its body
+        unfocused). Only while the composer actually addresses THAT page's
+        child — a mount the app did not retarget for (never, in practice, but
+        the contract is stated) keeps the old body focus. The trade the
+        focused composer makes is documented on `_set_composer_target`: the
+        footer's letter hints become mouse targets while the caret is in the
+        composer, and navigate again the moment it is not.
+        """
+        if self._composer_target is None or self._composer_target != view.job_id:
+            return False
+        try:
+            editor = self._editor()
+        except Exception:
+            return False
+        if editor.read_only or not editor.can_focus:
+            return False
+        editor.focus()
+        return True
+
+    def _composer_target_label(self, job_id: str | None = None) -> str:
+        """The child's display label for notices and the placeholder."""
+        job_id = job_id or self._composer_target
+        if not job_id:
+            return ""
+        comms = getattr(self._session, "_subagent_comms", None)
+        node = (
+            comms.node(job_id)
+            if comms is not None and callable(getattr(comms, "node", None))
+            else None
+        )
+        label = str(getattr(node, "label", "") or "")
+        if not label:
+            manager = getattr(self._session, "jobs", None)
+            job = manager.get(job_id) if manager is not None else None
+            label = str(getattr(job, "label", "") or "")
+        if not label:
+            # A relaunch keeps its predecessor's label (`comms.resume` passes
+            # `record.label`), so the hint is the truth the roster will confirm.
+            label = self._child_label_hints.get(job_id, "")
+        return strip_control_sequences(label or job_id)
+
+    def _child_composer_text(self, msg: Any) -> str:
+        from local_operator.i18n.text import tr
+
+        return str(tr("tui.subagent_composer")(msg))
+
+    def _fetch_child_composer_status(self, job_id: str) -> None:
+        """Refresh the child's model/effort snapshot for the status strip.
+
+        On demand (§3.5): the roster frames carry no effort rungs, so the
+        composer asks once when it targets the child and after every model
+        change. Best effort — a refusal (unknown job, old runtime) leaves the
+        strip reading the roster's own label, and an ``unknown op`` answer
+        latches the page's unsupported note.
+        """
+        session = self._session
+        fetch = getattr(session, "child_status", None)
+        if session is None or not callable(fetch):
+            return
+
+        async def run() -> None:
+            try:
+                payload = await cast(Callable[..., Awaitable[Any]], fetch)(job_id)
+            except RuntimeError as error:
+                if self._is_unknown_child_op(error):
+                    self._note_child_ops_unsupported()
+                return
+            except Exception:  # noqa: BLE001 — a status read must never take the app down
+                return
+            if isinstance(payload, dict):
+                self._child_composer_status[job_id] = payload
+                if self._composer_target == job_id:
+                    self._refresh_band()
+
+        self.run_worker(run(), group="child-composer", exclusive=False)
+
+    @staticmethod
+    def _is_unknown_child_op(error: BaseException) -> bool:
+        """An owner older than the child-op family answers ``unknown op``."""
+        text = str(error)
+        return text.startswith("unknown op") and "child_" in text
+
+    def _note_child_ops_unsupported(self) -> None:
+        view = self._subagent_view
+        if view is not None:
+            view.set_composer_unsupported(True)
+
+    def _child_composer_resume_armed(self, job_id: str) -> bool:
+        """Whether the next send to ``job_id`` relaunches it (§3.1 "wake").
+
+        Read off the PAGE's own state so the footer note and the press agree
+        — the note says "sending will resume" exactly when this is True. A
+        ``child_not_live`` refusal also arms it for the one job it named, so a
+        child that settled between paint and press resumes on the NEXT press
+        (the refusal's notice says so) rather than being refused twice.
+        """
+        if job_id in self._child_resume_armed:
+            return True
+        view = self._subagent_view
+        if view is None or view.job_id != job_id:
+            return False
+        return view.composer_state() in ("paused", "settled")
+
+    def _hand_back_to_composer(self, text: str, attachments: Mapping[int, Marked]) -> None:
+        """Return a refused child message to the composer, if it is free."""
+        try:
+            editor = self._editor()
+        except Exception:
+            return
+        if editor.text.strip():
+            return  # a newer draft is in the buffer; the refusal row keeps the text
+        editor.forget_prompt(text)
+        editor.load_text(text)
+        editor.adopt_attachments(attachments)
+        editor.move_cursor(editor._end_of_buffer())
+
+    def _submit_to_child(
+        self,
+        job_id: str,
+        text: str,
+        images: list[ImageContent],
+        attachments: Mapping[int, Marked] | None,
+        *,
+        sent: str,
+        delivery: str | None,
+    ) -> None:
+        """Send one composer row to the targeted child (``child_input``).
+
+        The child-page twin of :meth:`_submit_prompt`'s steer arm. The row is
+        painted on the PAGE (echo, actor "You"), never in the main transcript
+        hidden under it; the chord's ``delivery`` rides as-is; ``resume`` is
+        set only when the page shows the child settled/paused, so a stale
+        snapshot never relaunches a child nobody saw settle (§3.1). The ack's
+        ``job_id`` is canonical: on ``resumed`` the page, draft key and status
+        re-key to the new id.
+        """
+        session = self._session
+        view = self._subagent_view
+        send = getattr(session, "child_input", None)
+        if session is None or view is None or view.job_id != job_id:
+            return
+        if not callable(send):
+            # A session object without the op family at all (a build older
+            # than the feature, or a reduced test double): the note is the
+            # honest answer and the text is not lost.
+            self._note_child_ops_unsupported()
+            self._hand_back_to_composer(text, dict(attachments or {}))
+            return
+        from local_operator.session.session import stamp_tui_composer_steer
+
+        message = Message.user(sent, images)
+        stamp_tui_composer_steer(message)
+        mode = delivery or self._busy_delivery_mode()
+        resume = self._child_composer_resume_armed(job_id)
+        held_attachments = dict(attachments or {})
+        view.echo_operator_message(message.id, text, delivery=mode)
+        view.clear_composer_notice()
+        label = self._composer_target_label(job_id)
+        t = self._child_composer_text
+        k = tui_subagent_composer
+
+        async def run() -> None:
+            from local_operator.session.errors import ChildInputRefused
+
+            try:
+                result = await cast(Callable[..., Awaitable[Any]], send)(
+                    job_id, message, delivery=mode, resume=resume
+                )
+            except ChildInputRefused as refusal:
+                view.remove_operator_echo(message.id)
+                self._hand_back_to_composer(text, held_attachments)
+                if refusal.code == "child_not_live" and refusal.resumable:
+                    self._child_resume_armed.add(job_id)
+                    view.set_composer_notice(t(k.refused_child_not_live(label=label)), "warning")
+                    self._refresh_subagent_view(job_id)
+                else:
+                    view.set_composer_notice(
+                        t(k.refused_generic(label=label, detail=refusal.detail or refusal.code)),
+                        "warning",
+                    )
+                return
+            except Exception as error:  # noqa: BLE001 — every refusal keeps the text
+                view.remove_operator_echo(message.id)
+                self._hand_back_to_composer(text, held_attachments)
+                if self._is_unknown_child_op(error):
+                    self._note_child_ops_unsupported()
+                else:
+                    view.set_composer_notice(
+                        t(k.refused_generic(label=label, detail=str(error))), "warning"
+                    )
+                return
+            self._child_resume_armed.discard(job_id)
+            outcome = str(result.get("outcome", "")) if isinstance(result, dict) else ""
+            if outcome == "resumed":
+                new_id = str(result.get("job_id") or job_id)
+                view.set_composer_notice(t(k.receipt_resumed(label=label)), "note")
+                if new_id != job_id:
+                    self._rekey_child_composer(job_id, new_id)
+                return
+            if outcome == "queued":
+                view.set_composer_notice(t(k.receipt_queued(label=label)), "note")
+                return
+            # ``injected``: recallable until the child drains it. The TYPED
+            # text rides along: `message.text` may already be the envelope.
+            self._held_child_steers.append((job_id, message, held_attachments, text))
+            view.set_composer_notice(t(k.receipt_injected(label=label)), "note")
+
+        self.run_worker(run(), group="child-composer", exclusive=False)
+
+    def _rekey_child_composer(self, old_id: str, new_id: str) -> None:
+        """After ``outcome: resumed`` the ack's id is canonical (§3.5).
+
+        The page, the draft key, the status snapshot and the held steers all
+        follow the new id; the old one is kept only as the alias ``comms``
+        resolves. ``_open_subagent_view`` retargets the page and, through
+        ``_set_composer_target``, the composer.
+        """
+        if old_id in self._composer_drafts:
+            self._composer_drafts[new_id] = self._composer_drafts.pop(old_id)
+        if old_id in self._child_composer_status:
+            self._child_composer_status[new_id] = self._child_composer_status.pop(old_id)
+        self._child_resume_armed.discard(old_id)
+        # Resolved BEFORE the page retargets, while the old id still names a
+        # roster row this side knows.
+        self._child_label_hints[new_id] = self._composer_target_label(old_id)
+        self._held_child_steers = [
+            (new_id if held_id == old_id else held_id, message, atts, typed)
+            for held_id, message, atts, typed in self._held_child_steers
+        ]
+        self._open_subagent_view(new_id)
+        self._refresh_subagent_view(new_id)
+
+    def _recall_child_steer(self) -> bool:
+        """Esc on a child's page: lift the newest queued operator steer back.
+
+        True when the press was SPENT — a steer was recalled, or the recall
+        declined with a row saying why — so the caller does not also climb
+        the page or stop anything. False when there was nothing to recall.
+        """
+        job_id = self._composer_target
+        session = self._session
+        view = self._subagent_view
+        recall = getattr(session, "child_recall", None)
+        if job_id is None or session is None or view is None or not callable(recall):
+            return False
+        # A held row whose journal twin has landed on the page was READ by the
+        # child: it is no longer recallable, and keeping it would make Esc
+        # "recall" a delivered steer (echo gone, text reloaded, press spent)
+        # before climbing out (round 1, m2). Pruned here, on the press, from
+        # the page's own confirmation set rather than on every roster tick.
+        confirmed = getattr(view, "delivered_operator_echoes", None)
+        delivered: set[str] = (
+            set(cast(Callable[[], set[str]], confirmed)()) if callable(confirmed) else set()
+        )
+        if delivered:
+            self._held_child_steers = [
+                entry
+                for entry in self._held_child_steers
+                if not (entry[0] == job_id and str(entry[1].id) in delivered)
+            ]
+        held = [entry for entry in self._held_child_steers if entry[0] == job_id]
+        if not held:
+            return False
+        _, message, attachments, typed = held[-1]
+        editor = self._editor()
+        if editor.text.strip():
+            # Same rule as the parent recall: a half-typed draft is never
+            # displaced on the cancel key, and the decline says so.
+            self._replace_stop_notice(RECALL_DECLINE_NOTICE, "note")
+            return True
+        # The text as typed, never `message.text`: on the owner path the
+        # Message now carries the `<operator-message>` envelope (M3).
+        row_text = typed
+        editor.forget_prompt(row_text)
+        editor.load_text(row_text)
+        editor.adopt_attachments(attachments)
+        editor.move_cursor(editor._end_of_buffer())
+        self._held_child_steers.remove(held[-1])
+        view.remove_operator_echo(message.id)
+        view.clear_composer_notice()
+
+        async def run() -> None:
+            try:
+                taken = bool(
+                    await cast(Callable[..., Awaitable[Any]], recall)(job_id, str(message.id))
+                )
+            except Exception as error:  # noqa: BLE001
+                if self._is_unknown_child_op(error):
+                    self._note_child_ops_unsupported()
+                taken = False
+            if not taken:
+                # Already drained at a boundary; the composer keeps the text
+                # (the same posture as `RECALL_UNCONFIRMED_NOTICE`).
+                view.set_composer_notice(RECALL_UNCONFIRMED_NOTICE, "warning")
+
+        self.run_worker(run(), group="child-composer", exclusive=False)
+        return True
+
+    def _pause_child(self, job_id: str) -> None:
+        """Stop on a child's page = pause (resumable), per §9."""
+        session = self._session
+        view = self._subagent_view
+        pause = getattr(session, "child_pause", None)
+        if session is None or view is None or not callable(pause):
+            return
+        label = self._composer_target_label(job_id)
+        t = self._child_composer_text
+        k = tui_subagent_composer
+
+        async def run() -> None:
+            from local_operator.session.errors import ChildInputRefused
+
+            try:
+                await cast(Callable[..., Awaitable[Any]], pause)(
+                    job_id, reason="stopped from the composer"
+                )
+            except ChildInputRefused as refusal:
+                view.set_composer_notice(
+                    t(k.refused_generic(label=label, detail=refusal.detail or refusal.code)),
+                    "warning",
+                )
+                return
+            except Exception as error:  # noqa: BLE001
+                if self._is_unknown_child_op(error):
+                    self._note_child_ops_unsupported()
+                else:
+                    view.set_composer_notice(
+                        t(k.refused_generic(label=label, detail=str(error))), "warning"
+                    )
+                return
+            # The pause drains the child's queue with it: nothing held is
+            # recallable any more.
+            self._held_child_steers = [e for e in self._held_child_steers if e[0] != job_id]
+            view.set_composer_notice(t(k.receipt_paused(label=label)), "note")
+            self._refresh_subagent_view(job_id)
+
+        self.run_worker(run(), group="child-composer", exclusive=False)
+
+    def _child_composer_live(self, job_id: str) -> bool:
+        """Whether Stop on the page has a live child to pause."""
+        view = self._subagent_view
+        if view is None or view.job_id != job_id:
+            return False
+        return view.composer_state() in ("live", "pending")
+
+    def _set_child_model(
+        self,
+        job_id: str,
+        *,
+        provider: str | None = None,
+        model_id: str | None = None,
+        effort: str | None = None,
+    ) -> None:
+        """``/model`` / ``/effort`` / effort cycle on the targeted child.
+
+        Bypasses the delegating model's ``model_choice`` gate by design (the
+        operator is not the model). The ack carries the child's new label,
+        effort and rungs; they land in the status snapshot the strip reads.
+        """
+        session = self._session
+        view = self._subagent_view
+        setter = getattr(session, "child_set_model", None)
+        label = self._composer_target_label(job_id)
+        t = self._child_composer_text
+        k = tui_subagent_composer
+        if session is None or view is None:
+            return
+        if not callable(setter):
+            self._note_child_ops_unsupported()
+            return
+
+        async def run() -> None:
+            from local_operator.session.errors import ChildInputRefused
+
+            try:
+                result = await cast(Callable[..., Awaitable[Any]], setter)(
+                    job_id, provider=provider, model_id=model_id, effort=effort
+                )
+            except ChildInputRefused as refusal:
+                view.set_composer_notice(
+                    t(k.refused_model(label=label, detail=refusal.detail or refusal.code)),
+                    "warning",
+                )
+                return
+            except Exception as error:  # noqa: BLE001
+                if self._is_unknown_child_op(error):
+                    self._note_child_ops_unsupported()
+                else:
+                    view.set_composer_notice(
+                        t(k.refused_model(label=label, detail=str(error))), "warning"
+                    )
+                return
+            if isinstance(result, dict):
+                status = dict(self._child_composer_status.get(job_id, {}))
+                model_label = str(result.get("model_label") or "")
+                if model_label:
+                    status["model"] = {**(status.get("model") or {}), "label": model_label}
+                status["effort"] = str(result.get("effort") or "")
+                status["effort_choices"] = list(result.get("effort_choices") or [])
+                self._child_composer_status[job_id] = status
+                if effort is not None:
+                    view.set_composer_notice(
+                        t(k.model_effort_set(label=label, effort=status["effort"] or "auto")),
+                        "note",
+                    )
+                elif model_label:
+                    view.set_composer_notice(
+                        t(k.model_switched(label=label, model=model_label)), "note"
+                    )
+            self._refresh_band()
+            self._refresh_subagent_view(job_id)
+
+        self.run_worker(run(), group="child-composer", exclusive=False)
+
+    def _child_effort_levels(self, job_id: str) -> tuple[str, ...]:
+        status = self._child_composer_status.get(job_id) or {}
+        return tuple(str(rung) for rung in status.get("effort_choices") or ())
+
+    def _child_effort(self, job_id: str) -> str:
+        status = self._child_composer_status.get(job_id) or {}
+        return str(status.get("effort") or "")
 
     def _job_count(self, kind: str) -> int:
         """Jobs of one ``kind`` the band counts — ``task`` (subagents),
@@ -44043,6 +45169,13 @@ class OperatorApp(App[None]):
                 # `display` flags and the repaint are owed — the segments
                 # re-read themselves on it.
                 self._apply_composer_settings()
+            if "display.transcript_display" in changed:
+                # The /settings row's and `/transcript`'s live half, silent like
+                # the other local applies: both surfaces already showed their
+                # own result. NOT folded into the composer arm above — the
+                # transcript mode is not a band widget and must also apply from
+                # the disk branch below.
+                self._apply_transcript_display()
             if "language" in changed:
                 # The /settings row's live half. Silent, like the other local
                 # applies: the page (or the /language command, whose echo this
@@ -44215,6 +45348,11 @@ class OperatorApp(App[None]):
             self._apply_sidebar_settings()
         if "display.dock" in changed:
             self._apply_dock_density()
+        if "display.transcript_display" in changed:
+            # After the `settings_reload` above, deliberately: the mode is read
+            # through `tui.settings`, whose cache that reload just dropped, so
+            # applying before it would hand the view the PREVIOUS mode.
+            self._apply_transcript_display()
         if any(key.startswith(_keymap.KEYMAP_PREFIX) for key in changed):
             # The other half of the pair above: a write from ANOTHER pane or
             # from `lop config edit`. Announces, because this user did not act
@@ -44451,7 +45589,7 @@ class OperatorApp(App[None]):
         if not announce or self._gate_is_owned_elsewhere():
             return _ApprovalsFollow("", False)
         return (
-            _ApprovalsFollow("tool approvals now auto — every tool runs without asking", False)
+            _ApprovalsFollow(f"tool approvals now auto — {AUTO_MODE_EFFECT}", False)
             if wanted_auto
             else _ApprovalsFollow("tool approvals now ask — tools prompt before running", False)
         )
@@ -44517,7 +45655,9 @@ class OperatorApp(App[None]):
         except Exception:  # noqa: BLE001 — a note is never worth a broken prompt
             logger.debug("the parked approval card could not be annotated", exc_info=True)
 
-    def _system_notice(self, body: str, kind: NoticeKind = "info") -> None:
+    def _system_notice(
+        self, body: str, kind: NoticeKind = "info", *, wrap_atoms: tuple[str, ...] = ()
+    ) -> None:
         """A notice about the HARNESS that leaves the empty state intact.
 
         Separate from :meth:`_notice` because the two answer different questions.
@@ -44533,10 +45673,15 @@ class OperatorApp(App[None]):
         (``NoticeFn``); a caller that must keep the block calls
         :meth:`_system_notice_block` instead.
         """
-        self._system_notice_block(body, kind)
+        self._system_notice_block(body, kind, wrap_atoms=wrap_atoms)
 
     def _system_notice_block(
-        self, body: str, kind: NoticeKind = "info", *, fold_width: int = 0
+        self,
+        body: str,
+        kind: NoticeKind = "info",
+        *,
+        fold_width: int = 0,
+        wrap_atoms: tuple[str, ...] = (),
     ) -> NoticeBlock:
         """The same notice, handing back the block it created.
 
@@ -44557,7 +45702,7 @@ class OperatorApp(App[None]):
         1, Q1 measured it on the real fixture: nine rows at ``[2,1,2,2,1,1,1,2,2]``
         with ``gap-above`` on all of them, then all 1 row with one gap.
         """
-        block = NoticeBlock(body, kind, fold_width=fold_width)
+        block = NoticeBlock(body, kind, fold_width=fold_width, wrap_atoms=wrap_atoms)
         # While the boot CARD is up the notice is part of a centred composition;
         # below the card threshold the input is a full-width bar and the spine is
         # the axis everything shares. `_append_block` recomputes the boot layout
@@ -45483,6 +46628,20 @@ class OperatorApp(App[None]):
         # refusal always meant: would this write reach the runtime's machine?
         if command == "/model" and arg.strip().lower().split(" ")[0] == "default":
             remote_capability = None
+        # ``/model <p>/<id>`` and ``/effort`` WHILE THE COMPOSER ADDRESSES A
+        # CHILD (docs/SUBAGENT_COMPOSER.md §4) are pulled back to the local
+        # handlers, which route them to the CHILD through ``child_set_model``
+        # (over the socket on a follower). Routed as the owner's own slash
+        # they would switch the PARENT's model — measured on an attached
+        # viewer: `/effort low` on a child's page answered with the parent
+        # model's ladder refusal in the main transcript.
+        if (
+            command in {"/model", "/effort"}
+            and self._composer_target is not None
+            and self._subagent_view is not None
+            and arg.strip().lower().split(" ")[0] not in {"default", "saved", "--all"}
+        ):
+            remote_capability = None
         # ``/team chart`` is the same shape: the org chart is a VIEW this
         # terminal paints, so charting is pulled back to the local handler
         # while every other ``/team`` form routes to the owner that holds the
@@ -45669,6 +46828,14 @@ class OperatorApp(App[None]):
             # ...and for the ``/model default`` pullback, which is a local
             # config write rather than an unadvertised command.
             and not (command == "/model" and arg.strip().lower().split(" ")[0] == "default")
+            # ...and for the child-page pullback of `/model <p>/<id>` and
+            # `/effort`: those reach the owner through `child_set_model` on
+            # the control socket, not as the owner's own slash.
+            and not (
+                command in {"/model", "/effort"}
+                and self._composer_target is not None
+                and self._subagent_view is not None
+            )
         ):
             # A command the registry classifies as shared (not follower-local)
             # that the owner's capability list does NOT advertise would fall
@@ -45757,6 +46924,8 @@ class OperatorApp(App[None]):
             self._cmd_theme(arg, notice)
         elif command == "/language":
             self._cmd_language(arg, notice)
+        elif command == "/transcript":
+            self._cmd_transcript(arg, notice)
         elif command == "/provider":
             self._cmd_providers(notice)
         elif command == "/sidebar":
@@ -45837,6 +47006,8 @@ class OperatorApp(App[None]):
             self._cmd_highlights(arg, notice)
         elif command == "/copy":
             self._cmd_copy(notice)
+        elif command == "/ask":
+            self._cmd_ask(arg, notice)
         elif command == "/links":
             self._cmd_links(notice)
         elif command == "/approvals":
@@ -45865,6 +47036,8 @@ class OperatorApp(App[None]):
             self._cmd_logout(arg, notice)
         elif command == "/credential":
             self._cmd_credential(arg, notice)
+        elif command == "/guard":
+            self._cmd_guard(arg, notice)
         elif command == "/team":
             self._cmd_team(arg, notice, attachments)
         elif command == "/aida":
@@ -46894,6 +48067,24 @@ class OperatorApp(App[None]):
             # on this route and on the keystroke route alike.
             self._open_model_picker()
             return
+        # WHILE THE COMPOSER ADDRESSES A CHILD (docs/SUBAGENT_COMPOSER.md §4) a
+        # selector switches the CHILD's model, as the operator, through
+        # `child_set_model`. Only the plain `/model <provider>/<id>` form: the
+        # persisting words (`default`, `saved`, `--all`) are about THIS
+        # session's configuration and keep their meaning, so a reader on a
+        # child page is never one typo from rewriting their own default.
+        child = self._composer_target
+        lowered_head = arg.strip().lower().split(" ")[0]
+        if (
+            child is not None
+            and self._subagent_view is not None
+            and lowered_head not in ("default", "saved", "--all")
+            and "/" in arg
+        ):
+            provider, _, model_id = arg.strip().partition("/")
+            if provider and model_id:
+                self._set_child_model(child, provider=provider, model_id=model_id)
+                return
         # ``/model default [<provider>/<id>]`` PERSISTS the choice as the boot
         # default (config ``hosting`` + ``model_name``), so later launches
         # open on it. Distinct from ``/model <p>/<id>``, which only switches
@@ -47028,6 +48219,15 @@ class OperatorApp(App[None]):
                 self._system_notice("usage: /model default <provider>/<model-id>", "warning")
                 return
         provider, sep, model_id = target.partition("/")
+        if _rehome and sep and not model_id:
+            from local_operator.model.defaults import (
+                OAUTH_SUGGESTED_MODELS,
+                default_model_for,
+            )
+            from local_operator.paths import config_dir
+
+            if provider in OAUTH_SUGGESTED_MODELS:
+                model_id = default_model_for(provider, config_dir=config_dir()) or ""
         if not sep or not model_id:
             self._system_notice(
                 "usage: /model <provider>/<model-id> (e.g. openrouter/deepseek/deepseek-chat)",
@@ -47852,7 +49052,7 @@ class OperatorApp(App[None]):
         self._run_session_transition(self._boot_after_setup())
 
     def _footer_persist_hint(self) -> str:
-        """``PERSIST_HINT`` for the picker footer, or "" where it cannot be run.
+        """The persistence clause HANDLE for the picker footer, or "" where it cannot run.
 
         The footer's half of U12. The notice above the list stops naming
         `/model default` in the no-hosting and unknown-hosting setup variants
@@ -47873,12 +49073,29 @@ class OperatorApp(App[None]):
         whose launches it should govern" refusal. That case is pre-existing and
         outside #641's scope — recorded here rather than fixed so the next
         reader does not take the coupling for wider than it is.
+
+        THE RETURN VALUE IS A MARKER, NOT THE SENTENCE. The clause is copy with
+        an audited key in every shipped locale (``tui.model_persistence.persist``),
+        and this method's string is only ever handed to
+        ``ModelPicker.set_rows(status=…)``, whose consumer is the WIDGET's paint.
+        The app composes the status when it populates the list; the footer is
+        repainted later on events the app never sees (a resize, a scroll, a
+        keystroke, a locale move), so an English sentence baked in here kept
+        painting English after a language switch — the last authored-English
+        surface behind a localized interface. The marker defers the resolution to
+        that paint, in the active locale; see ``model_picker.PERSIST_CLAUSE_MARKER``.
+
+        ``PERSIST_HINT`` is untouched and still the ENGLISH adapter for the legacy
+        CLI/help/receipt consumers (the catalogue's own note names them), and
+        ``PERSIST_HINT_PREFIX`` still recognises a string that carries it. Neither
+        is fed to, nor fed by, this marker: the prefix parser never sees the
+        marker or a translated clause.
         """
         if self._setup_state and not self._model_missing_for:
             return ""
-        return PERSIST_HINT
+        return PERSIST_CLAUSE_MARKER
 
-    def _persist_hint_notice(self) -> str:
+    def _persist_hint_notice(self, *, label: str | None = None) -> str:
         """The line a bare ``/model`` prints above the list.
 
         It says the one thing the picker cannot: that a pick is session-scoped
@@ -47897,6 +49114,17 @@ class OperatorApp(App[None]):
         names is one the user has to already know), and that the default is
         also editable on the settings page, which is the discoverable route for
         a user who did not arrive with a command in mind.
+
+        THAT PARAGRAPH IS NOW HISTORY, AND STILL THE RIGHT REASON (the footer
+        localization slice). The picker footer no longer prints ``PERSIST_HINT``:
+        it prints ``tui.model_persistence.persist``, resolved at paint time from
+        the marker ``model_picker.PERSIST_CLAUSE_MARKER``, and in several shipped
+        locales that clause is LONGER than the English one. So the 43-cell
+        arithmetic below describes the English adapter this notice used to
+        duplicate, not today's footer row — and the conclusion stands unweakened:
+        the footer is a fixed-width row that truncates, the notice is the surface
+        that wraps, so the pair belongs here. ``PERSIST_HINT`` itself is unchanged
+        for the legacy CLI/help/receipt consumers.
 
         The measurement above is about the NOTICE's own last row and about
         command names spanning a fold — nothing stronger (QA round 1, Q1). An
@@ -48009,11 +49237,16 @@ class OperatorApp(App[None]):
         the primary next step it always was. Pinned by
         `test_the_model_notice_in_dead_end_setup_variants_names_only_settings`.
         """
-        session = self._session
-        label = session.model_label if session is not None else ""
-        # Named once: it is the one clause every variant below shares, and the
-        # wrap analysis above measured this exact string.
-        settings_clause = "/settings edits the boot default too"
+        if label is None:
+            session = self._session
+            label = session.model_label if session is not None else ""
+        # Resolve only this new opening, never historical transcript content.
+        # One locale snapshot keeps the clauses and their carrier consistent;
+        # the next opening follows a live language change without translating
+        # import-time PERSIST_HINT, which legacy CLI/footer parsers still own.
+        locale = active_locale()
+        settings_clause = _model_persistence_keys.settings().envelope(locale=locale)["text"]
+        persist_clause = _model_persistence_keys.persist().envelope(locale=locale)["text"]
         # `/model saved` sits at its clause's END, which is what removes the
         # split: as the clause's FIRST word it sat one word from the `·` seam
         # and broke across the fold at 4 of the 27 rendered label x width
@@ -48031,18 +49264,23 @@ class OperatorApp(App[None]):
         # naming an occasion to use it (UX review round 2, U6), and it measures
         # better on both width families, not worse: pristine C3 3 -> 2 and
         # non-empty C2 5 -> 3, with C1 and pristine C2 still 0.
-        saved_clause = "switch to the boot default with /model saved"
+        saved_clause = _model_persistence_keys.saved().envelope(locale=locale)["text"]
         if self._setup_state and not self._model_missing_for:
             # No hosting / unknown hosting: every `/model` route refuses here,
             # so the notice must not name one. `/settings` is the live escape.
             routes = settings_clause
         elif self._setup_state:
-            routes = f"{PERSIST_HINT} · {settings_clause}"
+            routes = f"{persist_clause} · {settings_clause}"
         else:
-            routes = f"{PERSIST_HINT} · {saved_clause} · {settings_clause}"
+            routes = f"{persist_clause} · {saved_clause} · {settings_clause}"
         if not label:
             return routes
-        return f"model: {label} — {routes}"
+        # The model label is an opaque machine identifier, not markup or copy.
+        # Keep it unchanged inside the existing plain-text notice envelope;
+        # dedup still compares rendered text and skips the pinned working tail.
+        return _model_persistence_keys.with_model(label=label, routes=routes).envelope(
+            locale=locale
+        )["text"]
 
     # -- reasoning effort ---------------------------------------------------
     def _effort_levels(self) -> tuple[str, ...]:
@@ -48452,7 +49690,8 @@ class OperatorApp(App[None]):
         rendered = " ".join(
             f"{self.EFFORT_MARK}{name}" if name == marked else name for name in rungs
         )
-        return f"reasoning effort: {rendered} — shift+tab cycles, this conversation"
+        cycle_key = _keymap.painted_key("keymap.cycle_effort", self._keymap)
+        return f"reasoning effort: {rendered} — {cycle_key} cycles, this conversation"
 
     def _cmd_effort(self, arg: str, notice: NoticeFn) -> None:
         """``/effort`` — list this model's levels; ``/effort <level>`` — set one.
@@ -48485,6 +49724,48 @@ class OperatorApp(App[None]):
         settings row is (U2).
         """
         session = self._session
+        # WHILE THE COMPOSER ADDRESSES A CHILD (docs/SUBAGENT_COMPOSER.md §4)
+        # the dial is the CHILD's: its rungs come from the `child_status`
+        # snapshot (per-model, fetched on target; §3.5), the set goes through
+        # `child_set_model`, and the parent's own effort is not touched.
+        child = self._composer_target
+        if child is not None and self._subagent_view is not None:
+            child_levels = self._child_effort_levels(child)
+            child_label = self._composer_target_label(child)
+            t = self._child_composer_text
+            k = tui_subagent_composer
+            if not child_levels:
+                self._subagent_view.set_composer_notice(
+                    t(k.model_effort_unavailable(label=child_label)), "warning"
+                )
+                return
+            wanted = arg.strip().lower()
+            if not wanted:
+                self._subagent_view.set_composer_notice(
+                    t(
+                        k.model_effort_listing(
+                            label=child_label,
+                            current=self._child_effort(child) or "auto",
+                            levels=" ".join(child_levels),
+                        )
+                    ),
+                    "note",
+                )
+                return
+            if wanted != "auto" and wanted not in child_levels:
+                self._subagent_view.set_composer_notice(
+                    t(
+                        k.model_effort_listing(
+                            label=child_label,
+                            current=self._child_effort(child) or "auto",
+                            levels=" ".join(child_levels),
+                        )
+                    ),
+                    "warning",
+                )
+                return
+            self._set_child_model(child, effort=wanted)
+            return
         spec = _model_spec(session)
         if session is None or spec is None:
             self._system_notice("session is still starting…", "warning")
@@ -48796,6 +50077,68 @@ class OperatorApp(App[None]):
         # Composed AFTER the switch, so the receipt itself is in the new language.
         notice(_lang_t(_lang_keys.saved(key=key, tag=active, name=language_native_name(active))))
 
+    def _cmd_transcript(self, arg: str, notice: NoticeFn) -> None:
+        """``/transcript`` — show the layout mode; ``/transcript <mode>`` — set it.
+
+        The command is the DISCOVERABLE half of the ``display.transcript_display``
+        setting; the ``/settings`` row (Appearance) is the other, and both write
+        the same config key through ``settings_io.write_setting`` — one truth, so
+        the row, this command and the transcript layer cannot disagree. A switch
+        PERSISTS and applies live: ``_apply_transcript_display`` runs here for
+        the no-watcher case (a headless test, a CLI-hosted app) and again from
+        ``_on_config_change``'s local branch, where being handed the same value
+        twice is a no-op.
+
+        The receipt names the mode's LABEL ("By response"), never the stored
+        token: the label is the words the settings row paints, so the two
+        surfaces spell a mode the same way in every language. A value outside
+        the enum gets the two accepted tokens rather than a traceback, the same
+        shape ``/language`` uses for an unknown tag.
+        """
+        from local_operator import settings_io
+        from local_operator.i18n.keys import tui_transcript_display as display_copy
+        from local_operator.i18n.keys import (
+            wire_settings_transcript_display as setting_copy,
+        )
+        from local_operator.tui.settings import (
+            TRANSCRIPT_DISPLAY_MODES,
+            transcript_display_mode,
+        )
+
+        say = tr("tui.transcript_display")
+        # The setting's own child namespace, not its parent: a `tr` resolver
+        # reads ONE catalogue file, so `tr("wire.settings")` would not see a
+        # key that lives in `wire.settings.transcript_display`.
+        describe_mode = tr("wire.settings.transcript_display")
+        labels = {
+            "by-turn": describe_mode(setting_copy.choice_by_turn_label()),
+            "by-response": describe_mode(setting_copy.choice_by_response_label()),
+        }
+        wanted = arg.strip().casefold()
+        if not wanted:
+            notice(say(display_copy.usage(mode=str(labels[transcript_display_mode()]))))
+            return
+        if wanted not in TRANSCRIPT_DISPLAY_MODES:
+            notice(
+                say(display_copy.unknown(echo=_quoted_echo_within_cells(arg.strip()))),
+                "warning",
+            )
+            return
+        setting = settings_io.resolve_key("display.transcript_display")
+        if setting is None:  # pragma: no cover - the registry owns the key
+            notice(say(display_copy.save_failed(reason="unregistered key")), "warning")
+            return
+        try:
+            from local_operator.config import ConfigManager
+            from local_operator.paths import config_dir
+
+            settings_io.write_setting(ConfigManager(config_dir()), setting, wanted)
+        except Exception as error:  # noqa: BLE001 - reported to the user verbatim
+            notice(say(display_copy.save_failed(reason=str(error))), "warning")
+            return
+        self._apply_transcript_display()
+        notice(say(display_copy.set(mode=str(labels[wanted]))))
+
     def _apply_language(self, locale: str) -> None:
         """Point every rendering surface at ``locale``, live (slice C).
 
@@ -48820,16 +50163,17 @@ class OperatorApp(App[None]):
         # The composer's PAINTED placeholder is a property on the widget, not a
         # render-time lookup, so a locale move leaves it in the old language. It
         # is a SHARED channel (bang-mode, the aside, read-only, the credential
-        # prompt and the setup cue all write it), so only a composer still
-        # showing the RESTING invitation is repainted: comparing against the
-        # pre-switch resting text keeps another mode's placeholder untouched.
+        # prompt and the setup cue all write it). Repaint the read-only hint as
+        # well as the RESTING invitation: its keyed prose must follow a locale
+        # move even while the page owns focus. Other modes retain their copy;
+        # comparing the resting text avoids overwriting a credential prompt.
         try:
             composer = self.query_one(Editor)
         except Exception:  # noqa: BLE001 — not mounted yet (boot, teardown)
             composer = None
         resting_before = composer.resting_placeholder if composer is not None else ""
         i18n_text.set_active_locale(locale)
-        if composer is not None and composer.placeholder == resting_before:
+        if composer is not None and (composer.read_only or composer.placeholder == resting_before):
             composer.placeholder = self._composer_placeholder_for(composer)
         # The slash registry re-materialises its own descriptions in place (its
         # ``register_refresh`` hook), which reaches ``/help`` because that block
@@ -48840,6 +50184,18 @@ class OperatorApp(App[None]):
         # call, so the rows on screen repaint rather than waiting for the next
         # keystroke (QA round 1, Q1). Silent when no editor is mounted.
         self._refresh_offered_commands()
+        # The model picker's FOOTER is painted text too, and its persistence
+        # clause is resolved by the WIDGET at paint time
+        # (``model_picker.PERSIST_CLAUSE_MARKER``) rather than baked into the
+        # status the app hands it — so an open `/model` list has to be repainted
+        # here or it keeps the previous language until an unrelated event
+        # redraws it. `refresh_locale` re-renders only what the widget already
+        # holds: no catalogue read (that is ``_populate_model_picker``, which
+        # also dispatches the live-refresh worker) and no provider request, so a
+        # locale move still costs one paint.
+        picker = composer.model_picker if composer is not None else None
+        if picker is not None and picker.is_open():
+            picker.refresh_locale()
         # Localized transcript furniture is baked into finalized blocks just as
         # theme ink is. Reuse that same rebuild sweep so a locale move repaints
         # mounted rows at their CURRENT width, with no resize or stale cache.
@@ -48864,9 +50220,27 @@ class OperatorApp(App[None]):
         # watcher path reaches here with no keypress to follow it. `_rows_key`
         # and `_paint_token` carry the active locale, so this repaint recomposes
         # the whole list in the new language rather than reusing the old strips.
+        #
+        # Team rows are the exception the locale-keyed caches cannot cover: the
+        # app resolves them to finished strings (member count, alias label, the
+        # "no description" fallback) when the page opens, so a repaint alone
+        # re-inks the OLD language (PR #4508 R1/Q1). Re-resolve them here and
+        # hand them over through the narrow setter, which repaints once and
+        # keeps cursor/pane/expansion state — `load` would also re-read the
+        # credential store and catalogues for rows that need no re-resolving.
         settings_view = self._settings_view
         if settings_view is not None:
-            settings_view._repaint()
+            settings_view.set_teams(self._settings_team_rows())
+        # /info owns painted Statics, not render-time lookups. Repaint the
+        # existing presentation through this shared command/config-watch hook:
+        # re-opening it would lose its snapshot/scroll and re-run costly probes.
+        # Walking the mounted stack also covers an InfoScreen under a modal;
+        # no process-global listener retains a dismissed presentation.
+        from local_operator.tui.widgets.info_panel import InfoScreen
+
+        for screen in self.screen_stack:
+            if isinstance(screen, InfoScreen):
+                screen._repaint()
 
     def _apply_theme(self, name: str, *, preview: bool = False) -> None:
         """Switch every rendering surface to ``name``, live.
@@ -48915,7 +50289,14 @@ class OperatorApp(App[None]):
             self._markdown_theme_pushed = True
         except Exception:
             pass  # headless consoles without a pushable theme keep defaults
-        self.ansi_theme_dark = _brand_terminal_theme()
+        # Update the ANSI palette without firing `watch_ansi_theme_dark`: the
+        # explicit `refresh_css(animate=False)` immediately below already
+        # reparses and restyles synchronously, so assigning the reactive
+        # normally would queue a redundant second `call_next(refresh_css)`.
+        brand_ansi = _brand_terminal_theme()
+        self.set_reactive(OperatorApp.ansi_theme_dark, brand_ansi)
+        if self.current_theme.dark:
+            self._refresh_truecolor_filter(brand_ansi)
         self.refresh_css(animate=False)
         self._repaint_themed_widgets(visible_only=preview)
 
@@ -49031,6 +50412,36 @@ class OperatorApp(App[None]):
             for spec in (theme_mod.theme_spec(name) for name in theme_mod.available_themes())
         ]
 
+    def _transcript_choices(self) -> list[ArgumentChoice]:
+        """The two transcript layouts, the one in force marked.
+
+        Sourced from ``tui.settings.TRANSCRIPT_DISPLAY_MODES`` — the same tuple
+        the setting's own choices and the command's validation read — so the
+        list can never offer a token the handler refuses. The description is
+        the settings row's for that mode (one spelling per mode in every
+        language) and ``detail`` carries the current marker only; the value a
+        selection writes is the row's name.
+        """
+        from local_operator.i18n.keys import (
+            wire_settings_transcript_display as setting_copy,
+        )
+        from local_operator.tui.settings import TRANSCRIPT_DISPLAY_MODES
+
+        descriptions = {
+            "by-turn": setting_copy.choice_by_turn_description(),
+            "by-response": setting_copy.choice_by_response_description(),
+        }
+        describe = tr("wire.settings.transcript_display")
+        current = transcript_display_mode()
+        return [
+            ArgumentChoice(
+                mode,
+                str(describe(descriptions[mode])),
+                detail="← current" if mode == current else "",
+            )
+            for mode in TRANSCRIPT_DISPLAY_MODES
+        ]
+
     def on_argument_highlight_changed(self, message: ArgumentHighlightChanged) -> None:
         """Live-preview the highlighted theme; restore when the list closes.
 
@@ -49139,6 +50550,36 @@ class OperatorApp(App[None]):
             logger.debug("display.dock live apply failed", exc_info=True)
             return
         self._refresh_band()
+
+    def _apply_transcript_display(self) -> None:
+        """Hand a changed ``display.transcript_display`` to the transcript view.
+
+        LIVE for the same reason ``display.dock`` is: the `/settings` row, the
+        `/transcript` command and an edit from another process all repaint
+        without a relaunch. The mode is read through ``tui.settings`` (which
+        maps anything unrecognised to the shipped layout) rather than off the
+        change payload, so a hand-edited file and a registry write take the one
+        path. What the mode then DOES is the fold layer's (slice 4); this hook
+        only stops the view holding the previous mode.
+        """
+        try:
+            self._transcript_view().set_display_mode(transcript_display_mode())
+        except Exception:  # noqa: BLE001 — the write landed; the apply is a bonus
+            logger.debug("display.transcript_display live apply failed", exc_info=True)
+
+    def _refresh_tool_fold(self) -> None:
+        """Re-derive the transcript fold after a fact outside the rows moved.
+
+        The one such fact today is the approval gate: the live card stays
+        `running` while the question is open, so the layer reads the session's
+        pending ids — and only a re-derive notices them changing. Called at both
+        edges of ``request_tool_approval``; a failure to reach the view (an
+        unmounted transcript) is not worth failing the gate over.
+        """
+        try:
+            self._transcript_view().invalidate_tool_fold()
+        except Exception:  # noqa: BLE001 — the gate itself is what matters
+            logger.debug("tool fold approval refresh failed", exc_info=True)
 
     def _apply_composer_settings(self) -> None:
         """Apply the ``display.composer.*`` widget-visibility flags.
@@ -49355,6 +50796,50 @@ class OperatorApp(App[None]):
         """
         self._cmd_resume("", self._notice)
 
+    def _reader_transcript_view(self) -> TranscriptView:
+        """The transcript the reader is LOOKING at.
+
+        The full-page subagent view mounts a second, live transcript; its
+        scroll keys must move the rows under the reader's eyes, not the hidden
+        parent's. Read through ``SubagentView.transcript`` so the page keeps
+        ownership of its own body rather than the app reaching into ``_body``.
+        """
+        page = self._subagent_view
+        if page is not None:
+            return page.transcript
+        return self._transcript_view()
+
+    def _scroll_transcript(self, delta: int) -> None:
+        """Move the reader's transcript ``delta`` rows; never edit the composer.
+
+        The transcript owns the gesture (including the tail-tolerance rule that
+        keeps a single upward press from snapping home); this path only chooses
+        the view and the step. `note_user_scroll` fires inside, so a clamped
+        press still requests older history at the top and retires upward demand
+        on the way down.
+        """
+        self._reader_transcript_view().scroll_rows(delta)
+
+    def _transcript_half_step(self) -> int:
+        """Half a screenful of the reader's transcript, never zero."""
+        return max(1, self._reader_transcript_view().scrollable_content_region.height // 2)
+
+    def action_keymap_transcript_up(self) -> None:
+        """The remappable row-step up — ``alt+k`` unless remapped."""
+        self._scroll_transcript(-2)
+
+    def action_keymap_transcript_down(self) -> None:
+        """The remappable row-step down — ``alt+j`` unless remapped."""
+        self._scroll_transcript(2)
+
+    def action_keymap_transcript_half_up(self) -> None:
+        """The remappable half-page up — ``alt+u`` unless remapped."""
+        self._scroll_transcript(-self._transcript_half_step())
+
+    def action_keymap_transcript_half_down(self) -> None:
+        """The remappable half-page down — ``alt+d`` unless remapped."""
+        self._scroll_transcript(self._transcript_half_step())
+
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         """Disarm every app binding while the settings page is CAPTURING a key.
 
@@ -49438,6 +50923,31 @@ class OperatorApp(App[None]):
         # produces. Narrow so a partial apply cannot pass for a clean one
         # (review round 1, m1).
         resolved, rejected = _keymap.resolved_keymap(values)
+        # The composer-scope send chords have no ``Binding`` to re-key, so
+        # ``set_keymap`` alone would never move them: push them from the
+        # SAME resolved keymap, so a config write (either site) changes the
+        # next send with no relaunch. The map is key name -> mode, read
+        # from the persisted value rather than from any binding map (the
+        # stale-map hazard ``action_holding`` documents).
+        try:
+            editor = self._editor()
+        except Exception:  # noqa: BLE001 — no composer mounted (pre-boot apply)
+            editor = None
+        if editor is not None:
+            chords: dict[str, str] = {}
+            for action_id, mode in _keymap.SEND_MODES.items():
+                raw = values.get(action_id)
+                if raw is None:
+                    continue
+                if _keymap.validate_key(raw, scope="composer", action_id=action_id) is not None:
+                    continue
+                for part in _keymap.normalize_composer_key(str(raw)).split(","):
+                    if part:
+                        chords[part] = mode
+            try:
+                editor.set_send_chords(chords)
+            except Exception:  # noqa: BLE001 — a bad chord map must not break apply
+                logger.debug("keymap: send chords push failed", exc_info=True)
         try:
             self.set_keymap(resolved)
         except Exception:  # noqa: BLE001 — a bad keymap must not take down the app
@@ -49449,6 +50959,50 @@ class OperatorApp(App[None]):
                 "using the default key",
                 "warning",
             )
+        # Widgets that cache paint-once text keep an equality guard, so a
+        # `set_keymap` alone leaves the OLD chord on screen until an unrelated
+        # event repaints them (R1: measured on the dock header, the todo footer
+        # and the ask bar). Each widget owns the cheapest way to forget.
+        self._refresh_keymap_hints()
+
+    def _refresh_keymap_hints(self) -> None:
+        """Repaint every hint that NAMES a hotkey, after a live remap (R1).
+
+        Called from `_apply_keymap` only. The widgets listed here paint text
+        that embeds a chord and some of them guard it with an equality cache
+        (`SubagentPanel._paint_header` keeps `(shown, compact, hint, scope)`;
+        `_paint_summary` a summary key; the todo footer lives in a `Static` and
+        only moves on a rebuild; the ask bar budgets its tail by key width; the
+        sidebar composes its chip per render), so moving the bindings without
+        this is a frame that keeps naming the key the user just replaced.
+
+        Duck-typed on `keymap_hints_changed` rather than a type list: a widget
+        that starts painting a chord opts in by defining the method, and this
+        stays correct as panels come and go. Safe before mount — the band
+        refresh tolerates a session-less app and the query is guarded.
+        """
+        from textual.css.query import NoMatches
+
+        try:
+            widgets = list(self.query("*"))
+        except Exception:  # noqa: BLE001 — not mounted yet (boot, teardown)
+            return
+        for widget in widgets:
+            hook = getattr(widget, "keymap_hints_changed", None)
+            if callable(hook):
+                try:
+                    hook()
+                except NoMatches:
+                    continue
+        # The dock panel's header is rebuilt by the band's own sync pass, so it
+        # runs AFTER every cache was dropped rather than before.
+        self._refresh_band()
+        # The `/` picker holds a COPY of the registry rows (`Editor.set_commands`
+        # is handed a plain list), and a row's description names a hotkey
+        # (`/effort … (shift+tab cycles)`). Without this, boot with a saved
+        # override and every live remap left the picker painting the SHIPPED
+        # chord while `_offered_commands()` returned the live one (Q10).
+        self._refresh_offered_commands()
 
     def action_toggle_todos(self) -> None:
         """``ctrl+t`` — flip the dock todo list between collapsed and expanded.
@@ -49554,9 +51108,18 @@ class OperatorApp(App[None]):
         input rearms), and with the gate open the deferred check can fetch.
         A wheel notch never comes through this action, so a healthy in-flight
         fetch is not cancelled by scrolling.
+
+        The page under the reader's eyes is the target: an open subagent page
+        owns the keyboard and its body is the transcript being read, so
+        reaching for the hidden parent's top would be a no-op on the visible
+        frame. The parent's abandoned paging lease is retired FIRST, page open
+        or not: ``_break_abandoned_paging_lease`` is a no-op when nothing is
+        leased, and this chord is the documented keyboard recovery for a
+        wedged fetch — gating it on the page would remove the only recovery
+        for the parent transcript (review round 1, F3).
         """
         self._break_abandoned_paging_lease(self._interaction)
-        self._transcript_view().action_scroll_home()
+        self._reader_transcript_view().action_scroll_home()
 
     def action_transcript_end(self) -> None:
         """``ctrl+end`` — take the transcript back to the live tail (UX1, U2).
@@ -49565,9 +51128,22 @@ class OperatorApp(App[None]):
         something returns to where new turns arrive without a mouse. Routes
         through the transcript's own ``end`` action for the same reasons —
         ``note_user_scroll`` plus the tail-anchor handoff the action already
-        performs.
+        performs. The visible page is the target, as in :meth:`action_transcript_home`.
         """
-        self._transcript_view().action_scroll_end()
+        self._reader_transcript_view().action_scroll_end()
+
+    def on_editor_page_requested(self, message: EditorPageRequested) -> None:
+        # Reuse the focused transcript's page path so scroll provenance
+        # releases tail-follow before a later stream update can move the reader.
+        if self.screen.focused is not message.editor:
+            return
+        view = self._reader_transcript_view()
+        if not view.allow_vertical_scroll:
+            return
+        if message.upward:
+            view.action_page_up()
+        else:
+            view.action_page_down()
 
     def _scroll_todos(self, *, down: bool) -> None:
         """Drive the todo panel's keyboard scroll, the one path both keys share.
@@ -49638,24 +51214,37 @@ class OperatorApp(App[None]):
         # projects create form could therefore never see the chord. Delegating
         # the ONE key to the page keeps every other binding — including ctrl+c
         # — exactly where disarming the app's hotkeys would have moved them.
-        if self._team_form is not None:
-            self._team_form.action_previous_field()
-            return
-        if self._agent_form is not None:
-            self._agent_form.action_previous_field()
-            return
-        page = self._projects_view
-        if page is not None and getattr(page, "wants_field_tab", False):
-            page.form_focus_previous()
-            return
-        # The schedule form is the second page that owns a shift+tab meaning.
-        # Without this delegation the app-wide priority handler ran BEFORE the
-        # focused field and changed the conversation's reasoning effort (and its
-        # billable setting) while navigating the form (round-1 UX U1).
-        schedule = self._schedule_view
-        if schedule is not None and getattr(schedule, "wants_field_tab", False):
-            schedule.form_focus_previous()
-            return
+        #
+        # ONLY WHILE THE SHIPPED CHORD IS STILL ONE OF THIS ACTION'S KEYS (R5).
+        # Once `keymap.cycle_effort` is remapped to, say, `f12`, the app no
+        # longer holds `shift+tab` as a priority binding and the forms' own
+        # non-priority `shift+tab` bindings work again — so delegating would
+        # steal the chord the form just regained (and cycle a billable setting
+        # from `f12` while a form is open, which is exactly what the remap
+        # asked for). Alternates count: `f12,shift+tab` keeps the delegation.
+        live_keys = {
+            part.strip()
+            for part in _keymap.painted_key("keymap.cycle_effort", self._keymap).split(",")
+        }
+        if "shift+tab" in live_keys:
+            if self._team_form is not None:
+                self._team_form.action_previous_field()
+                return
+            if self._agent_form is not None:
+                self._agent_form.action_previous_field()
+                return
+            page = self._projects_view
+            if page is not None and getattr(page, "wants_field_tab", False):
+                page.form_focus_previous()
+                return
+            # The schedule form is the second page that owns a shift+tab meaning.
+            # Without this delegation the app-wide priority handler ran BEFORE the
+            # focused field and changed the conversation's reasoning effort (and its
+            # billable setting) while navigating the form (round-1 UX U1).
+            schedule = self._schedule_view
+            if schedule is not None and getattr(schedule, "wants_field_tab", False):
+                schedule.form_focus_previous()
+                return
         if self._session is None:
             # Not "this model has no levels": there is no model yet, and naming
             # the wrong reason is worse than naming none.
@@ -49667,6 +51256,29 @@ class OperatorApp(App[None]):
             # suggestion" everywhere else. Cycling under either changes a
             # billable setting with the receipt hidden, and pins a choice onto a
             # model the user is in the middle of choosing.
+            return
+        # ON A CHILD'S PAGE the dial is the CHILD's (docs/SUBAGENT_COMPOSER.md
+        # §4): step its own ladder (from the `child_status` snapshot) and set
+        # through `child_set_model`; the band's `⇢`-prefixed effort cell is the
+        # receipt. The refusal for a ladderless child is latched per child the
+        # same way the parent's is per model.
+        child = self._composer_target
+        if child is not None and self._subagent_view is not None:
+            child_levels = self._child_effort_levels(child)
+            child_label = self._composer_target_label(child)
+            if not child_levels:
+                if self._effort_refusal_shown != child:
+                    self._effort_refusal_shown = child
+                    self._subagent_view.set_composer_notice(
+                        self._child_composer_text(
+                            tui_subagent_composer.model_effort_unavailable(label=child_label)
+                        ),
+                        "warning",
+                    )
+                return
+            current = self._child_effort(child)
+            index = child_levels.index(current) if current in child_levels else -1
+            self._set_child_model(child, effort=child_levels[(index + 1) % len(child_levels)])
             return
         levels = self._effort_levels()
         label = getattr(self._session, "model_label", "") or "this model"
@@ -49706,7 +51318,7 @@ class OperatorApp(App[None]):
         message worth reading.
 
         The states are the controller's ONE view (``view_rows``, through
-        :data:`_VIEW_STATE_COPY`), not a fourth vocabulary invented here, so
+        :func:`provider_state_label`), not a fourth vocabulary invented here, so
         `/model`, `/provider`, the settings pane and the `/login` picker keep
         describing one situation with one set of words.
         """
@@ -49726,10 +51338,10 @@ class OperatorApp(App[None]):
         # A provider the registry does not know is ``needs login``: no env var
         # resolves for it and no login flow exists, which is exactly what the
         # old per-provider derivation answered for an unknown id.
-        state = _VIEW_STATE_COPY[row.state] if row is not None else _VIEW_STATE_COPY["needs_login"]
-        if state == "needs login":
+        state_code = row.state if row is not None else "needs_login"
+        if state_code == "needs_login":
             return "", f"{provider} needs login — /login {provider}"
-        return f" · {provider} {state}", None
+        return f" · {provider} {provider_state_label(state_code)}", None
 
     # -- model picker -------------------------------------------------------
     def on_model_query_opened(self, message: ModelQueryOpened) -> None:
@@ -49775,7 +51387,11 @@ class OperatorApp(App[None]):
         must both print.
         """
         message.stop()
-        hint = self._persist_hint_notice()
+        # Snapshot opaque identity once for both text and layout metadata. An ID
+        # may itself contain command-looking text; never parse it out of copy.
+        session = self._session
+        label = session.model_label if session is not None else ""
+        hint = self._persist_hint_notice(label=label)
         transcript = self._transcript_view()
         blocks = transcript.blocks()
         pinned = transcript.pinned_tail()
@@ -49783,7 +51399,9 @@ class OperatorApp(App[None]):
         # mid-turn append actually lands.
         last = next((b for b in reversed(blocks) if b is not pinned), None)
         if not (isinstance(last, NoticeBlock) and last.text() == hint):
-            self._system_notice(hint)
+            self._system_notice(
+                hint, wrap_atoms=(label, "/model default", "/model saved", "/settings")
+            )
         self._populate_model_picker()
 
     def _open_model_picker(self) -> None:
@@ -50793,7 +52411,9 @@ class OperatorApp(App[None]):
             group=self._interaction.worker_group("loop"),
         )
 
-    async def _admit_goal_continuation(self, session: Any, text: str, echo: Any) -> None:
+    async def _admit_goal_continuation(
+        self, session: Any, text: str, echo: Any, *, current: Callable[[], bool]
+    ) -> None:
         """Admit ONE judge continuation, deferred until the session can take it.
 
         See :data:`_GOAL_CONTINUATION_ADMISSION_S` for why the wait is here at
@@ -50817,10 +52437,14 @@ class OperatorApp(App[None]):
         """
         from local_operator.session.errors import TurnInFlight
 
-        fields: dict[str, Any] = dict(echo.prompt_kwargs())
+        # Session excludes harness-injected rows from owner authority. Passing
+        # owner_typed=False would also label this local turn as remote human input.
+        fields = echo.prompt_kwargs()
 
         deadline = time.monotonic() + _GOAL_CONTINUATION_ADMISSION_S
         while True:
+            if not current():
+                raise RuntimeError("goal continuation no longer current")
             try:
                 await self._prompt_loop_turn(session, text, **fields)
                 return
@@ -51077,6 +52701,28 @@ class OperatorApp(App[None]):
             return answer or ""
 
         async def prompt(text: str) -> None:
+            from local_operator.harness.types import AgentEndEvent
+            from local_operator.session.errors import FirstTurnFailed
+
+            context = (record.goal_token, record.goal_turn_serial)
+
+            def current() -> bool:
+                return (
+                    self._interactions.get(id(session)) is source
+                    and not source.loop.running
+                    and record.goal_status == "active"
+                    and (record.goal_token, record.goal_turn_serial) == context
+                )
+
+            failure = ""
+
+            def observe(event: Any) -> None:
+                nonlocal failure
+                if isinstance(event, AgentEndEvent) and (event.error or event.aborted):
+                    failure = str(event.error or "goal continuation aborted")
+
+            subscribe = getattr(session, "subscribe", None)
+            unsubscribe = subscribe(observe) if callable(subscribe) else None
             source.turn.operation += 1
             if self._is_current(source) and self._status is not None:
                 self._status.update(streaming=True)
@@ -51090,7 +52736,9 @@ class OperatorApp(App[None]):
                 # `_prompt_loop_turn` — which prefers `prompt_and_wait`, so the
                 # driver AWAITS the terminal outcome and judges the turn it just
                 # admitted instead of correlating an event.
-                await self._admit_goal_continuation(session, text, echo)
+                await self._admit_goal_continuation(session, text, echo, current=current)
+                if failure:
+                    raise FirstTurnFailed(failure)
             except BaseException:
                 # A refused admission (a retiring session) never announces, so
                 # take the echo entry back out — otherwise it would swallow the
@@ -51101,6 +52749,9 @@ class OperatorApp(App[None]):
                 if self._is_current(source):
                     self._retire_turn_band(session)
                 raise
+            finally:
+                if callable(unsubscribe):
+                    unsubscribe()
             if self._is_current(source):
                 self._retire_turn_band(session)
 
@@ -51144,19 +52795,34 @@ class OperatorApp(App[None]):
             # The loop check is a CALLBACK over the interaction's own flag, so a
             # loop that ends re-enables this judge with no bookkeeping.
             loop_running=lambda: source.loop.running,
+            context_available=lambda: self._interactions.get(id(session)) is source,
+            recovery_idle=lambda: not getattr(session, "is_streaming", False),
         )
 
+    def _poll_goal_recovery(self) -> None:
+        for source in list(self._interactions.values()):
+            if source.session is not None:
+                self._rearm_goal_judge_on_boot(source.session)
+
     def _rearm_goal_judge_on_boot(self, session: SessionProtocol) -> None:
-        """Trigger 3 on this host: re-engage a judge that was in flight at close.
-
-        Called once per boot, after adoption, for the reasons stated at the call
-        site. Deferred to a worker rather than awaited: boot must not wait on a
-        provider call, and nothing here is the session's boot outcome.
-        """
-        from local_operator.session.goal_judge import owns_the_session
-
-        source = self._interaction
-        if session is None or not owns_the_session(session) or source.goal.judge_in_flight:
+        """Recover a due local goal when no turn or loop owns the session."""
+        source = self._interactions.get(id(session))
+        if source is None:
+            return
+        if (
+            source.goal.judge_in_flight
+            or source.loop.running
+            or getattr(session, "is_streaming", False)
+            or (lock := getattr(session, "_turn_lock", None)) is not None
+            and lock.locked()
+        ):
+            return
+        # Wake eligibility belongs to the goal's owner, not the attached viewer.
+        record = self._goal_record_for(session)
+        if record is None:
+            return
+        due = getattr(record, "goal_recovery_due", None)
+        if not callable(due) or not due():
             return
         source.goal.judge_in_flight = True
         try:
@@ -51702,7 +53368,7 @@ class OperatorApp(App[None]):
             items: list[tuple[str, str]] = []
             for definition in self._providers.login_providers():
                 # ONE state vocabulary, resolved in ONE place (the controller's
-                # ``view_rows``, rendered through ``_VIEW_STATE_COPY``). This
+                # ``view_rows``, rendered through ``provider_state_label``). This
                 # line, the ``/login`` picker, the settings pane and the
                 # desktop's census answer the same question on four surfaces,
                 # and two of them had already drifted: the picker said "needs
@@ -52222,7 +53888,9 @@ class OperatorApp(App[None]):
         # the listing's bound. Computed once, because both forms paint through it.
         budget = NoticeBlock.body_budget(max(0, self._transcript_view().size.width - 1))
         if not clear:
-            self._append_block(NoticeBlock(_notifications_listing(unread, budget), "note"))
+            self._append_block(
+                NoticeBlock(_notifications_listing(unread, budget, keymap=self._keymap), "note")
+            )
             return
         items = [
             (
@@ -52246,7 +53914,10 @@ class OperatorApp(App[None]):
         # command that is already running, and no pointer to rows that are about
         # to stop being unread (UX round 2, U7 / agent review F4).
         self._append_block(
-            NoticeBlock(_notifications_listing(unread, budget, clearing=True), "note")
+            NoticeBlock(
+                _notifications_listing(unread, budget, clearing=True, keymap=self._keymap),
+                "note",
+            )
         )
         try:
             results = await asyncio.to_thread(
@@ -53906,8 +55577,10 @@ class OperatorApp(App[None]):
             # in the same verb they just learned, for the operation this is not
             # — left them with no route to the thing they actually wanted.
             self._system_notice(
-                "ctrl+f folds an open aside into the chat (F8 opens one) — "
-                "to branch this conversation, use /fork",
+                f"{_keymap.painted_key('keymap.fork_aside', self._keymap)} folds an"
+                " open aside into the chat"
+                f" ({_keymap.painted_key('keymap.aside', self._keymap)} opens one)"
+                " — to branch this conversation, use /fork",
                 "warning",
             )
             return
@@ -54543,6 +56216,13 @@ class OperatorApp(App[None]):
             picker.set_choices(self._language_choices(), highlight=self._language_current())
             picker.set_notice("")
             return
+        if message.command == "transcript":
+            # Opens on the mode in force, the same landing `/language` gives a
+            # browse: two rows, the current one marked, so the list answers
+            # "what am I on" as well as "what may I pick".
+            picker.set_choices(self._transcript_choices(), highlight=transcript_display_mode())
+            picker.set_notice("")
+            return
         if message.command in ("credential", "cred"):
             # Both suppression reasons are read here, and the notice follows
             # whichever applies. ARMED wins the notice when both are true (a
@@ -55160,13 +56840,13 @@ class OperatorApp(App[None]):
         """
         if row is None:
             return ""
-        return getattr(row, "state_detail", None) or _VIEW_STATE_COPY[row.state]
+        return getattr(row, "state_detail", None) or provider_state_label(row.state)
 
     def _login_choices(self) -> list[ArgumentChoice]:
         """Every loginable provider, with where the user stands on each.
 
         The states come from the controller's ONE view (``view_rows``) through
-        :data:`_VIEW_STATE_COPY`, so this list, ``/provider``, the settings pane
+        :func:`provider_state_label`, so this list, ``/provider``, the settings pane
         and the desktop's census render one fact from one derivation — the
         picker and ``/provider`` had drifted before ("needs login" against "—").
 
@@ -57210,6 +58890,352 @@ class OperatorApp(App[None]):
         """
         return not (self._session is None and self._setup_state)
 
+    def _cmd_guard(self, arg: str = "", notice: NoticeFn | None = None) -> None:
+        """``/guard`` — Radient Guard consent, reports, and ``/guard work`` controls.
+
+        Subcommands:
+        - ``/guard`` — open the Guard overview / consent / report screen.
+        - ``/guard work`` — open work-session settings (teams, pause/resume, reports).
+        - ``/guard work finish`` — seal current session, run local checker, promote/upload.
+        - ``/guard work private`` — mark current session ``.guard-private`` irreversibly.
+        - ``/guard work start [<org> <team>]`` — bind a fresh work session explicitly.
+        - ``/guard work pause [<org>]`` / ``resume [<org>]`` / ``report <kind> [<org>]``.
+        """
+        from local_operator.guard import surface as guard_surface
+        from local_operator.paths import config_dir
+        from local_operator.server.utils import desktop_guard as _dg
+        from local_operator.tui.widgets.guard_view import (
+            GuardScreen,
+            GuardWorkScreen,
+            format_work_status,
+            load_trial_eligibility,
+            parse_guard_work_command,
+        )
+
+        root = config_dir()
+        emit = notice or self._system_notice
+        verb, rest = parse_guard_work_command(arg)
+
+        def _done(_result: str | None) -> None:
+            self._poll_guard()
+
+        if verb == "screen":
+            self.push_screen(
+                GuardScreen(root, eligibility_loader=lambda: load_trial_eligibility(root)),
+                _done,
+            )
+            return
+
+        if verb == "work_settings":
+            self.push_screen(GuardWorkScreen(root), _done)
+            return
+
+        if verb == "work_finish":
+            if self._session is None:
+                emit("No active session to finish.")
+                return
+            sid = self._session.session_id
+            can_answer = guard_surface.host_can_answer()
+            emit("Finished · Checking on this device.")
+
+            async def _finish_worker() -> None:
+                try:
+                    status = await asyncio.to_thread(
+                        _dg.finish_session, root, sid, can_answer=can_answer
+                    )
+                    emit(f"Guard work session: {format_work_status(status)}")
+                except _dg.GuardRefusal as exc:
+                    emit(exc.message)
+                except Exception:  # noqa: BLE001
+                    emit("Could not finish Guard work session.")
+                self._poll_guard()
+
+            self.run_worker(_finish_worker(), exclusive=True, group="guard-work")
+            return
+
+        if verb == "work_private":
+            if self._session is None:
+                emit("No active session to mark private.")
+                return
+            sid = self._session.session_id
+
+            async def _private_worker() -> None:
+                try:
+                    status = await asyncio.to_thread(_dg.mark_session_private, root, sid)
+                    emit(f"Guard work session: {format_work_status(status)}")
+                except _dg.GuardRefusal as exc:
+                    emit(exc.message)
+                except Exception:  # noqa: BLE001
+                    emit("Could not mark session private.")
+                self._poll_guard()
+
+            self.run_worker(_private_worker(), exclusive=True, group="guard-work")
+            return
+
+        if verb == "work_start":
+            if not rest:
+                self.push_screen(GuardWorkScreen(root), _done)
+                return
+            if self._session is None:
+                emit("No active session to bind. Open a fresh session first.")
+                return
+            if len(rest) < 2:
+                emit("Usage: /guard work start <org> <team>")
+                return
+            org_ref, team_ref = rest[0], rest[1]
+            sid = self._session.session_id
+            can_answer = guard_surface.host_can_answer()
+
+            async def _start_worker() -> None:
+                try:
+                    states = await asyncio.to_thread(guard_surface.org_states, root)
+                    tenant = next(
+                        (
+                            s.tenant
+                            for s in states
+                            if s.tenant == org_ref or s.org.casefold() == org_ref.casefold()
+                        ),
+                        org_ref,
+                    )
+                    scope = await asyncio.to_thread(_dg.work_scope, root, tenant)
+                    team_id = next(
+                        (
+                            t["id"]
+                            for t in scope.get("teams") or []
+                            if t["id"] == team_ref
+                            or str(t.get("name", "")).casefold() == team_ref.casefold()
+                        ),
+                        team_ref,
+                    )
+                    status = await asyncio.to_thread(
+                        _dg.bind_session,
+                        root,
+                        sid,
+                        tenant,
+                        team_id,
+                        can_answer=can_answer,
+                    )
+                    emit(
+                        f"Bound work session to {status.get('org_name') or tenant} / "
+                        f"{status.get('team_name') or team_id}."
+                    )
+                except _dg.GuardRefusal as exc:
+                    emit(exc.message)
+                except Exception:  # noqa: BLE001
+                    emit("Could not bind Guard work session.")
+                self._poll_guard()
+
+            self.run_worker(_start_worker(), exclusive=True, group="guard-work")
+            return
+
+        if verb == "work_toggle":
+            if len(rest) < 2:
+                emit("Usage: /guard work toggle <org> <team>")
+                return
+            org_ref, team_ref = rest[0], rest[1]
+            can_answer = guard_surface.host_can_answer()
+
+            async def _toggle_worker() -> None:
+                try:
+                    states = await asyncio.to_thread(guard_surface.org_states, root)
+                    tenant = next(
+                        (
+                            s.tenant
+                            for s in states
+                            if s.tenant == org_ref or s.org.casefold() == org_ref.casefold()
+                        ),
+                        org_ref,
+                    )
+                    scope = await asyncio.to_thread(_dg.work_scope, root, tenant)
+                    team_id = next(
+                        (
+                            t["id"]
+                            for t in scope.get("teams") or []
+                            if t["id"] == team_ref
+                            or str(t.get("name", "")).casefold() == team_ref.casefold()
+                        ),
+                        team_ref,
+                    )
+                    selected = list(scope.get("selected_team_ids") or [])
+                    if team_id in selected:
+                        selected = [item for item in selected if item != team_id]
+                    else:
+                        selected.append(team_id)
+                    updated = await asyncio.to_thread(
+                        _dg.update_work_scope,
+                        root,
+                        tenant,
+                        selected,
+                        can_answer=can_answer,
+                    )
+                    count = len(updated.get("selected_team_ids") or [])
+                    emit(f"Updated work team selection ({count} selected).")
+                except _dg.GuardRefusal as exc:
+                    emit(exc.message)
+                except Exception:  # noqa: BLE001
+                    emit("Could not update Guard work team selection.")
+                self._poll_guard()
+
+            self.run_worker(_toggle_worker(), exclusive=True, group="guard-work")
+            return
+
+        if verb in ("work_pause", "work_resume"):
+            can_answer = guard_surface.host_can_answer()
+            if verb == "work_pause":
+                emit("Pausing… · Confirming that the host has stopped new sends.")
+
+            async def _pause_resume_worker() -> None:
+                try:
+                    states = await asyncio.to_thread(guard_surface.org_states, root)
+                    tenant = rest[0] if rest else (states[0].tenant if len(states) == 1 else "")
+                    if not tenant:
+                        emit(f"Usage: /guard work {verb.removeprefix('work_')} <org>")
+                        return
+                    tenant = next(
+                        (
+                            s.tenant
+                            for s in states
+                            if s.tenant == tenant or s.org.casefold() == tenant.casefold()
+                        ),
+                        tenant,
+                    )
+                    if verb == "work_pause":
+                        await asyncio.to_thread(_dg.pause_work_scope, root, tenant)
+                        emit("Work-session sharing paused; pending queue discarded.")
+                    else:
+                        await asyncio.to_thread(
+                            _dg.resume_work_scope, root, tenant, can_answer=can_answer
+                        )
+                        emit("Work-session sharing resumed for future work sessions.")
+                except _dg.GuardRefusal as exc:
+                    emit(exc.message)
+                except Exception:  # noqa: BLE001
+                    emit("Could not update Guard work sharing state.")
+                self._poll_guard()
+
+            self.run_worker(_pause_resume_worker(), exclusive=True, group="guard-work")
+            return
+
+        if verb == "work_report":
+            if not rest:
+                emit(
+                    "Usage: /guard work report "
+                    "<credential_exposure|excessive_guardrail|other> [org]"
+                )
+                return
+            kind = rest[0]
+            can_answer = guard_surface.host_can_answer()
+
+            async def _report_worker() -> None:
+                try:
+                    states = await asyncio.to_thread(guard_surface.org_states, root)
+                    tenant = (
+                        rest[1] if len(rest) > 1 else (states[0].tenant if len(states) == 1 else "")
+                    )
+                    if not tenant:
+                        emit("Specify an organization: /guard work report <kind> <org>")
+                        return
+                    tenant = next(
+                        (
+                            s.tenant
+                            for s in states
+                            if s.tenant == tenant or s.org.casefold() == tenant.casefold()
+                        ),
+                        tenant,
+                    )
+                    receipt = await asyncio.to_thread(
+                        _dg.send_report,
+                        root,
+                        tenant,
+                        kind,
+                        can_answer=can_answer,
+                        surface_name="tui",
+                    )
+                    emit(f"Guard report sent ({kind}, receipt {receipt['receipt_id']}).")
+                except _dg.GuardRefusal as exc:
+                    emit(exc.message)
+                except Exception:  # noqa: BLE001
+                    emit("Could not send Guard report.")
+
+            self.run_worker(_report_worker(), exclusive=True, group="guard-work")
+            return
+
+        emit(
+            "Usage: /guard [work | work start <org> <team> | work toggle <org> <team> | "
+            "work finish | work private | work pause [org] | work resume [org] | "
+            "work report <kind> [org]]"
+        )
+
+    def _poll_guard(self) -> None:
+        """Keep the Guard badge and the once-a-day notice in step. Never raises.
+
+        The notice (§15.4' C6) is shown at most once per local day on this
+        surface (``guard.surface.should_show_notice``); the badge on every
+        attach for as long as a choice is waiting.
+        """
+        try:
+            from local_operator.guard import surface as guard_surface
+            from local_operator.guard.consent import GuardConsentHost
+            from local_operator.guard.reports import GuardReports
+            from local_operator.guard.session_scope import (
+                SessionScopeError,
+                get_session_guard_status,
+            )
+            from local_operator.paths import config_dir
+            from local_operator.tui.widgets.guard_view import (
+                badge_text,
+                format_work_status,
+                notice_text,
+                receipt_text,
+            )
+
+            root = config_dir()
+            if not guard_surface.guard_available(root):
+                self._assert_guard_badge("")
+                return
+            states = guard_surface.org_states(root)
+            known = {s.tenant for s in states}
+            drafts = [d for d in GuardReports(root).drafts() if d.tenant in known]
+            badge_kind = guard_surface.badge_kind(states, reports_waiting=len(drafts))
+            badge = badge_text(states, reports_waiting=len(drafts))
+            if badge_kind not in ("waiting", "report_waiting", "sharing_pending"):
+                session = self._session
+                if session is not None:
+                    try:
+                        session_status = get_session_guard_status(root, session.session_id)
+                    except SessionScopeError:
+                        session_status = None
+                    if session_status is not None and (
+                        session_status.get("share_state") != "unshared" or badge_kind == "sharing"
+                    ):
+                        badge = f"Guard · {format_work_status(session_status)}"
+            self._assert_guard_badge(badge)
+            # The C6 line announces an org turning Guard ON; a widening is said
+            # by the badge ("new items waiting") alone, never by this sentence.
+            waiting = [s for s in states if s.state == guard_surface.STATE_WAITING]
+            if waiting and guard_surface.should_show_notice(root, surface="tui"):
+                self._system_notice(notice_text(waiting[0]))
+            # §15.4' C3 grant receipts ("... Not you? Stop sharing in /guard"):
+            # each shown once, then marked, so a grant this person did not make
+            # (the same-user residual, RFC §5.7c) is surfaced on the next poll.
+            host = GuardConsentHost(root, transport=None, mirror=False)
+            for notice in host.notices(unshown_only=True):
+                text = receipt_text(notice)
+                if text is None:
+                    continue
+                self._system_notice(text)
+                host.mark_notice_shown(int(notice["id"]))
+        except Exception:  # noqa: BLE001 - a passive indicator never breaks the app
+            logger.debug("guard poll failed", exc_info=True)
+
+    def _assert_guard_badge(self, text: str) -> None:
+        if text == self._guard_badge:
+            return
+        self._guard_badge = text
+        status = self._status
+        if status is not None:
+            status.update(guard_badge=text)
+
     def _cmd_credential(self, arg: str, notice: NoticeFn) -> None:
         """``/credential`` — list, store, or forget a session-only secret.
 
@@ -58203,6 +60229,7 @@ class OperatorApp(App[None]):
                 manager.get_config_value("hosting"),
                 manager.get_config_value("model_name"),
                 accessible=accessible,
+                config_dir=manager.config_dir,
             )
             # A plan with nothing to write can still have something to SAY: a
             # decision-only provider (TypeSafe's Jev) leaves the routing exactly
@@ -58295,6 +60322,14 @@ class OperatorApp(App[None]):
             )
             provider = str(manager.get_config_value("hosting", "") or "").strip().lower()
             model_id = str(manager.get_config_value("model_name", "") or "").strip()
+            if provider and not model_id:
+                from local_operator.model.defaults import (
+                    OAUTH_SUGGESTED_MODELS,
+                    default_model_for,
+                )
+
+                if provider in OAUTH_SUGGESTED_MODELS:
+                    model_id = default_model_for(provider, config_dir=manager.config_dir) or ""
         except Exception:  # noqa: BLE001 — a repair must never fail a completed login
             return self._deferred_close(from_pending, speak=True)
         if not is_first_provider_login(accessible, login_provider):
@@ -58337,7 +60372,19 @@ class OperatorApp(App[None]):
                 return None
             return rehome_deferred_notice(old_label)
         self._rehome_pending = None
-        self._run_slash_command(f"/model {provider}/{model_id}", _rehome=True)
+        from local_operator.model.defaults import RouteDefaultModel
+
+        # The receipt names a preview; the private slash dispatch must still
+        # carry omission. A concrete configured ID takes the ordinary pin path.
+        automatic = isinstance(model_id, RouteDefaultModel)
+        if automatic and _is_viewer(session):
+            # A local viewer's set-model RPC accepts literal IDs. Let the
+            # owner perform the same guarded repair as desktop and emit its
+            # own receipt only after the selection lands.
+            self.run_worker(session.rehome_to_auth_default(old_label, provider))
+            return None
+        target_id = "" if automatic else model_id
+        self._run_slash_command(f"/model {provider}/{target_id}", _rehome=True)
         return rehome_notice(old_label, f"{provider}/{model_id}")
 
     def _deferred_close(self, from_pending: bool, *, speak: bool) -> str | None:
@@ -58726,7 +60773,7 @@ class OperatorApp(App[None]):
         for names, command in named_commands:
             command_rows.add_row(
                 Text(names, style=muted),
-                Text(command.description, style=dim),
+                Text(_keymap.substitute_keys(command.description, self._keymap), style=dim),
             )
         # Rows and notes share one Group, so the list holds renderables rather
         # than only Texts (the command table is the one non-Text entry).
@@ -58934,6 +60981,22 @@ class OperatorApp(App[None]):
             row.append(description, style=dim)
             return row
 
+        # Every app-scope chord below that the keymap registry owns is painted
+        # from the LIVE remap rather than its shipped literal. `literal` is the
+        # spelling this frame already used (uppercase `F8`, arrow glyphs); it
+        # stays when the action is at its default so the default frame is
+        # byte-identical, and only a remap changes the row. Width budget: the
+        # 74-cell ceiling this block documents assumes those literals, so a
+        # deliberately long remap can wrap the row — the same trade the legend
+        # card makes, and a wrapped hint beats one naming a dead key.
+        keymap_snapshot = getattr(self, "_keymap", None)
+        if not isinstance(keymap_snapshot, dict):
+            keymap_snapshot = {}
+
+        def _live(action_id: str, literal: str) -> str:
+            live = keymap_snapshot.get(action_id)
+            return _keymap.display_key(live) if live else literal
+
         # Bang-mode's marker is named here because the glyph is the
         # colour-independent signal (#385) and a user who cannot see the
         # hue still needs to know what `$` on the composer means. The
@@ -58943,15 +61006,31 @@ class OperatorApp(App[None]):
         lines.append(_key_row("option+left/right", "move by word; +shift selects"))
         lines.append(_key_more("ctrl+left/right is the same on Linux/Windows"))
         lines.append(_key_row("option+up/down", "same as up/down (history, lists)"))
-        lines.append(_key_row("shift+tab", "cycle reasoning effort"))
-        lines.append(_key_row("ctrl+l", "clear the transcript (history stays)"))
+        lines.append(_key_row(_live("keymap.cycle_effort", "shift+tab"), "cycle reasoning effort"))
+        lines.append(
+            _key_row(
+                _live("keymap.clear_transcript", "ctrl+l"),
+                "clear the transcript (history stays)",
+            )
+        )
         # The transcript-navigation pair was bound `show=False` and listed
         # nowhere, so the ONLY place the product mentioned `ctrl+home` was a
         # resume notice that appears when the reader is already stuck. One row
         # for both ends, naming what each is FOR rather than the direction:
         # "top" is where a resumed conversation's older history is loaded from.
-        # 64 composed cells against the 74-cell ceiling this block documents.
-        lines.append(_key_row("ctrl+home", "jump to the transcript top; ctrl+end returns"))
+        # The row also carries the two-row scroll pair and its no-setup
+        # fallback: `alt+<letter>` chords are invisible until the user learns
+        # them (the splash tip is one of eighteen, rotating), and on a terminal
+        # that does not send Meta they type a character instead — so the
+        # working `ctrl+]`/`ctrl+\` pair is named HERE, where a stuck reader
+        # already looks, rather than only on a Hotkeys page eight sections
+        # down (UX round 1, U1/U2). The `alt+g`/`alt+shift+g` mnemonic pair is
+        # left to the guide: ctrl+home/end already says what the row does, and
+        # the scroll chords earn the cells. Lowercase `option` matches the
+        # block's own `option+left/right` rows (design round 1, D6).
+        # 66 composed cells (20-cell name column + 46) against the 74-cell
+        # ceiling this block documents.
+        lines.append(_key_row("ctrl+home/end", "jump to top/end; scroll option+k/j or ctrl+]/\\"))
         # The second row is the KEYBOARD half of the head notice's offer, and
         # it is here rather than in the notice for a reason both the design and
         # UX rounds endorsed: the copy must not recite a chord, and `ctrl+home`
@@ -58965,12 +61044,24 @@ class OperatorApp(App[None]):
         # only documented effect was "jump", in a state where jumping does
         # nothing visible (ux review round 2, U6). 71 composed cells.
         lines.append(_key_more("loads older history when there is no more to scroll"))
-        lines.append(_key_row("ctrl+t", "expand or collapse the todo panel"))
+        lines.append(
+            _key_row(
+                _live("keymap.toggle_todos", "ctrl+t"),
+                "expand or collapse the todo panel",
+            )
+        )
         # 67 composed cells against the 74-cell ceiling: names the three
         # stops so a user who only ever saw "expand/collapse" learns the panel
         # can now shrink to a row or go away (#525).
-        lines.append(_key_row("ctrl+g", "cycle the subagent panel: full, summary, hidden"))
-        lines.append(_key_row("ctrl+b", "show or hide the session sidebar"))
+        lines.append(
+            _key_row(
+                _live("keymap.toggle_subagents", "ctrl+g"),
+                "cycle the subagent panel: full, summary, hidden",
+            )
+        )
+        lines.append(
+            _key_row(_live("keymap.toggle_sidebar", "ctrl+b"), "show or hide the session sidebar")
+        )
         # Directly under it, because it is the same surface, and it is now the
         # ONLY way into that panel's keyboard mode: a pointer press on the list
         # no longer takes the keyboard (design round D1), so the route in has to
@@ -58995,11 +61086,34 @@ class OperatorApp(App[None]):
         # MEASURED: 54 description cells (74 composed) — EXACTLY at the
         # 74-cell ceiling this block documents, the same zero-headroom class
         # as the `cmd+v` row below; one more character wraps it.
-        lines.append(_key_row("f9", "keys the sessions list; ctrl+k or f10 pin; esc returns"))
+        lines.append(
+            _key_row(
+                _live("keymap.focus_sidebar", "f9"),
+                "keys the sessions list; ctrl+k or "
+                f"{_live('keymap.toggle_pin', 'f10')} pin; esc returns",
+            )
+        )
         # Beside ctrl+b, because it is the same surface: the list is where the
         # user learns what "next" means, and the one-press switch is otherwise
-        # undiscoverable (UX round 3, U5).
-        lines.append(_key_row("ctrl+shift+↑/↓", "switch to the previous/next conversation"))
+        # undiscoverable (UX round 3, U5). One arrow row while both ends sit at
+        # their defaults (the spelling this frame shipped); two live chords
+        # once either end is remapped, because one arrow cannot describe two
+        # different keys.
+        prev_session_key = keymap_snapshot.get("keymap.prev_session")
+        next_session_key = keymap_snapshot.get("keymap.next_session")
+        session_switch = (
+            "ctrl+shift+↑/↓"
+            if not prev_session_key and not next_session_key
+            else _keymap.display_key(_keymap.painted_key("keymap.prev_session", keymap_snapshot))
+            + "/"
+            + _keymap.display_key(_keymap.painted_key("keymap.next_session", keymap_snapshot))
+        )
+        lines.append(
+            _key_row(
+                session_switch,
+                "switch to the previous/next conversation",
+            )
+        )
         # NAMES BOTH MEANINGS OF `ctrl+f`, because until now this row named the
         # one that is NOT what the key does where the fleet door lives (round 2:
         # U13). The f9 row above is exactly at the 74-cell ceiling and carries
@@ -59007,7 +61121,14 @@ class OperatorApp(App[None]):
         # it had 21 cells of headroom, so the collision is stated here rather
         # than by spending a second row this frame does not have. MEASURED: 50
         # description cells (70 composed) against the 74-cell ceiling.
-        lines.append(_key_row("F8", "open an aside; ctrl+f forks or folds it (f9: asks)"))
+        lines.append(
+            _key_row(
+                _live("keymap.aside", "F8"),
+                "open an aside; "
+                f"{_live('keymap.fork_aside', 'ctrl+f')} forks or folds it "
+                f"({_live('keymap.toggle_asks', 'f4')}: asks)",
+            )
+        )
         # Directly under `F8`, because it is only meaningful once an aside
         # is open. ONE row for the pair rather than two: the partner chord fits
         # inside the description, which keeps the gutter reading as one gesture
@@ -59018,7 +61139,13 @@ class OperatorApp(App[None]):
         # keys both get the text out of a card that says nothing here joins the
         # conversation, and which one keeps that promise is the whole reason a
         # user picks between them. 67 composed cells against the 74 ceiling.
-        lines.append(_key_row("ctrl+r", "copy the open aside; ctrl+f folds it in instead"))
+        lines.append(
+            _key_row(
+                "ctrl+r",
+                "copy the open aside; "
+                f"{_live('keymap.fork_aside', 'ctrl+f')} folds it in instead",
+            )
+        )
         lines.append(_key_row("esc", "stop the agent; leave a mode"))
         lines.append(_key_row("ctrl/cmd+d", "empty: quit; draft: delete forward"))
         # Where the logs went. Console logging is off while the TUI owns the
@@ -60878,7 +63005,7 @@ class OperatorApp(App[None]):
             on_disk = self._configured_approvals_mode()
             saved = on_disk if on_disk is not None else mode_word(self._approvals_default_auto)
             effect = (
-                "every tool runs without asking"
+                AUTO_MODE_EFFECT
                 if self._approve_all
                 else "write and command tools prompt before running"
             )
@@ -60941,7 +63068,7 @@ class OperatorApp(App[None]):
             )
             return SlashResult(
                 kind="notice",
-                text="tool approvals: auto — every tool runs without asking (this session)"
+                text=f"tool approvals: auto — {AUTO_MODE_EFFECT} (this session)"
                 + save_hint
                 + not_saved,
                 style="warning",
@@ -63465,6 +65592,12 @@ class OperatorApp(App[None]):
         # path that retires a reasoning phase for a turn that reasoned and then
         # called a tool. Idempotent: a `reasoning_end` already retired it.
         self._retire_reasoning_block()
+        if message.retract_inline_ui and not message.text.strip():
+            block, self._streaming_block = self._streaming_block, None
+            if block is not None:
+                self._transcript_view().remove_block(block)
+            self._refresh_working_activity()
+            return
         # An empty authoritative text is not an instruction to erase what
         # streamed. Adopting it unconditionally destroyed the prose the deltas
         # had already painted and left an empty block mounted in its place; the
@@ -64186,6 +66319,7 @@ class OperatorApp(App[None]):
                     body_loader=card_body_loader(
                         getattr(self, "_session", None), message.message_id or ""
                     ),
+                    conversation=card_conversation(message.details),
                 )
             )
         else:
@@ -64785,6 +66919,10 @@ class OperatorApp(App[None]):
             if held is notice:
                 self._deferred_steer_notices.remove(held)
                 break
+        # Recalling the steer that had joined the older waiting rows reverts
+        # their text: the fact that made them joined has just been removed from
+        # the queue. Derived, so the revert cannot be forgotten here.
+        self._refresh_busy_receipts()
         editor.focus()
 
     def _on_recall_rejected(self, session: Any, command_id: str) -> None:
@@ -64932,6 +67070,9 @@ class OperatorApp(App[None]):
             if held is notice:
                 self._deferred_steer_notices.remove(held)
                 break
+        # The lift removes a steer the owner refused, so the older rows it had
+        # joined go back to their own mode's promise, exactly as on recall.
+        self._refresh_busy_receipts()
         source = self._interaction
         # The row's text, not `message.text`, for the reason the recall gives:
         # a `$skill` steer sends the expanded body while the row keeps the short
@@ -65922,7 +68063,7 @@ def _is_viewer(session: Any) -> TypeGuard[ViewerSessionProtocol]:
 
     **Why a predicate and not ``isinstance(session, ViewerSessionProtocol)``.**
     The obvious conversion is the honest-looking one and it costs three orders
-    of magnitude (~10^3x): that protocol is ``runtime_checkable`` with 158
+    of magnitude (~10^3x): that protocol is ``runtime_checkable`` with 165
     public members, and a positive ``isinstance`` walks every one of them.
     (The figure is RECOMPUTED with ``len(typing._get_protocol_attrs(...))`` at
     the time of measurement rather than adjusted by the size of one's own
@@ -66778,7 +68919,11 @@ def notification_kind_word(kind: str) -> str:
 
 
 def _notifications_listing(
-    entries: Sequence[CatalogEntry], budget: int, *, clearing: bool = False
+    entries: Sequence[CatalogEntry],
+    budget: int,
+    *,
+    clearing: bool = False,
+    keymap: Mapping[str, str] | None = None,
 ) -> str:
     """The unread-completion receipt ``/notifications`` prints.
 
@@ -66848,7 +68993,11 @@ def _notifications_listing(
         # The count of what is hidden, in BOTH forms: it is what lets the reader
         # reconcile the rows above with the number the receipt will name.
         bound = _t(_x.notifications_more(shown=str(total - NOTIFICATIONS_LISTING_ROWS)))
-        lines.append(bound if clearing else _t(_x.notifications_sidebar_hint(bound=bound)))
+        lines.append(
+            bound
+            if clearing
+            else _keymap.substitute_keys(_t(_x.notifications_sidebar_hint(bound=bound)), keymap)
+        )
     if not clearing:
         # "all N" once the bound bites, "these" only when every row is on screen:
         # at 38 unread the short form named the ten rows above it while the write
@@ -67050,6 +69199,21 @@ _SEARCH_STATE_TOKENS: dict[str, str] = {
     # describing the provider beside them (round-2 D2-3).
     "excluded": "muted",
     "needs setup": "muted",
+    # Codes added with the chain's leg split (`provider_state_code`): the two
+    # that spend take `warning` like `auto paid`; the rest stay `muted`.
+    "auto free, then key": "muted",
+    "auto native plan": "muted",
+    "auto native paid": "warning",
+    "auto radient": "warning",
+    # `warning`, not `muted`: out of credits is the one Radient state the user has
+    # to ACT on, and the dimmest ink made it the quietest row on screen (PR #4553
+    # design round 1, D5).
+    "radient refused": "warning",
+    # Listed twins take their auto twins' ink: `enabled, then key` matches
+    # `auto free, then key` (free first), `enabled (credits)` matches
+    # `auto radient` (design round 1, D1/D2).
+    "enabled, then key": "muted",
+    "enabled (credits)": "warning",
 }
 
 
@@ -67057,33 +69221,28 @@ def _search_chain_text(statuses: "Sequence[ProviderStatus]") -> Text:
     """The `chain` row: every leg in try order, each marker in its own ink.
 
     The markers come from the provider module's single table
-    (``chain_leg_marker``), so the CLI prints exactly the ones this row paints, and
-    the ink comes from ``CHAIN_MARKER_TOKENS`` -- round 2 measured the same `(paid)`
+    (``chain_leg_entries``), so the CLI prints exactly the ones this row paints, and
+    the ink comes with each entry -- round 2 measured the same `(paid)`
     fact at plain dim here and amber on the provider row two lines below, which
     made the row that says a leg will spend the least emphatic one on screen
     (round-2 D2-3).
     """
-    from local_operator.web_search.providers import (
-        CHAIN_MARKER_TOKENS,
-        chain_leg_marker,
-    )
+    from local_operator.web_search.providers import chain_leg_entries
 
     dim = Style(color=theme_mod.semantic_color("dim"))
     row = Text()
-    legs = [status for status in statuses if status.enabled]
-    if not legs:
+    # LEGS, not providers: a keyed Tavily is walked twice (free, then its key in
+    # the API_KEY band), and the row shows the chain the search actually walks.
+    entries = chain_leg_entries(list(statuses))
+    if not entries:
         row.append(_t(_x.providers_none()), style=dim)
         return row
-    for index, status in enumerate(legs):
+    for index, (label, marker, token) in enumerate(entries):
         if index:
             row.append(" → ", style=dim)
-        row.append(status.label, style=dim)
-        marker = chain_leg_marker(status)
+        row.append(label, style=dim)
         if marker:
-            row.append(
-                f" {marker}",
-                style=Style(color=theme_mod.semantic_color(CHAIN_MARKER_TOKENS[marker])),
-            )
+            row.append(f" {marker}", style=Style(color=theme_mod.semantic_color(token)))
     return row
 
 
@@ -67098,11 +69257,16 @@ def _search_status_detail(status: "ProviderStatus") -> Text:
     """
     # Function-local like every other provider touch in this module: the app is the
     # TUI's entry point and the provider graph stays off its import path.
-    from local_operator.web_search.providers import provider_state_label
+    from local_operator.web_search.providers import (
+        provider_state_code,
+        provider_state_label,
+    )
 
-    state = provider_state_label(status)
+    # Ink by CODE: the newer state words are translated, so the word itself is
+    # not a stable table key.
+    token = _SEARCH_STATE_TOKENS[provider_state_code(status)]
     detail = Text()
-    detail.append(state, style=Style(color=theme_mod.semantic_color(_SEARCH_STATE_TOKENS[state])))
+    detail.append(provider_state_label(status), style=Style(color=theme_mod.semantic_color(token)))
     detail.append(" · ", style=Style(color=theme_mod.semantic_color("dim")))
     detail.append(status.detail, style=Style(color=theme_mod.semantic_color("dim")))
     return detail
@@ -67173,28 +69337,6 @@ def _tree_listing(
 #: credential, the plural for a row removing several of ONE kind
 #: (``remove 2 oauth logins`` — the count a bare kind would hide).
 _CREDENTIAL_KINDS = {"oauth": ("oauth", "oauth logins"), "api_key": ("api key", "api keys")}
-
-
-#: The WORDS for the controller's machine states (``ProviderViewRow.state``,
-#: spelled :data:`local_operator.providers.controller.VIEW_STATES`).
-#:
-#: The machine state is ONE fact and is owned by the backend, which is what
-#: lets the desktop render it as its own copy and the census publish it as an
-#: enum; this table is the TUI's copy of it, kept here rather than derived from
-#: the enum so a wording change does not silently rewrite a wire contract.
-#:
-#: The five strings are exactly the ones the TUI printed before the enum existed
-#: (``_credential_state``), pinned by ``tests/unit/tui`` so a surface can never
-#: invent a sixth vocabulary. An unknown state is a ``KeyError`` on purpose: a
-#: row that renders as blank would read as "nothing to say" when it means "this
-#: app does not understand the backend".
-_VIEW_STATE_COPY: dict[str, str] = {
-    "logged_in": "logged in",
-    "env_key": "env key",
-    "needs_login": "needs login",
-    "local_ready": "configured server",
-    "local_unconfigured": "configure server",
-}
 
 
 #: Cells an identity may spend inside a `/logout` row's detail column.

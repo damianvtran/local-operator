@@ -286,10 +286,19 @@ class WipCheckpointer:
 
     def clear(self) -> None:
         """Release successful work's recovery ref/receipt, best-effort."""
-        try:
-            self._git("update-ref", "-d", self.ref)
-        except (OSError, subprocess.SubprocessError):
-            logger.warning("Could not clear WIP ref", exc_info=True)
+        if self.root is not None:
+            try:
+                self._git("update-ref", "-d", self.ref)
+            except subprocess.CalledProcessError as exc:
+                if exc.returncode == 128:
+                    # Exit 128 is git's standard "not a git repository" / missing
+                    # repo-metadata status (e.g. a restored skipped receipt in a
+                    # non-git workspace or a worktree removed before cleanup).
+                    logger.debug("Skipping WIP ref clear outside git repository (rc=128): %s", exc)
+                else:
+                    logger.warning("Could not clear WIP ref", exc_info=True)
+            except (OSError, subprocess.SubprocessError):
+                logger.warning("Could not clear WIP ref", exc_info=True)
         # Under the writer's ``exclusive``: a step write still queued from
         # ``note_step`` is dropped and one mid-write finishes first, so no
         # deferred receipt can land AFTER the unlink and resurrect it.

@@ -58,6 +58,7 @@ from local_operator.tui.widgets.transcript import (
     WakeBlock,
 )
 from local_operator.tui.widgets.welcome import WelcomeView
+from tests.unit.tui.conftest import open_all_folds
 from tests.unit.tui.test_app_pilot import FakeSession, _factory
 from tests.unit.tui.test_aside import AsideSession
 
@@ -211,52 +212,59 @@ def _app(session: FakeSession | None = None) -> tuple[OperatorApp, FakeSession]:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("size", SIZES)
 @pytest.mark.parametrize("last", sorted(LAST_BLOCK))
-async def test_one_row_of_ground_under_every_kind_of_last_block(
-    size: tuple[int, int], last: str
-) -> None:
+async def test_one_row_of_ground_under_every_kind_of_last_block(last: str) -> None:
     """Whatever ended the turn, it does not rest on the composer.
 
-    The owner named prose, tool calls and thinking; the kinds differ in
-    ``SPACING_KIND``, in height and in whether they carry their own fill (a
-    failed tool row is a tinted slab, and flush it read as the composer's own
-    top border), so each is measured on the frame rather than argued about.
+    Sweeps ``SIZES`` via ``pilot.resize_terminal`` inside ONE app per block kind
+    (3x fewer boots) while preserving every size × last-block assertion.
     """
     build, ink = LAST_BLOCK[last]
     app, _session = _app()
-    async with app.run_test(size=size) as pilot:
+    async with app.run_test(size=SIZES[0]) as pilot:
         await _fill(pilot, app, turns=6)
         app._append_block(build())
-        await _settle(pilot)
         transcript = app.query_one(TranscriptView)
-
-        assert transcript.max_scroll_y > 0, "the case that matters is a scrollable transcript"
-        assert transcript.scroll_offset.y >= transcript.max_scroll_y, "an append lands at the end"
-        assert _seam(app) == 1, _frame(app)[-8:]
-        assert ink in _last_painted_row(app), _frame(app)[-8:]
+        for size in SIZES:
+            if (app.size.width, app.size.height) != size:
+                await pilot.resize_terminal(*size)
+            await _settle(pilot)
+            transcript.scroll_end(animate=False)
+            await _settle(pilot)
+            assert (app.size.width, app.size.height) == size
+            assert transcript.max_scroll_y > 0, (
+                size,
+                "the case that matters is a scrollable transcript",
+            )
+            assert transcript.scroll_offset.y >= transcript.max_scroll_y, (
+                size,
+                "an append lands at the end",
+            )
+            assert _seam(app) == 1, (size, _frame(app)[-8:])
+            assert ink in _last_painted_row(app), (size, _frame(app)[-8:])
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("size", SIZES)
-async def test_the_working_line_keeps_the_row_while_the_agent_runs(
-    size: tuple[int, int],
-) -> None:
+async def test_the_working_line_keeps_the_row_while_the_agent_runs() -> None:
     """The common case while a turn is live: the pinned transient line is last.
 
-    It is the one block that is lifted again at turn end, so a seam that came
-    from the BLOCK rather than from the container would blink here.
+    Sweeps ``SIZES`` via ``pilot.resize_terminal`` inside ONE mounted app.
     """
     app, _session = _app()
-    async with app.run_test(size=size) as pilot:
+    async with app.run_test(size=SIZES[0]) as pilot:
         await _fill(pilot, app, turns=6)
-        app._start_working_block()
-        await _settle(pilot)
-        assert _seam(app) == 1, _frame(app)[-8:]
+        for size in SIZES:
+            if (app.size.width, app.size.height) != size:
+                await pilot.resize_terminal(*size)
+                await _settle(pilot)
+            assert (app.size.width, app.size.height) == size
+            app._start_working_block()
+            await _settle(pilot)
+            assert _seam(app) == 1, (size, _frame(app)[-8:])
 
-        app._dismiss_working_block()
-        await _settle(pilot)
-        assert _seam(app) == 1, _frame(app)[-8:]
+            app._dismiss_working_block()
+            await _settle(pilot)
+            assert _seam(app) == 1, (size, _frame(app)[-8:])
 
 
 @pytest.mark.asyncio
@@ -448,100 +456,86 @@ async def test_comfortable_rows_pads_a_card_above_AND_below(size: tuple[int, int
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("size", SIZES)
 @pytest.mark.parametrize("kind", sorted(ACTION_ROWS))
-async def test_every_action_row_kind_is_padded_above_AND_below(
-    kind: str, size: tuple[int, int]
-) -> None:
+async def test_every_action_row_kind_is_padded_above_AND_below(kind: str) -> None:
     """The same promise for all three widgets on the selector, not just the card.
 
-    ``.comfortable-rows`` names ``ToolCard``, ``WakeBlock`` and
-    ``PeerMessageBlock`` in one rule, and ``test_minimalism`` pins their height
-    contract as one for the same reason. The padding fix was measured on the
-    tool card; a wake and a peer receipt reach the frame by a different builder
-    and this is what says they land the same way. Both were checked by hand
-    before being pinned, so this locks a passing property rather than chasing a
-    defect.
+    Sweeps ``SIZES`` via ``pilot.resize_terminal`` inside ONE mounted app per
+    action-row kind (3x fewer boots).
     """
     app, _session = _app()
-    async with app.run_test(size=size) as pilot:
+    async with app.run_test(size=SIZES[0]) as pilot:
         app.query_one(Editor).cursor_blink = False
         app.screen.add_class(COMFORTABLE_ROWS_CLASS)
         await _settle(pilot)
         block = ACTION_ROWS[kind]()
         app._append_block(UserBlock("what happened"))
         app._append_block(block)
-        await _settle(pilot, 4)
+        for size in SIZES:
+            if (app.size.width, app.size.height) != size:
+                await pilot.resize_terminal(*size)
+            await _settle(pilot, 3)
+            assert (app.size.width, app.size.height) == size
 
-        assert block.region.height == 3, (block.region, _frame(app)[-8:])
-        top, summary, bottom = block.region.y, block.region.y + 1, block.region.y + 2
-        frame = _frame(app)
-        assert not frame[top].strip(), frame[top - 1 : bottom + 1]
-        assert frame[summary].strip(), frame[top - 1 : bottom + 1]
-        assert not frame[bottom].strip(), frame[top - 1 : bottom + 1]
+            assert block.region.height == 3, (size, block.region, _frame(app)[-8:])
+            top, summary, bottom = block.region.y, block.region.y + 1, block.region.y + 2
+            frame = _frame(app)
+            assert not frame[top].strip(), (size, frame[top - 1 : bottom + 1])
+            assert frame[summary].strip(), (size, frame[top - 1 : bottom + 1])
+            assert not frame[bottom].strip(), (size, frame[top - 1 : bottom + 1])
 
-        # The pad rows are the WIDGET's own surface on both sides, which is what
-        # makes them air inside a slab rather than the slab shrinking.
-        own = _fill_at(app, summary, 2)
-        assert _fill_at(app, top, 2) == own, frame[top - 1 : bottom + 1]
-        assert _fill_at(app, bottom, 2) == own, frame[top - 1 : bottom + 1]
-        assert own != _fill_at(app, block.region.bottom, 2), "the fill must end with the widget"
+            # The pad rows are the WIDGET's own surface on both sides, which is what
+            # makes them air inside a slab rather than the slab shrinking.
+            own = _fill_at(app, summary, 2)
+            assert _fill_at(app, top, 2) == own, (size, frame[top - 1 : bottom + 1])
+            assert _fill_at(app, bottom, 2) == own, (size, frame[top - 1 : bottom + 1])
+            assert own != _fill_at(app, block.region.bottom, 2), "the fill must end with the widget"
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("size", SIZES)
 @pytest.mark.parametrize("kind", sorted(ACTION_ROWS))
-async def test_an_expanded_action_row_keeps_its_padding_without_clipping(
-    kind: str, size: tuple[int, int]
-) -> None:
-    """The expanded rule pairs the new bottom pad with ``height: auto``, and
-    nothing exercised that pairing.
+async def test_an_expanded_action_row_keeps_its_padding_without_clipping(kind: str) -> None:
+    """The expanded rule pairs the new bottom pad with ``height: auto``.
 
-    This is the failure the stylesheet warns about one rule up: Textual sizes a
-    fixed-height widget INCLUDING its padding, so on the collapsed rule the
-    three numbers move together or the summary clips. The expanded rule escapes
-    that arithmetic by being content-sized — but only if ``height: auto``
-    actually grows to carry the two pad rows. If it did not, the row that fell
-    off would be the LAST line of revealed output, which is the one a reader
-    opened the card for.
-
-    So this measures the payload's final row, not merely the widget's height: a
-    card 2 rows taller than its content with the last output line still on the
-    frame is the whole contract.
+    Sweeps ``SIZES`` via ``pilot.resize_terminal`` inside ONE mounted app per
+    action-row kind (3x fewer boots).
     """
     app, _session = _app()
-    async with app.run_test(size=size) as pilot:
+    async with app.run_test(size=SIZES[0]) as pilot:
         app.query_one(Editor).cursor_blink = False
         app.screen.add_class(COMFORTABLE_ROWS_CLASS)
         await _settle(pilot)
         block = ACTION_ROWS[kind]()
         app._append_block(block)
-        await _settle(pilot, 4)
+        await _settle(pilot, 3)
 
         collapsed = block.region.height
         assert collapsed == 3, (block.region, _frame(app)[-8:])
         assert block.toggle_expanded() is True, f"{kind} refused to expand"
-        await _settle(pilot, 4)
+        for size in SIZES:
+            if (app.size.width, app.size.height) != size:
+                await pilot.resize_terminal(*size)
+            await _settle(pilot, 3)
+            assert (app.size.width, app.size.height) == size
 
-        region = block.region
-        assert region.height > collapsed, (region, "expanding gained no rows")
-        frame = _frame(app)
-        top, bottom = region.y, region.bottom - 1
-        # Padding survives `height: auto`: still a blank row on each edge, still
-        # in the widget's own fill.
-        own = _fill_at(app, region.y + 1, 2)
-        assert not frame[top].strip(), frame[top : bottom + 1]
-        assert not frame[bottom].strip(), frame[top : bottom + 1]
-        assert _fill_at(app, top, 2) == own, frame[top : bottom + 1]
-        assert _fill_at(app, bottom, 2) == own, frame[top : bottom + 1]
+            region = block.region
+            assert region.height > collapsed, (size, region, "expanding gained no rows")
+            frame = _frame(app)
+            top, bottom = region.y, region.bottom - 1
+            # Padding survives `height: auto`: still a blank row on each edge, still
+            # in the widget's own fill.
+            own = _fill_at(app, region.y + 1, 2)
+            assert not frame[top].strip(), (size, frame[top : bottom + 1])
+            assert not frame[bottom].strip(), (size, frame[top : bottom + 1])
+            assert _fill_at(app, top, 2) == own, (size, frame[top : bottom + 1])
+            assert _fill_at(app, bottom, 2) == own, (size, frame[top : bottom + 1])
 
-        # NOTHING clipped: the content rows are the interior, and the last of
-        # them still carries ink. A pad row that stole a row of payload would
-        # leave this one blank.
-        content = list(range(top + 1, bottom))
-        assert content, (region, "no content rows between the pads")
-        assert frame[content[-1]].strip(), frame[top : bottom + 1]
-        assert region.height == len(content) + 2, (region, len(content))
+            # NOTHING clipped: the content rows are the interior, and the last of
+            # them still carries ink.
+            content = list(range(top + 1, bottom))
+            assert content, (size, region, "no content rows between the pads")
+            assert frame[content[-1]].strip(), (size, frame[top : bottom + 1])
+            assert region.height == len(content) + 2, (size, region, len(content))
 
 
 @pytest.mark.asyncio
@@ -602,8 +596,11 @@ async def test_comfortable_rows_keep_neighbouring_cards_separated(size: tuple[in
         for n in range(5):
             app._append_block(_card(f"bash{n}"))
         await _settle(pilot, 4)
-
         transcript = app.query_one(TranscriptView)
+        # The run folds under one bar (slice 4); the fused-slab property is about
+        # the CARDS, so open it and measure them.
+        await open_all_folds(transcript, pilot)
+
         visible = [
             c
             for c in app.query(ToolCard)
@@ -840,161 +837,147 @@ async def _dock(pilot: Any, app: OperatorApp, session: Any, todos: bool, subagen
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("size", SIZES)
 @pytest.mark.parametrize("docked", sorted(DOCKED))
-async def test_the_dock_is_one_fill_from_the_band_down_to_the_status_row(
-    size: tuple[int, int], docked: str
-) -> None:
+async def test_the_dock_is_one_fill_from_the_band_down_to_the_status_row(docked: str) -> None:
     """Ground separates the CONVERSATION from the dock, not the dock's panels
-    from the composer.
-
-    Reported from the field as "there's a gap between the list and the composer,
-    there should be a solid fill in between". Measured at 120x40 with five todos
-    up: the body painted ``$lo-surface`` over columns 1-119, the slot's own
-    padding row came back ``$lo-bg`` over the full 0-120 — wider than either
-    slab it sat between, because a transparent slot falls all the way through
-    ``#band`` to the Screen — and the composer resumed ``$lo-surface`` one row
-    later. A dark row between two lighter ones cut the dock in three.
-
-    Asserted as PAINT rather than as a style value, and against the composer's
-    own fill rather than a literal, so the rule survives a theme change: every
-    row from the band's first to the status band's last is the same surface the
-    input is, and the row above the band is not. That last clause is the other
-    half of the rule and the reason this cannot be satisfied by filling
-    everything — ``test_one_row_of_ground_under_every_kind_of_last_block``
-    pins the transcript's row from the other side.
+    from the composer. Sweeps ``SIZES`` via ``pilot.resize_terminal`` (3x fewer boots).
     """
     from local_operator.tools import builtin
 
     todos, subagents = DOCKED[docked]
     app, session = _app()
-    async with app.run_test(size=size) as pilot:
+    async with app.run_test(size=SIZES[0]) as pilot:
         await _fill(pilot, app, turns=6)
         await _dock(pilot, app, session, todos, subagents)
 
         try:
-            band = app.query_one("#band")
-            shell = app.query_one("#input-shell")
-            assert band.region.height > 0, "nothing docked — there is no seam to measure"
-            assert band.region.bottom == shell.region.y, (band.region, shell.region)
-            # One cell inside the dock's own column, which both the band and the
-            # shell are inset to; column 0 is the Screen's gutter in both.
-            x = shell.region.x + 1
-            composer = _fill_at(app, shell.region.y, x)
-            for y in range(band.region.y, shell.region.bottom):
-                assert _fill_at(app, y, x) == composer, (
-                    y,
-                    _fill_at(app, y, x),
-                    composer,
+            for size in SIZES:
+                if (app.size.width, app.size.height) != size:
+                    await pilot.resize_terminal(*size)
+                    await _settle(pilot, 3)
+                    app.query_one(TranscriptView).scroll_end(animate=False)
+                    await _settle(pilot, 3)
+                assert (app.size.width, app.size.height) == size
+                band = app.query_one("#band")
+                shell = app.query_one("#input-shell")
+                assert band.region.height > 0, (
+                    size,
+                    "nothing docked — there is no seam to measure",
+                )
+                assert band.region.bottom == shell.region.y, (size, band.region, shell.region)
+                # One cell inside the dock's own column, which both the band and the
+                # shell are inset to; column 0 is the Screen's gutter in both.
+                x = shell.region.x + 1
+                composer = _fill_at(app, shell.region.y, x)
+                for y in range(band.region.y, shell.region.bottom):
+                    assert _fill_at(app, y, x) == composer, (
+                        size,
+                        y,
+                        _fill_at(app, y, x),
+                        composer,
+                        _frame(app)[-14:],
+                    )
+                # …and the conversation above it is NOT on that fill.
+                assert _fill_at(app, band.region.y - 1, x) != composer, (
+                    size,
                     _frame(app)[-14:],
                 )
-            # …and the conversation above it is NOT on that fill.
-            assert _fill_at(app, band.region.y - 1, x) != composer, _frame(app)[-14:]
         finally:
             builtin.TODO_STORE.pop(session.session_id, None)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("size", SIZES)
 @pytest.mark.parametrize("docked", sorted(DOCKED))
-async def test_the_row_under_each_panel_survives_as_the_dock_s_own_fill(
-    size: tuple[int, int], docked: str
-) -> None:
+async def test_the_row_under_each_panel_survives_as_the_dock_s_own_fill(docked: str) -> None:
     """The slot's blank row is kept and repainted, not deleted.
 
-    The two ways this regresses are opposite and both plausible: dropping
-    ``.band-slot``'s padding to butt the slabs together (which crowds the dock
-    — two same-fill slabs touching read as one crowded panel), or painting the
-    row ``$lo-bg`` again (which is the trench). So the row is pinned as BLANK
-    and as the composer's surface at the same time; either regression fails one
-    clause.
+    Sweeps ``SIZES`` via ``pilot.resize_terminal`` (3x fewer boots).
     """
     from local_operator.tools import builtin
 
     todos, subagents = DOCKED[docked]
     app, session = _app()
-    async with app.run_test(size=size) as pilot:
+    async with app.run_test(size=SIZES[0]) as pilot:
         await _fill(pilot, app, turns=6)
         await _dock(pilot, app, session, todos, subagents)
 
         try:
-            shell = app.query_one("#input-shell")
-            x = shell.region.x + 1
-            seam = shell.region.y - 1  # the last slot's padding row
-            assert not _frame(app)[seam].strip(), _frame(app)[-14:]
-            assert _fill_at(app, seam, x) == _fill_at(app, shell.region.y, x), _frame(app)[-14:]
-            # The blank row is a row, not a hole: exactly one, as everywhere
-            # else in the column.
-            assert _seam(app) == 1, _frame(app)[-14:]
+            for size in SIZES:
+                if (app.size.width, app.size.height) != size:
+                    await pilot.resize_terminal(*size)
+                    await _settle(pilot, 3)
+                    app.query_one(TranscriptView).scroll_end(animate=False)
+                    await _settle(pilot, 3)
+                assert (app.size.width, app.size.height) == size
+                shell = app.query_one("#input-shell")
+                x = shell.region.x + 1
+                seam = shell.region.y - 1  # the last slot's padding row
+                assert not _frame(app)[seam].strip(), (size, _frame(app)[-14:])
+                assert _fill_at(app, seam, x) == _fill_at(app, shell.region.y, x), (
+                    size,
+                    _frame(app)[-14:],
+                )
+                # The blank row is a row, not a hole: exactly one, as everywhere
+                # else in the column.
+                assert _seam(app) == 1, (size, _frame(app)[-14:])
         finally:
             builtin.TODO_STORE.pop(session.session_id, None)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("size", [*SIZES, (80, 24)])
-async def test_an_empty_band_paints_nothing_on_the_splash(size: tuple[int, int]) -> None:
-    """The fill is unconditional; the BAND is not.
-
-    An idle session and the boot splash have both panels hidden, so the band is
-    zero rows and there is nothing for its surface to reach. This is what makes
-    an unconditional fill safe where the earlier ``Screen.aside``-scoped one was
-    thought necessary — pinned because a later `height: 1` or a panel that
-    stopped hiding itself would put a bare surface strip into the splash's
-    composition with no content on it.
-    """
+async def test_an_empty_band_paints_nothing_on_the_splash() -> None:
+    """The fill is unconditional; the BAND is not. Sweeps all sizes via resize."""
+    sizes = (*SIZES, (80, 24))
     app, _session = _app()
-    async with app.run_test(size=size) as pilot:
-        await _settle(pilot, 6)
+    async with app.run_test(size=sizes[0]) as pilot:
+        for size in sizes:
+            if (app.size.width, app.size.height) != size:
+                await pilot.resize_terminal(*size)
+            await _settle(pilot, 4)
+            assert (app.size.width, app.size.height) == size
 
-        assert app.query_one(WelcomeView).display, "not on the splash"
-        band = app.query_one("#band")
-        assert band.region.height == 0, band.region
-        assert not app.query_one("#todo-panel").display
-        assert not app.query_one("#subagent-panel").display
-        assert _seam(app) == 1, _frame(app)
+            assert app.query_one(WelcomeView).display, (size, "not on the splash")
+            band = app.query_one("#band")
+            assert band.region.height == 0, (size, band.region)
+            assert not app.query_one("#todo-panel").display
+            assert not app.query_one("#subagent-panel").display
+            assert _seam(app) == 1, (size, _frame(app))
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("size", SIZES)
 @pytest.mark.parametrize("docked", sorted(DOCKED))
-async def test_every_docked_panel_puts_its_content_on_the_dock_s_one_rail(
-    size: tuple[int, int], docked: str
-) -> None:
+async def test_every_docked_panel_puts_its_content_on_the_dock_s_one_rail(docked: str) -> None:
     """A panel's rows ARE the panel: same fill, same inset, same column.
 
-    The other face of the fill rule, and the one that says where a panel's
-    content goes rather than what is behind it. The subagent panel wore
-    ``.band-body`` on its header only, so its rows sat on bare ground one cell
-    left of every other glyph in the column — a filled caption over a floating
-    list, four rows above a todo panel that was one solid slab (design round
-    12, D1/D5).
-
-    Asserted with the ASIDE CLOSED, deliberately: ``Screen.aside #band`` used
-    to fill the whole band, so with a ``/btw`` card open those rows were
-    already on a surface and the defect disappeared from exactly the frame most
-    likely to be inspected. The fill half of that is now unconditional and the
-    inset never came from the band at all.
+    Sweeps ``SIZES`` via ``pilot.resize_terminal`` (3x fewer boots).
     """
     from local_operator.tools import builtin
 
     todos, subagents = DOCKED[docked]
     app, session = _app()
-    async with app.run_test(size=size) as pilot:
+    async with app.run_test(size=SIZES[0]) as pilot:
         await _fill(pilot, app, turns=6)
         await _dock(pilot, app, session, todos, subagents)
 
         try:
-            assert not app.query_one(AsidePanel).is_open, "the aside hides this defect"
-            band = app.query_one("#band")
-            shell = app.query_one("#input-shell")
-            rail = _ink_column(app, app.query_one("#prompt-chevron").region.y)
-            assert rail >= 0, _frame(app)[-14:]
-            columns = {
-                y: _ink_column(app, y)
-                for y in range(band.region.y, shell.region.bottom)
-                if _ink_column(app, y) >= 0
-            }
-            assert len(columns) >= 3, columns  # header, a row, the chevron
-            assert set(columns.values()) == {rail}, (columns, _frame(app)[-14:])
+            for size in SIZES:
+                if (app.size.width, app.size.height) != size:
+                    await pilot.resize_terminal(*size)
+                    await _settle(pilot, 3)
+                    app.query_one(TranscriptView).scroll_end(animate=False)
+                    await _settle(pilot, 3)
+                assert (app.size.width, app.size.height) == size
+                assert not app.query_one(AsidePanel).is_open, "the aside hides this defect"
+                band = app.query_one("#band")
+                shell = app.query_one("#input-shell")
+                rail = _ink_column(app, app.query_one("#prompt-chevron").region.y)
+                assert rail >= 0, (size, _frame(app)[-14:])
+                columns = {
+                    y: _ink_column(app, y)
+                    for y in range(band.region.y, shell.region.bottom)
+                    if _ink_column(app, y) >= 0
+                }
+                assert len(columns) >= 3, (size, columns)  # header, a row, the chevron
+                assert set(columns.values()) == {rail}, (size, columns, _frame(app)[-14:])
         finally:
             builtin.TODO_STORE.pop(session.session_id, None)

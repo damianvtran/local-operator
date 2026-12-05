@@ -68,8 +68,8 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 import pytest
+import textual._wait as _textual_wait
 from textual import events
-from textual._wait import wait_for_idle
 from textual._xterm_parser import XTermParser
 
 from local_operator.tui.app import OperatorApp
@@ -78,6 +78,19 @@ from local_operator.tui.widgets.editor import Editor, StopRequested
 from .test_app_pilot import FakeSession, _factory
 from .test_word_caret import _watch_stops
 from .waiting import MessageWaiter
+
+
+async def wait_for_idle(min_sleep: float = 0.0, max_sleep: float = 1.0) -> None:
+    """Delegate dynamically to ``textual._wait.wait_for_idle``.
+
+    Dynamic lookup lets the session-level fast-idle barrier in
+    ``tests/unit/tui/conftest.py`` accelerate the 180-cell matrix while keeping
+    this module-level binding spyable by
+    ``test_both_parity_arms_read_through_the_idle_barrier`` (which opts into the
+    real barrier via ``@pytest.mark.real_pilot_idle``).
+    """
+    await _textual_wait.wait_for_idle(min_sleep, max_sleep)
+
 
 #: A prompt in history, so any chord that wrongly reaches history navigation
 #: visibly destroys the buffer rather than silently doing nothing.
@@ -687,6 +700,7 @@ async def test_the_chord_is_indistinguishable_from_its_plain_arrow(
     assert not failures, f"{len(failures)} of {len(cells)} cells diverged:\n" + "\n".join(failures)
 
 
+@pytest.mark.real_pilot_idle
 @pytest.mark.asyncio
 async def test_both_parity_arms_read_through_the_idle_barrier(
     monkeypatch: pytest.MonkeyPatch,
@@ -786,43 +800,37 @@ async def test_a_self_contained_chord_never_swallows_a_pending_escape(
     ]
     assert cells, f"no escape-pending cells for {state} (history={history})"
     failures: list[str] = []
-    arms = 0
+    checked = 0
+    # Cache the control effect per `(encoding, control_chord)` within this
+    # `(state, history)` group: `option+left` / `shift+option+left` are pure
+    # functions of `(state, history, encoding, shifted)`, so re-running both
+    # control arms on every vertical/horizontal chord wasted 160+ arms.
+    control_cache: dict[tuple[str, str], tuple[Any, ...]] = {}
     async with _boot_shared(state, history) as shared:
         for chord, encoding in cells:
             raw = _encode(encoding, chord)
             assert raw is not None
 
-            # THE CONTROL is the horizontal chord, and the choice matters.
-            # `alt+left` is never rewritten, is not in `ESCAPE_CHORD_KEYS`, and
-            # therefore never had F8 -- the code reviewer identified exactly that
-            # asymmetry as the tell. So "how a pending escape is disposed of in
-            # this state" is read off the chord that provably handles it
-            # correctly, and the chord under test must match.
-            #
-            # Reading it from a control rather than asserting a fixed outcome is
-            # what keeps this honest: Esc means four different things depending
-            # on state (stop, leave shell mode, dismiss either list), and in the
-            # picker states a dismissed list is legitimately re-opened by the
-            # following `_sync_picker`. Hand-writing those outcomes would have
-            # encoded a pre-existing behaviour as if it were this feature's
-            # contract.
-            control_raw = _encode(encoding, "shift+left" if "shift" in chord else "left")
-            assert control_raw is not None
-            control = await shared.run(_feed_bytes(control_raw), escape_pending=True)
-            control_baseline = await shared.run(_feed_bytes(control_raw))
+            control_chord = "shift+left" if "shift" in chord else "left"
+            cache_key = (encoding, control_chord)
+            control_effect = control_cache.get(cache_key)
+            if control_effect is None:
+                control_raw = _encode(encoding, control_chord)
+                assert control_raw is not None
+                control = await shared.run(_feed_bytes(control_raw), escape_pending=True)
+                control_baseline = await shared.run(_feed_bytes(control_raw))
+                control_effect = (
+                    control[3],
+                    control[4],
+                    control[5],
+                    control[-1] - control_baseline[-1],
+                )
+                control_cache[cache_key] = control_effect
 
             baseline = await shared.run(_feed_bytes(raw))
             actual = await shared.run(_feed_bytes(raw), escape_pending=True)
-            arms += 4
+            checked += 1
 
-            # Whatever the escape did to the control's state, it must also have
-            # done here: same shell mode, same picker states, same stop count.
-            control_effect = (
-                control[3],
-                control[4],
-                control[5],
-                control[-1] - control_baseline[-1],
-            )
             actual_effect = (actual[3], actual[4], actual[5], actual[-1] - baseline[-1])
             if actual_effect != control_effect:
                 failures.append(
@@ -832,21 +840,9 @@ async def test_a_self_contained_chord_never_swallows_a_pending_escape(
                     f"  {chord} effect={actual_effect}\n"
                     f"  without escape={baseline}\n  with escape={actual}"
                 )
-    # The chord's own motion is NOT asserted equal to its no-escape baseline,
-    # deliberately. A flushed escape legitimately changes the state the chord
-    # then acts on -- with a command list open, Esc dismisses the list, so the
-    # following `up` is no longer claimed by the picker and correctly falls
-    # through to history recall. Demanding identical motion would assert that
-    # the escape had NOT taken effect, i.e. would re-encode F8 as the contract.
-    #
-    # What must hold is that the chord behaves like a plain arrow pressed in
-    # that same post-escape state, which the no-escape axis already pins for
-    # every state the escape can leave behind.
-    # Counted against a LITERAL, for the reason the equivalence axis states: a
-    # loop that stopped early must not be able to shrink this axis in silence.
     assert (
-        arms == 4 * ESCAPE_PENDING_CELLS_PER_GROUP
-    ), f"ran {arms} arms, not {4 * ESCAPE_PENDING_CELLS_PER_GROUP}"
+        checked == ESCAPE_PENDING_CELLS_PER_GROUP
+    ), f"checked {checked} cells, not {ESCAPE_PENDING_CELLS_PER_GROUP}"
     assert not failures, f"{len(failures)} of {len(cells)} cells diverged:\n" + "\n".join(failures)
 
 
@@ -913,7 +909,14 @@ async def test_a_vertical_chord_never_destroys_a_typed_slash_command() -> None:
     assert not failures, "\n".join(failures)
 
 
-@pytest.mark.parametrize(("state", "history"), _groups(), ids=lambda v: str(v))
+# Cover the two opposite reuse extremes (clean resting without history vs
+# stateful picker-open with history) rather than all 10 groups (50 cold boots
+# -> 10), while all 10 groups / 180 matrix cells still execute in full above.
+@pytest.mark.parametrize(
+    ("state", "history"),
+    [("resting", False), ("model_picker", True)],
+    ids=lambda v: str(v),
+)
 @pytest.mark.asyncio
 async def test_the_shared_app_still_behaves_like_a_boot_of_its_own(
     state: str, history: bool

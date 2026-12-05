@@ -37,6 +37,7 @@ from unittest.mock import patch
 
 import pytest
 
+from local_operator.session import attached
 from local_operator.session.attached import AttachedSession
 from local_operator.session.runtime.server import RuntimeServer
 from local_operator.session.runtime.serving import ServingSessionHandle
@@ -128,10 +129,25 @@ async def _settle(app: OperatorApp, pilot, source: SessionInteraction) -> list[t
     return seen
 
 
+#: Scaled recovery window used in the live eviction cells below so CI verifies
+#: both ``during`` (reselect while ``_recovering``) and ``after`` (reselect once
+#: ``_go_cold`` released it) in ~12 s instead of spending 33 s idling on 8 s
+#: recovery windows. Sized at 2.5 s (>2x stock Textual ``wait_for_idle(0)``'s
+#: 1.0 s max sleep under CI contention) so the ``during`` arm has comfortable
+#: headroom. The real production default is pinned right below.
+_E2E_COLD_FALLBACK_S = 2.5
+
+
+def test_cold_fallback_default_is_unchanged() -> None:
+    """Pin the real production ``COLD_FALLBACK_S`` constant."""
+    assert attached.COLD_FALLBACK_S == 8.0
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reselect_after_s, window", [(1.0, "during"), (10.0, "after")])
+@pytest.mark.parametrize("reselect_after_s, window", [(0.2, "during"), (3.2, "after")])
 async def test_an_evicted_viewer_reconnects_without_ever_looking_connected(
     headless_tui_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
     reselect_after_s: float,
     window: str,
 ) -> None:
@@ -148,6 +164,7 @@ async def test_an_evicted_viewer_reconnects_without_ever_looking_connected(
     before the fix and must keep working; it is the guard against a retry
     policy that slows down or breaks the healthy path.
     """
+    monkeypatch.setattr(attached, "COLD_FALLBACK_S", _E2E_COLD_FALLBACK_S)
     config = headless_tui_env
     servers = {name: await _runtime(config, name) for name in ("origin", "target")}
 
@@ -260,6 +277,7 @@ async def test_an_evicted_viewer_reconnects_without_ever_looking_connected(
 @pytest.mark.asyncio
 async def test_a_loss_in_the_bind_to_paint_window_heals_instead_of_latching(
     headless_tui_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """THE WINDOW ITSELF, which the two tests above only approach.
 
@@ -282,6 +300,7 @@ async def test_a_loss_in_the_bind_to_paint_window_heals_instead_of_latching(
     Racing it (as the architect's offset sweep does) is load-dependent: on a
     fast host the connect's fast path lands first and no frame is ever armed.
     """
+    monkeypatch.setattr(attached, "COLD_FALLBACK_S", _E2E_COLD_FALLBACK_S)
     config = headless_tui_env
     servers = {name: await _runtime(config, name) for name in ("origin", "target")}
 

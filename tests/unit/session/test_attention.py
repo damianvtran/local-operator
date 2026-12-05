@@ -2113,13 +2113,23 @@ def _batch_call_sites(symbol: str) -> dict[str, list[str]]:
     reached the write.
     """
     import ast
+    import unicodedata
 
     import local_operator
 
     root = Path(local_operator.__file__).parent
     sites: dict[str, list[str]] = {}
     for path in sorted(root.rglob("*.py")):
-        tree = ast.parse(path.read_text(), str(path))
+        source = path.read_text()
+        # Sound PEP 3131 prefilter: an ``ast.Attribute`` with ``attr == symbol``
+        # cannot exist unless ``symbol`` appears in the NFKC-normalized source.
+        if symbol not in source and (
+            source.isascii()
+            or unicodedata.is_normalized("NFKC", source)
+            or symbol not in unicodedata.normalize("NFKC", source)
+        ):
+            continue
+        tree = ast.parse(source, str(path))
         calls = [
             node
             for node in ast.walk(tree)

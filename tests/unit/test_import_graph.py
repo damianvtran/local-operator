@@ -105,16 +105,21 @@ def test_ordinary_boot_leaves_org_chart_optional() -> None:
 import asyncio, json, sys
 from local_operator.tui.app import OperatorApp
 from tests.unit.tui.test_app_pilot import FakeSession, _factory
+from tests.unit.tui.conftest import await_session_boot
 
 async def main():
     session = FakeSession()
     app = OperatorApp(lambda: _factory(session))
     async with app.run_test(size=(120, 40)) as pilot:
-        for _ in range(40):
-            await pilot.pause()
-            if app._session is session:
-                break
-        assert app._session is session
+        # Wait on the boot worker, not a fixed count of pauses: adoption
+        # crosses a warm-up THREAD hop that pilot.pause() does not wait for,
+        # so 40 turns lost on loaded CI runners (main run 43726959431 job
+        # 132862940562; #4539 guards job 138383648578). The helper's 30 s
+        # guard bounds a wedged factory inside the 90 s subprocess timeout.
+        await await_session_boot(app)
+        assert app._session is session, (
+            'boot worker finished without adopting the FakeSession'
+        )
         assert app._editor().is_attached
         assert app._editor().display
         assert app._transcript_view().display
@@ -280,6 +285,8 @@ def test_cli_import_does_not_load_pydantic(cli_modules: set[str]) -> None:
     for leaf in (
         "local_operator.web_defaults",
         "local_operator.install_defaults",
+        "local_operator.memory_arguments",
+        "local_operator.harness.wake_limits",
     ):
         loaded = _imported_modules(leaf)
         assert not any(n == "pydantic" or n.startswith("pydantic") for n in loaded), (
@@ -1073,3 +1080,100 @@ def test_the_remote_compute_attestation_reexports_resolve() -> None:
     ):
         assert name in package.__all__, name
         assert getattr(package, name) is getattr(attestation, name), name
+
+
+# --- build_cli_parser() and PEP 562 lazy i18n/web_search packages ------------
+
+
+@pytest.fixture(scope="module")
+def build_cli_parser_modules() -> set[str]:
+    """Modules loaded by building the full CLI parser in a virgin interpreter."""
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import json, sys, local_operator.cli as c; c.build_cli_parser(); "
+            "print(json.dumps(sorted(sys.modules)))",
+        ],
+        capture_output=True,
+        text=True,
+        cwd=str(REPO),
+    )
+    assert proc.returncode == 0, f"build_cli_parser failed:\n{proc.stderr[-3000:]}"
+    return set(json.loads(proc.stdout.strip().splitlines()[-1]))
+
+
+def test_build_cli_parser_stays_off_heavy_stacks(build_cli_parser_modules: set[str]) -> None:
+    """Every ``lop`` CLI invocation runs ``build_cli_parser()`` before dispatch.
+
+    Keeping ``import local_operator.cli`` light is not enough if parser setup
+    re-imports ``pydantic``, ``asyncio``, ``harness.types``, ``compaction``, or
+    ``memory`` (which added ~1.5 s and 270+ modules to ``lop secret get`` and
+    every short CLI command).
+    """
+    for heavy, why in (
+        ("pydantic", "parser setup must read stdlib-only defaults/limits, not pydantic models"),
+        ("pydantic_core", "pulled in with pydantic"),
+        ("asyncio", "subcommand handlers import asyncio lazily, not at add_parser time"),
+        ("local_operator.harness.types", "heavy harness models do not belong on CLI parser setup"),
+        ("local_operator.compaction", "compaction/tokenizers do not belong on CLI parser setup"),
+        ("local_operator.memory", "memory_arguments owns parser registration without memory store"),
+        ("local_operator.web_search.models", "web_defaults owns PROVIDER_IDS without pydantic"),
+        ("httpx", "provider HTTP stack loads lazily at command execution"),
+        ("textual", "TUI front end must stay off CLI parser setup"),
+        ("PIL", "image decoding loads lazily"),
+    ):
+        _assert_absent(build_cli_parser_modules, heavy, why)
+
+
+def test_i18n_keys_import_is_lazy_and_resolves_on_demand() -> None:
+    """Importing one namespace from ``local_operator.i18n.keys`` must not load all ~210."""
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import json, sys
+import local_operator.i18n.keys as keys
+from local_operator.i18n.keys import cli_global_help
+
+assert "cli_global_help" in keys.__all__
+assert "wire_errors" in keys.__all__
+assert "wire_errors" in dir(keys)
+before = sorted(m for m in sys.modules if m.startswith("local_operator.i18n.keys."))
+assert before == ["local_operator.i18n.keys.cli_global_help"], before
+
+# Attribute access resolves via PEP 562 __getattr__ and caches on the package.
+we = keys.wire_errors
+assert we.__name__ == "local_operator.i18n.keys.wire_errors"
+assert keys.__dict__["wire_errors"] is we
+try:
+    _ = getattr(keys, "not_a_real_namespace_xyz")
+except AttributeError:
+    pass
+else:
+    raise AssertionError("expected AttributeError for unknown keys namespace")
+print(json.dumps({"ok": True}))
+""",
+        ],
+        capture_output=True,
+        text=True,
+        cwd=str(REPO),
+    )
+    assert proc.returncode == 0, proc.stderr[-3000:]
+    assert json.loads(proc.stdout.strip().splitlines()[-1]) == {"ok": True}
+
+
+def test_web_search_package_import_stays_pydantic_free() -> None:
+    """Importing ``local_operator.web_search`` exposes PROVIDER_IDS without pydantic."""
+    modules = _imported_modules("local_operator.web_search")
+    _assert_absent(modules, "pydantic", "web_search.__init__ must keep SearchProviderId lazy")
+    _assert_absent(modules, "local_operator.web_search.models", "models stay lazy on __init__")
+
+    import local_operator.web_search as ws
+    from local_operator.web_search import models as ws_models
+
+    assert ws.PROVIDER_IDS == ws_models.PROVIDER_IDS
+    assert ws.SearchProviderId == ws_models.SearchProviderId
+    with pytest.raises(AttributeError):
+        _ = getattr(ws, "not_a_real_web_search_export")

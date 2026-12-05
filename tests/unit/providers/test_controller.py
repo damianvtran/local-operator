@@ -29,12 +29,14 @@ from local_operator.providers.usage import (
     UsageAmount,
     UsageLimit,
     UsageReport,
+    usage_report_state,
 )
 from local_operator.providers.usage_cache import (
     USAGE_ACCOUNT_MAX_FAILURES,
     USAGE_REPORT_TTL_MS,
     UsageCacheStore,
     account_backoff_ms,
+    account_preflight_key,
 )
 
 #: Why every ``fake_login`` double in this file takes ``**_kwargs``.
@@ -2477,6 +2479,301 @@ class TestPerAccountLastKnown:
                 "damianvtran@gmail.com",
             }
         )
+
+
+class TestPreflightRowFillsItsAccountsCard:
+    """The panel shows each account's NEWEST reading, whichever cache row holds it.
+
+    Sana's second Anthropic login stayed "Last known 1h ago" through every
+    "Ask providers now": the routing preflight kept a fresh per-account ``:pf:``
+    row for it, but the panel read only its own provider-set row, so the fresh
+    numbers never reached the card. These pin that the pf row fills ONLY the
+    card of the account it was keyed for, only when it is newer, and never
+    invents a card for an account the store no longer names.
+    """
+
+    HOUR_MS = 3_600_000
+
+    @staticmethod
+    def _access(email: str, credential_id: int):
+        return types.SimpleNamespace(
+            access_token=f"tok-{credential_id}",
+            credential_id=credential_id,
+            account_id=None,
+            email=email,
+            org_id=None,
+            api_endpoint=None,
+            kind="oauth",
+            raw=None,
+            credential_invalid=False,
+        )
+
+    @staticmethod
+    def _report(
+        percent: float,
+        fetched_at: int,
+        identity: str | None = None,
+        credential_ref: str | None = None,
+    ) -> UsageReport:
+        return UsageReport(
+            provider="anthropic",
+            fetched_at=fetched_at,
+            identity=identity,
+            credential_ref=credential_ref,
+            limits=[
+                UsageLimit(
+                    id="anthropic:7d",
+                    label="7 day",
+                    amount=UsageAmount(
+                        used=percent, limit=100.0, used_fraction=percent / 100, unit="percent"
+                    ),
+                    window="7 day",
+                    shared=True,
+                )
+            ],
+        )
+
+    def _two_accounts(self, controller, store, usage_cache) -> int:
+        """A and B logged in, with an hour-old set row the panel last wrote."""
+        for email in ("a@example.com", "b@example.com"):
+            store.upsert_credential(
+                "anthropic", {"type": "oauth", "access": "x", "refresh": "r", "email": email}
+            )
+        store.oauth_accounts["anthropic"] = [
+            self._access("a@example.com", 1),
+            self._access("b@example.com", 2),
+        ]
+        now = int(time.time() * 1000)
+        stale_at = now - self.HOUR_MS
+        usage_cache.set(
+            controller._usage_cache_key("anthropic"),
+            "anthropic",
+            [
+                self._report(0.0, stale_at, "a@example.com", "a@example.com"),
+                self._report(63.0, stale_at, "b@example.com", "b@example.com"),
+            ],
+            expires_at_ms=now - 1,
+        )
+        return now
+
+    def _write_pf(self, usage_cache, label: str, report: UsageReport) -> None:
+        usage_cache.set(
+            account_preflight_key("anthropic", label),
+            "anthropic",
+            [report],
+            expires_at_ms=report.fetched_at + USAGE_REPORT_TTL_MS,
+        )
+
+    def test_a_fresher_preflight_row_fills_its_own_accounts_card(
+        self, controller, store, usage_cache
+    ) -> None:
+        now = self._two_accounts(controller, store, usage_cache)
+        # An UNTAGGED row, exactly what the preflight wrote before this fix:
+        # attributable only through its key.
+        self._write_pf(usage_cache, "b@example.com", self._report(70.0, now))
+
+        reports = controller.cached_usage_reports("anthropic")
+
+        by_id = {r.identity: r for r in reports}
+        assert list(by_id) == ["a@example.com", "b@example.com"]
+        b = by_id["b@example.com"]
+        assert (b.fetched_at, b.credential_ref) == (now, "b@example.com")
+        assert b.limits[0].amount.used == 70.0
+        a = by_id["a@example.com"]
+        assert (a.fetched_at, a.credential_ref) == (now - self.HOUR_MS, "a@example.com")
+        assert a.limits[0].amount.used == 0.0
+
+    @pytest.mark.parametrize("pf_age_ms", [2 * 3_600_000, None])
+    def test_a_staler_or_missing_preflight_row_keeps_last_good(
+        self, controller, store, usage_cache, pf_age_ms
+    ) -> None:
+        """Negative control: the set row wins whenever it is the newest reading."""
+        now = self._two_accounts(controller, store, usage_cache)
+        if pf_age_ms is not None:
+            self._write_pf(usage_cache, "b@example.com", self._report(99.0, now - pf_age_ms))
+
+        reports = controller.cached_usage_reports("anthropic")
+
+        b = next(r for r in reports if r.identity == "b@example.com")
+        assert b.fetched_at == now - self.HOUR_MS
+        assert b.limits[0].amount.used == 63.0
+
+    def test_an_unknown_or_mislabelled_preflight_row_never_shadows_a_card(
+        self, controller, store, usage_cache
+    ) -> None:
+        """A row for an account the store does not name adds no card, and a row
+        whose report names ANOTHER account does not overwrite this one's."""
+        now = self._two_accounts(controller, store, usage_cache)
+        self._write_pf(usage_cache, "gone@example.com", self._report(5.0, now))
+        self._write_pf(
+            usage_cache, "b@example.com", self._report(5.0, now, identity="a@example.com")
+        )
+
+        reports = controller.cached_usage_reports("anthropic")
+
+        assert [r.identity for r in reports] == ["a@example.com", "b@example.com"]
+        assert all(r.fetched_at == now - self.HOUR_MS for r in reports)
+
+    @pytest.mark.asyncio
+    async def test_ask_providers_now_serves_the_preflight_reading_when_the_probe_fails(
+        self, controller, store, usage_cache, monkeypatch
+    ) -> None:
+        """The forced refresh: B's own probe fails, so last-good is B's NEWEST
+        reading -- the preflight row -- and the written set row keeps it."""
+        now = self._two_accounts(controller, store, usage_cache)
+        self._write_pf(usage_cache, "b@example.com", self._report(70.0, now))
+
+        async def fake_fetch(
+            client,
+            provider,
+            *,
+            api_key,
+            access_token,
+            account_id,
+            oauth_creds=None,
+            extra_creds=None,
+        ):
+            if access_token == "tok-2":
+                return None  # B's panel probe misses (a 429 under the fan-out)
+            return self._report(1.0, int(time.time() * 1000))
+
+        monkeypatch.setattr("local_operator.providers.controller.fetch_usage", fake_fetch)
+
+        reports = await controller.fetch_usage(["anthropic"], force_refresh=True)
+
+        b = next(r for r in reports if r.identity == "b@example.com")
+        assert (b.fetched_at, b.credential_ref) == (now, "b@example.com")
+        assert b.limits[0].amount.used == 70.0
+        cached = usage_cache.get(controller._usage_cache_key("anthropic"), include_expired=True)
+        assert cached is not None
+        stored_b = next(r for r in cached if r.identity == "b@example.com")
+        assert stored_b.fetched_at == now
+
+    def _set_row(self, controller, usage_cache, now: int, reports: list[UsageReport]) -> None:
+        usage_cache.set(
+            controller._usage_cache_key("anthropic"), "anthropic", reports, expires_at_ms=now - 1
+        )
+
+    def test_a_dead_grant_verdict_survives_a_newer_preflight_reading(
+        self, controller, store, usage_cache
+    ) -> None:
+        """QA B18: the verdict keeps the last success's ``fetched_at``, so a pf
+        200 that predates the grant's death still looks newer. The card must
+        keep telling the user to re-login, with its own last-known numbers."""
+        now = self._two_accounts(controller, store, usage_cache)
+        dead = self._report(63.0, now - 2 * self.HOUR_MS, "b@example.com", "b@example.com")
+        dead.credential_invalid = True
+        a = self._report(0.0, now - self.HOUR_MS, "a@example.com", "a@example.com")
+        self._set_row(controller, usage_cache, now, [a, dead])
+        self._write_pf(usage_cache, "b@example.com", self._report(70.0, now - self.HOUR_MS))
+
+        b = next(
+            r for r in controller.cached_usage_reports("anthropic") if r.identity == "b@example.com"
+        )
+
+        assert usage_report_state(b) == "reauth_required"
+        assert (b.credential_invalid, b.fetched_at) == (True, now - 2 * self.HOUR_MS)
+        assert b.limits[0].amount.used == 63.0
+
+    def test_a_fill_keeps_the_cards_failure_backoff(self, controller, store, usage_cache) -> None:
+        """Review M1: the fill moves the reading's DATA only. The streak and the
+        schedule pace the panel's own probe; resetting them on every preflight
+        200 retried a failing probe on every warm instead of backing off."""
+        now = self._two_accounts(controller, store, usage_cache)
+        failing = self._report(63.0, now - self.HOUR_MS, "b@example.com", "b@example.com")
+        failing.consecutive_failures = 4
+        failing.usage_unavailable = True
+        failing.next_probe_at_ms = now + 600_000
+        a = self._report(0.0, now - self.HOUR_MS, "a@example.com", "a@example.com")
+        self._set_row(controller, usage_cache, now, [a, failing])
+        fresh = self._report(70.0, now, identity="b@example.com", credential_ref="elsewhere")
+        fresh.resets_available = 1
+        self._write_pf(usage_cache, "b@example.com", fresh)
+
+        b = next(
+            r for r in controller.cached_usage_reports("anthropic") if r.identity == "b@example.com"
+        )
+
+        assert (b.fetched_at, b.limits[0].amount.used, b.resets_available) == (now, 70.0, 1)
+        assert (b.consecutive_failures, b.usage_unavailable, b.next_probe_at_ms) == (
+            4,
+            True,
+            now + 600_000,
+        )
+        assert b.credential_ref == "b@example.com"  # the card's ref, not the reading's
+        assert controller._account_in_backoff(b, now, force=False) is True
+
+    @pytest.mark.parametrize("reading_ref", [None, "b@example.com"])
+    def test_a_preflight_reading_creates_a_missing_card_with_the_stored_rows_ref(
+        self, controller, store, usage_cache, reading_ref
+    ) -> None:
+        """QA Q1 / review M2(b): the set row has no card for B. A legacy
+        UNTAGGED pf row (``reading_ref=None``) still yields a card whose ref is
+        the stored row's, so its reset chip has a login to spend on."""
+        now = self._two_accounts(controller, store, usage_cache)
+        a = self._report(0.0, now - self.HOUR_MS, "a@example.com", "a@example.com")
+        self._set_row(controller, usage_cache, now, [a])
+        self._write_pf(
+            usage_cache, "b@example.com", self._report(70.0, now, credential_ref=reading_ref)
+        )
+        b_row = next(r for r in store.list_credentials("anthropic") if r.id == 2)
+
+        reports = controller.cached_usage_reports("anthropic")
+
+        assert [r.identity for r in reports] == ["a@example.com", "b@example.com"]
+        b = reports[1]
+        assert b.credential_ref == ProviderController._credential_ref(b_row)
+        assert (b.fetched_at, b.limits[0].amount.used) == (now, 70.0)
+
+    @pytest.mark.parametrize("b_has_card", [True, False])
+    def test_a_label_two_stored_logins_share_is_never_filled(
+        self, controller, store, usage_cache, b_has_card
+    ) -> None:
+        """Review M2(a): two logins with one email write ONE pf row (last writer
+        wins), so it cannot say which login it measured. Neither card is
+        filled and no card is invented for the label."""
+        now = self._two_accounts(controller, store, usage_cache)
+        store.upsert_credential(
+            "anthropic",
+            {"type": "oauth", "access": "y", "refresh": "r", "email": "b@example.com"},
+        )
+        a = self._report(0.0, now - self.HOUR_MS, "a@example.com", "a@example.com")
+        b = self._report(63.0, now - self.HOUR_MS, "b@example.com", "b@example.com")
+        self._set_row(controller, usage_cache, now, [a, b] if b_has_card else [a])
+        self._write_pf(usage_cache, "b@example.com", self._report(70.0, now))
+
+        reports = controller.cached_usage_reports("anthropic")
+
+        assert [r.identity for r in reports] == (
+            ["a@example.com", "b@example.com"] if b_has_card else ["a@example.com"]
+        )
+        assert all(r.fetched_at == now - self.HOUR_MS for r in reports)
+
+    def test_a_login_labelled_by_identity_key_reads_its_cred_id_preflight_row(
+        self, controller, store, usage_cache
+    ) -> None:
+        """Review M3: a row with no email or account id is labelled by its
+        identity_key on the panel, but the preflight keys it ``cred:<id>``."""
+        now = int(time.time() * 1000)
+        store.rows.append(
+            {
+                "id": 7,
+                "provider": "anthropic",
+                "credential_type": "oauth",
+                "data": {"type": "oauth", "access": "x", "refresh": "r"},
+                "identity_key": "vendor-key-7",
+            }
+        )
+        stale = self._report(63.0, now - self.HOUR_MS, "vendor-key-7", "vendor-key-7")
+        self._set_row(controller, usage_cache, now, [stale])
+        self._write_pf(
+            usage_cache, "cred:7", self._report(70.0, now, identity="cred:7", credential_ref="x")
+        )
+
+        [card] = controller.cached_usage_reports("anthropic")
+
+        assert (card.identity, card.credential_ref) == ("vendor-key-7", "vendor-key-7")
+        assert (card.fetched_at, card.limits[0].amount.used) == (now, 70.0)
 
 
 class TestQwenCloudConsoleRoute:

@@ -20,7 +20,9 @@ import io
 import json
 import os
 import re
+import shutil
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -553,20 +555,59 @@ def distribution_digest_of(distribution: Any) -> str:
     return distribution_digest(distribution)
 
 
-@pytest.fixture
-def adapter_site(tmp_path: Path) -> Path:
-    """The installed adapter's site-packages, where the cutpoint file lives."""
+def _reset_site_dir(site: Path, baseline: frozenset[str]) -> None:
+    """Remove adapter/marker files added to the shared module venv between tests."""
+    for entry in list(site.iterdir()):
+        if entry.name in baseline:
+            continue
+        if entry.is_dir() and not entry.is_symlink():
+            shutil.rmtree(entry)
+        else:
+            entry.unlink()
 
-    return site_packages_of(copied_interpreter(tmp_path / "venv"))
 
+@pytest.fixture(scope="module")
+def _module_venv(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> tuple[Path, Path, frozenset[str]]:
+    """Build ONE copied interpreter venv per module (matching ``test_session_arm_script.py``).
 
-@pytest.fixture
-def real_selector(tmp_path: Path, adapter_site: Path) -> AdapterSelector:
+    Creating ``venv --without-pip --copies`` plus dyld libpython copy 34 times
+    dominated this module's runtime (~240s). Individual tests still receive a
+    cleanly reset ``adapter_site`` and per-test ``tmp_path / "workspace"``.
+    """
+    venv_root = tmp_path_factory.mktemp("episode-subprocess-venv") / "venv"
+    interpreter = copied_interpreter(venv_root)
+    site = site_packages_of(interpreter)
     executable = next(
         item
-        for item in sorted((tmp_path / "venv" / "bin").glob("python3.*"))
+        for item in sorted((venv_root / "bin").glob("python3.*"))
         if item.is_file() and not item.is_symlink()
     )
+    baseline = frozenset(entry.name for entry in site.iterdir())
+    return executable, site, baseline
+
+
+@pytest.fixture
+def adapter_site(
+    _module_venv: tuple[Path, Path, frozenset[str]],
+) -> Iterator[Path]:
+    """The installed adapter's site-packages, reset clean around each test."""
+    _executable, site, baseline = _module_venv
+    _reset_site_dir(site, baseline)
+    try:
+        yield site
+    finally:
+        _reset_site_dir(site, baseline)
+
+
+@pytest.fixture
+def real_selector(
+    tmp_path: Path,
+    _module_venv: tuple[Path, Path, frozenset[str]],
+    adapter_site: Path,
+) -> AdapterSelector:
+    executable, _site, _baseline = _module_venv
     site = adapter_site
     package_digest = _install_adapter(site)
     workspace = tmp_path / "workspace"

@@ -1420,18 +1420,13 @@ def test_sigusr1_reaches_the_leg_on_a_real_armed_runtime_child(
             kills += 1
             time.sleep(0.2)
 
-        # THE LEG: the module's own handle must now carry an all-threads dump.
-        deadline = time.monotonic() + 30.0
-        text = dump.read_text(encoding="utf-8", errors="replace")
-        while "Thread 0x" not in text and time.monotonic() < deadline:
-            time.sleep(0.2)
-            text = dump.read_text(encoding="utf-8", errors="replace")
         # THE LEG WRITES ONLY THE SIGNAL'S OWN THREAD (``all_threads=False``): the
         # all-threads walk is what segfaulted a booting runtime child, and the thread that
         # interests an operator -- the one parked in the loop -- IS the signal's thread.
         # So the header to look for is the frame, not faulthandler's "Thread 0x" banner,
         # which only the all-threads form writes.
         deadline = time.monotonic() + 30.0
+        text = dump.read_text(encoding="utf-8", errors="replace")
         while "in <module>" not in text and time.monotonic() < deadline:
             time.sleep(0.2)
             text = dump.read_text(encoding="utf-8", errors="replace")

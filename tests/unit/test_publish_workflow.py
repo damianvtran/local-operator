@@ -874,7 +874,7 @@ def _bundle_order_problems(steps: list[dict[str, Any]]) -> list[str]:
 
 @pytest.mark.parametrize(
     ("workflow", "job"),
-    [("ci.yml", "packaging-smoke-build"), ("release-gate.yml", "release-artifact")],
+    [("ci.yml", "packaging-smoke-build"), ("release-gate.yml", "release-artifact-build")],
 )
 def test_pr_side_wheels_build_the_phone_bundle_before_the_wheel(workflow: str, job: str) -> None:
     doc = yaml.safe_load((WORKFLOWS / workflow).read_text())
@@ -896,7 +896,7 @@ def test_the_bundle_order_checker_catches_a_missing_or_late_bundle() -> None:
     [
         # The release path FAILS under 21 days of PyPI cap runway (where bytes are
         # spent); PR CI only warns, so a low runway never blocks an unrelated PR.
-        ("release-gate.yml", "release-artifact", "--runway "),
+        ("release-gate.yml", "release-artifact-build", "--runway "),
         ("publish.yml", "release-build", "--runway\n"),
         ("ci.yml", "packaging-smoke-build", "--runway-warn-only "),
     ],

@@ -39,6 +39,7 @@ human should have to make in writing (``fork.py::fork_session`` does).
 from __future__ import annotations
 
 import ast
+import functools
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -301,6 +302,15 @@ def _scan_scope(
 
 
 def scan_source(source: str, path: str) -> list[_Flag]:
+    # Substring prefilter: skip ``ast.parse`` on modules that contain neither
+    # both ``"transcript"`` and ``"jsonl"`` (covers implicit concat like
+    # ``"transcript" ".jsonl"`` and ``"transcript." "jsonl"``) nor any of
+    # ``_FIXED_NAMES``.
+    if not (
+        ("transcript" in source and "jsonl" in source)
+        or any(name in source for name in _FIXED_NAMES)
+    ):
+        return []
     tree = ast.parse(source)
     names = _literal_names(tree)
     out: list[_Flag] = []
@@ -321,13 +331,19 @@ def scan_tree(root: Path) -> list[_Flag]:
     return out
 
 
-def _unexplained(flags: list[_Flag]) -> list[_Flag]:
+@functools.lru_cache(maxsize=1)
+def _scan_package() -> tuple[_Flag, ...]:
+    """Scan ``local_operator/`` once per module and share across live-tree tests."""
+    return tuple(scan_tree(PACKAGE))
+
+
+def _unexplained(flags: list[_Flag] | tuple[_Flag, ...]) -> list[_Flag]:
     return [flag for flag in flags if flag.key not in _ALLOWED]
 
 
 def test_no_plain_name_probe_outside_the_resolver() -> None:
     """The live tree: every plain-name existence/byte probe is accounted for."""
-    unexplained = _unexplained(scan_tree(PACKAGE))
+    unexplained = _unexplained(_scan_package())
     assert not unexplained, "plain transcript probes outside the resolver:\n" + "\n".join(
         f"  {flag}" for flag in sorted(unexplained, key=lambda item: (item.path, item.line))
     )
@@ -335,7 +351,7 @@ def test_no_plain_name_probe_outside_the_resolver() -> None:
 
 def test_the_allow_list_names_only_live_sites() -> None:
     """A stale row is as bad as a missing one: it hides the next probe there."""
-    live = {flag.key for flag in scan_tree(PACKAGE)}
+    live = {flag.key for flag in _scan_package()}
     stale = sorted(key for key in _ALLOWED if key not in live)
     assert not stale, "allow-list rows for sites that are no longer probes:\n" + "\n".join(
         f"  {key}: {_ALLOWED[key]}" for key in stale
@@ -526,3 +542,14 @@ def test_the_guard_follows_an_alias_of_the_constant() -> None:
 def test_the_guard_flags_a_glob_on_the_plain_name() -> None:
     flags = scan_source(_GLOB_FIXTURE, "fixture/glob.py")
     assert [flag.function for flag in flags] == ["globs_the_plain_name"], flags
+
+
+def test_the_guard_flags_implicitly_concatenated_transcript_literal() -> None:
+    source = (
+        "from pathlib import Path\n"
+        'PLAIN = "transcript" ".jsonl"\n'
+        "def probes_concat(directory: Path) -> bool:\n"
+        "    return (directory / PLAIN).is_file()\n"
+    )
+    flags = scan_source(source, "fixture/concat.py")
+    assert [flag.function for flag in flags] == ["probes_concat"], flags
