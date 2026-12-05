@@ -167,10 +167,16 @@ class LiveConsent:
     revocation_gen: int
     scopes: tuple[str, ...]
     granted_at: float
+    namespace_epoch: int | None = None
 
     @property
     def families(self) -> frozenset[str]:
-        return frozenset(_SCOPE_FAMILIES[s] for s in self.scopes if s in _SCOPE_FAMILIES)
+        # Posture emission is disabled in C4 work-only mode.
+        return frozenset(
+            _SCOPE_FAMILIES[s]
+            for s in self.scopes
+            if s in _SCOPE_FAMILIES and _SCOPE_FAMILIES[s] != ingest.FAMILY_POSTURE
+        )
 
 
 @dataclass
@@ -355,81 +361,68 @@ class GuardProducers:
     def _tick(self) -> TickReport:
         report = TickReport()
         # THE ZERO-COST GATE: a stat, before anything else (module docstring).
-        if not GuardConsentStore(self._config_dir).exists():
+        store = GuardConsentStore(self._config_dir)
+        if not store.exists():
             self._set_sinks(decisions=False, reports=False, tasks=False)
             report.skipped = "no_consent_store"
             return report
+        host = self._host()
+        if host.namespace_reset_pending():
+            # Reset cleanup is still pending: never collect, purge, or send.
+            self._set_sinks(decisions=False, reports=False, tasks=False)
+            report.skipped = "namespace_writer_unavailable"
+            return report
         now = self._clock()
         today = _dt.datetime.fromtimestamp(now, _dt.UTC).date()
-        # ACTIVE = live AND not paused (org off, membership gone, another
-        # account signed in...): a paused org's records are never sent, so they
-        # are not collected for it either (review m4).
-        consents = self._reconcile(self.live())
+        # C4 WORK-ONLY MODE:
+        # * Multi-org v1 fan-out and install-level posture emission are disabled.
+        # * Legacy v1 outbox/activity rows are NEVER migrated or replayed in v2.
+        # * Capture runs through session-scoped WorkSessionDecisionSink /
+        #   WorkSessionTaskSink (installed across TUI, CLI, exec_worker, serve).
+        # * Uploads drain ONLY single-destination GuardV2Queue rows pinned to
+        #   each row's (account_id, tenant_id, install_id).
+        consents = self.live()
         report.live = len(consents)
-        families = frozenset().union(*(c.families for c in consents)) if consents else frozenset()
-        reports_on = any("reports" in c.scopes for c in consents)
-        self._set_sinks(
-            decisions=ingest.FAMILY_DECISIONS in families,
-            reports=reports_on,
-            tasks=ingest.FAMILY_TASK_TIME in families,
-        )
-        # Prune on every tick, consent or not: retention (72 h events, 30 days
-        # friction) must not stop with the last revoke (security S-3). Each
-        # prune is a no-op when its file does not exist, so none is created.
+        if self._install_sinks:
+            from .work_runtime import ensure_work_runtime_sinks
+
+            with self._sink_lock:
+                if self._closed or not consents:
+                    self._set_sinks_locked(decisions=False, reports=False, tasks=False)
+                else:
+                    ensure_work_runtime_sinks()
+        if not consents and store._has_namespace():
+            # Baseline namespace observed with no live consents in this epoch yet:
+            # do not prune or touch pre-cutover files before namespace reconciliation.
+            report.skipped = "namespace_writer_unavailable"
+            return report
+        # Keep retention pruning active for any existing legacy files without
+        # creating new legacy stores or migrating/replaying old v1 rows.
         self.activity.prune(today=today)
-        # L1's ``prune`` opens (and so would create) the outbox; an install
-        # whose orgs never consented to ``decisions`` must not grow that file.
         if self.outbox.path.exists():
             self.outbox.prune(today=today)
         self._prune_delivered(today)
+        from .v2_queue import GuardV2Queue
+        from .work_runtime import WorkV2Uploader
+
+        v2_queue = GuardV2Queue(self._config_dir, clock=self._clock)
+        v2_queue.prune(today=today)
         if not consents:
             report.skipped = "no_live_consent"
             return report
-        if ingest.FAMILY_POSTURE in families:
-            self._observe_posture(consents, today)
-        if ingest.FAMILY_REVIEW_CYCLES in families:
-            self.activity.scan_reviews(today=today.isoformat())
-        transport: tuple[Any, str | None] | None = None
-        for consent in consents:
-            state = self._tenant_state(consent.tenant)
-            if state is None or state["paused_code"] or state["next_at"] > now:
-                continue
-            resigned = False
-            for _ in range(MAX_BATCHES_PER_TICK):
-                built = self._build(consent, state, today)
-                if built is None:
-                    break
-                if built.retired:
-                    self._retire(consent.tenant, built.retired)
-                if not built.families:
-                    break  # only damaged rows were found; nothing to send
-                if transport is None:
-                    transport = self._resolve_transport()
-                    if transport is None:
-                        report.skipped = "signed_out"
-                        return report
-                outcome = self._send(consent, built, transport, now, resigned=resigned)
-                report.results.append(outcome.kind)
-                if outcome.kind == "accepted":
-                    for family, rows in built.families.items():
-                        report.sent[family] = report.sent.get(family, 0) + len(rows)
-                if outcome.kind == "device_revoked":
-                    # The key is dead for every org on this install; nothing
-                    # else this tick may sign with it.
-                    self._settle(self.live())
-                    return report
-                # A3 ``guard_batch_too_large`` (smaller batch next) and the
-                # FIRST ``guard_request_expired`` (re-sign now) are sent again
-                # at once; every other non-accept ends this org's tick.
-                if outcome.kind == "resign" and not resigned:
-                    resigned = True
-                    continue
-                if outcome.kind not in ("accepted", "split"):
-                    break
-                state = self._tenant_state(consent.tenant)
-                if state is None:
-                    break
-        self._settle(self.live())
+
+        uploader = WorkV2Uploader(
+            self._config_dir,
+            transport_factory=self._transport_factory or self._person_client,
+            key_store=self._key_store,
+            clock=self._clock,
+        )
+        flush = uploader.flush_all()
+        for family, count in flush.sent_records.items():
+            report.sent[family] = report.sent.get(family, 0) + count
+        report.results.extend(flush.results)
+        if flush.skipped and not flush.results:
+            report.skipped = flush.skipped
         return report
 
     # -- sinks -----------------------------------------------------------------
@@ -456,6 +449,11 @@ class GuardProducers:
             if gd.get_decision_sink() is self._sink:
                 gd.set_decision_sink(None)
             self._sink = None
+        else:
+            from .work_runtime import _WORK_DECISION_SINK
+
+            if gd.get_decision_sink() is _WORK_DECISION_SINK:
+                gd.set_decision_sink(None)
         if tasks:
             if self._task_sink is None:
                 self._task_sink = act.StoreTaskSink(
@@ -468,6 +466,11 @@ class GuardProducers:
             if act.get_task_sink() is self._task_sink:
                 act.set_task_sink(None)
             self._task_sink = None
+        else:
+            from .work_runtime import _WORK_TASK_SINK
+
+            if act.get_task_sink() is _WORK_TASK_SINK:
+                act.set_task_sink(None)
 
     def close(self) -> None:
         """Remove this instance's sinks (daemon shutdown).
@@ -797,25 +800,8 @@ class GuardProducers:
                     ),
                     int(state[floor_key]),
                 )
+        # Posture emission is disabled in C4 work-only mode: never build or send posture.
         posture: tuple[str, str, str] | None = None
-        if ingest.FAMILY_POSTURE in consent.families:
-            pending = self._posture_pending(consent, today)
-            account = self._account() if pending else None
-            if account:
-                memo = pst.PostureMemo(self._config_dir, rng=self._rng)
-                for week, values, v_digest, sent_bits in pending:
-                    reports = pst.reports_for(memo, account, week, values)
-                    b_digest = pst.bits_digest(reports)
-                    if b_digest == sent_bits:
-                        # A true value moved but its memoised bit did not (or
-                        # flipped back): the server already holds this memo.
-                        self._record_posture(consent.tenant, week, v_digest, b_digest, closed=False)
-                        continue
-                    if reports:
-                        families[ingest.FAMILY_POSTURE] = [r.wire() for r in reports]
-                        # One week per batch; the tick's loop sends the next.
-                        posture = (week, v_digest, b_digest)
-                        break
         if not families and not retired:
             return None
         return GuardProducers._Batch(families, seqs, posture, record_seqs, retired)
@@ -1137,6 +1123,13 @@ class GuardProducers:
 
         self.outbox.purge()
         self.activity.purge()
+        self.activity.purge_friction()
+        from .v2_queue import GuardV2Queue
+        from .work_runtime import discard_all_buffers
+
+        GuardV2Queue(self._config_dir).purge()
+        discard_all_buffers(self._config_dir)
+        self._split.clear()
         path = producers_path(self._config_dir)
         if path.exists():
             conn = self._state()

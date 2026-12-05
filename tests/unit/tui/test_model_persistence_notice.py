@@ -24,6 +24,7 @@ from local_operator.tui.widgets.transcript import (
     _wrap_notice_atoms,
     wrap_cells,
 )
+from local_operator.tui.widgets.welcome import WelcomeView
 from tests.unit.tui.conftest import await_session_boot
 from tests.unit.tui.test_app_pilot import (
     FakeSession,
@@ -332,10 +333,29 @@ async def test_live_locale_move_repaints_the_open_footer_without_reloading(monke
     """
     monkeypatch.setenv("LOP_LANG", "en")
     ctrl = _CountingAccessController()
-    app = OperatorApp(lambda: _factory(FakeSession()), provider_controller=ctrl)
+    session = FakeSession()
+    app = OperatorApp(lambda: _factory(session), provider_controller=ctrl)
     async with app.run_test(size=(100, 30)) as pilot:
         await await_session_boot(app)
         await _open_model_picker(app, pilot)
+        # Join the catalogue worker and the quota-prewarm worker, whose
+        # welcome snapshot can also read credentials.
+        from local_operator.tui.quota_notice import await_prewarm
+
+        await await_prewarm()
+        pending_workers = [
+            w for w in app.workers if w.group == "catalogue" or w.name == "_prewarm_quota_notice"
+        ]
+        if pending_workers:
+            await app.workers.wait_for_complete(pending_workers)
+        # Quota prewarm can finish before adoption. Sample the adopted model
+        # now so the splash's startup timer can't charge the locale repaint
+        # for its first credential read.
+        welcome = app.query_one(WelcomeView)
+        welcome.refresh_info()
+        assert welcome._info.model_label == session.model_label
+        assert welcome._timer is None
+        await pilot.pause()
         before_paint = [strip.text for strip in app.screen._compositor.render_strips()]
         before_reads = (ctrl.catalogue_reads, ctrl.live_fetches, ctrl.credential_reads)
         app._apply_language("fr")

@@ -432,7 +432,12 @@ def build_cli_parser() -> LocalizedArgumentParser:
 
     subparsers = parser.add_subparsers(dest="subcommand")
     # Human inspection shares the TUI runner, not the model tool schema.
-    from local_operator.memory_cli import configure_parser as configure_memory_parser
+    # Register from stdlib-only ``memory_arguments`` rather than ``memory_cli``
+    # so building the parser never pulls ``memory``, ``compaction``,
+    # ``harness.types``, ``pydantic``, and ``asyncio`` onto CLI startup.
+    from local_operator.memory_arguments import (
+        configure_parser as configure_memory_parser,
+    )
 
     memory_parser = subparsers.add_parser(
         "memory", help=_me.memory().envelope(locale=help_locale)["text"]
@@ -1266,6 +1271,13 @@ def build_cli_parser() -> LocalizedArgumentParser:
     from local_operator.tunnels.arguments import add_parser as add_tunnel_parser
 
     add_tunnel_parser(subparsers, help_locale=help_locale)
+
+    # Opt-in VPN keep-alive & connection-readiness supervisor (`lop vpn`).
+    # Same stdlib-only registration rule: settings_io, YAML, and supervisor
+    # helpers load only when a `vpn` verb is dispatched.
+    from local_operator.vpn.arguments import add_parser as add_vpn_parser
+
+    add_vpn_parser(subparsers, parent_parser=parent_parser)
 
     # Encrypted secret store. Same discipline: argument registration is
     # stdlib-only, so `--version` and `--help` never load the crypto stack that
@@ -2297,15 +2309,12 @@ def build_cli_parser() -> LocalizedArgumentParser:
         "when",
         help=_wh.create_when().envelope(locale=help_locale)["text"],
     )
-    # From ``harness.wake_types``, NOT ``harness.wake``. The help names the SHARED
-    # cap rather than a second number that could drift from it — but the parser is
-    # built on EVERY command, so importing it from the scheduler module pulled
-    # ``harness.wake`` and the pydantic model construction beneath it onto
-    # ``lop --version``, which builds this option group and never uses it.
-    # Measured with a profile of that command: ``harness/wake.py:1(<module>)`` at
-    # **1.214 s cumulative**, the single largest term in ``build_cli_parser``.
-    # The constant is data with no dependencies; it belongs with the DTOs.
-    from local_operator.harness.wake_types import MAX_WAKE_MESSAGE_CHARS
+    # From stdlib-only ``harness.wake_limits``, NOT ``harness.wake_types`` or
+    # ``harness.wake``. Both ``wake_types`` and ``wake`` re-export the same
+    # constant, so the help text names the single shared cap without pulling
+    # ``pydantic`` model construction onto ``build_cli_parser`` on every CLI
+    # invocation.
+    from local_operator.harness.wake_limits import MAX_WAKE_MESSAGE_CHARS
 
     wake_create.add_argument(
         "message",
@@ -2641,6 +2650,46 @@ def build_cli_parser() -> LocalizedArgumentParser:
         help=_in.status().envelope(locale=help_locale)["text"],
         parents=[parent_parser],
     )
+    install_subparsers.add_parser(
+        "check",
+        help=_in.check().envelope(locale=help_locale)["text"],
+        parents=[parent_parser],
+    )
+    repair_parser = install_subparsers.add_parser(
+        "repair",
+        help=_in.repair().envelope(locale=help_locale)["text"],
+        parents=[parent_parser],
+    )
+    repair_parser.add_argument(
+        "--force",
+        action="store_true",
+        default=False,
+        help=_in.force().envelope(locale=help_locale)["text"],
+    )
+    repair_parser.add_argument(
+        "--no-services",
+        action="store_true",
+        default=False,
+        help=_in.no_services().envelope(locale=help_locale)["text"],
+    )
+    rollback_parser = install_subparsers.add_parser(
+        "rollback",
+        help=_in.rollback().envelope(locale=help_locale)["text"],
+        parents=[parent_parser],
+    )
+    rollback_parser.add_argument(
+        "generation",
+        nargs="?",
+        default=None,
+        metavar="GENERATION",
+        help=_in.generation().envelope(locale=help_locale)["text"],
+    )
+    rollback_parser.add_argument(
+        "--no-services",
+        action="store_true",
+        default=False,
+        help=_in.no_services().envelope(locale=help_locale)["text"],
+    )
 
     # wire.exec is deferred from client bundles: render these plain-string
     # argparse consumers in-process, using the parser build's locale snapshot.
@@ -2915,75 +2964,108 @@ def _propagate_global_flags(
         from local_operator.i18n.cli_help import help_locale as resolve_help_locale
 
         help_locale = resolve_help_locale()
-    for action in parser._actions:
-        if not isinstance(action, argparse._SubParsersAction):
-            continue
-        seen: set[int] = set()
-        for subparser in action.choices.values():
-            if id(subparser) in seen:
+
+    # Resolve the six propagated flag help strings ONCE per top-level
+    # ``_propagate_global_flags`` call rather than re-rendering them for every
+    # one of the ~300 subparsers in the CLI tree. Resolved lazily on the first
+    # subparser (and conditional ``--yolo`` only when a subparser actually sets
+    # ``yolo_needs_grant``) so parsers without subcommands do no extra work and
+    # standalone callers keep fresh locale resolution on every call.
+    yolo_help: str | None = None
+    yolo_conditional_help: str | None = None
+    resume_help: str | None = None
+    hosting_help: str | None = None
+    model_help: str | None = None
+    run_in_help: str | None = None
+
+    def _walk(current: argparse.ArgumentParser) -> None:
+        nonlocal yolo_help, yolo_conditional_help, resume_help
+        nonlocal hosting_help, model_help, run_in_help
+        for action in current._actions:
+            if not isinstance(action, argparse._SubParsersAction):
                 continue
-            seen.add(id(subparser))
-            _add_global_flag(
-                subparser,
-                "--yolo",
-                action="store_true",
-                default=argparse.SUPPRESS,
-                help=(
-                    # A VERB WITH A CONDITIONAL ``--yolo`` SAYS SO instead of
-                    # advertising the unconditional global promise: a peer create
-                    # runs unattended only when the target device grants this one
-                    # ``unattended`` (design §2 OQ4 — the target decides), so the
-                    # global sentence would promise the flag something the product
-                    # makes conditional. The verb marks itself; see ``network.cli``.
-                    _gh.yolo_conditional().envelope(locale=help_locale)["text"]
-                    if getattr(subparser, "yolo_needs_grant", False)
-                    else _gh.yolo().envelope(locale=help_locale)["text"]
-                ),
-            )
-            _add_global_flag(
-                subparser,
-                "--resume",
-                nargs="?",
-                const=RESUME_LATEST,
-                default=argparse.SUPPRESS,
-                metavar="SESSION_ID",
-                dest="resume",
-                help=_gh.propagated_resume().envelope(locale=help_locale)["text"],
-            )
-            # The run-shaping trio, for the same reason and by the same
-            # mechanism. An external supervisor driving `lop exec` composes its
-            # argv programmatically and naturally writes the flags AFTER the
-            # subcommand — `lop exec - --json --model X` — which failed with
-            # "unrecognized arguments" and an exit 2 that reads like a bad
-            # install rather than a word-order rule. They select which model
-            # answers and where it runs, so silently ignoring them would be
-            # worse than the parse error: the run would proceed against the
-            # wrong model, in the wrong directory.
-            _add_global_flag(
-                subparser,
-                "--hosting",
-                type=str,
-                default=argparse.SUPPRESS,
-                dest="hosting",
-                help=_gh.propagated_hosting().envelope(locale=help_locale)["text"],
-            )
-            _add_global_flag(
-                subparser,
-                "--model",
-                type=str,
-                default=argparse.SUPPRESS,
-                dest="model",
-                help=_gh.propagated_model().envelope(locale=help_locale)["text"],
-            )
-            _add_global_flag(
-                subparser,
-                "--run-in",
-                type=str,
-                default=argparse.SUPPRESS,
-                dest="run_in",
-                help=_gh.propagated_run_in().envelope(locale=help_locale)["text"],
-            )
-            _propagate_global_flags(subparser, help_locale=help_locale)
+            seen: set[int] = set()
+            for subparser in action.choices.values():
+                if id(subparser) in seen:
+                    continue
+                seen.add(id(subparser))
+                if getattr(subparser, "yolo_needs_grant", False):
+                    if yolo_conditional_help is None:
+                        # A VERB WITH A CONDITIONAL ``--yolo`` SAYS SO instead of
+                        # advertising the unconditional global promise: a peer create
+                        # runs unattended only when the target device grants this one
+                        # ``unattended`` (design §2 OQ4 — the target decides), so the
+                        # global sentence would promise the flag something the product
+                        # makes conditional. The verb marks itself; see ``network.cli``.
+                        yolo_conditional_help = _gh.yolo_conditional().envelope(locale=help_locale)[
+                            "text"
+                        ]
+                    selected_yolo_help = yolo_conditional_help
+                else:
+                    if yolo_help is None:
+                        yolo_help = _gh.yolo().envelope(locale=help_locale)["text"]
+                    selected_yolo_help = yolo_help
+                if resume_help is None:
+                    resume_help = _gh.propagated_resume().envelope(locale=help_locale)["text"]
+                if hosting_help is None:
+                    hosting_help = _gh.propagated_hosting().envelope(locale=help_locale)["text"]
+                if model_help is None:
+                    model_help = _gh.propagated_model().envelope(locale=help_locale)["text"]
+                if run_in_help is None:
+                    run_in_help = _gh.propagated_run_in().envelope(locale=help_locale)["text"]
+                _add_global_flag(
+                    subparser,
+                    "--yolo",
+                    action="store_true",
+                    default=argparse.SUPPRESS,
+                    help=selected_yolo_help,
+                )
+                _add_global_flag(
+                    subparser,
+                    "--resume",
+                    nargs="?",
+                    const=RESUME_LATEST,
+                    default=argparse.SUPPRESS,
+                    metavar="SESSION_ID",
+                    dest="resume",
+                    help=resume_help,
+                )
+                # The run-shaping trio, for the same reason and by the same
+                # mechanism. An external supervisor driving `lop exec` composes its
+                # argv programmatically and naturally writes the flags AFTER the
+                # subcommand — `lop exec - --json --model X` — which failed with
+                # "unrecognized arguments" and an exit 2 that reads like a bad
+                # install rather than a word-order rule. They select which model
+                # answers and where it runs, so silently ignoring them would be
+                # worse than the parse error: the run would proceed against the
+                # wrong model, in the wrong directory.
+                _add_global_flag(
+                    subparser,
+                    "--hosting",
+                    type=str,
+                    default=argparse.SUPPRESS,
+                    dest="hosting",
+                    help=hosting_help,
+                )
+                _add_global_flag(
+                    subparser,
+                    "--model",
+                    type=str,
+                    default=argparse.SUPPRESS,
+                    dest="model",
+                    help=model_help,
+                )
+                _add_global_flag(
+                    subparser,
+                    "--run-in",
+                    type=str,
+                    default=argparse.SUPPRESS,
+                    dest="run_in",
+                    help=run_in_help,
+                )
+                _walk(subparser)
+
+    _walk(parser)
 
 
 def _credential_git_helper_command(args: argparse.Namespace) -> int:
@@ -3210,6 +3292,10 @@ def config_edit_command(args: argparse.Namespace) -> int:
             # the automatic one — the state `reset_setting` exists to avoid, and the
             # reason the flag is on the rows that carry it (review round 1, M4).
             settings_io.reset_setting(config_manager, setting)
+            if setting.key.startswith("vpn."):
+                from local_operator.vpn.install import sync_vpn_service
+
+                sync_vpn_service(config_manager.config_dir)
             print(_cct(_cc.cleared(key=args.key)))
             return 0
         # An ENUM's displayed LABEL is not always its stored VALUE (D11).
@@ -3296,6 +3382,10 @@ def config_edit_command(args: argparse.Namespace) -> int:
             )
 
             sync_connector_service(config_manager.config_dir)
+        if setting.key.startswith("vpn."):
+            from local_operator.vpn.install import sync_vpn_service
+
+            sync_vpn_service(config_manager.config_dir)
 
         # Report what was STORED, not what was typed. `write_setting` may
         # normalize (a hotkey's `CTRL+G` is stored as `ctrl+g`), and echoing
@@ -19218,11 +19308,11 @@ def _install_headless_locale(args: argparse.Namespace) -> None:
     French ``--help``.
 
     WHERE IT RUNS. :func:`main` calls this after the config store this process
-    will read is final (``config_dir()`` plus the startup migrations) and
-    before the first dispatch branch, so every command below, the headless
-    REPL and the local ``exec`` run inherit the one move. It is deliberately
-    not per-command: one move per process is the contract ``set_active_locale``
-    documents, and a second call would only pay another config read.
+    will read is final and before dispatch, so every command, the headless
+    REPL and the local ``exec`` run inherit the one move. Most commands run
+    startup migrations first; VPN resolves locale read-only so it can also
+    localize a refusal before permitting any migration. One move per process
+    is the contract ``set_active_locale`` documents.
 
     THE TWO EXCLUSIONS, both of them reasoned in ``i18n.boot``:
 
@@ -19684,22 +19774,31 @@ def main() -> int:
         # own env config and the session factory does the same lazily — a
         # dead local would only invite drift.
         base_dir = config_dir()
-        # THE ONE place config migrations run: the `lop` entry point, for the
-        # config dir this command is about to use. Never from ConfigManager
-        # construction — see ``local_operator.config_migrations``.
-        from local_operator.config_migrations import run_startup_migrations
 
-        # ``surface``/``command`` feed the startup seam's seed-update arm only:
-        # the surface picks its notice channel and the command spelling skips
-        # the arm for `agents sync`, whose own body owns read-only/apply work.
-        # The surface comes from the SAME helper the ``use_tui`` decision below
-        # reads, so a launch the app runs as a TUI can never be tagged "cli"
-        # here (see ``_startup_surface`` for the one accepted drift).
-        run_startup_migrations(
-            base_dir,
-            surface=_startup_surface(args),
-            command=_seed_sync_command(args),
-        )
+        def prepare_config_write() -> None:
+            # THE ONE place config migrations run: the `lop` entry point, for
+            # the config dir this command will use, never ConfigManager construction.
+            from local_operator.config_migrations import run_startup_migrations
+
+            # Share the same surface decision as `use_tui`; the command spelling
+            # lets `agents sync` own its own read-only/apply work.
+            run_startup_migrations(
+                base_dir,
+                surface=_startup_surface(args),
+                command=_seed_sync_command(args),
+            )
+
+        if args.subcommand == "vpn":
+            # Inspection, the foreground supervisor, and rejected commands are
+            # not config writers. Even recording the startup key inventory here
+            # would leave a sidecar behind for a command that never made a change.
+            # Locale activation is read-only (and leaves --json in English).
+            _install_headless_locale(args)
+            from local_operator.vpn.cli import main as vpn_main
+
+            return vpn_main(args, config_dir=base_dir, before_config_write=prepare_config_write)
+
+        prepare_config_write()
         # THE HEADLESS COMMAND'S LANGUAGE, ONCE, BEFORE THE FIRST BRANCH BELOW.
         # Every dispatch branch below renders keyed copy, and until this call
         # nothing had moved the process off the renderer's `en` default — so a
@@ -20204,8 +20303,11 @@ def main() -> int:
             # they install nothing from a network, so they never consult PyPI.
             from local_operator.update import (
                 DEFAULT_KEEP_GENERATIONS,
+                install_check_command,
                 install_migrate_command,
                 install_prune_command,
+                install_repair_command,
+                install_rollback_command,
                 install_status_command,
             )
 
@@ -20221,7 +20323,22 @@ def main() -> int:
                 return install_migrate_command()
             if action == "status":
                 return install_status_command()
-            print("usage: lop install {status, prune, migrate}", file=sys.stderr)
+            if action == "check":
+                return install_check_command()
+            if action == "repair":
+                return install_repair_command(
+                    force=bool(getattr(args, "force", False)),
+                    services=not bool(getattr(args, "no_services", False)),
+                )
+            if action == "rollback":
+                return install_rollback_command(
+                    generation=getattr(args, "generation", None),
+                    services=not bool(getattr(args, "no_services", False)),
+                )
+            print(
+                "usage: lop install {status, check, repair, rollback, prune, migrate}",
+                file=sys.stderr,
+            )
             return 1
         elif args.subcommand == "exec":
             # The positional refusal lives in one helper because the remote

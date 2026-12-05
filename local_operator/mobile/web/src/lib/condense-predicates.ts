@@ -155,6 +155,28 @@ export function isImageGenTool(toolName: string): boolean {
 	return IMAGE_GEN_TOOL_NAMES.has(toolName);
 }
 
+/** Detached music-generation tools that own an inline generating/result card. */
+export const MUSIC_GEN_TOOL_NAMES: ReadonlySet<string> = new Set([
+	"generate_music",
+	"modify_music",
+]);
+
+export function isMusicGenTool(toolName: string): boolean {
+	return MUSIC_GEN_TOOL_NAMES.has(toolName);
+}
+
+/** The detached job a music call registered, or null when it registered none. */
+export function musicJobIdOf(details: unknown): string | null {
+	if (details === null || typeof details !== "object" || Array.isArray(details)) {
+		return null;
+	}
+	const record = details as Record<string, unknown>;
+	if (record.material !== "music") return null;
+	return typeof record.job_id === "string" && record.job_id.length > 0
+		? record.job_id
+		: null;
+}
+
 const TRAILING_SEPARATORS = /[\\/]+$/;
 const PATH_SEPARATOR = /[\\/]/;
 

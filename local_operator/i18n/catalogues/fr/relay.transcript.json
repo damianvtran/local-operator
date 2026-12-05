@@ -41,5 +41,18 @@
   "relay.transcript.bridge.more_messages": "{count, plural, one {# message supplémentaire dans cette carte} many {# de messages supplémentaires dans cette carte} other {# messages supplémentaires dans cette carte}}",
   "relay.transcript.jump.latest": "Aller au plus récent",
   "relay.transcript.jump.latest_short": "Plus récent",
-  "relay.transcript.bridge.thread_reply": "Réponse dans un fil"
+  "relay.transcript.bridge.thread_reply": "Réponse dans un fil",
+  "relay.transcript.tool_group.worked_for": "A travaillé pendant {duration}",
+  "relay.transcript.tool_group.worked_steps": "{count, plural, one {A travaillé · # étape} many {A travaillé · # d’étapes} other {A travaillé · # étapes}}",
+  "relay.transcript.tool_group.worked_steps_partial": "{count, plural, one {A travaillé · #+ étape} many {A travaillé · #+ d’étapes} other {A travaillé · #+ étapes}}",
+  "relay.transcript.tool_group.working": "En cours",
+  "relay.transcript.tool_group.waiting_for_jobs": "En attente des tâches",
+  "relay.transcript.tool_group.thinking": "Réflexion en cours",
+  "relay.transcript.tool_group.message_from": "Message de {name}",
+  "relay.transcript.tool_group.past_files": "{count, plural, one {# fichier exploré} many {# de fichiers explorés} other {# fichiers explorés}}",
+  "relay.transcript.tool_group.past_commands": "{count, plural, one {# commande exécutée} many {# de commandes exécutées} other {# commandes exécutées}}",
+  "relay.transcript.tool_group.past_edits": "{count, plural, one {# fichier modifié} many {# de fichiers modifiés} other {# fichiers modifiés}}",
+  "relay.transcript.tool_group.past_web": "{count, plural, =1 {Recherche web effectuée} one {# recherche web effectuée} many {# de recherches web effectuées} other {# recherches web effectuées}}",
+  "relay.transcript.tool_group.past_searches": "{count, plural, one {# recherche effectuée} many {# de recherches effectuées} other {# recherches effectuées}}",
+  "relay.transcript.tool_group.past_tasks": "{count, plural, one {# tâche exécutée} many {# de tâches exécutées} other {# tâches exécutées}}"
 }

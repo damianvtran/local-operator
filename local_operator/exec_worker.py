@@ -552,6 +552,13 @@ def run(
     from local_operator.exec_session import run_session
     from local_operator.exec_startup import resolve_startup
 
+    try:
+        from local_operator.guard.work_runtime import ensure_work_runtime_sinks
+
+        ensure_work_runtime_sinks()
+    except Exception:  # noqa: BLE001 -- Guard telemetry never fails worker boot
+        pass
+
     # Worker preflight precedes even the injected session factory. The legacy
     # selector is called agent_name by the launcher and agent on worker argv.
     parsed.agent_name = parsed.agent

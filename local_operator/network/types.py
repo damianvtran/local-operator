@@ -1201,6 +1201,57 @@ INNER_OP_CAPABILITY: dict[str, str] = {
     "supplement_cancel": "stop",
     "supplement_steer": "steer",
     "supplement_restart": "steer",
+    # THE OPERATOR→SUBAGENT FAMILY (docs/SUBAGENT_COMPOSER.md §3.3): five
+    # job-addressed ops on the PARENT runtime that act on ONE of its children.
+    # The rule for every row is the same, and it is the rule the parent's own
+    # verbs already follow: a peer may never do THROUGH a child what it could
+    # not do to the parent with the equivalent verb, so each child op rides
+    # EXACTLY the capability of its parent-level sibling — never a weaker one,
+    # and never a new name. Without these rows the whole family refused closed
+    # (``unknown_op``) on ``net_forward``, which the totality test named
+    # (``test_every_control_op_has_an_inner_capability``, merge-gate run
+    # 46644179023): reachable from every local surface, unreachable over a peer
+    # link. The runtime arm (session/runtime/server.py ``_CHILD_RECEIPT_OPS``)
+    # stamps a forwarded ``child_input`` with the CONNECTION's ``owner_typed``/
+    # ``mesh_origin``/``input_surface`` exactly as ``prompt``'s arm does, so the
+    # row the child receives carries the peer's taint, not the parent's (§8).
+    #
+    # ``child_input`` is ``prompt`` — the sibling of ``prompt``: operator-grade
+    # input that starts or continues the child's turn. Its ``delivery`` modes
+    # (steer/queue/both) are the parent ``prompt``'s own busy-send vocabulary,
+    # authorised on ``prompt`` there too, so the row sits at the parent's
+    # tier rather than inventing a split. Deliberately NOT weaker although a child
+    # is "smaller" than the parent: ``resume: true`` RELAUNCHES a settled child
+    # on its stored transcript and ``model`` picks what it runs on, which is
+    # the same act as prompting the parent into spawning a subagent — a member
+    # that may do that may do this, and one that may not must not reach it one
+    # family over.
+    "child_input": "prompt",
+    # ``child_set_model`` is ``prompt``, the tier of ``set_model``/``set_effort``
+    # /``peer_set_model`` — the parent verbs with the identical effect (choose
+    # what a runtime runs on and at which effort rung); the model/effort pair
+    # is validated by the parent's own switch before anything is applied.
+    "child_set_model": "prompt",
+    # ``child_recall`` is ``steer``, mirroring ``recall_steer``: it unsends ONE
+    # queued steering row from the child by ``command_id`` — the same act, one
+    # level down, and no stronger than the steer it withdraws.
+    "child_recall": "steer",
+    # ``child_pause`` is ``stop``, mirroring ``job_cancel``/``cancel_subagents``
+    # (the same child, stopped the non-resumable way): pausing a child ends its
+    # work in flight, which is ``stop``'s own word — not a driver's choice of
+    # what it runs (``prompt``). A pause is RESUMED only through ``child_input
+    # {resume: true}``, which sits on ``prompt`` above, so a ``stop``-only
+    # member cannot bounce a child.
+    "child_pause": "stop",
+    # ``child_status`` is ``view``: a read-only snapshot of ONE child (status,
+    # paused/streaming/queued/input_ready, model label, effort and its ladder,
+    # ``session_id``) — the same fields the roster rows ``frontend_sync`` and the
+    # mobile projection already carry at ``view`` (``frontend_state._with_lineage``,
+    # ``mobile/projection.py`` ``composer_facts`` fold), plus the per-model effort
+    # rungs and audio flag, which are catalogue facts about the model, not
+    # about the operator. It names no transcript content (``job_trajectory``,
+    # also ``view``, is the read for that) and mutates nothing.
+    "child_status": "view",
     # AN OP WITH NO ROW IS REFUSED WHEN FORWARDED, and that is the
     # deliberate-absence mechanism this table used for ``operator_challenge``
     # until slice (a): "it produces material a surface uses to SIGN as the

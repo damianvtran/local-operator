@@ -429,3 +429,164 @@ def test_main_refuses_an_unpriceable_basis_before_allocating(tmp_path, monkeypat
     err = capsys.readouterr().err
     assert "does not price" in err
     assert "drop --max-usd-at" in err
+
+
+def test_enforce_recorded_spend_cli_flag_and_reply_refusal(tmp_path, capsys) -> None:
+    parser = run_episode.build_parser()
+    base = [
+        "--selector",
+        "s.json",
+        "--task-id",
+        "t",
+        "--route",
+        "/".join(_ROUTE),
+        "--run-root",
+        "r",
+    ]
+    assert parser.parse_args(base).enforce_recorded_spend is False
+    assert (
+        parser.parse_args(
+            [*base, "--engagement", "session", "--enforce-recorded-spend"]
+        ).enforce_recorded_spend
+        is True
+    )
+
+    selector = _write_tiny_selector(tmp_path)
+    status = run_episode.main(
+        [
+            "--selector",
+            str(selector),
+            "--task-id",
+            "t",
+            "--route",
+            "/".join(_ROUTE),
+            "--run-root",
+            str(tmp_path / "run"),
+            "--engagement",
+            "reply",
+            "--enforce-recorded-spend",
+        ]
+    )
+    assert status == run_episode.EXIT_PREFLIGHT
+    err = capsys.readouterr().err
+    assert "--enforce-recorded-spend applies only to --engagement session" in err
+
+
+def test_session_cli_wires_enforce_recorded_spend_and_caps_budget(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    from local_operator.evaluation import session_arm, source_pin
+
+    (tmp_path / "tasks").mkdir()
+    (tmp_path / "tasks" / "task.py").write_text("TASK = {}\n")
+    selector = _write_tiny_selector(tmp_path)
+    monkeypatch.setattr(source_pin, "verify_core_source", lambda _pin: None)
+    monkeypatch.setattr(
+        run_episode,
+        "build_config",
+        lambda *args, **kwargs: SimpleNamespace(completion_verifier=SimpleNamespace(enabled=False)),
+    )
+    prices = {
+        "deepseek/deepseek-v4.1-flash": (0.035, 0.29),
+        "qwen/qwen3.8-max-0902": (2.0, 6.0),
+    }
+    _stub_listing(monkeypatch, prices)
+    expected_micros = 73_846_154
+
+    captured: dict[str, object] = {}
+
+    async def fake_session_arm(*, args, spec, **_kwargs):
+        diagnostic = capsys.readouterr().err
+        assert "session_budget=" in diagnostic
+        disclosure = json.loads(diagnostic.split("session_budget=", 1)[1])
+        assert disclosure["provider_usd_cap_micros"] == expected_micros
+        assert disclosure == spec.metadata["session_budget"]
+        assert spec.metadata["usd_cap_effective_micros"] == expected_micros
+        assert "usd_cap_reference_micros" not in spec.metadata
+        assert spec.metadata["enforce_recorded_spend"] is True
+        usd_allowance = spec.budget.allowance_for("provider_usd_micros")
+        assert isinstance(usd_allowance, CappedAllowance)
+        assert usd_allowance.value == expected_micros
+        for resource in ("wall_milliseconds", "guest_actions", "model_cycles"):
+            assert isinstance(spec.budget.allowance_for(resource), UncappedAllowance)
+        captured["flag"] = args.enforce_recorded_spend
+        return 0
+
+    real_run_session_arm = run_episode._run_session_arm
+    monkeypatch.setattr(run_episode, "_run_session_arm", fake_session_arm)
+    argv = [
+        "--selector",
+        str(selector),
+        "--task-id",
+        "task",
+        "--route",
+        "/".join(_ROUTE),
+        "--run-root",
+        str(tmp_path / "run"),
+        "--no-store",
+        "--engagement",
+        "session",
+        "--max-usd",
+        "3",
+        "--max-usd-at",
+        "/".join(_BASIS),
+        "--enforce-recorded-spend",
+        "--in-process-host",
+    ]
+    assert run_episode.main(argv, internal_test_support=True) == 0
+    assert captured["flag"] is True
+
+    # Also verify _run_session_arm forwards enforce_recorded_spend to run_session_episode.
+    forwarded: list[bool] = []
+
+    async def fake_run_session_episode(**kwargs):
+        forwarded.append(bool(kwargs["enforce_recorded_spend"]))
+        return SimpleNamespace(
+            status="completed",
+            score=SimpleNamespace(status="scored", binary=1),
+            episode_id="ep",
+            record_root=None,
+            steps=1,
+            terminal_reason="finish",
+            rescue_required=False,
+            diagnostic=None,
+        )
+
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(session_arm, "run_session_episode", fake_run_session_episode)
+    monkeypatch.setattr(session_arm, "_outcome_json", lambda _o: {"status": "completed"})
+    monkeypatch.setattr(run_episode, "_session_roots", lambda: (scratch, SimpleNamespace()))
+
+    import asyncio
+
+    for flag in (False, True):
+        ns = run_episode.build_parser().parse_args(
+            [
+                "--selector",
+                str(selector),
+                "--task-id",
+                "task",
+                "--route",
+                "/".join(_ROUTE),
+                "--run-root",
+                str(tmp_path / "run"),
+                "--no-store",
+                "--engagement",
+                "session",
+                *(["--enforce-recorded-spend"] if flag else []),
+            ]
+        )
+        rc = asyncio.run(
+            real_run_session_arm(
+                args=ns,
+                spec=SimpleNamespace(secret_refs=(), episode_id="ep-1"),
+                config=SimpleNamespace(),
+                selector=SimpleNamespace(core_source=SimpleNamespace()),
+                resolver=SimpleNamespace(resolve=lambda _names: ()),  # type: ignore[arg-type]
+                route=_ROUTE,
+                owner_status=None,
+            )
+        )
+        assert rc == 0
+    assert forwarded == [False, True]

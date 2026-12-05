@@ -103,7 +103,16 @@ it("reveals only live suffix and tool arrivals, preserving markup and settling h
 	expect(effects[1].options?.fill).toBeUndefined();
 	expect(effects[0].cancel).toHaveBeenCalledOnce();
 	expect(anchor("answer")?.querySelector("strong")).toBe(bold);
-	const tool = row("tool", "", { kind: "tool", tool_call_id: "read", tool_name: "read_file", summary: "README.md", final: true });
+	// A pinned inline tool row (e.g. bang-mode user_run) mounts directly and
+	// animates on arrival while ordinary tools condense immediately into a bar.
+	const tool = row("tool", "", {
+		kind: "tool",
+		tool_call_id: "read",
+		tool_name: "read_file",
+		summary: "README.md",
+		details: { user_run: true },
+		final: true,
+	});
 	await frame(source, 4, [history, row("answer", "**Ready** for this new addition"), tool]);
 	expect(effects[2].target).toBe(anchor("tool"));
 	await frame(source, 5, [history, row("answer", "Corrected right now"), tool]);
@@ -460,7 +469,12 @@ it.each(["assistant", "tool"] as const)("follows snapshot growth once with a %s 
 	vi.spyOn(anchor("history")!, "getBoundingClientRect").mockImplementation(() => new DOMRect(0, -top, 390, answerTop));
 	vi.spyOn(anchor("answer")!, "getBoundingClientRect").mockImplementation(() => new DOMRect(0, answerTop - top, 390, answerHeight()));
 	if (trailing.length) {
-		vi.spyOn(anchor(tool.id)!, "getBoundingClientRect").mockImplementation(() => new DOMRect(0, height() - toolHeight - top, 390, toolHeight));
+		// Ordinary composing tools condense immediately into a tool-group bar.
+		expect(document.querySelector("[data-condensed-turn]")).not.toBeNull();
+		const toolAnchor = anchor(tool.id);
+		if (toolAnchor) {
+			vi.spyOn(toolAnchor, "getBoundingClientRect").mockImplementation(() => new DOMRect(0, height() - toolHeight - top, 390, toolHeight));
+		}
 	}
 	await frame(source, 2, snapshot(seed)); // measure before growth; same content must not write
 	expect(writes).toEqual([]);

@@ -41,5 +41,18 @@
   "relay.transcript.bridge.more_messages": "{count, plural, one {Ещё # сообщение в этой карточке} few {Ещё # сообщения в этой карточке} many {Ещё # сообщений в этой карточке} other {Ещё # сообщения в этой карточке}}",
   "relay.transcript.jump.latest": "Перейти к последнему",
   "relay.transcript.jump.latest_short": "Последнее",
-  "relay.transcript.bridge.thread_reply": "Ответ в ветке"
+  "relay.transcript.bridge.thread_reply": "Ответ в ветке",
+  "relay.transcript.tool_group.worked_for": "Работал {duration}",
+  "relay.transcript.tool_group.worked_steps": "{count, plural, one {Работал · # шаг} few {Работал · # шага} many {Работал · # шагов} other {Работал · # шага}}",
+  "relay.transcript.tool_group.worked_steps_partial": "{count, plural, one {Работал · #+ шаг} few {Работал · #+ шага} many {Работал · #+ шагов} other {Работал · #+ шага}}",
+  "relay.transcript.tool_group.working": "Работает",
+  "relay.transcript.tool_group.waiting_for_jobs": "Ждёт заданий",
+  "relay.transcript.tool_group.thinking": "Думает",
+  "relay.transcript.tool_group.message_from": "Сообщение от {name}",
+  "relay.transcript.tool_group.past_files": "{count, plural, one {Изучил # файл} few {Изучил # файла} many {Изучил # файлов} other {Изучил # файла}}",
+  "relay.transcript.tool_group.past_commands": "{count, plural, one {Выполнил # команду} few {Выполнил # команды} many {Выполнил # команд} other {Выполнил # команды}}",
+  "relay.transcript.tool_group.past_edits": "{count, plural, one {Изменил # файл} few {Изменил # файла} many {Изменил # файлов} other {Изменил # файла}}",
+  "relay.transcript.tool_group.past_web": "{count, plural, =1 {Искал в интернете} one {Искал в интернете # раз} few {Искал в интернете # раза} many {Искал в интернете # раз} other {Искал в интернете # раза}}",
+  "relay.transcript.tool_group.past_searches": "{count, plural, one {Выполнил # поиск} few {Выполнил # поиска} many {Выполнил # поисков} other {Выполнил # поиска}}",
+  "relay.transcript.tool_group.past_tasks": "{count, plural, one {Выполнил # задачу} few {Выполнил # задачи} many {Выполнил # задач} other {Выполнил # задачи}}"
 }

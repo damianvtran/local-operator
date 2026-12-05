@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "fr",
   "namespace": "tui.guard",
-  "history_sha256": "e1a6d15f1489e8597812dd9cbd716283c0c511397d6233295c8850e3cdfa76b5",
+  "history_sha256": "fd57a87e39932894d2c8c8e4c12aff4cb6c678a23beeef8c7457eb1fbbefa7e2",
   "entries": [
     {
       "locale": "fr",
@@ -192,6 +192,37 @@
       },
       "rendered_evidence_executed": true,
       "note": "Second independent audit of all 94 values against English catalogue and context, plus glossary and locale guide; PR #4650 starting head c3306301f1857d989ba7d33f533a3dc0cfd48ab0. Clarifies that a guardrail asks for confirmation; makes the two retention durations explicit; abbreviates the sharing-pending badge without saying sharing has stopped. No native-speaker review or native terminal shaping sign-off claimed. Scoped 80×24 OperatorApp consent-card walk, before/after; not a full visual test matrix."
+    },
+    {
+      "locale": "fr",
+      "namespace": "tui.guard",
+      "source_sha256": "45a5aeda78ea95f079fa220967434698ff0bf0aa5cab81a6f2be5341cf1135b1",
+      "target_sha256": "2c649ed7b8bccb8801178032c638a64dc35beb881f3582cd05c4d9aa1ca0d35f",
+      "translator": {
+        "agent": "i18n-translator (session 4abd2dfa-4983-4d10-b36d-0d027800e420)",
+        "session": "4abd2dfa-4983-4d10-b36d-0d027800e420",
+        "model": "gemini-4-neon-xhigh",
+        "date": "2026-12-01"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (session 044e5a32-e34b-48a9-a5ff-0ae88d0f0629)",
+        "session": "044e5a32-e34b-48a9-a5ff-0ae88d0f0629",
+        "model": "gemini-4-neon-xhigh",
+        "independent_from_translator_session": "4abd2dfa-4983-4d10-b36d-0d027800e420",
+        "date": "2026-12-01",
+        "result": "passed",
+        "findings": 0,
+        "findings_fixed": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "audit_instance": "first-independent",
+      "audit_date": "2026-12-01",
+      "key_count": 94,
+      "previous_receipt_target_sha256": "08d4188471ac8debb6a753f57b4ef9f7f216336cf554620e44d212ab5aeb1390",
+      "auditor_changes": [],
+      "rendered_evidence_executed": false,
+      "note": "Independent delta audit of tui.guard.report_confirmed (only changed key vs HEAD; 93 unchanged). Accurate, idiomatic, style/glossary compliant, {kind}/{org} + /guard work + Guard intact, NFC, no bidi controls, no auto-send promise. check.py 0 problems; no visual TUI render."
     }
   ]
 }

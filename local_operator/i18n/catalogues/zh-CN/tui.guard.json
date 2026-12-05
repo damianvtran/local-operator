@@ -60,7 +60,7 @@
   "tui.guard.report_body": "只发送报告类型，不附带你工作中的任何内容。{org}的管理员只能看到每类报告的发送数量。",
   "tui.guard.button_send_report": "发送报告",
   "tui.guard.button_discard": "丢弃",
-  "tui.guard.report_confirmed": "{kind}：已保存在这台电脑上，尚未发送。报告发送功能尚未上线。上线后，Guard会在发送给{org}之前再询问你一次。",
+  "tui.guard.report_confirmed": "{kind}：已保存在这台电脑上，尚未发送。如需主动发送单次报告，请打开/guard work——Guard会在发送给{org}之前再询问你一次。",
   "tui.guard.report_discarded": "报告已丢弃：{kind}。未发送任何内容。",
   "tui.guard.card_title": "Radient Guard是Radient Team的一部分",
   "tui.guard.card_body": "Radient Team面向软件工厂、咨询团队以及以团队形式开展的知识工作。智能体共享上下文并在成员之间交接工作，Guard则根据同意共享的成员的数据为管理员提供防护统计数据。",

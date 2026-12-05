@@ -1077,3 +1077,93 @@ def test_the_sweep_survives_a_skewed_probe_and_never_assumes_the_broker_died(
         with suppress(OSError):
             daemon.kill()
         daemon.wait(timeout=5)
+
+
+def test_broker_sweep_gate_detects_non_popen_child_spawns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``_test_may_have_broker`` arms for every real child-spawn path, not just Popen.
+
+    Regression for round 1 MAJOR-2: ``macos_disclaim.spawn_disclaimed`` (once
+    its one-time ``ps`` probe is cached), ``pty.fork``, ``os.posix_spawn``, and
+    ``multiprocessing`` spawn contexts bypass ``subprocess.Popen``; a test
+    without ``@pytest.mark.allow_secret_broker`` spawning through any of those
+    must still run the call-phase and teardown broker sweeps.
+    """
+    import multiprocessing
+    import pty
+
+    from local_operator import macos_disclaim
+    from tests import conftest as root_conftest
+
+    class _PlainItem:
+        stash: pytest.Stash = pytest.Stash()
+
+        def get_closest_marker(self, _name: str) -> None:
+            return None
+
+    item = cast(pytest.Item, _PlainItem())
+
+    def reset_gate() -> None:
+        monkeypatch.setattr(root_conftest, "_SUBPROCESS_SPAWNED_IN_TEST", False)
+        monkeypatch.setattr(
+            root_conftest,
+            "_MACOS_DISCLAIM_SPAWN_BASELINE",
+            root_conftest._macos_disclaim_spawn_count(),
+        )
+        assert not root_conftest._test_may_have_broker(item)
+
+    # 1. pty.fork() (delegates to os.forkpty / os.fork).
+    reset_gate()
+    pid, master_fd = pty.fork()
+    if pid == 0:  # pragma: no cover - child process
+        os._exit(0)
+    try:
+        os.waitpid(pid, 0)
+    finally:
+        os.close(master_fd)
+    assert root_conftest._test_may_have_broker(item), "pty.fork failed to arm broker sweep gate"
+
+    # 2. os.posix_spawn() directly.
+    if hasattr(os, "posix_spawn"):
+        reset_gate()
+        child_pid = os.posix_spawn(sys.executable, [sys.executable, "-c", "pass"], os.environ)
+        os.waitpid(child_pid, 0)
+        assert root_conftest._test_may_have_broker(
+            item
+        ), "os.posix_spawn failed to arm broker sweep gate"
+
+    # 3. multiprocessing spawn context (uses _posixsubprocess.fork_exec).
+    reset_gate()
+    ctx = multiprocessing.get_context("spawn")
+    proc = ctx.Process(target=int)
+    proc.start()
+    proc.join(timeout=15)
+    assert proc.exitcode == 0
+    assert root_conftest._test_may_have_broker(
+        item
+    ), "multiprocessing spawn failed to arm broker sweep gate"
+
+    # 4. macos_disclaim.spawn_disclaimed() on a warm 2nd call (DisclaimedProcess).
+    if sys.platform == "darwin" and macos_disclaim._fallback_reason() is None:
+        warm = macos_disclaim.spawn_disclaimed(
+            [sys.executable, "-c", "pass"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        warm.wait(timeout=15)
+        reset_gate()
+        second = macos_disclaim.spawn_disclaimed(
+            [sys.executable, "-c", "pass"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            assert isinstance(second, macos_disclaim.DisclaimedProcess)
+        finally:
+            second.wait(timeout=15)
+        assert root_conftest._test_may_have_broker(
+            item
+        ), "warm macos_disclaim.spawn_disclaimed failed to arm broker sweep gate"

@@ -3145,8 +3145,13 @@ async def serve(config_dir: Path, *, once: bool = False, move: "_BuildMove | Non
     is not the supervisor's, and an in-place exec of THAT process would replace a
     command the operator is watching. ``--once`` never moves either.
     """
-    from local_operator.wakes.goals import GOAL_RETRY_S
+    from local_operator.wakes.goals import (
+        GOAL_INDEX_SELF_HEAL_S,
+        GOAL_RETRY_S,
+        backfill_goal_index,
+    )
     from local_operator.wakes.goals import candidates as goal_candidates
+    from local_operator.wakes.goals import is_goal_index_ready
     from local_operator.wakes.owned_runtimes import (
         OWNER_ENV,
         SUPERVISOR_PID_ENV,
@@ -3197,6 +3202,12 @@ async def serve(config_dir: Path, *, once: bool = False, move: "_BuildMove | Non
     sweeper = _Sweeper()
     triggers_seat = _TriggerSweep(config_dir)
     next_goal_scan = 0.0
+    # Backfill the flat derived goal index once at startup when ``.indexed-v1``
+    # is absent, then self-heal at low frequency (30 min) so mixed-version CLI
+    # writes to ``sessions/<sid>/goal.json`` still converge.
+    next_goal_backfill = (
+        0.0 if not is_goal_index_ready(config_dir) else time.monotonic() + GOAL_INDEX_SELF_HEAL_S
+    )
     goal_rows: list[tuple[str, str, int]] = []
     residency = _ResidencySweep(config_dir)
     memory_sweep = _MachineMemorySweep(config_dir)
@@ -3232,8 +3243,15 @@ async def serve(config_dir: Path, *, once: bool = False, move: "_BuildMove | Non
             # acknowledgement can lose a retry on owner exit. Scan at the
             # recovery cadence, not on every wake-index slice.
             if time.monotonic() >= next_goal_scan:
+                now_mono = time.monotonic()
+                # Only the resident supervisor daemon (``not once``) writes the
+                # derived goal index / sentinel; ``--once`` is a single-pass
+                # diagnostic that must leave a fresh store untouched.
+                if not once and now_mono >= next_goal_backfill:
+                    await asyncio.to_thread(backfill_goal_index, config_dir)
+                    next_goal_backfill = now_mono + GOAL_INDEX_SELF_HEAL_S
                 goal_rows = await asyncio.to_thread(goal_candidates, config_dir, index)
-                next_goal_scan = time.monotonic() + GOAL_RETRY_S
+                next_goal_scan = now_mono + GOAL_RETRY_S
                 goal_now = int(time.time() * 1000)
                 for session_id, cwd, due_ms in goal_rows:
                     if due_ms <= goal_now:

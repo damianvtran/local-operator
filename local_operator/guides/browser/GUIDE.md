@@ -767,6 +767,26 @@ Same `browser` tool. Actions:
   optional `width`/`height` and `quality: "high"` — desktop app host only; see below)
 - `close` (drop the surface and its tab)
 
+### Several steps in one call
+
+When you already know the next few actions — fill three fields and submit a form
+you have just read — send them as ONE `eval` call instead of one model turn each:
+`tool.steps('browser', [{'action': 'type', 'selector': '#name', 'text': 'Ada', 'i': 'Entering name'}, {'action': 'click', 'selector': '#submit', 'i': 'Submitting order'}, {'action': 'read', 'i': 'Reading confirmation'}])`.
+Each step is exactly the arguments of a single `browser` call, with its own `i`
+(the pointer label in the desktop app changes per step), and each one is
+checked as its own call: site approval, guardrail rules, the approval prompt,
+`secret_ref`, tab ownership. The result is one line per step with that step's own
+text; later lines of a step's text are indented, so a line at column 0 is never
+something the page wrote. A `Note:` about what the user did sits under the step
+that carried it, and `(same note as step n, again)` under a later step means it
+happened AGAIN — a note does not stop the sequence, so re-read the page if you
+see one. The first step that is refused or returns an error stops the sequence
+and says how many were not run: continue from that step, never re-run the
+whole cell (the earlier steps already ran). Do NOT batch when the next step
+depends on what a step returns (a ref from a `snapshot`, a page you have not
+read yet, anything after `open` on a site that may need approval) — make that
+call on its own, read it, then continue. Foreground `eval` only.
+
 ### Setting a value: native select, date pickers, rich pickers
 
 `setvalue` exists because a native `<select>` is otherwise unreachable: `select`
@@ -1293,6 +1313,14 @@ If `close` errors, the tool drops the stale handle so it cannot accidentally
 control another tab. Report that the close failed and the handle was dropped;
 do not try to close redacted tabs from `tabs` as a substitute.
 
+### Sharing a tab with the user (desktop app)
+
+The user can use a tab while you drive it; the host never drops their input and tells you instead:
+- **`Note: the user interacted with this tab since your last action …`** — refs and page state from before may be stale; `snapshot` again before relying on them.
+- **`Note: the user currently has control of this tab …`** / **"the user took control of this browser tab"** (`busy`) — reads still work, actions are refused. Do not retry: say you are waiting, and continue once they resume or ask you to.
+- **"the user is interacting with this tab right now"** (`busy`) — momentary; wait a few seconds and retry the action once.
+- **`Note: a sign-in / passkey prompt is waiting …`** — only the user can answer it; do not try to dismiss it.
+
 ## Troubleshooting (what each error means)
 
 Every failure is one actionable string; act on it rather than retrying blindly:
@@ -1410,13 +1438,22 @@ Every failure is one actionable string; act on it rather than retrying blindly:
   preserved). The named call (`chrome.debugger.sendCommand(…)`,
   `chrome.storage.local.get(…)`, `chrome.tabs.get(…)`) says which layer gave
   up, which is the useful part when reporting it.
-- **"that tab cannot be driven: it is another extension's page"** —
-  Chrome refuses to attach the debugger to a page belonging to a DIFFERENT
-  extension, and that refusal is permanent for that tab. The bridge has already
-  dropped the handle; `open` the URL again to get a new tab. Do not retry
-  against the old handle.
-- **"tab is gone" / "tab crashed"** — the user closed or crashed it; `open` the
-  URL again to get a fresh surface.
+- **"Chrome refused debugger attachment to this tab"** (`internal`,
+  `undrivable_tab`) — Chrome refused the attachment, not the Local Operator site
+  approval. The refusal can come from a pending navigation or a protected frame
+  even when the visible page is HTTPS; it does not identify the page or prove
+  another extension interfered. Local Operator does not retry or probe around
+  the refusal. If the extension confirms it retired the handle, that removes
+  it from the extension's `tabs` list, not from Chrome. Do not reuse the
+  old handle. Once cleanup is confirmed, `open` a known URL to get a new tab.
+  If cleanup is unconfirmed, use `tabs`: if your owned tab is no longer listed as
+  yours, explicitly `open` a known URL for a new tab. If it is still listed as
+  yours, stop and ask the user to close that tab. Do not match by URL or use a
+  tab that isn't yours.
+- **"This browser tab handle is no longer usable"** (`tab_closed`) — the tab
+  may have closed or been replaced, or the extension may have retired the
+  handle. An absent entry in `tabs` is not proof that Chrome closed the page.
+  Use `open` for a fresh surface. A **"tab crashed"** response is separate.
 - **"another debugger is attached"** — ask the user to close DevTools on that
   tab.
 - **"the browser extension cannot serve 'download'"** — expected, and not a bug to

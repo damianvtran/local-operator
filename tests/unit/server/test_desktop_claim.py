@@ -899,7 +899,19 @@ def _env_reads_by_function(path: Path) -> list[tuple[str, int]]:
     source of truth). See :class:`_EnvReaders` for what the walk does and does
     not catch.
     """
-    tree = ast.parse(path.read_text(), filename=str(path))
+    import unicodedata
+
+    source = path.read_text()
+    # Sound PEP 3131 prefilter: ``_EnvReaders`` only records sites that touch
+    # ``os.environ`` or ``os.getenv`` (identifier attributes, not strings), so a
+    # file whose NFKC-normalized source names neither cannot match.
+    if "environ" not in source and "getenv" not in source:
+        if source.isascii() or unicodedata.is_normalized("NFKC", source):
+            return []
+        normalized = unicodedata.normalize("NFKC", source)
+        if "environ" not in normalized and "getenv" not in normalized:
+            return []
+    tree = ast.parse(source, filename=str(path))
     visitor = _EnvReaders()
     visitor.visit(tree)
     return visitor.reads

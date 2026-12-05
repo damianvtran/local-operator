@@ -68,6 +68,7 @@ from textual._compositor import ChopsUpdate, Compositor, LayoutUpdate
 
 from local_operator.tui.app import OperatorApp
 from local_operator.tui.widgets.analytics_panel import _SCROLLBAR_GUTTER
+from tests.unit.tui.conftest import await_session_boot
 from tests.unit.tui.test_analytics_panel import _push, _tall_report_agg
 from tests.unit.tui.test_app_pilot import FakeSession, _factory
 
@@ -235,6 +236,9 @@ def test_a_viewport_move_writes_one_complete_frame(gesture, action, _key, monkey
     async def run():
         app = _app()
         async with app.run_test(size=(120, 45)) as pilot:
+            # Settle OperatorApp's boot transition before pushing the modal so
+            # Screen.boot removal cannot repaint behind AnalyticsScreen mid-gesture.
+            await await_session_boot(app)
             screen = await _push(pilot, app, _tall_report_agg())
             scroll = screen._scroll
             assert scroll.max_scroll_y > 0, "fixture is not taller than the viewport"
@@ -314,6 +318,9 @@ def test_the_key_binding_writes_the_same_single_frame(gesture, _action, key, mon
     async def run():
         app = _app()
         async with app.run_test(size=(120, 45)) as pilot:
+            # Settle OperatorApp's boot transition before pushing the modal so
+            # Screen.boot removal cannot repaint behind AnalyticsScreen mid-gesture.
+            await await_session_boot(app)
             screen = await _push(pilot, app, _tall_report_agg())
             scroll = screen._scroll
             assert scroll.max_scroll_y > 0, "fixture is not taller than the viewport"
@@ -384,6 +391,9 @@ def test_a_wheel_notch_writes_one_complete_frame(monkeypatch):
     async def run():
         app = _app()
         async with app.run_test(size=(120, 45)) as pilot:
+            # Settle OperatorApp's boot transition before pushing the modal so
+            # Screen.boot removal cannot repaint behind AnalyticsScreen mid-gesture.
+            await await_session_boot(app)
             screen = await _push(pilot, app, _tall_report_agg())
             scroll = screen._scroll
             assert scroll.max_scroll_y > 0, "fixture is not taller than the viewport"

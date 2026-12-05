@@ -213,5 +213,70 @@
     "role": "bridge card context: thread marker",
     "tone": "Plain, terse.",
     "note": "Inside an inbound Team Bridge card on the phone transcript, on the line under the untrusted-content caution: the message is a reply inside a thread, not a top-level post. Joined with ' · ' to the time it arrived (e.g. 'Thread reply · 14:56'). Same meaning as tui.bridge_card.context.thread_reply."
+  },
+  "relay.transcript.tool_group.worked_for": {
+    "role": "settled tool-group bar past-tense summary with duration",
+    "tone": "Quiet, concise past tense.",
+    "note": "Collapsed header of a finished tool group when duration is known. {duration} is already formatted compactly (for example 14s or 2m). Always past tense so it never looks still running."
+  },
+  "relay.transcript.tool_group.worked_steps": {
+    "role": "settled tool-group bar fallback summary without duration",
+    "tone": "Quiet, concise past tense.",
+    "note": "Collapsed header of a finished tool group when duration is unknown and actions span multiple or uncategorized tool families. Preserve ICU plural syntax and #."
+  },
+  "relay.transcript.tool_group.worked_steps_partial": {
+    "role": "head-cut settled tool-group bar fallback summary",
+    "tone": "Quiet, concise past tense.",
+    "note": "Same as relay.transcript.tool_group.worked_steps, but earlier messages in the turn are not loaded so #+ denotes a lower bound. Preserve ICU plural syntax and #+."
+  },
+  "relay.transcript.tool_group.working": {
+    "role": "active tool-group bar generic fallback status",
+    "tone": "Quiet present-tense progress word.",
+    "note": "Shown with a shimmering sweep while a tool group is actively running and has no more specific tool intent or label."
+  },
+  "relay.transcript.tool_group.waiting_for_jobs": {
+    "role": "active wait-tool fallback label",
+    "tone": "Quiet present-tense progress phrase.",
+    "note": "Shown with a shimmering sweep while a wait tool call is running or composing without an explicit or synthesized intent (for example against an older core)."
+  },
+  "relay.transcript.tool_group.thinking": {
+    "role": "active tool-group bar inter-tool gap status",
+    "tone": "Quiet present-tense progress word.",
+    "note": "Shown with a shimmering sweep after a brief pause between tool calls inside an active tool group."
+  },
+  "relay.transcript.tool_group.message_from": {
+    "role": "single incoming peer/hub receipt tool-group label",
+    "tone": "Quiet, concise noun phrase.",
+    "note": "Collapsed bar for a single incoming peer or hub message with no tool actions. {name} is the sender display name."
+  },
+  "relay.transcript.tool_group.past_files": {
+    "role": "settled single-family tool-group summary for file-exploration tools",
+    "tone": "Quiet, concise past tense.",
+    "note": "Shown when duration is unknown and every action in the settled tool group explored files (read, grep, glob, ls). Preserve ICU plural syntax and #."
+  },
+  "relay.transcript.tool_group.past_commands": {
+    "role": "settled single-family tool-group summary for shell commands",
+    "tone": "Quiet, concise past tense.",
+    "note": "Shown when duration is unknown and every action in the settled tool group ran shell commands. Preserve ICU plural syntax and #."
+  },
+  "relay.transcript.tool_group.past_edits": {
+    "role": "settled single-family tool-group summary for file edits",
+    "tone": "Quiet, concise past tense.",
+    "note": "Shown when duration is unknown and every action in the settled tool group edited or wrote files. Preserve ICU plural syntax and #."
+  },
+  "relay.transcript.tool_group.past_web": {
+    "role": "settled single-family tool-group summary for web searches",
+    "tone": "Quiet, concise past tense.",
+    "note": "Shown when duration is unknown and every action in the settled tool group searched the web. Preserve ICU plural syntax and #."
+  },
+  "relay.transcript.tool_group.past_searches": {
+    "role": "settled single-family tool-group summary for page fetches/searches",
+    "tone": "Quiet, concise past tense.",
+    "note": "Shown when duration is unknown and every action in the settled tool group ran web fetches or searches. Preserve ICU plural syntax and #."
+  },
+  "relay.transcript.tool_group.past_tasks": {
+    "role": "settled single-family tool-group summary for delegated subagent tasks",
+    "tone": "Quiet, concise past tense.",
+    "note": "Shown when duration is unknown and every action in the settled tool group ran delegated tasks. Preserve ICU plural syntax and #."
   }
 }

@@ -19,6 +19,7 @@
   "wire.team_integrations.option.cancel.description": "کچھ نہیں بدلتا؛ کوئی اسناد نہیں بنتیں۔",
   "wire.team_integrations.option.cancel_draft.description": "ڈرافٹ غیر فعال رہتا ہے؛ کوئی اسناد نہیں بنتیں۔",
   "wire.team_integrations.scope.alerts_ingest": "ایسے الرٹ کارڈ پوسٹ کرنا جو جواب دینے والوں کو جگا سکیں",
+  "wire.team_integrations.scope.chat_history": "اپنے چینلز کے حالیہ پیغامات پڑھنا (صرف پڑھنے کے لیے؛ پوسٹ نہیں کر سکتا)",
   "wire.team_integrations.scope.chat_write": "پیغامات پوسٹ کرنا",
   "wire.team_integrations.scope.chat_write_thread": "اپنے ہی تھریڈز میں جواب دینا"
 }

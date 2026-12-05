@@ -107,6 +107,10 @@ def scope_alerts_ingest() -> Msg:
     return Msg("wire.team_integrations.scope.alerts_ingest", {})
 
 
+def scope_chat_history() -> Msg:
+    return Msg("wire.team_integrations.scope.chat_history", {})
+
+
 def scope_chat_write() -> Msg:
     return Msg("wire.team_integrations.scope.chat_write", {})
 

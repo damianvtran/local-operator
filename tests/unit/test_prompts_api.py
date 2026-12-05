@@ -458,8 +458,8 @@ def test_system_md_stops_research_at_sufficiency_and_fans_out_only_needed_calls(
     assert "**Parallelize only calls needed whatever the others return**" in text
     assert "batch calls" not in text
     assert (
-        "Start shallow, deepen on signals; stop at one read source per claim unless "
-        "sources conflict, look stale or the task requires more; per item means its own "
+        "Start with a fast overview, then drill down into every gap, anomaly or large "
+        "contributor until the full task is verified complete; per item means its own "
         "page, not an index."
     ) in text
     assert "corroboration is requested" not in text
@@ -1502,7 +1502,7 @@ arrives later as a turn of its own.
 - A receipt is not consent: until the answer arrives, do not run anything the
   ask was meant to authorise.
 - Do not idle on it. Continue with work that does not depend on the answer; if
-  nothing else remains, end the turn saying what is queued.
+  nothing else remains, end the turn without repeating the visible ask.
 - The question is presented even if nobody is looking at this exact moment. It
   waits; it is not lost. A slow answer is not a refusal, and it is not a reason
   to decide on the operator's behalf.
@@ -1777,9 +1777,9 @@ surface attaches: it waits, unread.
 
 - Prefer to PROCEED with what you have, or finish the turn with a clear
   statement of what you would have asked, over stalling on a question.
-  Except an authorization or decision only the operator can give: state it
-  in your closing as an open question (what you need, what you did meanwhile)
-  — never an unstated hold.
+  Except an authorization or decision only the operator can give: if you have
+  not surfaced it, state it in your closing as an open question (what you need,
+  what you did meanwhile) — never an unstated hold.
 - That statement is a decision you already took and the fact that would change
   it, not a question left hanging.
 - Do not take an irreversible or destructive action to avoid asking; when the
@@ -1798,8 +1798,8 @@ An interface is attached to the session this run belongs to, but this run has no
 way to put a question in front of the operator: no ask hook is wired into this
 session, and it holds no channel to one that is.
 
-- Say what you would have asked in your report — the question and the fact that
-  would change your answer — and proceed on the best reading you have.
+- For a new question, say what you would have asked in your report — the question
+  and the fact that would change your answer — and proceed on the best reading you have.
 - Stating the question is not losing it: the operator reads this conversation
   when they return.
 - Write for a reader who may answer minutes later: say what you need and what
@@ -1812,9 +1812,9 @@ run has no way to put a question in front of the operator.
 
 - Prefer to PROCEED with what you have, or finish the turn with a clear
   statement of what you would have asked, over stalling on a question.
-  Except an authorization or decision only the operator can give: state it
-  in your closing as an open question (what you need, what you did meanwhile)
-  — never an unstated hold.
+  Except an authorization or decision only the operator can give: if you have
+  not surfaced it, state it in your closing as an open question (what you need,
+  what you did meanwhile) — never an unstated hold.
 - That statement is a decision you already took and the fact that would change
   it, not a question left hanging.
 - Do not take an irreversible or destructive action to avoid asking; when the
@@ -2329,7 +2329,10 @@ def test_wake_and_ask_clauses_render_only_with_their_tools() -> None:
     from local_operator.prompts_api import render_template
 
     base = {"has_browser": False, "no_browser": False, "has_console": False, "no_console": False}
-    wake = "; arm a wake or monitor for\nexternal waits."
+    wake = (
+        "; arm a monitor (or one wake) only\n"
+        "when waiting on a real external event — never loop wakes over blocked work."
+    )
     ask_clause = "or what you `ask` (ask notifies)"
 
     held = render_template("system.md", {**base, "has_notify": True})
@@ -2338,8 +2341,9 @@ def test_wake_and_ask_clauses_render_only_with_their_tools() -> None:
     bare = render_template(
         "system.md", {**base, "has_notify": True, "has_wake_monitor": False, "has_ask": False}
     )
-    assert "arm a wake or monitor" not in bare
-    assert "Re-check each `block`ed item before finishing. A `block` waiting" in bare
+    assert "arm a monitor" not in bare
+    assert "Re-check each `block`ed item before finishing." in bare
+    assert "state it in your first closing on that gate" in bare
     assert "(ask notifies)" not in bare
     assert "never progress. Its title must say what happened" in bare
 
@@ -2398,70 +2402,40 @@ def test_proceed_carve_out_only_offers_ask_where_the_run_holds_one() -> None:
     for name in ("ask (blocking)", "ask (queued)"):
         assert "open `ask`" in _proceed_bullet(variants[name]), name
     for name in ("hub (subagent)", "none"):
-        assert "`ask`" not in _proceed_bullet(variants[name]), name
+        bullet = _proceed_bullet(variants[name])
+        assert "`ask`" not in bullet, name
+        assert "if you have not surfaced it" in " ".join(bullet.split()), name
 
 
-def test_system_md_requires_an_ask_for_a_block_that_waits_on_the_operator() -> None:
-    from local_operator.prompts_api import render_template
-
-    base = {"has_browser": False, "no_browser": False, "has_console": False, "no_console": False}
-    full = render_template(
-        "system.md", {**base, "has_todo": True, "has_ask": True, "has_wake_monitor": True}
+@pytest.mark.parametrize("has_ask", [True, False])
+@pytest.mark.parametrize("has_wake", [True, False])
+def test_todo_prompt_surfaces_an_operator_block_once(has_ask: bool, has_wake: bool) -> None:
+    rendered = render_template(
+        "system.md",
+        {
+            "has_todo": True,
+            "has_ask": has_ask,
+            "no_ask": not has_ask,
+            "has_wake_monitor": has_wake,
+        },
     )
-    assert "A `block` waiting on the operator must be named in your closing" in full
+    todo = " ".join(rendered.split("Keep the todo list honest", 1)[1].split("\n\n", 1)[0].split())
+    assert "operator-only decision not yet raised with the operator" in todo
+    assert "Do not repeat an unchanged decision already raised with the operator." in todo
+    assert "Re-check each `block`ed item" in todo
     assert (
-        "have an open `ask` (ask now; one per gate, cite after); a wake is no substitute." in full
-    )
-
-    # Without a wake tool the "wake is no substitute" clause has nothing to
-    # contradict, and without `ask` the prompt must not tell the model to queue
-    # one — it can still be told to name the wait in its closing.
-    no_wake = render_template(
-        "system.md", {**base, "has_todo": True, "has_ask": True, "has_wake_monitor": False}
-    )
-    assert "have an open `ask` (ask now; one per gate, cite after)." in no_wake
-    assert "wake is no substitute" not in no_wake
-    no_ask = render_template(
-        "system.md", {**base, "has_todo": True, "has_ask": False, "has_wake_monitor": False}
-    )
-    assert "waiting on the operator must be named in your closing." in no_ask
-    assert "open `ask`" not in no_ask.split("Keep the todo list honest", 1)[1].split("\n\n", 1)[0]
+        "arm a monitor (or one wake) only when waiting on a real external event"
+        " — never loop wakes over blocked work" in todo
+    ) == has_wake
+    assert ("a wake is no substitute" in todo) == (has_ask and has_wake)
+    if has_ask:
+        assert "use `ask` once, now" in todo
+        assert "closing" not in todo
+    else:
+        assert "state it in your first closing on that gate" in todo
+        assert "`ask`" not in todo
 
     # The rule belongs to the todo paragraph: no todo tool, no `block`.
-    assert "waiting on the operator" not in render_template(
-        "system.md", {**base, "has_todo": False, "has_ask": True}
+    assert "Re-check each `block`ed item" not in render_template(
+        "system.md", {"has_todo": False, "has_ask": has_ask, "no_ask": not has_ask}
     )
-
-
-def test_manager_seed_carries_the_operator_gated_rule() -> None:
-    from local_operator.agent_profiles import load_seed
-
-    seed = load_seed("manager")
-    assert seed is not None
-    # Wrapped prose: assert wording, not where the seed happens to break lines.
-    body = seed.instructions
-    flat = " ".join(body.split())
-    assert 'Every end-of-turn status carries an "Operator-gated" section' in body
-    # All four classifications, and the one that used to be missing: an
-    # operator wait with no ask queues one rather than parking.
-    for needle in (
-        "(i) operator, OPEN ask <id>",
-        "(ii) operator, NO ask -> `ask` now if you hold `ask`",
-        # A manager without an ask hook (server/exec/scheduler/subagent) must be
-        # told what to do instead, not handed a tool it does not hold.
-        "otherwise state it in your closing as an open question",
-        "never park it silently",
-        "Ask once per gate: cite the open ask <id> thereafter, never one ask "
-        "per wake or per status.",
-        "(iii) external: <party/agent>",
-        "(iv) deliberately not started",
-    ):
-        assert needle in flat, needle
-    assert 'Say "nothing needs you" only when (i)\nand (ii) are both empty.' in body
-    assert "An operator gate is always a material delta." in body
-    assert "(open operator gates always count)" in body
-    for prefix in ("`operator:`", "`external:`", "`deliberate:`"):
-        assert prefix in body, prefix
-    assert 'never "report quietly"' in body
-    # The old status-only-on-material-deltas line must not stand unqualified.
-    assert "status only on material deltas;" not in body

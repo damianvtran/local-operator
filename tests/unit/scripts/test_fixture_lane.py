@@ -232,31 +232,30 @@ def test_cli_prints_the_outputs_the_workflow_reads(repo: Path, tmp_path: Path) -
 
 
 def test_workflow_runs_only_shard_zero_of_an_affected_lane_and_skips_coverage() -> None:
-    """Static wiring: idle legs, unchanged six-shard matrix, honest coverage and gate."""
+    """Static wiring: dynamic shards (zero idle VMs), PR/6h matrix, honest coverage and gate."""
     wf = yaml.safe_load(Path(".github/workflows/full-suite.yml").read_text())["jobs"]
     test = wf["test"]
-    assert test["strategy"]["matrix"]["shard"] == [0, 1, 2, 3, 4, 5]
-    # PR merge gates run Python 3.13 only; push/schedule/workflow_dispatch keep
-    # both ["3.12", "3.13"] while shard stays a literal six-element YAML list.
+    assert test["strategy"]["matrix"]["shard"] == (
+        "${{ fromJSON(needs.precondition.outputs.shards_json || "
+        "needs.changes.outputs.shards_json || '[0, 1, 2, 3, 4, 5]') }}"
+    )
+    assert "LEG_IDLE" not in (test.get("env") or {})
+    # PR merge gates, 6-hourly rolling batches, and push-main release-bump
+    # batches run Python 3.13 only; nightly, non-skipped main pushes, and
+    # workflow_dispatch keep both ["3.12", "3.13"].
     assert test["strategy"]["matrix"]["python-version"] == (
-        "${{ fromJSON(github.event_name == 'pull_request' "
+        "${{ fromJSON((github.event_name == 'pull_request' || "
+        "(github.event_name == 'schedule' && github.event.schedule == '41 */6 * * *') || "
+        "needs.precondition.outputs.release_bump_batch == 'true') "
         '&& \'["3.13"]\' || \'["3.12", "3.13"]\') }}'
     )
-    assert (
-        test["env"]["LEG_IDLE"]
-        == "${{ needs.changes.outputs.lane == 'affected' && matrix.shard != 0 }}"
+    assert wf["coverage-report"]["if"] == (
+        "needs.test.outputs.run_coverage != 'false' && "
+        "needs.test.outputs.lane != 'tiered' && "
+        "needs.test.outputs.lane != 'skip'"
     )
-    # Every step but the bare checkout is skipped on an idle leg.
-    for step in test["steps"][2:]:  # checkout + the unskippable merge rebuild
-        # Pinned-by-hygiene exceptions: the serial steps follow a skipped pytest step, and
-        # the junit upload stays `always()` (`if-no-files-found: ignore` makes it a no-op).
-        exempt = step.get("id", "").startswith("serial_") or step["name"] == "Upload junit timings"
-        assert "env.LEG_IDLE != 'true'" in step["if"] or exempt, step["name"]
-    assert wf["coverage-report"]["if"] == "needs.test.outputs.lane != 'affected'"
     gate = "\n".join(s.get("run", "") for s in wf["merge-gate"]["steps"])
-    assert (
-        "lane=affected but test=" in gate and "!= affected" in gate
-    )  # unknown lane is judged FULL
+    assert "lane=tiered expected test=success" in gate and "FULL suite" in gate
 
 
 # --- #4074 round-2 remediation -------------------------------------------------
@@ -352,8 +351,7 @@ def test_reason_cr_and_lf_cannot_forge_an_output_line(repo: Path, tmp_path: Path
 
 def _extract_run() -> str:
     wf = yaml.safe_load(Path(".github/workflows/full-suite.yml").read_text())["jobs"]
-    step = next(s for s in wf["test"]["steps"] if "LANE_TARGETS" in (s.get("run") or "")
-                or "LANE_TARGETS" in str(s.get("env")))  # fmt: skip
+    step = next(s for s in wf["test"]["steps"] if s.get("name") == "Partition test suite")
     return step["run"]
 
 
@@ -361,11 +359,18 @@ def _extract_run() -> str:
 def test_the_affected_extract_step_refuses_an_empty_or_malformed_list(
     tmp_path: Path, targets: str
 ) -> None:
-    """A3: an empty list would make `pytest` collect EVERYTHING; the step must fail."""
+    """A3: an empty or malformed tiered shard list must fail instead of running the whole tree."""
+    plan_path = tmp_path / "plan.json"
+    plan_path.write_text(json.dumps({"unit_shards": [json.loads(targets)]}), encoding="utf-8")
     done = subprocess.run(
         ["bash", "-e", "-o", "pipefail", "-c", _extract_run()],
         cwd=tmp_path,
-        env={"PATH": os.environ["PATH"], "LANE": "affected", "LANE_TARGETS": targets},
+        env={
+            "PATH": os.environ["PATH"],
+            "LANE": "tiered",
+            "SHARD_INDEX": "0",
+            "PLAN_PATH": str(plan_path),
+        },
         capture_output=True,
         text=True,
     )
@@ -376,10 +381,17 @@ def test_the_affected_extract_step_writes_a_valid_list_and_full_is_untouched(
     tmp_path: Path,
 ) -> None:
     nodes = [T, *fixture_lane.GLOBAL_READERS]
+    plan_path = tmp_path / "plan.json"
+    plan_path.write_text(json.dumps({"unit_shards": [nodes]}), encoding="utf-8")
     done = subprocess.run(
         ["bash", "-e", "-o", "pipefail", "-c", _extract_run()],
         cwd=tmp_path,
-        env={"PATH": os.environ["PATH"], "LANE": "affected", "LANE_TARGETS": json.dumps(nodes)},
+        env={
+            "PATH": os.environ["PATH"],
+            "LANE": "tiered",
+            "SHARD_INDEX": "0",
+            "PLAN_PATH": str(plan_path),
+        },
         capture_output=True,
         text=True,
     )
@@ -388,10 +400,13 @@ def test_the_affected_extract_step_writes_a_valid_list_and_full_is_untouched(
 
 
 def test_serial_controls_do_not_run_on_the_affected_lane_but_do_on_full() -> None:
-    """A2: the six serial controls (up to 7 min) are unrelated to the targets."""
+    """A2: serial controls run on shard 0 only when full or an owning file is in the plan."""
     wf = yaml.safe_load(Path(".github/workflows/full-suite.yml").read_text())["jobs"]
     serial = next(s for s in wf["test"]["steps"] if s.get("id") == "serial_controls")
-    assert serial["if"] == "matrix.shard == 0 && needs.changes.outputs.lane != 'affected'"
+    assert (
+        serial["if"] == "matrix.shard == 0 && needs.changes.outputs.run_serial_controls != 'false' "
+        "&& needs.precondition.outputs.run_serial_controls != 'false'"
+    )
     proof = next(s for s in wf["test"]["steps"] if s.get("id") == "serial_proof")
     assert "steps.serial_controls.outcome != 'skipped'" in proof["if"]
     gate = "\n".join(s.get("run", "") for s in wf["merge-gate"]["steps"])

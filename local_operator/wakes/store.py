@@ -46,14 +46,36 @@ import json
 import logging
 import os
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
 if TYPE_CHECKING:
     from local_operator.harness.wake import WakeSchedule
+    from local_operator.stat_cache import StatDirCache
 
 logger = logging.getLogger(__name__)
+
+# Lazily constructed so importing ``wakes.store`` keeps its exact module-scope
+# import closure pinned by ``tests/unit/test_import_graph.py``.
+_DIR_CACHE: "StatDirCache[dict[str, Any]] | None" = None
+_DIR_CACHE_LOCK = threading.Lock()
+
+
+def _dir_cache() -> "StatDirCache[dict[str, Any]]":
+    global _DIR_CACHE
+    cache = _DIR_CACHE
+    if cache is None:
+        with _DIR_CACHE_LOCK:
+            cache = _DIR_CACHE
+            if cache is None:
+                from local_operator.stat_cache import StatDirCache
+
+                cache = StatDirCache(maxsize=1024)
+                _DIR_CACHE = cache
+    return cache
+
 
 #: Subdirectory of the config dir holding one ``<session_id>.json`` per
 #: wake-carrying session. Flat, not nested under ``sessions/``: see the module
@@ -129,15 +151,7 @@ def next_due_at(entry: Mapping[str, Any]) -> int | None:
     return earliest
 
 
-def read_entry(config_dir: Path, session_id: str) -> dict[str, Any] | None:
-    """One session's entry, or ``None`` when absent or unreadable.
-
-    Unreadable is treated exactly like absent — "no wakes known" — because
-    the transcript is the truth and the next open rewrites the file. A
-    reader that raised on a half-written file would take down a scan over
-    every other session for one bad entry.
-    """
-    path = entry_path(config_dir, session_id)
+def _parse_entry_file(path: Path) -> dict[str, Any] | None:
     try:
         with path.open("r", encoding="utf-8") as handle:
             data = json.load(handle)
@@ -150,6 +164,17 @@ def read_entry(config_dir: Path, session_id: str) -> dict[str, Any] | None:
         logger.warning("wake index: skipping entry %s with unknown schema", path)
         return None
     return data
+
+
+def read_entry(config_dir: Path, session_id: str) -> dict[str, Any] | None:
+    """One session's entry, or ``None`` when absent or unreadable.
+
+    Unreadable is treated exactly like absent — "no wakes known" — because
+    the transcript is the truth and the next open rewrites the file. A
+    reader that raised on a half-written file would take down a scan over
+    every other session for one bad entry.
+    """
+    return _dir_cache().get_entry(entry_path(config_dir, session_id), _parse_entry_file)
 
 
 def read_index(config_dir: Path) -> dict[str, dict[str, Any]]:
@@ -241,20 +266,19 @@ def read_index_report(config_dir: Path) -> tuple[dict[str, dict[str, Any]], bool
     """
     directory = wakes_dir(config_dir)
     try:
-        names = sorted(os.listdir(directory))
-    except FileNotFoundError:
-        return {}, False
+        scanned = _dir_cache().scan_entries(
+            directory,
+            _parse_entry_file,
+            suffix=".json",
+            skip_dotfiles=True,
+            raise_on_error=True,
+        )
     except OSError:
         logger.warning("wake index: cannot list %s", directory, exc_info=True)
         return {}, True
     index: dict[str, dict[str, Any]] = {}
-    for name in names:
-        if not name.endswith(".json") or name.startswith("."):
-            continue  # staged temp files and stray dotfiles are never entries
+    for name, entry in scanned:
         session_id = name[: -len(".json")]
-        entry = read_entry(config_dir, session_id)
-        if entry is None:
-            continue
         # The filename is the lookup key; a body whose ``session_id`` disagrees
         # is a copied or hand-edited file, and the filename wins because that
         # is what the owning session will overwrite.
@@ -330,5 +354,9 @@ def remove_entry(config_dir: Path, session_id: str) -> bool:
     try:
         path.unlink()
     except FileNotFoundError:
+        if _DIR_CACHE is not None:
+            _DIR_CACHE.invalidate(path)
         return False
+    if _DIR_CACHE is not None:
+        _DIR_CACHE.invalidate(path)
     return True

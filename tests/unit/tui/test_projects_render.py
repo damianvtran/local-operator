@@ -660,7 +660,8 @@ def test_axis_labels_never_touch_and_never_clip() -> None:
     neighbour (``MayAugN``) and to clip the last label at the canvas edge.
     """
     views = [_view("alpha", start_date="2026-01-01", target_date="2026-12-31")]
-    result = render_project_timeline(views, tier="month")
+    # March's today marker yields to Jan; a marker in a blank cell would mask the spacing.
+    result = render_project_timeline(views, tier="month", today=date(2026, 3, 1))
     axis = result.text.plain.split("\n")[0][TIMELINE_NAME_WIDTH + 1 :]
     assert "Jan " in axis and "May " in axis and "Sep " in axis
     # No label starts on the cell right after another's end (and none is

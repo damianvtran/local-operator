@@ -112,7 +112,10 @@ async def test_a_grown_journal_scans_only_the_appended_bytes(
     tmp_path: Path, scans: list[tuple[int, int]]
 ) -> None:
     directory = tmp_path / "session"
-    await _journal(directory, turns=600)
+    # 1,200 turns = 2,400 rows (> 2 * 1,024-row default cold tail) so the
+    # below-tail prefix exceeds half the journal, keeping the O(journal) vs
+    # O(tail) assertions meaningful.
+    await _journal(directory, turns=1200)
     record = tmp_path / "cache" / "record.json"
     size = (directory / "transcript.jsonl").stat().st_size
 

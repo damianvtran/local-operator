@@ -38,7 +38,11 @@ from local_operator.session.attached import (
 )
 from local_operator.session.owner import LocalOwner
 from tests.unit.session.test_attached_entry_times import _frontend, _window
-from tests.unit.session.test_cold_bind_gap import _never_take_over, _serve_owner
+from tests.unit.session.test_cold_bind_gap import (
+    _never_take_over,
+    _owner_clients,
+    _serve_owner,
+)
 
 pytestmark = pytest.mark.asyncio
 
@@ -305,16 +309,27 @@ async def _commit_until_a_rows_wake(session: Any, wakes: list[dict[str, Any]]) -
     test commits in a bounded loop until real rows bytes arrive — the bytes are
     real; the NUMBER of waves it takes is the owner's business, not the test's.
     """
-    for attempt in range(3):
+    for attempt in range(8):
+        before = len(wakes)
         await session.prompt(f"commit wave {attempt}")
-        if await _wait_until(lambda: any(w.get("rows") for w in wakes), 10.0):
+        # Wait for either a `rows` wake OR a new wake from this wave; if this
+        # wave only emitted `reconcile`, allow a brief settle window for any
+        # trailing row wake from the same turn before moving immediately to the
+        # next wave instead of sleeping a full 10 seconds.
+        await _wait_until(
+            lambda: any(w.get("rows") for w in wakes) or len(wakes) > before,
+            10.0,
+        )
+        if any(w.get("rows") for w in wakes):
+            return True
+        if await _wait_until(lambda: any(w.get("rows") for w in wakes), 0.35):
             return True
     return False
 
 
 async def _wire_viewer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, declared: bool
-) -> tuple[Any, Any, list[dict[str, Any]]]:
+) -> tuple[Any, Any, list[dict[str, Any]], Any]:
     """A real owner behind a real socket, and a viewer capturing its wake bytes."""
     from tests.e2e.harness import build_session, seed_transcript, text_turn
 
@@ -323,9 +338,9 @@ async def _wire_viewer(
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(config))
     directory = config / "sessions" / "peersrc"
     await seed_transcript(directory, [Message.user("seed one"), Message.assistant("seed two")])
-    stream = _Turns([text_turn(f"committed wave {i}") for i in range(3)])
+    stream = _Turns([text_turn(f"committed wave {i}") for i in range(8)])
     session = build_session(directory, stream, cwd=tmp_path)
-    _handle, _server = await _serve_owner(directory, session, tmp_path, monkeypatch)
+    _handle, server = await _serve_owner(directory, session, tmp_path, monkeypatch)
 
     owner = _DeclaringLocalOwner(config, directory.name) if declared else None
     viewer = await AttachedSession.cold(
@@ -344,19 +359,22 @@ async def _wire_viewer(
         return original(data)
 
     viewer._on_wire_event = capture
-    return viewer, session, wakes
+    return viewer, session, wakes, server
 
 
 async def test_real_owner_wakes_seed_only_a_declaring_attachment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The real wire bytes: shape pinned, retention gated, the local path inert."""
-    viewer, session, wakes = await _wire_viewer(tmp_path, monkeypatch, declared=True)
+    viewer, session, wakes, server = await _wire_viewer(tmp_path, monkeypatch, declared=True)
     try:
         await viewer.bind_runtime()
+        assert await _wait_until(
+            lambda: not viewer.is_cold and _owner_clients(server) >= 1, 5.0
+        ), "viewer never finished attaching to the owner under test"
         assert await _commit_until_a_rows_wake(
             session, wakes
-        ), "the real owner never emitted a rows wake in three waves"
+        ), "the real owner never emitted a rows wake in eight waves"
         row_wake = next(w for w in wakes if w.get("rows"))
         # The REAL byte shape commit B reads (docs/DESKTOP_API.md invariant).
         assert set(row_wake) == {"type", "journal_generation", "rows"}
@@ -402,15 +420,19 @@ async def test_real_owner_wakes_seed_only_a_declaring_attachment(
     finally:
         if not viewer._disposed:
             await viewer.dispose()
+        await server.aclose()
 
 
 async def test_the_real_local_path_stays_inert(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The production local build (no declaration): wakes arrive, NOTHING is retained."""
-    viewer, session, wakes = await _wire_viewer(tmp_path, monkeypatch, declared=False)
+    viewer, session, wakes, server = await _wire_viewer(tmp_path, monkeypatch, declared=False)
     try:
         await viewer.bind_runtime()
+        assert await _wait_until(
+            lambda: not viewer.is_cold and _owner_clients(server) >= 1, 5.0
+        ), "viewer never finished attaching to the owner under test"
         assert await _commit_until_a_rows_wake(
             session, wakes
         ), "the owner still emits wakes; the FACADE decides to retain"
@@ -421,6 +443,7 @@ async def test_the_real_local_path_stays_inert(
     finally:
         if not viewer._disposed:
             await viewer.dispose()
+        await server.aclose()
 
 
 async def test_the_bootstrap_delta_carries_the_exact_ordinals(tmp_path: Path) -> None:

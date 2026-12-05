@@ -48,14 +48,15 @@ from typing import Any, Mapping
 from local_operator.harness.message_types import BRIDGE_UNTRUSTED_CLAUSE
 
 from ..agent_file_reads import (
+    FILE_PROJECTION_BLOCKED,
     FILE_READ_MAX_BYTES_PER_FILE,
     FILE_READ_MAX_BYTES_TOTAL,
     FILE_SERVED_MIME,
     FileDescriptor,
     FileRejected,
     FileText,
-    digest_file,
     files_admission_hash,
+    model_file_text,
     parse_file_descriptors,
     screen_listing,
 )
@@ -80,7 +81,13 @@ from ..client import (
     screening_template_v4_usable,
 )
 from ..hold_release import REVIEW_HOLD_CODES, WORK_SCOPE_HOLD
-from ..types import ConversationFeedRef, sender_class
+from ..types import (
+    ConversationFeedRef,
+    VaultItemPill,
+    format_vault_item_hints,
+    parse_vault_item_pills,
+    sender_class,
+)
 from .batch_screen import (
     allocation_for,
     came_from_void_batch,
@@ -200,6 +207,10 @@ class ConversationCardMetadata:
     #: The explicit line when those files were NOT admitted, so the agent is told
     #: files exist (and why it cannot read them) rather than silently missing them.
     files_note: str | None = None
+    #: Vault item reference pills attached to the message (closed-grammar ids
+    #: only — never secret values). Omitted from ``_card_record`` when empty for
+    #: rollback safety, and rehydrated via ``parse_vault_item_pills`` on replay.
+    vault_items: tuple[VaultItemPill, ...] = ()
     #: WAKE-ON-EVERY-MESSAGE (wake contract): every message one coalesced card
     #: names, oldest → newest; empty for a single-message card. ``message_id`` is
     #: always the NEWEST of them, so reply routing keeps binding to one id.
@@ -541,6 +552,10 @@ def build_conversation_card(metadata: ConversationCardMetadata) -> str:
             lines.append("view: bridge channel_thread with this thread_root_id returns the files")
         else:
             lines.append("view: bridge channel_history returns the admitted files")
+    if metadata.vault_items:
+        # Closed-grammar Vault item references only (never secret values): tell
+        # the agent how to resolve each attached pill via secret(op="vault_resolve").
+        lines.extend(format_vault_item_hints(metadata.vault_items).splitlines())
     # ONE style line, on the card rather than the tool description for the
     # same budget reason as the route lines below (operator, 2026-11-17,
     # #general seq 94: channel replies in threads; no sign-off lines in agent
@@ -843,6 +858,17 @@ class _Fetched:
     attachments_hash: str | None = None
     files: tuple[FileDescriptor, ...] | None = ()
     files_hash: str | None = None
+    vault_items: tuple[VaultItemPill, ...] = ()
+
+    @property
+    def file_count(self) -> int:
+        return _int_field(self.display.get("file_count")) or 0
+
+    @property
+    def body_only(self) -> bool:
+        # An empty parsed set can still hide files when the classification
+        # response supplies only a count. None is a malformed set, not empty.
+        return self.attachments == () and self.files == () and self.file_count == 0
 
 
 async def _body_from_history(
@@ -876,7 +902,12 @@ async def _body_from_history(
         return None
     # The legacy fallback never screens images: a history row reaching here is
     # from a hub without the classification route, which predates attachments.
-    return _Fetched(body=body, body_hash=body_hash, display=message)
+    return _Fetched(
+        body=body,
+        body_hash=body_hash,
+        display=message,
+        vault_items=parse_vault_item_pills(message.get("vault_items")),
+    )
 
 
 async def _fetch_body(
@@ -931,6 +962,7 @@ async def _fetch_body(
         ),
         files=parse_file_descriptors(fetched.get("files")),
         files_hash=served_files_hash if isinstance(served_files_hash, str) else None,
+        vault_items=parse_vault_item_pills(fetched.get("vault_items")),
     )
 
 
@@ -1995,6 +2027,12 @@ def _card_record(metadata: ConversationCardMetadata) -> str:
         # refuses a record with a key it does not know (rollback safety), and
         # the replay of a delayed card must render the same line it minted.
         raw.pop("held_for_s", None)
+    if metadata.vault_items:
+        raw["vault_items"] = [pill.to_dict() for pill in metadata.vault_items]
+    else:
+        # Absent unless Vault item pills ride this card (rollback safety: an
+        # older build refuses unknown keys in handoff records).
+        raw.pop("vault_items", None)
     return json.dumps(raw, sort_keys=True, separators=(",", ":"))
 
 
@@ -2026,6 +2064,14 @@ def _card_from_record(
         if not isinstance(several, bool) or not set(raw) <= known:
             raise ValueError("record shape")
         raw["coalesced_message_ids"] = tuple(raw.get("coalesced_message_ids") or ())
+        if "vault_items" in raw:
+            raw_vault_items = raw.pop("vault_items")
+            if not isinstance(raw_vault_items, list):
+                raise ValueError("record shape")
+            rehydrated = parse_vault_item_pills(raw_vault_items)
+            if len(rehydrated) != len(raw_vault_items):
+                raise ValueError("record shape")
+            raw["vault_items"] = rehydrated
         rebuilt = ConversationCardMetadata(
             **raw,
             conversation_label=live.conversation_label,
@@ -2493,9 +2539,9 @@ async def _screen_files(
             data = await _fetch_file(
                 client, ref, owner, descriptor, purpose="screen", access=access
             )
-            texts[descriptor.id] = digest_file(descriptor, data)
-        except FileRejected:
-            return None, "unverified"
+            texts[descriptor.id] = model_file_text(descriptor, data)
+        except FileRejected as failure:
+            return None, "file_policy" if failure.code == FILE_PROJECTION_BLOCKED else "unverified"
         except BridgeRefusal as failure:
             if not _is_not_found(failure):
                 raise
@@ -3218,6 +3264,9 @@ async def handle_conversation_available(
             # authorized fetch can recover; this is not terminal consumption.
             return await held("body_hash_mismatch")
 
+        if fetched.vault_items:
+            metadata = replace(metadata, vault_items=fetched.vault_items)
+
         # IMAGES. Screened WITH the text only when every image is verified
         # and the screening model can see them; otherwise the text is
         # screened alone and the images stay withheld (no attachments_hash
@@ -3319,15 +3368,14 @@ async def handle_conversation_available(
         # grant, and an older hub would 404 the purpose=screen fetch itself.
         screened_files: Any = None
         files_descriptors = fetched.files
-        if files_descriptors is None:
-            # Malformed descriptor set: state the count, admit nothing.
-            malformed_count = int(fetched.display.get("file_count") or 0)
+        if not files_descriptors and fetched.file_count:
+            # Count-only evidence cannot authorize a fetch. A malformed set
+            # failed verification; an absent one does not tell us why.
+            reason = "unverified" if files_descriptors is None else "unavailable"
             metadata = replace(
                 metadata,
-                files=malformed_count,
-                files_note=(
-                    file_withheld_marker(malformed_count, "unverified") if malformed_count else None
-                ),
+                files=fetched.file_count,
+                files_note=file_withheld_marker(fetched.file_count, reason),
             )
         elif files_descriptors:
             files_capable = await _agent_file_reads_enabled(client, owner, access)
@@ -3335,7 +3383,11 @@ async def handle_conversation_available(
                 # Either this client's v4 bytes are not the server's (a grant would be
                 # refused 409) or the hub serves no agent file reads at all. State the
                 # files, admit none: the message text still goes through.
-                metadata = replace(metadata, files=len(files_descriptors))
+                metadata = replace(
+                    metadata,
+                    files=len(files_descriptors),
+                    files_note=file_withheld_marker(len(files_descriptors), "unavailable"),
+                )
             else:
                 screened_files, files_withheld = await _screen_files(
                     client, ref, owner, access, files_descriptors, fetched.files_hash
@@ -3398,16 +3450,18 @@ async def handle_conversation_available(
         # reserve. One allocation source for both paths.
         allocation = allocation_for(ref, display)
         item["allocation"] = allocation
-        # A batch screen of THIS body hash in this pass is this message's own
-        # verdict (one call, one verdict per message); anything else screens
-        # here, unchanged.
+        # A batch result binds only the body. Recheck eligibility at consumption
+        # so even a matching body hash cannot substitute for a single screen of
+        # a message with attachment evidence.
         # A batch pass may already have committed this message's receipt and
         # deleted its hold (M1), so its pre-batch capture wins; otherwise the
         # hold rows are still here to read.
         prior_hold = take_prior_hold(ref) or prior_delay_hold(store, owner, message_id)
-        result = take_result(ref, body_hash) or await screen_item(
-            owner, item, config_dir=config_dir, auth_store=auth_store, settings=settings
-        )
+        result = take_result(ref, body_hash) if fetched.body_only else None
+        if result is None:
+            result = await screen_item(
+                owner, item, config_dir=config_dir, auth_store=auth_store, settings=settings
+            )
         if result is None:
             return await held("screening_unavailable")
         disposition = getattr(result, "disposition", None)
@@ -3512,6 +3566,10 @@ async def handle_conversation_available(
             # Nothing is granted: ``admitted_files_hash`` stays ``None``, so the hub
             # keeps the files withheld from this endpoint.
             metadata = replace(metadata, owner_released=True)
+            if screened_files is not None:
+                metadata = replace(
+                    metadata, files_note=file_withheld_marker(metadata.files, "unavailable")
+                )
         if prior_hold is not None and (released or prior_hold[1]):
             # Delayed delivery marker: only after an owner Deliver or a
             # write-once supersession, the two paths that can release a message
@@ -3564,6 +3622,11 @@ async def handle_conversation_available(
             await _admit(
                 files_hash=None,
                 template=SCREENING_TEMPLATE_V4_SHA256 if admitted_hash else None,
+            )
+            # This endpoint got the body without a file grant. Do not infer
+            # that screening refused it or expose the hub error on the card.
+            metadata = replace(
+                metadata, files_note=file_withheld_marker(metadata.files, "unavailable")
             )
         # THE ADMISSION POINT (seam design, Revision 5): the hub has accepted
         # this message for this endpoint/member/consent tuple, so one

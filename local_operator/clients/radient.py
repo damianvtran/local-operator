@@ -1578,9 +1578,13 @@ class RadientClient:
     # request carrying a browser ``Origin`` (§5.2.7); ``requests`` sends none,
     # and redirects are refused so the person's bearer is never re-sent.
 
-    def _guard_call(self, method: str, path: str, *, action: str, **kwargs: Any) -> Dict[str, Any]:
+    def _guard_call(
+        self, method: str, path: str, *, action: str, stop_epoch: int | None = None, **kwargs: Any
+    ) -> Dict[str, Any]:
         url = f"{self.base_url}/guard/{path}"
         headers = self._get_headers(content_type="application/json")
+        if stop_epoch is not None:
+            headers["Radient-Guard-Epoch"] = str(stop_epoch)
         try:
             response = requests.request(
                 method, url, headers=headers, allow_redirects=False, timeout=30, **kwargs
@@ -1593,6 +1597,20 @@ class RadientClient:
                 fallback_message=f"Could not {action}",
                 secrets=self._credential_values(),
             ) from e
+        if stop_epoch is not None:
+            # A committed stop answers 200 with a nested result. The older
+            # flat-body fallback is not evidence, nor is an ambiguous JSON echo.
+            if response.status_code != 200:
+                return {}
+            try:
+                body = response.json(
+                    object_pairs_hook=self._guard_stop_json_object,
+                    parse_constant=self._guard_stop_invalid_constant,
+                )
+            except ValueError:
+                return {}
+            result = body.get("result") if isinstance(body, dict) else None
+            return result if isinstance(result, dict) else {}
         try:
             body = response.json()
         except ValueError:
@@ -1600,6 +1618,17 @@ class RadientClient:
         if isinstance(body, dict) and isinstance(body.get("result"), dict):
             return body["result"]
         return body if isinstance(body, dict) else {}
+
+    @staticmethod
+    def _guard_stop_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        parsed = dict(pairs)
+        if len(parsed) != len(pairs):
+            raise ValueError("ambiguous Guard stop response")
+        return parsed
+
+    @staticmethod
+    def _guard_stop_invalid_constant(_: str) -> Any:
+        raise ValueError("invalid Guard stop response")
 
     def guard_status(self, tenant_id: str, *, install_id: str | None = None) -> Dict[str, Any]:
         """``GET /v1/guard/status?tenant=[&install_id=]``: ``{status, prompt?}``.
@@ -1622,23 +1651,249 @@ class RadientClient:
         )
 
     def guard_ingest(self, envelope: Mapping[str, Any]) -> Dict[str, Any]:
-        """``POST /v1/guard/ingest``: one install-key-signed background batch (slice L3).
-
-        Called only by ``guard.producers`` for an org with a LIVE consent; the
-        envelope's shape is ``guard/ingest.py``'s, pending agent-server A3.
-        """
+        """``POST /v1/guard/ingest``: one install-key-signed batch (v2 work-only contract)."""
 
         return self._guard_call(
             "POST", "ingest", action="send Radient Guard stats", json=dict(envelope)
         )
 
-    def guard_revoke(self, tenant_id: str) -> Dict[str, Any]:
-        """``POST /v1/guard/consents/revoke``: JWT only, no device signature (§5.4)."""
+    def guard_ingest_v2(self, envelope: Mapping[str, Any]) -> Dict[str, Any]:
+        """``POST /v1/guard/ingest``: work-only v2 install-key-signed batch."""
 
+        return self.guard_ingest(envelope)
+
+    def guard_ingest_traces(self, envelope: Mapping[str, Any]) -> Dict[str, Any]:
+        """``POST /v1/guard/traces``: work-only v2 install-key-signed trace batch."""
+
+        return self._guard_call(
+            "POST", "traces", action="send Radient Guard traces", json=dict(envelope)
+        )
+
+    def guard_create_report_action_v2(self, envelope: Mapping[str, Any]) -> Dict[str, Any]:
+        """``POST /v1/guard/report-actions``: create a pending settings one-shot report action."""
+
+        return self._guard_call(
+            "POST",
+            "report-actions",
+            action="create a Radient Guard report action",
+            json=dict(envelope),
+        )
+
+    def guard_consume_report_action_v2(self, envelope: Mapping[str, Any]) -> Dict[str, Any]:
+        """``POST /v1/guard/report-actions/consume``: consume a pending report action atomically."""
+
+        return self._guard_call(
+            "POST",
+            "report-actions/consume",
+            action="send a Radient Guard report",
+            json=dict(envelope),
+        )
+
+    def guard_create_insights_receipt(self, tenant_id: str) -> Dict[str, Any]:
+        """``POST /v1/guard/insights-receipts``: mint a short-lived admin insights handoff URL."""
+
+        return self._guard_call(
+            "POST",
+            "insights-receipts",
+            action="open Radient Guard insights",
+            json={"tenant_id": tenant_id},
+        )
+
+    def get_guard_me_insights(
+        self,
+        tenant_id: str,
+        *,
+        from_day: str | None = None,
+        to_day: str | None = None,
+    ) -> Dict[str, Any]:
+        """``GET /v1/guard/me/insights``: caller's own Guard usage, health, and advisories."""
+
+        params: dict[str, Any] = {"tenant_id": tenant_id}
+        if from_day:
+            params["from"] = from_day
+        if to_day:
+            params["to"] = to_day
+        return self._guard_call(
+            "GET",
+            "me/insights",
+            action="read your Radient Guard insights",
+            params=params,
+        )
+
+    def get_guard_insights_usage(
+        self,
+        tenant_id: str,
+        *,
+        from_day: str | None = None,
+        to_day: str | None = None,
+        account_id: str | None = None,
+        model: str | None = None,
+        provider: str | None = None,
+        harness: str | None = None,
+        effort: str | None = None,
+        team: str | None = None,
+        workflow_class: str | None = None,
+    ) -> Dict[str, Any]:
+        """``GET /v1/guard/insights/usage``: admin model, harness, and team adoption view (Q2)."""
+
+        # Closed server query grammar (agent-server usageFixedParams): wire keys are
+        # ``model_id`` and ``team_label`` (not ``model``/``team``); unknown keys 400.
+        params: dict[str, Any] = {"tenant_id": tenant_id}
+        if from_day:
+            params["from"] = from_day
+        if to_day:
+            params["to"] = to_day
+        if account_id:
+            params["account_id"] = account_id
+        if model:
+            params["model_id"] = model
+        if provider:
+            params["provider"] = provider
+        if harness:
+            params["harness"] = harness
+        if effort:
+            params["effort"] = effort
+        if team:
+            params["team_label"] = team
+        if workflow_class:
+            params["workflow_class"] = workflow_class
+        return self._guard_call(
+            "GET",
+            "insights/usage",
+            action="read Radient Guard usage and adoption insights",
+            params=params,
+        )
+
+    def get_guard_insights_security_events(
+        self,
+        tenant_id: str,
+        *,
+        from_day: str | None = None,
+        to_day: str | None = None,
+        event_type: str | None = None,
+        severity: str | None = None,
+        guardrail_id: str | None = None,
+        account_id: str | None = None,
+        limit: int | None = None,
+    ) -> Dict[str, Any]:
+        """``GET /v1/guard/insights/security-events``: admin credential/guardrail events (Q1)."""
+
+        # Closed server query grammar (agent-server securityEventsFixedParams):
+        # ``harness`` is rejected with HTTP 400 ``guard_invalid_param``; filter by
+        # ``guardrail_id`` / ``account_id`` instead.
+        params: dict[str, Any] = {"tenant_id": tenant_id}
+        if from_day:
+            params["from"] = from_day
+        if to_day:
+            params["to"] = to_day
+        if event_type:
+            params["event_type"] = event_type
+        if severity:
+            params["severity"] = severity
+        if guardrail_id:
+            params["guardrail_id"] = guardrail_id
+        if account_id:
+            params["account_id"] = account_id
+        if limit is not None:
+            params["limit"] = int(limit)
+        return self._guard_call(
+            "GET",
+            "insights/security-events",
+            action="read Radient Guard security events",
+            params=params,
+        )
+
+    def get_guard_insights_diagnostics(
+        self,
+        tenant_id: str,
+        *,
+        from_day: str | None = None,
+        to_day: str | None = None,
+        account_id: str | None = None,
+        harness: str | None = None,
+        team: str | None = None,
+    ) -> Dict[str, Any]:
+        """``GET /v1/guard/insights/diagnostics``: admin harness health & advisories (Q3)."""
+
+        params: dict[str, Any] = {"tenant_id": tenant_id}
+        if from_day:
+            params["from"] = from_day
+        if to_day:
+            params["to"] = to_day
+        if account_id:
+            params["account_id"] = account_id
+        if harness:
+            params["harness"] = harness
+        if team:
+            params["team"] = team
+        return self._guard_call(
+            "GET",
+            "insights/diagnostics",
+            action="read Radient Guard diagnostics and advisories",
+            params=params,
+        )
+
+    def get_guard_insights_traces(
+        self,
+        tenant_id: str,
+        *,
+        from_day: str | None = None,
+        to_day: str | None = None,
+        account_id: str | None = None,
+        model: str | None = None,
+        provider: str | None = None,
+        harness: str | None = None,
+        effort: str | None = None,
+        team: str | None = None,
+        workflow_class: str | None = None,
+        limit: int | None = None,
+    ) -> Dict[str, Any]:
+        """``GET /v1/guard/insights/traces``: admin work-session traces & latency breakdown."""
+
+        # Closed server query grammar (agent-server tracesFixedParams): wire keys are
+        # ``model_id`` and ``team_label`` (not ``model``/``team``); unknown keys 400.
+        params: dict[str, Any] = {"tenant_id": tenant_id}
+        if from_day:
+            params["from"] = from_day
+        if to_day:
+            params["to"] = to_day
+        if account_id:
+            params["account_id"] = account_id
+        if model:
+            params["model_id"] = model
+        if provider:
+            params["provider"] = provider
+        if harness:
+            params["harness"] = harness
+        if effort:
+            params["effort"] = effort
+        if team:
+            params["team_label"] = team
+        if workflow_class:
+            params["workflow_class"] = workflow_class
+        if limit is not None:
+            params["limit"] = int(limit)
+        return self._guard_call(
+            "GET",
+            "insights/traces",
+            action="read Radient Guard traces",
+            params=params,
+        )
+
+    def guard_revoke(self, tenant_id: str, *, namespace_epoch: int | None = None) -> Dict[str, Any]:
+        """JWT-only tenant stop. A bound action must keep its original epoch on retries."""
+
+        # The direct route accepts one canonical positive decimal in the server's
+        # signed 64-bit range. This hint is a refusal fence, never authentication.
+        if namespace_epoch is not None and (
+            type(namespace_epoch) is not int or not 1 <= namespace_epoch < (1 << 63)
+        ):
+            raise ValueError("invalid Guard stop epoch")
         return self._guard_call(
             "POST",
             "consents/revoke",
             action="stop sharing Radient Guard stats",
+            stop_epoch=namespace_epoch,
             json={"tenant": tenant_id},
         )
 

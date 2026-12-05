@@ -383,6 +383,101 @@ def decline(root: Path, approval_id: str) -> dict[str, Any]:
     return GuardConsentAnswer(approval_id=approval_id, state="denied", tenant=tenant).model_dump()
 
 
+def work_scope(root: Path, tenant_id: str) -> dict[str, Any]:
+    from local_operator.server.models.desktop_guard import GuardWorkScope
+    from local_operator.server.utils import desktop_guard as engine
+
+    if not _ID.fullmatch(tenant_id):
+        raise _refusal(404, "guard_org_unknown", "This computer has no Guard record for that org.")
+    return GuardWorkScope.model_validate(engine.work_scope(root, tenant_id)).model_dump(mode="json")
+
+
+def update_work_scope(
+    root: Path, tenant_id: str, team_ids: list[str], *, can_answer: bool
+) -> dict[str, Any]:
+    from local_operator.server.models.desktop_guard import GuardWorkScope
+    from local_operator.server.utils import desktop_guard as engine
+
+    if not _ID.fullmatch(tenant_id):
+        raise _refusal(404, "guard_org_unknown", "This computer has no Guard record for that org.")
+    body = engine.update_work_scope(root, tenant_id, team_ids, can_answer=can_answer)
+    return GuardWorkScope.model_validate(body).model_dump(mode="json")
+
+
+def pause_work_scope(root: Path, tenant_id: str) -> dict[str, Any]:
+    from local_operator.server.models.desktop_guard import GuardWorkScope
+    from local_operator.server.utils import desktop_guard as engine
+
+    if not _ID.fullmatch(tenant_id):
+        raise _refusal(404, "guard_org_unknown", "This computer has no Guard record for that org.")
+    return GuardWorkScope.model_validate(engine.pause_work_scope(root, tenant_id)).model_dump(
+        mode="json"
+    )
+
+
+def resume_work_scope(root: Path, tenant_id: str, *, can_answer: bool) -> dict[str, Any]:
+    from local_operator.server.models.desktop_guard import GuardWorkScope
+    from local_operator.server.utils import desktop_guard as engine
+
+    if not _ID.fullmatch(tenant_id):
+        raise _refusal(404, "guard_org_unknown", "This computer has no Guard record for that org.")
+    body = engine.resume_work_scope(root, tenant_id, can_answer=can_answer)
+    return GuardWorkScope.model_validate(body).model_dump(mode="json")
+
+
+def send_report(root: Path, tenant_id: str, kind: str, *, can_answer: bool) -> dict[str, Any]:
+    from local_operator.server.models.desktop_guard import GuardReportSendResult
+    from local_operator.server.utils import desktop_guard as engine
+
+    if not _ID.fullmatch(tenant_id):
+        raise _refusal(404, "guard_org_unknown", "This computer has no Guard record for that org.")
+    body = engine.send_report(root, tenant_id, kind, can_answer=can_answer, surface_name="mobile")
+    return GuardReportSendResult.model_validate(body).model_dump(mode="json")
+
+
+def session_scope(root: Path, session_id: str) -> dict[str, Any]:
+    from local_operator.server.models.desktop_guard import GuardSessionScope
+    from local_operator.server.utils import desktop_guard as engine
+
+    if not _ID.fullmatch(session_id):
+        raise _refusal(404, "session_not_found", "Session does not exist.")
+    return GuardSessionScope.model_validate(engine.session_scope(root, session_id)).model_dump(
+        mode="json"
+    )
+
+
+def bind_session(
+    root: Path, session_id: str, tenant_id: str, team_id: str, *, can_answer: bool
+) -> dict[str, Any]:
+    from local_operator.server.models.desktop_guard import GuardSessionScope
+    from local_operator.server.utils import desktop_guard as engine
+
+    if not _ID.fullmatch(session_id):
+        raise _refusal(404, "session_not_found", "Session does not exist.")
+    body = engine.bind_session(root, session_id, tenant_id, team_id, can_answer=can_answer)
+    return GuardSessionScope.model_validate(body).model_dump(mode="json")
+
+
+def mark_session_private(root: Path, session_id: str) -> dict[str, Any]:
+    from local_operator.server.models.desktop_guard import GuardSessionScope
+    from local_operator.server.utils import desktop_guard as engine
+
+    if not _ID.fullmatch(session_id):
+        raise _refusal(404, "session_not_found", "Session does not exist.")
+    body = engine.mark_session_private(root, session_id)
+    return GuardSessionScope.model_validate(body).model_dump(mode="json")
+
+
+def finish_session(root: Path, session_id: str, *, can_answer: bool) -> dict[str, Any]:
+    from local_operator.server.models.desktop_guard import GuardSessionScope
+    from local_operator.server.utils import desktop_guard as engine
+
+    if not _ID.fullmatch(session_id):
+        raise _refusal(404, "session_not_found", "Session does not exist.")
+    body = engine.finish_session(root, session_id, can_answer=can_answer)
+    return GuardSessionScope.model_validate(body).model_dump(mode="json")
+
+
 # ---------------------------------------------------------------------------
 # Starlette skins
 # ---------------------------------------------------------------------------
@@ -407,7 +502,13 @@ def routes(gate: Callable[[Any], Any], *, config_dir: Callable[[], Path]) -> lis
 
     from local_operator.guard import surface
     from local_operator.network.types import MeshRefusal
-    from local_operator.server.models.desktop_guard import GuardConsentAcceptRequest
+    from local_operator.server.models.desktop_guard import (
+        GuardConsentAcceptRequest,
+        GuardReportSendRequest,
+        GuardSessionBindRequest,
+        GuardTenantRequest,
+        GuardWorkScopeUpdateRequest,
+    )
     from local_operator.server.utils.desktop_guard import GuardRefusal
 
     can_answer = surface.served_host_can_answer()
@@ -500,6 +601,114 @@ def routes(gate: Callable[[Any], Any], *, config_dir: Callable[[], Path]) -> lis
         approval_id = str(request.path_params["approval_id"])
         return await answer(lambda: decline(config_dir(), approval_id))
 
+    async def _parse_body(request: Request, model_cls: Any) -> tuple[Any | None, Response | None]:
+        from pydantic import ValidationError
+
+        try:
+            raw = await request.json()
+        except (ValueError, UnicodeDecodeError):
+            return None, JSONResponse(
+                {"error": "a JSON body is required", "code": "invalid_body"}, status_code=422
+            )
+        try:
+            return model_cls.model_validate(raw), None
+        except ValidationError:
+            return None, JSONResponse(
+                {"error": "invalid request body", "code": "invalid_body"}, status_code=422
+            )
+
+    async def api_guard_work_scope(request: Request) -> Response:
+        denied = gate(request)
+        if denied is not None:
+            return denied
+        if request.method == "PUT":
+            body, err = await _parse_body(request, GuardWorkScopeUpdateRequest)
+            if err is not None:
+                return err
+            assert body is not None
+            return await answer(
+                lambda: update_work_scope(
+                    config_dir(), body.tenant_id, body.team_ids, can_answer=can_answer
+                )
+            )
+        tenant_id = str(request.query_params.get("tenant_id") or "")
+        if not tenant_id:
+            return JSONResponse(
+                {"error": "tenant_id query parameter is required", "code": "invalid_query"},
+                status_code=422,
+            )
+        return await answer(lambda: work_scope(config_dir(), tenant_id))
+
+    async def api_guard_work_scope_pause(request: Request) -> Response:
+        denied = gate(request)
+        if denied is not None:
+            return denied
+        body, err = await _parse_body(request, GuardTenantRequest)
+        if err is not None:
+            return err
+        assert body is not None
+        return await answer(lambda: pause_work_scope(config_dir(), body.tenant_id))
+
+    async def api_guard_work_scope_resume(request: Request) -> Response:
+        denied = gate(request)
+        if denied is not None:
+            return denied
+        body, err = await _parse_body(request, GuardTenantRequest)
+        if err is not None:
+            return err
+        assert body is not None
+        return await answer(
+            lambda: resume_work_scope(config_dir(), body.tenant_id, can_answer=can_answer)
+        )
+
+    async def api_guard_reports_send(request: Request) -> Response:
+        denied = gate(request)
+        if denied is not None:
+            return denied
+        body, err = await _parse_body(request, GuardReportSendRequest)
+        if err is not None:
+            return err
+        assert body is not None
+        return await answer(
+            lambda: send_report(config_dir(), body.tenant_id, body.kind, can_answer=can_answer)
+        )
+
+    async def api_guard_session_scope(request: Request) -> Response:
+        denied = gate(request)
+        if denied is not None:
+            return denied
+        session_id = str(request.path_params["session_id"])
+        return await answer(lambda: session_scope(config_dir(), session_id))
+
+    async def api_guard_session_bind(request: Request) -> Response:
+        denied = gate(request)
+        if denied is not None:
+            return denied
+        body, err = await _parse_body(request, GuardSessionBindRequest)
+        if err is not None:
+            return err
+        assert body is not None
+        session_id = str(request.path_params["session_id"])
+        return await answer(
+            lambda: bind_session(
+                config_dir(), session_id, body.tenant_id, body.team_id, can_answer=can_answer
+            )
+        )
+
+    async def api_guard_session_private(request: Request) -> Response:
+        denied = gate(request)
+        if denied is not None:
+            return denied
+        session_id = str(request.path_params["session_id"])
+        return await answer(lambda: mark_session_private(config_dir(), session_id))
+
+    async def api_guard_session_finish(request: Request) -> Response:
+        denied = gate(request)
+        if denied is not None:
+            return denied
+        session_id = str(request.path_params["session_id"])
+        return await answer(lambda: finish_session(config_dir(), session_id, can_answer=can_answer))
+
     return [
         Route("/api/guard", api_guard),
         Route("/api/guard/non-team-card", api_guard_non_team_card),
@@ -514,6 +723,38 @@ def routes(gate: Callable[[Any], Any], *, config_dir: Callable[[], Path]) -> lis
         Route(
             "/api/guard/consents/{approval_id:str}/decline",
             api_guard_consent_decline,
+            methods=["POST"],
+        ),
+        Route("/api/guard/work-scope", api_guard_work_scope, methods=["GET", "PUT"]),
+        Route(
+            "/api/guard/work-scope/pause",
+            api_guard_work_scope_pause,
+            methods=["POST"],
+        ),
+        Route(
+            "/api/guard/work-scope/resume",
+            api_guard_work_scope_resume,
+            methods=["POST"],
+        ),
+        Route(
+            "/api/guard/reports/send",
+            api_guard_reports_send,
+            methods=["POST"],
+        ),
+        Route("/api/guard/sessions/{session_id:str}", api_guard_session_scope),
+        Route(
+            "/api/guard/sessions/{session_id:str}/bind",
+            api_guard_session_bind,
+            methods=["POST"],
+        ),
+        Route(
+            "/api/guard/sessions/{session_id:str}/private",
+            api_guard_session_private,
+            methods=["POST"],
+        ),
+        Route(
+            "/api/guard/sessions/{session_id:str}/finish",
+            api_guard_session_finish,
             methods=["POST"],
         ),
     ]

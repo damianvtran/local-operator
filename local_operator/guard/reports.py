@@ -40,15 +40,22 @@ Guard on for this member (``guard.surface.guard_available``).
 
 from __future__ import annotations
 
+import datetime as _dt
+import math
 import os
+import re
 import sqlite3
 import time
 import uuid
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final
+from typing import Any, Final
 
-GUARD_REPORTS_SCHEMA_VERSION: Final = 1
+_ACTION_ID_RE: Final = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+_DIGEST_RE: Final = re.compile(r"^(?:sha256:)?[0-9a-f]{64}$")
+
+GUARD_REPORTS_SCHEMA_VERSION: Final = 2
 
 #: The closed report vocabulary. ``credential_exposure`` and
 #: ``excessive_guardrail`` are the two the operator asked agents to self-report;
@@ -65,7 +72,8 @@ _BUSY_TIMEOUT_S: Final = 5.0
 
 _DDL: Final = (
     "CREATE TABLE drafts (id TEXT PRIMARY KEY, tenant TEXT NOT NULL, kind TEXT NOT NULL,"
-    " created_at REAL NOT NULL, state TEXT NOT NULL, decided_at REAL, decided_via TEXT)",
+    " created_at REAL NOT NULL, state TEXT NOT NULL, decided_at REAL, decided_via TEXT,"
+    " detection_category TEXT, rule_source TEXT)",
 )
 
 
@@ -85,6 +93,20 @@ class ReportDraft:
     created_at: float
     state: str
     decided_via: str | None = None
+    detection_category: str | None = None
+    rule_source: str | None = None
+
+
+@dataclass(frozen=True)
+class ReportReceipt:
+    """Server receipt for a deliberate settings-only one-shot signed report."""
+
+    receipt_id: str
+    action_id: str
+    digest: str
+    committed_at: str
+    tenant: str
+    kind: str
 
 
 def guard_reports_path(config_dir: Path | str) -> Path:
@@ -122,7 +144,7 @@ class GuardReports:
                 raise GuardReportRefused(
                     "report_store_damaged", "the Guard report store is not a database"
                 ) from exc
-            if existed and version != GUARD_REPORTS_SCHEMA_VERSION:
+            if existed and version not in (1, GUARD_REPORTS_SCHEMA_VERSION):
                 raise GuardReportRefused(
                     "report_store_damaged", "the Guard report store has an unknown schema"
                 )
@@ -132,6 +154,15 @@ class GuardReports:
                     conn.execute(statement)
                 conn.execute(f"PRAGMA user_version = {GUARD_REPORTS_SCHEMA_VERSION}")
                 conn.execute("COMMIT")
+            elif version == 1:
+                conn.execute("BEGIN IMMEDIATE")
+                cols = {r[1] for r in conn.execute("PRAGMA table_info(drafts)").fetchall()}
+                if "detection_category" not in cols:
+                    conn.execute("ALTER TABLE drafts ADD COLUMN detection_category TEXT")
+                if "rule_source" not in cols:
+                    conn.execute("ALTER TABLE drafts ADD COLUMN rule_source TEXT")
+                conn.execute(f"PRAGMA user_version = {GUARD_REPORTS_SCHEMA_VERSION}")
+                conn.execute("COMMIT")
         except BaseException:
             conn.close()
             raise
@@ -139,7 +170,14 @@ class GuardReports:
 
     # -- the tool's one verb ------------------------------------------------
 
-    def draft(self, tenant: str, kind: str) -> tuple[ReportDraft, bool]:
+    def draft(
+        self,
+        tenant: str,
+        kind: str,
+        *,
+        detection_category: str | None = None,
+        rule_source: str | None = None,
+    ) -> tuple[ReportDraft, bool]:
         """``(draft, created)``. An open draft of the same kind is returned, not duplicated.
 
         That de-dup is the whole bound on open drafts: at most one per kind per
@@ -149,9 +187,21 @@ class GuardReports:
         confirm (review R1-5: this note used to sit on an unrelated constant).
         """
 
+        from .ingest import REPORT_DETECTION_CATEGORIES, REPORT_RULE_SOURCES
+
         if kind not in REPORT_KINDS:
             raise GuardReportRefused(
                 "report_kind_unknown", f"kind must be one of {', '.join(REPORT_KINDS)}"
+            )
+        if detection_category is not None and detection_category not in REPORT_DETECTION_CATEGORIES:
+            raise GuardReportRefused(
+                "report_metadata_invalid",
+                "detection_category must be one of the closed Guard detection categories",
+            )
+        if rule_source is not None and rule_source not in REPORT_RULE_SOURCES:
+            raise GuardReportRefused(
+                "report_metadata_invalid",
+                "rule_source must be one of the closed Guard rule sources",
             )
         if not tenant:
             raise GuardReportRefused("report_tenant_required", "no Guard organization")
@@ -171,10 +221,21 @@ class GuardReports:
                 kind=kind,
                 created_at=time.time(),
                 state=DRAFTED,
+                detection_category=detection_category,
+                rule_source=rule_source,
             )
             conn.execute(
-                "INSERT INTO drafts (id, tenant, kind, created_at, state) VALUES (?, ?, ?, ?, ?)",
-                (draft.id, draft.tenant, draft.kind, draft.created_at, draft.state),
+                "INSERT INTO drafts (id, tenant, kind, created_at, state,"
+                " detection_category, rule_source) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    draft.id,
+                    draft.tenant,
+                    draft.kind,
+                    draft.created_at,
+                    draft.state,
+                    draft.detection_category,
+                    draft.rule_source,
+                ),
             )
             conn.execute("COMMIT")
             return draft, True
@@ -249,7 +310,278 @@ class GuardReports:
         return _draft(row)
 
 
+def _deadline_expired(raw_deadline: Any, now: float) -> bool:
+    """Fail CLOSED on missing, unparseable, non-finite, or elapsed confirm deadlines (S-4)."""
+
+    if raw_deadline is None or isinstance(raw_deadline, bool):
+        return True
+    if isinstance(raw_deadline, (int, float)):
+        val = float(raw_deadline)
+        return not math.isfinite(val) or val < now
+    if isinstance(raw_deadline, str) and raw_deadline.strip():
+        try:
+            parsed = _dt.datetime.fromisoformat(raw_deadline.strip().replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=_dt.UTC)
+            ts = parsed.timestamp()
+            return not math.isfinite(ts) or ts < now
+        except ValueError:
+            return True
+    return True
+
+
+def send_settings_report(
+    config_dir: Path | str,
+    tenant: str,
+    kind: str,
+    *,
+    capability: bool,
+    signature: bool | None,
+    surface: str,
+    transport: Any = None,
+    key_store: Any = None,
+    clock: Callable[[], float] = time.time,
+    detection_category: str | None = None,
+    rule_source: str | None = None,
+    harness: str | None = None,
+    client_version: str | None = None,
+    guardrails_enabled: bool | None = None,
+    critical_override: bool | None = None,
+    include_diagnostics: bool = True,
+) -> ReportReceipt:
+    """Deliberate settings-only one-shot signed report (``report-actions`` + ``consume``).
+
+    CONTRACT:
+    * Takes ``(tenant, kind)`` plus optional closed-enum diagnostic context
+      (``detection_category``, ``rule_source``, ``harness``, ``client_version``,
+      ``guardrails_enabled``, ``critical_override``) -- no free text, secret
+      values, or file paths can enter the wire.
+    * Requires ``admit_increasing(capability=..., signature=...)``.
+    * **Works during Work Pause** (``work_scope.work_paused`` is intentionally
+      NOT a blocker: a member who paused automatic work sharing can still send
+      an explicit one-shot report).
+    * **Blocked by Guard Stop** (revoked / revoke_pending / device_revoked /
+      no live consent / namespace reset pending / missing ``reports`` scope).
+    * Runs live ``POST /v1/guard/report-actions`` + immediate signed
+      ``POST /v1/guard/report-actions/consume`` inside this admitted gesture.
+    """
+
+    del surface  # reserved for future audit metadata; never sent on wire
+    from local_operator.guard import consent as _consent
+    from local_operator.guard import diagnostics as _diag
+    from local_operator.guard import ingest, install_key
+    from local_operator.harness.approval import admit_increasing
+
+    if kind not in REPORT_KINDS:
+        raise GuardReportRefused(
+            "report_kind_unknown", f"kind must be one of {', '.join(REPORT_KINDS)}"
+        )
+    if (
+        detection_category is not None
+        and detection_category not in ingest.REPORT_DETECTION_CATEGORIES
+    ):
+        raise GuardReportRefused(
+            "report_metadata_invalid",
+            "detection_category must be one of the closed Guard detection categories",
+        )
+    if rule_source is not None and rule_source not in ingest.REPORT_RULE_SOURCES:
+        raise GuardReportRefused(
+            "report_metadata_invalid",
+            "rule_source must be one of the closed Guard rule sources",
+        )
+    if not tenant:
+        raise GuardReportRefused("report_tenant_required", "no Guard organization")
+    if not admit_increasing(capability=capability, signature=signature):
+        raise GuardReportRefused(
+            "report_answer_not_admitted",
+            "a Guard report is sent only when you confirm it from Guard settings",
+        )
+
+    root = Path(config_dir)
+    host = _consent.GuardConsentHost(root, transport=None, mirror=False, key_store=key_store)
+    if host.namespace_reset_pending():
+        raise GuardReportRefused(
+            "guard_namespace_reset_pending",
+            "Radient Guard is resetting; try again after status refreshes.",
+        )
+    live = next((c for c in host.live_consents() if c["tenant"] == tenant), None)
+    if live is None:
+        raise GuardReportRefused(
+            "guard_not_sharing",
+            "Guard sharing is stopped for that organization on this computer.",
+        )
+    if "reports" not in set(live["scopes"]):
+        raise GuardReportRefused(
+            "guard_scope_not_consented",
+            "One-shot reports are not enabled in your Guard consent for this organization.",
+        )
+
+    install_id = host.enrolled_install_id()
+    if not install_id:
+        raise GuardReportRefused("guard_not_enrolled", "This computer is not enrolled with Guard.")
+    store = key_store or install_key.default_store(root)
+    try:
+        key = install_key.load(store, install_id)
+    except install_key.GuardKeyStoreError as exc:
+        raise GuardReportRefused(
+            "guard_key_unavailable", "This computer's Guard signing key is unavailable."
+        ) from exc
+    if key is None:
+        raise GuardReportRefused(
+            "guard_key_unavailable", "This computer's Guard signing key is unavailable."
+        )
+
+    client: Any = (
+        transport()
+        if callable(transport) and not hasattr(transport, "guard_create_report_action_v2")
+        else transport
+    )
+    step1_account: str | None = None
+    used_person_client = False
+    if client is None:
+        from local_operator.hub_org import eligibility
+
+        resolved = eligibility.person_client(root)
+        if resolved is not None:
+            client, step1_account = resolved
+            used_person_client = True
+        else:
+            client = _consent.default_transport(root)
+    if client is None:
+        raise GuardReportRefused("guard_signed_out", "Sign in to Radient to send a Guard report.")
+
+    revocation_gen = int(live["revocation_gen"])
+    observed_epoch = live.get("namespace_epoch")
+    now = float(clock())
+
+    diag = _diag.collect_report_diagnostics(root) if include_diagnostics else {}
+    resolved_harness = harness if harness is not None else diag.get("harness")
+    resolved_version = client_version if client_version is not None else diag.get("client_version")
+    resolved_enabled = (
+        guardrails_enabled if guardrails_enabled is not None else diag.get("guardrails_enabled")
+    )
+    resolved_override = (
+        critical_override if critical_override is not None else diag.get("critical_override")
+    )
+
+    try:
+        action_payload = ingest.build_report_action_payload(
+            tenant=tenant,
+            install_id=install_id,
+            revocation_gen=revocation_gen,
+            namespace_epoch=observed_epoch,
+            kind=kind,
+            ts=int(now),
+            detection_category=detection_category,
+            rule_source=rule_source,
+            harness=resolved_harness,
+            client_version=resolved_version,
+            guardrails_enabled=resolved_enabled,
+            critical_override=resolved_override,
+        )
+    except ValueError as exc:
+        raise GuardReportRefused("report_metadata_invalid", str(exc)) from None
+    action_envelope = ingest.sign_report_action(key, action_payload)
+    try:
+        action_res = client.guard_create_report_action_v2(action_envelope)
+    except Exception as exc:  # noqa: BLE001
+        code = str(getattr(exc, "code", "") or "guard_report_action_failed")
+        raise GuardReportRefused(code, "Could not create Guard report action.") from None
+
+    if not isinstance(action_res, Mapping):
+        raise GuardReportRefused(
+            "guard_report_action_invalid", "Server returned an invalid Guard report action."
+        )
+    action_id = action_res.get("action_id")
+    digest = action_res.get("digest")
+    if (
+        not isinstance(action_id, str)
+        or not _ACTION_ID_RE.fullmatch(action_id)
+        or not isinstance(digest, str)
+        or not _DIGEST_RE.fullmatch(digest)
+    ):
+        raise GuardReportRefused(
+            "guard_report_action_invalid", "Server response had an invalid action_id or digest."
+        )
+    if _deadline_expired(action_res.get("confirm_deadline"), float(clock())):
+        raise GuardReportRefused(
+            "guard_report_action_expired", "Report confirmation window expired; try again."
+        )
+
+    # S-4: Never blindly adopt a server-supplied namespace_epoch that disagrees
+    # with our locally observed clean namespace epoch.
+    resp_epoch = action_res.get("namespace_epoch")
+    if resp_epoch is not None:
+        if type(resp_epoch) is not int or resp_epoch < 1:
+            raise GuardReportRefused(
+                "guard_namespace_epoch_invalid",
+                "Server returned an invalid Guard namespace epoch.",
+            )
+        if observed_epoch is not None and resp_epoch != observed_epoch:
+            raise GuardReportRefused(
+                "guard_namespace_epoch_mismatch",
+                "Guard namespace epoch changed while sending report; try again.",
+            )
+
+    # S-4: Re-check live consent, namespace_reset_pending, and signed-in account
+    # immediately before signing and submitting Step 2 (consume).
+    if host.namespace_reset_pending():
+        raise GuardReportRefused(
+            "guard_namespace_reset_pending",
+            "Radient Guard is resetting; report was not sent.",
+        )
+    live_step2 = next((c for c in host.live_consents() if c["tenant"] == tenant), None)
+    if (
+        live_step2 is None
+        or int(live_step2["revocation_gen"]) != revocation_gen
+        or live_step2.get("namespace_epoch") != observed_epoch
+        or "reports" not in set(live_step2["scopes"])
+    ):
+        raise GuardReportRefused(
+            "guard_not_sharing",
+            "Guard sharing stopped before the report could be sent.",
+        )
+    if used_person_client:
+        from local_operator.hub_org import eligibility
+
+        resolved2 = eligibility.person_client(root)
+        if resolved2 is None or (step1_account is not None and resolved2[1] != step1_account):
+            raise GuardReportRefused(
+                "guard_account_changed",
+                "Signed-in Radient account changed; report was not sent.",
+            )
+
+    consume_payload = ingest.build_report_consume_payload(
+        install_id=install_id,
+        action_id=action_id,
+        digest=digest,
+        revocation_gen=revocation_gen,
+        namespace_epoch=observed_epoch,
+        ts=int(clock()),
+    )
+    consume_envelope = ingest.sign_report_consume(key, consume_payload)
+    try:
+        consume_res = client.guard_consume_report_action_v2(consume_envelope)
+    except Exception as exc:  # noqa: BLE001
+        code = str(getattr(exc, "code", "") or "guard_report_consume_failed")
+        raise GuardReportRefused(code, "Could not send Guard report.") from None
+
+    if not isinstance(consume_res, Mapping) or not isinstance(consume_res.get("receipt_id"), str):
+        raise GuardReportRefused(
+            "guard_report_consume_invalid", "Server returned an invalid Guard report receipt."
+        )
+    return ReportReceipt(
+        receipt_id=str(consume_res["receipt_id"]),
+        action_id=str(consume_res.get("action_id") or action_id),
+        digest=str(consume_res.get("digest") or digest),
+        committed_at=str(consume_res.get("committed_at") or ""),
+        tenant=tenant,
+        kind=kind,
+    )
+
+
 def _draft(row: sqlite3.Row) -> ReportDraft:
+    keys = row.keys()
     return ReportDraft(
         id=row["id"],
         tenant=row["tenant"],
@@ -257,6 +589,8 @@ def _draft(row: sqlite3.Row) -> ReportDraft:
         created_at=float(row["created_at"]),
         state=row["state"],
         decided_via=row["decided_via"],
+        detection_category=row["detection_category"] if "detection_category" in keys else None,
+        rule_source=row["rule_source"] if "rule_source" in keys else None,
     )
 
 
@@ -268,5 +602,7 @@ __all__ = [
     "GuardReports",
     "REPORT_KINDS",
     "ReportDraft",
+    "ReportReceipt",
     "guard_reports_path",
+    "send_settings_report",
 ]

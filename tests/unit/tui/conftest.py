@@ -17,12 +17,19 @@ import asyncio
 import os
 import shutil
 import tempfile
-from collections.abc import Iterator
+from collections import OrderedDict
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
+import textual._wait as textual_wait_mod
+import textual.app as textual_app_mod
+import textual.pilot as textual_pilot_mod
 from textual.app import App, ComposeResult
+from textual.css.model import RuleSet
+from textual.css.stylesheet import Stylesheet
+from textual.drivers.headless_driver import HeadlessDriver
 from textual.pilot import Pilot
 from textual.widget import Widget
 
@@ -58,6 +65,576 @@ BOOT_DEADLOCK_GUARD_S = 30.0
 #: The real stylesheet, so styled tests exercise the shipped rules rather
 #: than a convenient approximation of them.
 TCSS_PATH = str(Path(theme_mod.__file__).parent / "local_operator.tcss")
+
+#: Maximum entries held in the process-wide ``Stylesheet._parse_rules`` LRU
+#: cache. One entry per (theme × ``local_operator.tcss``) plus ~30 widget
+#: ``DEFAULT_CSS`` strings fits well under 256 entries (<5 MB per worker).
+_STYLESHEET_PARSE_CACHE_MAX = 256
+
+#: Active only while a test inside ``tests/unit/tui/`` is running AND did not
+#: opt out via ``@pytest.mark.real_pilot_idle``. Toggled via pytest hooks
+#: (never a per-test fixture parameter) so fixture-graph resolution and xdist
+#: worksteal scheduling stay identical, and non-TUI tests sharing the same
+#: worker process always run stock Textual ``wait_for_idle`` / ``Pilot.pause``.
+_FAST_PILOT_ACTIVE = False
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    """Register TUI-only markers without touching root ``pyproject.toml``."""
+    config.addinivalue_line(
+        "markers",
+        "real_pilot_idle: opt a TUI test out of the fast dirty-aware pilot idle barrier",
+    )
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_setup(item: pytest.Item) -> None:
+    global _FAST_PILOT_ACTIVE
+    _FAST_PILOT_ACTIVE = item.get_closest_marker("real_pilot_idle") is None
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_runtest_teardown(item: pytest.Item) -> None:
+    global _FAST_PILOT_ACTIVE
+    _FAST_PILOT_ACTIVE = False
+
+
+def _screen_needs_frame_flush(screen: Any) -> bool:
+    """True when ``screen._on_timer_update()`` has real work to perform."""
+    return bool(
+        screen._layout_required
+        or screen._scroll_required
+        or screen._repaint_required
+        or screen._dirty_widgets
+        or screen._recompose_required
+        or screen._callbacks
+        or getattr(screen, "_next_callbacks", None)
+    )
+
+
+def _pumps_busy(app: Any, screen: Any) -> bool:
+    """True if any pump in ``app``/``screen`` has pending work, mount, or prune."""
+    pumps = [app, *screen.walk_children(with_self=True)]
+    for pump in pumps:
+        # Textual uses `textual._queue.Queue` (backed by a `deque` with
+        # `.empty()` / `.qsize()`), not `asyncio.Queue`, so inspect `.empty()`,
+        # `_pending_message`, and `_next_callbacks` (used by `call_next`,
+        # including `App._prune`'s `AwaitRemove`) directly.
+        if (
+            not pump._message_queue.empty()
+            or getattr(pump, "_pending_message", None) is not None
+            or bool(getattr(pump, "_next_callbacks", None))
+        ):
+            return True
+        if pump is not app and pump is not screen:
+            closing = getattr(pump, "_closing", False)
+            closed = getattr(pump, "_closed", False)
+            # `Widget.mount()` adds the child to `_nodes` synchronously while its
+            # compose/mount task takes 2-3 event-loop ticks before `_is_mounted`
+            # flips True; waiting for that flip prevents returning mid-mount.
+            if not getattr(pump, "_is_mounted", True) and not closing and not closed:
+                return True
+            # `Widget.remove()` calls `App._prune()`, which marks descendants
+            # `_pruning=True` and closes their message loops asynchronously.
+            # `_closed` flips True as soon as `_process_messages_loop()` exits,
+            # BEFORE `Widget._message_loop_exit()` finishes pruning children,
+            # running `Unmount`, and detaching from `parent._nodes` (`_task`
+            # stays non-None until `_message_loop_exit()` completes).
+            if (getattr(pump, "_pruning", False) or closing) and (
+                not closed or getattr(pump, "_task", None) is not None
+            ):
+                return True
+    return False
+
+
+#: Fast disk-backed UI worker groups whose completion callbacks normally land
+#: well inside stock Textual's 20 ms ``wait_for_idle`` window (~1–5 ms when
+#: warm). Waiting briefly on them inside ``_drain_app`` preserves the contract
+#: that ``pilot.pause()`` observes post-I/O UI state (e.g. sidebar pins,
+#: ``SubagentView`` durable history reads started inside ``call_after_refresh``)
+#: without stalling indefinitely on deliberately parked test doubles.
+_SHORT_UI_WORKER_GROUPS = frozenset(
+    {
+        "sidebar-pin",
+        "subagent-history",
+        "viewer-read",
+        "supplement-read",
+        "tool-card-full-diff",
+        "bridge-card-body",
+        "ask-fleet",
+        "ask-fleet-total",
+        "quota-prewarm",
+    }
+)
+
+
+def _short_ui_worker_pending(app: Any) -> bool:
+    """True while a fast disk-backed UI worker (sidebar/history/viewer) is mid-flight.
+
+    Stock Textual's 20 ms ``wait_for_idle`` sleep naturally outlasted these
+    ~1–5 ms ``asyncio.to_thread`` workers (``_refresh_sidebar`` and
+    :data:`_SHORT_UI_WORKER_GROUPS`), so callers that polled disk state or
+    invoked ``sidebar.set_entries()`` / read ``SubagentView._history_ids``
+    immediately after ``pilot.pause()`` never raced their completion callbacks.
+    Bounding this wait tightly avoids stalling on deliberately parked test
+    doubles while keeping real I/O workers settled even on a worker's first
+    cold lazy-import call under xdist load.
+    """
+    if getattr(app, "_sidebar_refresh_pending", False):
+        return True
+    workers = getattr(app, "workers", None)
+    if workers is not None:
+        for worker in workers:
+            if getattr(worker, "group", None) in _SHORT_UI_WORKER_GROUPS and getattr(
+                worker, "is_running", False
+            ):
+                return True
+    return False
+
+
+#: Exact code object for ``asyncio.to_thread`` so ``_app_has_async_work`` can
+#: detect in-flight thread-pool work (e.g. ``Session.prompt`` transcript
+#: persistence before ``is_streaming`` flips True) with zero false positives on
+#: parked ``Event.wait()`` / ``Queue.get()`` coroutines.
+_TO_THREAD_CODE = asyncio.to_thread.__code__
+
+
+def _has_active_to_thread() -> bool:
+    """True when any non-current task on the running loop is inside ``asyncio.to_thread``."""
+    cur = asyncio.current_task()
+    for task in asyncio.all_tasks():
+        if task is cur or task.done():
+            continue
+        frame: Any = task.get_coro()
+        depth = 0
+        while frame is not None and depth < 32:
+            if getattr(frame, "cr_code", None) is _TO_THREAD_CODE:
+                return True
+            frame = getattr(frame, "cr_await", None)
+            depth += 1
+    return False
+
+
+def _app_has_async_work(app: Any) -> bool:
+    """True when background workers, mid-dispatch pumps, short one-shot timers,
+    or session background tasks are actively in flight.
+
+    Stock Textual's ``wait_for_idle(0)`` slept >=20 ms on every ``pilot.pause()``
+    regardless of state. Checking these live indicators lets idle pauses return
+    in ~0.03 ms while giving in-flight ``asyncio.to_thread`` handlers (such as
+    clipboard reads), running Textual workers, short one-shot UI timers (such
+    as progress-card minimum hold), and active session turns real wall time
+    inside ``for _ in range(N): await pilot.pause()`` polling loops.
+    """
+    workers = getattr(app, "workers", None)
+    if workers is not None and any(getattr(w, "is_running", False) for w in workers):
+        return True
+    session = getattr(app, "_session", None)
+    if session is not None:
+        if getattr(session, "is_streaming", False):
+            return True
+        bg_tasks = getattr(session, "_background_tasks", None)
+        if bg_tasks and any(not t.done() for t in bg_tasks):
+            return True
+    interaction = getattr(app, "_interaction", None)
+    if interaction is not None:
+        conn_task = getattr(interaction, "connection_task", None)
+        if conn_task is not None and not conn_task.done():
+            return True
+    sidebar_sources = getattr(app, "_sidebar_sources", None)
+    if sidebar_sources:
+        for src in sidebar_sources.values():
+            conn_task = getattr(src, "connection_task", None)
+            if conn_task is not None and not conn_task.done():
+                return True
+    if _has_active_to_thread():
+        return True
+    if not app.screen_stack:
+        return False
+    screen = app.screen
+    for pump in (app, *screen.walk_children(with_self=True)):
+        # A live pump is idle only while parked inside `ready_event.wait()`.
+        # An empty `_waiters` deque on a running pump means `_dispatch_message`
+        # (e.g. an async `on_paste` or action awaiting `asyncio.to_thread`) is
+        # actively executing.
+        task = getattr(pump, "_task", None)
+        if task is not None and not task.done():
+            queue = getattr(pump, "_message_queue", None)
+            ready_event = getattr(queue, "ready_event", None) if queue is not None else None
+            if ready_event is not None and not getattr(ready_event, "_waiters", None):
+                return True
+        # Active short one-shot timers (`repeat == 0`, interval < 1 s), such as
+        # the paste progress-card minimum-hold retirement timer.
+        timers = getattr(pump, "_timers", None)
+        if timers:
+            for timer in timers:
+                tm_task = getattr(timer, "_task", None)
+                tm_active = getattr(timer, "_active", None)
+                if (
+                    getattr(timer, "_repeat", None) == 0
+                    and 0 < getattr(timer, "_interval", 0) < 1.0
+                    and tm_task is not None
+                    and not tm_task.done()
+                    and tm_active is not None
+                    and tm_active.is_set()
+                ):
+                    return True
+    return False
+
+
+async def _drain_app(app: Any, *, flush_screen: bool = True) -> None:
+    """Deterministically drain multi-hop Textual message cascades and screen updates.
+
+    WHY THIS EXISTS:
+    Textual's stock ``wait_for_idle(0)`` sleeps >=20 ms per call, which masks
+    multi-hop message cascades (``App -> Screen -> focused widget ->
+    Widget.mount()/call_after_refresh()``) as well as ``App._resize_timer``
+    (1/120 s). Simply replacing ``wait_for_idle`` with a single ``sleep(0)``
+    returns while a ``Key`` event is still hopping from ``App`` to ``Screen``
+    or while an async ``Widget.mount()`` compose task has not yet finished
+    mounting.
+
+    WHY ``screen.call_later(screen._on_timer_update)`` INSTEAD OF CALLING
+    ``screen._on_timer_update()`` DIRECTLY:
+    ``Screen._on_timer_update()`` schedules ``call_after_refresh()`` handlers
+    via ``self.call_next(self._invoke_and_clear_callbacks)``, which only fires
+    inside ``MessagePump._process_messages_loop()``'s ``finally`` block after
+    a message is dispatched on ``screen``. Calling ``_on_timer_update()``
+    outside the message pump leaves ``screen._next_callbacks`` stranded until
+    an unrelated later message wakes ``screen``. Enqueuing it via
+    ``screen.call_later(...)`` runs the flush inside ``screen``'s native
+    message loop and ContextVar context in ~0.2 ms with zero sleeps.
+    """
+    loop = asyncio.get_running_loop()
+    worker_waits = 0
+    clean_streak = 0
+    # Upper bound is only a safety net against infinite self-reposting widgets;
+    # normal pauses exit on `clean_streak >= 3` (~0.03 ms). Bulk-append tests
+    # (60–200+ widgets mounted in one loop) enqueue 150–600 pump messages that
+    # drain at ~1 message per event-loop tick, so a tiny cap like 64 would
+    # return mid-mount before layout and tail-scroll ever run.
+    for _ in range(1024):
+        await asyncio.sleep(0)
+        if not app.screen_stack or getattr(app, "_exception", None) is not None:
+            return
+        if (
+            getattr(app, "_resize_timer", None) is not None
+            or getattr(app, "_resize_event", None) is not None
+        ):
+            clean_streak = 0
+            app._check_resize()
+            continue
+        screen = app.screen
+        if _pumps_busy(app, screen):
+            clean_streak = 0
+            continue
+        if flush_screen and _screen_needs_frame_flush(screen):
+            clean_streak = 0
+            screen.call_later(screen._on_timer_update)
+            continue
+        if worker_waits < 125 and _short_ui_worker_pending(app):
+            # Yield briefly (~2 ms slices, <=250 ms cap) for fast thread-pool
+            # UI I/O workers (sidebar refresh/pin, subagent history) so their
+            # post-I/O UI updates settle inside the same `pause()` even on a
+            # worker's cold first lazy-import under xdist contention.
+            worker_waits += 1
+            clean_streak = 0
+            await asyncio.sleep(0.002)
+            continue
+        # Do not declare the loop clean while `call_soon` callbacks or ready
+        # tasks (e.g. instant-backoff `call_soon` retry chains) are still
+        # queued to run on the immediate event-loop turn.
+        if getattr(loop, "_ready", None):
+            clean_streak = 0
+            continue
+        # Require 3 consecutive clean ticks (~0.03 ms total) so 1-2 tick
+        # `asyncio.create_task()` handoffs (e.g. `run_action`, `Widget.mount`
+        # compose, or `run_worker` startup) cannot slip through a single-tick
+        # window where every message queue is momentarily empty.
+        clean_streak += 1
+        if clean_streak >= 3:
+            break
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _install_tui_harness_speedups() -> Iterator[None]:
+    """Eliminate systemic Textual test-harness overhead across all TUI tests.
+
+    WHY THIS LIVES HERE (PARAMETERLESS SESSION AUTOUSE):
+    Adding per-test fixtures perturbs xdist ``worksteal`` scheduling (see
+    ``_reclaim_bare_mkdtemp``). Keeping these two patches parameterless and
+    session-scoped preserves collection order and every test's fixture closure
+    while still running 100% real ``OperatorApp`` and real ``local_operator.tcss``.
+
+    1. **Process-wide ``Stylesheet._parse_rules`` LRU cache**: Textual caches
+       parsed ``RuleSet`` objects only per-``Stylesheet`` instance, so every
+       ``App()`` re-tokenizes and re-parses the ~178 KB ``local_operator.tcss``
+       plus ~27 widget ``DEFAULT_CSS`` sheets from scratch. ``RuleSet`` objects
+       are immutable once parsed (Textual's own ``_parse_cache`` already returns
+       the exact cached list across calls). Keying on
+       ``(css, read_from, is_default_rules, tie_breaker, scope, sorted_vars)``
+       isolates theme switches and custom variables, skips caching errored
+       parses so CSS-error tests still raise, and returns a fresh ``list`` copy
+       from an immutable tuple so callers cannot mutate cache state.
+
+    2. **Deterministic dirty-aware fast ``wait_for_idle`` / ``Pilot.pause``**:
+       Textual's stock ``wait_for_idle(0)`` sleeps >=20 ms (up to 1,000 ms under
+       CI contention) on EVERY ``pilot.pause()``, TWICE per key in
+       ``App._press_keys()``, and 3-4x per mouse/resize call. Replacing the
+       CPU-load sleep with a yield plus a dirty-aware ``_on_timer_update()``
+       before re-draining ``_wait_for_screen()`` flushes layout, repaints, and
+       ``call_after_refresh()`` callbacks (e.g. ``AskPickerScreen`` focus
+       transfer) deterministically without wasting wall-clock sleeps. Explicit
+       numeric delays (``pilot.pause(0.05)``) and tests marked
+       ``@pytest.mark.real_pilot_idle`` delegate unchanged to stock Textual.
+    """
+    from local_operator import session_factory as session_factory_mod
+    from local_operator.tui.app import OperatorApp
+
+    orig_parse_rules = Stylesheet._parse_rules
+    orig_wait_for_idle = textual_wait_mod.wait_for_idle
+    orig_pilot_pause = Pilot.pause
+    orig_post_mouse_events = Pilot._post_mouse_events
+    orig_press_keys = App._press_keys
+    orig_headless_send = HeadlessDriver.send_message
+    orig_warm_fn = session_factory_mod.warm_session_imports
+    orig_warm_method = OperatorApp._warm_session_imports
+    parse_cache: OrderedDict[tuple[Any, ...], tuple[RuleSet, ...]] = OrderedDict()
+
+    def cached_parse_rules(
+        self: Stylesheet,
+        css: str,
+        read_from: Any,
+        is_default_rules: bool = False,
+        tie_breaker: int = 0,
+        scope: str = "",
+    ) -> list[RuleSet]:
+        vars_key = tuple(sorted(self._variables.items()))
+        key = (css, read_from, is_default_rules, tie_breaker, scope, vars_key)
+        cached = parse_cache.get(key)
+        if cached is not None:
+            parse_cache.move_to_end(key)
+            return list(cached)
+        rules = orig_parse_rules(
+            self,
+            css,
+            read_from,
+            is_default_rules=is_default_rules,
+            tie_breaker=tie_breaker,
+            scope=scope,
+        )
+        # Never cache rules carrying parse errors so error-reporting tests still
+        # observe diagnostics cleanly.
+        if not any(rule.errors for rule in rules):
+            parse_cache[key] = tuple(rules)
+            if len(parse_cache) > _STYLESHEET_PARSE_CACHE_MAX:
+                parse_cache.popitem(last=False)
+        return rules
+
+    async def fast_wait_for_idle(
+        min_sleep: float = textual_wait_mod.SLEEP_GRANULARITY,
+        max_sleep: float = 1,
+    ) -> None:
+        if not _FAST_PILOT_ACTIVE:
+            await orig_wait_for_idle(min_sleep, max_sleep)
+            return
+        await asyncio.sleep(0)
+
+    def fast_headless_send(self: HeadlessDriver, message: Any) -> None:
+        # Stock `HeadlessDriver.send_message` wraps `self._app._post_message`
+        # (which only delegates to `self._app.post_message`) inside
+        # `asyncio.run_coroutine_threadsafe`, putting every Pilot key/mouse
+        # event into a 2-3 tick limbo where `app._message_queue` is still empty.
+        # Posting directly when already on the app's loop queues the message
+        # synchronously on tick 0 so `_drain_app` always observes it.
+        if _FAST_PILOT_ACTIVE:
+            try:
+                running = asyncio.get_running_loop()
+            except RuntimeError:
+                running = None
+            if running is self._loop:
+                self._app.post_message(message)
+                return
+        orig_headless_send(self, message)
+
+    async def fast_press_keys(self: App[Any], keys: Iterable[str]) -> None:
+        if not _FAST_PILOT_ACTIVE:
+            await orig_press_keys(self, keys)
+            return
+        for key in keys:
+            # Delegate one key at a time to Textual's exact key/char translation
+            # and animator wait (which still traverses `textual.app.wait_for_idle`),
+            # then drain the multi-hop message cascade and dirty screen flags so
+            # subsequent keys or immediate test assertions see settled state.
+            # Because `fast_wait_for_idle` yields a single tick, `orig_press_keys`
+            # may check `_animator.wait_until_complete()` before the key reaches
+            # `App -> Screen -> focused widget` and starts an animation (e.g.
+            # `scroll_end(animate=True)`). Wait on the animator after draining
+            # only when an animation is actually active (0 ms when idle).
+            await orig_press_keys(self, (key,))
+            await _drain_app(self)
+            if (
+                getattr(self, "_exception", None) is None
+                and not self._animator._complete_event.is_set()
+            ):
+                await self._animator.wait_until_complete()
+                await _drain_app(self)
+
+    async def fast_pilot_pause(self: Pilot[Any], delay: float | None = None) -> None:
+        if not _FAST_PILOT_ACTIVE or delay is not None:
+            await orig_pilot_pause(self, delay)
+            return
+        # Still route through `textual.pilot.wait_for_idle` so spies asserting
+        # that `Pilot.pause()` traverses the module-level barrier observe it.
+        # `_drain_app` directly observes every pump's `_message_queue` and
+        # `_next_callbacks`, strictly subsuming `Pilot._wait_for_screen()`
+        # without injecting ~100 synthetic Callback messages per pause.
+        await textual_pilot_mod.wait_for_idle(0)
+        await _drain_app(self.app)
+        if (
+            getattr(self.app, "_exception", None) is None
+            and not self.app._animator._complete_event.is_set()
+        ):
+            await self.app._animator.wait_until_complete()
+            await _drain_app(self.app)
+        # When real async work (a Textual worker, a mid-dispatch `to_thread`
+        # handler, a short one-shot UI timer, or an active session turn) is in
+        # flight, yield up to 30 ms in 2 ms slices before re-draining. Fast
+        # `to_thread` calls settle in ~2 ms and idle apps cost 0 ms, while
+        # `for _ in range(N): await pilot.pause()` polling loops still grant
+        # OS threads and short timers real wall time without turning parked
+        # background threads into multi-minute stalls.
+        if getattr(self.app, "_exception", None) is None and _app_has_async_work(self.app):
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + 0.030
+            while loop.time() < deadline:
+                await asyncio.sleep(0.002)
+                await _drain_app(self.app)
+                if getattr(self.app, "_exception", None) is not None or not _app_has_async_work(
+                    self.app
+                ):
+                    break
+            else:
+                await _drain_app(self.app)
+
+    async def fast_post_mouse_events(
+        self: Pilot[Any],
+        events: Any,
+        widget: Any = None,
+        offset: tuple[int, int] = (0, 0),
+        button: int = 0,
+        shift: bool = False,
+        meta: bool = False,
+        control: bool = False,
+        times: int = 1,
+    ) -> bool:
+        # Stock `Pilot._post_mouse_events` snapshots `target_widget.region`
+        # once before `MouseDown` and reuses those coordinates for `MouseUp`
+        # and `Click`. If focus/boot relayout shifts `target_widget` off that
+        # point between `MouseDown` and `Click` (e.g. `Editor` moving from
+        # y=22 to y=25 while `AskPickerScreen` slides into y=22), sending
+        # `Click` to the stale coordinate hits the wrong widget and steals
+        # focus back. Re-anchoring to `target_widget.region` only when the
+        # widget moved completely off `click_offset` prevents stray clicks on
+        # neighboring widgets without double-clicking toggles that resize on
+        # `Click`.
+        if not _FAST_PILOT_ACTIVE or widget is None:
+            return await orig_post_mouse_events(
+                self,
+                events,
+                widget=widget,
+                offset=offset,
+                button=button,
+                shift=shift,
+                meta=meta,
+                control=control,
+                times=times,
+            )
+        await self.pause()
+        app = self.app
+        screen = app.screen
+        target_widget = widget if isinstance(widget, Widget) else screen.query_one(widget)
+        get_args = textual_pilot_mod._get_mouse_message_arguments
+        message_arguments = get_args(
+            target_widget,
+            offset,
+            button=button,
+            shift=shift,
+            meta=meta,
+            control=control,
+        )
+        click_offset = textual_pilot_mod.Offset(message_arguments["x"], message_arguments["y"])
+        if click_offset not in screen.size.region:
+            raise textual_pilot_mod.OutOfBounds(
+                "Target offset is outside of currently-visible screen region."
+            )
+        widget_at = None
+        for chain in range(1, times + 1):
+            for mouse_event_cls in events:
+                await self.pause()
+                if target_widget.is_attached and not target_widget.region.contains_point(
+                    click_offset
+                ):
+                    refreshed = get_args(
+                        target_widget,
+                        offset,
+                        button=button,
+                        shift=shift,
+                        meta=meta,
+                        control=control,
+                    )
+                    refreshed_offset = textual_pilot_mod.Offset(refreshed["x"], refreshed["y"])
+                    if refreshed_offset in screen.size.region:
+                        message_arguments = refreshed
+                        click_offset = refreshed_offset
+                kwargs = message_arguments
+                if mouse_event_cls is textual_pilot_mod.Click:
+                    kwargs = {**kwargs, "chain": chain}
+                if widget_at is None:
+                    widget_at, _ = app.get_widget_at(*click_offset)
+                event = mouse_event_cls(**kwargs)
+                app.mouse_position = click_offset
+                screen._forward_event(event)
+        await self.pause()
+        return widget_at is target_widget
+
+    async def fast_warm_session_imports() -> None:
+        # `_prepay_session_import_warmup` already imported `_WARM_IMPORTS` once
+        # per worker, so running the stock `warm_session_imports()` in-place
+        # preserves warm-before-factory ordering without bouncing a 0.01 ms
+        # no-op through `ThreadPoolExecutor` (where fast `pilot.pause()` loops
+        # would otherwise outrun an OS thread wake-up under xdist load).
+        # Whenever a test monkeypatches `session_factory.warm_session_imports`
+        # (e.g. thread-identity or `LOP_TEST_SLOW_BOOT_WARM_S` tests) or opts
+        # into `@pytest.mark.real_pilot_idle`, delegate unchanged to the real
+        # thread hop.
+        if not _FAST_PILOT_ACTIVE or session_factory_mod.warm_session_imports is not orig_warm_fn:
+            await orig_warm_method()
+            return
+        orig_warm_fn()
+
+    Stylesheet._parse_rules = cached_parse_rules  # type: ignore[method-assign]
+    textual_wait_mod.wait_for_idle = fast_wait_for_idle
+    textual_app_mod.wait_for_idle = fast_wait_for_idle
+    textual_pilot_mod.wait_for_idle = fast_wait_for_idle
+    HeadlessDriver.send_message = fast_headless_send  # type: ignore[method-assign]
+    App._press_keys = fast_press_keys  # type: ignore[method-assign]
+    Pilot.pause = fast_pilot_pause  # type: ignore[method-assign]
+    Pilot._post_mouse_events = fast_post_mouse_events  # type: ignore[method-assign]
+    setattr(OperatorApp, "_warm_session_imports", staticmethod(fast_warm_session_imports))
+    try:
+        yield
+    finally:
+        Stylesheet._parse_rules = orig_parse_rules  # type: ignore[method-assign]
+        textual_wait_mod.wait_for_idle = orig_wait_for_idle
+        textual_app_mod.wait_for_idle = orig_wait_for_idle
+        textual_pilot_mod.wait_for_idle = orig_wait_for_idle
+        HeadlessDriver.send_message = orig_headless_send  # type: ignore[method-assign]
+        App._press_keys = orig_press_keys  # type: ignore[method-assign]
+        Pilot.pause = orig_pilot_pause  # type: ignore[method-assign]
+        Pilot._post_mouse_events = orig_post_mouse_events  # type: ignore[method-assign]
+        setattr(OperatorApp, "_warm_session_imports", staticmethod(orig_warm_method))
+        parse_cache.clear()
 
 
 @pytest.fixture(autouse=True, scope="session")
@@ -436,6 +1013,16 @@ def hermetic_tui_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         "local_operator.tui.app.OperatorApp._check_for_update",
         lambda self: None,
+    )
+    # On macOS, every isolated test HOME lacks ``.GlobalPreferences.plist``, so
+    # ``OperatorApp.on_mount()`` -> ``resolve_language()`` otherwise spawns
+    # ``/usr/bin/defaults read -g AppleLanguages`` (~110 ms/boot). Stubbing the
+    # macOS fallback here keeps TUI boots fast and host-locale independent;
+    # explicit OS locale detection tests live in ``tests/unit/i18n/`` and any
+    # TUI locale test overrides config or ``LOP_LANG`` explicitly.
+    monkeypatch.setattr(
+        "local_operator.i18n.resolve._macos_defaults_language",
+        lambda: None,
     )
     # The caret used to be pinned here too: `TextArea.cursor_blink` was patched
     # off for the whole suite because a blinking caret made whether a captured

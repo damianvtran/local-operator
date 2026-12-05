@@ -32,8 +32,10 @@ import logging
 import os
 import re
 import sqlite3
+import threading
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Sequence
 from contextlib import closing
 from pathlib import Path
@@ -1326,15 +1328,60 @@ def acknowledge_session_receipt(root: Path, session_id: str, token: str) -> dict
     return AttentionStore(root / "attention.db").acknowledge(f"session/{session_id}", token)
 
 
+_VERIFIED_INODES_MAXSIZE = 32
+_VERIFIED_INODES_LOCK = threading.Lock()
+#: Bounded LRU of DB inodes that have passed full schema validation, additive
+#: migrations, and WAL adoption: ``(realpath, st_dev, st_ino) -> schema_version``.
+#: Keying by inode + ``PRAGMA schema_version`` skips redundant ``sqlite_master``,
+#: ``PRAGMA table_info``, and ``PRAGMA journal_mode=WAL`` on every write connect
+#: while automatically re-verifying whenever the file is replaced/deleted (new
+#: inode), truncated (``st_size == 0``), or altered in place (bumped
+#: ``schema_version``).
+_VERIFIED_INODES: OrderedDict[tuple[str, int, int], int] = OrderedDict()
+
+
+def _verified_inode_get(key: tuple[str, int, int]) -> int | None:
+    with _VERIFIED_INODES_LOCK:
+        version = _VERIFIED_INODES.get(key)
+        if version is not None:
+            _VERIFIED_INODES.move_to_end(key)
+        return version
+
+
+def _verified_inode_set(key: tuple[str, int, int], schema_version: int) -> None:
+    with _VERIFIED_INODES_LOCK:
+        _VERIFIED_INODES[key] = schema_version
+        _VERIFIED_INODES.move_to_end(key)
+        while len(_VERIFIED_INODES) > _VERIFIED_INODES_MAXSIZE:
+            _VERIFIED_INODES.popitem(last=False)
+
+
+def _verified_inode_discard(key: tuple[str, int, int]) -> None:
+    with _VERIFIED_INODES_LOCK:
+        _VERIFIED_INODES.pop(key, None)
+
+
 class AttentionStore:
     """One database per config root; no in-memory authority to become stale."""
 
     def __init__(self, path: Path | None = None) -> None:
         self.path = path if path is not None else config_dir() / "attention.db"
 
+    def _inode_key(self) -> tuple[tuple[str, int, int] | None, bool]:
+        """Return ``((realpath, st_dev, st_ino), non_empty)`` if the DB exists."""
+        try:
+            st = os.stat(self.path)
+        except OSError:
+            return None, False
+        return (os.path.realpath(os.fspath(self.path)), st.st_dev, st.st_ino), st.st_size > 0
+
     def _connect(self) -> sqlite3.Connection:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        if not self.path.exists():
+        inode_key, non_empty = self._inode_key()
+        cached_schema_version = (
+            _verified_inode_get(inode_key) if inode_key is not None and non_empty else None
+        )
+        if inode_key is None:
             # A new placeholder must be private before SQLite writes any
             # contents -- and the touch happens ONLY on creation: touching an
             # existing file would move its mtime on every write connect, which
@@ -1357,6 +1404,15 @@ class AttentionStore:
             # failure between its creation and its return, not only on the ones
             # somebody could demonstrate.
             conn.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
+            # Fast path for an already-verified, WAL-adopted inode: a single
+            # header-page ``PRAGMA schema_version`` read confirms no DDL change
+            # (or in-place table drop) occurred since verification and skips
+            # ``sqlite_master``, ``PRAGMA table_info``, and ``PRAGMA journal_mode=WAL``.
+            if cached_schema_version is not None and inode_key is not None:
+                current_version = int(conn.execute("PRAGMA schema_version").fetchone()[0])
+                if current_version == cached_schema_version and current_version > 0:
+                    return conn
+                _verified_inode_discard(inode_key)
             # SCHEMA PUBLICATION AND VALIDATION, split by what each actually
             # needs. CREATION and ADDITIVE MIGRATION are writes and still run
             # inside ONE `BEGIN IMMEDIATE` with every probe RE-CHECKED under it
@@ -1413,13 +1469,18 @@ class AttentionStore:
             # convert keeps working exactly as it did. The measurements, the
             # mechanism and the one disclosure this carries are in
             # :meth:`_adopt_wal`.
-            self._adopt_wal(conn)
+            if self._adopt_wal(conn):
+                verified_key, verified_non_empty = self._inode_key()
+                if verified_key is not None and verified_non_empty:
+                    schema_version = int(conn.execute("PRAGMA schema_version").fetchone()[0])
+                    if schema_version > 0:
+                        _verified_inode_set(verified_key, schema_version)
             return conn
         except BaseException:
             conn.close()
             raise
 
-    def _adopt_wal(self, conn: sqlite3.Connection) -> None:
+    def _adopt_wal(self, conn: sqlite3.Connection) -> bool:
         """Move the store to WAL, opportunistically, and never at a caller's cost.
 
         WHY WAL IS THE LOAD-BEARING HALF OF THIS FIX. In the rollback journal
@@ -1483,7 +1544,7 @@ class AttentionStore:
                             _WAL_ATTEMPTS,
                             error,
                         )
-                        return
+                        return False
                     time.sleep(_WAL_BACKOFF_S * (attempt + 1))
                     continue
                 except sqlite3.Error as error:
@@ -1492,14 +1553,16 @@ class AttentionStore:
                     # case, and the caller's own probe is what names corruption
                     # properly -- it runs next and raises the real verdict.
                     logger.debug("attention: WAL not attempted (%s)", error)
-                    return
+                    return False
                 mode = str(answer[0]).lower() if answer is not None else ""
                 if mode != "wal":
                     # "SQLite declined": a filesystem that cannot host WAL
                     # answers with the mode it stayed in. Quiet, and the store
                     # keeps working exactly as it did.
                     logger.debug("attention: SQLite declined WAL (answered %r)", mode)
-                return
+                    return False
+                return True
+            return False
         finally:
             # Restored on EVERY path: the shipped window is the store's, and a
             # leaked 250 ms here would silently disarm the busy handler for
@@ -1535,6 +1598,7 @@ class AttentionStore:
         # correct starting point.
         conn.execute(_CREATE_DELIVERIES)
         conn.execute(_CREATE_MUTATIONS)
+        conn.execute(_CREATE_SUPERSEDE_LOG)
 
     @staticmethod
     def _probe_existing_schema(conn: sqlite3.Connection) -> None:

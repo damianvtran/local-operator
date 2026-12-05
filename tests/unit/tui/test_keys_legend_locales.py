@@ -25,6 +25,7 @@ from local_operator.i18n.text import set_active_locale
 from local_operator.tui.app import OperatorApp
 from local_operator.tui.widgets import keys_legend
 from local_operator.tui.widgets.keys_legend import KeysLegend
+from tests.unit.tui.conftest import await_session_boot
 from tests.unit.tui.test_app_pilot import FakeSession, _factory
 
 WIDTHS = (30, 40, 60, 80)
@@ -113,15 +114,18 @@ NARROW_COLUMNS = tuple(range(26, 35))
 CARD_SCREEN_ROWS = (30, 10)
 
 
-async def _painted_card(app, pilot, locale: str) -> tuple[list[str], list[Text], KeysLegend]:
+async def _painted_card(
+    app, pilot, locale: str, *, apply_language: bool = True
+) -> tuple[list[str], list[Text], KeysLegend]:
     """Open the card in ``locale`` through the real ``/language`` + ``/keys`` path.
 
     Returns ``(content lines the strips paint, the rows the card composed, the
     widget)``. The padding rows are trimmed by the same rule ``_fit`` applies,
     so what is left is exactly what sits inside the pinned height.
     """
-    app._apply_language(locale)
-    await pilot.pause()
+    if apply_language:
+        app._apply_language(locale)
+        await pilot.pause()
     app._run_slash_command("/keys")
     legend = app.query_one(KeysLegend)
     for _ in range(20):
@@ -136,43 +140,60 @@ async def _painted_card(app, pilot, locale: str) -> tuple[list[str], list[Text],
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("screen_rows", CARD_SCREEN_ROWS)
-@pytest.mark.parametrize("columns", NARROW_COLUMNS)
-async def test_the_painted_card_counts_every_wrapped_row_and_keeps_the_exit_cue(
-    columns: int, screen_rows: int
-) -> None:
-    app = OperatorApp(lambda: _factory(FakeSession()))
-    cue_in_english = False
-    problems: list[str] = []
-    async with app.run_test(size=(columns, screen_rows)) as pilot:
-        for _ in range(40):
-            await pilot.pause()
-            if app._session is not None:
-                break
-        # English first: the baseline is MEASURED on the same screen, so the
-        # expectation for the other locales is "no worse than English here"
-        # rather than a literal that a copy edit could invalidate.
-        for locale in ("en", *(code for code in SUPPORTED_LOCALES if code != "en")):
-            painted, composed, legend = await _painted_card(app, pilot, locale)
-            close = keys_legend._HINT_SEGMENTS[1]
-            has_cue = close in painted[-1]
-            if locale == "en":
-                cue_in_english = has_cue
-            if cue_in_english and not has_cue:
-                problems.append(f"{locale}: no exit cue, last rows {painted[-2:]}")
+async def test_the_painted_card_counts_every_wrapped_row_and_keeps_the_exit_cue() -> None:
+    """Sweep all narrow widths × heights × locales inside one mounted app.
 
-            # The row count: composing N rows and painting more than N is the
-            # under-count itself. Each composed row is re-wrapped independently
-            # by Rich to the content width; the painted height must equal that
-            # sum, and (since every row is pre-wrapped) the sum must equal N.
-            console = Console(width=legend.size.width, force_terminal=True, color_system=None)
-            wrapped = sum(len(row.wrap(console, legend.size.width)) for row in composed)
-            if wrapped != len(composed) or len(painted) != wrapped:
-                problems.append(
-                    f"{locale}: composed {len(composed)} rows, "
-                    f"wrap to {wrapped}, painted {len(painted)}"
-                )
-            legend.close()
+    Reusing one ``OperatorApp`` via ``pilot.resize_terminal`` (instead of 18
+    separate cold boots) and keeping ``locale`` as the outer loop (so
+    ``_apply_language`` runs once per locale rather than 18x per locale)
+    preserves the exact ``(columns, screen_rows, locale)`` matrix while keeping
+    a narrow cold boot at ``(NARROW_COLUMNS[0], 30)``.
+    """
+    app = OperatorApp(lambda: _factory(FakeSession()))
+    problems: list[str] = []
+    cue_in_english: dict[tuple[int, int], bool] = {}
+    ordered_locales = ("en", *(code for code in SUPPORTED_LOCALES if code != "en"))
+    async with app.run_test(size=(NARROW_COLUMNS[0], CARD_SCREEN_ROWS[0])) as pilot:
+        await await_session_boot(app)
+        # English first: the baseline is MEASURED on the same screen sizes, so
+        # the expectation for the other locales is "no worse than English here"
+        # rather than a literal that a copy edit could invalidate.
+        for locale in ordered_locales:
+            app._apply_language(locale)
             await pilot.pause()
-    # One assertion over every locale so a failure names them all, not the first.
-    assert not problems, (columns, screen_rows, problems)
+            close = keys_legend._HINT_SEGMENTS[1]
+            for screen_rows in CARD_SCREEN_ROWS:
+                for columns in NARROW_COLUMNS:
+                    if (app.size.width, app.size.height) != (columns, screen_rows):
+                        await pilot.resize_terminal(columns, screen_rows)
+                        await pilot.pause()
+                    assert (app.size.width, app.size.height) == (columns, screen_rows)
+                    painted, composed, legend = await _painted_card(
+                        app, pilot, locale, apply_language=False
+                    )
+                    has_cue = close in painted[-1]
+                    if locale == "en":
+                        cue_in_english[(columns, screen_rows)] = has_cue
+                    if cue_in_english[(columns, screen_rows)] and not has_cue:
+                        problems.append(
+                            f"({columns}x{screen_rows}) {locale}: no exit cue, "
+                            f"last rows {painted[-2:]}"
+                        )
+
+                    # The row count: composing N rows and painting more than N is the
+                    # under-count itself. Each composed row is re-wrapped independently
+                    # by Rich to the content width; the painted height must equal that
+                    # sum, and (since every row is pre-wrapped) the sum must equal N.
+                    console = Console(
+                        width=legend.size.width, force_terminal=True, color_system=None
+                    )
+                    wrapped = sum(len(row.wrap(console, legend.size.width)) for row in composed)
+                    if wrapped != len(composed) or len(painted) != wrapped:
+                        problems.append(
+                            f"({columns}x{screen_rows}) {locale}: composed {len(composed)} rows, "
+                            f"wrap to {wrapped}, painted {len(painted)}"
+                        )
+                    legend.close()
+                    await pilot.pause()
+    # One assertion over every size and locale so a failure names them all, not the first.
+    assert not problems, problems

@@ -1723,6 +1723,203 @@ async def test_responses_developer_instructions_are_scoped_to_official_models_an
 
 
 @pytest.mark.parametrize(
+    ("provider", "model_id", "base_url", "api_mode", "placement"),
+    [
+        ("openrouter", "openai/gpt-6.2-sol", "https://openrouter.ai/api/v1", "responses", "input"),
+        ("openrouter", "OpenAI/gpt-6.2-sol", "https://openrouter.ai/api/v1", "responses", "input"),
+        (
+            "openrouter",
+            "openai/gpt-6.2-astra",
+            "https://openrouter.ai/api/v1",
+            "responses",
+            "input",
+        ),
+        ("openai", "gpt-6.2-sol", "http://127.0.0.1:8080/v1", "responses", "input"),
+        ("openrouter", "OpenAI/gpt-6.2-sol", "http://127.0.0.1:8080/v1", "responses", "input"),
+        ("openai", "gpt-6.2-sol", "http://localhost:8080/v1", "responses", "input"),
+        ("openai", "gpt-6.2-sol", "http://[::1]:8080/v1", "responses", "input"),
+        ("openrouter", "openai/gpt-6.2-sol", "http://127.0.0.1:8080/v1", "responses", "input"),
+        ("openrouter", "openai/gpt-6.2-sol", "http://localhost:8080/v1", "responses", "input"),
+        ("openrouter", "openai/gpt-6.2-sol", "http://[::1]:8080/v1", "responses", "input"),
+        # Negative controls: unsupported model, non-openai/ OpenRouter model,
+        # unprefixed OpenRouter model, spoofed loopback host, and Codex custom base.
+        ("openai", "gpt-6.2-unknown", "http://127.0.0.1:8080/v1", "responses", "instructions"),
+        (
+            "openrouter",
+            "anthropic/claude-4.5",
+            "http://127.0.0.1:8080/v1",
+            "responses",
+            "instructions",
+        ),
+        (
+            "openrouter",
+            "anthropic/claude-4.5",
+            "https://openrouter.ai/api/v1",
+            "responses",
+            "instructions",
+        ),
+        ("openrouter", "gpt-6.2-sol", "https://openrouter.ai/api/v1", "responses", "instructions"),
+        ("openrouter", "gpt-6.2-sol", "http://localhost:8080/v1", "responses", "instructions"),
+        (
+            "openai",
+            "gpt-6.2-sol",
+            "http://127.0.0.1.evil.invalid/v1",
+            "responses",
+            "instructions",
+        ),
+        (
+            "openrouter",
+            "openai/gpt-6.2-sol",
+            "https://openrouter.ai.evil.com/api/v1",
+            "responses",
+            "instructions",
+        ),
+        (
+            "openai",
+            "gpt-6.2-sol",
+            "http://127.0.0.1@evil.invalid/v1",
+            "responses",
+            "instructions",
+        ),
+        (
+            "openai",
+            "gpt-6.2-sol",
+            "http://[bad]@evil.invalid/v1",
+            "responses",
+            "instructions",
+        ),
+        (
+            "openai",
+            "gpt-6.2-sol",
+            "http://gwuser:pass[1]@gateway.invalid/v1",
+            "responses",
+            "instructions",
+        ),
+        (
+            "openai",
+            "gpt-6.2-sol",
+            "http://user:pw@127.0.0.1:8080/v1",
+            "responses",
+            "instructions",
+        ),
+        (
+            "openai",
+            "gpt-6.2-sol",
+            "http://@127.0.0.1:8080/v1",
+            "responses",
+            "instructions",
+        ),
+        (
+            "openai",
+            "gpt-6.2-sol",
+            "http://127.0.0.1:8080/v1/responses?x=1",
+            "responses",
+            "instructions",
+        ),
+        (
+            "openai",
+            "gpt-6.2-sol",
+            "http://127.0.0.1:8080/v1/responses#frag",
+            "responses",
+            "instructions",
+        ),
+        ("openai", "gpt-6.2-sol", "http://127.0.0.1:8080/v1", "codex", "instructions"),
+    ],
+)
+async def test_responses_developer_instructions_support_openrouter_and_loopback_proxies(
+    provider: str, model_id: str, base_url: str, api_mode: str, placement: str
+) -> None:
+    from local_operator.model.configure import build_model_spec
+    from local_operator.providers.clients import CODEX_RESPONSES_URL
+
+    captured: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["url"] = str(request.url)
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(
+            200,
+            content=_public_responses_sse(),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    spec = build_model_spec(provider, model_id)
+    if not spec.supports_responses_api:
+        spec = spec.model_copy(update={"supports_responses_api": True})
+    request = ChatRequest(
+        model=spec, system_blocks=["Reusable guidance."], messages=[Message.user("hi")]
+    )
+    access = (
+        OAuthAccess(access_token="fixture", credential_id=1, org_id="org", kind="oauth")
+        if api_mode == "codex"
+        else None
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = OpenAICompatClient(
+            base_url, http_client=http, openai_api="responses" if access else api_mode
+        )
+        await _collect(client.stream(request, "fixture", access))
+
+    body = captured["body"]
+    expected_url = CODEX_RESPONSES_URL if access else str(httpx.URL(f"{base_url}/responses"))
+    assert captured["url"] == expected_url
+    if placement == "input":
+        assert "instructions" not in body
+        assert body["input"][0] == {
+            "type": "message",
+            "role": "developer",
+            "content": [{"type": "input_text", "text": "Reusable guidance."}],
+        }
+        assert body["input"][1]["role"] == "user"
+    else:
+        assert body["instructions"] == "Reusable guidance."
+        assert body["input"][0]["role"] == "user"
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "https://openrouter.ai.evil.com/api/v1/responses",
+        "http://127.0.0.1@evil.invalid/v1",
+        "http://127.0.0.1@evil.invalid/v1/responses",
+        "http://[bad]@evil.invalid/v1",
+        "http://[bad]@evil.invalid/v1/responses",
+        "http://gwuser:pass[1]@gateway.invalid/v1",
+        "http://gwuser:pass[1]@gateway.invalid/v1/responses",
+        "http://user:pw@127.0.0.1:8080/v1/responses",
+        "http://@127.0.0.1:8080/v1/responses",
+        "http://127.0.0.1:8080/v1/responses?x=1",
+        "http://127.0.0.1:8080/v1/responses?",
+        "http://127.0.0.1:8080/v1/responses#frag",
+        "http://127.0.0.1:8080/v1/responses#",
+        "http://127.0.0.1:badport/v1/responses",
+        "http://127.0.0.1:99999/v1/responses",
+        "http://127.0.0.1:0/v1/responses",
+        "http://[::1/v1/responses",
+        "http://127.0.0.1:8080/v1/chat/completions",
+        "http://127.0.0.1:8080/v1/myresponses",
+        "http://127.0.0.1:8080/v1/responses/extra",
+    ],
+)
+@pytest.mark.parametrize(
+    ("provider", "model_id"),
+    [
+        ("openai", "gpt-6.2-sol"),
+        ("openrouter", "openai/gpt-6.2-sol"),
+        ("openrouter", "OpenAI/gpt-6.2-sol"),
+    ],
+)
+def test_uses_developer_instructions_rejects_adversarial_and_malformed_endpoints(
+    provider: str, model_id: str, endpoint: str
+) -> None:
+    from local_operator.model.configure import build_model_spec
+
+    spec = build_model_spec(provider, model_id)
+    client = OpenAICompatClient("http://127.0.0.1:8080/v1", openai_api="responses")
+    assert client._uses_developer_instructions(spec, endpoint) is False
+
+
+@pytest.mark.parametrize(
     (
         "model_id",
         "discovered_only",
@@ -1746,6 +1943,16 @@ async def test_responses_developer_instructions_are_scoped_to_official_models_an
             False,
             None,
         ),
+        (
+            "gpt-6.2-sol",
+            True,
+            "http://127.0.0.1:8080/v1",
+            "responses",
+            "chat/completions",
+            False,
+            False,
+            None,
+        ),
         ("gpt-6.1-sol", True, None, "responses", "responses", False, True, None),
         ("gpt-5.6-sol", False, None, "responses", "responses", False, True, None),
         ("gpt-6.2-sol", False, None, "responses", "responses", True, True, None),
@@ -1760,16 +1967,28 @@ async def test_responses_developer_instructions_are_scoped_to_official_models_an
             True,
             "24h",
         ),
+        (
+            "gpt-6.2-sol",
+            False,
+            "http://127.0.0.1:8080/v1",
+            "responses",
+            "responses",
+            True,
+            True,
+            "24h",
+        ),
     ],
     ids=[
         "default-responses",
         "explicit-chat",
         "custom-base",
+        "discovered-loopback",
         "older-discovered",
         "catalogue",
         "curated-responses",
         "curated-explicit-chat",
         "curated-custom-base",
+        "curated-loopback",
     ],
 )
 async def test_openai_model_preserves_endpoint_and_cache_key_contract(
@@ -5895,9 +6114,9 @@ def test_anthropic_tool_choice_none_without_tools_sends_no_tool_choice_key() -> 
 
 
 def test_other_wires_keep_a_literal_none_with_tools() -> None:
-    """The mapping is Anthropic-only. OpenAI-compatible wires document no
-    cache penalty for tool_choice, and Gemini's mode MUST stay NONE because
-    its default with tools present is to allow calls."""
+    """Non-Gemini OpenAI-compatible wires keep a literal ``none``; native
+    Google/Gemini wires map ``none`` with non-empty tools to ``AUTO`` so
+    Gemini does not strip Position #2 (``tools``) and invalidate the prefix."""
     openai_request = ChatRequest(
         model=_spec(provider="openai"),
         messages=[Message.user("why?")],
@@ -5916,32 +6135,40 @@ def test_other_wires_keep_a_literal_none_with_tools() -> None:
         tool_choice="none",
     )
     body = GoogleClient()._build_body(google_request)
-    assert body["toolConfig"]["functionCallingConfig"]["mode"] == "NONE"
+    assert body["toolConfig"]["functionCallingConfig"]["mode"] == "AUTO"
 
 
-def test_google_emits_tools_and_pins_function_calling_to_none() -> None:
-    """Gemini has no tool_choice field; it takes the mode under
-    toolConfig.functionCallingConfig. Before the aside sent tools this branch
-    was never reached with tools present, so the mode defaulted to AUTO. Now
-    that an aside sends the live tools with tool_choice="none", the mode MUST
-    be pinned to NONE or the aside could newly call a tool."""
-    request = ChatRequest(
-        model=_spec(provider="google", model_id="gemini-2.5-pro"),
-        messages=[Message.user("why?")],
-        tools=_aside_tools(),
-        tool_choice="none",
+def test_google_emits_tools_and_preserves_auto_for_warm_prefix_none() -> None:
+    """Gemini with non-empty tools maps ``tool_choice="none"`` to ``AUTO``,
+    matching ``AnthropicClient`` so warm-prefix forks read the cached prefix
+    instead of stripping Position #2 (``tools``)."""
+    turn = GoogleClient()._build_body(
+        ChatRequest(
+            model=_spec(provider="google", model_id="gemini-2.5-pro"),
+            messages=[Message.user("why?")],
+            tools=_aside_tools(),
+            tool_choice="auto",
+        )
     )
-    body = GoogleClient()._build_body(request)
-    decls = body["tools"][0]["function_declarations"]
+    aside = GoogleClient()._build_body(
+        ChatRequest(
+            model=_spec(provider="google", model_id="gemini-2.5-pro"),
+            messages=[Message.user("why?")],
+            tools=_aside_tools(),
+            tool_choice="none",
+        )
+    )
+    decls = aside["tools"][0]["function_declarations"]
     assert [d["name"] for d in decls] == ["bash", "read"]
-    assert body["toolConfig"]["functionCallingConfig"]["mode"] == "NONE"
+    assert aside["toolConfig"]["functionCallingConfig"]["mode"] == "AUTO"
+    assert aside == turn
 
 
 def test_google_function_calling_mode_maps_auto_and_required() -> None:
     cases: list[tuple[Literal["auto", "none", "required"], str]] = [
         ("auto", "AUTO"),
         ("required", "ANY"),
-        ("none", "NONE"),
+        ("none", "AUTO"),
     ]
     for choice, mode in cases:
         body = GoogleClient()._build_body(
@@ -8564,3 +8791,29 @@ async def test_openai_compat_error_flush_drops_residue_of_a_call_already_seen() 
         async for event in client.stream(request, "sk-test"):
             seen.append(event)
     assert "".join(e.delta for e in seen if isinstance(e, StreamTextDelta)) == "Checking."
+
+
+@pytest.mark.asyncio
+async def test_default_stream_clients_configure_300s_keepalive_without_http2() -> None:
+    """Fallback httpx pools hold keep-alive sockets for 300 s (not httpx's 5 s default)."""
+    from local_operator.providers.clients import STREAM_HTTP_LIMITS
+
+    assert STREAM_HTTP_LIMITS.max_connections == 100
+    assert STREAM_HTTP_LIMITS.max_keepalive_connections == 20
+    assert STREAM_HTTP_LIMITS.keepalive_expiry == 300.0
+
+    clients_to_check = [
+        OpenAICompatClient("https://api.test.example/v1"),
+        AnthropicClient(),
+        GoogleClient(),
+    ]
+    try:
+        for client in clients_to_check:
+            pool = client._http._transport._pool  # type: ignore[attr-defined]
+            assert pool._max_connections == 100
+            assert pool._max_keepalive_connections == 20
+            assert pool._keepalive_expiry == 300.0
+            assert pool._http2 is False
+    finally:
+        for client in clients_to_check:
+            await client.aclose()

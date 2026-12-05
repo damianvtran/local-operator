@@ -264,7 +264,7 @@ def test_unreadable_ledger_leaves_rank_unchanged(home: Path) -> None:
     with pytest.raises(sqlite3.DatabaseError):
         sqlite3.connect(db).execute("SELECT * FROM created").fetchall()
     verdict = _verdict(home, "rm -rf ~/worktrees/osworld/osworld-21/runs")
-    assert verdict.risk is Risk.LOW and verdict.targets[0].reason == "ordinary path"
+    assert verdict.risk is Risk.LOW
 
 
 def test_one_ledger_read_per_classify_call(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:

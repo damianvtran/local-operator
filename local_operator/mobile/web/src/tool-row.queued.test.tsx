@@ -13,7 +13,7 @@
 //   * the row stays LIVE-looking (raised background, dim state glyph) without
 //     pulsing, which is the styling that says "queued" rather than "running"
 //     on a screen with no room for a status column.
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Transcript } from "./components/transcript";
 import type { TranscriptEntry } from "./types";
@@ -47,7 +47,9 @@ function entry(over: Partial<TranscriptEntry>): TranscriptEntry {
 }
 
 function rowFor(state: TranscriptEntry["tool_state"]) {
-	render(<Transcript pid="1" entries={[entry({ tool_state: state })]} />);
+	const { container } = render(<Transcript pid="1" entries={[entry({ tool_state: state })]} />);
+	const header = container.querySelector("[data-condense-header]");
+	if (header) fireEvent.click(header);
 	return screen.getByText("wake").closest("button")?.parentElement ?? null;
 }
 
@@ -80,7 +82,7 @@ describe("the phone's queued tool row", () => {
 	});
 
 	it("shows the never-run reason on the row itself", () => {
-		render(
+		const { container } = render(
 			<Transcript
 				pid="1"
 				entries={[
@@ -92,6 +94,8 @@ describe("the phone's queued tool row", () => {
 				]}
 			/>,
 		);
+		const header = container.querySelector("[data-condense-header]");
+		if (header) fireEvent.click(header);
 		expect(screen.getByText("Tool not found: wake")).toBeTruthy();
 	});
 });

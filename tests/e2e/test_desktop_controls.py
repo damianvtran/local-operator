@@ -244,6 +244,11 @@ async def test_desktop_control_surface(headless_tui_env: Path, workspace: Path, 
             # silently missing from the desktop.
             # /memory inspection is CLI/TUI-only; no desktop panel/adapter ships.
             assert withheld == {
+                # TUI-only by design: `/ask` reveals a row in the terminal's
+                # ask list and answers no desktop route. The desktop's ask
+                # panel and drawer are its own surfaces, so a slash destination
+                # here would be a second, adapter-less one.
+                "ask",
                 "highlights",
                 # Radient Guard consent is enforced by the `lop` backend and
                 # `/guard` is only the TUI's consent/status screen. The desktop
@@ -974,18 +979,44 @@ async def test_named_fork_snapshot_waits_for_publication_without_hiding_writes(
     durable = asyncio.Event()
     waiting = asyncio.Event()
     copying = asyncio.Event()
-    counts = {}
+    target_commands: dict[str, str] = {}
     order = []
     publish = Session._publish_attention_outcome
     copy = Transcript.fork_snapshot
     witness = _completion_publication_event
     fork = fork_module.fork_session
 
+    def has_command(session, command_id: str) -> bool:
+        session._transcript.flush()
+        transcript = session._transcript.directory / "transcript.jsonl"
+        if not transcript.exists():
+            return False
+        for line in transcript.read_text().splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            if (
+                row.get("type") == "message"
+                and row.get("payload", {}).get("role") == "user"
+                and row.get("payload", {}).get("producer_command_id") == command_id
+            ):
+                return True
+        return False
+
     async def held_publication(session):
         if session._attention_outcome is None:
             return await publish(session)
-        counts[session.session_id] = counts.get(session.session_id, 0) + 1
-        if counts[session.session_id] == 3:
+        # Hold the publication that actually closes the target (third) command
+        # rather than assuming three separate publications: back-to-back HTTP
+        # message posts can coalesce into fewer turns on loaded runners, which
+        # previously skipped the hold, left `durable` unset, and deadlocked
+        # `observed_copy` for 15s (503 runtime_busy).
+        target_command = target_commands.get(session.session_id)
+        if (
+            not entered.is_set()
+            and target_command is not None
+            and has_command(session, target_command)
+        ):
             order.append("publisher-held")
             entered.set()
             await asyncio.wait_for(release.wait(), 15)
@@ -996,6 +1027,7 @@ async def test_named_fork_snapshot_waits_for_publication_without_hiding_writes(
         return await publish(session)
 
     def observed_witness(session, command_id, patch):
+        target_commands[session.session_id] = command_id
         event = witness(session, command_id, patch)
         wait = event.wait
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import dataclasses
+import functools
 import hashlib
 import json
 import os
@@ -662,6 +663,35 @@ def _gated_install_edge(tree):
     return {id(node) for statement in body for node in ast.walk(statement)}
 
 
+def _file_offender(name: str, source: str) -> str | None:
+    if name in {"network/mentioned_file_read.py", "network/mentioned_file_serve.py"}:
+        return None
+    tree = ast.parse(source)
+    found = _reaching_nodes(tree)
+    if name == "network/files.py":
+        allowed = _gated_install_edge(tree)
+        if allowed is None:
+            return name + " (gated edge is not exact)"
+        found = [node for node in found if id(node) not in allowed]
+    return name if found else None
+
+
+@functools.lru_cache(maxsize=1)
+def _baseline_file_offenders() -> dict[str, tuple[bytes, str | None]]:
+    """Memoize exact full-AST results for unmodified product files once per module.
+
+    Store only the blake2b digest and offender verdict (~95 KB total) rather than
+    retaining all ~56 MB of source text across the xdist worker's lifetime. Every
+    mutation test that edits or adds a file misses the digest check and parses
+    that file from scratch while skipping 1,186 redundant full-AST parses.
+    """
+    baseline: dict[str, tuple[bytes, str | None]] = {}
+    for name, source in _product_sources().items():
+        digest = hashlib.blake2b(source.encode("utf-8"), digest_size=16).digest()
+        baseline[name] = (digest, _file_offender(name, source))
+    return baseline
+
+
 def _production_offenders(sources):
     """Product files reaching the primitive, minus EXACTLY the two sanctioned edges.
 
@@ -672,20 +702,19 @@ def _production_offenders(sources):
     reference) would make the primitive loadable with the gate off, or give it
     a second entry nobody reviewed. Widening this needs its own review.
     """
+    baseline = _baseline_file_offenders()
     offenders = []
     for name, source in sources.items():
-        if name in {"network/mentioned_file_read.py", "network/mentioned_file_serve.py"}:
-            continue
-        tree = ast.parse(source)
-        found = _reaching_nodes(tree)
-        if name == "network/files.py":
-            allowed = _gated_install_edge(tree)
-            if allowed is None:
-                offenders.append(name + " (gated edge is not exact)")
+        cached = baseline.get(name)
+        if cached is not None:
+            digest = hashlib.blake2b(source.encode("utf-8"), digest_size=16).digest()
+            if digest == cached[0]:
+                if cached[1] is not None:
+                    offenders.append(cached[1])
                 continue
-            found = [node for node in found if id(node) not in allowed]
-        if found:
-            offenders.append(name)
+        verdict = _file_offender(name, source)
+        if verdict is not None:
+            offenders.append(verdict)
     return offenders
 
 

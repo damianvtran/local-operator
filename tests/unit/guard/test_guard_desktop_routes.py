@@ -171,6 +171,16 @@ def test_the_route_set_is_exactly_the_contract_and_has_no_grant_route() -> None:
         ("POST", f"{BASE}/reports/{{draft_id}}/discard"),
         ("POST", f"{BASE}/notices/{{notice_id}}/shown"),
         ("POST", f"{BASE}/notice-due"),
+        # C4 work-only frozen desktop routes
+        ("GET", f"{BASE}/work-scope"),
+        ("PUT", f"{BASE}/work-scope"),
+        ("POST", f"{BASE}/work-scope/pause"),
+        ("POST", f"{BASE}/work-scope/resume"),
+        ("POST", f"{BASE}/reports/send"),
+        ("GET", f"{BASE}/sessions/{{session_id}}"),
+        ("POST", f"{BASE}/sessions/{{session_id}}/bind"),
+        ("POST", f"{BASE}/sessions/{{session_id}}/private"),
+        ("POST", f"{BASE}/sessions/{{session_id}}/finish"),
     }
     # A grant is answered only by the typed guard_consent card; a report is never
     # confirmed from this plane. No path may even be NAMED like either.
@@ -720,5 +730,5 @@ def test_the_measured_backup_days_are_the_one_value_both_surfaces_read() -> None
     assert surface.BACKUP_DAYS == 31
     sentence = tr("tui.guard")(keys.revoke_body_trace(backup_days=str(surface.BACKUP_DAYS)))
     assert "31 days" in sentence and "{" not in sentence
-    # Measuring X does NOT lift the engine's refusal of the scopes whose revoke copy needs it.
-    assert C.UNMEASURED_SCOPES == {"trace_detail", "admin_share"}
+    # C4 launch: BACKUP_DAYS = 31 is verified and trace_detail/admin_share are wired.
+    assert C.UNMEASURED_SCOPES == frozenset()

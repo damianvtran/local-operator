@@ -7091,17 +7091,15 @@ class _Walker:
     def _add(self, exp: Expanded, op: str, program: str, *, selected: bool = False) -> None:
         if exp.vanished and not exp.empty:
             return
-        pinned = self._for_glob_words(exp) if op in ("overwrite", "append") else None
+        pinned = (
+            self._for_glob_words(exp) if op in ("delete", "move", "overwrite", "append") else None
+        )
         if pinned is not None:
-            # ``$f`` from ``for f in <glob>``: one target per list word, each
-            # the glob (or literal) bash iterates — never the opaque cwd.
-            # WRITES ONLY (in-place edits and redirections here; a copy's
-            # overwritten destination is folded the same way in
-            # ``_add_overwrite_dest``):
-            # a delete/move keeps the opaque reading, because a glob DELETE
-            # ranks by rules that are looser than the opaque judge for some
-            # shapes (``rm -rf .worktrees/*`` ranks LOW today, foreign trees
-            # included), and this fix must not widen what a loop may remove.
+            # ``$f`` (or ``$f/<clean-suffix>``) from ``for f in <glob>``: one
+            # target per list word, each the glob (or literal) bash iterates —
+            # never collapsing onto an opaque cwd/$HOME. Downstream ranking
+            # still checks CRITICAL globs, _reached_worktrees and cache rules
+            # on every expanded target.
             for word in pinned:
                 self._add(word, op, program, selected=selected)
             return
@@ -7447,16 +7445,31 @@ class _Walker:
             self._set_link(key, pointee)
 
     def _for_glob_words(self, exp: Expanded) -> list[Expanded] | None:
-        """The list words a whole-word ``$VAR`` bound by a glob ``for`` stands for.
+        """The list words a ``$VAR`` (or ``$VAR/<clean-suffix>``) bound by a
+        glob ``for`` stands for.
 
-        Only when the word is EXACTLY that one value (``$f``, ``"$f"``,
-        ``${f}``): a prefix, suffix or second expansion leaves it opaque, the
-        fail-closed reading it had before.
+        Accepts either the exact binding (``$f``, ``"$f"``, ``${f}``) or the
+        binding followed by a clean literal subpath starting with ``/`` (no
+        ``..`` and no opaque/temp/credential markers, e.g. ``"$wt/target"``).
+        Any prefix, traversal or second expansion stays opaque (fail closed).
         """
         text = exp.text
-        if not text.startswith(FOR_GLOB_MARK) or not text.endswith(OPAQUE_MARK):
+        if not text.startswith(FOR_GLOB_MARK):
             return None
-        key = text[len(FOR_GLOB_MARK) : -len(OPAQUE_MARK)]
+        end = text.find(OPAQUE_MARK, len(FOR_GLOB_MARK))
+        if end == -1:
+            return None
+        key = text[len(FOR_GLOB_MARK) : end]
+        suffix = text[end + len(OPAQUE_MARK) :]
+        if suffix:
+            if (
+                not suffix.startswith("/")
+                or ".." in suffix.split("/")
+                or OPAQUE_MARK in suffix
+                or TEMP_MARK in suffix
+                or CREDENTIAL_MARK in suffix
+            ):
+                return None
         binding = self.for_globs.get(key)
         if binding is None or exp.substitutions or exp.empty or exp.temp:
             return None
@@ -7468,7 +7481,16 @@ class _Walker:
             # unknowable one, cwd ``None``) in the body; the pin would name
             # the wrong file. The opaque reading is the fail-closed one.
             return None
-        return [Expanded(text=t, pattern=p, opaque_contained=False) for t, p in entries]
+        if not suffix:
+            return [Expanded(text=t, pattern=p, opaque_contained=False) for t, p in entries]
+        return [
+            Expanded(
+                text=t.rstrip("/") + suffix,
+                pattern=(p.rstrip("/") + suffix) if p is not None else None,
+                opaque_contained=False,
+            )
+            for t, p in entries
+        ]
 
     def _iterations(self, exp: Expanded) -> list[tuple[tuple[str, ...], dict[str, str]]] | None:
         """``(loop vars, {ref name: value})`` for every iteration after the first.
@@ -7915,29 +7937,259 @@ _GH_BODY_FILE_COMMANDS = frozenset(
     }
 )
 _GH_BODY_FILE_FLAGS = ("-F", "--body-file", "--notes-file")
+_GH_PROSE_COMMANDS = frozenset(
+    {
+        ("pr", "comment"),
+        ("pr", "create"),
+        ("pr", "edit"),
+        ("issue", "comment"),
+        ("issue", "create"),
+        ("issue", "edit"),
+    }
+)
+_GLAB_PROSE_COMMANDS = frozenset(
+    {
+        ("mr", "note"),
+        ("mr", "create"),
+        ("mr", "update"),
+        ("issue", "note"),
+        ("issue", "create"),
+        ("issue", "update"),
+    }
+)
+_GIT_PROSE_SUBCOMMANDS = frozenset({"commit", "tag", "notes"})
+_GIT_GLOBAL_VALUE_FLAGS = frozenset(
+    {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"}
+)
+_GIT_PROSE_OTHER_VALUE_FLAGS = frozenset(
+    {
+        "-F",
+        "--file",
+        "-C",
+        "--reuse-message",
+        "-c",
+        "--reedit-message",
+        "-t",
+        "--template",
+        "--fixup",
+        "--squash",
+        "--author",
+        "--date",
+        "--cleanup",
+        "--trailer",
+        "--pathspec-from-file",
+        "--ref",
+        "-o",
+        "--output",
+    }
+)
+_GIT_PROSE_BOOL_SHORT: dict[str, str] = {
+    "commit": "asnvqeoi",
+    "tag": "asvf",
+    "notes": "f",
+}
+_GH_OTHER_VALUE_FLAGS = frozenset(
+    {
+        "-F",
+        "--body-file",
+        "--notes-file",
+        "-R",
+        "--repo",
+        "-B",
+        "--base",
+        "-H",
+        "--head",
+        "-a",
+        "--assignee",
+        "-l",
+        "--label",
+        "-m",
+        "--milestone",
+        "-p",
+        "--project",
+        "-r",
+        "--reviewer",
+        "-T",
+        "--template",
+    }
+)
+_GLAB_OTHER_VALUE_FLAGS = frozenset(
+    {
+        "-F",
+        "--file",
+        "-R",
+        "--repo",
+        "-a",
+        "--assignee",
+        "-l",
+        "--label",
+        "-b",
+        "--target-branch",
+        "-s",
+        "--source-branch",
+        "--milestone",
+        "--reviewer",
+        "--template",
+    }
+)
+
+
+def _prose_flag_word_ids(
+    args: list[Expanded],
+    short_flags: tuple[str, ...],
+    long_flags: tuple[str, ...],
+    *,
+    skip_value_flags: frozenset[str] = frozenset(),
+    bool_short_chars: str = "",
+) -> set[int]:
+    """Collect word ids for prose-only flag values (both ``-m val``, combined
+    short flags like ``-am val`` when preceding letters are known boolean
+    switches, and glued ``-mval`` / ``--message=val``).
+
+    Skips value tokens of preceding value-taking flags (such as ``-F`` /
+    ``--file`` / ``-C``) so ``git commit -F -m <file>`` or ``gh pr comment 42
+    -F -b <file>`` never exempts ``<file>``. Never exempts file flags.
+    """
+    short_chars = {sf[1:] for sf in short_flags if len(sf) == 2 and sf.startswith("-")}
+    skip_short_chars = {sf[1:] for sf in skip_value_flags if len(sf) == 2 and sf.startswith("-")}
+    out: set[int] = set()
+    i = 0
+    while i < len(args):
+        text = args[i].text
+        if text == "--":
+            break
+        if text in skip_value_flags:
+            i += 2
+            continue
+        if text in short_flags or text in long_flags:
+            if i + 1 < len(args):
+                out.add(id(args[i + 1]))
+            i += 2
+            continue
+        if any(text.startswith(f"{lf}=") for lf in long_flags):
+            out.add(id(args[i]))
+            i += 1
+            continue
+        if text.startswith("-") and not text.startswith("--") and len(text) > 2:
+            # Combined short options: walk known boolean switches until we hit a
+            # prose short flag (taking the remainder or next arg) or a
+            # non-prose value flag (consuming the remainder or next arg).
+            consumed_next = False
+            for idx, ch in enumerate(text[1:]):
+                if ch in short_chars:
+                    if idx + 1 == len(text) - 1:
+                        if i + 1 < len(args):
+                            out.add(id(args[i + 1]))
+                        consumed_next = True
+                    else:
+                        out.add(id(args[i]))
+                    break
+                if ch in skip_short_chars:
+                    if idx + 1 == len(text) - 1:
+                        consumed_next = True
+                    break
+                if ch not in bool_short_chars:
+                    break
+            i += 2 if consumed_next else 1
+            continue
+        i += 1
+    return out
+
+
+def _git_subcommand_with_index(args: list[Expanded]) -> tuple[str | None, int]:
+    """Return ``(subcommand, index)`` skipping leading global git options."""
+    i = 0
+    while i < len(args):
+        t = args[i].text
+        if t == "--":
+            return None, i
+        if t in _GIT_GLOBAL_VALUE_FLAGS:
+            i += 2
+            continue
+        if t.startswith("-"):
+            i += 1
+            continue
+        return t, i
+    return None, len(args)
 
 
 def _read_inputs(name: str, args: list[Expanded]) -> set[int]:
-    """Ids of words a non-read-only program provably only READS.
+    """Ids of words a non-read-only program provably only READS or treats as
+    pure prose (never filesystem mutations).
 
-    The backstop skips them, exactly like the identified sources of a fully
-    modelled copy. Deliberately narrow: today only ``gh``'s body/notes file;
-    every other word of the call (``--repo``, a positional path) still meets
-    the backstop, and a glued ``--body-file=<p>`` is a read too.
+    The backstop skips them so mentioning a path inside a commit message, PR
+    comment/body/title or MR note/description does not trigger a false-positive
+    path touch. File flags (``-F``/``--file``/``--body-file``) are NEVER treated
+    as prose; ``gh``'s documented body/notes file reads keep their narrow
+    read-input exemption.
     """
+    if name == "git":
+        sub, sub_idx = _git_subcommand_with_index(args)
+        if sub in _GIT_PROSE_SUBCOMMANDS:
+            return _prose_flag_word_ids(
+                args[sub_idx + 1 :],
+                ("-m",),
+                ("--message",),
+                skip_value_flags=_GIT_PROSE_OTHER_VALUE_FLAGS,
+                bool_short_chars=_GIT_PROSE_BOOL_SHORT.get(sub, ""),
+            )
+        return set()
+    if name == "glab":
+        positional = [w.text for w in args if not w.text.startswith("-")][:2]
+        if tuple(positional) in _GLAB_PROSE_COMMANDS:
+            return _prose_flag_word_ids(
+                args,
+                ("-m", "-d", "-t"),
+                ("--message", "--description", "--title"),
+                skip_value_flags=_GLAB_OTHER_VALUE_FLAGS,
+            )
+        return set()
     if name != "gh":
         return set()
     positional = [w.text for w in args if not w.text.startswith("-")][:2]
-    if tuple(positional) not in _GH_BODY_FILE_COMMANDS:
-        return set()
     out: set[int] = set()
-    for i, w in enumerate(args):
-        if w.text in _GH_BODY_FILE_FLAGS and i + 1 < len(args):
-            out.add(id(args[i + 1]))
-        elif w.text.startswith(("--body-file=", "--notes-file=")):
-            out.add(id(w))
-        elif w.text.startswith("-F") and len(w.text) > 2 and not w.text.startswith("--"):
-            out.add(id(w))
+    body_file_ok = tuple(positional) in _GH_BODY_FILE_COMMANDS
+    prose_ok = tuple(positional) in _GH_PROSE_COMMANDS
+    if not body_file_ok and not prose_ok:
+        return out
+    # Single left-to-right pass so a value token for ``-F`` (e.g. ``-F -b file``)
+    # is never misread as ``-b`` (and vice versa for ``-b -F file``).
+    i = 0
+    while i < len(args):
+        w = args[i]
+        text = w.text
+        if text == "--":
+            break
+        if text in _GH_BODY_FILE_FLAGS:
+            if body_file_ok and i + 1 < len(args):
+                out.add(id(args[i + 1]))
+            i += 2
+            continue
+        if text.startswith(("--body-file=", "--notes-file=")) or (
+            text.startswith("-F") and len(text) > 2 and not text.startswith("--")
+        ):
+            if body_file_ok:
+                out.add(id(w))
+            i += 1
+            continue
+        if text in ("-b", "-t", "--body", "--title"):
+            if prose_ok and i + 1 < len(args):
+                out.add(id(args[i + 1]))
+            i += 2
+            continue
+        if text.startswith(("--body=", "--title=")) or (
+            (text.startswith("-b") or text.startswith("-t"))
+            and len(text) > 2
+            and not text.startswith("--")
+        ):
+            if prose_ok:
+                out.add(id(w))
+            i += 1
+            continue
+        if text in _GH_OTHER_VALUE_FLAGS:
+            i += 2
+            continue
+        i += 1
     return out
 
 

@@ -323,7 +323,7 @@ MEASURED_TOKENS: dict[str, int] = {
     # 1562 -> 1632 (+70): main's summary-plus-id ask clause folded into the
     # notes line, the ``field``/``part`` show params, and the notes line now
     # naming paged reads; ``team`` the same params plus ``project`` (1646).
-    "agent": 1632,
+    "agent": 1689,
     # RE-MEASURED (ask/notify dedupe, asks/dedupe.py): 1079 -> 1078. The
     # restraint now says "decide, never for FYI" and "asking notifies: never
     # also `notify` it"; trims elsewhere in the same paragraph pay for it so
@@ -587,7 +587,25 @@ MEASURED_TOKENS: dict[str, int] = {
     # (8,190 chars, per main's own note). This branch's net delta over that is
     # +7 tokens: the `setvalue` row and its `selector`/`text` help, less the
     # prose trims listed above. Rendered: 8,091 chars against the 8,192 cap.
-    "browser": 2143,
+    # +5 tokens (agent presence): the closing guide pointer also names the
+    # trailing `Note:` lines. A pointer, not prose, because the cap had ~30
+    # chars left.
+    # 2148 -> 2112 (-36, `tool.steps` batching): the doc GAINS the batching
+    # bullet and the call-shape clause its Purpose renders from the description,
+    # and still shrinks, because the bullet was paid for by removing facts this
+    # one doc stated twice — the `setvalue`/`styles`/`ancestors`/`network_read`
+    # rows repeated their own parameter lines, the geometry note repeated three
+    # op rows, the recording note repeated the `quality` and `path` lines — and
+    # `timeout_s` now says "default 120" once instead of three times. Nothing a
+    # model needs left the doc: each removed clause still renders in the row or
+    # parameter line it duplicated — except `limit=` on `network_read`, whose
+    # parameter line names only snapshot/logs, so the row says it again (agent
+    # review round 1, M4). Measured by this test's own print: 8,130 chars
+    # against the 8,192 cap (headroom up from 4 to 62).
+    # +9 (2112 -> 2121): one clause on the `logs` row, "a note on any result
+    # counts new ones" -- the row an agent looks up when a result says the page
+    # logged errors (`console_errors`). 38 chars: 8,168 of the 8,192 cap.
+    "browser": 2121,
     # NEW (code-requests PR1b): the ``code_requests`` doc — relation and lane
     # vocabulary, the freshness rule and the data-not-instructions framing.
     # 475 tokens is the deliberate cost of the reference detail staying OFF the
@@ -601,7 +619,14 @@ MEASURED_TOKENS: dict[str, int] = {
     # The ordered-hunks and anchor-line descriptions were shortened without
     # changing their contract; this is the measured tool://edit cost (347 -> 326).
     "edit": 326,
-    "eval": 372,
+    # 372 -> 763 (+391, `tool.steps`): the helper's whole contract — the call
+    # shape, one gated call per step, the per-step line and which lines are the
+    # harness's, notes and their repeat, what stops a sequence (and that a
+    # non-zero exit does not) and where to continue — lives here on purpose.
+    # The alternative was the eval DESCRIPTION, which every session pays for on
+    # every request; this is read only by a session about to run a sequence.
+    # 3,142 chars of 8,192.
+    "eval": 763,
     #: Media wave-2 edit lane (2026-10-10): the source paragraph now names
     #: the by-reference input (``source_attachment``) and the edit rungs;
     #: +63 tokens over the 730 the slimming wave measured — re-measured
@@ -691,7 +716,11 @@ MEASURED_TOKENS: dict[str, int] = {
     # ratchet and their detail moved here, to the on-demand doc.
     "glob": 224,
     "grep": 472,
-    "guard": 205,
+    # Guard Q1-Q4 insights & bounded report metadata (PR #4786): adds member
+    # ``my_insights``, optional closed-enum ``detection_category``/``rule_source``,
+    # and admin-only ``security_events``/``usage_adoption``/``diagnostics``/
+    # ``traces`` filters (205 -> 408; well within the 8 KiB soft cap).
+    "guard": 408,
     # NEW (LOH-14 agent slice): the ``harness_import`` doc advertises the six
     # actions plus the preview-first/confirm/selection contract. Measured with
     # this test's canonical isolated renderer; no existing entry moved. Round-1
@@ -717,7 +746,9 @@ MEASURED_TOKENS: dict[str, int] = {
     # 875 -> 876 (PR #4566): the ``peek`` range blurb now spells the bare
     # ``'start[-]'`` form the parser accepts. Re-measured via this test's print.
     "hub": 876,
-    "integrations": 501,
+    # 501 -> 532 (PR #4716): the ``scopes`` description documents read-only
+    # ``chat:history`` and the default scope. Canonical render: only this entry moved.
+    "integrations": 532,
     # 350 -> 351 (video phase, 2026-10-10): the ``jobs`` description now says
     # "(task/bash/video)" — the video job type is a model-visible part of what
     # ``op='list'`` shows. One token, re-measured.
@@ -773,7 +804,12 @@ MEASURED_TOKENS: dict[str, int] = {
     # 1098 -> 1143 is the ONLY entry that moved — the ``attach`` description now
     # names its occasion (frame/chart/log) and the copy-and-limit contract;
     # re-measured through this test's own printed table, not pasted.
-    "project": 1143,
+    # RE-MEASURED (atomic op='milestone' + progress/attach): 1143 -> 1174 is the
+    # ONLY entry that moved — ``TOOL_NOTES["project"]`` gained one sentence
+    # documenting atomic ``progress`` + ``attach`` on ``op='milestone'`` while
+    # wire schema size dropped (-17 chars). Re-measured through this test's own
+    # printed table.
+    "project": 1174,
     "project_delete": 91,
     # NEW (profile proposals, PR #3704): the deferred list/show/apply/reject
     # tool for Agents proposals; 116 tokens through this test's printed table.
@@ -989,7 +1025,7 @@ MEASURED_TOKENS: dict[str, int] = {
 #: 1500 -> 1591, the same +91 params/notes as the canonical arm; ``task`` 764.
 #: RE-MEASURED (merge of main #3777 + paged show, PR #3804 round 1): agent
 #: 1591 -> 1661, the same +70 as the canonical arm; ``task`` stays 764.
-TIER_ARM_TOKENS: dict[str, int] = {"agent": 1661, "task": 764}
+TIER_ARM_TOKENS: dict[str, int] = {"agent": 1718, "task": 764}
 
 
 async def _noop_execute(*_args: Any, **_kwargs: Any) -> ToolResult:

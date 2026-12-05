@@ -13,8 +13,11 @@ from __future__ import annotations
 import ast
 import dataclasses
 import socket
+import subprocess
+import sys
 from collections.abc import Iterator
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -248,21 +251,40 @@ async def test_the_fail_closed_error_refusal_is_recorded(
     assert sink.triples() == [("block", "guard_error", "file_write")]
 
 
-@pytest.mark.asyncio
-async def test_default_sink_is_noop_and_builds_no_record(
-    monkeypatch: pytest.MonkeyPatch, rules_dir: Path, tmp_path: Path
-) -> None:
-    assert gd.get_decision_sink() is gd.NOOP_SINK
-
-    def must_not_build(*_a: object, **_k: object) -> None:
-        raise AssertionError("a record was built with no sink installed")
-
-    monkeypatch.setattr(gd, "GuardDecisionRecord", must_not_build)
-    (rules_dir / "b.md").write_text(_rule("b", "block", r"git\b"), "utf-8")
-    outcome = await check_tool_call(
-        "bash", {"command": "git push"}, _ctx(tmp_path), judge=None, settings=_settings(rules_dir)
+def test_default_sink_is_noop(tmp_path: Path) -> None:
+    # Exec and TUI startup can install a process-wide router in this pytest worker.
+    # Only a fresh import observes the startup default without resetting it first.
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from local_operator.guard import decisions as gd\n"
+            "assert gd.get_decision_sink() is gd.NOOP_SINK, gd.get_decision_sink()",
+        ],
+        cwd=GUARD_PKG.parent.parent,
+        env={"HOME": str(tmp_path), "LOCAL_OPERATOR_CONFIG_DIR": str(tmp_path / ".local-operator")},
+        check=True,
     )
+
+
+@pytest.mark.asyncio
+async def test_noop_sink_builds_no_record(rules_dir: Path, tmp_path: Path) -> None:
+    (rules_dir / "b.md").write_text(_rule("b", "block", r"git\b"), "utf-8")
+    previous = gd.set_decision_sink(gd.NOOP_SINK)
+    try:
+        # A raising stand-in could be swallowed by the telemetry fail-safe.
+        with patch.object(gd, "GuardDecisionRecord", wraps=gd.GuardDecisionRecord) as build_record:
+            outcome = await check_tool_call(
+                "bash",
+                {"command": "git push"},
+                _ctx(tmp_path),
+                judge=None,
+                settings=_settings(rules_dir),
+            )
+    finally:
+        gd.set_decision_sink(previous)
     assert outcome is not None and outcome.blocked and outcome.rule == "b"
+    build_record.assert_not_called()
 
 
 def test_record_refuses_values_outside_the_vocabulary() -> None:

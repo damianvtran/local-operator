@@ -129,6 +129,17 @@ def _dump(messages) -> list[dict[str, object]]:
     return [message.model_dump(mode="json") for message in messages]
 
 
+async def _noop_sweep(*_args: object, **_kwargs: object) -> bool:
+    """Bypass ``Session._sweep_stale_outputs`` so snapcompact tests can isolate
+    post-sweep capture-elision band selection and trigger diagnostics.
+
+    These fixtures build stamped ``tool_name="computer"`` histories that only
+    reached ``_plan_compaction`` unswept before generalized ``CapturedFrame``
+    sweeping landed.
+    """
+    return False
+
+
 @pytest.mark.asyncio
 async def test_a_byte_fired_pass_lands_inside_the_recovery_band(tmp_path):
     settings = CompactionSettings()
@@ -411,7 +422,9 @@ async def test_the_rendered_prefix_is_not_rewritten_between_passes(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_a_token_fired_pass_in_an_image_session_keeps_the_acceptance_band(tmp_path):
+async def test_a_token_fired_pass_in_an_image_session_keeps_the_acceptance_band(
+    tmp_path, monkeypatch
+):
     """Byte pressure is the key, not "the session has images".
 
     A pass the TOKEN term fired, on a request under the byte trigger, must do
@@ -431,6 +444,10 @@ async def test_a_token_fired_pass_in_an_image_session_keeps_the_acceptance_band(
     assert estimate_wire_bytes(history) < trigger, "the fixture is over the byte trigger"
     token_cut = api.find_cut_point(history, settings.keep_recent_tokens)
 
+    # Isolate snapcompact's post-sweep capture-elision band selection on this
+    # 14-frame stamped history (which only reached _plan_compaction unswept
+    # before generalized CapturedFrame sweeping).
+    monkeypatch.setattr(session, "_sweep_stale_outputs", _noop_sweep)
     plan = await session._plan_compaction(respect_threshold=True)
     assert isinstance(plan, _CompactionPlan), f"the token term did not plan a pass: {plan}"
     assert plan.cut == token_cut, "a pass with no byte pressure had its cut moved"
@@ -452,13 +469,18 @@ async def test_a_token_fired_pass_in_an_image_session_keeps_the_acceptance_band(
 
 
 @pytest.mark.asyncio
-async def test_a_pass_over_the_byte_trigger_elides_captures_to_the_landing_target(tmp_path):
+async def test_a_pass_over_the_byte_trigger_elides_captures_to_the_landing_target(
+    tmp_path, monkeypatch
+):
     """The other half of the key: over the byte trigger, the commit's elision
     budget and the cut's projection of it are the same landing figure."""
     settings = CompactionSettings()
     session = _make_session(tmp_path, compaction_settings=settings)
     await _grow(session, 20, stamp=True)
 
+    # Isolate snapcompact's post-sweep capture-elision landing budget on this
+    # 20-frame stamped history (pre-sweep now prunes generalized CapturedFrames).
+    monkeypatch.setattr(session, "_sweep_stale_outputs", _noop_sweep)
     plan = await session._plan_compaction(respect_threshold=True)
     assert isinstance(plan, _CompactionPlan)
     assert session._capture_elision_budget(api, plan) == _band(settings)
@@ -531,6 +553,9 @@ async def test_compaction_end_trigger_fields_never_re_run_the_decision(tmp_path,
     session.subscribe(events.append)
     await _grow(session, 14, stamp=True)  # token-fired, under the byte trigger
 
+    # Isolate trigger-field diagnostics on a token-fired stamped history without
+    # the generalized CapturedFrame pre-sweep dropping it below threshold first.
+    monkeypatch.setattr(session, "_sweep_stale_outputs", _noop_sweep)
     plan = await session._plan_compaction(respect_threshold=True)
     assert isinstance(plan, _CompactionPlan)
     real = api.should_compact

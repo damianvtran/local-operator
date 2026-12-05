@@ -84,12 +84,12 @@ from local_operator.tui.widgets.subagent_view import (
     HISTORY_UNAVAILABLE_NOTE,
     INSTRUCTION_ROWS,
     LEDGER_GONE_NOTE,
-    READ_ONLY_NOTE,
     TRAJECTORY_MAX_EVENTS,
     TRUNCATION_NOTE,
     InstructionBlock,
     SubagentView,
     _mark_consecutive_notices,
+    composer_note,
     entry_block,
     fold_trajectory,
     fold_transcript_entries,
@@ -105,6 +105,7 @@ from local_operator.tui.widgets.transcript import (
 )
 
 from ..harness.test_comms import FakeChild
+from .conftest import BOOT_DEADLOCK_GUARD_S
 from .test_band_panels import FakeSession, _async_factory, _fake_jobs, _Job
 
 
@@ -1364,6 +1365,13 @@ async def test_peer_keys_cycle_all_siblings_in_opposite_directions() -> None:
     async with app.run_test(size=(90, 28)) as pilot:
         view = await _open(pilot, app, jobs[1])
         assert view.job_id == "b"
+        # The letter keys navigate only while NO typist claims them: the
+        # composer addresses the child (docs/SUBAGENT_COMPOSER.md §4) and a
+        # focused composer keeps first refusal on every printable, exactly as
+        # the `?` legend yields to it. Clicking the page body (or any
+        # non-composer surface) is what this models.
+        app.screen.set_focus(None)
+        await pilot.pause()
 
         await pilot.press("]")
         await pilot.pause()
@@ -1511,11 +1519,12 @@ async def _wait_landing_settled(
     """Block until the initial landing has been DECIDED, then settled.
 
     The landing is the end of a deferred chain, not a state that exists when
-    the history worker returns: ``_settle_initial_landing`` re-arms the
-    one-shot inside a ``call_after_refresh``, ``_reconcile_current_body``
+    the history worker returns: ``_settle_initial_landing`` opens the
+    history gate inside a ``call_after_refresh``, ``_reconcile_current_body``
     schedules ``_schedule_landing_snap`` through another, and that schedules
-    ``_snap_landing_to_row_head`` through a third. Until the last of those
-    runs, the body is wherever sticky-tail following left it — which on a
+    ``_snap_landing_to_row_head`` through a third. If a registered row is
+    still missing from the layout, a layout publication resumes the snap.
+    Until it decides, the body is wherever sticky-tail following left it — on a
     short viewport is the raw tail, three rows into the wrapping notice.
 
     A fixed pause budget is a bet that the chain drains inside it. The bet
@@ -1622,7 +1631,7 @@ async def test_durable_history_opens_at_tail_and_pages_to_the_start(tmp_path) ->
         # recomputed on a later refresh, so a slow runner reads the previous
         # "loading earlier…" caption (CI shard 3, 3.12). Poll for the settled
         # caption rather than asserting on whichever frame arrives first.
-        settled = f"{HISTORY_START_NOTE} · {READ_ONLY_NOTE}"
+        settled = HISTORY_START_NOTE
         for _ in range(50):
             if view._state_hint.rendered().endswith(settled):
                 break
@@ -1654,6 +1663,11 @@ async def test_history_home_key_lands_on_newly_loaded_page(tmp_path) -> None:
         assert view._body.scroll_y >= view._body.max_scroll_y - 1
         before_max = view._body.max_scroll_y
 
+        # The composer addresses the child and holds the caret, so Home is a
+        # cursor key there; the page-back gesture belongs to the BODY (a click
+        # or the scroll hints move focus to it). Model that click.
+        view.focus_body()
+        await pilot.pause()
         await pilot.press("home")
         await _wait_history(pilot, view)
         for _ in range(5):
@@ -2018,6 +2032,8 @@ async def test_history_settles_tool_split_across_durable_page_boundary(tmp_path)
         await _wait_history(pilot, view)
         assert all(entry.key != "boundary-call" for entry in view._history_entries)
 
+        view.focus_body()  # Home pages the BODY; the composer holds the caret
+        await pilot.pause()
         await pilot.press("home")
         await _wait_history(pilot, view)
 
@@ -2918,7 +2934,7 @@ async def test_historical_attempt_opens_current_identity_and_restores_root_row()
 
 
 @pytest.mark.asyncio
-async def test_the_page_states_the_way_out_and_that_it_is_read_only() -> None:
+async def test_the_page_states_the_way_out_and_what_enter_does() -> None:
     """The complaint that started this was "there is no stated way out". The
     hint is chrome, not scrollback, so it cannot scroll away."""
     session = FakeSession()
@@ -2929,7 +2945,11 @@ async def test_the_page_states_the_way_out_and_that_it_is_read_only() -> None:
         hint = view.rendered_rows()[-1]
         assert "esc" in hint
         assert "back to conversation" in hint
-        assert "read-only" in hint
+        # The footer no longer claims `read-only`: the composer addresses the
+        # child (docs/SUBAGENT_COMPOSER.md §4) and the note says what Enter
+        # does to it instead.
+        assert "read-only" not in hint
+        assert composer_note(view.composer_state()) in hint
 
 
 @pytest.mark.asyncio
@@ -2946,10 +2966,10 @@ async def test_the_way_out_survives_a_terminal_too_narrow_for_the_sentence() -> 
 
 
 @pytest.mark.asyncio
-async def test_the_composer_refuses_input_while_the_page_is_open() -> None:
-    """Read-only, and visibly so: the editor keeps whatever was typed, takes
-    no more of it, and cannot hold focus — a caret blinking in a field that
-    ignores every key is the most misleading thing this mode could paint."""
+async def test_the_composer_addresses_the_child_while_the_page_is_open() -> None:
+    """LIVE, and visibly so (docs/SUBAGENT_COMPOSER.md §4): the composer keeps
+    its keyboard, its placeholder names the child, and the parent's half-typed
+    draft is parked under its own key rather than sent to the child."""
     session = FakeSession()
     session.jobs = _fake_jobs(_job_with(TRAJECTORY))
     app = OperatorApp(_async_factory(session))
@@ -2965,12 +2985,16 @@ async def test_the_composer_refuses_input_while_the_page_is_open() -> None:
         app._open_subagent_view("sub-1")
         await pilot.pause()
 
-        assert editor.read_only is True
-        assert editor.can_focus is False
+        assert editor.read_only is False
+        assert editor.can_focus is True
         assert app.screen.has_class(SUBAGENT_LAYOUT_CLASS)
-        before = editor.text
+        assert app._composer_target == "sub-1"
+        # The parent's draft is parked, not shown under the child's page.
+        assert editor.text == ""
+        assert app._composer_drafts[None][0] == "half-written prompt"
+        assert editor.placeholder == "Message audit the ingest path…"
         await pilot.press("x", "y", "z")
-        assert editor.text == before == "half-written prompt"
+        assert editor.text == "xyz"
 
 
 @pytest.mark.asyncio
@@ -3249,8 +3273,10 @@ async def test_a_long_transcript_scrolls_instead_of_stopping() -> None:
         assert body.virtual_size.height > body.size.height, "premise: this overflows"
         assert body.show_vertical_scrollbar is True
         assert isinstance(body, TranscriptView)
-        # Focus is on the body, so the keys the hint advertises reach it.
-        assert app.focused is body
+        # The caret rests in the composer, which ADDRESSES this child
+        # (docs/SUBAGENT_COMPOSER.md §4); the body still opens at its tail and
+        # the scroll hints/clicks move focus to it when the reader wants keys.
+        assert app.focused is app._editor()
         assert body.scroll_offset.y >= body.virtual_size.height - body.size.height - 2
 
 
@@ -3806,7 +3832,8 @@ async def test_only_the_hints_that_do_something_answer_the_pointer() -> None:
     app = OperatorApp(_async_factory(session))
     async with app.run_test(size=(120, 40)) as pilot:
         view = await _open(pilot, app, _job_with(TRAJECTORY))
-        assert view._state_hint.rendered().strip().endswith("read-only")
+        assert view._composer_hint.rendered().strip().endswith(composer_note(view.composer_state()))
+        assert not view._composer_hint.has_class("actionable")
         assert not view._state_hint.has_class("actionable")
         assert view._exit_hint.has_class("actionable")
         # This run's transcript fits the viewport, so paging is a no-op and
@@ -3826,8 +3853,8 @@ async def test_only_the_hints_that_do_something_answer_the_pointer() -> None:
         assert lit.plain == resting.plain, "hover changes ink, never the words"
         assert lit.spans != resting.spans, "an actionable hint answers the pointer"
 
-        await pilot.hover(view._state_hint)
-        assert view._state_hint._hovered is False, "an inert hint never lights"
+        await pilot.hover(view._composer_hint)
+        assert view._composer_hint._hovered is False, "an inert hint never lights"
         assert view._exit_hint._hovered is False, "and leaving restores the resting tone"
 
 
@@ -4670,6 +4697,41 @@ def _landing_owner_top(view: SubagentView) -> tuple[float, float | None]:
     return offset, owner_top
 
 
+async def _narrow_landing_fixture(tmp_path) -> tuple[FakeSession, _Job]:
+    transcript = Transcript(tmp_path / "child")
+    for index in range(20):
+        await transcript.append_message(
+            Message.assistant(f"durable {index}: applying the review fixes to the widget.")
+        )
+    events: list[dict[str, Any]] = []
+    # Two short live rows above the wrapping notice: enough that sticky-tail
+    # following overflows, not so many that the notice sits entirely
+    # below the fold. The notice itself is taller than the 9-row body,
+    # which is what puts a continuation line at the top of the viewport
+    # before the snap.
+    for index in range(2):
+        events.extend(_text(f"m{index}", f"Step {index}: applying the review fixes to the widget."))
+    events.append(_call("c1", "edit", path="local_operator/tui/widgets/subagent_view.py"))
+    events.append(
+        _result(
+            "c1",
+            "edit",
+            "Invalid arguments: argument 'edits' does not match type array",
+            is_error=True,
+        )
+    )
+    events.append(_long_error_notice())
+    job = _job_with(events, status="running")
+    session = FakeSession()
+    session.jobs = _fake_jobs(job)
+    # No owner-side runtime publication over the synthetic roster.
+    session.owns_runtime = False  # type: ignore[attr-defined]
+    session._subagent_comms = type(
+        "Comms", (), {"session_dir_of": lambda self, _job_id: transcript.directory}
+    )()
+    return session, job
+
+
 @pytest.mark.parametrize("late_batch_landing", [False, True])
 @pytest.mark.asyncio
 async def test_a_narrow_viewport_opens_on_a_row_head_not_a_wrap_fragment(
@@ -4715,35 +4777,7 @@ async def test_a_narrow_viewport_opens_on_a_row_head_not_a_wrap_fragment(
             delayed.append((body, was_at_tail, revision))
 
         monkeypatch.setattr(TranscriptView, "_land_on_tail", hold_landing)
-    transcript = Transcript(tmp_path / "child")
-    for index in range(20):
-        await transcript.append_message(
-            Message.assistant(f"durable {index}: applying the review fixes to the widget.")
-        )
-    events: list[dict[str, Any]] = []
-    # Two short live rows above the wrapping notice: enough that sticky-tail
-    # following overflows, not so many that the notice sits entirely
-    # below the fold. The notice itself is taller than the 9-row body,
-    # which is what puts a continuation line at the top of the viewport
-    # before the snap.
-    for index in range(2):
-        events.extend(_text(f"m{index}", f"Step {index}: applying the review fixes to the widget."))
-    events.append(_call("c1", "edit", path="local_operator/tui/widgets/subagent_view.py"))
-    events.append(
-        _result(
-            "c1",
-            "edit",
-            "Invalid arguments: argument 'edits' does not match type array",
-            is_error=True,
-        )
-    )
-    events.append(_long_error_notice())
-    job = _job_with(events, status="running")
-    session = FakeSession()
-    session.jobs = _fake_jobs(job)
-    session._subagent_comms = type(
-        "Comms", (), {"session_dir_of": lambda self, _job_id: transcript.directory}
-    )()
+    session, job = await _narrow_landing_fixture(tmp_path)
     app = OperatorApp(_async_factory(session))
     async with app.run_test(size=(62, 20)) as pilot:
         view = await _open(pilot, app, job)
@@ -4777,6 +4811,178 @@ async def test_a_narrow_viewport_opens_on_a_row_head_not_a_wrap_fragment(
             f"landed on {type(view._body.blocks()[0]).__name__} at {offset}, "
             f"not the wrapping notice at {notice.virtual_region.y}"
         )
+
+
+async def _exercise_initial_landing_publication(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, *, reader_intent: str | None = None
+) -> None:
+    """A real after-refresh landing can beat a registered row's Mount handler.
+
+    Keep the durable prepend's notice in Mount until the ordinary snap has
+    inspected a real layout without its region. Completing Mount makes
+    Textual lay it out again; there is no second history read or job update.
+    """
+    allow_history, allow_mount = asyncio.Event(), asyncio.Event()
+    loop = asyncio.get_running_loop()
+    attempted: asyncio.Future[tuple[float, float | None]] = loop.create_future()
+    landed: asyncio.Future[tuple[float, float | None]] = loop.create_future()
+    notice: NoticeBlock | None = None
+    read = subagent_view.load_transcript_page
+    settle = SubagentView._settle_initial_landing
+    snap = SubagentView._snap_landing_to_row_head
+
+    async def hold_history(*args, **kwargs):
+        await allow_history.wait()
+        return await read(*args, **kwargs)
+
+    async def hold_notice_mount(block: NoticeBlock) -> None:
+        if block is notice:
+            await allow_mount.wait()
+
+    def observe_snap(view: SubagentView, generation: int) -> None:
+        snap(view, generation)
+        if notice is not None and not notice.is_mounted and not view._initial_tail_pending:
+            if not attempted.done():
+                attempted.set_result(_landing_owner_top(view))
+
+    def schedule_landing_on_unpublished_layout(view: SubagentView) -> None:
+        nonlocal notice
+        notice = next(block for block in view._body.blocks() if isinstance(block, NoticeBlock))
+        signal = view.screen.screen_layout_refresh_signal
+
+        def on_layout(_screen) -> None:
+            if view._body.virtual_size.height <= trajectory_height:
+                return
+            signal.unsubscribe(view._body)
+            # Only enqueue the real after-refresh work here. It runs in
+            # Textual's normal callback drain, not reentrantly inside layout.
+            settle(view)
+
+        signal.subscribe(view._body, on_layout, immediate=True)
+        view.refresh(layout=True)
+
+    monkeypatch.setattr(subagent_view, "load_transcript_page", hold_history)
+    monkeypatch.setattr(NoticeBlock, "on_mount", hold_notice_mount, raising=False)
+    monkeypatch.setattr(
+        SubagentView, "_settle_initial_landing", schedule_landing_on_unpublished_layout
+    )
+    monkeypatch.setattr(SubagentView, "_snap_landing_to_row_head", observe_snap)
+    session, job = await _narrow_landing_fixture(tmp_path)
+    app = OperatorApp(_async_factory(session))
+    async with app.run_test(size=(62, 20)) as pilot:
+        view = await _open(pilot, app, job)
+        await _wait_geometry_settled(pilot, view._body)
+        trajectory_height = view._body.virtual_size.height
+        assert trajectory_height > 0 and view._initial_tail_pending
+        signal = view.screen.screen_layout_refresh_signal
+        # Isolate publication from the 1 Hz job tick, then deliver the real
+        # refresh ourselves. A refresh must not undo what publication respected.
+        refresh_subagent_view = app._refresh_subagent_view
+        monkeypatch.setattr(app, "_refresh_subagent_view", lambda *_: None)
+        try:
+            async with asyncio.timeout(BOOT_DEADLOCK_GUARD_S):
+                allow_history.set()
+                early_offset, early_owner = await attempted
+                assert early_owner is None and early_offset == view._body.max_scroll_y
+                assert notice is not None
+                delayed_notice = notice
+                if reader_intent is not None:
+                    assert view._cancel_landing_wake is not None, "the publication wake never armed"
+                    body = view._body
+                    anchor = body._tail_anchor
+                    revision = anchor.release_revision
+                    if reader_intent == "end":
+                        # Run the reader's native End binding without Pilot.press's
+                        # screen-wide drain: it waits for the Mount we are holding.
+                        assert await app.run_action("scroll_end", body)
+                        assert anchor.following and anchor.release_revision == revision
+                        assert view._cancel_landing_wake is None
+                    else:
+                        # The anchor can be released and reacquired before a
+                        # queued observer runs. `following` alone misses that.
+                        anchor.release()
+                        anchor.acquire()
+                        assert anchor.following and anchor.release_revision != revision
+
+                def on_publication(_screen) -> None:
+                    if delayed_notice.is_mounted:
+                        # Observe after the product subscriber on the same
+                        # pump; don't touch compositor geometry before it runs.
+                        view.call_next(record_landing)
+
+                def record_landing() -> None:
+                    region = delayed_notice.virtual_region
+                    if not landed.done() and region.y < early_offset < region.bottom:
+                        signal.unsubscribe(view._body)
+                        landed.set_result(_landing_owner_top(view))
+
+                signal.subscribe(view._body, on_publication, immediate=True)
+                allow_mount.set()
+                offset, owner = await landed
+                if reader_intent is None:
+                    assert (
+                        offset == owner == delayed_notice.virtual_region.y
+                    ), f"publishing the notice left a wrap fragment at {offset} (head {owner})"
+                else:
+                    assert (early_offset, owner) == (26, 25)
+                    assert (
+                        offset == early_offset and owner == delayed_notice.virtual_region.y
+                    ), f"the publication wake displaced the reader: {early_offset} -> {offset}"
+                    assert view._cancel_landing_wake is None
+                    monkeypatch.setattr(app, "_refresh_subagent_view", refresh_subagent_view)
+                    app._refresh_subagent_view()
+                    # The ordinary repaint queues its snap two callbacks deep.
+                    # Observe after both callbacks, even if no snap is needed.
+                    refreshed: asyncio.Future[tuple[float, float | None]] = loop.create_future()
+                    view.call_after_refresh(
+                        lambda: view.call_after_refresh(
+                            lambda: refreshed.set_result(_landing_owner_top(view))
+                        )
+                    )
+                    assert await refreshed == (early_offset, delayed_notice.virtual_region.y), (
+                        f"normal refresh displaced the reader: expected {early_offset} "
+                        f"over head {owner}, got {refreshed.result()}"
+                    )
+        finally:
+            signal.unsubscribe(view._body)
+            allow_history.set()
+            allow_mount.set()
+
+
+@pytest.mark.asyncio
+async def test_initial_landing_wakes_when_the_notice_region_is_published(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _exercise_initial_landing_publication(tmp_path, monkeypatch)
+
+
+@pytest.mark.parametrize("reader_intent", ["end", "anchor-release"])
+@pytest.mark.asyncio
+async def test_initial_landing_publication_respects_reader_intent(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, reader_intent: str
+) -> None:
+    await _exercise_initial_landing_publication(tmp_path, monkeypatch, reader_intent=reader_intent)
+
+
+@pytest.mark.asyncio
+async def test_initial_landing_leaves_a_fully_mapped_gap_pending(tmp_path) -> None:
+    session, job = await _narrow_landing_fixture(tmp_path)
+    app = OperatorApp(_async_factory(session))
+    async with app.run_test(size=(62, 22)) as pilot:
+        view = await _open(pilot, app, job)
+        await _wait_history(pilot, view)
+        await _wait_geometry_settled(pilot, view._body)
+        assert not view._initial_tail_pending
+        assert view._body.max_scroll_y > 0
+        for block in view._body.blocks():
+            if block.display:
+                view.screen.find_widget(block)  # every displayed row is published
+        offset, owner = _landing_owner_top(view)
+        assert owner is None and offset == view._body.max_scroll_y
+        assert view._landing_snap_pending
+        view._snap_landing_to_row_head(view._history_generation)
+        assert _landing_owner_top(view) == (offset, None)
+        assert view._landing_snap_pending and view._cancel_landing_wake is None
 
 
 @pytest.mark.asyncio
@@ -5380,7 +5586,7 @@ async def test_a_persistently_failing_probe_costs_no_extra_reads_per_refresh(
 
         # And the reader sees one stable, truthful note throughout — no blink
         # between the absence and an error nobody asked to hear about.
-        assert footers == {f"{HISTORY_UNAVAILABLE_NOTE} · {READ_ONLY_NOTE}"}, footers
+        assert footers == {HISTORY_UNAVAILABLE_NOTE}, footers
 
 
 @pytest.mark.asyncio
@@ -5457,7 +5663,7 @@ async def test_follower_pages_durable_history_from_the_projected_session_dir(
                 await _wait_history(pilot, view)
             assert len(view._history_ids) == 120, shape
             assert f"{shape} durable 0" in " ".join(view.rendered_rows()), shape
-            settled = f"{HISTORY_START_NOTE} · {READ_ONLY_NOTE}"
+            settled = HISTORY_START_NOTE
             for _ in range(50):
                 if view._state_hint.rendered().endswith(settled):
                     break
@@ -5574,7 +5780,7 @@ async def test_a_restored_swept_child_pages_its_transcript_on_a_follower(
             await _wait_history(pilot, view)
         assert len(view._history_ids) == 140
         assert "durable 0" in " ".join(view.rendered_rows())
-        settled = f"{HISTORY_START_NOTE} · {READ_ONLY_NOTE}"
+        settled = HISTORY_START_NOTE
         for _ in range(50):
             if view._state_hint.rendered().endswith(settled):
                 break

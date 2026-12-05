@@ -30,14 +30,17 @@ def test_closed_gate_drops_the_op_both_properties_and_the_clause(monkeypatch) ->
     opened = _schema(monkeypatch, True)
     closed_props = closed.parameters["properties"]
     opened_props = opened.parameters["properties"]
-    assert "vault_resolve" not in closed_props["op"]["enum"]
-    assert "vault_id" not in closed_props and "item_id" not in closed_props
+    for op in secret_tool._VAULT_OPS:
+        assert op not in closed_props["op"]["enum"]
+        assert op in opened_props["op"]["enum"]
+    for prop in secret_tool._VAULT_PROPERTIES:
+        assert prop not in closed_props
+        assert prop in opened_props
     assert "Vault" not in closed.description
-    # Open: the op and both properties, and the one scoping clause.
-    assert "vault_resolve" in opened_props["op"]["enum"]
-    assert {"vault_id", "item_id"} <= set(opened_props)
-    assert len(opened_props) - len(closed_props) == 2
-    assert len(opened_props["op"]["enum"]) - len(closed_props["op"]["enum"]) == 1
+    assert len(opened_props) - len(closed_props) == len(secret_tool._VAULT_PROPERTIES)
+    assert len(opened_props["op"]["enum"]) - len(closed_props["op"]["enum"]) == len(
+        secret_tool._VAULT_OPS
+    )
     assert "teammate shared" in opened.description and "store/retrieve" in opened.description
 
 
@@ -94,19 +97,25 @@ async def test_a_resolved_value_lands_untrimmed_in_the_session_store_and_nowhere
     )
 
     assert not result.is_error, result.text
-    # Byte for byte (not trimmed), under the forced VAULT_ namespace.
-    assert store.credential_env() == {"RADIENT_VAULT_DEPLOY_KEY": CANARY}
-    assert [c.source for c in store.list_credentials()] == ["vault"]
+    # Byte for byte (not trimmed), under the forced VAULT_ namespace, plus the
+    # companion _USERNAME credential when the Vault item carries a username.
+    assert store.credential_env() == {
+        "RADIENT_VAULT_DEPLOY_KEY": CANARY,
+        "RADIENT_VAULT_DEPLOY_KEY_USERNAME": "deploy",
+    }
+    assert [c.source for c in store.list_credentials()] == ["vault", "vault"]
     core = CANARY.strip()
     # Not in the receipt, its details, the log, or anything the model replays.
     assert core not in result.text
     assert core not in repr(result.details)
     assert core not in caplog.text
-    assert "deploy" not in result.text  # the username is not returned either
+    assert "deploy" not in result.text  # the username value is not returned either
     assert "$RADIENT_VAULT_DEPLOY_KEY" in result.text
+    assert "$RADIENT_VAULT_DEPLOY_KEY_USERNAME" in result.text
     # Output that prints the value without its trailing newline is still scrubbed.
     assert core in store.redaction_values()
     assert core not in store.redact(f"echo {core}")
+    assert "deploy" not in store.redact("user=deploy")
 
 
 def _wire_resolve(monkeypatch, value: str = "v-1") -> Transport:
@@ -220,5 +229,69 @@ async def test_list_hides_the_delegation_seed(config_dir) -> None:
 
 def test_the_module_keeps_one_gating_convention() -> None:
     # The vault drop mirrors agent_tool._org_schema; no second mechanism.
-    assert secret_tool._VAULT_OPS == ("vault_resolve",)
-    assert secret_tool._VAULT_PROPERTIES == ("vault_id", "item_id")
+    assert secret_tool._VAULT_OPS == ("vault_resolve", "vault_share")
+    assert secret_tool._VAULT_PROPERTIES == (
+        "vault_id",
+        "item_id",
+        "source_secret",
+        "kind",
+        "ttl_seconds",
+        "source_username_secret",
+        "username",
+    )
+
+
+@pytest.mark.asyncio
+async def test_username_key_in_env_or_non_vault_store_refuses_before_mint(
+    config_dir, open_gate, monkeypatch
+) -> None:
+    """Both os.environ and non-vault session collisions on ``<KEY>_USERNAME``
+    must refuse BEFORE minting a single-use challenge."""
+
+    transport = _wire_resolve(monkeypatch)
+    monkeypatch.setenv("RADIENT_VAULT_GH_USERNAME", "inherited-user")
+    store = VariableStore()
+    refused_env = await _call(ToolContext(variables=store), vault_id=VAULT, item_id=ITEM, name="GH")
+    assert refused_env.is_error and "environment" in refused_env.text
+    assert transport.calls == []
+    assert store.credential_names() == []
+
+    monkeypatch.delenv("RADIENT_VAULT_GH_USERNAME")
+    store.store_credential("RADIENT_VAULT_GH_USERNAME", "operator-user", "command")
+    refused_store = await _call(
+        ToolContext(variables=store), vault_id=VAULT, item_id=ITEM, name="GH"
+    )
+    assert refused_store.is_error and "not replaced" in refused_store.text
+    assert transport.calls == []
+    assert store.credential_env() == {"RADIENT_VAULT_GH_USERNAME": "operator-user"}
+
+
+@pytest.mark.asyncio
+async def test_re_resolving_same_name_without_username_forgets_stale_vault_username(
+    config_dir, open_gate, monkeypatch
+) -> None:
+    """S-4 regression: replacing a Vault credential that carried a username
+    with one that has no username must drop the stale ``_USERNAME`` binding."""
+
+    transport = Transport(
+        answers=[
+            (200, mint_answer()),
+            (200, {"value": "first-secret", "username": "old-bot", "expires_at": None}),
+            (200, mint_answer()),
+            (200, {"value": "second-secret", "username": None, "expires_at": None}),
+        ]
+    )
+    monkeypatch.setitem(
+        resolve.resolve_item.__kwdefaults__, "client_factory", lambda _root: make_client(transport)
+    )
+    store = VariableStore()
+    ctx = ToolContext(variables=store)
+    first = await _call(ctx, vault_id=VAULT, item_id=ITEM, name="deploy")
+    assert not first.is_error, first.text
+    assert store.credential_env() == {
+        "RADIENT_VAULT_DEPLOY": "first-secret",
+        "RADIENT_VAULT_DEPLOY_USERNAME": "old-bot",
+    }
+    second = await _call(ctx, vault_id=VAULT, item_id=ITEM, name="deploy")
+    assert not second.is_error, second.text
+    assert store.credential_env() == {"RADIENT_VAULT_DEPLOY": "second-secret"}

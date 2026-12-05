@@ -44,7 +44,7 @@ class _Fixture:
         self.memberships: list[dict[str, Any]] = []
         self.status: dict[str, Any] = {"status": "sharing"}
         self.grant_reply: tuple[int, dict[str, Any]] = (201, {"result": {"consent": {}}})
-        self.revoke_reply: tuple[int, dict[str, Any]] = (200, {"result": {"revoked": True}})
+        self.revoke_reply: tuple[int, dict[str, Any] | bytes] = (200, {"result": {"revoked": True}})
         self.lock = threading.Lock()
         # Set by ``fixture_server`` once the server is bound to its ephemeral port.
         self.base = ""
@@ -59,8 +59,8 @@ def _handler(fx: _Fixture) -> type[BaseHTTPRequestHandler]:
         def log_message(self, format: str, *args: Any) -> None:  # quiet
             return
 
-        def _reply(self, status: int, body: dict[str, Any]) -> None:
-            raw = json.dumps(body).encode()
+        def _reply(self, status: int, body: dict[str, Any] | bytes) -> None:
+            raw = body if isinstance(body, bytes) else json.dumps(body).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(raw)))
@@ -76,6 +76,9 @@ def _handler(fx: _Fixture) -> type[BaseHTTPRequestHandler]:
                 "path": parsed.path,
                 "query": parse_qs(parsed.query),
                 "headers": {k.lower(): v for k, v in self.headers.items()},
+                "epoch_headers": [
+                    k for k in self.headers.keys() if k.lower() == "radient-guard-epoch"
+                ],
                 "body": json.loads(body) if body else None,
             }
             with fx.lock:
@@ -96,7 +99,10 @@ def _handler(fx: _Fixture) -> type[BaseHTTPRequestHandler]:
             if entry["path"] == "/v1/guard/consents":
                 self._reply(*fx.grant_reply)
             elif entry["path"] == "/v1/guard/consents/revoke":
-                self._reply(*fx.revoke_reply)
+                if entry["headers"].get("authorization") != "Bearer jwt-person":
+                    self._reply(401, {"code": "unauthorized"})
+                else:
+                    self._reply(*fx.revoke_reply)
             else:
                 self._reply(404, {"error": "refused", "code": "not_found"})
 
@@ -485,6 +491,7 @@ def test_revoke_is_jwt_only_sticky_and_noticed(config_dir: Path, fixture_server:
         {"tenant": TENANT},
     )
     assert "signature" not in json.dumps(revoke["body"])
+    assert "radient-guard-epoch" not in revoke["headers"]
     assert _state(host) == "revoked"
     assert host.sticky(TENANT) == "revoked"
     assert host.offer(C.ConsentOffer.from_wire(_offer(collection_rev=2))).status == (
@@ -505,6 +512,96 @@ def test_revoke_that_cannot_reach_radient_stays_pending_and_retries(
     fixture_server.revoke_reply = (200, {"result": {}})
     host.retry_pending_revokes()
     assert _state(host) == "revoked"
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "confirmed"),
+    [
+        pytest.param(
+            200,
+            {"result": {"namespace_epoch": 2, "revocation_gen": 1, "revoked_consents": 0}},
+            True,
+            id="committed",
+        ),
+        pytest.param(200, {"result": {"namespace_epoch": 1}}, False, id="lower"),
+        pytest.param(200, {"result": {"namespace_epoch": 3}}, False, id="higher"),
+        pytest.param(200, {"result": {"tenant_id": TENANT}}, False, id="scoped-no-op"),
+        pytest.param(200, {"result": {"revoked": True}}, False, id="older-server"),
+        pytest.param(200, {"namespace_epoch": 2}, False, id="not-nested"),
+        pytest.param(200, {"result": {"namespace_epoch": "2"}}, False, id="string"),
+        pytest.param(200, {"result": {"namespace_epoch": 2.0}}, False, id="float"),
+        pytest.param(200, {"result": {"namespace_epoch": True}}, False, id="bool"),
+        pytest.param(200, {"result": {"namespace_epoch": 0}}, False, id="zero"),
+        pytest.param(200, {"result": [2]}, False, id="malformed-result"),
+        pytest.param(200, b'{"result":', False, id="malformed-json"),
+        pytest.param(
+            200, b'{"result":{"namespace_epoch":1,"namespace_epoch":2}}', False, id="ambiguous"
+        ),
+        pytest.param(
+            200, b'{"result":{"namespace_epoch":2,"extra":NaN}}', False, id="non-json-constant"
+        ),
+        pytest.param(202, {"result": {"namespace_epoch": 2}}, False, id="not-committed-status"),
+        pytest.param(404, {"code": "guard_not_available"}, False, id="refused"),
+    ],
+)
+def test_epoch_stop_requires_committed_echo_over_http(
+    config_dir: Path,
+    fixture_server: _Fixture,
+    status: int,
+    body: dict[str, Any] | bytes,
+    confirmed: bool,
+) -> None:
+    host = _host(config_dir, fixture_server, CountingKeyStore())
+    host.offer(C.ConsentOffer.from_wire(_offer()))
+    host.accept(TENANT, 1, capability=True, signature=None, source="tui")
+    assert host._observe_namespace(C._AuthenticatedNamespaceStatus(2)) is not None
+    fixture_server.revoke_reply = (status, body)
+
+    assert host.revoke(TENANT).status == ("revoked" if confirmed else "failed")
+    calls = [r for r in fixture_server.guard_requests() if r["path"].endswith("/revoke")]
+    assert len(calls) == 1
+    assert (calls[0]["method"], calls[0]["path"], calls[0]["body"]) == (
+        "POST",
+        "/v1/guard/consents/revoke",
+        {"tenant": TENANT},
+    )
+    assert calls[0]["headers"]["authorization"] == "Bearer jwt-person"
+    assert calls[0]["epoch_headers"] == ["Radient-Guard-Epoch"]
+    assert calls[0]["headers"]["radient-guard-epoch"] == "2"
+    assert "origin" not in calls[0]["headers"]
+    assert host.sticky(TENANT) == "revoked"
+    assert _state(host) == ("revoked" if confirmed else "revoke_pending")
+    assert [n["kind"] for n in host.notices()] == (["grant", "revoke"] if confirmed else ["grant"])
+
+
+@pytest.mark.parametrize(
+    ("epoch", "echo", "status"),
+    [(1, True, "failed"), (2**63 - 1, 2**63 - 1, "revoked")],
+)
+def test_epoch_stop_does_not_coerce_epoch_values(
+    config_dir: Path, fixture_server: _Fixture, epoch: int, echo: object, status: str
+) -> None:
+    host = C.GuardConsentHost(config_dir, transport=_client(fixture_server), mirror=False)
+    assert host._observe_namespace(C._AuthenticatedNamespaceStatus(epoch)) is not None
+    fixture_server.revoke_reply = (200, {"result": {"namespace_epoch": echo}})
+
+    assert host.revoke(TENANT).status == status
+    assert fixture_server.guard_requests()[0]["headers"]["radient-guard-epoch"] == str(epoch)
+    assert host.sticky(TENANT) == "revoked"
+    assert [n["kind"] for n in host.notices()] == (["revoke"] if status == "revoked" else [])
+
+
+def test_epoch_stop_cannot_bypass_auth(config_dir: Path, fixture_server: _Fixture) -> None:
+    client = RadientClient(
+        api_key=SecretStr("jwt-wrong-fixture-person"), base_url=fixture_server.base
+    )
+    host = C.GuardConsentHost(config_dir, transport=client, mirror=False)
+    assert host._observe_namespace(C._AuthenticatedNamespaceStatus(2)) is not None
+    fixture_server.revoke_reply = (200, {"result": {"namespace_epoch": 2}})
+
+    assert host.revoke(TENANT).code == "unauthorized"
+    assert host.sticky(TENANT) == "revoked" and host.notices() == []
+    assert fixture_server.guard_requests()[0]["headers"]["radient-guard-epoch"] == "2"
 
 
 def test_console_revoke_observed_on_accept_is_sticky(
@@ -592,7 +689,8 @@ class _Hooked:
             raise self.grant_error
         return {"consent": {}}
 
-    def guard_revoke(self, tenant_id: str) -> dict[str, Any]:
+    def guard_revoke(self, tenant_id: str, *, namespace_epoch: int | None = None) -> dict[str, Any]:
+        assert namespace_epoch is None  # These grant races use the legacy writer.
         self.calls.append("revoke")
         return {"revoked": True}
 

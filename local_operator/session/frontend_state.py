@@ -1187,6 +1187,14 @@ _FRONTEND_LOCAL_SLASHES = {
     # list the runtime host's PR ledger while the user is looking at this
     # screen — `/import`'s wrong-machine answer, with nothing written.
     "review",
+    # `/ask` moves the ask list THIS terminal is drawing — it puts that list's
+    # cursor on a row, drops the fleet scope for this conversation's, switches
+    # the All filter, and paints the receipt beside it. There is no equivalent
+    # on the runtime: routed there it would move a cursor in a list nobody is
+    # looking at and answer with a notice on a screen that has no terminal
+    # under it. Same argument `/keys` and `/view` make — the surface is here,
+    # so the command is here.
+    "ask",
     # Reads and WRITES THIS process's live wake scheduler: the rows are the
     # ones this terminal's runtime armed, and `set_wake_schedules` re-arms them
     # here. Routed to a follower's runtime it would list and rewrite wakes on
@@ -3312,6 +3320,18 @@ class JobState(BaseModel):
     # Child plans are detail payloads, not roster metadata. None is unavailable;
     # an empty list is an authoritative clear and must never restore a stale plan.
     todos: list[dict[str, Any]] | None = None
+    #: The subagent composer's live facts (docs/SUBAGENT_COMPOSER.md §3.5):
+    #: whether the child is mid-provider-call, how many operator/parent steers
+    #: sit on its queue, whether a send lands WITHOUT ``resume`` (live or
+    #: pending), and whether it is paused (resumable). Three booleans and one
+    #: int per row — measured +3,850 B for 50 rows (77 B/row; the whole 50-row
+    #: roster is 41.5 kB, 3.96% of the 1 MiB socket line).
+    #: Stamped by ``_with_lineage`` from comms; a runtime that predates them
+    #: leaves the defaults, which read as "not accepting input".
+    streaming: bool = False
+    queued_steers: int = 0
+    input_ready: bool = False
+    paused: bool = False
 
     @model_validator(mode="before")
     @classmethod
@@ -10371,11 +10391,26 @@ def _with_lineage(job: JobState, comms: Any) -> JobState:
     # ``SnapshotSubagentComms`` turns it back into a ``Path``; the runtime-side
     # view never reads this field, it asks the live registry directly.
     session_dir = getattr(node, "session_dir", None)
+    # The composer facts ride the same stamp (§3.5): comms is the only reader
+    # of the live child's streaming flag and steering queue.
+    facts_of = getattr(comms, "composer_facts", None)
+    facts: dict[str, Any] = {}
+    if callable(facts_of):
+        try:
+            # The roster row IS the resolved job (``status`` is all the
+            # pending test reads), so no second ledger lookup per tick.
+            facts = dict(cast(Callable[..., dict[str, Any]], facts_of)(job.id, job=job) or {})
+        except Exception:  # noqa: BLE001 — a dead probe keeps the row's defaults
+            facts = {}
     return job.model_copy(
         update={
             "parent_job_id": getattr(node, "parent_job_id", None),
             "session_id": getattr(node, "session_id", None),
             "session_dir": str(session_dir) if session_dir is not None else None,
+            "streaming": bool(facts.get("streaming", False)),
+            "queued_steers": int(facts.get("queued_steers", 0) or 0),
+            "input_ready": bool(facts.get("input_ready", False)),
+            "paused": bool(facts.get("paused", False)),
             # Launch-row reconciliation identity. From the NODE, not the job
             # row: a live job knows only its own attempt, while the node
             # carries every attempt #314 collapsed into this record. The job's
@@ -10700,10 +10735,10 @@ def ask_wire(session: Any) -> tuple[list[dict[str, Any]] | None, int | None]:
     a runtime that cannot answer at all is ``(None, None)``; the split is the
     WIRE FIX's capability contract, spelled out below.
 
-    The single derivation every publisher uses (``Session.publish_ask_state``,
-    ``refresh_from_session``, the aggregate routes through the index), so the
-    frontend state, the projection and the list rows cannot disagree about which
-    asks are OUTSTANDING.
+    Both conversation publishers (``Session.publish_ask_state`` and the runtime
+    projection refresh) use the same fold. The durable index is a separate view:
+    native Team Bridge requests stay available to the Requests inbox without
+    becoming conversation cards or contributing to ``asks_open`` here.
 
     THE TALLY IS THE OUTSTANDING SET, which is ``open`` alone: an ask settles
     once the agent is told — by its deadline (``timed_out``, #2388) or by an
@@ -10764,16 +10799,20 @@ def ask_wire(session: Any) -> tuple[list[dict[str, Any]] | None, int | None]:
         # longer shows. Read off the queue, because the queue knows the config
         # directory its log lives under.
         window = getattr(queue, "lapsed_visible_ms", None)
+        options: dict[str, Any] = {"drafts": True}
+        if callable(window):
+            options["lapsed_visible_ms"] = window()
         try:
-            if callable(window):
-                rows = [
-                    dict(row)
-                    for row in cast("Any", folder(drafts=True, lapsed_visible_ms=window()))
-                ]
-            else:
-                rows = [dict(row) for row in cast("Any", folder(drafts=True))]
+            rows = [dict(row) for row in cast("Any", folder(**options, conversation_only=True))]
         except TypeError:
-            rows = [dict(row) for row in cast("Any", folder())]
+            # A pre-flag queue may still support drafts and the lapsed window.
+            # Its fold may already be capped, but never publish its native rows.
+            try:
+                legacy_rows = folder(**options)
+            except TypeError:
+                legacy_rows = folder()
+            rows = [dict(row) for row in cast("Any", legacy_rows)]
+            rows = [row for row in rows if not store.is_native_bridge_request(row)]
     except Exception:  # noqa: BLE001 — the same rule: absence, never a false zero
         logger.debug("ask: could not fold the queue for the wire", exc_info=True)
         return None, None

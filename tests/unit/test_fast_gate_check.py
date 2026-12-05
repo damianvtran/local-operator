@@ -418,7 +418,7 @@ HOURLY = (
     "--event",
     "schedule",
     "--schedule",
-    "41 * * * *",
+    "41 */6 * * *",
     "--ref",
     "refs/heads/main",
     "--sha",
@@ -802,3 +802,336 @@ def test_link_to_another_origin_is_never_followed(serve, tmp_path):
     api = serve(routes)
     code, out, o = cli(api, tmp_path, *PUSH)
     assert (code, o["superseded"]) == (0, "false") and "off the GitHub API origin" in out
+
+
+# --- release-bump paradox fix (GH #4074) -----------------------------------
+
+PARENT_SHA = "d" * 40
+BUMP_PATCH = '@@ -5,3 +5,3 @@\n-version = "0.113.27"\n+version = "0.113.28"'
+GREEN_BATCH = jobs(
+    ("changes", "success"),
+    ("precondition", "success"),
+    *(("test (3.13, " + str(i) + ")", "success") for i in range(6)),
+    ("tui-e2e (ubuntu-latest, 0)", "success"),
+    ("tui-e2e (ubuntu-latest, 1)", "success"),
+    ("Merge gate (full suite)", "success"),
+)
+
+
+def _bump_commit(
+    *,
+    subject: str = "chore(release): bump version to 0.113.28",
+    parent: str = PARENT_SHA,
+    files: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    return {
+        "sha": SHA,
+        "parents": [{"sha": parent}],
+        "commit": {"message": subject},
+        "files": (
+            files
+            if files is not None
+            else [
+                {
+                    "filename": "pyproject.toml",
+                    "status": "modified",
+                    "changes": 2,
+                    "patch": BUMP_PATCH,
+                }
+            ]
+        ),
+    }
+
+
+@pytest.mark.parametrize("parent_jobs", [GREEN_FULL, GREEN_BATCH])
+def test_verified_release_bump_skips_heavy_jobs_when_parent_is_green(serve, tmp_path, parent_jobs):
+    """Release-bump paradox fix: skip full suite when HEAD^ already has a green verdict."""
+    routes = {
+        f"/repos/{REPO}/commits/{SHA}": _bump_commit(),
+        REFS: [],
+        f"/repos/{REPO}/actions/workflows/full-suite.yml/runs?head_sha={PARENT_SHA}": {
+            "workflow_runs": [full_run(77, sha=PARENT_SHA)]
+        },
+        attempt(77): parent_jobs,
+    }
+    code, out, o = cli(serve(routes), tmp_path, *PUSH)
+    assert (code, o["ok"], o["superseded"], o["release_bump_skip"]) == (
+        0,
+        "false",
+        "false",
+        "true",
+    )
+    assert "RELEASE BUMP SKIP" in out and PARENT_SHA in out
+
+
+@pytest.mark.parametrize(
+    "parent_runs,parent_job_map",
+    [
+        ([], {}),  # HEAD^ never ran full-suite
+        ([full_run(77, sha=PARENT_SHA, event="push")], {77: BATCHED}),  # HEAD^ was only BATCHED
+        ([full_run(77, sha=PARENT_SHA, conclusion="failure")], {77: RED_FULL}),  # HEAD^ is red
+    ],
+)
+def test_verified_release_bump_runs_full_suite_when_parent_is_not_green(
+    serve, tmp_path, parent_runs, parent_job_map
+):
+    routes = {
+        f"/repos/{REPO}/commits/{SHA}": _bump_commit(),
+        REFS: [],
+        f"/repos/{REPO}/actions/workflows/full-suite.yml/runs?head_sha={PARENT_SHA}": {
+            "workflow_runs": parent_runs
+        },
+        **{attempt(r): b for r, b in parent_job_map.items()},
+    }
+    code, out, o = cli(serve(routes), tmp_path, *PUSH)
+    assert (code, o["ok"], o["superseded"], o["release_bump_skip"]) == (
+        0,
+        "true",
+        "false",
+        "false",
+    ), out
+
+
+def test_release_commit_touching_extra_file_or_non_version_line_runs_in_full(serve, tmp_path):
+    for files in (
+        [
+            {"filename": "pyproject.toml", "status": "modified", "changes": 2, "patch": BUMP_PATCH},
+            {
+                "filename": "local_operator/cli.py",
+                "status": "modified",
+                "changes": 1,
+                "patch": "+x",
+            },
+        ],
+        [
+            {
+                "filename": "pyproject.toml",
+                "status": "modified",
+                "changes": 2,
+                "patch": '@@ -1,2 +1,2 @@\n-dependencies = ["a"]\n+dependencies = ["b"]',
+            }
+        ],
+    ):
+        routes = {
+            f"/repos/{REPO}/commits/{SHA}": _bump_commit(files=files),
+            REFS: [],
+            f"/repos/{REPO}/actions/workflows/full-suite.yml/runs?head_sha={PARENT_SHA}": {
+                "workflow_runs": [full_run(77, sha=PARENT_SHA)]
+            },
+            attempt(77): GREEN_FULL,
+        }
+        code, _, o = cli(serve(routes), tmp_path, *PUSH)
+        assert (code, o["ok"], o["release_bump_skip"]) == (0, "true", "false")
+
+
+def test_tagged_release_bump_still_runs_in_full(serve, tmp_path):
+    routes = {
+        f"/repos/{REPO}/commits/{SHA}": _bump_commit(),
+        REFS: [lightweight(SHA, "v0.113.28")],
+        f"/repos/{REPO}/actions/workflows/full-suite.yml/runs?head_sha={PARENT_SHA}": {
+            "workflow_runs": [full_run(77, sha=PARENT_SHA)]
+        },
+        attempt(77): GREEN_FULL,
+    }
+    code, _, o = cli(serve(routes), tmp_path, *PUSH)
+    assert (code, o["ok"], o["release_bump_skip"]) == (0, "true", "false")
+
+
+def test_release_check_accepts_green_parent_for_verified_release_bump(serve, tmp_path):
+    routes = {
+        FULL: {"workflow_runs": []},
+        f"/repos/{REPO}/commits/{SHA}": _bump_commit(),
+        f"/repos/{REPO}/actions/workflows/full-suite.yml/runs?head_sha={PARENT_SHA}": {
+            "workflow_runs": [full_run(77, sha=PARENT_SHA)]
+        },
+        attempt(77): GREEN_BATCH,
+    }
+    code, out, _ = cli(serve(routes), tmp_path, *RELEASE)
+    assert code == 0 and "RELEASE CHECK OK" in out and PARENT_SHA in out, out
+
+
+def test_batch_cron_skips_release_bump_tip_when_parent_already_covered(serve, tmp_path):
+    routes = {
+        FULL: {"workflow_runs": []},
+        f"/repos/{REPO}/commits/{SHA}": _bump_commit(),
+        f"/repos/{REPO}/actions/workflows/full-suite.yml/runs?head_sha={PARENT_SHA}": {
+            "workflow_runs": [full_run(77, sha=PARENT_SHA)]
+        },
+        attempt(77): GREEN_BATCH,
+    }
+    code, out, o = cli(serve(routes), tmp_path, *HOURLY, "--run-id", str(ME))
+    assert (code, o["superseded"]) == (0, "true") and "HOURLY SKIP" in out, out
+
+
+def test_verified_release_bump_emits_batch_and_last_green_base_when_parent_batched(serve, tmp_path):
+    """When HEAD^ was batched, verified 1-line release bumps run 3.13/Linux incremental delta."""
+    ancestor = "9" * 40
+    routes = {
+        f"/repos/{REPO}/commits/{SHA}": _bump_commit(),
+        REFS: [],
+        f"/repos/{REPO}/actions/workflows/full-suite.yml/runs?head_sha={PARENT_SHA}": {
+            "workflow_runs": [full_run(77, sha=PARENT_SHA, event="push")]
+        },
+        attempt(77): BATCHED,
+        f"/repos/{REPO}/actions/workflows/full-suite.yml/runs?branch=main&status=success": {
+            "workflow_runs": [
+                {
+                    **full_run(88, sha=ancestor, event="schedule"),
+                    "created_at": "2026-11-30T10:00:00Z",
+                    "run_started_at": "2026-11-30T10:00:00Z",
+                    "updated_at": "2026-11-30T10:15:00Z",
+                }
+            ]
+        },
+        attempt(88): GREEN_BATCH,
+        f"/repos/{REPO}/compare/{ancestor}...{PARENT_SHA}": {"status": "ahead", "commits": []},
+    }
+    code, out, o = cli(serve(routes), tmp_path, *PUSH)
+    assert (
+        code,
+        o["ok"],
+        o["superseded"],
+        o["release_bump_skip"],
+        o["release_bump_batch"],
+        o["release_bump_base"],
+    ) == (0, "true", "false", "false", "true", ancestor), (out, o)
+    assert "RELEASE BUMP BATCH" in out
+
+
+def test_release_check_accepts_green_batch_or_incremental_run_on_verified_bump(serve, tmp_path):
+    incremental_jobs = {
+        "jobs": [
+            {"name": "precondition", "conclusion": "success"},
+            {"name": "changes", "conclusion": "success"},
+            {"name": "test (3.13, 0)", "conclusion": "success"},
+            {"name": "coverage-report", "conclusion": "skipped"},
+            {"name": "tui-e2e", "conclusion": "skipped"},
+            {"name": "Merge gate (full suite)", "conclusion": "success"},
+        ]
+    }
+    for jobs in (GREEN_BATCH, incremental_jobs):
+        routes = {
+            FULL: {"workflow_runs": [full_run(99, sha=SHA, event="push")]},
+            attempt(99): jobs,
+            f"/repos/{REPO}/commits/{SHA}": _bump_commit(),
+        }
+        code, out, _ = cli(serve(routes), tmp_path, *RELEASE)
+        assert code == 0 and "RELEASE CHECK OK" in out, out
+
+    # Non-bump commit MUST still be refused when only incremental/batch jobs ran.
+    routes = {
+        FULL: {"workflow_runs": [full_run(99, sha=SHA, event="push")]},
+        attempt(99): incremental_jobs,
+        f"/repos/{REPO}/commits/{SHA}": {
+            "sha": SHA,
+            "commit": {"message": "feat: ordinary commit"},
+            "parents": [{"sha": PARENT_SHA}],
+            "files": [{"filename": "local_operator/cli.py", "status": "modified"}],
+        },
+    }
+    code, out, _ = cli(serve(routes), tmp_path, *RELEASE)
+    assert code == 1 and "RELEASE CHECK FAILED" in out, out
+
+
+def test_plan_release_bump_delta_tiers_and_fails_safe():
+    from scripts import fast_gate_check as fgc
+
+    # Inert-only delta -> Tier 0 skip
+    inert = fgc._plan_release_bump_delta(["docs/README.md", "extension/manifest.json"])
+    assert inert["lane"] == "skip" and inert["run_unit"] == "false" and inert["run_e2e"] == "false"
+
+    # Small localized non-e2e prod delta -> 1 unit shard, no e2e
+    small = fgc._plan_release_bump_delta(["local_operator/teams/resume.py"])
+    assert small["lane"] == "release_bump_tiered"
+    assert small["shards_json"] == "[0]" and small["run_e2e"] == "false"
+
+    # TUI/session prod delta -> e2e smoke enabled
+    tui = fgc._plan_release_bump_delta(["local_operator/tui/widgets/foo.py"])
+    assert tui["lane"] == "release_bump_tiered" and tui["run_e2e"] == "true"
+
+    # Hard denylist / hubs / non-test helpers / docs/*.py / truncated (>=300) -> fail-safe full
+    for risky in (
+        None,
+        ["pyproject.toml"],
+        ["tests/conftest.py"],
+        ["local_operator/config.py"],
+        ["local_operator/tui/app.py"],
+        ["local_operator/session/session.py"],
+        ["local_operator/harness/loop.py"],
+        ["local_operator/i18n/catalogues/en/common.json"],
+        ["docs/example.py"],
+        ["tests/e2e/helpers.py"],
+        ["tests/unit/fixture.json"],
+        [".github/workflows/ci.yml"],
+        ["scripts/ci_scope.py"],
+        [f"local_operator/teams/f{i}.py" for i in range(45)],
+    ):
+        assert fgc._plan_release_bump_delta(risky) == {}, risky
+
+    # Incremental prod delta always enables shard-0 serial controls.
+    assert small["run_serial_controls"] == "true"
+
+
+def test_one_shard_incremental_run_is_not_treated_as_full_batch_verdict(serve, tmp_path):
+    """A 1-shard incremental release-bump run must never suppress 6h batch or anchor diffs."""
+    from scripts import fast_gate_check as fgc
+
+    one_shard = jobs(
+        ("changes", "success"),
+        ("precondition", "success"),
+        ("test (3.13, 0)", "success"),
+        ("tui-e2e (ubuntu-latest, 0)", "success"),
+        ("Merge gate (full suite)", "success"),
+    )
+    assert fgc.batch_or_full_problems(one_shard["jobs"]) != []
+    assert fgc._has_full_verdict(one_shard["jobs"]) is False
+
+    # 6-hourly batch MUST NOT skip a tip that only had a 1-shard incremental run.
+    assert hourly(serve, tmp_path, [full_run(1, event="push")], {1: one_shard})[0] == "false"
+
+    # A subsequent release bump MUST NOT RELEASE BUMP SKIP off a 1-shard parent run.
+    routes = {
+        f"/repos/{REPO}/commits/{SHA}": _bump_commit(),
+        REFS: [],
+        f"/repos/{REPO}/actions/workflows/full-suite.yml/runs?head_sha={PARENT_SHA}": {
+            "workflow_runs": [full_run(77, sha=PARENT_SHA, event="push")]
+        },
+        attempt(77): one_shard,
+    }
+    code, _, o = cli(serve(routes), tmp_path, *PUSH)
+    assert (code, o["ok"], o["release_bump_skip"]) == (0, "true", "false")
+
+
+def test_verified_release_bump_emits_release_bump_parent_for_incremental_delta(serve, tmp_path):
+    """Incremental release-bump plans emit `release_bump_parent` for shallow checkouts."""
+    ancestor = "9" * 40
+    routes = {
+        f"/repos/{REPO}/commits/{SHA}": _bump_commit(),
+        REFS: [],
+        f"/repos/{REPO}/actions/workflows/full-suite.yml/runs?head_sha={PARENT_SHA}": {
+            "workflow_runs": [full_run(77, sha=PARENT_SHA, event="push")]
+        },
+        attempt(77): BATCHED,
+        f"/repos/{REPO}/actions/workflows/full-suite.yml/runs?branch=main&status=success": {
+            "workflow_runs": [
+                {
+                    **full_run(88, sha=ancestor, event="schedule"),
+                    "created_at": "2026-11-30T10:00:00Z",
+                    "run_started_at": "2026-11-30T10:00:00Z",
+                    "updated_at": "2026-11-30T10:15:00Z",
+                }
+            ]
+        },
+        attempt(88): GREEN_BATCH,
+        f"/repos/{REPO}/compare/{ancestor}...{PARENT_SHA}": {
+            "status": "ahead",
+            "files": [{"filename": "local_operator/teams/resume.py"}],
+        },
+    }
+    code, out, o = cli(serve(routes), tmp_path, *PUSH)
+    assert (code, o["lane"], o["release_bump_base"], o["release_bump_parent"]) == (
+        0,
+        "release_bump_tiered",
+        ancestor,
+        PARENT_SHA,
+    ), (out, o)

@@ -625,6 +625,56 @@ class FakeSession:
             store = self._variables = VariableStore(cwd="/tmp", env={})
         return store
 
+    # -- operator -> subagent composer family (docs/SUBAGENT_COMPOSER.md §3) --
+    # ``SessionProtocol`` declares these five on BOTH session kinds, so a double
+    # without them no longer types as a session at all: every boot against it
+    # becomes a pyright error, which is the drift the declaration exists to
+    # catch. Mirror the owner (``Session._child_comms``) rather than invent an
+    # ack: delegate to ``_subagent_comms`` when a test installed one, otherwise
+    # refuse with ``unknown_job`` exactly as a session that never delegated does.
+
+    def _child_comms(self) -> Any:
+        from local_operator.session.errors import ChildInputRefused
+
+        comms = getattr(self, "_subagent_comms", None)
+        if comms is None or not callable(getattr(comms, "operator_input", None)):
+            raise ChildInputRefused("unknown_job", job_id="")
+        return comms
+
+    async def child_input(
+        self,
+        job_id: str,
+        message: Any,
+        *,
+        delivery: str | None = None,
+        resume: bool = False,
+        model: str | None = None,
+    ) -> dict[str, Any]:
+        return await self._child_comms().operator_input(
+            job_id, message, delivery=delivery, resume=resume, model=model
+        )
+
+    async def child_set_model(
+        self,
+        job_id: str,
+        *,
+        provider: str | None = None,
+        model_id: str | None = None,
+        effort: str | None = None,
+    ) -> dict[str, Any]:
+        return await self._child_comms().operator_set_model(
+            job_id, provider=provider, model_id=model_id, effort=effort
+        )
+
+    async def child_recall(self, job_id: str, command_id: str) -> bool:
+        return bool(self._child_comms().recall_steer(job_id, command_id))
+
+    async def child_pause(self, job_id: str, *, reason: str = "") -> dict[str, Any]:
+        return await self._child_comms().operator_pause(job_id, reason=reason)
+
+    async def child_status(self, job_id: str) -> dict[str, Any]:
+        return self._child_comms().child_status(job_id)
+
     async def variables_op(
         self, action: str, key: str = "", value: str = "", value_type: str = ""
     ) -> dict[str, Any]:

@@ -132,13 +132,32 @@ def _tool(name: str, description: str = "d") -> Any:
     return SimpleNamespace(name=name, description=description, parameters={"type": "object"})
 
 
-def test_prefix_digest_tracks_system_tools_and_history_tail() -> None:
-    base = keepalive.prefix_digest(["a", "b"], [_tool("bash")], "m1")
-    assert base == keepalive.prefix_digest(["a", "b"], [_tool("bash")], "m1")
-    assert base != keepalive.prefix_digest(["a", "c"], [_tool("bash")], "m1")
-    assert base != keepalive.prefix_digest(["a", "b"], [_tool("bash"), _tool("read")], "m1")
-    assert base != keepalive.prefix_digest(["a", "b"], [_tool("bash", "other")], "m1")
-    assert base != keepalive.prefix_digest(["a", "b"], [_tool("bash")], "m2")
+def test_prefix_digest_tracks_system_tools_and_history_ids() -> None:
+    ids = ["m0", "m1"]
+    base = keepalive.prefix_digest(["a", "b"], [_tool("bash")], ids)
+    assert base == keepalive.prefix_digest(["a", "b"], [_tool("bash")], list(ids))
+    assert base != keepalive.prefix_digest(["a", "c"], [_tool("bash")], ids)
+    assert base != keepalive.prefix_digest(["a", "b"], [_tool("bash"), _tool("read")], ids)
+    assert base != keepalive.prefix_digest(["a", "b"], [_tool("bash", "other")], ids)
+    # Any id in the span moving (a replaced head, a dropped middle) changes it.
+    assert base != keepalive.prefix_digest(["a", "b"], [_tool("bash")], ["m0", "m2"])
+    assert base != keepalive.prefix_digest(["a", "b"], [_tool("bash")], ["mX", "m1"])
+    assert base != keepalive.prefix_digest(["a", "b"], [_tool("bash")], ["m1"])
+
+
+def test_prefix_digest_is_order_sensitive() -> None:
+    """Review R1-2: both ends hash the same journal-ordered projection.
+
+    So a permutation of the same rows is a real change to the cached bytes and
+    refuses, rather than buying a full write the ping's ``low_read`` check
+    only notices afterwards.
+    """
+    journal = ["m0", "state-1", "state-2", "reply", "reply-2"]
+    swapped = ["m0", "state-1", "reply", "state-2", "reply-2"]
+    tools = [_tool("bash")]
+    assert keepalive.prefix_digest(["a"], tools, journal) != keepalive.prefix_digest(
+        ["a"], tools, swapped
+    )
 
 
 def test_the_ping_is_marked_at_the_main_threads_ttl() -> None:
@@ -223,3 +242,90 @@ def test_count_purpose_calls_answers_none_when_unreadable(tmp_path) -> None:
         assert store.count_purpose_calls("s1", "cache_keepalive", 0) is None
     finally:
         store.close()
+
+
+def _in_turn(**overrides: Any) -> keepalive.KeepaliveDecision:
+    args: dict[str, Any] = {
+        "model_id": "gemini-4-neon",
+        "context_tokens": 100_000,
+        "cached_tokens": 90_000,
+        "saver_active": False,
+        "env_disabled": False,
+        "mode": keepalive.DEFAULT_KEEPALIVE_MODE,
+    }
+    args.update(overrides)
+    return keepalive.in_turn_keepalive_decision(**args)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "reason"),
+    [
+        ({}, "ok"),
+        ({"model_id": "google/gemini-4-neon"}, "ok"),
+        ({"model_id": "google/gemini-4-hydrogen:nitro"}, "ok"),
+        ({"model_id": "publishers/google/models/gemini-4@001"}, "ok"),
+        ({"model_id": "gemini-5-pro"}, "ok"),
+        ({"mode": "always_on"}, "ok"),
+        # Warm threshold boundary: 64k inclusive.
+        ({"context_tokens": 64_000, "cached_tokens": 1}, "ok"),
+        ({"context_tokens": 63_999, "cached_tokens": 60_000}, "below_min_context"),
+        # Cold threshold boundary: 128k inclusive when cached_tokens <= 0.
+        ({"context_tokens": 128_000, "cached_tokens": 0}, "ok"),
+        ({"context_tokens": 127_999, "cached_tokens": 0}, "not_warm"),
+        # Unsupported models (non-Gemini, Gemini <4, Gemma, empty).
+        ({"model_id": "claude-opus-4-6"}, "unsupported_model"),
+        ({"model_id": "gpt-5.4"}, "unsupported_model"),
+        ({"model_id": "gemini-3.8-flash"}, "unsupported_model"),
+        ({"model_id": "gemini-2.5-pro"}, "unsupported_model"),
+        ({"model_id": "google/gemma-4-27b-it"}, "unsupported_model"),
+        ({"model_id": ""}, "unsupported_model"),
+        # Rejection precedence: env_disabled > mode_off > saver_active > unsupported_model.
+        ({"env_disabled": True, "mode": "off", "saver_active": True}, "env_disabled"),
+        ({"mode": "off", "saver_active": True, "model_id": "claude-opus-4-6"}, "mode_off"),
+        ({"saver_active": True, "model_id": "claude-opus-4-6"}, "saver_active"),
+    ],
+)
+def test_in_turn_keepalive_decision_table(overrides: dict[str, Any], reason: str) -> None:
+    decision = _in_turn(**overrides)
+    assert decision.reason == reason
+    assert decision.ok is (reason == "ok")
+
+
+def test_keepalive_module_preserves_import_isolation() -> None:
+    """Importing keepalive and checking non-Gemini models must not pull in model/session."""
+    import json
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    repo = Path(__file__).resolve().parents[3]
+    probe = (
+        "import json, sys;"
+        "from local_operator.compaction import keepalive;"
+        "d = keepalive.in_turn_keepalive_decision("
+        "model_id='claude-opus-4-6', context_tokens=200_000, cached_tokens=180_000, "
+        "saver_active=False);"
+        "assert d == keepalive.KeepaliveDecision(False, 'unsupported_model');"
+        "print(json.dumps(sorted(sys.modules)))"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", probe],
+        capture_output=True,
+        text=True,
+        cwd=repo,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr[-3000:]
+    imported = set(json.loads(completed.stdout.strip().splitlines()[-1]))
+    forbidden = (
+        "local_operator.session",
+        "local_operator.model",
+        "local_operator.providers",
+        "local_operator.config",
+    )
+    leaked = {
+        name
+        for name in imported
+        if any(name == prefix or name.startswith(prefix + ".") for prefix in forbidden)
+    }
+    assert not leaked, sorted(leaked)

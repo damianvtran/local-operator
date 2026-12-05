@@ -136,12 +136,23 @@ def test_member_schema_has_no_analytics_and_recommends_self_reporting(
     tool = guard_tool.build_guard_tool(ToolContext(cwd="."))
     assert tool is not None
     actions = tool.parameters["properties"]["action"]["enum"]
-    assert actions == ["status", "report_draft"]
-    assert "insights" not in tool.description.lower()
-    assert "insights" not in str(tool.parameters).lower()
+    assert actions == ["status", "report_draft", "my_insights"]
+    for admin_action in guard_tool.ADMIN_ACTIONS:
+        assert admin_action not in actions
+        assert admin_action not in tool.description
     assert "report_draft" in tool.description and "credential" in tool.description
-    # The schema carries no free-text field a secret could ride.
-    assert set(tool.parameters["properties"]) == {"action", "kind", "tenant"}
+    assert "my_insights" in tool.description
+    # The schema carries no free-text field a secret could ride: only closed enums,
+    # org tenant id, and YYYY-MM-DD date bounds.
+    assert set(tool.parameters["properties"]) == {
+        "action",
+        "kind",
+        "detection_category",
+        "rule_source",
+        "tenant",
+        "from_day",
+        "to_day",
+    }
     kind = tool.parameters["properties"]["kind"]
     enum = kind.get("enum") or next(b for b in kind["anyOf"] if "enum" in b)["enum"]
     assert tuple(enum) == REPORT_KINDS
@@ -154,8 +165,10 @@ def test_admin_schema_adds_open_insights(root: Path, monkeypatch: pytest.MonkeyP
     _raise_guard(root)
     tool = guard_tool.build_guard_tool(ToolContext(cwd="."))
     assert tool is not None
-    assert "open_insights" in tool.parameters["properties"]["action"]["enum"]
-    assert "open_insights" in tool.description
+    enum_actions = tool.parameters["properties"]["action"]["enum"]
+    for admin_action in guard_tool.ADMIN_ACTIONS:
+        assert admin_action in enum_actions
+        assert admin_action in tool.description
 
 
 # -- open_insights ------------------------------------------------------------
@@ -175,16 +188,44 @@ def test_open_insights_is_refused_for_a_member_even_when_called_directly(
 
 @pytest.mark.parametrize("role", ["owner", "admin"])
 def test_open_insights_returns_only_an_opaque_console_link(
-    root: Path, monkeypatch: pytest.MonkeyPatch, no_network: list[str], role: str
+    root: Path, monkeypatch: pytest.MonkeyPatch, role: str
 ) -> None:
     _team(monkeypatch, role)
     _raise_guard(root)
+
+    class _FakeInsightsClient:
+        def __init__(self) -> None:
+            self.seen: list[str] = []
+
+        def guard_create_insights_receipt(self, tenant_id: str) -> dict[str, Any]:
+            self.seen.append(tenant_id)
+            return {
+                "receipt_id": "rcpt_abc123",
+                "url": "https://console.radienthq.com/guard/open/rcpt_abc123",
+                "expires_at": "2026-12-01T12:10:00Z",
+            }
+
+    fake = _FakeInsightsClient()
+    monkeypatch.setattr(C, "default_transport", lambda _root: fake)
     result = _run({"action": "open_insights"})
     assert not result.is_error
-    assert result.details["url"] == "https://console.radienthq.com/dashboard/guard?tenant=ten_acme"
+    assert fake.seen == [TENANT]
+    assert result.details["url"] == "https://console.radienthq.com/guard/open/rcpt_abc123"
+    assert result.details["receipt_id"] == "rcpt_abc123"
     text = _text(result)
     assert not any(ch.isdigit() for ch in text.replace(result.details["url"], ""))
-    assert no_network == []
+
+
+def test_open_insights_reports_honest_error_when_unavailable(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _team(monkeypatch, "admin")
+    _raise_guard(root)
+    monkeypatch.setattr(C, "default_transport", lambda _root: None)
+    result = _run({"action": "open_insights"})
+    assert result.is_error
+    assert result.details["code"] == "guard_signed_out"
+    assert "console.radienthq.com" not in _text(result)
 
 
 def test_execute_rechecks_the_gate(root: Path, no_network: list[str]) -> None:

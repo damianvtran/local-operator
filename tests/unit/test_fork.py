@@ -317,8 +317,7 @@ class TestTheForkBoundary:
         assert responses[-1]["content"][-1]["text"] == FORK_BOUNDARY_INSTRUCTION
         assert [message["role"] for message in google] == ["user", "model", "user"]
         assert google[-1]["parts"][-1]["text"] == FORK_BOUNDARY_INSTRUCTION
-        # The inherited prefix remains byte-for-byte equivalent at every wire;
-        # only the non-persistent tail is new.
+        # Compare inherited wire content separately from each non-persistent tail.
         inherited_wire = first._render_history(inherited[:2])
         baseline = ChatRequest(model=_model_spec(), messages=inherited_wire)
 
@@ -334,7 +333,17 @@ class TestTheForkBoundary:
             return value
 
         baseline_anthropic = AnthropicClient()._build_body(baseline)["messages"]
-        assert without_cache_markers(anthropic[:-1]) == without_cache_markers(baseline_anthropic)
+        # The assistant-ended control needs a transport continuation; the fork
+        # already has its own user boundary. Pin both before comparing prefixes.
+        assert [message["role"] for message in baseline_anthropic] == ["user", "assistant", "user"]
+        (continuation,) = baseline_anthropic[-1]["content"]
+        assert continuation["type"] == "text"
+        assert continuation["text"].startswith("[harness continuation — not an operator message]\n")
+        assert continuation["text"] != FORK_BOUNDARY_INSTRUCTION
+        assert "cache_control" not in continuation
+        assert without_cache_markers(anthropic[:-1]) == without_cache_markers(
+            baseline_anthropic[:-1]
+        )
         # Adding the boundary moves, rather than loses, Anthropic's warm-prefix
         # breakpoint: the inherited final user turn remains cacheable.
         assert anthropic[0]["content"][-1]["cache_control"] == {"type": "ephemeral"}

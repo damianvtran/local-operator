@@ -68,7 +68,10 @@ import subprocess
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import Iterable, Literal
+from urllib.parse import urlsplit
+
+import yaml
 
 logger = logging.getLogger(__name__)
 
@@ -107,6 +110,15 @@ _ENV_TOKEN_NAME = re.compile(r".*TOKEN$", re.IGNORECASE)
 #: github.com's own token; it must never vouch for a GHES host, and
 #: ``GITLAB_TOKEN`` likewise means gitlab.com only.
 _CANONICAL_HOSTS = {"github": "github.com", "gitlab": "gitlab.com"}
+
+#: Canonical-host-only env/secret-store tokens for the Gitea/Forgejo family.
+#: ``GITEA_TOKEN`` speaks ONLY for ``gitea.com`` and ``CODEBERG_TOKEN`` speaks
+#: ONLY for ``codeberg.org``; neither may ever vouch for an arbitrary
+#: self-hosted instance (same F1 host-authentication rule as GitHub/GitLab).
+_GITEA_CANONICAL_TOKENS: dict[str, str] = {
+    "gitea.com": "GITEA_TOKEN",
+    "codeberg.org": "CODEBERG_TOKEN",
+}
 
 
 class CredentialError(Exception):
@@ -199,6 +211,8 @@ def resolve(
         token = _resolve_github(host, home)
     elif forge == "gitlab":
         token = _resolve_gitlab(host, home, config_dir)
+    elif forge == "gitea":
+        token = _resolve_gitea(host, home, config_dir)
     else:
         raise CredentialError(
             "absent", f"no credential path exists for {forge} (detect-and-link host)"
@@ -593,15 +607,124 @@ def _cli_env() -> dict[str, str]:
     return env
 
 
+def _tea_config_paths(home: Path | None) -> Iterable[Path]:
+    """The ``tea`` CLI config locations: XDG first, then macOS Application Support."""
+    root = Path.home() if home is None else home
+    yield root / ".config" / "tea" / "config.yml"
+    yield root / "Library" / "Application Support" / "tea" / "config.yml"
+
+
+def _canonical_url_host(url: str) -> str:
+    """Normalise a login URL's host to match ``refs._canonical_host``."""
+    parts = urlsplit(url.strip())
+    if not parts.netloc:
+        return ""
+    host = parts.netloc.rsplit("@", 1)[-1].lower()
+    for default in (":443", ":80"):
+        if host.endswith(default):
+            host = host[: -len(default)]
+    return host
+
+
+def _read_tea_token(host: str, home: Path | None) -> tuple[str, CredentialError | None]:
+    """Find a per-host token in ``tea``'s ``config.yml``, never logging values.
+
+    Returns ``(token, error)``: ``token`` is non-empty when a matching login
+    entry carries a valid token; ``error`` is set when an existing config file
+    could not be parsed (so callers can still check canonical env/store arms
+    before surfacing ``unusable``).
+    """
+    target = host.strip().lower()
+    parse_error: CredentialError | None = None
+    fallback_token = ""
+    for path in _tea_config_paths(home):
+        if not path.exists():
+            continue
+        try:
+            with path.open("r", encoding="utf-8", errors="replace") as handle:
+                raw_text = handle.read(256 * 1024)
+            data = yaml.safe_load(raw_text)
+        except (OSError, yaml.YAMLError):
+            if parse_error is None:
+                parse_error = CredentialError(
+                    "unusable",
+                    "Can't refresh — the tea CLI config could not be read on this device; "
+                    "sign in again with `tea login add`, then refresh.",
+                )
+            continue
+        if not isinstance(data, dict):
+            continue
+        logins = data.get("logins")
+        if not isinstance(logins, list):
+            continue
+        for entry in logins:
+            if not isinstance(entry, dict):
+                continue
+            raw_url = entry.get("url")
+            if not isinstance(raw_url, str) or not raw_url.strip():
+                continue
+            if _canonical_url_host(raw_url) != target:
+                continue
+            raw_token = entry.get("token")
+            value = raw_token.strip() if isinstance(raw_token, str) else ""
+            if not value or "\n" in value or len(value) > 512:
+                continue
+            if entry.get("default"):
+                return value, None
+            if not fallback_token:
+                fallback_token = value
+    return fallback_token, parse_error
+
+
+def _resolve_gitea(host: str, home: Path | None, config_dir: Path | None) -> Token:
+    """Gitea/Forgejo/Codeberg ladder: per-host ``tea`` config first, then
+    canonical-host-only env and secret store.
+
+    ``tea`` stores logins in ``~/.config/tea/config.yml`` with per-login
+    ``url`` and ``token`` fields, so matching ``url``'s host case-insensitively
+    IS the per-host membership test. ``GITEA_TOKEN`` speaks ONLY for
+    ``gitea.com`` and ``CODEBERG_TOKEN`` speaks ONLY for ``codeberg.org`` —
+    neither ever vouches for a self-hosted host or the other canonical host.
+    """
+    normalized_host = host.strip().lower()
+    value, config_error = _read_tea_token(normalized_host, home)
+    if value:
+        return Token(host=host, forge="gitea", value=value, source="tea")
+    secret_name = _GITEA_CANONICAL_TOKENS.get(normalized_host)
+    if secret_name:
+        env_value = os.environ.get(secret_name, "").strip()
+        if env_value and "\n" not in env_value and len(env_value) <= 512:
+            return Token(host=host, forge="gitea", value=env_value, source="env")
+        store_value = _store_secret_named(secret_name, config_dir)
+        if store_value:
+            return Token(host=host, forge="gitea", value=store_value, source="secret-store")
+    if config_error is not None:
+        raise config_error
+    remedy = (
+        "`tea login add`"
+        if normalized_host in _GITEA_CANONICAL_TOKENS
+        else f"`tea login add --url https://{host}`"
+    )
+    raise CredentialError(
+        "absent",
+        f"Can't refresh — sign in with the tea CLI ({remedy}), then refresh.",
+    )
+
+
 def _store_secret(config_dir: Path | None) -> str:
-    """The ``GITLAB_TOKEN`` store secret's value, or ``""`` when not configured.
+    """The ``GITLAB_TOKEN`` store secret's value, or ``""`` when not configured."""
+    return _store_secret_named("GITLAB_TOKEN", config_dir)
+
+
+def _store_secret_named(secret_name: str, config_dir: Path | None) -> str:
+    """One named store secret's value, or ``""`` when not configured.
 
     Mirrors ``github.read_token_secret``: the announced retrieval path
-    (``secrets.access.retrieve_secret``), a name pinned by the gitlab stub, and
-    nothing that could print the value. Any failure — no store, no secret, an
-    unreadable store — is "not configured here" for THIS read-only resolver:
-    unlike a lending ladder there is no security boundary to protect by
-    refusing, only a fetch that degrades to link-only.
+    (``secrets.access.retrieve_secret``), and nothing that could print the
+    value. Any failure — no store, no secret, an unreadable store — is "not
+    configured here" for THIS read-only resolver: unlike a lending ladder there
+    is no security boundary to protect by refusing, only a fetch that degrades
+    to link-only.
     """
     try:
         # Resolved OUTSIDE the store try-block: ``SecretStoreError`` is caught
@@ -617,11 +740,11 @@ def _store_secret(config_dir: Path | None) -> str:
         base = config_dir
         if not store_path(base).exists():
             return ""
-        raw = access.retrieve_secret("GITLAB_TOKEN", base)
+        raw = access.retrieve_secret(secret_name, base)
     except SecretStoreError:
         return ""
     except Exception:  # noqa: BLE001 - any store failure is "not configured" here
-        logger.debug("GITLAB_TOKEN could not be read", exc_info=True)
+        logger.debug("%s could not be read", secret_name, exc_info=True)
         return ""
     value = raw.decode("utf-8", errors="replace").strip() if isinstance(raw, bytes) else ""
     if not value or "\n" in value or len(value) > 512:

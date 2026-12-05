@@ -190,6 +190,10 @@ async def test_manager_children_and_plans_follow_navigation_and_live_updates(siz
         await pilot.pause()
         assert "Manager updated" in str(todos._body.content)
         assert "Manager plan" not in str(todos._body.content)
+        # `]` navigates only while the composer does not hold the caret (it
+        # addresses the child now, and a focused composer types the key).
+        app.screen.set_focus(None)
+        await pilot.pause()
         await pilot.press("right_square_bracket")
         await pilot.pause()
         assert view.job_id == "sibling"

@@ -33,31 +33,13 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-#: A wake starts a full turn; sub-minute starves the user. Constrained at the
-#: FIELD level rather than validated in the scheduler: ``WakeScheduler.load``
-#: adopts schedules straight from the transcript, and every_ms == 0 in a
-#: hand-edited file used to raise ZeroDivisionError inside pump(), killing the
-#: scheduler with an unobserved exception. Invalid rows are dropped with a
-#: warning in load().
-MIN_WAKE_INTERVAL_MS = 60_000
-
-#: The cap on a wake's self-prompt, enforced by ``build_wake_schedule``.
-#:
-#: It lives HERE rather than in :mod:`wake` for a measured reason: ``cli.py``'s
-#: parser prints it in the ``wake create`` help text, and the parser is built on
-#: EVERY command. Importing it from the scheduler module therefore pulled
-#: ``harness.wake`` — and the pydantic model construction beneath it — onto
-#: ``lop --version``, which printed a version and built a wake option group it
-#: never used. A profile of that command showed ``harness/wake.py:1(<module>)``
-#: at **1.214 s cumulative** as the single largest term in ``build_cli_parser``.
-#: The constant is data with no dependencies, so it belongs with the DTOs.
-MAX_WAKE_MESSAGE_CHARS = 2_000
-
-#: How many schedules one session may hold. Beside :data:`MAX_WAKE_MESSAGE_CHARS`
-#: for the same reason: the parser's help text names both shared caps, and a
-#: second copy of either number is how they drift.
-MAX_WAKE_SCHEDULES = 16
-
+from local_operator.harness.wake_limits import (
+    MAX_WAKE_MESSAGE_CHARS as MAX_WAKE_MESSAGE_CHARS,
+)
+from local_operator.harness.wake_limits import MAX_WAKE_SCHEDULES as MAX_WAKE_SCHEDULES
+from local_operator.harness.wake_limits import (
+    MIN_WAKE_INTERVAL_MS as MIN_WAKE_INTERVAL_MS,
+)
 
 #: ``WakeSchedule.origin`` values whose ``message`` a PERSON wrote.
 #:
@@ -199,8 +181,14 @@ class WakeSchedule(BaseModel):
     #: retires silently.
     cache_anchor_ms: int = 0
     #: ``compaction.keepalive.prefix_digest`` of the prefix at arm time; the
-    #: fire recomputes it and sends nothing when it differs.
+    #: fire recomputes it over its context's first ``prefix_message_count``
+    #: messages and sends nothing when it differs.
     prefix_digest: str = ""
+    #: How many context messages the arm hashed. Messages appended after them
+    #: (a quiet peer message) are the ping's uncached tail, not a changed
+    #: prefix. Additive under ``extra="forbid"``: an older build drops such a
+    #: row on load, which only costs that chain (the next turn end re-arms).
+    prefix_message_count: int = 0
 
     # ---- who WROTE ``message`` --------------------------------------------
     # ``message`` has two possible authors, and nothing else on this row says

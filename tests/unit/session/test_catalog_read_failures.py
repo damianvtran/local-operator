@@ -244,16 +244,17 @@ def test_the_last_entry_of_a_scan_does_not_trip_the_guard(
 def test_a_probe_that_cannot_read_the_store_surfaces_instead_of_dropping_rows(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The desktop-marker probe is a second read of the same store, same rule.
-
-    The rows that loop contributes are the desktop-created sessions with no
-    transcript YET — the newest thing in the store, and the row its owner is
-    most likely to be looking for. Omitting them silently for a directory that
-    could not be read is the defect one layer down, so it surfaces instead.
+    """Desktop-draft probing shares ``_scan_sessions_with_unlisted``'s single
+    ``os.scandir(sessions)`` pass, so an unreadable store raises
+    ``SessionStoreUnavailable`` instead of silently dropping transcript-less
+    desktop drafts.
     """
     store = _store(tmp_path, "aaaaaaaaaaaa")
-    # The scan's own open is the first; the probe's is the second.
-    _failing_open(monkeypatch, store, OSError(errno.EMFILE, "Too many open files"), nth=2)
+    draft = store / "bbbbbbbbbbbb"
+    draft.mkdir()
+    (draft / "desktop.json").write_text("{}", encoding="utf-8")
+    # Single scandir pass serves both transcript sessions and unlisted drafts.
+    _failing_open(monkeypatch, store, OSError(errno.EMFILE, "Too many open files"), nth=1)
 
     with pytest.raises(SessionStoreUnavailable):
         load_catalog(tmp_path)
@@ -262,21 +263,14 @@ def test_a_probe_that_cannot_read_the_store_surfaces_instead_of_dropping_rows(
 def test_a_probe_that_dies_mid_iteration_surfaces_instead_of_dropping_rows(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The probe's OWN iteration is a read too, and it is the second one.
-
-    The test above injects the failure at the probe's *open*, which leaves the
-    same question open one level in: this loop was swapped from a bare ``for``
-    to ``_scanned_entries`` for exactly this case — a directory that grows or
-    rotates between the open and the last ``readdir`` — and until this test
-    existed that half of the change was argued but unpinned. Both halves have
-    to surface, because the rows this loop contributes are the newest thing in
-    the store.
-
-    ``nth=2`` for the same reason the open is injected that way: ``nth=1``
-    would break the SCAN's iteration, which a different test already owns.
+    """Mid-iteration failure on the shared single ``os.scandir(sessions)`` pass
+    surfaces ``SessionStoreUnavailable`` instead of dropping desktop drafts.
     """
     store = _store(tmp_path, "aaaaaaaaaaaa")
-    _failing_iteration(monkeypatch, store, OSError(errno.EIO, "Input/output error"), nth=2)
+    draft = store / "bbbbbbbbbbbb"
+    draft.mkdir()
+    (draft / "desktop.json").write_text("{}", encoding="utf-8")
+    _failing_iteration(monkeypatch, store, OSError(errno.EIO, "Input/output error"), nth=1)
 
     with pytest.raises(SessionStoreUnavailable) as caught:
         load_catalog(tmp_path)

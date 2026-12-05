@@ -1,15 +1,15 @@
 ---
 name: design-qa
-description: "Deterministic design review for UI/UX on web and terminal screens: measure contrast, spacing, overlap, clipping and copy defects, then judge the rest. Use when reviewing a screen, dashboard, or interface's visual design."
+description: "Deterministic UI/UX review on web and terminal screens: measure contrast, spacing, overlap, clipping, and copy problems, then judge vibe-coded clutter, progressive disclosure, and flow. Use when reviewing any UI."
 ---
 
 # Design QA
 
-A quality gate for user-visible interfaces, web or terminal. Two lanes, in order: measure, then judge. Every claim carries evidence.
+A quality gate for user-visible interfaces, web or terminal. Two lanes, in order: measure, then judge. Every finding is stated as an observable fact backed by rendered evidence.
 
 ## Lane 1: measure
 
-Run the deterministic checks for the surface before forming any opinion, and cite each number's actual source (computed style, bounding box, log line). Never report an unmeasured number; if you cannot measure it, say so.
+Run the deterministic checks for the surface before forming any opinion, and cite each number's actual source (computed style, bounding box, DOM reading, or captured frame). Never report an eyeballed number; if you cannot measure it, say so.
 
 - Web: `references/checks-web.md`
 - Terminal: `references/checks-tui.md`
@@ -17,11 +17,17 @@ Run the deterministic checks for the surface before forming any opinion, and cit
 
 ## Lane 2: judge
 
-Judge only what measurement cannot decide: hierarchy (does the eye land in the right place), flow (is the next step obvious), does the screen answer its own question, do the states tell the truth. Judgement stands on the lane 1 numbers. Where you must eyeball, say that you did.
+Stand on Lane 1 numbers and inspect the rendered frames and live interactions for what raw metrics cannot decide:
+
+- **Vibe-coded reflexes:** flag uniform card grids, nested cards, boxes around every chart/tool, decorative gradients/glows/glass/icon tiles, all-caps eyebrows, decorative `01 / 02` headings, pills for ordinary metadata, tiny muted gray prose, and AI copy tells.
+- **Long scrolls & progressive disclosure:** flag settings walls, exposed-everything controls, exhaustive inline audit ledgers, and duplicate summary/CTA sections. Primary job, defaults, and primary action belong up front; secondary/advanced options belong behind disclosures, tabs, drawers, or declared neutral default filters with current/total counts.
+- **Hierarchy without sterility:** run the **squint test** and **text-mask test** on rendered frames. Focal weight, grouping, and reading path must remain obvious when text is blurred; flat equal-weight blocks need redesign.
+- **Quantity vs intensity:** diagnose busy (too much content -> cut, combine, or progressively disclose) separately from loud (competing color, weight, borders, surfaces, motion -> dial back while keeping one focal anchor).
+- **End-to-end UX flow:** verify discoverability, timely feedback, recoverable exit-guiding errors, forgiving forms, keyboard/escape paths, and zero dead ends.
 
 ## Matrix: states x viewports
 
-Cover every state the surface has, at narrow, standard, and wide. Themes and personalization axes the product supports (dark mode, display sizes) are extra columns.
+Cover every reachable state at narrow, standard, and wide viewports, plus supported themes and personalization axes (dark mode, display sizes):
 
 | | narrow | standard | wide |
 |---|---|---|---|
@@ -30,24 +36,24 @@ Cover every state the surface has, at narrow, standard, and wide. Themes and per
 | error | | | |
 | populated | | | |
 
-For terminal UIs, "viewports" are terminal sizes; include the smallest width the product promises. A single happy-path screenshot is not coverage.
+For terminal UIs, test across the resize matrix (including the smallest promised width, e.g. 60x20, 80x24, 150x40). One happy-path screenshot is never coverage.
 
 ## Procedure
 
-1. Get rendered frames, never source alone. Web: drive the harness `browser` tool (background tab, logins intact; never install or script a browser engine). Terminal: drive the real app that loads the shipped styles, not a bare test host, and export with the app's own capture facility.
-2. Run the deterministic checks for the surface; keep each check's real output.
-3. Capture a frame per matrix cell. Where anything animates, compare consecutive frames: a first frame that differs from the settled frame is motion the user sees.
-4. Form judgements against the brief and the states, not against taste.
-5. Report findings with severity and evidence. Where the round format uses D-prefixed ids (D1, D2, ...), keep them stable across rounds and verify fixes only on changed surfaces.
+1. Capture real rendered surfaces, never source alone. Web: use the harness `browser` tool (background tab, logins intact; never install or script a separate browser engine). Terminal: drive the real styled app and export via its own capture facility.
+2. Run Lane 1 deterministic checks and keep each command's actual output.
+3. Capture frames per matrix cell and walk the interactive flow live. For anything animated, inspect consecutive frames: first-frame vs settled-frame differences are visible motion.
+4. State every finding as an **observable rule and concrete fix** ("Span the 6-column ledger full width instead of clipping headers in a split rail"), never vague taste ("make it cleaner"). Keep D-prefixed IDs stable across rounds and re-verify only changed surfaces on follow-up waves.
+5. **Feedback loop:** fix repeated mechanical defects at the highest enforceable level (linter, then test, then prose); reserve prose guidance for product judgment.
 
 ## Honest degrade
 
-When a check cannot run (no browser tool, no render path), report: `static-inspected only, unverified: <the checks that could not run>`. Never let could-not-check read as a pass.
+When a check cannot run (no browser tool, no render path), report: `static-inspected only, unverified: <checks that could not run>`. Never let could-not-check read as a pass.
 
 ## Red flags
 
-- Installing or scripting a browser engine to get a frame; use the harness `browser` tool or say frames are unavailable.
-- A finding with an eyeballed number ("about 12px apart").
-- One viewport, one state, or one theme presented as coverage.
-- Skipping lane 1 and judging from taste, or skipping lane 2 and reporting only metrics.
-- Reviewing source and calling it a design review.
+- Installing or scripting a browser engine instead of using the harness `browser` tool.
+- Reporting eyeballed numbers ("about 12px apart") or vague taste ("feels messy").
+- Presenting one desktop happy-path frame as full state/viewport coverage.
+- Skipping Lane 1 measurements or skipping Lane 2 anti-vibe-coding and flow judgment.
+- Accepting card overload, long scrolls, or cramped tiny gray text because contrast passes.

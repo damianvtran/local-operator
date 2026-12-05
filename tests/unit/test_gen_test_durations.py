@@ -222,6 +222,9 @@ def test_ci_mode_rejects_unqualified_inputs_before_fetching(
     "matrix",
     [
         "shard: ${{ fromJSON(needs.source.outputs.shards) }}",
+        "shard: ${{ fromJSON(needs.changes.outputs.shards_json || '[00, 1, 2, 3, 4]') }}",
+        "shard: ${{ fromJSON(needs.changes.outputs.shards_json || '[0, 1, 2, 3]') }}",
+        "shard: ${{ fromJSON(needs.other.outputs.shards_json || '[0, 1, 2, 3, 4, 5]') }}",
         "shard: [0, 1, 2, 3, 4]\n        shard: [0, 1, 2, 3, 4, 5]",
         "shard: [0, 1, 2, 3, 4]\n        exclude: [{shard: 4}]",
         "shard: [0, 1, 2, 3, 4]\n        include: [{shard: 5}]",
@@ -246,6 +249,22 @@ def test_literal_source_matrix_is_read_without_evaluating_expressions(count: int
         f"        shard: {list(range(count))}\n"
     )
     assert generator._workflow_shards(workflow) == list(range(count))
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        "${{ fromJSON(needs.changes.outputs.shards_json || '[0, 1, 2, 3, 4, 5]') }}",
+        (
+            "${{ fromJSON(needs.precondition.outputs.shards_json || "
+            "needs.changes.outputs.shards_json || '[0, 1, 2, 3, 4, 5]') }}"
+        ),
+    ],
+)
+def test_dynamic_shard_fallback_expression_reads_literal_full_matrix(expr: str) -> None:
+    for raw_line in (f'        shard: "{expr}"\n', f"        shard: {expr}\n"):
+        workflow = "jobs:\n  test:\n    strategy:\n      matrix:\n" + raw_line
+        assert generator._workflow_shards(workflow) == [0, 1, 2, 3, 4, 5]
 
 
 MERGE_SHA = "a" * 40

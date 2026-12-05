@@ -25,6 +25,7 @@ import textwrap
 import time
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -582,7 +583,9 @@ def test_inside_a_session_one_deadline_bounds_a_silent_broker(
     stubbed so no daemon is started against the silent socket.
     """
     monkeypatch.setattr(client, "REQUEST_TIMEOUT_S", 3.0)
-    monkeypatch.setattr(client, "_spawn_broker", lambda base=None: -1)
+    monkeypatch.setattr(
+        client, "_spawn_broker", lambda base=None: Mock(pid=-1, poll=Mock(return_value=None))
+    )
     monkeypatch.setattr(client, "_record_spawn", lambda *args, **kwargs: None)
     listener = _silent_listener(config_root)
     try:
@@ -709,7 +712,7 @@ def test_a_sigkilled_broker_daemon_fails_closed(
     from local_operator.secrets.protocol import socket_path
 
     monkeypatch.setattr(session_module, "_REREGISTER_DELAYS_S", ())
-    daemon = client._spawn_broker(config_root)
+    daemon = client._spawn_broker(config_root).pid
     after = ""
     session: _Session | None = None
     try:
@@ -1097,7 +1100,9 @@ def test_outside_a_session_a_stalled_broker_costs_one_budget_then_falls_back(
     monkeypatch.delenv(access.SESSION_ID_ENV, raising=False)
     monkeypatch.setattr(client, "ROLL_WAIT_S", 1.0)
     monkeypatch.setattr(client, "REQUEST_TIMEOUT_S", 3.0)
-    monkeypatch.setattr(client, "_spawn_broker", lambda base=None: -1)
+    monkeypatch.setattr(
+        client, "_spawn_broker", lambda base=None: Mock(pid=-1, poll=Mock(return_value=None))
+    )
     monkeypatch.setattr(client, "_record_spawn", lambda *args, **kwargs: None)
     listener = _silent_listener(config_root)
     try:

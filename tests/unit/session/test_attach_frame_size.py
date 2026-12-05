@@ -1009,6 +1009,26 @@ _BOUNDED_JOB_FIELDS = {
         "one model selector stamped at registration; omitted on the wire when "
         "unset (see _elide_row_facts_in_place), never growing with use"
     ),
+    # The subagent composer's live facts (docs/SUBAGENT_COMPOSER.md §3.5),
+    # stamped by ``_with_lineage`` from comms. Three fixed-width bools and one
+    # small int: none can grow with conversation length or child count — a
+    # bool is 4-5 B whatever the session did, and ``queued_steers`` counts the
+    # child's bounded steering queue, not its history. MEASURED on this head:
+    # +79 B per row with the wire's separators (3,051 -> 3,122 B compact; the
+    # PR body's 77 B/row = +3,850 B on a 50-row roster, 3.96 % of
+    # ``_MAX_LINE_BYTES``). At the all-year guard's worst case (200 released
+    # rows) ``jobs`` grew 624,693 -> 640,493 B and the residual budget paid for
+    # it (``usage_components`` 48,504 -> 33,024 B), so the released arm moved
+    # only 1,048,240 -> 1,048,560 B — still 16 B UNDER the 1 MiB line and
+    # 2,193 B under the ceiling, so ``_RELEASED_ARM_PRE_EXISTING_EXCESS_BYTES``
+    # is NOT re-derived (it is a ceiling; the comment on it forbids spending
+    # headroom). The 320 B that did not yield is the next editor's problem to
+    # know about: a frame-level field over +16 B now crosses the line into the
+    # pre-existing allowance.
+    "streaming": "bool",
+    "queued_steers": "int: the child's bounded steering queue depth, not a history",
+    "input_ready": "bool",
+    "paused": "bool",
 }
 
 #: Row fields bounded by THIS module, each of which the frame guard must
@@ -1271,78 +1291,22 @@ def test_the_all_year_fixture_compaction_is_wire_identical() -> None:
     assert '"trajectory_length": 500' in full[1]
 
 
-@pytest.mark.parametrize("long_context", ["none", "priced", "unpriced"])
-@pytest.mark.parametrize("cache_reported", [None, True, False])
-def test_the_attach_frame_fits_for_a_session_that_ran_all_year(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    cache_reported: bool | None,
-    long_context: str,
-) -> None:
-    """The full frame accommodates both live cache evidence and pricing tiers."""
-    if cache_reported is not None:
-        import httpx
+@pytest.fixture(scope="module")
+def _all_year_base_fixture(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
+    """Build the heavy 100k-event base all-year session state ONCE per module.
 
-        from local_operator.harness.types import ChatRequest, Message, StreamUsageEvent
-        from local_operator.providers.clients import OpenAICompatClient
-
-        async def receive() -> Usage:
-            usage: dict[str, Any] = {"prompt_tokens": 30000, "completion_tokens": 10}
-            if cache_reported:
-                usage["prompt_tokens_details"] = {"cached_tokens": 0}
-            payload = f'data: {json.dumps({"choices": [], "usage": usage})}\n\ndata: [DONE]\n\n'
-            async with httpx.AsyncClient(
-                transport=httpx.MockTransport(lambda req: httpx.Response(200, text=payload))
-            ) as http:
-                client = OpenAICompatClient("https://openrouter.ai/api/v1", http_client=http)
-                req = ChatRequest(
-                    model=ModelSpec(provider="openrouter", model_id="synthetic"),
-                    messages=[Message.user("synthetic")],
-                )
-                events = [event async for event in client.stream(req, "synthetic")]
-            return next(event.usage for event in events if isinstance(event, StreamUsageEvent))
-
-        observed = asyncio.run(receive())
-        assert observed._cache_read_reported is cache_reported
-        original_receipt = _receipt
-
-        def populated_receipt(index: int) -> Usage:
-            receipt = original_receipt(index)
-            receipt._cache_read_reported = observed._cache_read_reported
-            return receipt
-
-        monkeypatch.setitem(globals(), "_receipt", populated_receipt)
-    if long_context != "none":
-        previous = _receipt
-
-        def tier_receipt(index: int) -> Usage:
-            return previous(index).model_copy(
-                update={
-                    "openai_long_context": True,
-                    # Unknown is the longer wire value; the unpriced case
-                    # must prove the worst populated tier fits as well.
-                    "openai_service_tier": "unknown" if long_context == "unpriced" else "fast",
-                    "usd_cost": None if long_context == "unpriced" else 0.0123,
-                }
-            )
-
-        monkeypatch.setitem(globals(), "_receipt", tier_receipt)
-    # 400 receipts per child, folded by serving identity on the wire. Built ONCE
-    # and handed to every row in the compacted form `_compact_receipts` proves
-    # wire-identical (asserted here, per variant, because the receipt shape is
-    # what the parametrisation changes).
-    receipts = [_receipt(index) for index in range(400)]
-    compact = _compact_receipts(receipts, children=200)
-    assert [row.model_dump(mode="json") for row in _folded_components(compact)] == [
-        row.model_dump(mode="json") for row in _folded_components(receipts)
-    ], "the compacted receipts no longer fold to the 400-receipt row; rebuild the fixture"
-    jobs = [
+    ``test_the_attach_frame_fits_for_a_session_that_ran_all_year`` runs a 3×3
+    parametrize over ``(cache_reported, long_context)``. Only ``jobs[*].usage``
+    and ``usage_components`` vary across those 9 variants; rebuilding the 200
+    jobs × 500 trajectory events (100k events), 2,000 ``live_events``, 5,000
+    ``model_catalogue`` rows, and validating the full ``FrontendSessionState``
+    nine times dominated this file (~500s of 581s CI CPU). Sharing the immutable
+    base state and updating only ``jobs`` and ``usage_components`` via
+    ``model_copy(update=...)`` exercises the exact same wire payloads ~6–8x faster.
+    """
+    base_jobs = [
         job.model_copy(
             update={
-                # The per-job twin of usage_components: a child's own folded
-                # receipts, which is what kept 18 stripped-trajectory jobs at
-                # 196 KB on the reference machine.
-                "usage": Usage(input_tokens=1_000, cost_components=compact),
                 # Unbounded in BYTES: whole child outputs. This is what pushed
                 # the roster over the limit at ~130 rows (C4).
                 "result_text": "r" * 40_000,
@@ -1386,7 +1350,8 @@ def test_the_attach_frame_fits_for_a_session_that_ran_all_year(
     # Exercise the real authority's complete, non-empty snapshot: an earlier
     # read plus a newer unread outcome. A new attention payload field must get
     # an explicit size-policy review instead of hiding behind dict[str, Any].
-    attention_store = AttentionStore(tmp_path / "attention.db")
+    attention_dir = tmp_path_factory.mktemp("all-year-attention")
+    attention_store = AttentionStore(attention_dir / "attention.db")
     read_token = str(uuid.uuid4())
     attention_store.publish("session/s1", read_token, "old-result", "complete")
     attention_store.acknowledge("session/s1", read_token)
@@ -1430,14 +1395,16 @@ def test_the_attach_frame_fits_for_a_session_that_ran_all_year(
     assert attention["cause"] == "runtime-killed"
     assert attention["unseen"] and attention["revision"] == [2, 1]
 
+    base_usage_components = [
+        FrontendUsage.model_validate(_receipt(index).model_dump(mode="json"))
+        for index in range(5_000)
+    ]
+
     # Every collection field, filled past anything a real session reaches.
     populated: dict[str, Any] = {
         "attention": attention,
-        "jobs": jobs,
-        "usage_components": [
-            FrontendUsage.model_validate(_receipt(index).model_dump(mode="json"))
-            for index in range(5_000)
-        ],
+        "jobs": base_jobs,
+        "usage_components": base_usage_components,
         "child_costs": {f"job{index}": 1.25 for index in range(2_000)},
         "subagent_basis_micro": {
             "billed": 790000,
@@ -1653,7 +1620,7 @@ def test_the_attach_frame_fits_for_a_session_that_ran_all_year(
         f"collection field(s) not exercised by the class guard: {sorted(missing)}. "
         "Add them to `populated` so this assertion actually covers them."
     )
-    state = FrontendSessionState(
+    base_state = FrontendSessionState(
         session_id="s1",
         epoch="e1",
         # 500 -> 323 for issue #2014, and the arithmetic is the whole point:
@@ -1704,6 +1671,114 @@ def test_the_attach_frame_fits_for_a_session_that_ran_all_year(
         goal="g" * 419,
         cwd="/" + "d" * 500,
         **populated,
+    )
+    return {
+        "base_jobs": base_jobs,
+        "attention": attention,
+        "base_usage_components": base_usage_components,
+        "populated": populated,
+        "base_state": base_state,
+        "busy_spend_channels": _busy_spend_channels(),
+    }
+
+
+@pytest.mark.parametrize("long_context", ["none", "priced", "unpriced"])
+@pytest.mark.parametrize("cache_reported", [None, True, False])
+def test_the_attach_frame_fits_for_a_session_that_ran_all_year(
+    _all_year_base_fixture: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    cache_reported: bool | None,
+    long_context: str,
+) -> None:
+    """The full frame accommodates both live cache evidence and pricing tiers."""
+    if cache_reported is not None:
+        import httpx
+
+        from local_operator.harness.types import ChatRequest, Message, StreamUsageEvent
+        from local_operator.providers.clients import OpenAICompatClient
+
+        async def receive() -> Usage:
+            usage: dict[str, Any] = {"prompt_tokens": 30000, "completion_tokens": 10}
+            if cache_reported:
+                usage["prompt_tokens_details"] = {"cached_tokens": 0}
+            payload = f'data: {json.dumps({"choices": [], "usage": usage})}\n\ndata: [DONE]\n\n'
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(lambda req: httpx.Response(200, text=payload))
+            ) as http:
+                client = OpenAICompatClient("https://openrouter.ai/api/v1", http_client=http)
+                req = ChatRequest(
+                    model=ModelSpec(provider="openrouter", model_id="synthetic"),
+                    messages=[Message.user("synthetic")],
+                )
+                events = [event async for event in client.stream(req, "synthetic")]
+            return next(event.usage for event in events if isinstance(event, StreamUsageEvent))
+
+        observed = asyncio.run(receive())
+        assert observed._cache_read_reported is cache_reported
+        original_receipt = _receipt
+
+        def populated_receipt(index: int) -> Usage:
+            receipt = original_receipt(index)
+            receipt._cache_read_reported = observed._cache_read_reported
+            return receipt
+
+        monkeypatch.setitem(globals(), "_receipt", populated_receipt)
+    if long_context != "none":
+        previous = _receipt
+
+        def tier_receipt(index: int) -> Usage:
+            return previous(index).model_copy(
+                update={
+                    "openai_long_context": True,
+                    # Unknown is the longer wire value; the unpriced case
+                    # must prove the worst populated tier fits as well.
+                    "openai_service_tier": "unknown" if long_context == "unpriced" else "fast",
+                    "usd_cost": None if long_context == "unpriced" else 0.0123,
+                }
+            )
+
+        monkeypatch.setitem(globals(), "_receipt", tier_receipt)
+    # 400 receipts per child, folded by serving identity on the wire. Built ONCE
+    # and handed to every row in the compacted form `_compact_receipts` proves
+    # wire-identical (asserted here, per variant, because the receipt shape is
+    # what the parametrisation changes).
+    receipts = [_receipt(index) for index in range(400)]
+    compact = _compact_receipts(receipts, children=200)
+    assert [row.model_dump(mode="json") for row in _folded_components(compact)] == [
+        row.model_dump(mode="json") for row in _folded_components(receipts)
+    ], "the compacted receipts no longer fold to the 400-receipt row; rebuild the fixture"
+    base_jobs: list[JobState] = _all_year_base_fixture["base_jobs"]
+    attention: dict[str, Any] = _all_year_base_fixture["attention"]
+    populated: dict[str, Any] = _all_year_base_fixture["populated"]
+    base_usage_components: list[FrontendUsage] = _all_year_base_fixture["base_usage_components"]
+    base_state: FrontendSessionState = _all_year_base_fixture["base_state"]
+
+    job_usage = Usage(input_tokens=1_000, cost_components=compact)
+    jobs = [job.model_copy(update={"usage": job_usage}) for job in base_jobs]
+    if long_context == "none":
+        usage_components = base_usage_components
+    else:
+        usage_update = {
+            "openai_long_context": True,
+            "openai_service_tier": "unknown" if long_context == "unpriced" else "fast",
+            "usd_cost": None if long_context == "unpriced" else 0.0123,
+        }
+        usage_components = [
+            entry.model_copy(update=usage_update) for entry in base_usage_components
+        ]
+    # Prove the reused ``base_usage_components`` shortcut stays wire-identical
+    # to running the patched ``_receipt(0).model_dump(mode="json")`` through
+    # ``FrontendUsage.model_validate`` for every parametrised variant.
+    sample_usage = FrontendUsage.model_validate(_receipt(0).model_dump(mode="json"))
+    assert sample_usage.model_dump(mode="json") == usage_components[0].model_dump(mode="json"), (
+        "reused usage_components drifted from patched _receipt(0).model_dump(mode='json'); "
+        "rebuild usage_components through _receipt for this variant"
+    )
+    state = base_state.model_copy(
+        update={
+            "jobs": jobs,
+            "usage_components": usage_components,
+        }
     )
     store = FrontendStateStore(state)
     frame = {
@@ -1886,7 +1961,7 @@ def test_the_attach_frame_fits_for_a_session_that_ran_all_year(
     # popped whole before it is measured — and the arm's bound is what proves
     # that it did not move.
     channels_store = FrontendStateStore(
-        state.model_copy(update={"spend_channels": _busy_spend_channels()})
+        state.model_copy(update={"spend_channels": _all_year_base_fixture["busy_spend_channels"]})
     )
     channels_frame = {
         "op": "frontend_sync",

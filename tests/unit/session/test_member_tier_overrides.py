@@ -1072,6 +1072,212 @@ def _reopen(tmp_path: Path, registry: TeamRegistry, stream: RecordingStream) -> 
 
 
 @pytest.mark.asyncio
+async def test_local_team_suggestion_ceiling_survives_a_reopen(tmp_path, monkeypatch):
+    config = tmp_path / "config"
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(config))
+    write_config(config, model_choice="operator", models={"lo": LO})
+    teams = TeamRegistry(config)
+    team = make_team(teams, "teamwork", [TeamMember(role="worker", effort="low")])
+    agents = AgentRegistry(config)
+    pin_role(agents, "worker", "lo")
+
+    def edit(selector):
+        write_profile(
+            agents,
+            AgentParams(
+                op="update", name="worker", suggested_model=selector, suggested_effort="high"
+            ),
+            creating=False,
+            scope="global",
+        )
+
+    def validate(provider, model_id):
+        assert provider == "test"  # A crossing may not even reach preparation.
+        return ModelSpec(provider=provider, model_id=model_id, reasoning_efforts=("low", "high"))
+
+    monkeypatch.setattr("local_operator.mobile.peer_model.validate_peer_selection", validate)
+    edit("test/attached")
+    stream = RecordingStream()
+    session = make_session(tmp_path, teams, stream, team=team.name, agents=agents)
+    try:
+        receipt = await _task_receipt(session, "worker", "fresh local preference")
+        await wait_for(lambda: bool(stream.requests_for("fresh local preference")))
+        assert stream.model_for("fresh local preference") == "test/attached"
+        assert stream.effort_for("fresh local preference") == "low"  # roster only overrides depth
+        assert "selection: role_suggestion" in receipt
+        # The move attestation is portable; the local provider grant isn't.
+        assert session._team_authority is not None
+        assert "role_suggestions" not in session._team_authority.record()
+        updated = teams.update_team(
+            team.id, TeamEditFields(members=[TeamMember(role="worker", tier="lo", effort="low")])
+        )
+        session.attach_team(updated)
+        pinned = await _task_receipt(session, "worker", "roster tier wins")
+        await wait_for(lambda: bool(stream.requests_for("roster tier wins")))
+        assert stream.model_for("roster tier wins") == LO and "selection: team" in pinned
+        updated = teams.update_team(
+            team.id, TeamEditFields(members=[TeamMember(role="worker", effort="low")])
+        )
+        session.attach_team(updated)
+    finally:
+        await session.dispose()
+
+    edit("ollama/not-attested")
+    # The constructor normally receives the registry before restoring. This
+    # fixture assigns it after construction, so bind through the production seam.
+    from local_operator.network.move_team import bind_runtime_authority
+
+    reopened = bind_runtime_authority(
+        tmp_path / "sess", teams.get_team(team.id), teams, agents, restoring=True
+    )
+    from local_operator.harness.subagent import (
+        qualify_member_suggestion,
+        resolve_member_model,
+    )
+
+    choice = qualify_member_suggestion(
+        resolve_member_model("worker", agent_registry=agents, bound_authority=reopened)
+    )
+    assert choice.selector == "test/attached" and choice.suggestion_status == "provider_ceiling"
+    from dataclasses import replace
+
+    replica = resolve_member_model(
+        "worker", agent_registry=agents, bound_authority=replace(reopened, explicit_local=False)
+    )
+    assert replica.selector == LO and replica.suggestion_status == "local_attach_required"
+
+
+@pytest.mark.asyncio
+async def test_roster_depth_replaces_inherited_suggestion_provenance(tmp_path, monkeypatch):
+    import json
+
+    import httpx
+
+    from local_operator.model.configure import build_model_spec
+    from local_operator.providers.clients import client_for_spec
+    from local_operator.providers.failover import stream_with_failover
+    from tests.unit.providers.test_fallback_auto import _Auth
+
+    config = tmp_path / "config"
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(config))
+    write_config(config, model_choice="operator", models={})
+    teams = TeamRegistry(config)
+    make_team(teams, "depth-team", [TeamMember(role="worker", effort="high")])
+    stream = RecordingStream()
+    session = make_session(tmp_path, teams, stream, team="depth-team")
+    # This session is already a child of a suggestion; the roster's equal high
+    # is a new owner, not permission to keep the suggestion-only provenance.
+    model = build_model_spec("openrouter", "openai/gpt-5-mini").model_copy(
+        update={"reasoning_effort": "high", "reasoning_effort_model_only": True}
+    )
+    session.set_model(model)
+    try:
+        receipt = await _task_receipt(session, "worker", "roster owns high")
+        assert "selection: team" in receipt
+        await wait_for(lambda: bool(stream.requests_for("roster owns high")))
+        (request,) = stream.requests_for("roster owns high")
+        assert request.model.reasoning_effort == "high"
+        assert not request.model.reasoning_effort_model_only
+    finally:
+        await session.dispose()
+
+    sent: list[tuple[str, str | None]] = []
+
+    def respond(post: httpx.Request) -> httpx.Response:
+        body = json.loads(post.content)
+        sent.append((body["model"], body.get("reasoning_effort")))
+        if post.url.host == "openrouter.ai":
+            return httpx.Response(429, json={"error": {"message": "fixture quota exhausted"}})
+        assert post.url.host == "api.radienthq.com"
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=(
+                'data: {"choices":[{"delta":{"content":"fallback"},"finish_reason":"stop"}]}\n\n'
+                "data: [DONE]\n\n"
+            ),
+        )
+
+    settings = {"retry": {"maxRetries": 0, "fallbackChains": {"default": ["radient/auto"]}}}
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        events = [
+            event
+            async for event in stream_with_failover(
+                request,
+                _Auth("openrouter"),
+                settings,
+                lambda spec: client_for_spec(spec, http_client=http),
+            )
+        ]
+    assert any(isinstance(event, StreamTextDelta) and event.delta == "fallback" for event in events)
+    # The existing driver may re-ask a sibling credential before descending.
+    assert sent[:-1] and set(sent[:-1]) == {("openai/gpt-5-mini", "high")}
+    assert sent[-1] == ("auto", "high")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("via_fork", [False, True], ids=["reopen", "fork"])
+async def test_legacy_attachment_needs_local_reattach_for_new_suggestions(
+    tmp_path, monkeypatch, via_fork
+):
+    from local_operator.fork import fork_session
+    from local_operator.resume import write_session_attachment
+
+    config = tmp_path / "config"
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(config))
+    write_config(config, model_choice="operator", models={"lo": LO})
+    teams = TeamRegistry(config)
+    team = make_team(teams, "older-team", [TeamMember(role="worker")])
+    agents = AgentRegistry(config)
+    pin_role(agents, "worker", "lo")
+    directory = config / "sessions" / "older-session"
+    transcript = Transcript(directory)
+    await transcript.append_custom("fixture", {"text": "legacy conversation"})
+    write_session_attachment(directory, team=team.name, agent="", goal="")
+    write_profile(
+        agents,
+        AgentParams(op="update", name="worker", suggested_model="test/new-choice"),
+        creating=False,
+        scope="global",
+    )
+    calls: list[str] = []
+
+    def validate(provider: str, model_id: str) -> ModelSpec:
+        calls.append(f"{provider}/{model_id}")
+        return ModelSpec(provider=provider, model_id=model_id)
+
+    monkeypatch.setattr("local_operator.mobile.peer_model.validate_peer_selection", validate)
+    if via_fork:
+        directory = directory.parent / await asyncio.to_thread(fork_session, config, directory.name)
+    stream = RecordingStream()
+    session = Session(
+        model=BIRTH,
+        stream_fn=stream,
+        tools=[],
+        transcript=Transcript(directory),
+        system_blocks_provider=lambda: ["stable"],
+        team_registry=teams,
+        agent_registry=agents,
+    )
+    try:
+        assert session.active_team is not None and session.active_team.name == team.name
+        initial = await _task_receipt(session, "worker", "legacy launch")
+        await wait_for(lambda: bool(stream.requests_for("legacy launch")))
+        assert stream.model_for("legacy launch") == LO and calls == []
+        assert (
+            "skipped role suggestion test/new-choice" in initial
+            and "re-attach via /team" in initial
+        )
+        session.attach_team(team)
+        attached = await _task_receipt(session, "worker", "new attach launch")
+        await wait_for(lambda: bool(stream.requests_for("new attach launch")))
+        assert stream.model_for("new attach launch") == "test/new-choice"
+        assert "selection: role_suggestion" in attached and calls == ["test/new-choice"]
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
 async def test_restore_a_same_provider_tier_edit_reopens_on_the_new_tier(tmp_path, monkeypatch):
     """A tier-only roster edit to a tier on the SAME provider: the stored
     parent reopens bound to its team and the next launch runs on the edited tier.

@@ -41,6 +41,16 @@
 import type { Translator } from "../i18n/keys.gen";
 import type { AskQuestion, PendingAsk } from "../types";
 
+/** Defensive check for older wires that carried full question mappings. */
+export function isPrivateAskQuestion(item: unknown): boolean {
+	if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+	const { secret, question_id: questionId } = item as Record<string, unknown>;
+	// Match Core's case-sensitive site-id predicate. A populated non-site id
+	// (including a malformed one) carries external wording, not our own.
+	const site = typeof questionId === "string" && questionId.startsWith("site:v1:");
+	return Boolean(secret || (questionId && !site));
+}
+
 /** The statuses the wire carries (design §4's frozen `PendingAsk.status`). */
 export type AskStatus =
 	| "open"

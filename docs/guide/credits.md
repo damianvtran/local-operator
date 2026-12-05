@@ -56,6 +56,16 @@ their authors and contributors for building in the open.
 - **[microsoft/skills](https://github.com/microsoft/skills)**: created by
   [Microsoft](https://github.com/microsoft). Its frontend-design-review skill
   informed our frontend-design and design-qa builtins.
+- **[Vercel design.md](https://vercel.com/design.md)** and
+  **[Web Interface Guidelines](https://vercel.com/design/guidelines)**
+  (with [Teaching agents product design at Vercel](https://vercel.com/blog/teaching-agents-product-design-at-vercel)):
+  published by [Vercel](https://vercel.com). Their design methodology informed
+  our `guide://design` guide, consolidated builtin design agents, and
+  `frontend-design` / `design-qa` builtin skills: naming vibe-coded
+  anti-patterns, continuous-canvas restraint, progressive disclosure, relational
+  spacing rhythm, evidence-first tables and charts, forgiving interactions, and
+  direct product copy. We wrote our own product-agnostic rules; Vercel has not
+  reviewed, endorsed, or contributed to this project.
 - **[mattpocock/skills](https://github.com/mattpocock/skills)**: created by
   [Matt Pocock](https://github.com/mattpocock). Its small, composable
   engineering skills (TDD, code review, debugging, writing for agents) informed

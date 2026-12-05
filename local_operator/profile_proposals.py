@@ -48,12 +48,14 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import stat
 import time
+from itertools import chain
 from pathlib import Path
 from typing import Any, Iterable, Literal, Mapping
 
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
 
 from local_operator.definition_transaction import (
     _durable_json,
@@ -196,7 +198,12 @@ def _changed_fields(
         new_files = after["files"]
         return sorted(p for p in {*old_files, *new_files} if old_files.get(p) != new_files.get(p))
     old = before or {}
-    return [key for key in after if key not in {"id", "name"} and old.get(key) != after[key]]
+    # Canonical agent images omit unset routing fields, including a clear.
+    return [
+        key
+        for key in dict.fromkeys((*after, *old))
+        if key not in {"id", "name"} and old.get(key) != after.get(key)
+    ]
 
 
 def _snapshot(root: Path, kind: str, target_id: str) -> dict[str, Any] | None:
@@ -350,22 +357,317 @@ def _transaction_id(proposal_id: str, after_commitment: str) -> str:
     return proposal_id + "-" + after_commitment.split(":")[1][:16]
 
 
-def instruction_receipt_generation(root: Path) -> tuple[int, int, int, int] | None:
-    """Cheap invalidation only: proposal state is published by atomic replacement.
+def instruction_receipt_generation(root: Path) -> tuple[int, ...] | None:
+    """Cheap invalidation for the local role continuation receipt writers."""
+    generation = []
+    for directory in (proposals_dir(root), root / "profile-transactions"):
+        try:
+            info = directory.lstat()
+        except OSError:
+            continue
+        if stat.S_ISDIR(info.st_mode):
+            generation.extend((info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns))
+    return tuple(generation) if generation else None
 
-    The file's parent changes even on in-place profile edits that do not touch
-    the agents registry root. Only the receipt reader can prove authorization.
+
+def user_editor_prose_binding(
+    before: Any, after: Any, *, actor: Literal["desktop", "tui"]
+) -> dict[str, Any] | None:
+    """Seal only exact prose changes from a trusted user editor."""
+    return _agent_prose_binding(before, after, actor=actor)
+
+
+def account_prose_actor(origin: str | None, session_id: str) -> str | None:
+    """Recognize the host's immediate account-edit decisions, not queued proposals."""
+    if not origin or not session_id:
+        return None
+    actor, _, witness = origin.partition(":")
+    source, _, clock = witness.rpartition("@")
+    if (
+        actor in {"local-agent", "owner-prompt"}
+        and source == session_id
+        and re.fullmatch(r"[0-9]+", clock)
+    ):
+        return actor
+    return None
+
+
+def account_prose_binding(before: Any, after: Any, *, actor: str) -> dict[str, Any] | None:
+    """Seal a host-authorized account save under the canonical writer's lock."""
+    if actor not in {"local-agent", "owner-prompt"}:
+        return None
+    return _agent_prose_binding(before, after, actor=actor)
+
+
+def _agent_prose_binding(before: Any, after: Any, *, actor: str) -> dict[str, Any] | None:
+    # The publisher selects the actor, never a request field. Check the whole
+    # raw row, not just the role digest: an edit must not carry policy, identity,
+    # provenance or any other metadata along with the prose.
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        return None
+    prior_row, row = before.get("row"), after.get("row")
+    if (
+        not isinstance(prior_row, dict)
+        or not isinstance(row, dict)
+        or not isinstance(row.get("id"), str)
+    ):
+        return None
+    instructions, description = before.get("instructions"), prior_row.get("description")
+    if (
+        not isinstance(instructions, str)
+        or not isinstance(after.get("instructions"), str)
+        or not isinstance(description, str)
+        or not isinstance(row.get("description"), str)
+        or before == after
+    ):
+        return None
+    allowed_before = {
+        **after,
+        "instructions": instructions,
+        "row": {**row, "description": description},
+    }
+    if before != allowed_before:
+        return None
+    # Keep legacy receipts usable but never interpret one as approval for a
+    # description change: only a writer that knew about prose can attest that.
+    kind = "agent-prose" if description != row["description"] else "agent-instructions"
+    return {"actor": actor, "kind": kind, "id": row["id"]}
+
+
+def _regular_receipt(path: Path) -> dict[str, Any] | None:
+    if path.is_symlink() or not path.is_file():
+        return None
+    row = _read(path)
+    return row if row is not None and type(row.get("schema")) is int else None
+
+
+class LocalRoleProseReceipts:
+    """Exact local prose evidence, never authority to replay a profile.
+
+    Build the index once for the restore, even when several roster roles have
+    changed. Only edges reachable from each current canonical image are used.
     """
+
+    def __init__(self, root: Path, *, desktop_only: bool = False) -> None:
+        self.root = root
+        self.transactions = root / "profile-transactions"
+        self.incoming: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+        self._actions: dict[tuple[str, str], list[tuple[str, dict[str, Any]]]] | None = None
+        self._proposals: dict[str, list[tuple[str, dict[str, Any]]]] | None = None
+        if self.transactions.is_symlink():
+            return
+        families = (
+            ("desktop-instructions",)
+            if desktop_only
+            else ("desktop-instructions", "tui-prose", "save")
+        )
+        for family in families:
+            for path in self.transactions.glob(f"{family}-*.json"):
+                if family == "save" and not re.fullmatch(r"save-[a-f0-9]{32}", path.stem):
+                    continue
+                row = _regular_receipt(path)
+                after = row.get("after") if row is not None else None
+                if row is not None and row.get("state") == "complete" and isinstance(after, str):
+                    self.incoming.setdefault(after, []).append((family, row))
+
+    def _legacy_account_save(self, before: dict[str, Any], after: dict[str, Any]) -> bool:
+        # Older account saves wrote a generic completion row. It proves neither
+        # the scope nor the writer by itself. Require the independently registered
+        # host action for that exact inverse and its commitment to the CAS backup.
+        from local_operator.profile_approval import project_agent_image
+
+        try:
+            prior = project_agent_image(before["row"], before["instructions"])
+            current = project_agent_image(after["row"], after["instructions"])
+        except (KeyError, ValueError):
+            return False
+        if self._actions is None:
+            self._actions = {}
+            for path in self.transactions.glob("revert_prv_*.json"):
+                receipt = _regular_receipt(path)
+                if receipt is None or receipt.get("state") != "prepared":
+                    continue
+                start, end = receipt.get("before"), receipt.get("after")
+                binding = receipt.get("binding")
+                if isinstance(start, str) and isinstance(end, str) and isinstance(binding, dict):
+                    self._actions.setdefault((start, end), []).append((path.stem, binding))
+        return any(
+            _legacy_save_backup(self.root, name, binding, before, after)
+            for name, binding in self._actions.get((commitment(current), commitment(prior)), ())
+        )
+
+    def _save_preimages(self, token: str, image: dict[str, Any]) -> Iterable[dict[str, Any]]:
+        for family, row in self.incoming.get(token, ()):
+            before = row.get("before_image")
+            if not isinstance(before, dict) or row.get("before") != commitment(before):
+                continue
+            binding = row.get("binding")
+            if family in {"desktop-instructions", "tui-prose"}:
+                exact = user_editor_prose_binding(
+                    before, image, actor="desktop" if family == "desktop-instructions" else "tui"
+                )
+                if exact is None or exact != binding:
+                    continue
+            elif "binding" in row:
+                actor = binding.get("actor") if isinstance(binding, dict) else None
+                if not isinstance(actor, str):
+                    continue
+                exact = account_prose_binding(before, image, actor=actor)
+                if exact is None or exact != binding:
+                    continue
+            elif account_prose_binding(
+                before, image, actor="local-agent"
+            ) is None or not self._legacy_account_save(before, image):
+                continue
+            yield before
+
+    def _proposal_preimages(self, image: dict[str, Any]) -> Iterable[dict[str, Any]]:
+        from local_operator.profile_approval import project_agent_image
+
+        if self._proposals is None:
+            self._proposals = {}
+            directory = proposals_dir(self.root)
+            if not directory.is_symlink() and not self.transactions.is_symlink():
+                for path in directory.glob("pp_*.json"):
+                    if path.is_symlink() or not path.is_file():
+                        continue
+                    row = _read(path)
+                    after = row.get("after_commitment") if row else None
+                    if (
+                        row is not None
+                        and row.get("state") == STATE_ACCEPTED
+                        and isinstance(after, str)
+                    ):
+                        self._proposals.setdefault(after, []).append((path.stem, row))
+        if not self._proposals:
+            return
+        try:
+            projected = project_agent_image(image["row"], image["instructions"])
+        except ValidationError:
+            # The proposal schema is narrower than the registry. An ineligible
+            # image has no proposal edge; its exact save edges still count.
+            return
+        token = commitment(projected)
+        for instructions in _approved_instruction_preimages(
+            self.root, projected, token, self._proposals.get(token, ())
+        ):
+            # The approved projection differs ONLY in instructions. Lift that
+            # one field onto this exact raw row, never onto another store read.
+            yield {**image, "instructions": instructions}
+
+    def preimages(
+        self, current: dict[str, Any] | None, *, include_proposals: bool = False
+    ) -> Iterable[tuple[str, str]]:
+        """Walk exact saves, optionally allowing one human approval on each path."""
+        if current is None:
+            return
+        current_token = commitment(current)
+        # Text can recur. The same image may have two routes back to it, of
+        # which only the one not already using a proposal can take another.
+        pending = [(current_token, current, include_proposals)]
+        seen = {(current_token, include_proposals)}
+        while pending:
+            token, image, can_use_proposal = pending.pop()
+            edges: Iterable[tuple[dict[str, Any], bool]] = (
+                (before, can_use_proposal) for before in self._save_preimages(token, image)
+            )
+            if can_use_proposal:
+                edges = chain(
+                    edges, ((before, False) for before in self._proposal_preimages(image))
+                )
+            for before, budget in edges:
+                predecessor = commitment(before)
+                state = (predecessor, budget)
+                if state in seen:
+                    continue
+                seen.add(state)
+                pending.append((predecessor, before, budget))
+                yield before["instructions"], before["row"]["description"]
+
+
+def _legacy_save_backup(
+    root: Path,
+    action_name: str,
+    binding: dict[str, Any],
+    before: dict[str, Any],
+    after: dict[str, Any],
+) -> bool:
+    from local_operator.hub_sync.definition import definition_revision
+    from local_operator.network.store import safe_component
+    from local_operator.network.types import MeshRefusal
+    from local_operator.profile_actions import ProfileAction
+    from local_operator.profile_scope import PROFILE_BACKUPS_DIRNAME
+
+    target_id, name = before["row"]["id"], before["row"]["name"]
     try:
-        info = proposals_dir(root).lstat()
-    except OSError:
-        return None
-    if not stat.S_ISDIR(info.st_mode):
-        return None
-    return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
+        session_id = safe_component(binding.get("session_id"))
+        action = ProfileAction.model_validate(binding.get("action"))
+        if (
+            action_name != "revert_" + action.action_id
+            or action.model_dump(by_alias=True) != binding["action"]
+            or action.profile_kind != "agent"
+            or action.profile_name != name
+            or binding.get("target_id") != target_id
+            or not isinstance(binding.get("tool_call_id"), str)
+            or not binding["tool_call_id"]
+            or not re.fullmatch(r"[0-9]{14}-[a-f0-9]{8}", action.receipt_id)
+        ):
+            return False
+        sessions = root / "sessions"
+        session = sessions / session_id
+        directory = session / PROFILE_BACKUPS_DIRNAME
+        path = directory / (action.receipt_id + ".json")
+        if any(p.is_symlink() for p in (sessions, session, directory, path)) or not path.is_file():
+            return False
+        backup = json.loads(path.read_text(encoding="utf-8"))
+        if (
+            not isinstance(backup, dict)
+            or commitment(backup) != binding.get("backup_commitment")
+            or backup.get("backup_id") != action.receipt_id
+            or backup.get("kind") != "agent"
+            or backup.get("scope") != "global"
+            or backup.get("id") != target_id
+            or backup.get("name") != name
+            or backup.get("row") != before["row"]
+            or backup.get("instructions") != before["instructions"]
+            or not isinstance(backup.get("authorized_by"), str)
+            or account_prose_actor(backup["authorized_by"], session_id) is None
+        ):
+            return False
+        fields = backup.get("definition_fields")
+        if (
+            not isinstance(fields, dict)
+            or fields.get("kind") != "role"
+            or fields.get("name") != name
+            or fields.get("instructions") != before["instructions"]
+            or fields.get("description") != before["row"]["description"]
+        ):
+            return False
+        changed = {
+            **fields,
+            "instructions": after["instructions"],
+            "description": after["row"]["description"],
+        }
+        return definition_revision("agent", target_id, fields) == backup.get(
+            "base_revision"
+        ) and definition_revision("agent", target_id, changed) == backup.get("saved_revision")
+    except (KeyError, MeshRefusal, OSError, ValueError):
+        return False
 
 
-def approved_instruction_preimages(root: Path, current: dict[str, Any]) -> Iterable[str]:
+def desktop_prose_preimages(
+    root: Path, current: dict[str, Any] | None
+) -> Iterable[tuple[str, str]]:
+    """Walk only Desktop saves (including pre-description-proof receipts)."""
+    return LocalRoleProseReceipts(root, desktop_only=True).preimages(current)
+
+
+def _approved_instruction_preimages(
+    root: Path,
+    current: dict[str, Any],
+    current_token: str,
+    candidates: Iterable[tuple[str, dict[str, Any]]],
+) -> Iterable[str]:
     """Read direct, human-approved local instruction edges ending at this image.
 
     Do not use ``get``/``list_proposals`` here: those can import legacy records.
@@ -373,24 +675,14 @@ def approved_instruction_preimages(root: Path, current: dict[str, Any]) -> Itera
     independently ties both commitments to that decision on this device. This
     is evidence for continuation, never permission to write or replay a profile.
     """
-    proposals = proposals_dir(root)
     transactions = root / "profile-transactions"
-    if proposals.is_symlink() or transactions.is_symlink():
-        return
-    current_token = commitment(current)
-    for path in proposals.glob("pp_*.json"):
-        if path.is_symlink() or not path.is_file():
-            continue
-        row = _read(path)
+    for stem, row in candidates:
         if (
-            row is None
-            or row.get("state") != STATE_ACCEPTED
-            or row.get("kind") != "agent"
+            row.get("kind") != "agent"
             or row.get("operation") != "update"
             or row.get("target_id") != current["id"]
             or row.get("name") != current["name"]
             or row.get("fields") != ["instructions"]
-            or row.get("after_commitment") != current_token
             or row.get("after") != current
         ):
             continue
@@ -418,7 +710,7 @@ def approved_instruction_preimages(root: Path, current: dict[str, Any]) -> Itera
         if (
             not isinstance(proposal_id, str)
             or row.get("base_commitment") != before_token
-            or proposal_id != path.stem
+            or proposal_id != stem
         ):
             continue
         try:
@@ -960,6 +1252,13 @@ def apply(
             return _apply_skill(
                 root, record, after, fingerprint, actor=actor, edited=bool(edited_after)
             )
+        if kind == "agent" and actor.startswith(("agent:", "conversation:")):
+            from local_operator.model.suggestion import ROLE_SUGGESTION_FIELDS
+
+            if any((base or {}).get(key) != after.get(key) for key in ROLE_SUGGESTION_FIELDS):
+                raise ProposalError(
+                    "profile_proposal_invalid", "Only the operator can change a routing suggestion."
+                )
         if record["operation"] == "create":
             from local_operator.agents import AgentRegistry
             from local_operator.teams import TeamRegistry

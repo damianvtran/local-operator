@@ -400,3 +400,297 @@ def notice_due(root: Path, surface_name: str) -> dict[str, Any]:
 
     _require_available(root)
     return {"due": surface.should_show_notice(root, surface=surface_name)}
+
+
+# ---------------------------------------------------------------------------
+# C4 work-only scope, session controls, and deliberate one-shot reports
+# ---------------------------------------------------------------------------
+
+
+def _resolved_account_id(root: Path) -> str:
+    """Zero-network signed-in account id, falling back to enrolled install id in offline tests."""
+
+    from local_operator.guard.consent import GuardConsentHost
+    from local_operator.guard.work_scope import account_id_for_config
+
+    account = account_id_for_config(root)
+    if account:
+        return account
+    host = GuardConsentHost(root, transport=None, mirror=False)
+    inst = host.install_id()
+    return f"install:{inst}" if inst else "default"
+
+
+def work_scope(root: Path, tenant_id: str) -> dict[str, Any]:
+    """``GET /v1/desktop/guard/work-scope?tenant_id=...`` (zero files for non-Team)."""
+
+    from local_operator.guard._sqlite import GuardStoreRefused
+    from local_operator.guard.consent import GuardConsentHost, GuardConsentRefused
+    from local_operator.guard.local_checker import local_checker_status
+    from local_operator.guard.work_scope import WorkScopeStore
+
+    if not surface.guard_available(root):
+        return {
+            "tenant_id": tenant_id,
+            "available": False,
+            "unavailable_reason": "guard_unavailable",
+            "paused": False,
+            "policy_gen": 1,
+            "selected_team_ids": [],
+            "teams": [],
+            "local_checker_status": "deterministic",
+        }
+    try:
+        host = GuardConsentHost(root, transport=None, mirror=False)
+        live = next((c for c in host.live_consents() if c["tenant"] == tenant_id), None)
+        account_id = _resolved_account_id(root)
+        store = WorkScopeStore(root)
+        pol = store.policy(account_id, tenant_id)
+        teams = store.resolve_teams(account_id, tenant_id)
+        checker = local_checker_status(root, probe_loopback=False)
+    except (GuardConsentRefused, GuardStoreRefused):
+        return {
+            "tenant_id": tenant_id,
+            "available": False,
+            "unavailable_reason": "store_damaged",
+            "paused": False,
+            "policy_gen": 1,
+            "selected_team_ids": [],
+            "teams": [],
+            "local_checker_status": "unavailable",
+        }
+
+    available = live is not None and not host.namespace_reset_pending()
+    reason: str | None = None
+    if not available:
+        reason = "namespace_reset_pending" if host.namespace_reset_pending() else "not_sharing"
+
+    return {
+        "tenant_id": tenant_id,
+        "available": available,
+        "unavailable_reason": reason,
+        "paused": pol.paused,
+        "policy_gen": pol.policy_gen,
+        "selected_team_ids": list(pol.selected_team_ids),
+        "teams": [
+            {
+                "id": t.id,
+                "name": surface.one_line(t.name),
+                "source": t.source,
+                "assigned_tenant_id": t.assigned_tenant_id,
+                "needs_reselect": t.needs_reselect,
+            }
+            for t in teams
+        ],
+        "local_checker_status": checker,
+    }
+
+
+def update_work_scope(
+    root: Path, tenant_id: str, team_ids: list[str], *, can_answer: bool
+) -> dict[str, Any]:
+    """``PUT /v1/desktop/guard/work-scope``: host-admitted team picker update."""
+
+    from local_operator.guard._sqlite import GuardStoreRefused
+    from local_operator.guard.work_scope import WorkScopeRefused, WorkScopeStore
+
+    _require_available(root)
+    if not can_answer:
+        raise GuardRefusal(
+            409,
+            "guard_answer_not_admitted",
+            "Work-session team selection is answered by a person, not an agent-driven backend.",
+        )
+    _find(root, tenant_id)
+    account_id = _resolved_account_id(root)
+    try:
+        WorkScopeStore(root).set_selected_teams(account_id, tenant_id, team_ids)
+    except (WorkScopeRefused, GuardStoreRefused) as exc:
+        raise _engine(exc) from None
+    return work_scope(root, tenant_id)
+
+
+def pause_work_scope(root: Path, tenant_id: str) -> dict[str, Any]:
+    """``POST /v1/desktop/guard/work-scope/pause``: safe direction, serialized cutoff."""
+
+    from local_operator.guard._sqlite import GuardStoreRefused
+    from local_operator.guard.work_scope import WorkScopeRefused, WorkScopeStore
+
+    _require_available(root)
+    _find(root, tenant_id)
+    account_id = _resolved_account_id(root)
+    try:
+        WorkScopeStore(root).pause_sharing(account_id, tenant_id)
+    except (WorkScopeRefused, GuardStoreRefused) as exc:
+        raise _engine(exc) from None
+    return work_scope(root, tenant_id)
+
+
+def resume_work_scope(root: Path, tenant_id: str, *, can_answer: bool) -> dict[str, Any]:
+    """``POST /v1/desktop/guard/work-scope/resume``: host-admitted, fresh sessions only."""
+
+    from local_operator.guard._sqlite import GuardStoreRefused
+    from local_operator.guard.work_scope import WorkScopeRefused, WorkScopeStore
+
+    _require_available(root)
+    if not can_answer:
+        raise GuardRefusal(
+            409,
+            "guard_answer_not_admitted",
+            "Resuming work-session sharing is answered by a person, not an agent-driven backend.",
+        )
+    _find(root, tenant_id)
+    account_id = _resolved_account_id(root)
+    try:
+        WorkScopeStore(root).resume_sharing(account_id, tenant_id)
+    except (WorkScopeRefused, GuardStoreRefused) as exc:
+        raise _engine(exc) from None
+    return work_scope(root, tenant_id)
+
+
+def send_report(
+    root: Path,
+    tenant_id: str,
+    kind: str,
+    *,
+    can_answer: bool,
+    surface_name: str = SURFACE,
+) -> dict[str, Any]:
+    """``POST /v1/desktop/guard/reports/send``: deliberate settings-only one-shot signed send."""
+
+    from local_operator.guard.reports import GuardReportRefused, send_settings_report
+
+    _require_available(root)
+    _find(root, tenant_id)
+    try:
+        receipt = send_settings_report(
+            root,
+            tenant_id,
+            kind,
+            capability=can_answer,
+            signature=None,
+            surface=surface_name,
+            transport=None,
+        )
+    except GuardReportRefused as exc:
+        raise _engine(exc) from None
+    return {
+        "receipt_id": receipt.receipt_id,
+        "action_id": receipt.action_id,
+        "digest": receipt.digest,
+        "committed_at": receipt.committed_at,
+        "tenant_id": receipt.tenant,
+        "kind": receipt.kind,
+    }
+
+
+def session_scope(root: Path, session_id: str) -> dict[str, Any]:
+    """``GET /v1/desktop/guard/sessions/{session_id}``."""
+
+    from local_operator.guard.session_scope import (
+        SessionScopeError,
+        get_session_guard_status,
+    )
+
+    try:
+        return get_session_guard_status(root, session_id)
+    except SessionScopeError as exc:
+        status_code = 404 if exc.code == "session_not_found" else 409
+        raise GuardRefusal(status_code, exc.code, str(exc)) from None
+
+
+def bind_session(
+    root: Path,
+    session_id: str,
+    tenant_id: str,
+    team_id: str,
+    *,
+    can_answer: bool,
+) -> dict[str, Any]:
+    """``POST /v1/desktop/guard/sessions/{session_id}/bind``: fresh unstarted session only."""
+
+    from local_operator.guard.consent import GuardConsentHost
+    from local_operator.guard.session_scope import (
+        SessionScopeError,
+        bind_work_session,
+        get_session_guard_status,
+    )
+
+    _require_available(root)
+    if not can_answer:
+        raise GuardRefusal(
+            409,
+            "guard_answer_not_admitted",
+            "Binding a Guard work session is answered by a person, not an agent-driven backend.",
+        )
+    host = GuardConsentHost(root, transport=None, mirror=False)
+    install_id = host.enrolled_install_id() or host.install_id()
+    if not install_id:
+        raise GuardRefusal(409, "guard_not_enrolled", "This computer is not enrolled with Guard.")
+    account_id = _resolved_account_id(root)
+    try:
+        bind_work_session(
+            root,
+            session_id,
+            account_id=account_id,
+            install_id=install_id,
+            tenant_id=tenant_id,
+            team_id=team_id,
+            require_fresh=True,
+        )
+        return get_session_guard_status(root, session_id)
+    except SessionScopeError as exc:
+        status_code = 404 if exc.code == "session_not_found" else 409
+        raise GuardRefusal(status_code, exc.code, str(exc)) from None
+
+
+def mark_session_private(root: Path, session_id: str) -> dict[str, Any]:
+    """``POST /v1/desktop/guard/sessions/{session_id}/private``: irreversible privacy veto."""
+
+    from local_operator.guard.session_scope import (
+        SessionScopeError,
+        get_session_guard_status,
+    )
+    from local_operator.guard.session_scope import mark_session_private as _mark_private
+
+    try:
+        ok = _mark_private(root, session_id)
+        if not ok:
+            raise GuardRefusal(
+                409,
+                "guard_private_mark_failed",
+                "Could not persist the private marker for this session; "
+                "pending data was discarded.",
+            )
+        return get_session_guard_status(root, session_id)
+    except SessionScopeError as exc:
+        status_code = 404 if exc.code == "session_not_found" else 409
+        raise GuardRefusal(status_code, exc.code, str(exc)) from None
+
+
+def finish_session(root: Path, session_id: str, *, can_answer: bool) -> dict[str, Any]:
+    """``POST /v1/desktop/guard/sessions/{session_id}/finish``: seal, check, promote & upload."""
+
+    from local_operator.guard.session_scope import SessionScopeError
+    from local_operator.guard.work_runtime import finish_work_session
+
+    _require_available(root)
+    if not can_answer:
+        raise GuardRefusal(
+            409,
+            "guard_answer_not_admitted",
+            "Finishing a Guard work session is answered by a person, not an agent-driven backend.",
+        )
+
+    try:
+        # Leave transport_factory=None so WorkV2Uploader derives the live bearer
+        # account strictly from eligibility.person_client(root) — never from
+        # cached org_catalogue.json (S-3 / MAJOR-3).
+        return finish_work_session(
+            root,
+            session_id,
+            transport_factory=None,
+        )
+    except SessionScopeError as exc:
+        status_code = 404 if exc.code == "session_not_found" else 409
+        raise GuardRefusal(status_code, exc.code, str(exc)) from None
