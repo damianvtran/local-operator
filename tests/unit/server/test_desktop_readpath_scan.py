@@ -534,15 +534,6 @@ async def test_a_deadline_that_is_not_hit_serves_the_same_frame(
         assert json.dumps(bounded, sort_keys=True) == json.dumps(unbounded, sort_keys=True)
 
 
-class _FailingDiscover(_GatedDiscover):
-    """Blocks until released, then raises: a read abandoned past the deadline."""
-
-    def __call__(self, *_: Any, **__: Any) -> dict[str, Any]:
-        self.calls += 1
-        self.gate.wait(30)
-        raise RuntimeError("archive read failed after the frame left")
-
-
 @pytest.mark.asyncio
 async def test_an_abandoned_proof_read_failure_is_logged_not_left_unretrieved(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
@@ -555,47 +546,96 @@ async def test_an_abandoned_proof_read_failure_is_logged_not_left_unretrieved(
     """
     import gc
     import logging
-    import time
+    import threading
+    import weakref
 
     from local_operator.harness import peer_cycle_display
     from local_operator.server.utils import desktop_sessions
+    from local_operator.session.transcript import read_transcript_page
 
     async with _Harness(tmp_path) as harness:
         harness.seed(rows=400)
         await harness.warm()
-        trap = _FailingDiscover()
-        monkeypatch.setattr(peer_cycle_display, "discover_records", trap)
+        page = read_transcript_page(tmp_path / "sessions" / harness.session_id, limit=100)
+        answer = {"entries": [json.loads(entry.to_json()) for entry in page.entries]}
         loop = asyncio.get_running_loop()
-        unretrieved: list[dict[str, Any]] = []
+        started, completed = asyncio.Event(), asyncio.Event()
+        release = threading.Event()
+        failure_message = "archive read failed after the frame left"
+        calls = 0
+
+        def fail_after_release(*_: Any, **__: Any) -> None:
+            nonlocal calls
+            calls += 1
+            loop.call_soon_threadsafe(started.set)
+            assert release.wait(30), "the proof worker was never released"
+            raise RuntimeError(failure_message)
+
+        read_ref: weakref.ReferenceType[asyncio.Future[Any]] | None = None
+        real_wait = asyncio.wait
+
+        async def abandon_read(
+            reads: set[asyncio.Future[Any]], *, timeout: float
+        ) -> tuple[set[asyncio.Future[Any]], set[asyncio.Future[Any]]]:
+            nonlocal read_ref
+            (read,) = reads
+            assert timeout > 0
+            read_ref = weakref.ref(read)
+            # Observe completion after the product callback without retrieving the
+            # exception ourselves; that would mask a missing retrieval in production.
+            read.add_done_callback(lambda _: completed.set())
+            await asyncio.wait_for(started.wait(), timeout=30)
+            # Drive the real wait's pending branch after the executor admits the
+            # worker. A wall deadline can expire with the worker still queued.
+            return await real_wait(reads, timeout=0)
+
+        loop_errors: list[str] = []
         previous_handler = loop.get_exception_handler()
-        loop.set_exception_handler(lambda _loop, context: unretrieved.append(context))
+        loop.set_exception_handler(lambda _, context: loop_errors.append(str(context["message"])))
         caplog.set_level(logging.DEBUG, logger=desktop_sessions.logger.name)
         try:
-            page = await _open_frame_page(harness, time.monotonic() + 1.0)
-            assert trap.calls == 1
-            assert page["peer_cycle_display_records"]["records"] == []
-            trap.gate.set()
-            # Let the worker raise and the done-callback run on the loop.
-            for _ in range(200):
-                if any(r.exc_info for r in caplog.records):
-                    break
-                await asyncio.sleep(0.01)
+            try:
+                async with harness.pool.session(harness.session_id) as bridge:
+                    with monkeypatch.context() as patch:
+                        patch.setattr(peer_cycle_display, "discover_records", fail_after_release)
+                        patch.setattr(asyncio, "wait", abandon_read)
+                        # Only this test controls the wait outcome; the neighboring
+                        # cases exercise the real deadline end to end.
+                        joined = await bridge._with_peer_cycle_records(
+                            answer, [page], deadline=float("inf")
+                        )
+            finally:
+                release.set()
+                if read_ref is not None:
+                    await asyncio.wait_for(completed.wait(), timeout=30)
             gc.collect()
-            await asyncio.sleep(0)
+            assert read_ref is not None and read_ref() is None, (
+                "the abandoned task must be collected"
+            )
         finally:
-            trap.gate.set()
             loop.set_exception_handler(previous_handler)
+
+        assert calls == 1
+        assert joined["peer_cycle_display_records"] == {
+            "records": [],
+            "remaining": [],
+            "unavailable": [record_id(harness.session_id, "a-last", "root-call")],
+            "bytes": 0,
+        }
         failures = [
             r
             for r in caplog.records
             if r.name == desktop_sessions.logger.name
             and r.exc_info
             and isinstance(r.exc_info[1], RuntimeError)
+            and str(r.exc_info[1]) == failure_message
         ]
         assert len(failures) == 1, "the abandoned read's failure must be logged exactly once"
         assert failures[0].levelno == logging.DEBUG
+        assert "abandoned at the open-frame deadline" in failures[0].getMessage()
+        assert "answered 'unavailable'" in failures[0].getMessage()
         assert not [
-            c for c in unretrieved if "never retrieved" in str(c.get("message", ""))
+            message for message in loop_errors if "never retrieved" in message
         ], "the abandoned read's exception must be retrieved, not left for GC"
 
 
