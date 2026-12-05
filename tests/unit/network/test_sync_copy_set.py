@@ -1201,10 +1201,15 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "or an entry of a session directory",
     ),
     "local_operator/asks/store.py": (
-        6,
+        7,
         "``ASKS_DIRNAME`` (``asks``) and ``SESSIONS_DIRNAME`` (``sessions``): the two "
         "directories the queue's paths are built UNDER, never entries of a session "
-        "directory. Plus the four row-id FRAGMENTS (``ask-response-``, ``ask-timeout-``, "
+        "directory. ``DELIVERY_DIRNAME`` (``.delivery``) is a directory under "
+        "``<config>/asks/``, beside the index: its empty per-session hint files say "
+        "'inspect this log' on THIS device and are not session content — the saved "
+        "answer itself is in ``asks.jsonl``, which travels, and a destination owner's "
+        "boot reconcile reads that log without any hint. "
+        "Plus the four row-id FRAGMENTS (``ask-response-``, ``ask-timeout-``, "
         "``ask-relay-``, the watcher's settle-note row, and ``ask-withdrawn-``, the "
         "display-only row an agent's withdrawal leaves), "
         "joined to a row id and never a bare filename. The third name constant in that "

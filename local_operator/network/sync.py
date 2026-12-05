@@ -541,6 +541,12 @@ EXCLUDED_ENTRIES: dict[str, str] = {
     # same reason: a lock copied to the destination is a claim some process
     # holds it there, and the destination's own writes would look blocked.
     ".monitor-write.lock": "a per-device lock file, meaningful only where it was taken",
+    # The ask log's settlement lock (``asks.admission.SETTLE_LOCK_NAME``): an
+    # EMPTY file whose only content is the kernel claim a process on this device
+    # holds while it decides one terminal ask write. The decision it guards is
+    # in ``asks.jsonl``, which travels; the claim cannot, and a copied lock file
+    # is recreated on first use anyway.
+    ".ask-settle.lock": "a per-device lock file, meaningful only where it was taken",
     # The browser bridge's ownership record: it names a bridge GENERATION and an
     # allocation id minted by THIS device's bridge, so on the destination it is a
     # claim about browsers that do not exist there.

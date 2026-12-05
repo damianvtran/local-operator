@@ -370,6 +370,21 @@ MESH_SENDER_DEVICE_NAME_KEY = "mesh_device_name"
 #: no watcher and does not advertise it.
 LIVE_INBOX_CAPABILITY = "live-inbox-v1"
 
+#: Every ordinary terminal ask write this owner makes (answer, decline, dismiss,
+#: withdraw) is decided under the per-session settlement lock
+#: (``asks/admission.py``), and it checks its saved-answer hint on the live
+#: tick. This string is a surface's licence to SAVE an answer beside this owner
+#: instead of dialling it (``docs/design/ask-answer-hold.md`` §3, "Mixed
+#: runtimes").
+#:
+#: WHY IT IS ADVERTISED RATHER THAN ASSUMED: an owner from before the lock reads
+#: the fold and appends with no critical section, so an answer saved behind it
+#: can be overtaken by its own decline or dismissal and BOTH writers report
+#: success. A surface that does not see this string (an older owner, or a
+#: record it cannot read) keeps the live path until that owner is replaced; it
+#: never writes behind a writer it cannot prove takes the lock.
+ASK_SETTLEMENT_CAPABILITY = "ask-settle-lock-v1"
+
 
 class PeerReceiveDetail(str):
     """A peer delivery's receipt sentence PLUS what the receiver now owns.

@@ -2582,6 +2582,17 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "<path>.unlink",
         "stale asks/<session_id>.json FILE, swept from the same directory scan",
     ),
+    # -- the saved-answer delivery hint (docs/design/ask-answer-hold.md §2.2) --
+    # ``store.delivery_hint_path`` is ``config_dir()/asks/.delivery/<sid>`` and
+    # returns None for any name outside ``[A-Za-z0-9_-]{1,128}`` — no dot and no
+    # separator, so the path cannot leave that directory or name ``.``/``..``.
+    # It is an EMPTY regular FILE outside ``sessions/``; unlink refuses a
+    # directory.
+    (
+        "local_operator/asks/admission.py::remove_hint",
+        "<path>.unlink",
+        "asks/.delivery/<session_id> empty hint FILE (outside sessions/; validated name)",
+    ),
     # -- the app-signature attest listener (asks/app_attest.py) ---------------
     # Both unlinks target ``socket_path(attest_dir, session_id)``, i.e.
     # ``<config>/run/attest/<sid>.sock`` — a unix SOCKET file in a 0700 leaf

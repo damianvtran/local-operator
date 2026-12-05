@@ -8249,6 +8249,21 @@ class ServingSessionHandle(SessionHandle):
         return "revised" if outcome.get("revised") else "answered"
 
     @_on_session_loop
+    async def ask_reconcile(self) -> bool:
+        """Look for an answer SAVED beside this owner and hand it on (the nudge).
+
+        Takes nothing and trusts nothing: the session reads its own hint and its
+        own log (``Session.deliver_held_asks``). True when a reconcile ran. The
+        presence of this method is also what the runtime advertises
+        ``ask-settle-lock-v1`` from (``types.ASK_SETTLEMENT_CAPABILITY``).
+        """
+        deliver = getattr(self._session, "deliver_held_asks", None)
+        if not callable(deliver):
+            return False
+        # ``callable`` narrows to ``(...) -> object``; the method is a coroutine.
+        return bool(await cast(Any, deliver)())
+
+    @_on_session_loop
     async def ask_decline(self, ask_id: str, by: str = "") -> str:
         """Decline a queued ask: explicit "no answer, decide yourself" (§2.4)."""
         outcome = self._session.decline_ask(ask_id, by=by or "remote")
