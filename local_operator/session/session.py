@@ -33040,6 +33040,17 @@ class Session:
         tier is verified (``default``/``fast``), falls back to ``cost_read /
         cost_input``, a conservative upper bound on ``p_read / p_write`` since
         cache writes are never cheaper than uncached input.
+
+        Behind a custom OpenAI ``base_url`` (corporate gateway, LiteLLM,
+        metering proxy), ``_openai_service_tier_receipt`` leaves
+        ``openai_service_tier`` as ``None`` so dollar-pricing provenance fails
+        closed. Because this helper only consumes the dimensionless
+        ``cache_read / input`` ratio — which is identical across Standard, Fast
+        (2x/2x), and Long-Context (2x/2x) tariffs for
+        ``_OPENAI_FAST_DOUBLE_MODELS`` — it allows an unstamped (never
+        ``"unknown"``) OpenAI receipt when the route matches, the model is in
+        ``_OPENAI_FAST_DOUBLE_MODELS``, and live wire usage proves
+        ``cache_read_tokens > 0`` (the serving proxy actually caches prompts).
         """
         provider, model_id = self._idle_cache_route or (
             self.effective_model.provider,
@@ -33048,16 +33059,40 @@ class Session:
         provider_id = str(provider or "")
         model_name = str(model_id or "")
         count = int(self._idle_gate_tokens() or 0)
-        provenance = self._economic_price_provenance(provider_id)
-        if not provider_id or not model_name or count <= 0 or provenance is None:
+        if not provider_id or not model_name or count <= 0:
             return None
         from local_operator.compaction.idle import CACHE_TTL_1H_S
         from local_operator.model.configure import (
+            _OPENAI_FAST_DOUBLE_MODELS,
             _cache_tokens_are_inside_input,
             cost_for_usage,
             resolve_model_info,
         )
         from local_operator.providers.registry import credential_provider_id
+
+        is_openai = credential_provider_id(provider_id) == "openai"
+        provenance = self._economic_price_provenance(provider_id)
+        if provenance is None:
+            if not is_openai:
+                return None
+            route = self._idle_cache_route
+            if route is not None and route != (
+                self.effective_model.provider,
+                self.effective_model.model_id,
+            ):
+                return None
+            usage = self._last_usage
+            if (
+                usage is None
+                or usage.openai_service_tier is not None
+                or int(getattr(usage, "cache_read_tokens", 0) or 0) <= 0
+                or not _OPENAI_FAST_DOUBLE_MODELS.fullmatch(model_name)
+            ):
+                return None
+            provenance = {
+                "openai_service_tier": None,
+                "openai_long_context": bool(getattr(usage, "openai_long_context", False)),
+            }
 
         inclusive = _cache_tokens_are_inside_input(provider_id)
         ttl = float(self._idle_cache_ttl_s or 0.0)
@@ -33070,7 +33105,6 @@ class Session:
         read_fields: dict[str, Any] = {"cache_read_tokens": count}
         if inclusive:
             read_fields["input_tokens"] = count
-        is_openai = credential_provider_id(provider_id) == "openai"
 
         def lookup() -> float | None:
             info = resolve_model_info(provider_id, model_name)
@@ -33078,12 +33112,21 @@ class Session:
                 return None
             read_usd = cost_for_usage(provider_id, info, Usage(**read_fields, **provenance))
             input_usd = cost_for_usage(provider_id, info, Usage(input_tokens=count, **provenance))
-            try:
-                write_usd = cost_for_usage(provider_id, info, Usage(**write_fields, **provenance))
-            except ValueError:
-                if not is_openai:
-                    return None
+            if is_openai and provenance.get("openai_service_tier") is None:
+                # Unstamped OpenAI proxy receipts lack write-TTL provenance
+                # just like verified direct receipts; use the same conservative
+                # ``p_read / p_input`` upper bound rather than catalog 12h
+                # ``cache_writes_price``.
                 write_usd = input_usd
+            else:
+                try:
+                    write_usd = cost_for_usage(
+                        provider_id, info, Usage(**write_fields, **provenance)
+                    )
+                except ValueError:
+                    if not is_openai:
+                        return None
+                    write_usd = input_usd
             write_ref = max(write_usd, input_usd)
             if (
                 math.isfinite(read_usd)
@@ -34884,8 +34927,10 @@ class Session:
             due_extra: dict[str, Any] = {}
             cache_ratio: float | None = None
             if callable(route_resolver):
-                # Skip price lookup on text-only boundaries (zero stale images):
-                # cache-economics extension only raises image-frame ceilings.
+                # Skip price lookup on small text-only boundaries (zero stale
+                # images and stale text still under the model's base ceiling):
+                # cache-economics extension only raises image ceilings and, on
+                # large-window routes, the stale-text byte ceiling.
                 stale_reads: Any = getattr(stale, "reads", ())
                 has_stale_images = bool(getattr(stale, "frames", ())) or any(
                     isinstance(block, ImageContent)
@@ -34893,7 +34938,24 @@ class Session:
                     if isinstance(idx, int) and 0 <= idx < len(swept)
                     for block in swept[idx].content
                 )
-                if has_stale_images:
+                base_text_ceiling = default_max_text_bytes
+                if callable(ceilings_resolver):
+                    resolved_base: Any = ceilings_resolver(model)
+                    _, resolved_base_text = resolved_base
+                    base_text_ceiling = int(resolved_base_text)
+                exceeds_base_text = (
+                    not has_stale_images
+                    and bool(stale_reads)
+                    and sum(
+                        len(block.text.encode("utf-8"))
+                        for idx in dict.fromkeys(stale_reads)
+                        if isinstance(idx, int) and 0 <= idx < len(swept)
+                        for block in swept[idx].content
+                        if isinstance(block, TextContent)
+                    )
+                    >= base_text_ceiling
+                )
+                if has_stale_images or exceeds_base_text:
                     ratio_lookup: Any = getattr(self, "_stale_flush_cache_ratio", None)
                     if callable(ratio_lookup):
                         ratio_awaitable: Any = ratio_lookup()
@@ -34942,9 +35004,11 @@ class Session:
                 reason_extra = {
                     key: value for key, value in due_extra.items() if _accepts_kwarg(reason_fn, key)
                 }
+                if model is not None and _accepts_kwarg(reason_fn, "model"):
+                    reason_extra["model"] = model
                 reason: Any = reason_fn(
                     swept,
-                    context_window=self.effective_model.context_window,
+                    context_window=context_window,
                     wire_bytes_trigger=wire_trigger,
                     stale=stale,
                     **reason_extra,
@@ -34952,13 +35016,16 @@ class Session:
                 flush = reason is not None
             else:
                 reason = None
+                due_kwargs = dict(due_extra)
+                if model is not None and _accepts_kwarg(due, "model"):
+                    due_kwargs["model"] = model
                 flush = bool(
                     due(
                         swept,
-                        context_window=self.effective_model.context_window,
+                        context_window=context_window,
                         wire_bytes_trigger=wire_trigger,
                         stale=stale,
-                        **due_extra,
+                        **due_kwargs,
                     )
                 )
             if flush and logger.isEnabledFor(logging.DEBUG):
