@@ -419,6 +419,7 @@ EXCLUDED_ENTRIES: dict[str, str] = {
     "bridge-excerpt-memo.json": (
         "device-local cache-stability digests into this device's display-body store"
     ),
+    "sdk-warm-tool-prefix.json": "SDK cache hint bound to the originating boot and serving scope",
     # THE INBOX'S TWO TRANSPORT LOCKS (``session/runtime/inbox``): empty
     # coordination files whose only meaning is "a writer/reader on THIS device is
     # inside the spool transaction". Copying one would carry a lock with no
