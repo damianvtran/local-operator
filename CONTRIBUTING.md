@@ -10,7 +10,7 @@ If you use Local Operator to develop your contribution, pull the public **Local 
 lop teams pull local-operator-development
 ```
 
-Then start a session with it (`/team local-operator-development <your task>`, or `lop --team local-operator-development`). The team packages the repository's contribution workflow out of the box — reading `AGENTS.md` and `CONTRIBUTING.md`, working in an isolated worktree, running diff-targeted tests and quality gates, localizing user-facing copy with independent i18n review, and running focused 2-wave independent code review, real-path QA, design/UX review, and copy review.
+Then start a session with it (`/team local-operator-development <your task>`, or `lop exec --team local-operator-development "<your task>"`). The team packages the repository's contribution workflow out of the box — reading `AGENTS.md` and `CONTRIBUTING.md`, working in an isolated worktree, running diff-targeted tests and quality gates, localizing user-facing copy with independent i18n review, and running focused 2-wave independent code review, real-path QA, design/UX review, and copy review.
 
 ## Project Structure
 

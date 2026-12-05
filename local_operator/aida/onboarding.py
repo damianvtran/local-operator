@@ -247,16 +247,34 @@ def greeting_message(config_dir: Path | str, *, surface: str = "") -> str:
     parts.append(f"teams={_team_count(root)}")
     parts.append(f"mcp={_mcp_count(root)}")
     parts.append(f"mobile={'configured' if _mobile_configured(root) else 'not_configured'}")
-    parts.append(f"browser_ext={'paired' if _browser_extension_paired(root) else 'not_paired'}")
+    browser_paired = _browser_extension_paired_state(root)
+    if browser_paired is not None:
+        parts.append(f"browser_ext={'paired' if browser_paired else 'not_paired'}")
     return "[first-run] " + "; ".join(parts)
 
 
-def _configured_providers(config_dir: Path) -> list[str]:
-    """Non-secret IDs of connected providers scoped to ``config_dir``.
+def _chat_provider_id(provider_id: str) -> str | None:
+    """Canonical id when ``provider_id`` is a registered chat provider, else ``None``."""
+    from local_operator.providers.registry import (
+        credential_provider_id,
+        get_provider_definition,
+    )
 
-    Reads this root's auth store and configured default hosting — never secret
-    values and never ambient process environment variables, so isolated tests
-    and fresh installs stay deterministic. Never raises.
+    canonical = credential_provider_id(provider_id)
+    definition = get_provider_definition(canonical)
+    if definition is None:
+        return None
+    if definition.decision_only or definition.speech_only or definition.media_only:
+        return None
+    return definition.id
+
+
+def _configured_providers(config_dir: Path) -> list[str]:
+    """Non-secret IDs of connected chat providers scoped to ``config_dir``.
+
+    Reads this root's auth store and configured default hosting — filtering out
+    non-chat namespaces (MCP OAuth, speech, media, decision-only rows) and
+    never reading secret values or ambient process env vars. Never raises.
     """
     found: set[str] = set()
     try:
@@ -269,8 +287,9 @@ def _configured_providers(config_dir: Path) -> list[str]:
             with closing(AuthStore(db_path, config_dir=config_dir)) as store:
                 for row in store.list_credentials():
                     provider = str(getattr(row, "provider", "") or "").strip()
-                    if provider:
-                        found.add(provider)
+                    canonical = _chat_provider_id(provider) if provider else None
+                    if canonical:
+                        found.add(canonical)
     except Exception:  # noqa: BLE001 — readiness hint is best-effort
         logger.debug("aida: could not read connected providers from auth store", exc_info=True)
     try:
@@ -278,7 +297,9 @@ def _configured_providers(config_dir: Path) -> list[str]:
 
         hosting = ConfigManager(config_dir=config_dir).get_config_value("hosting")
         if isinstance(hosting, str) and hosting.strip():
-            found.add(hosting.strip())
+            canonical = _chat_provider_id(hosting.strip())
+            if canonical:
+                found.add(canonical)
     except Exception:  # noqa: BLE001 — readiness hint is best-effort
         logger.debug("aida: could not read default hosting for greeting", exc_info=True)
     return sorted(found)
@@ -289,9 +310,25 @@ def _team_count(config_dir: Path) -> int:
         teams_dir = config_dir / "teams"
         if not teams_dir.is_dir():
             return 0
-        return sum(1 for entry in teams_dir.iterdir() if entry.is_dir())
+        return sum(
+            1 for entry in teams_dir.iterdir() if entry.is_dir() and not entry.name.startswith(".")
+        )
     except Exception:  # noqa: BLE001
         return 0
+
+
+def _active_mcp_server_names(mcp_path: Path) -> set[str]:
+    """Enabled MCP server names from one ``mcp.json``; raises on read/parse error."""
+    from local_operator.mcp.config import suppressed_server_names
+
+    raw = json.loads(mcp_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("mcp.json root must be an object")
+    servers = raw.get("mcpServers")
+    if not isinstance(servers, dict):
+        return set()
+    suppressed = suppressed_server_names(raw)
+    return {str(name) for name in servers if str(name) not in suppressed}
 
 
 def _mcp_count(config_dir: Path) -> int:
@@ -299,9 +336,7 @@ def _mcp_count(config_dir: Path) -> int:
         mcp_path = config_dir / "mcp.json"
         if not mcp_path.exists():
             return 0
-        raw = json.loads(mcp_path.read_text(encoding="utf-8"))
-        servers = raw.get("mcpServers") if isinstance(raw, dict) else None
-        return len(servers) if isinstance(servers, dict) else 0
+        return len(_active_mcp_server_names(mcp_path))
     except Exception:  # noqa: BLE001
         return 0
 
@@ -313,15 +348,48 @@ def _mobile_configured(config_dir: Path) -> bool:
         return False
 
 
-def _browser_extension_paired(config_dir: Path) -> bool:
-    try:
-        bridge_path = config_dir / "run" / "browser" / "bridge.json"
-        if not bridge_path.exists():
-            return False
-        raw = json.loads(bridge_path.read_text(encoding="utf-8"))
-        return isinstance(raw, dict) and bool(raw.get("paired") or raw.get("extension_connected"))
-    except Exception:  # noqa: BLE001
-        return False
+def _pairing_record_has_identity(raw: dict[str, Any]) -> bool:
+    """Whether a ``browser/pairing.json`` dict holds at least one paired identity.
+
+    Matches ``browser_bridge.daemon._identities_from`` (schema 2 ``identities``
+    list or legacy schema 1 top-level ``extension_id``/``token_sha256``).
+    """
+    listed = raw.get("identities")
+    if isinstance(listed, list):
+        return any(isinstance(entry, dict) and entry for entry in listed)
+    return bool(raw.get("extension_id") or raw.get("token_sha256"))
+
+
+def _browser_extension_paired_state(config_dir: Path) -> bool | None:
+    """Whether a Chrome/Chromium browser extension is paired, or ``None`` if unreadable.
+
+    Checks persistent ``browser/pairing.json`` first (the durable pairing store
+    that survives daemon shutdown and Chrome restarts), falling back to runtime
+    ``run/browser/bridge.json``. Returns ``None`` on corrupt or unreadable JSON
+    so tip predicates can fail closed rather than re-suggesting an already paired
+    extension.
+    """
+    pairing_path = config_dir / "browser" / "pairing.json"
+    if pairing_path.exists():
+        try:
+            raw = json.loads(pairing_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(raw, dict):
+            return None
+        if _pairing_record_has_identity(raw):
+            return True
+    bridge_path = config_dir / "run" / "browser" / "bridge.json"
+    if bridge_path.exists():
+        try:
+            raw = json.loads(bridge_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(raw, dict):
+            return None
+        if raw.get("paired") or raw.get("extension_connected"):
+            return True
+    return False
 
 
 def _ledger_surface(config_dir: Path | str) -> str:
@@ -1037,17 +1105,19 @@ def _tip_applicable(config_dir: Path, tip_id: str) -> bool:
             return signed_in if tip_id == TIP_MOBILE_RADIENT else not signed_in
         if tip_id == TIP_FIRST_TEAM:
             teams = config_dir / "teams"
-            return not (teams.is_dir() and any(teams.iterdir()))
+            return not (
+                teams.is_dir()
+                and any(
+                    entry.is_dir() and not entry.name.startswith(".") for entry in teams.iterdir()
+                )
+            )
         if tip_id == TIP_INTEGRATIONS:
             mcp = config_dir / "mcp.json"
             if not mcp.exists():
                 return True
-            import json as _json
-
-            servers = _json.loads(mcp.read_text(encoding="utf-8")).get("mcpServers") or {}
-            return not servers
+            return not _active_mcp_server_names(mcp)
         if tip_id == TIP_BROWSER_EXT:
-            return not _browser_extension_paired(config_dir)
+            return _browser_extension_paired_state(config_dir) is False
         return tip_id == TIP_PAUSE
     except Exception:  # noqa: BLE001 — fail closed: skip the tip
         logger.debug("aida: tip predicate %s failed", tip_id, exc_info=True)

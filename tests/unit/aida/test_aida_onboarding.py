@@ -707,14 +707,64 @@ def test_greeting_message_carries_factual_readiness_tokens_without_secrets(
 
 
 def test_browser_ext_tip_skips_when_already_paired(isolated_root: Path) -> None:
-    """Pairing the browser extension suppresses the quiet-day browser-ext tip."""
+    """Pairing via persistent browser/pairing.json suppresses the quiet-day tip."""
     assert onboarding._tip_applicable(isolated_root, onboarding.TIP_BROWSER_EXT) is True
-    (isolated_root / "run" / "browser").mkdir(parents=True)
-    (isolated_root / "run" / "browser" / "bridge.json").write_text(
-        json.dumps({"paired": True}),
+    (isolated_root / "browser").mkdir(parents=True)
+    (isolated_root / "browser" / "pairing.json").write_text(
+        json.dumps({"schema": 2, "identities": [{"extension_id": "ext-abc", "token_sha256": "h"}]}),
         encoding="utf-8",
     )
     assert onboarding._tip_applicable(isolated_root, onboarding.TIP_BROWSER_EXT) is False
+    assert "browser_ext=paired" in onboarding.greeting_message(isolated_root, surface="desktop")
+
+
+def test_browser_ext_tip_fails_closed_on_corrupt_pairing_json(isolated_root: Path) -> None:
+    """Corrupt browser/pairing.json fails closed for the tip and never crashes greeting."""
+    (isolated_root / "browser").mkdir(parents=True)
+    (isolated_root / "browser" / "pairing.json").write_text("{corrupt json", encoding="utf-8")
+    assert onboarding._tip_applicable(isolated_root, onboarding.TIP_BROWSER_EXT) is False
+    msg = onboarding.greeting_message(isolated_root, surface="desktop")
+    assert "browser_ext=" not in msg
+
+
+def test_greeting_readiness_filters_non_chat_providers_staging_teams_and_disabled_mcp(
+    isolated_root: Path,
+) -> None:
+    """Non-chat auth rows, dot-prefixed team staging dirs, and disabled MCP servers are excluded."""
+    from local_operator.providers.auth_store import AuthStore
+
+    store = AuthStore(isolated_root / "auth.db", config_dir=isolated_root)
+    try:
+        store.upsert_credential("openai", {"type": "oauth", "access_token": "tok"})
+        store.upsert_credential("mcp-oauth", {"type": "oauth", "access_token": "tok"})
+        store.upsert_credential("qwencloud-console", {"type": "api_key", "key": "k"})
+        store.upsert_credential("elevenlabs", {"type": "api_key", "key": "k"})
+        store.upsert_credential("fal", {"type": "api_key", "key": "k"})
+    finally:
+        store.close()
+
+    (isolated_root / "teams" / ".tmp-staging-123").mkdir(parents=True)
+    (isolated_root / "mcp.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "disabled_inline": {"url": "https://a.example", "enabled": False},
+                    "disabled_list": {"url": "https://b.example"},
+                },
+                "disabledServers": ["disabled_list"],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    msg = onboarding.greeting_message(isolated_root, surface="tui")
+    assert "providers=openai" in msg
+    for non_chat in ("mcp-oauth", "qwencloud-console", "elevenlabs", "fal"):
+        assert non_chat not in msg
+    assert "teams=0" in msg
+    assert "mcp=0" in msg
+    assert onboarding._tip_applicable(isolated_root, onboarding.TIP_FIRST_TEAM) is True
+    assert onboarding._tip_applicable(isolated_root, onboarding.TIP_INTEGRATIONS) is True
 
 
 @pytest.mark.asyncio
@@ -742,7 +792,10 @@ async def test_first_run_becomes_pending_and_greets_after_any_provider_login(
     """Radient, subscription OAuth, and API-key logins all unlock first-run Aida greeting."""
     from local_operator.config import ConfigManager
     from local_operator.providers.auth_store import AuthStore
-    from local_operator.providers.login_defaults import apply_login_defaults, plan_login_defaults
+    from local_operator.providers.login_defaults import (
+        apply_login_defaults,
+        plan_login_defaults,
+    )
 
     for env_key in list(os.environ):
         if any(
