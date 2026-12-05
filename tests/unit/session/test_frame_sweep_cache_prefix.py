@@ -1313,3 +1313,287 @@ async def test_large_window_high_discount_text_only_sweep_raises_text_ceiling_to
         )
     finally:
         await s_200k.dispose()
+
+
+@pytest.mark.asyncio
+async def test_openai_proxy_fallback_rejects_foreign_and_post_switch_usage(tmp_path):
+    """R1-M1 regression: ``_stale_flush_cache_ratio`` must NEVER borrow a
+    departed route's cached ``Usage`` across ``set_model()``, failover route
+    invalidation, or cold transcript resume when ``_idle_cache_route`` is
+    ``None``, while still unlocking ``0.05`` -> ``(180, 512_000, 200)`` once
+    the active ``openai/gpt-6.2-sol`` proxy route serves its own cached turn.
+    """
+    from local_operator.compaction import api as compaction_api
+    from local_operator.compaction.pruning import (
+        SESSION_KEEP_RECENT_FRAMES,
+        STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_FRAMES,
+        STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_REQUEST_IMAGES,
+        STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_TEXT_BYTES,
+        STALE_FLUSH_MAX_FRAMES,
+        stale_flush_ceilings_for_route,
+    )
+    from local_operator.harness.types import CapturedFrame, Message
+
+    def _captured_frames(stale_count: int) -> list[Message]:
+        return [
+            Message(
+                id=f"r1m1-f-{i}",
+                role="tool",
+                tool_call_id=f"r1m1-c-{i}",
+                tool_name="mcp__screen_capture",
+                content=[
+                    TextContent(text=f"shot {i}"),
+                    ImageContent(
+                        data="aGVsbG8=",
+                        mime_type="image/png",
+                        captured_frame=CapturedFrame(
+                            stream_id="screen",
+                            revision_id=f"obs-{i}",
+                            producer_scope="mcp:test:screen",
+                        ),
+                    ),
+                ],
+            )
+            for i in range(stale_count + SESSION_KEEP_RECENT_FRAMES)
+        ]
+
+    sonnet_1m = ModelSpec(
+        provider="anthropic",
+        model_id="claude-sonnet-5-5",
+        context_window=1_000_000,
+        supports_images=True,
+    )
+    gpt54 = ModelSpec(
+        provider="openai",
+        model_id="gpt-5.4",
+        context_window=1_050_000,
+        supports_images=True,
+    )
+    sol_872k = ModelSpec(
+        provider="openai",
+        model_id="gpt-6.2-sol",
+        context_window=872_000,
+        supports_images=True,
+    )
+    expected_large = (
+        STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_FRAMES,
+        STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_TEXT_BYTES,
+        STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_REQUEST_IMAGES,
+    )
+
+    # 1. Cross-provider set_model: anthropic/claude-sonnet-5-5 -> openai/gpt-6.2-sol
+    s_cross = _session(tmp_path / "r1m1-cross-provider", RecordingStream([]), model=sonnet_1m)
+    try:
+        s_cross._last_usage = Usage(
+            provider="anthropic",
+            model_id="claude-sonnet-5-5",
+            input_tokens=10_000,
+            cache_read_tokens=40_000,
+            context_tokens=50_000,
+            openai_service_tier=None,
+        )
+        s_cross._idle_cache_route = ("anthropic", "claude-sonnet-5-5")
+        s_cross.set_model(sol_872k)
+        assert s_cross._idle_cache_route is None
+        assert await s_cross._stale_flush_cache_ratio() is None
+        assert (
+            await s_cross._sweep_stale_outputs(
+                compaction_api,
+                CompactionSettings(),
+                _captured_frames(STALE_FLUSH_MAX_FRAMES),
+                only_if_due=True,
+            )
+            is True
+        )
+    finally:
+        await s_cross.dispose()
+
+    # 2. Same-provider switch from non-double model: openai/gpt-5.4 -> openai/gpt-6.2-sol
+    s_gpt54 = _session(tmp_path / "r1m1-gpt54-switch", RecordingStream([]), model=gpt54)
+    try:
+        s_gpt54._last_usage = Usage(
+            provider="openai",
+            model_id="gpt-5.4",
+            input_tokens=10_000,
+            cache_read_tokens=40_000,
+            context_tokens=50_000,
+            openai_service_tier=None,
+        )
+        s_gpt54._idle_cache_route = ("openai", "gpt-5.4")
+        s_gpt54.set_model(sol_872k)
+        assert s_gpt54._idle_cache_route is None
+        assert await s_gpt54._stale_flush_cache_ratio() is None
+        assert (
+            await s_gpt54._sweep_stale_outputs(
+                compaction_api,
+                CompactionSettings(),
+                _captured_frames(STALE_FLUSH_MAX_FRAMES),
+                only_if_due=True,
+            )
+            is True
+        )
+    finally:
+        await s_gpt54.dispose()
+
+    # 3. Unstamped (and partially stamped) usage surviving a route switch
+    #    (_idle_cache_route is None and _idle_cache_generation > 0) must fail closed.
+    s_unstamped = _session(tmp_path / "r1m1-unstamped-switch", RecordingStream([]), model=gpt54)
+    try:
+        s_unstamped._last_usage = Usage(
+            input_tokens=10_000,
+            cache_read_tokens=40_000,
+            context_tokens=50_000,
+            openai_service_tier=None,
+        )
+        s_unstamped._idle_cache_route = ("openai", "gpt-5.4")
+        s_unstamped.set_model(sol_872k)
+        assert s_unstamped._idle_cache_route is None
+        assert s_unstamped._idle_cache_generation > 0
+        assert await s_unstamped._stale_flush_cache_ratio() is None
+        assert (
+            await s_unstamped._sweep_stale_outputs(
+                compaction_api,
+                CompactionSettings(),
+                _captured_frames(STALE_FLUSH_MAX_FRAMES),
+                only_if_due=True,
+            )
+            is True
+        )
+        # Partially stamped (provider="openai", model_id=None) also fails closed post-switch.
+        s_unstamped._last_usage = Usage(
+            provider="openai",
+            input_tokens=10_000,
+            cache_read_tokens=40_000,
+            context_tokens=50_000,
+            openai_service_tier=None,
+        )
+        assert await s_unstamped._stale_flush_cache_ratio() is None
+
+        # Once the active openai/gpt-6.2-sol proxy route actually serves its OWN
+        # cached response, _note_usage establishes _idle_cache_route and the
+        # ratio resolves to 0.05 -> (180, 512_000, 200) (even unstamped!).
+        own_reply = Message(
+            id="own-sol-reply",
+            role="assistant",
+            content=[TextContent(text="ok")],
+            usage=Usage(
+                input_tokens=10_000,
+                cache_read_tokens=5_000,
+                context_tokens=50_000,
+                openai_service_tier=None,
+            ),
+        )
+        s_unstamped._note_usage([own_reply])
+        assert s_unstamped._idle_cache_route == ("openai", "gpt-6.2-sol")
+        own_ratio = await s_unstamped._stale_flush_cache_ratio()
+        assert own_ratio == pytest.approx(0.05, rel=1e-6)
+        assert (
+            stale_flush_ceilings_for_route(
+                model=sol_872k,
+                context_window=sol_872k.context_window,
+                cache_read_to_write_ratio=own_ratio,
+            )
+            == expected_large
+        )
+        assert (
+            await s_unstamped._sweep_stale_outputs(
+                compaction_api,
+                CompactionSettings(),
+                _captured_frames(STALE_FLUSH_MAX_FRAMES),
+                only_if_due=True,
+            )
+            is False
+        )
+
+        # Failover route invalidation clearing _idle_cache_route also fails
+        # closed when _last_usage is unstamped before the fallback responds.
+        s_unstamped._invalidate_idle_cache_route(gpt54)
+        assert s_unstamped._idle_cache_route is None
+        assert await s_unstamped._stale_flush_cache_ratio() is None
+    finally:
+        await s_unstamped.dispose()
+
+    # 4. Cold transcript resume from anthropic/claude-sonnet-5-5 onto openai/gpt-6.2-sol
+    #    (both stamped and legacy unstamped transcripts fail closed).
+    stamped_path = tmp_path / "r1m1-resume-stamped"
+    t_stamped = Transcript(stamped_path)
+    await t_stamped.append_message(
+        Message(
+            id="anth-msg-1",
+            role="assistant",
+            content=[TextContent(text="prior anthropic answer")],
+            usage=Usage(
+                provider="anthropic",
+                model_id="claude-sonnet-5-5",
+                input_tokens=10_000,
+                cache_read_tokens=40_000,
+                context_tokens=50_000,
+                openai_service_tier=None,
+            ),
+        )
+    )
+    s_resume_stamped = Session(
+        model=sol_872k,
+        stream_fn=RecordingStream([]),
+        tools=[],
+        transcript=Transcript(stamped_path),
+        system_blocks_provider=lambda: ["stable"],
+        compaction_settings=CompactionSettings(),
+        model_source="flag",
+    )
+    try:
+        assert s_resume_stamped._idle_cache_route is None
+        assert s_resume_stamped._last_usage is not None
+        assert s_resume_stamped._last_usage.provider == "anthropic"
+        assert await s_resume_stamped._stale_flush_cache_ratio() is None
+        assert (
+            await s_resume_stamped._sweep_stale_outputs(
+                compaction_api,
+                CompactionSettings(),
+                _captured_frames(STALE_FLUSH_MAX_FRAMES),
+                only_if_due=True,
+            )
+            is True
+        )
+    finally:
+        await s_resume_stamped.dispose()
+
+    legacy_path = tmp_path / "r1m1-resume-legacy"
+    t_legacy = Transcript(legacy_path)
+    await t_legacy.append_message(
+        Message(
+            id="legacy-msg-1",
+            role="assistant",
+            content=[TextContent(text="prior legacy answer")],
+            usage=Usage(
+                input_tokens=10_000,
+                cache_read_tokens=40_000,
+                context_tokens=50_000,
+                openai_service_tier=None,
+            ),
+        )
+    )
+    s_resume_legacy = Session(
+        model=sol_872k,
+        stream_fn=RecordingStream([]),
+        tools=[],
+        transcript=Transcript(legacy_path),
+        system_blocks_provider=lambda: ["stable"],
+        compaction_settings=CompactionSettings(),
+        model_source="flag",
+    )
+    try:
+        assert s_resume_legacy._idle_cache_route is None
+        assert s_resume_legacy._last_usage is not None
+        assert await s_resume_legacy._stale_flush_cache_ratio() is None
+        assert (
+            await s_resume_legacy._sweep_stale_outputs(
+                compaction_api,
+                CompactionSettings(),
+                _captured_frames(STALE_FLUSH_MAX_FRAMES),
+                only_if_due=True,
+            )
+            is True
+        )
+    finally:
+        await s_resume_legacy.dispose()

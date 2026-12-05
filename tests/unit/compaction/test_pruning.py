@@ -1393,6 +1393,7 @@ def test_stale_flush_ceilings_for_route_high_discount_vs_legacy_defaults():
     gemini_4 = types.SimpleNamespace(provider="google", model_id="gemini-4-neon")
     openai_gpt6 = types.SimpleNamespace(provider="openai", model_id="gpt-6.2-sol")
     openai_device_gpt6 = types.SimpleNamespace(provider="openai-device", model_id="gpt-6.2-sol")
+    openai_api_key_gpt6 = types.SimpleNamespace(provider="openai-api-key", model_id="gpt-6.2-sol")
     openrouter_model = types.SimpleNamespace(provider="openrouter", model_id="openai/gpt-6.2-sol")
     deepseek_v4 = types.SimpleNamespace(provider="deepseek", model_id="deepseek-flash")
 
@@ -1400,6 +1401,7 @@ def test_stale_flush_ceilings_for_route_high_discount_vs_legacy_defaults():
     assert provider_image_limit(872_000, model=openai_gpt6) == PROVIDER_IMAGE_LIMIT_OPENAI
     assert provider_image_limit(1_050_000, model=openai_gpt6) == PROVIDER_IMAGE_LIMIT_OPENAI
     assert provider_image_limit(872_000, model=openai_device_gpt6) == PROVIDER_IMAGE_LIMIT_OPENAI
+    assert provider_image_limit(872_000, model=openai_api_key_gpt6) == PROVIDER_IMAGE_LIMIT_OPENAI
     assert provider_image_limit(200_000, model=openai_gpt6) == 100
     assert provider_image_limit(399_999, model=openai_gpt6) == 100
     assert provider_image_limit(872_000, model=anthropic_sonnet) == 100
@@ -1451,6 +1453,12 @@ def test_stale_flush_ceilings_for_route_high_discount_vs_legacy_defaults():
     assert (
         stale_flush_ceilings_for_route(
             model=openai_device_gpt6, context_window=872_000, cache_read_to_write_ratio=0.05
+        )
+        == large_expected
+    )
+    assert (
+        stale_flush_ceilings_for_route(
+            model=openai_api_key_gpt6, context_window=872_000, cache_read_to_write_ratio=0.05
         )
         == large_expected
     )

@@ -341,7 +341,7 @@ def _is_openai_provider(model: Any | None) -> bool:
     if model is None:
         return False
     provider = str(getattr(model, "provider", "") or "").strip().casefold()
-    return provider in {"openai", "openai-device"}
+    return provider in {"openai", "openai-device", "openai-api-key"}
 
 
 def _is_gemini_4_or_later_model(model: Any | None) -> bool:

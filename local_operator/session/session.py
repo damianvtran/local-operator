@@ -5832,6 +5832,10 @@ class Session:
         # ``Transcript.usages_since_compaction`` and
         # ``usage_seed.last_reported_usage``).
         self._last_usage: Usage | None = seed_reported_usage(transcript.usages_since_compaction())
+        #: Exact ``Usage`` instance seeded from the persisted transcript on init,
+        #: if any. Used to distinguish cold-resumed unstamped legacy receipts
+        #: from live in-process responses before ``_idle_cache_route`` is set.
+        self._resumed_last_usage: Usage | None = self._last_usage
         # Web-search spend the transcript already recorded, in the ``web_search``
         # tool rows' own ``search_cost`` details. Read here for the same reason
         # ``_last_usage`` is: a resumed conversation's searches were paid for
@@ -33075,11 +33079,12 @@ class Session:
         if provenance is None:
             if not is_openai:
                 return None
+            current_route = (
+                str(self.effective_model.provider),
+                str(self.effective_model.model_id),
+            )
             route = self._idle_cache_route
-            if route is not None and route != (
-                self.effective_model.provider,
-                self.effective_model.model_id,
-            ):
+            if route is not None and (str(route[0]), str(route[1])) != current_route:
                 return None
             usage = self._last_usage
             if (
@@ -33089,6 +33094,30 @@ class Session:
                 or not _OPENAI_FAST_DOUBLE_MODELS.fullmatch(model_name)
             ):
                 return None
+            # Verify ``_last_usage`` actually belongs to ``current_route``.
+            # ``set_model()``, failover route switches, and cold transcript
+            # resume all leave ``_idle_cache_route`` as ``None`` while keeping
+            # the departed route's ``_last_usage``; without checking the
+            # receipt's own stamp and ``_idle_cache_generation``, a cached
+            # foreign/non-double receipt (which also carries
+            # ``openai_service_tier=None``) would unlock large ceilings before
+            # the current OpenAI route has ever proved caching.
+            usage_provider = str(getattr(usage, "provider", None) or "")
+            usage_model_id = str(getattr(usage, "model_id", None) or "")
+            if (usage_provider and usage_provider != current_route[0]) or (
+                usage_model_id and usage_model_id != current_route[1]
+            ):
+                return None
+            if route is None and not (usage_provider and usage_model_id):
+                # Unstamped (or partially stamped) usage cannot prove it came
+                # from ``current_route`` after an in-process route switch
+                # (which increments ``_idle_cache_generation``) or when seeded
+                # cold from a legacy transcript before any live turn has run.
+                if (
+                    getattr(self, "_idle_cache_generation", 0) > 0
+                    or getattr(self, "_resumed_last_usage", None) is usage
+                ):
+                    return None
             provenance = {
                 "openai_service_tier": None,
                 "openai_long_context": bool(getattr(usage, "openai_long_context", False)),
