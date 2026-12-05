@@ -2412,3 +2412,1383 @@ def test_google_diagnosis_model_specific_thresholds_and_backcompat() -> None:
         "partial_eviction",
         2050,
     )
+
+
+# ---------------------------------------------------------------------------
+# Part 6 (v2): Warm-prefix fork toolConfig/tool_choice, durable SSD & 95%-off
+# pruning calibration, and Google / Vertex account affinity
+# ---------------------------------------------------------------------------
+
+
+def _sample_tools() -> list[AgentTool]:
+    return [
+        AgentTool(
+            name="bash",
+            description="run shell",
+            parameters={"type": "object", "properties": {"command": {"type": "string"}}},
+            execute=MagicMock(),
+        ),
+        AgentTool(
+            name="read",
+            description="read file",
+            parameters={"type": "object", "properties": {"path": {"type": "string"}}},
+            execute=MagicMock(),
+        ),
+    ]
+
+
+def test_google_client_warm_fork_none_matches_auto_and_empty_tools_omits_both() -> None:
+    """``GoogleClient._build_body`` preserves ``AUTO`` for ``tool_choice="none"``
+    with non-empty tools, keeps ``ANY`` for ``required``, and omits both keys
+    when ``tools=[]``."""
+    client = GoogleClient(vertex=True, base_url=clients.VERTEX_API_URL)
+    base_kwargs: dict[str, Any] = {
+        "model": ModelSpec(provider="google-vertex", model_id="gemini-4-neon"),
+        "system_blocks": ["stable system prompt"],
+        "messages": [Message.user("inspect")],
+    }
+    auto_body = client._build_body(
+        ChatRequest(**base_kwargs, tools=_sample_tools(), tool_choice="auto")
+    )
+    none_body = client._build_body(
+        ChatRequest(**base_kwargs, tools=_sample_tools(), tool_choice="none")
+    )
+    req_body = client._build_body(
+        ChatRequest(**base_kwargs, tools=_sample_tools(), tool_choice="required")
+    )
+    empty_body = client._build_body(ChatRequest(**base_kwargs, tools=[], tool_choice="none"))
+
+    assert none_body["toolConfig"]["functionCallingConfig"]["mode"] == "AUTO"
+    assert none_body["tools"] == auto_body["tools"]
+    assert none_body["toolConfig"] == auto_body["toolConfig"]
+    assert none_body == auto_body
+    assert req_body["toolConfig"]["functionCallingConfig"]["mode"] == "ANY"
+    assert "tools" not in empty_body
+    assert "toolConfig" not in empty_body
+
+
+@pytest.mark.parametrize(
+    ("provider", "base_url", "model_id", "expected_none_choice"),
+    [
+        ("openrouter", "https://openrouter.ai/api/v1", "google/gemini-4-neon", "auto"),
+        ("radient", "https://api.radienthq.com/v1", "gemini-4-carbon:thinking", "auto"),
+        ("custom-gw", "https://gw.example/v1", "gemini-2.5-pro", "auto"),
+        ("openrouter", "https://openrouter.ai/api/v1", "openai/gpt-5", "none"),
+        ("openrouter", "https://openrouter.ai/api/v1", "google/gemma-3-27b-it", "none"),
+        ("openrouter", "https://openrouter.ai/api/v1", "openrouter/auto", "none"),
+    ],
+)
+def test_openai_compat_tool_choice_none_maps_to_auto_only_for_gemini(
+    provider: str, base_url: str, model_id: str, expected_none_choice: str
+) -> None:
+    client = OpenAICompatClient(base_url)
+    with_tools = client._build_body(
+        ChatRequest(
+            model=_compat_spec(provider, model_id),
+            messages=[Message.user("check")],
+            tools=_sample_tools(),
+            tool_choice="none",
+        )
+    )
+    assert with_tools["tool_choice"] == expected_none_choice
+    assert len(with_tools["tools"]) == 2
+
+    empty_tools = client._build_body(
+        ChatRequest(
+            model=_compat_spec(provider, model_id),
+            messages=[Message.user("check")],
+            tools=[],
+            tool_choice="none",
+        )
+    )
+    assert "tools" not in empty_tools
+    assert "tool_choice" not in empty_tools
+
+
+@pytest.mark.parametrize(
+    ("model", "expected_idle_ms", "expected_ceilings"),
+    [
+        (
+            ModelSpec(provider="google-vertex", model_id="gemini-4-neon"),
+            24 * 3_600_000,
+            (24, 512_000),
+        ),
+        (
+            ModelSpec(
+                provider="google-vertex", model_id="publishers/google/models/gemini-4-neon@001"
+            ),
+            24 * 3_600_000,
+            (24, 512_000),
+        ),
+        (
+            ModelSpec(provider="google", model_id="gemini-4-neon"),
+            12 * 3_600_000,
+            (24, 512_000),
+        ),
+        (
+            ModelSpec(provider="openrouter", model_id="google/gemini-4-carbon:thinking"),
+            12 * 3_600_000,
+            (24, 512_000),
+        ),
+        (
+            ModelSpec(provider="google-oauth", model_id="gemini-4-hydrogen"),
+            12 * 3_600_000,
+            (24, 512_000),
+        ),
+        (
+            ModelSpec(provider="google-vertex", model_id="gemini-3.8-flash"),
+            5_400_000,
+            (8, 128_000),
+        ),
+        (
+            ModelSpec(provider="google", model_id="gemini-2.5-pro"),
+            5_400_000,
+            (8, 128_000),
+        ),
+        (
+            ModelSpec(provider="anthropic", model_id="claude-opus-4-6"),
+            5_400_000,
+            (8, 128_000),
+        ),
+        (
+            ModelSpec(provider="openai", model_id="gpt-5"),
+            5_400_000,
+            (8, 128_000),
+        ),
+        (None, 5_400_000, (8, 128_000)),
+    ],
+)
+def test_gemini_4_idle_flush_and_stale_ceilings_helpers(
+    model: ModelSpec | None,
+    expected_idle_ms: int,
+    expected_ceilings: tuple[int, int],
+) -> None:
+    from local_operator.compaction import api as compaction_api
+    from local_operator.compaction import pruning
+
+    assert compaction_api.GEMINI_4_DURABLE_IDLE_FLUSH_MS == 12 * 3_600_000
+    assert compaction_api.GEMINI_4_VERTEX_DURABLE_IDLE_FLUSH_MS == 24 * 3_600_000
+    assert compaction_api.GEMINI_4_STALE_FLUSH_MAX_TEXT_BYTES == 512_000
+    assert compaction_api.GEMINI_4_STALE_FLUSH_MAX_FRAMES == 24
+    assert pruning.idle_flush_ms_for_model(model) == expected_idle_ms
+    assert compaction_api.idle_flush_ms_for_model(model) == expected_idle_ms
+    assert pruning.stale_flush_ceilings_for_model(model) == expected_ceilings
+    assert compaction_api.stale_flush_ceilings_for_model(model) == expected_ceilings
+
+
+def test_stale_flush_due_gemini_4_ceilings_and_hard_caps() -> None:
+    import base64
+
+    from local_operator.compaction.pruning import (
+        GEMINI_4_STALE_FLUSH_MAX_FRAMES,
+        GEMINI_4_STALE_FLUSH_MAX_TEXT_BYTES,
+        STALE_FLUSH_MAX_REQUEST_IMAGES,
+        stale_flush_due,
+    )
+    from local_operator.harness.types import ImageContent
+
+    def superseded_read(path: str, size_bytes: int) -> list[Message]:
+        old = Message(
+            role="tool",
+            tool_call_id=f"old-{path}",
+            tool_name="read",
+            content=[TextContent(text="x" * size_bytes)],
+            provider_payload={"details": {"path": path}},
+        )
+        new = Message(
+            role="tool",
+            tool_call_id=f"new-{path}",
+            tool_name="read",
+            content=[TextContent(text="fresh")],
+            provider_payload={"details": {"path": path}},
+        )
+        return [old, new]
+
+    # 150 KB stale text: crosses default 128 KB ceiling, stays under Gemini 4's 512 KB.
+    mid_text = superseded_read("/repo/big.py", 150_000)
+    assert stale_flush_due(mid_text, context_window=1_000_000) is True
+    assert (
+        stale_flush_due(
+            mid_text,
+            context_window=1_000_000,
+            max_frames=GEMINI_4_STALE_FLUSH_MAX_FRAMES,
+            max_text_bytes=GEMINI_4_STALE_FLUSH_MAX_TEXT_BYTES,
+        )
+        is False
+    )
+
+    # 520 KB stale text: crosses Gemini 4's 512 KB ceiling.
+    over_text = superseded_read("/repo/huge.py", 520_000)
+    assert (
+        stale_flush_due(
+            over_text,
+            context_window=1_000_000,
+            max_frames=GEMINI_4_STALE_FLUSH_MAX_FRAMES,
+            max_text_bytes=GEMINI_4_STALE_FLUSH_MAX_TEXT_BYTES,
+        )
+        is True
+    )
+
+    # 12 stale frames (14 total with keep_recent_frames=2): crosses default 8, under Gemini 4's 24.
+    tiny_png = base64.b64encode(b"png-bytes").decode()
+
+    def frame(idx: int) -> Message:
+        return Message(
+            role="tool",
+            tool_call_id=f"f-{idx}",
+            tool_name="browser",
+            content=[ImageContent(data=tiny_png, mime_type="image/png")],
+            provider_payload={"details": {"path": f"/shot-{idx}.png", "mime_type": "image/png"}},
+        )
+
+    frames_14 = [frame(i) for i in range(14)]
+    assert stale_flush_due(frames_14, context_window=1_000_000) is True
+    assert (
+        stale_flush_due(
+            frames_14,
+            context_window=1_000_000,
+            max_frames=GEMINI_4_STALE_FLUSH_MAX_FRAMES,
+            max_text_bytes=GEMINI_4_STALE_FLUSH_MAX_TEXT_BYTES,
+        )
+        is False
+    )
+
+    # 24 stale frames (26 total): crosses Gemini 4's 24 ceiling.
+    frames_26 = [frame(i) for i in range(26)]
+    assert (
+        stale_flush_due(
+            frames_26,
+            context_window=1_000_000,
+            max_frames=GEMINI_4_STALE_FLUSH_MAX_FRAMES,
+            max_text_bytes=GEMINI_4_STALE_FLUSH_MAX_TEXT_BYTES,
+        )
+        is True
+    )
+
+    # Hard caps still hold even with generous max_frames / max_text_bytes:
+    # (b) total images >= STALE_FLUSH_MAX_REQUEST_IMAGES (50) with >=1 stale frame.
+    user_images = [
+        Message(role="user", content=[ImageContent(data=tiny_png, mime_type="image/png")])
+        for _ in range(STALE_FLUSH_MAX_REQUEST_IMAGES - 3)
+    ]
+    hard_cap_frames = user_images + [frame(i) for i in range(3)]  # 1 stale, 50 total
+    assert (
+        stale_flush_due(
+            hard_cap_frames,
+            context_window=1_000_000,
+            max_frames=GEMINI_4_STALE_FLUSH_MAX_FRAMES,
+            max_text_bytes=GEMINI_4_STALE_FLUSH_MAX_TEXT_BYTES,
+        )
+        is True
+    )
+
+    # (c) wire_bytes_trigger share (0.25) still triggers below 512 KB text ceiling.
+    assert (
+        stale_flush_due(
+            mid_text,
+            context_window=1_000_000,
+            wire_bytes_trigger=400_000,  # 25% = 100 KB < 150 KB
+            max_frames=GEMINI_4_STALE_FLUSH_MAX_FRAMES,
+            max_text_bytes=GEMINI_4_STALE_FLUSH_MAX_TEXT_BYTES,
+        )
+        is True
+    )
+
+
+@pytest.mark.asyncio
+async def test_session_sweeps_respect_gemini_4_idle_and_stale_ceilings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import types
+
+    from local_operator.compaction import api as compaction_api
+    from local_operator.session.session import Session
+
+    now_ms = 1_800_000_000_000
+    monkeypatch.setattr("local_operator.session.session.time.time", lambda: now_ms / 1000.0)
+
+    def make_history(stale_bytes: int) -> list[Message]:
+        old = Message(
+            id="old-read",
+            role="tool",
+            tool_call_id="c1",
+            tool_name="read",
+            content=[TextContent(text="a" * stale_bytes)],
+            provider_payload={"details": {"path": "/repo/x.py"}},
+        )
+        # Large warm suffix so non-flush active sweep skips ``old``.
+        mid = Message(id="mid", role="assistant", content=[TextContent(text="filler " * 20_000)])
+        new = Message(
+            id="new-read",
+            role="tool",
+            tool_call_id="c2",
+            tool_name="read",
+            content=[TextContent(text="fresh")],
+            provider_payload={"details": {"path": "/repo/x.py"}},
+        )
+        return [old, mid, new]
+
+    class _SweepHost:
+        def __init__(self, model: ModelSpec, last_ms: int) -> None:
+            self.effective_model = model
+            self._last_provider_request_ms = last_ms
+            self._stream_fn = types.SimpleNamespace(_saver_chain=None)
+            self._compaction_settings = compaction_api.CompactionSettings()
+            self._did_before_run_sweep = False
+            self._history: list[Message] = []
+
+        def _wire_trigger_bytes(self, api: Any, settings: Any) -> int:
+            return 0
+
+        async def _journal_prunes(self, history: Any, before: Any) -> None:
+            return None
+
+        def _demote_cold_mcp_tools(self) -> bool:
+            return False
+
+        def _render_for_compaction(self) -> list[Message]:
+            return self._history
+
+        _saver_frontier = Session._saver_frontier
+        _sweep_stale_outputs = Session._sweep_stale_outputs
+        _sweep_before_run = Session._sweep_before_run
+
+    vertex_g4 = ModelSpec(
+        provider="google-vertex", model_id="gemini-4-neon", context_window=1_000_000
+    )
+    studio_g4 = ModelSpec(provider="google", model_id="gemini-4-neon", context_window=1_000_000)
+    anthropic = ModelSpec(provider="anthropic", model_id="claude-opus-4-6", context_window=200_000)
+
+    # 1. Idle flush: 5.5h idle does NOT flush Vertex Gemini 4; 24h+1s DOES.
+    h_vertex_5h = make_history(2_000)
+    host = _SweepHost(vertex_g4, now_ms - int(5.5 * 3_600_000))
+    host._history = h_vertex_5h
+    await host._sweep_before_run()
+    assert not (h_vertex_5h[0].provider_payload or {}).get("pruned")
+
+    h_vertex_25h = make_history(2_000)
+    host = _SweepHost(vertex_g4, now_ms - (24 * 3_600_000 + 1_000))
+    host._history = h_vertex_25h
+    await host._sweep_before_run()
+    assert (h_vertex_25h[0].provider_payload or {}).get("pruned") is True
+
+    # 2. AI Studio Gemini 4: 6h idle does NOT flush; 12h+1s DOES.
+    h_studio_6h = make_history(2_000)
+    host = _SweepHost(studio_g4, now_ms - 6 * 3_600_000)
+    host._history = h_studio_6h
+    await host._sweep_before_run()
+    assert not (h_studio_6h[0].provider_payload or {}).get("pruned")
+
+    h_studio_13h = make_history(2_000)
+    host = _SweepHost(studio_g4, now_ms - (12 * 3_600_000 + 1_000))
+    host._history = h_studio_13h
+    await host._sweep_before_run()
+    assert (h_studio_13h[0].provider_payload or {}).get("pruned") is True
+
+    # 3. Anthropic: 5.5h idle (> 90m) STILL flushes as before.
+    h_anth_5h = make_history(2_000)
+    host = _SweepHost(anthropic, now_ms - int(5.5 * 3_600_000))
+    host._history = h_anth_5h
+    await host._sweep_before_run()
+    assert (h_anth_5h[0].provider_payload or {}).get("pruned") is True
+
+    # 4. Mid-run stale batch flush: 150 KB stale text does NOT flush Gemini 4,
+    #    520 KB DOES flush Gemini 4, and 150 KB STILL flushes Anthropic.
+    h_g4_150k = make_history(150_000)
+    host = _SweepHost(vertex_g4, now_ms - 10_000)
+    flushed = await host._sweep_stale_outputs(
+        compaction_api, host._compaction_settings, h_g4_150k, only_if_due=True
+    )
+    assert flushed is False
+    assert not (h_g4_150k[0].provider_payload or {}).get("pruned")
+
+    h_g4_520k = make_history(520_000)
+    host = _SweepHost(vertex_g4, now_ms - 10_000)
+    flushed = await host._sweep_stale_outputs(
+        compaction_api, host._compaction_settings, h_g4_520k, only_if_due=True
+    )
+    assert flushed is True
+    assert (h_g4_520k[0].provider_payload or {}).get("pruned") is True
+
+    h_anth_150k = make_history(150_000)
+    host = _SweepHost(anthropic, now_ms - 10_000)
+    flushed = await host._sweep_stale_outputs(
+        compaction_api, host._compaction_settings, h_anth_150k, only_if_due=True
+    )
+    assert flushed is True
+    assert (h_anth_150k[0].provider_payload or {}).get("pruned") is True
+
+    # 5. Duck-typed legacy hook (3 positional args only, no idle_flush_ms/max_* kwargs)
+    #    and stub host lacking effective_model keep working without TypeError/AttributeError.
+    legacy_calls: list[int] = []
+
+    def legacy_prune(messages: list[Message], now: int, last: int) -> tuple[list[Message], bool]:
+        legacy_calls.append(len(messages))
+        return messages, False
+
+    class _BareHost:
+        _last_provider_request_ms = now_ms - 1_000
+        _stream_fn = types.SimpleNamespace(_saver_chain=None)
+
+        async def _journal_prunes(self, history: Any, before: Any) -> None:
+            return None
+
+        _saver_frontier = Session._saver_frontier
+        _sweep_stale_outputs = Session._sweep_stale_outputs
+
+    legacy_api = types.SimpleNamespace(prune_tool_outputs=legacy_prune)
+    await _BareHost()._sweep_stale_outputs(legacy_api, None, make_history(1_000))
+    assert legacy_calls == [3]
+
+
+@pytest.mark.asyncio
+async def test_run_compaction_pass_uses_gemini_4_idle_flush_window() -> None:
+    from local_operator.compaction.pass_ import run_compaction_pass
+    from local_operator.compaction.thresholds import CompactionSettings
+
+    now_ms = 1_800_000_000_000
+    five_half_hours_ago = now_ms - int(5.5 * 3_600_000)
+
+    def make_msgs() -> list[Message]:
+        old = Message(
+            role="tool",
+            tool_call_id="c1",
+            tool_name="read",
+            content=[TextContent(text="content " * 400)],
+            provider_payload={"details": {"path": "/repo/a.py"}},
+        )
+        mid = Message.assistant("filler " * 20_000)
+        new = Message(
+            role="tool",
+            tool_call_id="c2",
+            tool_name="read",
+            content=[TextContent(text="fresh")],
+            provider_payload={"details": {"path": "/repo/a.py"}},
+        )
+        return [Message.user("go"), old, mid, new]
+
+    settings = CompactionSettings(enabled=True, threshold_tokens=400_000)
+    g4_result = await run_compaction_pass(
+        make_msgs(),
+        settings=settings,
+        model=ModelSpec(
+            provider="google-vertex", model_id="gemini-4-neon", context_window=1_000_000
+        ),
+        summarize=None,
+        now_ms=now_ms,
+        last_activity_ms=five_half_hours_ago,
+    )
+    assert g4_result.pruned is False
+
+    anth_result = await run_compaction_pass(
+        make_msgs(),
+        settings=settings,
+        model=ModelSpec(provider="anthropic", model_id="claude-opus-4-6", context_window=200_000),
+        summarize=None,
+        now_ms=now_ms,
+        last_activity_ms=five_half_hours_ago,
+    )
+    assert anth_result.pruned is True
+
+
+def _vertex_api_key_mode(base_url: str) -> str:
+    route = (base_url.rstrip("/"), "api_key", "", "")
+    digest = hashlib.sha256(json.dumps(route, separators=(",", ":")).encode()).hexdigest()[:16]
+    return f"google-vertex:content:{digest}"
+
+
+@pytest.mark.parametrize(
+    ("vertex", "base_url", "provider", "model_id", "expected_mode", "expected_ttl"),
+    [
+        (
+            True,
+            clients.VERTEX_API_URL,
+            "google-vertex",
+            "gemini-4-neon",
+            _vertex_api_key_mode(clients.VERTEX_API_URL),
+            3_600_000,
+        ),
+        (
+            True,
+            "https://us-central1-aiplatform.googleapis.com",
+            "google-vertex",
+            "gemini-4-neon",
+            _vertex_api_key_mode("https://us-central1-aiplatform.googleapis.com"),
+            3_600_000,
+        ),
+        (
+            True,
+            "https://europe-west4-aiplatform.googleapis.com",
+            "google-vertex",
+            "gemini-4-neon",
+            _vertex_api_key_mode("https://europe-west4-aiplatform.googleapis.com"),
+            3_600_000,
+        ),
+        (
+            True,
+            "https://northamerica-northeast1-aiplatform.googleapis.com",
+            "google-vertex",
+            "gemini-4-neon",
+            _vertex_api_key_mode("https://northamerica-northeast1-aiplatform.googleapis.com"),
+            3_600_000,
+        ),
+        (
+            True,
+            "https://us-aiplatform.googleapis.com",
+            "google-vertex",
+            "gemini-4-neon",
+            _vertex_api_key_mode("https://us-aiplatform.googleapis.com"),
+            3_600_000,
+        ),
+        (
+            True,
+            "https://eu-aiplatform.googleapis.com",
+            "google-vertex",
+            "gemini-4-neon",
+            _vertex_api_key_mode("https://eu-aiplatform.googleapis.com"),
+            3_600_000,
+        ),
+        (
+            True,
+            "https://aiplatform.us.rep.googleapis.com",
+            "google-vertex",
+            "gemini-4-neon",
+            _vertex_api_key_mode("https://aiplatform.us.rep.googleapis.com"),
+            3_600_000,
+        ),
+        (
+            True,
+            "https://aiplatform.eu.rep.googleapis.com",
+            "google-vertex",
+            "gemini-4-neon",
+            _vertex_api_key_mode("https://aiplatform.eu.rep.googleapis.com"),
+            3_600_000,
+        ),
+        (
+            True,
+            clients.VERTEX_API_URL,
+            "google-vertex",
+            "gemini-3.8-flash",
+            _vertex_api_key_mode(clients.VERTEX_API_URL),
+            300_000,
+        ),
+        (
+            True,
+            clients.VERTEX_API_URL,
+            "google-vertex",
+            "gemini-2.5-pro",
+            _vertex_api_key_mode(clients.VERTEX_API_URL),
+            300_000,
+        ),
+        (False, clients.GOOGLE_API_URL, "google", "gemini-4-neon", "google:content", 3_600_000),
+        (False, clients.GOOGLE_API_URL, "google", "gemini-2.5-pro", "google:content", 300_000),
+        # Pre-2.5 models: fail closed (no implicit caching).
+        (False, clients.GOOGLE_API_URL, "google", "gemini-2.0-flash", None, None),
+        (True, clients.VERTEX_API_URL, "google-vertex", "gemini-1.5-pro", None, None),
+        # Untrusted / non-HTTPS / spoofed / custom-port / path-bearing / malformed URLs:
+        # fail closed without raising.
+        (True, "https://proxy.example.com", "google-vertex", "gemini-4-neon", None, None),
+        (False, "https://proxy.example.com", "google", "gemini-4-neon", None, None),
+        (False, "http://generativelanguage.googleapis.com", "google", "gemini-4-neon", None, None),
+        (True, "http://aiplatform.googleapis.com", "google-vertex", "gemini-4-neon", None, None),
+        (
+            True,
+            "https://aiplatform.googleapis.com.evil.com",
+            "google-vertex",
+            "gemini-4-neon",
+            None,
+            None,
+        ),
+        (
+            True,
+            "https://aiplatform.googleapis.com:8443",
+            "google-vertex",
+            "gemini-4-neon",
+            None,
+            None,
+        ),
+        (
+            True,
+            "https://aiplatform.googleapis.com:bad",
+            "google-vertex",
+            "gemini-4-neon",
+            None,
+            None,
+        ),
+        (
+            False,
+            "https://generativelanguage.googleapis.com:bad",
+            "google",
+            "gemini-4-neon",
+            None,
+            None,
+        ),
+        (
+            True,
+            "https://[::1",
+            "google-vertex",
+            "gemini-4-neon",
+            None,
+            None,
+        ),
+        (
+            True,
+            "https://aiplatform.googleapis.com/custom-proxy",
+            "google-vertex",
+            "gemini-4-neon",
+            None,
+            None,
+        ),
+        (
+            True,
+            "https://user:pass@aiplatform.googleapis.com",
+            "google-vertex",
+            "gemini-4-neon",
+            None,
+            None,
+        ),
+        (
+            True,
+            "https://@aiplatform.googleapis.com",
+            "google-vertex",
+            "gemini-4-neon",
+            None,
+            None,
+        ),
+        (
+            False,
+            "https://@generativelanguage.googleapis.com",
+            "google",
+            "gemini-4-neon",
+            None,
+            None,
+        ),
+        (
+            True,
+            "https://made-up-aiplatform.googleapis.com",
+            "google-vertex",
+            "gemini-4-neon",
+            None,
+            None,
+        ),
+        (
+            True,
+            "https://foo.aiplatform.googleapis.com",
+            "google-vertex",
+            "gemini-4-neon",
+            None,
+            None,
+        ),
+        (
+            True,
+            "https://aiplatform.ca.rep.googleapis.com",
+            "google-vertex",
+            "gemini-4-neon",
+            None,
+            None,
+        ),
+    ],
+)
+def test_google_client_account_cache_endpoint_mode_and_wire_hint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    vertex: bool,
+    base_url: str,
+    provider: str,
+    model_id: str,
+    expected_mode: str | None,
+    expected_ttl: int | None,
+) -> None:
+    from local_operator.providers import account_affinity as affinity
+
+    req = ChatRequest(
+        model=ModelSpec(provider=provider, model_id=model_id),
+        messages=[Message.user("hello")],
+    )
+    client = GoogleClient(base_url=base_url, vertex=vertex)
+    assert client.account_cache_endpoint_mode(req) == expected_mode
+
+    affinity.clear_wire_hint()
+    try:
+        client._build_body(req)
+        hint = affinity.wire_hint()
+    finally:
+        affinity.clear_wire_hint()
+
+    if expected_mode is None:
+        assert hint is None
+        return
+
+    assert hint is not None
+    assert expected_ttl is not None
+    assert hint.endpoint_mode == expected_mode
+    assert hint.ttl_ms == expected_ttl
+    assert hint.ttl_source == "bounded-heuristic"
+    assert hint.compatibility == affinity.request_compatibility(req)
+
+    # Verify the emitted hint passes AccountAffinityStore validation & disk round-trip.
+    now_ms = 1_800_000_000_000
+    monkeypatch.setattr(affinity.time, "time", lambda: now_ms / 1000.0)
+    monkeypatch.setattr(affinity.time, "monotonic", lambda: 1000.0)
+    store = affinity.AccountAffinityStore(tmp_path / "auth.db")
+    assert store.record(
+        session_id="synthetic-gemini-session",
+        provider=provider,
+        account_id=7,
+        account_created_at=1234,
+        model_id=model_id,
+        hint=hint,
+        sent_at_ms=now_ms,
+        sent_monotonic=1000.0,
+    )
+    reloaded = affinity.AccountAffinityStore(tmp_path / "auth.db")
+    receipt = reloaded.get(
+        session_id="synthetic-gemini-session",
+        provider=provider,
+        model_id=model_id,
+        compatibility=hint.compatibility,
+    )
+    assert receipt is not None
+    assert receipt.account_id == 7
+    assert receipt.endpoint_mode == expected_mode
+    assert receipt.expires_at_ms == now_ms + expected_ttl
+    assert receipt.ttl_source == "bounded-heuristic"
+
+
+@pytest.mark.parametrize(
+    ("provider", "model_id", "should_match"),
+    [
+        ("google-vertex", "gemini-4-neon", True),
+        ("google", "gemini-4-neon", True),
+        ("google-vertex-key", "gemini-4-neon", True),
+        ("google-vertex-sa", "gemini-4-neon", True),
+        ("anthropic", "claude-sonnet-5", True),
+        ("anthropic-key", "claude-sonnet-5", True),
+        ("openrouter", "google/gemini-4-neon", True),
+        ("radient", "gemini-4-carbon:thinking", True),
+        # Non-Gemini OpenAI-compatible and Ollama keep literal tool_choice="none".
+        ("openai", "gpt-5", False),
+        ("openrouter", "openai/gpt-5", False),
+        ("openrouter", "google/gemma-3-27b-it", False),
+        ("ollama", "gemini-4-neon", False),
+    ],
+)
+def test_request_compatibility_normalizes_warm_fork_tool_choice_only_on_mapping_wires(
+    provider: str, model_id: str, should_match: bool
+) -> None:
+    from local_operator.providers.account_affinity import request_compatibility
+
+    base = ChatRequest(
+        model=ModelSpec(provider=provider, model_id=model_id),
+        system_blocks=["stable prompt"],
+        messages=[Message.user("inspect")],
+        tools=_sample_tools(),
+        tool_choice="auto",
+        prompt_cache_key="synthetic-compat",
+    )
+    fork = base.model_copy(update={"tool_choice": "none"})
+    assert (request_compatibility(base) == request_compatibility(fork)) is should_match
+
+    # Empty tools always keep literal tool_choice distinct from auto.
+    empty_auto = base.model_copy(update={"tools": [], "tool_choice": "auto"})
+    empty_none = base.model_copy(update={"tools": [], "tool_choice": "none"})
+    assert request_compatibility(empty_auto) != request_compatibility(empty_none)
+    assert request_compatibility(base) != request_compatibility(empty_none)
+
+
+def _vertex_sse_text(text: str) -> bytes:
+    events = [
+        {"candidates": [{"content": {"role": "model", "parts": [{"text": text}]}}]},
+        {
+            "candidates": [{"finishReason": "STOP"}],
+            "usageMetadata": {"promptTokenCount": 100, "candidatesTokenCount": 5},
+        },
+    ]
+    return "".join(f"data: {json.dumps(event)}\n\n" for event in events).encode()
+
+
+@pytest.mark.asyncio
+async def test_vertex_two_account_warm_fork_shares_affinity_and_bare_call_retry_is_isolated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two-account Vertex OAuth: main turn -> warm fork (aside & project_sync)
+    -> main turn stay sticky on the SAME OAuth account; bare-call ``tools=[]``
+    retry runs ``isolated=True`` and never displaces the main receipt."""
+    from local_operator.providers import account_affinity as affinity
+    from local_operator.providers.auth_store import AuthStore
+    from local_operator.providers.failover import stream_with_failover
+    from local_operator.providers.usage import UsageAmount, UsageLimit, UsageReport
+
+    now_ms = 1_800_000_000_000
+    clock = {"wall": now_ms, "mono": 1000.0}
+    monkeypatch.setattr(affinity.time, "time", lambda: clock["wall"] / 1000.0)
+    monkeypatch.setattr(affinity.time, "monotonic", lambda: clock["mono"])
+
+    store = AuthStore(db_path=tmp_path / "auth.db")
+    rows = [
+        store.upsert_credential(
+            "google-vertex",
+            {
+                "type": "oauth",
+                "access": f"synthetic-vertex-tok-{i}",
+                "refresh": f"synthetic-vertex-ref-{i}",
+                "expires": None,
+                "email": f"vertex-{i}@example.invalid",
+                "project_id": f"proj-shared-{i}",
+                "location": "global",
+            },
+        )
+        for i in range(2)
+    ]
+    # Initially row 0 ranks ahead (more headroom / sooner reset).
+    remaining = [0.9, 0.2]
+
+    def report(row: Any, provider: str) -> UsageReport:
+        idx = next(i for i, item in enumerate(rows) if item.id == row.id)
+        return UsageReport(
+            provider,
+            fetched_at=now_ms,
+            limits=[
+                UsageLimit(
+                    id="vertex:shared",
+                    label="shared",
+                    window="7 day",
+                    shared=True,
+                    amount=UsageAmount(used_fraction=1.0 - remaining[idx]),
+                    resets_at_ms=now_ms + 600_000,
+                )
+            ],
+        )
+
+    monkeypatch.setattr(store, "_cached_usage_report", report)
+
+    attempts: list[tuple[str, str, dict[str, Any]]] = []
+
+    def transport(wire: httpx.Request) -> httpx.Response:
+        body = json.loads(wire.content)
+        attempts.append((wire.headers.get("authorization", ""), str(wire.url), body))
+        return httpx.Response(
+            200,
+            content=_vertex_sse_text("ok"),
+            headers={"Content-Type": "text/event-stream"},
+        )
+
+    model = ModelSpec(provider="google-vertex", model_id="gemini-4-neon")
+    tools = _sample_tools()
+    main_req = ChatRequest(
+        model=model,
+        system_blocks=["stable system"],
+        messages=[Message.user("turn 1")],
+        tools=tools,
+        tool_choice="auto",
+        prompt_cache_key="vertex-warm-fork-session",
+    )
+    aside_req = main_req.model_copy(
+        update={
+            "purpose": "aside",
+            "tool_choice": "none",
+            "messages": [*main_req.messages, Message.user("aside question")],
+        }
+    )
+    project_sync_req = main_req.model_copy(
+        update={
+            "purpose": "project_sync",
+            "tool_choice": "none",
+            "messages": [*main_req.messages, Message.user("sync check")],
+        }
+    )
+    main_turn_2 = main_req.model_copy(
+        update={"messages": [*main_req.messages, Message.assistant("ok"), Message.user("turn 2")]}
+    )
+    bare_call_retry = aside_req.model_copy(
+        update={
+            "tools": [],
+            "isolated": True,
+            "messages": [*aside_req.messages, Message.user("retry without tools")],
+        }
+    )
+
+    try:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
+            client = GoogleClient(base_url=clients.VERTEX_API_URL, vertex=True, http_client=http)
+
+            async def send(req: ChatRequest) -> None:
+                events = [
+                    event
+                    async for event in stream_with_failover(
+                        req,
+                        store,
+                        {
+                            "retry": {
+                                "maxRetries": 0,
+                                "modelFallback": False,
+                                "accountSelectionPolicy": "headroom",
+                            }
+                        },
+                        lambda spec: client,
+                        session_id="vertex-warm-fork-session",
+                    )
+                ]
+                assert events[-1].type == "end"
+
+            # 1. Main turn 1 picks Account 0 and records its Vertex receipt.
+            await send(main_req)
+            receipt_after_turn1 = store._account_affinity_store().get(
+                "vertex-warm-fork-session",
+                "google-vertex",
+                "gemini-4-neon",
+                affinity.request_compatibility(main_req),
+            )
+            assert receipt_after_turn1 is not None
+            assert receipt_after_turn1.account_id == rows[0].id
+
+            # Flip headroom strongly to Account 1 so any compatibility miss switches accounts!
+            remaining[:] = [0.1, 0.95]
+            clock.update(wall=now_ms + 5_000, mono=1005.0)
+
+            # 2. Warm forks (aside + project_sync) and main turn 2 all stay on Account 0.
+            await send(aside_req)
+            await send(project_sync_req)
+            await send(main_turn_2)
+
+            assert [auth for auth, _, _ in attempts] == [f"Bearer {rows[0].data['access']}"] * 4
+            assert attempts[1][2]["toolConfig"]["functionCallingConfig"]["mode"] == "AUTO"
+            assert attempts[2][2]["toolConfig"]["functionCallingConfig"]["mode"] == "AUTO"
+
+            receipt_before_retry = store._account_affinity_store().get(
+                "vertex-warm-fork-session",
+                "google-vertex",
+                "gemini-4-neon",
+                affinity.request_compatibility(main_req),
+            )
+            assert receipt_before_retry is not None
+            assert receipt_before_retry.account_id == rows[0].id
+
+            # 3. Bare-call tools=[] retry runs isolated=True: borrows Account 0
+            #    read-only and MUST NOT displace or overwrite the main receipt.
+            clock.update(wall=now_ms + 10_000, mono=1010.0)
+            await send(bare_call_retry)
+            assert attempts[-1][0] == f"Bearer {rows[0].data['access']}"
+            assert "tools" not in attempts[-1][2]
+
+            receipt_after_retry = store._account_affinity_store().get(
+                "vertex-warm-fork-session",
+                "google-vertex",
+                "gemini-4-neon",
+                affinity.request_compatibility(main_req),
+            )
+            assert receipt_after_retry == receipt_before_retry
+    finally:
+        store.close()
+
+    # 4. Also verify real Session.complete_aside and Session.complete_project_sync
+    #    stamp ``isolated=True`` on their bare-tool-call retries while keeping
+    #    ``isolated=False`` on the warm first attempt.
+    from local_operator.harness.types import AgentTool, ToolResult
+    from local_operator.session.session import Session
+    from local_operator.session.transcript import Transcript
+
+    recorded_requests: list[ChatRequest] = []
+
+    async def fake_stream(request: ChatRequest, signal: Any = None):
+        recorded_requests.append(request)
+        if request.tools:
+            yield StreamToolCallDelta(index=0, id="tc-1", name="read", argument_delta="{}")
+            yield StreamEndEvent(stop_reason="toolUse")
+        else:
+            yield StreamTextDelta(delta="VERDICT: ok")
+            yield StreamEndEvent(stop_reason="stop")
+
+    async def _noop_exec(*_args: Any, **_kwargs: Any) -> ToolResult:
+        raise AssertionError("warm-fork tool must not be executed")
+
+    live_tools = [
+        AgentTool(
+            name=spec.name,
+            description=spec.description,
+            parameters=spec.parameters,
+            execute=_noop_exec,
+        )
+        for spec in tools
+    ]
+    session = Session(
+        model=model,
+        tools=live_tools,
+        stream_fn=fake_stream,
+        transcript=Transcript(tmp_path / "sess-iso"),
+        system_blocks_provider=lambda: ["stable system"],
+    )
+    try:
+        assert await session.complete_aside([Message.user("quick question")]) == "VERDICT: ok"
+        aside_first, aside_retry = recorded_requests[-2:]
+        assert aside_first.isolated is False and len(aside_first.tools) > 0
+        assert aside_retry.isolated is True and aside_retry.tools == []
+
+        assert await session.complete_project_sync([Message.user("check")]) == "VERDICT: ok"
+        sync_first, sync_retry = recorded_requests[-2:]
+        assert sync_first.isolated is False and len(sync_first.tools) > 0
+        assert sync_retry.isolated is True and sync_retry.tools == []
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_vertex_relogin_route_binding_and_receipt_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Vertex affinity receipts bind to ``(host, auth_kind, project_id, location)``:
+    same-row re-login stays sticky only when route matches; project/location/env/
+    auth-kind changes reject the old receipt; malformed modes fail closed."""
+    from local_operator.providers import account_affinity as affinity
+    from local_operator.providers.auth_store import AuthStore
+    from local_operator.providers.failover import stream_with_failover
+    from local_operator.providers.usage import UsageAmount, UsageLimit, UsageReport
+
+    now_ms = 1_800_000_000_000
+    monkeypatch.setattr(affinity.time, "time", lambda: now_ms / 1000.0)
+    monkeypatch.setattr(affinity.time, "monotonic", lambda: 1000.0)
+    monkeypatch.delenv("GOOGLE_CLOUD_PROJECT", raising=False)
+    monkeypatch.delenv("VERTEX_PROJECT", raising=False)
+    monkeypatch.delenv("GOOGLE_CLOUD_LOCATION", raising=False)
+    monkeypatch.delenv("VERTEX_LOCATION", raising=False)
+
+    store = AuthStore(db_path=tmp_path / "auth.db")
+    try:
+        row0 = store.upsert_credential(
+            "google-vertex",
+            {
+                "type": "oauth",
+                "access": "secret-access-0",
+                "refresh": "secret-refresh-0",
+                "expires": None,
+                "email": "relogin-a@example.invalid",
+                "project_id": "proj-alpha",
+                "location": "us-central1",
+                "org_id": "org-1",
+            },
+        )
+        row1 = store.upsert_credential(
+            "google-vertex",
+            {
+                "type": "oauth",
+                "access": "secret-access-1",
+                "refresh": "secret-refresh-1",
+                "expires": None,
+                "email": "relogin-b@example.invalid",
+                "project_id": "proj-beta",
+                "location": "global",
+            },
+        )
+
+        # Selection identity carries only non-secret routing metadata, never tokens.
+        sel_id = store._selection_identity(row0)
+        assert sel_id.raw == {
+            "project_id": "proj-alpha",
+            "location": "us-central1",
+            "org_id": "org-1",
+        }
+        assert "access" not in (sel_id.raw or {})
+        assert "refresh" not in (sel_id.raw or {})
+
+        remaining = [0.9, 0.2]
+
+        def report(row: Any, provider: str) -> UsageReport:
+            idx = 0 if row.id == row0.id else 1
+            return UsageReport(
+                provider,
+                fetched_at=now_ms,
+                limits=[
+                    UsageLimit(
+                        id="vertex:shared",
+                        label="shared",
+                        window="7 day",
+                        shared=True,
+                        amount=UsageAmount(used_fraction=1.0 - remaining[idx]),
+                        resets_at_ms=now_ms + 600_000,
+                    )
+                ],
+            )
+
+        monkeypatch.setattr(store, "_cached_usage_report", report)
+
+        model = ModelSpec(provider="google-vertex", model_id="gemini-4-neon")
+        req = ChatRequest(
+            model=model,
+            messages=[Message.user("hello")],
+            prompt_cache_key="vertex-relogin-session",
+        )
+        urls: list[str] = []
+
+        def transport(wire: httpx.Request) -> httpx.Response:
+            urls.append(str(wire.url))
+            return httpx.Response(
+                200,
+                content=_vertex_sse_text("ok"),
+                headers={"Content-Type": "text/event-stream"},
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
+            client = GoogleClient(base_url=clients.VERTEX_API_URL, vertex=True, http_client=http)
+            events = [
+                event
+                async for event in stream_with_failover(
+                    req,
+                    store,
+                    {
+                        "retry": {
+                            "maxRetries": 0,
+                            "modelFallback": False,
+                            "accountSelectionPolicy": "headroom",
+                        }
+                    },
+                    lambda spec: client,
+                    session_id="vertex-relogin-session",
+                )
+            ]
+            assert events[-1].type == "end"
+            assert "us-central1-aiplatform.googleapis.com" in urls[-1]
+            assert "/projects/proj-alpha/locations/us-central1/" in urls[-1]
+
+            # Flip headroom to row1 so only a matching receipt keeps row0 sticky.
+            remaining[:] = [0.1, 0.95]
+            resolver = affinity.endpoint_mode_resolver(client, req)
+
+            async def pick_id() -> int:
+                with affinity.selection_context(req, "headroom", endpoint_mode=resolver):
+                    access = await store.get_oauth_access(
+                        "google-vertex",
+                        "vertex-relogin-session",
+                        model_id="gemini-4-neon",
+                        read_only=True,
+                    )
+                assert access is not None
+                return access.credential_id
+
+            # (a) Same-email re-login with same project_id + location preserves row.id
+            #     and created_at -> receipt stays sticky on row0!
+            same_route_row = store.upsert_credential(
+                "google-vertex",
+                {
+                    "type": "oauth",
+                    "access": "refreshed-access-0",
+                    "refresh": "refreshed-refresh-0",
+                    "expires": None,
+                    "email": "relogin-a@example.invalid",
+                    "project_id": "proj-alpha",
+                    "location": "us-central1",
+                    "org_id": "org-1",
+                },
+            )
+            assert same_route_row.id == row0.id
+            assert same_route_row.created_at == row0.created_at
+            assert await pick_id() == row0.id
+
+            # (b) Same-email re-login with CHANGED project_id -> receipt does NOT match!
+            changed_project_row = store.upsert_credential(
+                "google-vertex",
+                {
+                    "type": "oauth",
+                    "access": "refreshed-access-0b",
+                    "refresh": "refreshed-refresh-0b",
+                    "expires": None,
+                    "email": "relogin-a@example.invalid",
+                    "project_id": "proj-gamma",
+                    "location": "us-central1",
+                    "org_id": "org-1",
+                },
+            )
+            assert changed_project_row.id == row0.id
+            assert changed_project_row.created_at == row0.created_at
+            assert await pick_id() == row1.id
+
+            # (c) Same-email re-login with CHANGED location -> receipt does NOT match!
+            changed_loc_row = store.upsert_credential(
+                "google-vertex",
+                {
+                    "type": "oauth",
+                    "access": "refreshed-access-0c",
+                    "refresh": "refreshed-refresh-0c",
+                    "expires": None,
+                    "email": "relogin-a@example.invalid",
+                    "project_id": "proj-alpha",
+                    "location": "europe-west4",
+                    "org_id": "org-1",
+                },
+            )
+            assert changed_loc_row.id == row0.id
+            assert changed_loc_row.created_at == row0.created_at
+            assert await pick_id() == row1.id
+
+            # (d) Env-derived project/location defaults: empty credential fields
+            #     match when env matches and stop matching when GOOGLE_CLOUD_PROJECT
+            #     or GOOGLE_CLOUD_LOCATION changes!
+            env_row = store.upsert_credential(
+                "google-vertex",
+                {
+                    "type": "oauth",
+                    "access": "refreshed-access-0d",
+                    "refresh": "refreshed-refresh-0d",
+                    "expires": None,
+                    "email": "relogin-a@example.invalid",
+                    "org_id": "org-1",
+                },
+            )
+            assert env_row.id == row0.id
+            assert env_row.created_at == row0.created_at
+            monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "proj-alpha")
+            monkeypatch.setenv("GOOGLE_CLOUD_LOCATION", "us-central1")
+            assert await pick_id() == row0.id
+
+            monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "proj-other-env")
+            assert await pick_id() == row1.id
+
+            monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "proj-alpha")
+            monkeypatch.setenv("GOOGLE_CLOUD_LOCATION", "global")
+            assert await pick_id() == row1.id
+
+            # (e) OAuth vs express API key produce distinct modes and never match.
+            oauth_access = OAuthAccess(
+                access_token="tok",
+                credential_id=row0.id,
+                kind="oauth",
+                raw={"project_id": "proj-alpha", "location": "us-central1"},
+            )
+            api_key_access = OAuthAccess(access_token="key", credential_id=99, kind="api_key")
+            oauth_mode = client.account_cache_endpoint_mode(req, oauth_access)
+            api_key_mode = client.account_cache_endpoint_mode(req, api_key_access)
+            assert oauth_mode is not None and api_key_mode is not None
+            assert oauth_mode != api_key_mode
+
+            # (f) Persisted reload validates google-vertex:content:<16-hex> cleanly
+            #     and rejects forged/malformed modes in both valid() and resolver.
+            reloaded = affinity.AccountAffinityStore(tmp_path / "auth.db")
+            receipt = reloaded.get(
+                "vertex-relogin-session",
+                "google-vertex",
+                "gemini-4-neon",
+                affinity.request_compatibility(req),
+            )
+            assert receipt is not None
+            assert receipt.endpoint_mode == oauth_mode
+            assert affinity.receipt_endpoint_matches(receipt, oauth_access, resolver) is True
+            assert affinity.receipt_endpoint_matches(receipt, api_key_access, resolver) is False
+
+            for bad_mode in (
+                "google-vertex:content:nothex",
+                "google-vertex:content:",
+                "google-vertex:content:0123456789ABCDEF",
+                "google-vertex:content:0123456789abcdef0",
+                "google-vertex:content:0123456789abcde",
+                "google:content:0123456789abcdef",
+            ):
+                forged = affinity.AccountAffinityReceipt(
+                    schema=receipt.schema,
+                    session_id=receipt.session_id,
+                    provider=receipt.provider,
+                    namespace=receipt.namespace,
+                    account_id=receipt.account_id,
+                    account_created_at=receipt.account_created_at,
+                    model_id=receipt.model_id,
+                    endpoint_mode=bad_mode,
+                    compatibility=receipt.compatibility,
+                    sent_at_ms=receipt.sent_at_ms,
+                    completed_at_ms=receipt.completed_at_ms,
+                    expires_at_ms=receipt.expires_at_ms,
+                    ttl_source=receipt.ttl_source,
+                )
+                assert forged.valid(now_ms) is False
+
+                class _BadModeClient:
+                    def account_cache_endpoint_mode(
+                        self, _req: ChatRequest, _acc: OAuthAccess
+                    ) -> str:
+                        return bad_mode
+
+                assert affinity.endpoint_mode_resolver(_BadModeClient(), req)(oauth_access) is None
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_session_sweep_mixed_legacy_prune_hooks_on_gemini_4(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real ``compaction_api`` with a monkeypatched legacy 3-arg
+    ``prune_tool_outputs(messages, now_ms, last_activity_ms)`` (and legacy
+    frame/due hooks) on a Gemini 4 session must never raise ``TypeError``."""
+    import base64
+    import types
+
+    from local_operator.compaction import api as compaction_api
+    from local_operator.harness.types import ImageContent
+    from local_operator.session.session import Session
+
+    now_ms = 1_800_000_000_000
+    monkeypatch.setattr("local_operator.session.session.time.time", lambda: now_ms / 1000.0)
+
+    prune_calls: list[tuple[int, int, int]] = []
+    frame_calls: list[tuple[int, int, int]] = []
+    due_calls: list[int] = []
+
+    def legacy_prune(messages: list[Message], now: int, last: int) -> tuple[list[Message], bool]:
+        prune_calls.append((len(messages), now, last))
+        return messages, False
+
+    def legacy_frames(
+        messages: list[Message], *, now_ms: int, last_activity_ms: int
+    ) -> tuple[list[Message], bool]:
+        frame_calls.append((len(messages), now_ms, last_activity_ms))
+        return messages, False
+
+    def legacy_due(
+        messages: list[Message],
+        *,
+        context_window: int,
+        wire_bytes_trigger: int = 0,
+        stale: Any = None,
+    ) -> bool:
+        due_calls.append(context_window)
+        return True
+
+    monkeypatch.setattr(compaction_api, "prune_tool_outputs", legacy_prune)
+    monkeypatch.setattr(compaction_api, "prune_stale_frames_in_place", legacy_frames)
+    monkeypatch.setattr(compaction_api, "stale_flush_due", legacy_due)
+
+    class _MixedHost:
+        effective_model = ModelSpec(
+            provider="google-vertex", model_id="gemini-4-neon", context_window=1_000_000
+        )
+        _last_provider_request_ms = now_ms - 10_000
+        _stream_fn = types.SimpleNamespace(_saver_chain=None)
+        _compaction_settings = compaction_api.CompactionSettings()
+
+        def _wire_trigger_bytes(self, api: Any, settings: Any) -> int:
+            return 0
+
+        async def _journal_prunes(self, history: Any, before: Any) -> None:
+            return None
+
+        _saver_frontier = Session._saver_frontier
+        _sweep_stale_outputs = Session._sweep_stale_outputs
+
+    tiny_png = base64.b64encode(b"png-bytes").decode()
+    history = [
+        Message(
+            id="frame-1",
+            role="tool",
+            tool_call_id="f1",
+            tool_name="browser",
+            content=[ImageContent(data=tiny_png, mime_type="image/png")],
+            provider_payload={
+                "details": {"path": "/shot-1.png", "mime_type": "image/png", "bytes": 128}
+            },
+        )
+    ]
+
+    flushed = await _MixedHost()._sweep_stale_outputs(
+        compaction_api, _MixedHost._compaction_settings, history
+    )
+    assert flushed is True
+    assert due_calls == [1_000_000]
+    assert prune_calls == [(1, now_ms, now_ms - 10_000)]
+    assert frame_calls == [(1, now_ms, now_ms - 10_000)]

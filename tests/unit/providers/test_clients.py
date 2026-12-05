@@ -5895,9 +5895,9 @@ def test_anthropic_tool_choice_none_without_tools_sends_no_tool_choice_key() -> 
 
 
 def test_other_wires_keep_a_literal_none_with_tools() -> None:
-    """The mapping is Anthropic-only. OpenAI-compatible wires document no
-    cache penalty for tool_choice, and Gemini's mode MUST stay NONE because
-    its default with tools present is to allow calls."""
+    """Non-Gemini OpenAI-compatible wires keep a literal ``none``; native
+    Google/Gemini wires map ``none`` with non-empty tools to ``AUTO`` so
+    Gemini does not strip Position #2 (``tools``) and invalidate the prefix."""
     openai_request = ChatRequest(
         model=_spec(provider="openai"),
         messages=[Message.user("why?")],
@@ -5916,32 +5916,40 @@ def test_other_wires_keep_a_literal_none_with_tools() -> None:
         tool_choice="none",
     )
     body = GoogleClient()._build_body(google_request)
-    assert body["toolConfig"]["functionCallingConfig"]["mode"] == "NONE"
+    assert body["toolConfig"]["functionCallingConfig"]["mode"] == "AUTO"
 
 
-def test_google_emits_tools_and_pins_function_calling_to_none() -> None:
-    """Gemini has no tool_choice field; it takes the mode under
-    toolConfig.functionCallingConfig. Before the aside sent tools this branch
-    was never reached with tools present, so the mode defaulted to AUTO. Now
-    that an aside sends the live tools with tool_choice="none", the mode MUST
-    be pinned to NONE or the aside could newly call a tool."""
-    request = ChatRequest(
-        model=_spec(provider="google", model_id="gemini-2.5-pro"),
-        messages=[Message.user("why?")],
-        tools=_aside_tools(),
-        tool_choice="none",
+def test_google_emits_tools_and_preserves_auto_for_warm_prefix_none() -> None:
+    """Gemini with non-empty tools maps ``tool_choice="none"`` to ``AUTO``,
+    matching ``AnthropicClient`` so warm-prefix forks read the cached prefix
+    instead of stripping Position #2 (``tools``)."""
+    turn = GoogleClient()._build_body(
+        ChatRequest(
+            model=_spec(provider="google", model_id="gemini-2.5-pro"),
+            messages=[Message.user("why?")],
+            tools=_aside_tools(),
+            tool_choice="auto",
+        )
     )
-    body = GoogleClient()._build_body(request)
-    decls = body["tools"][0]["function_declarations"]
+    aside = GoogleClient()._build_body(
+        ChatRequest(
+            model=_spec(provider="google", model_id="gemini-2.5-pro"),
+            messages=[Message.user("why?")],
+            tools=_aside_tools(),
+            tool_choice="none",
+        )
+    )
+    decls = aside["tools"][0]["function_declarations"]
     assert [d["name"] for d in decls] == ["bash", "read"]
-    assert body["toolConfig"]["functionCallingConfig"]["mode"] == "NONE"
+    assert aside["toolConfig"]["functionCallingConfig"]["mode"] == "AUTO"
+    assert aside == turn
 
 
 def test_google_function_calling_mode_maps_auto_and_required() -> None:
     cases: list[tuple[Literal["auto", "none", "required"], str]] = [
         ("auto", "AUTO"),
         ("required", "ANY"),
-        ("none", "NONE"),
+        ("none", "AUTO"),
     ]
     for choice, mode in cases:
         body = GoogleClient()._build_body(

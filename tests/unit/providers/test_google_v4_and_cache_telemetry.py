@@ -174,7 +174,7 @@ async def test_multi_turn_prefix_diagnosis(provider: str) -> None:
         tool = AgentTool(name="probe", description="probe", execute=MagicMock())
         request = request.model_copy(update={"tools": [tool]})
         await check("tools_changed", 30_000)
-        request = request.model_copy(update={"tool_choice": "none"})
+        request = request.model_copy(update={"tool_choice": "required"})
         await check("tool_config_changed", 30_000)
         request = request.model_copy(update={"messages": [Message.user("mutated")]})
         await check("messages_changed", 30_000)

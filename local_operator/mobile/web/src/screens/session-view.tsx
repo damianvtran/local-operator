@@ -1034,6 +1034,7 @@ export function SessionScreen({
 						streaming={projection.streaming}
 						activeBlocked={!connected || Boolean(blocking)}
 						activeFallbackElapsedS={projection.activity_started_s}
+						liveThinkingBar
 						revealEpoch={projectionRevealEpoch(projection, connected)}
 						topInset={0}
 						supplements={projection.supplements}

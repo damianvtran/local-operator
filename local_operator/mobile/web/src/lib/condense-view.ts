@@ -68,6 +68,15 @@ export type CondenseView = {
 	watchedRunId: string | null;
 	/** True when at least one rendered tool-group bar is actively pulsing. */
 	hasActiveToolGroup: boolean;
+	/**
+	 * True when a rendered tool-group bar IS the live indicator of the running
+	 * turn, whether it is pulsing or held still by `activeBlocked` (an outage, a
+	 * pending approval/ask). `hasActiveToolGroup` cannot say this: the plan clears
+	 * `segment.active` while blocked, so it reads false exactly when a stilled bar
+	 * is still the one thing marking the turn as live. The pending Thinking bar
+	 * keys its yield on this, so a second indicator never mounts beside that bar.
+	 */
+	hasLiveToolGroup: boolean;
 };
 
 export type ComposeCondensedOptions = {
@@ -122,6 +131,7 @@ export function composeCondensedEntries(
 	});
 	const output: CondenseEntry[] = [];
 	let hasActiveToolGroup = false;
+	let hasLiveToolGroup = false;
 
 	for (const [runIndex, run] of plan.runs.entries()) {
 		const runRows = rows.slice(run.run.openingIndex, run.run.endIndex + 1);
@@ -182,6 +192,16 @@ export function composeCondensedEntries(
 					bars.set(segmentIndex, bar);
 					output.push(bar);
 					if (segment.active) hasActiveToolGroup = true;
+					/* `active` is the plan's decision AFTER the `activeBlocked` gate, so a
+					   bar stilled by an outage or an approval reads `active: false`. Rebuild
+					   the same decision from facts the gate cannot touch: the turn is in
+					   flight (`turnActive`) and a tool in this span is (`activeTool`) -
+					   which is what `activeHere` tests, minus the gate. `turnActive` alone
+					   is not enough: it is also true of a settled bar in a running turn,
+					   and that bar leaves a steer under it with nothing moving. */
+					if (segment.active || (segment.turnActive && segment.facts.activeTool !== null)) {
+						hasLiveToolGroup = true;
+					}
 				}
 				bar.children.push(rowFor(row, true));
 				continue;
@@ -201,5 +221,132 @@ export function composeCondensedEntries(
 		runs: plan.runs,
 		watchedRunId,
 		hasActiveToolGroup,
+		hasLiveToolGroup,
 	};
+}
+
+/**
+ * Where the newest turn stands, for the one bar that must exist before any tool
+ * row does (`PendingTurnBar`).
+ *
+ * `turnKey` is the newest `user` row (the turn's opener); `hasCarrier` is whether
+ * anything after it can already say "working" on its own: a grouped bar, a tool
+ * row, or an assistant row that paints text. Everything else is NOT a carrier -
+ * the opener itself, a notice or a receipt, and above all a transient reasoning
+ * row, which projects to an assistant record with no text and is dropped from
+ * `entries` by `paintsSomething`. Reasoning-only streaming therefore reads as
+ * "no carrier", which is the point: the reader sees nothing moving.
+ *
+ * `firstBarKey` is the key of the EARLIEST carrier when that carrier is a
+ * grouped bar, else `null` (text or a bare tool row came first). It names the
+ * one bar that replaces the pending bar in place, so the pending clock is
+ * handed to that bar and to no other (`stepPendingClock`).
+ *
+ * Reads top-level `entries` only. The tail run's opener is never folded into a
+ * bar while the turn is live (`foldUserPrompt`), so the opener is a top-level
+ * row exactly when a live turn needs this answer. `null` when there is no
+ * opener to attach a bar to (an empty or head-cut window): the transcript's own
+ * skeleton owns that state.
+ */
+export function probeNewestTurn(
+	entries: readonly CondenseEntry[],
+): { turnKey: string; hasCarrier: boolean; firstBarKey: string | null } | null {
+	let hasCarrier = false;
+	let firstBarKey: string | null = null;
+	for (let index = entries.length - 1; index >= 0; index--) {
+		const item = entries[index];
+		if (item.kind === "turn") {
+			hasCarrier = true;
+			// Walking backwards, the last carrier visited is the earliest one.
+			firstBarKey = item.key;
+			continue;
+		}
+		const entry = item.entry;
+		if (entry.kind === "user") return { turnKey: rowKey(entry), hasCarrier, firstBarKey };
+		if (entry.kind === "tool" || (entry.kind === "assistant" && entry.text.trim() !== "")) {
+			hasCarrier = true;
+			firstBarKey = null;
+		}
+	}
+	return null;
+}
+
+/**
+ * The pending bar's clock for one turn opener, and the one-shot hand-off of its
+ * elapsed to the grouped bar that replaces it.
+ *
+ * The grouped bar seeds its own clock from the projection's PHASE age, which
+ * restarts at the first tool, so without a hand-off a bar that read 18 s would
+ * become one reading 2 s. The hand-off is therefore a LATCH, not a standing
+ * input: it is taken once, at the render where the first carrier appears after
+ * a pending bar was shown, it names that one bar (`seedKey`), and it is spent
+ * the moment that bar settles, the turn stops streaming, or the first carrier
+ * was not a bar at all. Feeding it to every bar for the rest of the turn key
+ * made a later group, or a wake-opened turn that shares the old opener, mount
+ * with the old first-token wait on its clock.
+ */
+export type PendingTurnClock = {
+	turn: string;
+	startMs: number;
+	handoffS: number | null;
+	seedKey: string | null;
+	spent: boolean;
+};
+
+export function stepPendingClock(
+	prev: PendingTurnClock | null,
+	input: {
+		newest: { turnKey: string; hasCarrier: boolean; firstBarKey: string | null } | null;
+		showBar: boolean;
+		streaming: boolean;
+		blocked: boolean;
+		phaseAgeS: number;
+		nowMs: number;
+		entries: readonly CondenseEntry[];
+	},
+): { clock: PendingTurnClock | null; seed: { key: string; elapsedS: number } | null } {
+	const { newest } = input;
+	if (newest === null) return { clock: prev, seed: null };
+	let clock = prev;
+	// A pending bar for an opener we have not clocked yet, or whose clock was
+	// spent by an earlier stretch (an aborted turn re-streaming under the same
+	// opener): anchor its start once. An outage or approval that stills the bar
+	// mid-wait keeps this start.
+	if (input.showBar && (clock === null || clock.turn !== newest.turnKey || clock.spent)) {
+		clock = {
+			turn: newest.turnKey,
+			startMs: input.nowMs - Math.round(Math.max(0, input.phaseAgeS) * 1000),
+			handoffS: null,
+			seedKey: null,
+			spent: false,
+		};
+	}
+	if (clock === null || clock.turn !== newest.turnKey || clock.spent) {
+		return { clock, seed: null };
+	}
+	// The turn is over (or aborted before any row): nothing may inherit this wait.
+	// A wake-/peer-opened turn keeps the SAME newest opener, so this is the only
+	// thing that keeps its first bar from reading the previous turn's wait.
+	if (!input.streaming) return { clock: { ...clock, spent: true }, seed: null };
+	if (!newest.hasCarrier) return { clock, seed: null };
+	if (clock.handoffS === null) {
+		clock = {
+			...clock,
+			handoffS: Math.max(0, Math.floor((input.nowMs - clock.startMs) / 1000)),
+			seedKey: newest.firstBarKey,
+		};
+	}
+	const seedKey = clock.seedKey;
+	const bar = seedKey === null
+		? undefined
+		: input.entries.find(
+				(item): item is Extract<CondenseEntry, { kind: "turn" }> =>
+					item.kind === "turn" && item.key === seedKey,
+			);
+	// While blocked a grouped bar is stilled (`active: false`) without being
+	// settled, so only an unblocked inactive bar spends the latch.
+	if (bar === undefined || (!bar.segment.active && !input.blocked)) {
+		return { clock: { ...clock, spent: true }, seed: null };
+	}
+	return { clock, seed: { key: bar.key, elapsedS: clock.handoffS ?? 0 } };
 }

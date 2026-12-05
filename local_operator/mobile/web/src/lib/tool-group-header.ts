@@ -85,6 +85,19 @@ export type ToolGroupHeaderResult = {
 };
 
 /**
+ * The `Thinking` header: the live bar's label while the model is between tool
+ * calls, and (via `PendingTurnBar`) before the turn has any row at all. One
+ * builder so the two states can never drift apart in copy or kind.
+ */
+export function buildThinkingHeader(): ToolGroupHeaderResult {
+	return {
+		text: messageRuntime.t("relay.transcript.tool_group.thinking"),
+		kind: "thinking-gap",
+		tooltip: null,
+	};
+}
+
+/**
  * Compact spaced duration for tool-group bars (`10s`, `45s`, `1m 9s`, `2m`,
  * `1h 5m`). Sub-second positive settled totals clamp to `1s` via
  * `formatWorkedDuration` so `"Worked for 0s"` never renders.
@@ -213,8 +226,7 @@ export function buildToolGroupHeader(
 		}
 	} else if (input.active) {
 		if (input.actionCount > 0) {
-			text = messageRuntime.t("relay.transcript.tool_group.thinking");
-			kind = "thinking-gap";
+			({ text, kind } = buildThinkingHeader());
 		} else if (input.receiptSender && input.group == null) {
 			text = messageRuntime.t("relay.transcript.tool_group.message_from", {
 				name: input.receiptSender,
