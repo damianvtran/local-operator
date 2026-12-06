@@ -49,7 +49,7 @@ from fastapi import Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from local_operator.code_requests import cache as code_requests_cache
-from local_operator.code_requests import ledger, service
+from local_operator.code_requests import ledger, rounds, service
 from local_operator.code_requests.hook import load_context_async
 from local_operator.i18n.keys import wire_errors_desktop as _wd
 from local_operator.server.desktop import require_desktop
@@ -191,28 +191,71 @@ def _row_payload(raw: Mapping[str, Any]) -> dict[str, Any]:
     return row
 
 
+def _safe_nonneg_int(value: Any) -> int:
+    if isinstance(value, bool) or value is None:
+        return 0
+    if isinstance(value, int):
+        return value if value > 0 else 0
+    if isinstance(value, float):
+        if value != value or value in (float("inf"), float("-inf")):
+            return 0
+        return int(value) if value > 0 else 0
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return parsed if parsed > 0 else 0
+
+
+def _safe_ts(value: Any) -> float:
+    if isinstance(value, bool) or value is None:
+        return 0.0
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if parsed != parsed or parsed in (float("inf"), float("-inf")):
+        return 0.0
+    return parsed
+
+
 def _summarize_merged_rows(
-    merged: list[Mapping[str, Any]],
-) -> tuple[dict[str, int], str | None, list[CodeRequestRow]]:
-    """Compute counts, top ``attention_cause``, and compact attention rows."""
+    merged: list[dict[str, Any]],
+) -> tuple[int, int, dict[str, int], str | None, list[CodeRequestRow]]:
+    """Compute opened/mentioned counts, breakdown, ``attention_cause``, and compact rows.
+
+    Reads the real ``service.view_row()`` contract:
+    - ``opened_count`` / ``mentioned_count`` mirror desktop ``groupRows()``
+      (``relation != "mentioned"`` vs ``relation == "mentioned"``).
+    - CI failure reads ``summary["ci"]["status"]`` (all three forge adapters
+      emit ``status``, not ``state``) or positive ``summary["ci"]["failed"]``.
+    - Review findings read ``row["lanes"]`` for ``rounds.STATE_FINDINGS_OPEN``.
+    """
+    opened_count = 0
+    mentioned_count = 0
     counts = {
         "total": len(merged),
+        "opened": 0,
+        "mentioned": 0,
         "open": 0,
         "merged": 0,
         "closed": 0,
         "draft": 0,
         "link_only": 0,
         "ci_failed": 0,
-        "changes_requested": 0,
-        "unresolved_threads": 0,
+        "findings_open": 0,
         "needs_attention": 0,
     }
     scored: list[tuple[int, float, Mapping[str, Any]]] = []
     for item in merged:
-        summary = item.get("summary")
-        is_link_only = bool(item.get("link_only", True))
-        if is_link_only:
+        relation = str(item.get("relation") or "mentioned")
+        if relation == "mentioned":
+            mentioned_count += 1
+        else:
+            opened_count += 1
+        if bool(item.get("link_only", True)):
             counts["link_only"] += 1
+        summary = item.get("summary")
         if not isinstance(summary, Mapping):
             continue
         state = str(summary.get("state") or "").lower()
@@ -226,33 +269,36 @@ def _summarize_merged_rows(
             counts["draft"] += 1
         if state != "open":
             continue
-        ci_val = summary.get("ci_state") or (
-            summary.get("ci").get("state") if isinstance(summary.get("ci"), Mapping) else ""
+        ci_raw = summary.get("ci")
+        ci_map = ci_raw if isinstance(ci_raw, Mapping) else None
+        ci_status = str(ci_map.get("status") or "").lower() if ci_map is not None else ""
+        ci_failed_count = _safe_nonneg_int(ci_map.get("failed")) if ci_map is not None else 0
+        has_ci_fail = ci_status in {"failure", "failed", "error"} or ci_failed_count > 0
+
+        lanes_raw = item.get("lanes")
+        has_findings = isinstance(lanes_raw, list) and any(
+            isinstance(lane, Mapping) and lane.get("state") == rounds.STATE_FINDINGS_OPEN
+            for lane in lanes_raw
         )
-        ci = str(ci_val or "").lower()
-        review = str(summary.get("review_state") or "").lower()
-        threads = int(summary.get("unresolved_threads") or 0)
+
         priority = 0
-        if ci in {"failure", "failed", "error"}:
+        if has_ci_fail:
             counts["ci_failed"] += 1
-            priority = max(priority, 3)
-        if review == "changes_requested":
-            counts["changes_requested"] += 1
-            priority = max(priority, 2)
-        if threads > 0:
-            counts["unresolved_threads"] += 1
-            priority = max(priority, 1)
+            priority += 2
+        if has_findings:
+            counts["findings_open"] += 1
+            priority += 1
         if priority > 0:
             counts["needs_attention"] += 1
-            last_at = float(item.get("last_at") or 0.0)
-            scored.append((priority, last_at, item))
+            scored.append((priority, _safe_ts(item.get("last_at")), item))
+
+    counts["opened"] = opened_count
+    counts["mentioned"] = mentioned_count
 
     if counts["ci_failed"] > 0:
         cause: str | None = "ci_failed"
-    elif counts["changes_requested"] > 0:
-        cause = "changes_requested"
-    elif counts["unresolved_threads"] > 0:
-        cause = "unresolved_threads"
+    elif counts["findings_open"] > 0:
+        cause = "findings_open"
     elif counts["open"] > 0:
         cause = "open"
     else:
@@ -263,9 +309,15 @@ def _summarize_merged_rows(
     for _, _, raw in scored[:_SUMMARY_ATTENTION_LIMIT]:
         payload = _row_payload(raw)
         payload.pop("evidence", None)
-        payload.pop("lanes", None)
+        raw_lanes = payload.get("lanes")
+        if isinstance(raw_lanes, list):
+            payload["lanes"] = [
+                {"lane": lane.get("lane"), "state": lane.get("state")}
+                for lane in raw_lanes
+                if isinstance(lane, Mapping)
+            ]
         compact_rows.append(CodeRequestRow(**payload))
-    return counts, cause, compact_rows
+    return opened_count, mentioned_count, counts, cause, compact_rows
 
 
 def _listing_with_raw(
@@ -293,7 +345,7 @@ def _listing_with_raw(
     raw_hints = entry.get("hints")
     hints = [dict(item) for item in raw_hints] if isinstance(raw_hints, list) else []
     if summary_only:
-        counts, cause, compact_rows = _summarize_merged_rows(merged)
+        opened_count, mentioned_count, counts, cause, compact_rows = _summarize_merged_rows(merged)
         listing = CodeRequestListing(
             session_id=session_id,
             revision=_revision(entry or None),
@@ -306,6 +358,8 @@ def _listing_with_raw(
             updated_at=float(entry.get("updated_at") or 0) if entry else None,
             summary_only=True,
             total_count=len(merged),
+            opened_count=opened_count,
+            mentioned_count=mentioned_count,
             counts=counts,
             attention_cause=cause,
         )
@@ -477,7 +531,8 @@ def _schedule_fetch_kick(
         try:
             await _maybe_kick_fetch_refresh(config_dir, session_id, rows=rows)
         finally:
-            _FETCH_KICKS.pop(key, None)
+            if _FETCH_KICKS.get(key) is asyncio.current_task():
+                _FETCH_KICKS.pop(key, None)
 
     try:
         _FETCH_KICKS[key] = asyncio.get_running_loop().create_task(

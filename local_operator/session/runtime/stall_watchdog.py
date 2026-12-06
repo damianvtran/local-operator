@@ -2482,6 +2482,8 @@ def _scan_fired_bytes(
     marker_len = len(marker)
     count = 0
     offset = max(0, start_offset)
+    init_at_line_start = at_line_start
+    init_partial = partial
     try:
         with path.open("rb") as fh:
             fh.seek(offset)
@@ -2516,7 +2518,9 @@ def _scan_fired_bytes(
                         partial = tail
                         at_line_start = True
     except OSError:
-        return count, start_offset, at_line_start, partial
+        # Discard partial count/cursor state on a mid-scan error so the next
+        # healthy read from ``start_offset`` never double-counts earlier chunks.
+        return 0, start_offset, init_at_line_start, init_partial
     return count, offset, at_line_start, partial
 
 
@@ -2531,6 +2535,7 @@ def _fired_count_for(armed: "_Armed", size: int | None = None) -> int:
         armed.scanned_fires = 0
         armed.scanned_at_line_start = True
         armed.scanned_partial = b""
+        armed.dump_cap_noted = False
     if cur_size > armed.scanned_offset:
         delta, new_off, at_start, partial = _scan_fired_bytes(
             armed.path,

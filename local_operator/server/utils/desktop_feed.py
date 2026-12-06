@@ -212,7 +212,13 @@ def _record_status_identity(record: Any, state: str) -> tuple[Any, ...]:
         getattr(record, "started", None),
         getattr(record, "started_at", None),
         getattr(record, "source_ref", None),
+        getattr(record, "leaving", None),
+        getattr(record, "updating", None),
+        getattr(record, "updated", None),
+        getattr(record, "update_failed", None),
+        getattr(record, "watching", None),
     )
+
 
 #: Silence after which the stream emits a ``heartbeat`` frame. The client's
 #: watchdog is ``heartbeat_seconds`` x 3, so a half-open socket after a
@@ -1171,8 +1177,10 @@ class DesktopFeed:
                 try:
                     self._tick_had_change = False
                     await self._tick()
-                    quiet_ticks = 0 if self._tick_had_change else min(
-                        quiet_ticks + 1, _IDLE_BACKOFF_QUIET_TICKS
+                    quiet_ticks = (
+                        0
+                        if self._tick_had_change
+                        else min(quiet_ticks + 1, _IDLE_BACKOFF_QUIET_TICKS)
                     )
                 except Exception:  # noqa: BLE001 — one bad tick is not the feature
                     quiet_ticks = 0
@@ -3212,7 +3220,9 @@ class DesktopFeed:
             verdict = registry.classify(record, check_zombie=False)
             self._records[session_id] = (record, verdict.state)
             self._record_fingerprints[session_id] = fingerprint
-            if prev_pair is not None and _record_status_identity(prev_pair[0], prev_pair[1]) == _record_status_identity(record, verdict.state):
+            if prev_pair is not None and _record_status_identity(
+                prev_pair[0], prev_pair[1]
+            ) == _record_status_identity(record, verdict.state):
                 # Heartbeat-only timestamp touch: keep the fresh record cached
                 # without triggering downstream _publish_status_changes churn.
                 continue

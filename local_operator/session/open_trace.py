@@ -28,6 +28,7 @@ import asyncio
 import atexit
 import json
 import os
+import stat
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -87,6 +88,21 @@ def _maybe_rotate_locked(path: str, pending_bytes: int) -> None:
     try:
         st = os.stat(path)
     except OSError:
+        # Path was unlinked or moved externally (e.g. rotated by a sibling
+        # process before creating the fresh file): drop any cached FD so the
+        # next open targets ``path`` rather than an orphaned/rotated inode.
+        _close_fd_locked()
+        return
+    if _FD is not None:
+        try:
+            fst = os.fstat(_FD)
+        except OSError:
+            _close_fd_locked()
+        else:
+            if (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino):
+                # Cross-process rotation replaced ``path`` with a new inode.
+                _close_fd_locked()
+    if not stat.S_ISREG(st.st_mode):
         return
     if st.st_size + pending_bytes <= _ROTATE_MAX_BYTES:
         return
@@ -181,7 +197,10 @@ def mark(stage: str, ms: float | None = None, **fields: object) -> None:
                 _close_fd_locked()
             _BUFFER_PATH = path
             _BUFFER.append(line)
-            if len(_BUFFER) >= _FLUSH_MAX_ROWS or (now_mono - _LAST_FLUSH_MONO) >= _FLUSH_INTERVAL_S:
+            if (
+                len(_BUFFER) >= _FLUSH_MAX_ROWS
+                or (now_mono - _LAST_FLUSH_MONO) >= _FLUSH_INTERVAL_S
+            ):
                 _flush_locked(path)
             else:
                 _schedule_timer_locked()

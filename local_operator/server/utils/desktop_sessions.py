@@ -4040,10 +4040,10 @@ class DesktopSessionBridge:
         # Push-wake any active SettingsApplier waiting to confirm a queued
         # model/effort/fast intent on this session instead of waiting CONFIRM_POLL_S.
         changes_map = payload.get("changes")
-        if isinstance(changes_map, dict) and (
-            _SETTINGS_WAKE_FIELDS & changes_map.keys()
-        ):
-            from local_operator.server.utils.settings_intents import notify_active_appliers
+        if isinstance(changes_map, dict) and (_SETTINGS_WAKE_FIELDS & changes_map.keys()):
+            from local_operator.server.utils.settings_intents import (
+                notify_active_appliers,
+            )
 
             sr = changes_map.get("settings_result")
             notify_active_appliers(

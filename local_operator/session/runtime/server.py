@@ -11716,18 +11716,22 @@ class RuntimeServer:
             for conn in list(self._clients.values())
             if not (conn.wants_events and conn.wants_frontend)
             and not (
-                conn.kind == "daemon"
-                and conn.watch_gated_projections
-                and self.phone_watchers == 0
+                conn.kind == "daemon" and conn.watch_gated_projections and self.phone_watchers == 0
             )
         ]
 
     def _status_meta_frame(self) -> tuple[tuple[Any, ...], dict[str, Any]]:
         """Build a tiny (~180 B) badge/status frame for unwatched daemon connections."""
         sink = getattr(self, "_projection_sink", None)
-        proj = sink.projection if sink is not None else getattr(self._handle, "session_projection_seed", None)
+        proj = (
+            sink.projection
+            if sink is not None
+            else getattr(self._handle, "session_projection_seed", None)
+        )
         rec = self._record
-        streaming = bool(getattr(proj, "streaming", rec.busy)) if proj is not None else bool(rec.busy)
+        streaming = (
+            bool(getattr(proj, "streaming", rec.busy)) if proj is not None else bool(rec.busy)
+        )
         pending = rec.pending
         title = str(getattr(proj, "conversation_name", rec.conversation_name) or "")
         model_label = str(getattr(proj, "model_label", rec.model_label) or "")

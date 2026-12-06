@@ -1498,7 +1498,9 @@ class BridgeDriver:
                     result = reading.get("settings_result") if isinstance(reading, dict) else None
                 else:
                     raw = getattr(bridge.remote.frontend_state, "settings_result", None)
-                    result = raw.model_dump() if hasattr(raw, "model_dump") else raw
+                    result = (
+                        raw.model_dump() if raw is not None and hasattr(raw, "model_dump") else raw
+                    )
                 if result is not None:
                     current = Current(**{**current.__dict__, "settings_result": result})
             except RuntimeError:

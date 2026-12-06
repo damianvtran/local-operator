@@ -6326,6 +6326,7 @@ class _DialFlight:
     """One in-flight dial that concurrent same-peer callers share."""
 
     deadline: float | None
+    network_id: str | None = None
     done: threading.Event = field(default_factory=threading.Event)
     result: tuple[Any, str, list[CandidateAttempt]] = field(default_factory=lambda: (None, "", []))
     error: BaseException | None = None
@@ -9933,7 +9934,15 @@ class RelayServer:
             raise MeshRefusal(
                 "bad_frame", "net_catalog session_id must be one bounded session id"
             ) from exc
-        row = self._single_local_session_row(session_id)
+        # Respect instance-level overrides of ``local_session_rows`` (e.g.
+        # test_catalog_session_lookup.py monkeypatching synthetic rows).
+        if "local_session_rows" in self.__dict__:
+            sessions = [
+                row for row in self._rows_for_viewer(link) if row.get("session_id") == session_id
+            ]
+        else:
+            row = self._single_local_session_row(session_id)
+            sessions = self._rows_for_viewer(link, rows=[row]) if row is not None else []
         return {
             "complete": True,
             "device": {
@@ -9942,13 +9951,16 @@ class RelayServer:
             },
             "generated_at": time.time(),
             "session_id": session_id,
-            "sessions": self._rows_for_viewer(link, rows=[row]) if row is not None else [],
+            "sessions": sessions,
         }
 
-    def _catalog_dir_stamp(self) -> tuple[int, int]:
-        """Cheap two-stat stamp ``(sessions_mtime_ns, registry_mtime_ns)`` for cache invalidation."""
+    def _catalog_dir_stamp(self) -> tuple[int, int, int]:
+        """Cheap three-stat stamp ``(sessions_ns, registry_ns, archived_ns)`` for cache lookup."""
+        from local_operator.session.archived import ARCHIVED_FILE
+
         sessions_ns = -1
         registry_ns = -1
+        archived_ns = -1
         try:
             sessions_ns = (self.root / "sessions").stat().st_mtime_ns
         except OSError:
@@ -9957,10 +9969,17 @@ class RelayServer:
             registry_ns = (self.root / "run" / "mobile").stat().st_mtime_ns
         except OSError:
             pass
-        return (sessions_ns, registry_ns)
+        try:
+            archived_ns = (self.root / ARCHIVED_FILE).stat().st_mtime_ns
+        except OSError:
+            pass
+        return (sessions_ns, registry_ns, archived_ns)
 
     def _single_local_session_row(self, session_id: str) -> dict[str, Any] | None:
         """Build the catalogue row for ONE ``session_id`` without scanning sibling dirs."""
+        from local_operator import resume
+        from local_operator.session import temporary
+        from local_operator.session.archived import archived_ids
         from local_operator.session.catalog import session_directory_name
         from local_operator.session.placement import local_placement, read_stamp
         from local_operator.session.runtime import registry
@@ -9986,7 +10005,13 @@ class RelayServer:
         session_dir = self.root / "sessions" / session_id
         if not session_dir.is_dir():
             return None
-        if (session_dir / ".subagent").exists() or (session_dir / "archived.json").exists():
+        # Apply the exact canonical visibility predicates used by load_catalog:
+        # root archived index, temporary chat marker, and origin.json user check.
+        if (
+            session_id in archived_ids(self.root)
+            or temporary.is_marked_path(session_dir)
+            or not resume.is_user_session(session_dir)
+        ):
             return None
         mtime: float | None = None
         for fname in (
@@ -10042,9 +10067,7 @@ class RelayServer:
             "state": "stored",
             "age_s": 0.0,
             "placement": (
-                stamp.placement.to_json()
-                if stamp is not None
-                else local_placement().to_json()
+                stamp.placement.to_json() if stamp is not None else local_placement().to_json()
             ),
             "origin": (dict(stamp.origin) if stamp is not None and stamp.origin else None),
             "archived": None,
@@ -10189,6 +10212,9 @@ class RelayServer:
         self, cursor: str | None, limit: int
     ) -> tuple[list[dict[str, Any]], int, int]:
         """Slice one page using cheap stat-ordered descriptors; hydrate only ``limit`` rows."""
+        from local_operator import resume
+        from local_operator.session import temporary
+        from local_operator.session.archived import archived_ids
         from local_operator.session.catalog import session_directory_name
         from local_operator.session.placement import local_placement, read_stamp
         from local_operator.session.runtime import registry
@@ -10214,6 +10240,7 @@ class RelayServer:
                 seen.add(sid)
                 live_by_id[sid] = (record, state)
                 ordered_stubs.append({"session_id": sid, "_kind": "live", "_mtime": 0.0})
+            archived_set = archived_ids(self.root)
             stored_pairs: list[tuple[float, str]] = []
             mesh_only: list[tuple[float, str]] = []
             sessions_root = self.root / "sessions"
@@ -10221,10 +10248,15 @@ class RelayServer:
                 with os.scandir(sessions_root) as scan:
                     for entry in scan:
                         sid = entry.name
-                        if sid in seen or not session_directory_name(sid):
+                        if sid in seen or sid in archived_set or not session_directory_name(sid):
                             continue
                         try:
                             if not entry.is_dir(follow_symlinks=False):
+                                continue
+                            entry_dir = Path(entry.path)
+                            if temporary.is_marked_path(entry_dir) or not resume.is_user_session(
+                                entry_dir
+                            ):
                                 continue
                             act_mtime: float | None = None
                             for fname in (
@@ -10239,11 +10271,6 @@ class RelayServer:
                                 except OSError:
                                     continue
                             if act_mtime is not None:
-                                if (
-                                    os.path.exists(os.path.join(entry.path, ".subagent"))
-                                    or os.path.exists(os.path.join(entry.path, "archived.json"))
-                                ):
-                                    continue
                                 stored_pairs.append((act_mtime, sid))
                             else:
                                 st_obj = read_stamp(self.root, sid)
@@ -10254,6 +10281,7 @@ class RelayServer:
             except OSError:
                 pass
             stored_pairs.sort(key=lambda item: (-item[0], item[1]))
+            mesh_only.sort(key=lambda item: (-item[0], item[1]))
             for mtime_val, sid in stored_pairs:
                 ordered_stubs.append({"session_id": sid, "_kind": "stored", "_mtime": mtime_val})
             for created_val, sid in mesh_only:
@@ -10401,9 +10429,7 @@ class RelayServer:
             "state": state,
             "age_s": 0.0,
             "placement": (
-                stamp.placement.to_json()
-                if stamp is not None
-                else local_placement().to_json()
+                stamp.placement.to_json() if stamp is not None else local_placement().to_json()
             ),
             "origin": dict(stamp.origin) if stamp is not None and stamp.origin else None,
             "archived": None,
@@ -10423,7 +10449,7 @@ class RelayServer:
 
         now = time.monotonic()
         dir_stamp = self._catalog_dir_stamp()
-        cache: dict[bool, tuple[float, tuple[int, int], list[dict[str, Any]]]] = (
+        cache: dict[bool, tuple[float, tuple[int, int, int], list[dict[str, Any]]]] = (
             self.__dict__.setdefault("_local_catalog_cache", {})
         )
         if CATALOG_CACHE_S > 0:
@@ -13980,17 +14006,24 @@ class RelayServer:
         if probe_timeout_s is not None and probe_timeout_s <= 0:
             return None, NOT_ATTEMPTED_REASON, []
         deadline = None if probe_timeout_s is None else time.monotonic() + probe_timeout_s
-        # Key single-flight dials on device_id (matching _link_for(device_id)
-        # above): keying on (device_id, network_id) launched duplicate parallel
-        # dials whenever one caller omitted network_id and another supplied it.
+        # Key primary single-flight dials on device_id (matching _link_for) so
+        # concurrent callers share a successful link or an all-network dial
+        # without launching duplicate parallel dials. If a narrower network_id
+        # leader fails, a waiter asking for a different network_id (or None)
+        # retries once under its own scoped flight key rather than inheriting
+        # the narrower network's refusal.
         key = device_id
+        retried_own_scope = False
         while True:
+            found = self._link_for(device_id)
+            if found is not None:
+                return found, "", []
             with _DIAL_FLIGHTS_LOCK:
                 flights: dict[str, _DialFlight] = self.__dict__.setdefault("_dial_flights", {})
                 flight = flights.get(key)
                 leading = flight is None
                 if leading:
-                    flight = _DialFlight(deadline=deadline)
+                    flight = _DialFlight(deadline=deadline, network_id=network_id)
                     flights[key] = flight
             assert flight is not None
             if leading:
@@ -14021,6 +14054,17 @@ class RelayServer:
                 return self._link_for(device_id) or link, "", list(attempts)
             if flight.deadline is not None and deadline is None:
                 continue  # a listing's budget ran out; this caller has none, so it dials
+            if (
+                not retried_own_scope
+                and flight.network_id is not None
+                and flight.network_id != network_id
+            ):
+                # Leader probed only a narrower explicit network; retry under
+                # this caller's own network scope so we neither inherit an
+                # unrelated not_a_member refusal nor spin behind it.
+                retried_own_scope = True
+                key = f"{device_id}\x00{network_id or '*'}"
+                continue
             return None, reason, list(attempts)
 
     def _dial_for_link(

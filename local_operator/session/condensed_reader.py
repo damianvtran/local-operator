@@ -2807,8 +2807,12 @@ def read_condensed_tail_streaming(
             visible_raw_pairs.append((s, entry))
 
     visible_raw_pairs.sort(key=lambda pair: pair[0] if pair[0] is not None else -1)
+    full_visible_raw_pairs = visible_raw_pairs
+    full_collapsed_with_seqs = collapsed_with_seqs
+    active_visible = full_visible_raw_pairs
+    active_collapsed = full_collapsed_with_seqs
     pre_capped_older = False
-    if around_id is None and len(visible_raw_pairs) > 64:
+    if around_id is None and len(full_visible_raw_pairs) > 64:
         # When tail-slicing a huge unsettled active run (hundreds/thousands of
         # rows), _bound_condensed_page keeps ONLY the newest suffix that fits
         # inside ``wire_budget``. Walk backward with a fast conservative size
@@ -2816,14 +2820,9 @@ def read_condensed_tail_streaming(
         # never blow past the tight streaming wall budget.
         kept_rev: list[tuple[int | None, TranscriptEntry]] = []
         est_bytes = 0
-        # Generous 2x slack guarantees exact parity with _bound_condensed_page
-        # even after stripping internal/heavy metadata fields; each row is at
-        # most OPEN_FRAME_MAX_BYTES after clipping.
         est_cap = max(wire_budget * 2, OPEN_FRAME_MAX_BYTES * 4)
-        for pair in reversed(visible_raw_pairs):
+        for pair in reversed(full_visible_raw_pairs):
             entry = pair[1]
-            # Conservative floor: minimum JSON envelope + capped text content
-            # size (never over-count unclipped huge blobs that clip_row shrinks).
             row_est = 128
             payload = entry.payload if isinstance(entry.payload, Mapping) else None
             if payload is not None:
@@ -2839,13 +2838,24 @@ def read_condensed_tail_streaming(
             kept_rev.append(pair)
             est_bytes += min(row_est, OPEN_FRAME_MAX_BYTES)
             if est_bytes >= est_cap and len(kept_rev) >= 64:
-                pre_capped_older = len(kept_rev) < len(visible_raw_pairs)
+                if len(kept_rev) < len(full_visible_raw_pairs):
+                    cut_seq = kept_rev[-1][0]
+                    # Only apply the pre-cap when the cut sequence is concrete
+                    # and does not bisect an existing collapsed segment; also
+                    # trim older collapsed segments so none leak ahead of the
+                    # dropped middle rows and corrupt ``next_before_id``.
+                    if cut_seq is not None and not any(
+                        seg[0] < cut_seq <= seg[1] for seg in full_collapsed_with_seqs
+                    ):
+                        kept_rev.reverse()
+                        active_visible = kept_rev
+                        active_collapsed = [
+                            seg for seg in full_collapsed_with_seqs if seg[0] >= cut_seq
+                        ]
+                        pre_capped_older = True
                 break
-        if pre_capped_older:
-            kept_rev.reverse()
-            visible_raw_pairs = kept_rev
     entries, surviving_raw, entry_seqs = _strip_and_clip_entries(
-        visible_raw_pairs,
+        active_visible,
         session_id=session_id,
         supplements=supplements,
         diff_bindings=diff_bindings,
@@ -2857,7 +2867,7 @@ def read_condensed_tail_streaming(
         entries=entries,
         raw_entries=surviving_raw,
         entry_seqs=entry_seqs,
-        collapsed_with_seqs=collapsed_with_seqs,
+        collapsed_with_seqs=active_collapsed,
         max_wire_bytes=wire_budget,
         around_id=around_id,
         target_seq=local_target_seq,
@@ -2869,6 +2879,35 @@ def read_condensed_tail_streaming(
         missing_ids=None,
         inline_ui=inline_ui,
     )
+    if pre_capped_older and not bounded.capped_older:
+        # Hidden/stripped rows (e.g. SESSION_BINDING_NOTICE_MESSAGE_TYPE)
+        # shrank the pre-capped slice below ``wire_budget``. Fall back to the
+        # untrimmed visible rows and full collapsed segments for exact parity.
+        pre_capped_older = False
+        entries, surviving_raw, entry_seqs = _strip_and_clip_entries(
+            full_visible_raw_pairs,
+            session_id=session_id,
+            supplements=supplements,
+            diff_bindings=diff_bindings,
+            journal_order=False,
+            clip_reason="open_frame_cap",
+        )
+        bounded = _bound_condensed_page(
+            entries=entries,
+            raw_entries=surviving_raw,
+            entry_seqs=entry_seqs,
+            collapsed_with_seqs=full_collapsed_with_seqs,
+            max_wire_bytes=wire_budget,
+            around_id=around_id,
+            target_seq=local_target_seq,
+            condensed_state="streaming",
+            journal_order=journal_order,
+            include_ordinals=False,
+            journal_generation=None,
+            requested_ordinals=None,
+            missing_ids=None,
+            inline_ui=inline_ui,
+        )
 
     has_more = has_more or bounded.capped_older or pre_capped_older
     if around_id is not None:

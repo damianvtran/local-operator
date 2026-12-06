@@ -3552,23 +3552,10 @@ async def _dial(daemon: "MobileDaemon", entry: SessionEntry) -> None:
                 _fan_out(entry, daemon)
             elif op == "status_meta" and entry.ready.is_set():
                 # Lightweight metadata update sent while full projections are
-                # watch-gated (phone_watchers == 0). Keeps list badges and turn
-                # status fresh without building/parsing a full projection.
+                # watch-gated (phone_watchers == 0). Keeps list badges, pending
+                # gate indicators, and turn status fresh without a full push.
                 meta = frame.get("data")
-                if isinstance(meta, dict) and entry.projection is not None:
-                    entry.last_frame_at = time.monotonic()
-                    proj = entry.projection
-                    proj.heartbeat_stale = False
-                    if "streaming" in meta:
-                        proj.streaming = bool(meta["streaming"])
-                    if "conversation_name" in meta and isinstance(meta["conversation_name"], str):
-                        proj.conversation_name = meta["conversation_name"]
-                    if "model_label" in meta and isinstance(meta["model_label"], str):
-                        proj.model_label = meta["model_label"]
-                    if "stop_reason" in meta and isinstance(meta["stop_reason"], str):
-                        proj.stop_reason = meta["stop_reason"]
-                    if "queued_count" in meta and isinstance(meta["queued_count"], int):
-                        proj.queued_count = meta["queued_count"]
+                if _apply_status_meta(entry, meta):
                     session_id = entry.record.session_id
                     if session_id in daemon.table.provisional_active:
                         daemon.table.provisional_active.discard(session_id)
@@ -3606,6 +3593,39 @@ async def _dial(daemon: "MobileDaemon", entry: SessionEntry) -> None:
         entry.degraded = not entry.ended
         _mirror_dial_health(entry)
         _fan_out(entry, daemon)
+
+
+def _apply_status_meta(entry: Any, meta: Any) -> bool:
+    """Apply a lightweight ``status_meta`` payload onto an unwatched entry's projection."""
+    if not isinstance(meta, dict) or entry.projection is None:
+        return False
+    entry.last_frame_at = time.monotonic()
+    proj = entry.projection
+    proj.heartbeat_stale = False
+    if "streaming" in meta:
+        proj.streaming = bool(meta["streaming"])
+    if "conversation_name" in meta and isinstance(meta["conversation_name"], str):
+        proj.conversation_name = meta["conversation_name"]
+    if "model_label" in meta and isinstance(meta["model_label"], str):
+        proj.model_label = meta["model_label"]
+    if "stop_reason" in meta and isinstance(meta["stop_reason"], str):
+        proj.stop_reason = meta["stop_reason"]
+    if "queued_count" in meta and isinstance(meta["queued_count"], int):
+        proj.queued_count = meta["queued_count"]
+    if "pending" in meta:
+        raw_pending = meta["pending"]
+        if raw_pending in ("approval", "ask"):
+            if proj.pending is None or proj.pending.kind != raw_pending:
+                from local_operator.mobile.types import PendingRequest
+
+                proj.pending = PendingRequest(
+                    request_id="",
+                    kind=raw_pending,
+                    title="",
+                )
+        else:
+            proj.pending = None
+    return True
 
 
 def _projection_from_json(data: dict[str, Any], record: SessionRecord) -> SessionProjection:
@@ -6170,14 +6190,19 @@ class MobileDaemon:
             revision = await asyncio.to_thread(AttentionStore().revision)
             if revision == self._push_count_revision:
                 return
-            if self.push_lane is None and not self.table.list_subscribers:
+            if (
+                self.push_lane is None
+                and getattr(self, "push_worker", None) is None
+                and not self.table.list_subscribers
+            ):
                 # Nobody is reading badges or receiving push counts: mark dirty
-                # so the next ``summaries()`` call or subscriber flushes lazily
-                # without rescanning every session directory on idle ticks.
+                # and return WITHOUT advancing ``_push_count_revision`` so
+                # late-arming ``push_lane`` (or a new list subscriber) rebuilds
+                # ``listing_unread_count()`` on the very next tick.
                 self.table._summaries_dirty = True
-            else:
-                self.table.invalidate_summaries_cache()
-                await self.table.summaries()
+                return
+            self.table.invalidate_summaries_cache()
+            await self.table.summaries()
         except Exception:  # noqa: BLE001 — a push fault must not cost the tick
             logger.warning("push count refresh failed", exc_info=True)
             return
