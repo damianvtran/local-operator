@@ -75,6 +75,11 @@ SessionID = Annotated[str, PathParam(pattern=r"^[a-f0-9]{12}$")]
 #: reference is held here on purpose — a bare ``create_task`` has only a weak referent and
 #: can be collected mid-flight (the pattern ``transcript_index.start_refresh`` uses).
 _IN_FLIGHT: dict[tuple[str, str], asyncio.Task[Any]] = {}
+#: Single-flight background fetch-plan/schedule kicks, keyed by ``(config_dir, session_id)``.
+_FETCH_KICKS: dict[tuple[str, str], asyncio.Task[Any]] = {}
+#: Maximum attention rows returned on ``?summary_only=1`` (keeps closed-drawer
+#: badge reads under ~2 KB even for 1,000+ ref sessions).
+_SUMMARY_ATTENTION_LIMIT = 5
 
 
 class RefreshBody(BaseModel):
@@ -186,34 +191,100 @@ def _row_payload(raw: Mapping[str, Any]) -> dict[str, Any]:
     return row
 
 
-def _listing(
+def _summarize_merged_rows(
+    merged: list[Mapping[str, Any]],
+) -> tuple[dict[str, int], str | None, list[CodeRequestRow]]:
+    """Compute counts, top ``attention_cause``, and compact attention rows."""
+    counts = {
+        "total": len(merged),
+        "open": 0,
+        "merged": 0,
+        "closed": 0,
+        "draft": 0,
+        "link_only": 0,
+        "ci_failed": 0,
+        "changes_requested": 0,
+        "unresolved_threads": 0,
+        "needs_attention": 0,
+    }
+    scored: list[tuple[int, float, Mapping[str, Any]]] = []
+    for item in merged:
+        summary = item.get("summary")
+        is_link_only = bool(item.get("link_only", True))
+        if is_link_only:
+            counts["link_only"] += 1
+        if not isinstance(summary, Mapping):
+            continue
+        state = str(summary.get("state") or "").lower()
+        if state == "open":
+            counts["open"] += 1
+        elif state == "merged":
+            counts["merged"] += 1
+        elif state == "closed":
+            counts["closed"] += 1
+        if summary.get("draft"):
+            counts["draft"] += 1
+        if state != "open":
+            continue
+        ci_val = summary.get("ci_state") or (
+            summary.get("ci").get("state") if isinstance(summary.get("ci"), Mapping) else ""
+        )
+        ci = str(ci_val or "").lower()
+        review = str(summary.get("review_state") or "").lower()
+        threads = int(summary.get("unresolved_threads") or 0)
+        priority = 0
+        if ci in {"failure", "failed", "error"}:
+            counts["ci_failed"] += 1
+            priority = max(priority, 3)
+        if review == "changes_requested":
+            counts["changes_requested"] += 1
+            priority = max(priority, 2)
+        if threads > 0:
+            counts["unresolved_threads"] += 1
+            priority = max(priority, 1)
+        if priority > 0:
+            counts["needs_attention"] += 1
+            last_at = float(item.get("last_at") or 0.0)
+            scored.append((priority, last_at, item))
+
+    if counts["ci_failed"] > 0:
+        cause: str | None = "ci_failed"
+    elif counts["changes_requested"] > 0:
+        cause = "changes_requested"
+    elif counts["unresolved_threads"] > 0:
+        cause = "unresolved_threads"
+    elif counts["open"] > 0:
+        cause = "open"
+    else:
+        cause = None
+
+    scored.sort(key=lambda tup: (-tup[0], -tup[1]))
+    compact_rows: list[CodeRequestRow] = []
+    for _, _, raw in scored[:_SUMMARY_ATTENTION_LIMIT]:
+        payload = _row_payload(raw)
+        payload.pop("evidence", None)
+        payload.pop("lanes", None)
+        compact_rows.append(CodeRequestRow(**payload))
+    return counts, cause, compact_rows
+
+
+def _listing_with_raw(
     config_dir: Path,
     session_id: str,
     *,
     include_tool_mentions: bool,
     scan_state: str,
-) -> CodeRequestListing:
-    # ``read_index`` returns ``None`` for an absent, unreadable or stale-schema file, and
-    # the absent case is the common one (a session that never touched a pull request).
-    # Normalising it to an empty mapping ONCE is what keeps every read below a plain
-    # lookup: an ``isinstance`` guard per field is how one of them eventually forgets.
+    summary_only: bool = False,
+) -> tuple[CodeRequestListing, list[Mapping[str, Any]]]:
     entry: Mapping[str, Any] = ledger.read_index(config_dir, session_id) or {}
     rows_raw = entry.get("rows")
-    # The merge (index facts + fetch overlay) lives in the service so the route,
-    # the tool and a test all read ONE shape: ``view_rows`` adds the flat ref
-    # fields, the folded fetch fields and the ``link_only`` verdict per row.
-    merged = service.view_rows(
-        config_dir,
-        [
-            item
-            for item in (rows_raw if isinstance(rows_raw, list) else [])
-            if isinstance(item, Mapping)
-        ],
-    )
-    rows = [CodeRequestRow(**(_row_payload(item))) for item in merged]
+    raw_items = [
+        item
+        for item in (rows_raw if isinstance(rows_raw, list) else [])
+        if isinstance(item, Mapping)
+    ]
+    merged = service.view_rows(config_dir, raw_items)
     collapsed = 0
-    truncated = False
-    hints: list[dict[str, Any]] = []
     try:
         collapsed = int(entry.get("tool_output_only") or 0)
     except (TypeError, ValueError):
@@ -221,6 +292,25 @@ def _listing(
     truncated = bool(entry.get("tool_only_truncated"))
     raw_hints = entry.get("hints")
     hints = [dict(item) for item in raw_hints] if isinstance(raw_hints, list) else []
+    if summary_only:
+        counts, cause, compact_rows = _summarize_merged_rows(merged)
+        listing = CodeRequestListing(
+            session_id=session_id,
+            revision=_revision(entry or None),
+            rows=compact_rows,
+            tool_output_only_count=collapsed,
+            tool_output_truncated=truncated,
+            hints=hints,
+            cooling=code_requests_cache.cooling_map(),
+            scan_state=scan_state,
+            updated_at=float(entry.get("updated_at") or 0) if entry else None,
+            summary_only=True,
+            total_count=len(merged),
+            counts=counts,
+            attention_cause=cause,
+        )
+        return listing, raw_items
+    rows = [CodeRequestRow(**(_row_payload(item))) for item in merged]
     if include_tool_mentions:
         cached = ledger.read_cache(config_dir, session_id)
         scan = cached.get("scan") if isinstance(cached, Mapping) else None
@@ -230,20 +320,36 @@ def _listing(
                 config_dir, [item for item in tool_rows if isinstance(item, Mapping)]
             )
             rows.extend(CodeRequestRow(**(_row_payload(item))) for item in merged_tool)
-    return CodeRequestListing(
+    listing = CodeRequestListing(
         session_id=session_id,
         revision=_revision(entry or None),
         rows=rows,
         tool_output_only_count=collapsed,
         tool_output_truncated=truncated,
         hints=hints,
-        # The per-host cooling state (design §D.4): a host that answered
-        # 403/429 is shown with the instant its retry lifts. In-process state,
-        # like the rest of the cache's throttles.
         cooling=code_requests_cache.cooling_map(),
         scan_state=scan_state,
         updated_at=float(entry.get("updated_at") or 0) if entry else None,
     )
+    return listing, raw_items
+
+
+def _listing(
+    config_dir: Path,
+    session_id: str,
+    *,
+    include_tool_mentions: bool,
+    scan_state: str,
+    summary_only: bool = False,
+) -> CodeRequestListing:
+    listing, _ = _listing_with_raw(
+        config_dir,
+        session_id,
+        include_tool_mentions=include_tool_mentions,
+        scan_state=scan_state,
+        summary_only=summary_only,
+    )
+    return listing
 
 
 def _scan_state(config_dir: Path, session_id: str) -> tuple[str, bool]:
@@ -316,6 +422,7 @@ async def code_requests(
     session_id: SessionID,
     request: Request,
     include: str | None = Query(default=None),
+    summary_only: bool = Query(default=False),
 ):
     """This conversation's code requests, from the derived index.
 
@@ -326,8 +433,9 @@ async def code_requests(
     no journal whose emptiness could make an empty list the honest answer.
 
     ``include=mentions_tool`` expands the refs the scan collapsed (those seen only in tool
-    output). It is a query parameter rather than a second route because it is the same
-    listing with one group unhidden, and a client that never expands it never pays for it.
+    output). ``summary_only=1`` returns counts, ``attention_cause``, ``scan_state``, and
+    compact top-attention rows (< 2 KB) for closed right-drawer badges; omitting it keeps
+    the full response unchanged.
     """
     config_dir = _config_dir(request)
     if not _session_exists(config_dir, session_id):
@@ -335,35 +443,65 @@ async def code_requests(
             404,
             _wd.session_not_found(session_id=session_id).envelope(code="session_not_found"),
         )
-    scan_state, needs_scan = _scan_state(config_dir, session_id)
+    # Run _scan_state (which reads the incremental scan cache) off the event loop.
+    scan_state, needs_scan = await asyncio.to_thread(_scan_state, config_dir, session_id)
     if needs_scan:
         _start_scan(config_dir, _session_dir(config_dir, session_id), session_id, force=False)
-    listing = await asyncio.to_thread(
-        _listing,
+    listing, raw_rows = await asyncio.to_thread(
+        _listing_with_raw,
         config_dir,
         session_id,
         include_tool_mentions=(include or "") == "mentions_tool",
         scan_state=scan_state,
+        summary_only=summary_only,
     )
-    # THE FETCH HALF (design §D.6), never awaited: when a row is eligible —
-    # dirty, past its TTL, or never fetched — kick ONE background pass. The
-    # response carries the cached state as it stands; the pass's completion
-    # moves the index's ``updated_at``, which is the feed frame's revision, and
-    # that frame is what makes the client refetch and draw the new data.
-    await _maybe_kick_fetch_refresh(config_dir, session_id)
+    # Detach fetch planning/scheduling into a single-flight background task and
+    # reuse raw_rows already read above — GET never blocks on planning or reads
+    # the ledger twice.
+    _schedule_fetch_kick(config_dir, session_id, raw_rows)
     return reply(listing.model_dump())
 
 
-async def _maybe_kick_fetch_refresh(config_dir: Path, session_id: str) -> None:
-    """Plan (cheap, off-loop) and schedule one background fetch pass. Never raises.
+def _schedule_fetch_kick(
+    config_dir: Path, session_id: str, rows: list[Mapping[str, Any]] | None = None
+) -> None:
+    """Launch at most one detached background fetch-kick task per session."""
+    if rows is not None and not rows:
+        return
+    key = (str(config_dir), session_id)
+    existing = _FETCH_KICKS.get(key)
+    if existing is not None and not existing.done():
+        return
 
-    The plan reads the dirty marks and one cache entry per row, so it runs on a
-    worker thread; the schedule itself needs the loop that the route is on.
-    """
+    async def _run() -> None:
+        try:
+            await _maybe_kick_fetch_refresh(config_dir, session_id, rows=rows)
+        finally:
+            _FETCH_KICKS.pop(key, None)
+
     try:
-        entry = await asyncio.to_thread(ledger.read_index, config_dir, session_id)
-        rows = entry.get("rows") if isinstance(entry, Mapping) else None
-        if not isinstance(rows, list) or not rows:
+        _FETCH_KICKS[key] = asyncio.get_running_loop().create_task(
+            _run(), name=f"code-requests-kick:{session_id}"
+        )
+    except RuntimeError:
+        logger.debug("no event loop to schedule a code-request fetch kick on")
+
+
+async def _maybe_kick_fetch_refresh(
+    config_dir: Path,
+    session_id: str,
+    *,
+    rows: list[Mapping[str, Any]] | None = None,
+) -> None:
+    """Plan (cheap, off-loop) and schedule one background fetch pass. Never raises."""
+    try:
+        if rows is None:
+            entry = await asyncio.to_thread(ledger.read_index, config_dir, session_id)
+            loaded = entry.get("rows") if isinstance(entry, Mapping) else None
+            if not isinstance(loaded, list) or not loaded:
+                return
+            rows = loaded
+        if not rows:
             return
         planned = await asyncio.to_thread(service.plan, config_dir, session_id, rows)
         if not planned.refs:

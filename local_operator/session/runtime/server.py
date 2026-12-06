@@ -2661,6 +2661,14 @@ class _ClientConn:
     #: source forever (agent review round 1, B2). The viewer that adopts turns it
     #: on in its own auth frame, in the same step it gained the adoption code.
     cwd_adoption: bool = False
+    #: Whether a ``daemon`` connection opts out of full ``projection`` repaints
+    #: while ``RuntimeServer.phone_watchers == 0`` (declared in the daemon auth
+    #: frame). Legacy daemons leave this ``False`` and receive every repaint.
+    watch_gated_projections: bool = False
+    #: Last lightweight ``status_meta`` signature sent to this connection while
+    #: full projections are watch-gated, so unchanged streaming ticks emit zero
+    #: daemon frames.
+    last_status_meta: tuple[Any, ...] | None = None
     #: ``{"device_id", "name"}`` of the device a relayed viewer sits at, or empty
     #: for a local one. Carried for ONE reason: a refusal a remote viewer can hit
     #: has to name the machine to act on (§4.4 — "run it on build-box" is not
@@ -4996,14 +5004,38 @@ class RuntimeServer:
         self._push_scheduled = False
         self._push_dirty = False
 
+    def wake_attention(self) -> None:
+        """Wake :meth:`_attention_loop` promptly on an in-process attention change."""
+        wake = getattr(self, "_attention_wake", None)
+        if wake is not None:
+            wake.set()
+
     async def _attention_loop(self) -> None:
         """Reconcile read receipts without making a liveness heartbeat a read."""
         previous: Any = None
+        previous_rev: Any = None
+        wake = getattr(self, "_attention_wake", None)
+        if wake is None:
+            wake = asyncio.Event()
+            self._attention_wake = wake
+        idle_s = 5.0
         while not self._closed.is_set():
-            await asyncio.sleep(1.0)
+            wake.clear()
+            try:
+                await asyncio.wait_for(wake.wait(), timeout=idle_s)
+            except TimeoutError:
+                pass
+            if self._closed.is_set():
+                return
             if not self._clients:
                 continue
             try:
+                rev_fn = getattr(self._handle, "attention_revision", None)
+                if callable(rev_fn):
+                    rev = await asyncio.to_thread(rev_fn)
+                    if rev == previous_rev and previous is not None:
+                        continue
+                    previous_rev = rev
                 state = await cast(Any, self._handle).refresh_attention()
                 if state != previous:
                     previous = state
@@ -5843,6 +5875,7 @@ class RuntimeServer:
         # declares it will spawn the successor in the frame's ``cwd`` makes a move
         # retirable (see ``_ClientConn.cwd_adoption``). Absent is FALSE.
         cwd_adoption = kind == "attach" and bool(frame.get("cwd_adoption"))
+        watch_gated_projections = kind == "daemon" and bool(frame.get("watch_gated_projections"))
         # Which action-carrying receipts this client consumes itself. Parsed
         # ONCE here rather than per command: the answer cannot change for the
         # life of a connection. Absent (the common case today, and every
@@ -5950,6 +5983,7 @@ class RuntimeServer:
                 and INLINE_UI_V1 in self._record.capabilities
             ),
             cwd_adoption=cwd_adoption,
+            watch_gated_projections=watch_gated_projections,
             operator_nonce=client_nonce,
             operator_salt=server_salt,
             relay_nonce=relay_nonce,
@@ -8071,7 +8105,14 @@ class RuntimeServer:
                 if conn.kind != "daemon" or id(conn.writer) not in self._clients:
                     pass
                 elif op == "watch":
+                    was_unwatched = self.phone_watchers == 0
                     self.phone_watchers += 1
+                    if was_unwatched and conn.watch_gated_projections:
+                        # Transition 0 -> 1: immediately push a fresh projection
+                        # snapshot (op="projection", NOT "welcome", so daemon
+                        # does not re-trigger welcome watch replay).
+                        conn.last_status_meta = None
+                        self._schedule_push()
                 else:
                     self.phone_watchers = max(0, self.phone_watchers - 1)
                 detail = f"watchers: {self.phone_watchers}"
@@ -11674,7 +11715,70 @@ class RuntimeServer:
             conn
             for conn in list(self._clients.values())
             if not (conn.wants_events and conn.wants_frontend)
+            and not (
+                conn.kind == "daemon"
+                and conn.watch_gated_projections
+                and self.phone_watchers == 0
+            )
         ]
+
+    def _status_meta_frame(self) -> tuple[tuple[Any, ...], dict[str, Any]]:
+        """Build a tiny (~180 B) badge/status frame for unwatched daemon connections."""
+        sink = getattr(self, "_projection_sink", None)
+        proj = sink.projection if sink is not None else getattr(self._handle, "session_projection_seed", None)
+        rec = self._record
+        streaming = bool(getattr(proj, "streaming", rec.busy)) if proj is not None else bool(rec.busy)
+        pending = rec.pending
+        title = str(getattr(proj, "conversation_name", rec.conversation_name) or "")
+        model_label = str(getattr(proj, "model_label", rec.model_label) or "")
+        stop_reason = str(getattr(proj, "stop_reason", "") or "") if proj is not None else ""
+        queued_count = int(getattr(proj, "queued_count", 0) or 0) if proj is not None else 0
+        jobs_running = int(getattr(rec, "jobs_running", 0) or 0)
+        subagents_running = int(getattr(rec, "subagents_running", 0) or 0)
+        subagents_queued = int(getattr(rec, "subagents_queued", 0) or 0)
+        sig = (
+            streaming,
+            pending,
+            title,
+            model_label,
+            stop_reason,
+            queued_count,
+            jobs_running,
+            subagents_running,
+            subagents_queued,
+        )
+        frame = {
+            "op": "status_meta",
+            "data": {
+                "session_id": rec.session_id,
+                "streaming": streaming,
+                "pending": pending,
+                "conversation_name": title,
+                "model_label": model_label,
+                "stop_reason": stop_reason,
+                "queued_count": queued_count,
+                "jobs_running": jobs_running,
+                "subagents_running": subagents_running,
+                "subagents_queued": subagents_queued,
+            },
+        }
+        return sig, frame
+
+    async def _push_unwatched_status_meta(self) -> None:
+        gated = [
+            conn
+            for conn in list(self._clients.values())
+            if conn.kind == "daemon" and conn.watch_gated_projections and self.phone_watchers == 0
+        ]
+        if not gated:
+            return
+        sig, frame = self._status_meta_frame()
+        to_send = [conn for conn in gated if conn.last_status_meta != sig]
+        if not to_send:
+            return
+        for conn in to_send:
+            conn.last_status_meta = sig
+        await asyncio.gather(*(self._send_to(conn, frame) for conn in to_send))
 
     def _schedule_switch_refresh(self) -> None:
         """Reconcile after a reply without keeping the mutation's chain alive.
@@ -11710,15 +11814,12 @@ class RuntimeServer:
         self._republish_identity()
         recipients = self._projection_recipients()
         if not recipients:
-            # Detached owners and full-TUI-only viewers have nobody consuming
-            # repaints. Avoid building a large payload at every coalesced tick;
-            # welcome frames and all subscribed update cadences are unchanged.
-            #
-            # The warning latch still has to be released: no frame was emitted,
-            # so nothing degraded, and leaving it set would swallow the log line
-            # for the NEXT genuine degradation after a quiet period — exactly
-            # what the once-per-episode latch exists to preserve.
+            # Detached owners, full-TUI-only viewers, and unwatched watch-gated
+            # daemons have nobody consuming full repaints. Emit a tiny status
+            # metadata frame only when turn/gate/title/job badges moved so list
+            # views and push counts stay live without cap_projection_frame.
             self._frame_cap_warned = False
+            await self._push_unwatched_status_meta()
             return
         # BUILD AND CAP THE FRAME OFF THE EVENT LOOP. ``_projection_payload``
         # runs ``cap_projection_frame``, which serialises a payload that can sit
@@ -11744,6 +11845,7 @@ class RuntimeServer:
         await asyncio.gather(
             *(self._send_to(conn, self._projection_frame(conn, ordinary)) for conn in recipients)
         )
+        await self._push_unwatched_status_meta()
 
     def _projection_payload(self) -> dict[str, Any]:
         """The broadcast frame, capped to the soft size limit.

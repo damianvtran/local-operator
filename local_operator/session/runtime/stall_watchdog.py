@@ -1086,7 +1086,17 @@ MIN_REARM_S = 0.05
 #: so with stacks switched off there is no callback, nothing here applies, and the
 #: signal recovers this module's own dump alone. That switch turns off the runtime's
 #: half of the evidence, never the leg.
-EVIDENCE_POLL_S = 1.0
+EVIDENCE_POLL_S = 5.0
+
+#: Soft cap on a single runtime's ``runtime-stall-<pid>.log`` file (4 MiB).
+#: Once reached, verbose all-thread dumps stop appending and a single summary
+#: marker is written so a long-running/wedged runtime cannot fill the disk.
+DUMP_MAX_BYTES = 4 * 1024 * 1024
+_DUMP_CAP_MARKER = (
+    "stall watchdog: dump file reached 4 MiB cap; further verbose dumps suppressed.\n"
+)
+_FIRED_MARKER_BYTES = b"Timeout ("
+_SCAN_CHUNK_BYTES = 65536
 
 #: How many times one window is LOOKED AT, which is the leg's resolution and
 #: nothing more: the decision is a claim about the trailing window (see
@@ -1427,6 +1437,13 @@ class _Armed:
         "evidence_size",
         "evidence_callbacks",
         "held_fires",
+        "observed_fires",
+        "scanned_offset",
+        "scanned_fires",
+        "scanned_at_line_start",
+        "scanned_partial",
+        "capped_fires",
+        "dump_cap_noted",
         "after_fire_at",
         "fired_held",
         "progress_deadline",
@@ -1479,6 +1496,10 @@ class _Armed:
         #: life — measured at ~4 MB/day for a 300 s bound, which is the accumulation
         #: this module refuses everywhere else (see ``_note_quiet_plane``).
         self.held_fires = 0
+        #: Consecutive idle (``held=False``) fire observations in the current
+        #: silent episode; drives exponential backoff in :func:`_rearm` so an
+        #: idle runtime does not dump ``all_threads=True`` every bound forever.
+        self.observed_fires = 0
         self.pid = pid
         #: Each plane's last sign of life, in ``time.monotonic`` seconds. Seeded to
         #: the ARM time rather than left empty, so a plane that has simply not
@@ -1579,6 +1600,14 @@ class _Armed:
         #: thread's stack, so file growth after an arm is the fire's own signature and
         #: needs no parsing on the common path (see :func:`_record_held_fire`).
         self.arm_size = _dump_size(path)
+        #: Incremental tail-scan cursor for :func:`_fired_count_for`, replacing
+        #: O(file_size) full-file reads under :data:`_LOCK` on every beat/sample.
+        self.scanned_offset = max(0, self.arm_size)
+        self.scanned_fires = 0
+        self.scanned_at_line_start = True
+        self.scanned_partial = b""
+        self.capped_fires = 0
+        self.dump_cap_noted = False
         #: WHEN THE BOUND NEXT HOLDS, in ``time.monotonic`` seconds, and the value the
         #: fire's own line reports. Written by :func:`_arm_timer` and nothing else, so
         #: there is one writer for the instant the whole mechanism turns on — the
@@ -2316,20 +2345,24 @@ def arm(
         return True
 
 
-def _write_dump_line(armed: "_Armed", line: str) -> bool:
-    """Append one line to the armed dump, with ONE retry through a fresh descriptor.
+def _advance_evidence_size(armed: "_Armed", before: int, after: int) -> None:
+    """Account for bytes written by THIS module without masking foreign writes.
 
-    THE RETRY IS LOAD-BEARING rather than tidy, and it lives here rather than at the
-    three call sites because each of their lines is the only record of a different
-    fact -- which leg fired, that a plane's reporter died, that a plane has gone quiet
-    -- so an unwritable line is a lost reading and not a cosmetic failure. A closed or
-    stale held descriptor is what this recovers; a permanently unwritable directory is
-    not, which is why the callers keep their own warning about what is then missing.
-
-    Written from a loop or a sampler thread, ABOVE any dump the C timer later appends:
-    ``faulthandler`` writes at the descriptor's offset, so write-then-fire is what
-    makes the line and the stack readable as one chronology.
+    When no foreign ``SIGUSR1`` write landed prior to ours, ``evidence_size``
+    tracks ``after`` directly so :func:`_note_evidence_dump` never mistakes our
+    own line for a signal dump. If the file had ALREADY grown above
+    ``evidence_size`` before our write started, add only our own written delta
+    so the pending foreign growth remains visible to the next sampler tick.
     """
+    if before < 0 or after < before:
+        return
+    if armed.evidence_size < 0 or armed.evidence_size >= before:
+        armed.evidence_size = after
+    else:
+        armed.evidence_size += after - before
+
+
+def _raw_append_text(armed: "_Armed", line: str) -> bool:
     try:
         armed.handle.write(line)
         armed.handle.flush()
@@ -2342,6 +2375,40 @@ def _write_dump_line(armed: "_Armed", line: str) -> bool:
             return True
         except OSError:
             return False
+
+
+def _write_dump_line(armed: "_Armed", line: str, *, hold_lock: bool = False) -> bool:
+    """Append one line to the armed dump, with ONE retry through a fresh descriptor.
+
+    Enforces :data:`DUMP_MAX_BYTES` (emitting a single cap marker once) and
+    advances ``armed.evidence_size`` by the module's own written delta so
+    :func:`_note_evidence_dump` never mistakes watchdog writes for ``SIGUSR1``.
+    Callers already holding :data:`_LOCK` pass ``hold_lock=False`` (default);
+    unlocked callers such as :func:`_fire` pass ``hold_lock=True``.
+    """
+    before = _dump_size(armed.path)
+    if before >= DUMP_MAX_BYTES:
+        if armed.dump_cap_noted:
+            return False
+        armed.dump_cap_noted = True
+        wrote_cap = _raw_append_text(armed, _DUMP_CAP_MARKER)
+        after_cap = _dump_size(armed.path)
+        if wrote_cap:
+            if hold_lock:
+                with _LOCK:
+                    _advance_evidence_size(armed, before, after_cap)
+            else:
+                _advance_evidence_size(armed, before, after_cap)
+        return False
+    wrote = _raw_append_text(armed, line)
+    if wrote:
+        after = _dump_size(armed.path)
+        if hold_lock:
+            with _LOCK:
+                _advance_evidence_size(armed, before, after)
+        else:
+            _advance_evidence_size(armed, before, after)
+    return wrote
 
 
 def _holds_work(busy: "BusyProbe | None") -> bool:
@@ -2398,19 +2465,94 @@ def _dump_size(path: Path) -> int:
         return -1
 
 
+def _scan_fired_bytes(
+    path: Path,
+    start_offset: int,
+    *,
+    at_line_start: bool = True,
+    partial: bytes = b"",
+) -> tuple[int, int, bool, bytes]:
+    """Count ``Timeout (`` line prefixes starting at ``start_offset`` in bounded chunks.
+
+    Uses C-level ``bytes.count(b"\\nTimeout (")`` per chunk with overlap handling
+    across chunk boundaries so even a cold multi-megabyte scan runs in a few ms.
+    """
+    marker = _FIRED_MARKER_BYTES
+    nl_marker = b"\n" + marker
+    marker_len = len(marker)
+    count = 0
+    offset = max(0, start_offset)
+    try:
+        with path.open("rb") as fh:
+            fh.seek(offset)
+            while True:
+                chunk = fh.read(_SCAN_CHUNK_BYTES)
+                if not chunk:
+                    break
+                offset += len(chunk)
+                data = partial + chunk if partial else chunk
+                partial = b""
+                while at_line_start and data:
+                    if len(data) < marker_len:
+                        nl = data.find(b"\n")
+                        if nl == -1:
+                            partial = data
+                            data = b""
+                            break
+                        data = data[nl + 1 :]
+                        continue
+                    if data.startswith(marker):
+                        count += 1
+                    at_line_start = False
+                if not data:
+                    continue
+                count += data.count(nl_marker)
+                last_nl = data.rfind(b"\n")
+                if last_nl != -1:
+                    tail = data[last_nl + 1 :]
+                    if not tail:
+                        at_line_start = True
+                    elif len(tail) < marker_len and marker.startswith(tail):
+                        partial = tail
+                        at_line_start = True
+    except OSError:
+        return count, start_offset, at_line_start, partial
+    return count, offset, at_line_start, partial
+
+
+def _fired_count_for(armed: "_Armed", size: int | None = None) -> int:
+    """Incremental fire count for ``armed`` by scanning only ``[scanned_offset, size)``."""
+    cur_size = _dump_size(armed.path) if size is None else size
+    if cur_size < 0:
+        return armed.scanned_fires + armed.capped_fires
+    if cur_size < armed.scanned_offset:
+        # File was truncated/replaced out from under this handle: rescan from 0.
+        armed.scanned_offset = 0
+        armed.scanned_fires = 0
+        armed.scanned_at_line_start = True
+        armed.scanned_partial = b""
+    if cur_size > armed.scanned_offset:
+        delta, new_off, at_start, partial = _scan_fired_bytes(
+            armed.path,
+            armed.scanned_offset,
+            at_line_start=armed.scanned_at_line_start,
+            partial=armed.scanned_partial,
+        )
+        armed.scanned_fires += delta
+        armed.scanned_offset = new_off
+        armed.scanned_at_line_start = at_start
+        armed.scanned_partial = partial
+    return armed.scanned_fires + armed.capped_fires
+
+
 def _fired_count(path: Path) -> int:
     """How many fires this dump carries, oldest first — ``_fires`` as a count.
 
-    The text parse, reached only when the file GREW (see :func:`_record_held_fire`),
-    because the count is what makes an annotation idempotent: a held fire re-arms the
-    timer, so a second fire appends a second ``Timeout (`` line, and a reader that
-    kept only a boolean would take the second one for the first.
-
-    ``0`` for an unreadable file: this counts evidence, and an instrument that cannot
-    be read has none to report rather than all of it.
+    Streams in 64 KiB binary chunks so callers never materialize the entire dump.
+    ``0`` for an unreadable file.
     """
-    text = _dump_text(path)
-    return sum(1 for line in text.splitlines() if line.startswith(FIRED_MARKER))
+    count, _, _, _ = _scan_fired_bytes(path, 0)
+    return count
 
 
 def _arm_timer(armed: "_Armed", remaining: float) -> None:
@@ -2617,7 +2759,7 @@ def _note_evidence_dump(armed: "_Armed") -> bool:
     if size < 0 or size <= armed.evidence_size:
         return False
     armed.evidence_size = size
-    return _fired_count(armed.path) <= armed.seen_fires
+    return _fired_count_for(armed, size) <= armed.seen_fires
 
 
 def _format_timeout(seconds: float) -> str:
@@ -2676,8 +2818,23 @@ def _fire(armed: "_Armed", now: float) -> None:
     ``stall_held`` state on. The reading decides the LINE; it never decides whether a
     process leaves.
     """
-    if not _write_dump_line(armed, f"{FIRED_MARKER}{_format_timeout(armed.due_seconds)})!\n"):
+    before_fire = _dump_size(armed.path)
+    if before_fire >= DUMP_MAX_BYTES:
+        # Once the dump reaches DUMP_MAX_BYTES, emit the single cap marker once
+        # and skip further all-thread dumps; count the fire in-memory so
+        # _record_held_fire still advances episode backoff.
+        _write_dump_line(armed, "", hold_lock=True)
+        with _LOCK:
+            armed.capped_fires += 1
+            armed.progress_deadline = None
+        if _holds_work(armed.busy):
+            armed.held = True
+        return
+    if not _write_dump_line(
+        armed, f"{FIRED_MARKER}{_format_timeout(armed.due_seconds)})!\n", hold_lock=True
+    ):
         logger.warning("stall watchdog could not write its fired marker for pid %s", armed.pid)
+    before_tb = _dump_size(armed.path)
     try:
         faulthandler.dump_traceback(file=armed.handle, all_threads=True)
     except (OSError, ValueError, RuntimeError):
@@ -2687,6 +2844,12 @@ def _fire(armed: "_Armed", now: float) -> None:
         logger.warning(
             "stall watchdog could not dump every thread for pid %s", armed.pid, exc_info=True
         )
+    else:
+        after_tb = _dump_size(armed.path)
+        with _LOCK:
+            _advance_evidence_size(armed, before_tb, after_tb)
+    with _LOCK:
+        armed.progress_deadline = None
     if _holds_work(armed.busy):
         armed.held = True
 
@@ -2738,10 +2901,11 @@ def _rearm(armed: "_Armed", *, remaining: float | None = None) -> None:
             # MINOR-1): the cap is a ceiling, so an operator whose bound is ABOVE it
             # (``LOP_RUNTIME_STALL_SECONDS=7200`` is accepted) would otherwise have got
             # half the bound they configured — a "backoff" that fires twice as often.
+            backoff_fires = armed.held_fires if armed.held else armed.observed_fires
             interval = max(
                 armed.seconds,
                 min(
-                    armed.seconds * (2 ** min(armed.held_fires, HELD_FIRE_BACKOFF_STEPS)),
+                    armed.seconds * (2 ** min(backoff_fires, HELD_FIRE_BACKOFF_STEPS)),
                     HELD_FIRE_BACKOFF_MAX_S,
                 ),
             )
@@ -2823,15 +2987,21 @@ def _record_held_fire(armed: "_Armed") -> bool:
     # Every timer is dump-only, so a fire always survives long enough to be
     # observed here, even when the last Python sample said the runtime was idle.
     size = _dump_size(armed.path)
-    if size < 0 or size <= armed.arm_size:
+    if (size < 0 or size <= armed.arm_size) and (
+        armed.scanned_fires + armed.capped_fires <= armed.seen_fires
+    ):
         return False
-    fires = _fired_count(armed.path)
+    fires = _fired_count_for(armed, size)
     if fires <= armed.seen_fires:
         # The file grew without a fire, which only this module's own lines can do.
         armed.arm_size = size
         return False
     armed.seen_fires = fires
     armed.fired_held = True
+    # Clear the progress leg once its fire is observed so stale deadlines and
+    # trailing CPU samples cannot keep re-firing on every subsequent tick.
+    armed.progress_deadline = None
+    armed.clock.history.clear()
     fired_mono = time.monotonic()
     armed.after_fire_at = fired_mono
     # WHICH MARKER GOES IN IS DECIDED BEFORE EITHER LINE IS WRITTEN (finding B of the
@@ -2845,6 +3015,7 @@ def _record_held_fire(armed: "_Armed") -> bool:
     if held:
         armed.held = True
         armed.held_fires += 1
+        armed.observed_fires = 0
         _append_dump_line(
             armed,
             # THE MONOTONIC STAMP IS THE MACHINE-READABLE HALF; the local time beside it is
@@ -2871,6 +3042,10 @@ def _record_held_fire(armed: "_Armed") -> bool:
         # the next diagnostic dump after work clears. The hold clearing is exactly where
         # an episode ends; no timer fire authorizes production termination.
         armed.held_fires = 0
+        # Exponentially back off repeated idle observation fires so a quiet
+        # runtime with an idle silent plane does not dump all threads every
+        # bound forever.
+        armed.observed_fires += 1
         # THE NEUTRAL LINE, and the difference is what a LISTING shows: no work in
         # flight means this is not the state a person has to unblock, so it must not
         # raise ``stall_held``. The fire is still on the record in full — the moment,
@@ -2941,6 +3116,8 @@ def _apply_exit_leg(armed: "_Armed", held: bool) -> None:
         # The other place an episode ends: the sampler watches the work clear while no
         # fire is pending (see ``_record_held_fire``'s counter note).
         armed.held_fires = 0
+    else:
+        armed.observed_fires = 0
     try:
         _rearm(armed)
     except (OSError, ValueError, RuntimeError):
@@ -3636,6 +3813,7 @@ def _sample(armed: "_Armed", observation: object = _UNSET) -> bool:
         # sample where the process was working would fire on a runtime that had
         # done legitimate work inside it.
         clock.restart(motion)
+        armed.progress_deadline = None
         _extend_for_execution(armed, now, executing if probe_answered else ())
         return False
     clock.motion = motion
@@ -3731,6 +3909,11 @@ def _fire_progress(armed: "_Armed", now: float) -> None:
         # sibling has to be rewritten here too: leaving the last beat's number would
         # state a deadline that is no longer in force.
         _record_deadline(armed)
+        # Clear accumulated trailing CPU samples once the fire is scheduled so
+        # the next sample requires a fresh full window instead of spamming lines;
+        # ``progress_deadline`` stays armed until ``_fire`` / ``_record_held_fire``
+        # observes it (so a beat in the 50 ms wake window cannot pre-empt it).
+        armed.clock.history.clear()
 
 
 def disarm() -> None:

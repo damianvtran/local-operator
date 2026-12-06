@@ -1398,6 +1398,9 @@ class SessionTable:
         age, and structural changes invalidate the cache outright.
         """
         now = time.monotonic()
+        if getattr(self, "_summaries_dirty", False):
+            self._summaries_dirty = False
+            self.invalidate_summaries_cache()
         cached = self._summaries_cache
         if cached is not None and now - self._summaries_at < SUMMARIES_CACHE_TTL_S:
             return cached
@@ -3449,6 +3452,10 @@ async def _dial(daemon: "MobileDaemon", entry: SessionEntry) -> None:
             "key": record.control_key,
             "locality": "remote",
             "origin": "mobile",
+            # Skip full 100-900 KB projection repaints while phone_watchers == 0;
+            # the runtime sends lightweight ``status_meta`` frames on badge/turn
+            # transitions and pushes a fresh projection on watch 0 -> 1.
+            "watch_gated_projections": True,
         }
         if inline_ui:
             # This is a local viewer declaration, not phone/HTTP negotiation.
@@ -3506,7 +3513,7 @@ async def _dial(daemon: "MobileDaemon", entry: SessionEntry) -> None:
                 _adopt_operator_handshake(entry, frame)
                 try:
                     data = frame.get("data") or {}
-                    incoming = _projection_from_json(data, record)
+                    incoming = await asyncio.to_thread(_projection_from_json, data, record)
                 except (TypeError, ValueError, KeyError):
                     # A malformed push (mid-upgrade registrant, renamed field)
                     # must not tear the dial loop down to the reconnect path —
@@ -3543,6 +3550,30 @@ async def _dial(daemon: "MobileDaemon", entry: SessionEntry) -> None:
                     daemon.table.invalidate_summaries_cache()
                 daemon.table.notify_list_changed()
                 _fan_out(entry, daemon)
+            elif op == "status_meta" and entry.ready.is_set():
+                # Lightweight metadata update sent while full projections are
+                # watch-gated (phone_watchers == 0). Keeps list badges and turn
+                # status fresh without building/parsing a full projection.
+                meta = frame.get("data")
+                if isinstance(meta, dict) and entry.projection is not None:
+                    entry.last_frame_at = time.monotonic()
+                    proj = entry.projection
+                    proj.heartbeat_stale = False
+                    if "streaming" in meta:
+                        proj.streaming = bool(meta["streaming"])
+                    if "conversation_name" in meta and isinstance(meta["conversation_name"], str):
+                        proj.conversation_name = meta["conversation_name"]
+                    if "model_label" in meta and isinstance(meta["model_label"], str):
+                        proj.model_label = meta["model_label"]
+                    if "stop_reason" in meta and isinstance(meta["stop_reason"], str):
+                        proj.stop_reason = meta["stop_reason"]
+                    if "queued_count" in meta and isinstance(meta["queued_count"], int):
+                        proj.queued_count = meta["queued_count"]
+                    session_id = entry.record.session_id
+                    if session_id in daemon.table.provisional_active:
+                        daemon.table.provisional_active.discard(session_id)
+                        daemon.table.invalidate_summaries_cache()
+                    daemon.table.notify_list_changed()
             elif op == "inline_ui" and inline_ui and entry.ready.is_set():
                 data = frame.get("data")
                 reset = (
@@ -3588,80 +3619,100 @@ def _projection_from_json(data: dict[str, Any], record: SessionRecord) -> Sessio
     return projection
 
 
+# Bounded LRU memo for ``_pin_opening_user_message``.
+# Positive entries are keyed on ``(path_str, inode)`` because the opening user
+# turn never changes on append. Negative entries (no user message in the first
+# MAX_SCAN lines) also store the observed ``st_size`` so a fresh/bookkeeping-only
+# journal whose first user turn arrives later on the same inode is re-checked
+# once it grows (while a file that already reached MAX_SCAN lines stays negative).
+_OPENING_USER_CACHE: dict[tuple[str, int], tuple[str, str] | tuple[None, int, bool]] = {}
+_OPENING_USER_CACHE_MAX = 512
+_OPENING_USER_LOCK = threading.Lock()
+
+
 def _pin_opening_user_message(projection: SessionProjection, record: SessionRecord) -> None:
     """Guarantee the transcript opens with the conversation's first user
     message, even when the SESSION that folded it is running older code.
 
-    Two independent gaps hid it: the harness never emits MessageStartEvent
-    for user messages (fixed in the handle), and the 80-entry tail cap drops
-    the opening prompt on any long session (fixed in the fold). Both fixes
-    live in the session's own process — so a session on an older binary
-    still pushes a wire projection with no user rows. The daemon can't fix
-    the session's fold, but it CAN repair the view: read the opening user
-    turn from the on-disk transcript (the same store /resume reads) and pin
-    it at the head. Idempotent — a projection that already opens with a user
-    row is left alone.
+    Memoized by ``(path, st_ino)`` (with size-validated negative misses) so
+    repeated repaints do not reopen and scan the transcript head.
     """
     transcript = projection.transcript
     if any(e.kind == "user" for e in transcript):
         return
     try:
+        from local_operator.mobile.types import TranscriptEntry
         from local_operator.paths import config_dir
         from local_operator.session import compression
 
         path = compression.transcript_for_read(config_dir() / "sessions" / record.session_id)
         if path is None:
             return
-        # Read only the head: the opening user turn is within the first few
-        # entries, and a 10 MB transcript should not be replayed per repaint.
-        # ``transcript_for_read`` is what makes this work for a compressed
-        # session too — the materialised copy is byte-identical to the journal.
-        import json as _json
+        try:
+            st = path.stat()
+        except OSError:
+            return
+        cache_key = (str(path), st.st_ino)
+        hit = False
+        found: tuple[str, str] | None = None
+        with _OPENING_USER_LOCK:
+            entry_val = _OPENING_USER_CACHE.get(cache_key)
+            if entry_val is not None:
+                if len(entry_val) == 2:
+                    hit = True
+                    found = entry_val  # type: ignore[assignment]
+                else:
+                    _, neg_size, reached_cap = entry_val
+                    if reached_cap or st.st_size == neg_size:
+                        hit = True
+                        found = None
+        if not hit:
+            import json as _json
 
-        with path.open() as fh:
-            # Scan a bounded head, not the whole file: the opening user turn
-            # is normally within the first few entries, but if it was pruned
-            # or compacted away the first surviving user message can sit
-            # arbitrarily deep, and this runs on every projection reload.
-            # Give up after MAX_SCAN lines — a session whose opening prompt
-            # no longer exists simply has nothing to pin.
-            MAX_SCAN = 400
-            for i, line in enumerate(fh):
-                if i >= MAX_SCAN:
-                    return
-                try:
-                    entry = _json.loads(line)
-                except ValueError:
-                    continue
-                if entry.get("type") != "message":
-                    continue
-                payload = entry.get("payload") or {}
-                if payload.get("role") != "user":
-                    continue
-                # Transcript text blocks are stored as {"text": ...} WITHOUT a
-                # "type" discriminator (the in-memory TextContent adds it), so
-                # match on the text key itself rather than a type field.
-                text = "".join(
-                    block["text"]
-                    for block in payload.get("content", [])
-                    if isinstance(block, dict) and isinstance(block.get("text"), str)
-                )
-                if not text.strip():
-                    continue
-                from local_operator.mobile.types import TranscriptEntry
-
-                projection.transcript = [
-                    TranscriptEntry(
-                        # The transcript persists message.id as the entry id,
-                        # so it is always present — use it, no pid fallback.
-                        id=entry["id"],
-                        kind="user",
-                        text=text,
-                        final=True,
-                    ),
-                    *transcript,
-                ]
-                return
+            reached_cap = False
+            with path.open() as fh:
+                MAX_SCAN = 400
+                for i, line in enumerate(fh):
+                    if i >= MAX_SCAN:
+                        reached_cap = True
+                        break
+                    try:
+                        entry = _json.loads(line)
+                    except ValueError:
+                        continue
+                    if entry.get("type") != "message":
+                        continue
+                    payload = entry.get("payload") or {}
+                    if payload.get("role") != "user":
+                        continue
+                    text = "".join(
+                        block["text"]
+                        for block in payload.get("content", [])
+                        if isinstance(block, dict) and isinstance(block.get("text"), str)
+                    )
+                    if not text.strip():
+                        continue
+                    found = (entry["id"], text)
+                    break
+            store_val: tuple[str, str] | tuple[None, int, bool] = (
+                found if found is not None else (None, st.st_size, reached_cap)
+            )
+            with _OPENING_USER_LOCK:
+                if len(_OPENING_USER_CACHE) >= _OPENING_USER_CACHE_MAX:
+                    _OPENING_USER_CACHE.pop(next(iter(_OPENING_USER_CACHE)))
+                _OPENING_USER_CACHE[cache_key] = store_val
+        if found is None:
+            return
+        entry_id, text = found
+        projection.transcript = [
+            TranscriptEntry(
+                id=entry_id,
+                kind="user",
+                text=text,
+                final=True,
+            ),
+            *transcript,
+        ]
     except Exception:  # noqa: BLE001 — a missing/odd transcript must never break a repaint
         return
 
@@ -6119,8 +6170,14 @@ class MobileDaemon:
             revision = await asyncio.to_thread(AttentionStore().revision)
             if revision == self._push_count_revision:
                 return
-            self.table.invalidate_summaries_cache()
-            await self.table.summaries()
+            if self.push_lane is None and not self.table.list_subscribers:
+                # Nobody is reading badges or receiving push counts: mark dirty
+                # so the next ``summaries()`` call or subscriber flushes lazily
+                # without rescanning every session directory on idle ticks.
+                self.table._summaries_dirty = True
+            else:
+                self.table.invalidate_summaries_cache()
+                await self.table.summaries()
         except Exception:  # noqa: BLE001 — a push fault must not cost the tick
             logger.warning("push count refresh failed", exc_info=True)
             return

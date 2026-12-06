@@ -608,7 +608,40 @@ def _wire_state_of(capture: _WireCapture) -> dict[str, Any]:
     # triggers them, which is what still reached ``/health`` from the worker).
     # The bytes are identical: ``test_desktop_snapshot_off_loop`` compares the
     # two builds. ``model_copy`` is shallow and builds a new object.
-    state = capture.reference.model_copy(update={"attention": capture.attention})
+    # Pre-slim heavy per-job fields that desktop omits BEFORE Pydantic
+    # serialization so 256+ settled children do not serialize 500-event
+    # trajectories or todos only for slim_desktop_job_rows_in_place to drop them.
+    raw_jobs = capture.reference.jobs
+    if raw_jobs:
+        preslimmed_jobs = [
+            (
+                job.model_copy(
+                    update={
+                        k: v
+                        for k, v in (
+                            ("trajectory", ()),
+                            ("todos", None),
+                            ("descendant_usage", None),
+                            ("attempt_aliases", ()),
+                        )
+                        if getattr(job, k, None)
+                    }
+                )
+                if (
+                    getattr(job, "trajectory", None)
+                    or getattr(job, "todos", None)
+                    or getattr(job, "descendant_usage", None)
+                    or getattr(job, "attempt_aliases", None)
+                )
+                else job
+            )
+            for job in raw_jobs
+        ]
+        state = capture.reference.model_copy(
+            update={"attention": capture.attention, "jobs": preslimmed_jobs}
+        )
+    else:
+        state = capture.reference.model_copy(update={"attention": capture.attention})
     payload = sync_wire_payload(
         FrontendSync(
             epoch=state.epoch,
@@ -706,6 +739,16 @@ _DESKTOP_SETTLED_JOB_STATUSES: Final = frozenset(
 #: Keys every slim row carries even when empty: the row's identity and the two
 #: words the roster partitions and folds on.
 _DESKTOP_JOB_ROW_ALWAYS: Final = frozenset({"id", "type", "status"})
+_SETTINGS_WAKE_FIELDS: Final = frozenset(
+    {
+        "selected_model",
+        "effective_model",
+        "reasoning_effort",
+        "fast_mode",
+        "settings_result",
+        "settings_results",
+    }
+)
 
 
 def _empty_wire_value(value: Any) -> bool:
@@ -3994,6 +4037,20 @@ class DesktopSessionBridge:
                     roster_size = len(self.state()["snapshot"].get("jobs") or ())
                 bound_delta_rows_in_place(upserted, roster_size=roster_size)
         self.publish("frontend.update", payload)
+        # Push-wake any active SettingsApplier waiting to confirm a queued
+        # model/effort/fast intent on this session instead of waiting CONFIRM_POLL_S.
+        changes_map = payload.get("changes")
+        if isinstance(changes_map, dict) and (
+            _SETTINGS_WAKE_FIELDS & changes_map.keys()
+        ):
+            from local_operator.server.utils.settings_intents import notify_active_appliers
+
+            sr = changes_map.get("settings_result")
+            notify_active_appliers(
+                self.root,
+                self.session_id,
+                sr if isinstance(sr, dict) else None,
+            )
 
     async def refresh_attention(self) -> dict[str, Any]:
         state = await self._read_attention()

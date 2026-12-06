@@ -181,6 +181,38 @@ logger = logging.getLogger(__name__)
 #: latency for a quarter of the stat load, which the profile in
 #: ``TUI_BACKGROUND_RESPONSIVENESS`` gives no reason to want.
 DOORBELL_INTERVAL_S = 0.10
+#: Relaxed doorbell interval when the feed has seen consecutive quiet ticks
+#: (or zero active subscribers), avoiding a 10 Hz stat storm on idle hosts.
+IDLE_DOORBELL_INTERVAL_S = 0.50
+_IDLE_BACKOFF_QUIET_TICKS = 5
+
+
+def _record_status_identity(record: Any, state: str) -> tuple[Any, ...]:
+    """Fields of a live ``SessionRecord`` that can change sidebar status or identity.
+
+    Excludes heartbeat timestamps (``heartbeat_at``, CPU/lag counters) so pure
+    15 s liveness heartbeats update the cached record without triggering
+    ``_publish_status_changes`` churn.
+    """
+    return (
+        state,
+        getattr(record, "pid", None),
+        getattr(record, "kind", None),
+        getattr(record, "busy", None),
+        getattr(record, "pending", None),
+        getattr(record, "pending_queued", None),
+        getattr(record, "waiting_on", None),
+        getattr(record, "conversation_name", None),
+        getattr(record, "model_label", None),
+        getattr(record, "cwd", None),
+        getattr(record, "detached", None),
+        getattr(record, "jobs_running", None),
+        getattr(record, "subagents_running", None),
+        getattr(record, "subagents_queued", None),
+        getattr(record, "started", None),
+        getattr(record, "started_at", None),
+        getattr(record, "source_ref", None),
+    )
 
 #: Silence after which the stream emits a ``heartbeat`` frame. The client's
 #: watchdog is ``heartbeat_seconds`` x 3, so a half-open socket after a
@@ -1126,13 +1158,24 @@ class DesktopFeed:
             # whose monotonic clock had already passed the interval (review round
             # 2, NIT 1).
             warned_at = float("-inf")
+            quiet_ticks = 0
             while True:
-                await asyncio.sleep(DOORBELL_INTERVAL_S)
+                interval = (
+                    IDLE_DOORBELL_INTERVAL_S
+                    if (not self.subscribers or quiet_ticks >= _IDLE_BACKOFF_QUIET_TICKS)
+                    else DOORBELL_INTERVAL_S
+                )
+                await asyncio.sleep(interval)
                 if not self.subscribers:
                     return
                 try:
+                    self._tick_had_change = False
                     await self._tick()
+                    quiet_ticks = 0 if self._tick_had_change else min(
+                        quiet_ticks + 1, _IDLE_BACKOFF_QUIET_TICKS
+                    )
                 except Exception:  # noqa: BLE001 — one bad tick is not the feature
+                    quiet_ticks = 0
                     failures += 1
                     # ONE BAD TICK IS NOT THE FEATURE, but a bad tick EVERY tick
                     # is the feature going silently dead — and at DEBUG it looked
@@ -1401,6 +1444,7 @@ class DesktopFeed:
                 # the event.
                 try:
                     await self._emit_delta()
+                    self._tick_had_change = True
                 except Exception:
                     self._delta_pending = True
                     # Retried on the next tick, which is ``DOORBELL_INTERVAL_S``
@@ -1429,8 +1473,11 @@ class DesktopFeed:
             try:
                 moved = await run_background(self._executors, self._reread_moved_records)
                 if moved:
+                    self._tick_had_change = True
                     await self._publish_status_changes(moved)
-                elif registry_fingerprint is not None:
+                elif registry_fingerprint is not None and not getattr(
+                    self, "_last_reread_saw_file_move", False
+                ):
                     # THE DIRECTORY MOVED AND NO CACHED RECORD DID. That is the
                     # session's FIRST record (there was no cached file to compare
                     # against, so the fast path has nothing to re-read), and it is
@@ -1438,6 +1485,7 @@ class DesktopFeed:
                     # properly now is what keeps that first edge on the 10 Hz
                     # clock instead of the probe's one-second one — rate-limited,
                     # because the second case can repeat on every tick (NIT 1).
+                    self._tick_had_change = True
                     await self._maybe_probe_unattributed()
             except Exception:
                 self._record_pending = True
@@ -3132,6 +3180,7 @@ class DesktopFeed:
         reverse order would cache a value the file had already moved past.
         """
         moved: list[str] = []
+        saw_file_move = False
         for session_id in list(self._records):
             path = self._record_paths.get(session_id)
             if path is None:
@@ -3139,6 +3188,7 @@ class DesktopFeed:
             fingerprint = _fingerprint(path)
             if fingerprint == self._record_fingerprints.get(session_id):
                 continue
+            saw_file_move = True
             if fingerprint is None:
                 self._records.pop(session_id, None)
                 self._record_paths.pop(session_id, None)
@@ -3158,10 +3208,16 @@ class DesktopFeed:
                 self._record_fingerprints.pop(session_id, None)
                 moved.append(session_id)
                 continue
+            prev_pair = self._records.get(session_id)
             verdict = registry.classify(record, check_zombie=False)
             self._records[session_id] = (record, verdict.state)
             self._record_fingerprints[session_id] = fingerprint
+            if prev_pair is not None and _record_status_identity(prev_pair[0], prev_pair[1]) == _record_status_identity(record, verdict.state):
+                # Heartbeat-only timestamp touch: keep the fresh record cached
+                # without triggering downstream _publish_status_changes churn.
+                continue
             moved.append(session_id)
+        self._last_reread_saw_file_move = saw_file_move
         return moved
 
     async def _maybe_probe_status(self) -> None:

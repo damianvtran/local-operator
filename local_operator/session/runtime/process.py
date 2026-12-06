@@ -98,7 +98,7 @@ logger = logging.getLogger(__name__)
 #: one event loop. Viewer TRAFFIC is not an input to this loop (a chatty
 #: viewer does not reset the drain); viewer PRESENCE is, through term 3 of
 #: the predicate.
-REAP_CHECK_S = 0.25
+REAP_CHECK_S = 1.0
 
 #: Idle runtimes are disposable once their durable session state is
 #: quiescent. This is a drain for newly arriving work, not a reconnect grace.
@@ -191,7 +191,7 @@ KEEP_ALIVE_SCAN_S = 5.0
 #: Deliberately a linear COUNT and not a deadline: the reaper samples
 #: ``_should_exit`` once per :data:`REAP_CHECK_S`, so counting the samples counts
 #: the wall clock at the one cadence that exists, and a count cannot be warped
-#: by a clock jump (the same reason ``_buildwatch`` counts checks). At 0.25 s
+#: by a clock jump (the same reason ``_buildwatch`` counts checks). At 1.0 s
 #: per sample this is ~60 s.
 #:
 #: THE STATE THIS BOUNDS is the one term that can pin a runtime BY
@@ -222,7 +222,7 @@ KEEP_ALIVE_SCAN_S = 5.0
 #: direction: leaving early loses at most the turn the transcript resumes on the
 #: next engage, while pinning forever costs a resident process that no surface in
 #: the product can even see.
-PROBE_DEFER_BOUND = 240
+PROBE_DEFER_BOUND = 60
 
 # The build-watch timings, the env readers that shorten them for the e2e stage,
 # and the changed-and-settled comparison `_build_changed` live in ONE module that
@@ -5823,7 +5823,7 @@ def debug_stacks_enabled() -> bool:
     cost a process. The capability probe stays at the CALL SITE
     (``getattr(signal, "SIGUSR1", None)``), where the platform question belongs.
     """
-    return os.environ.get(DEBUG_STACKS_ENV, "1").strip().lower() not in DEBUG_STACKS_OFF
+    return os.environ.get(DEBUG_STACKS_ENV, "0").strip().lower() not in DEBUG_STACKS_OFF
 
 
 #: How many deaths inside :data:`STALL_BEAT_WINDOW_S` are TOLERATED.

@@ -713,6 +713,9 @@ async def test_first_paint_ingress_trace_keeps_same_session_streams_distinct(
         return
 
     def rows():
+        from local_operator.session import open_trace
+
+        open_trace.flush()
         return [json.loads(line) for line in path.read_text().splitlines()]
 
     original = rows()
@@ -805,6 +808,9 @@ async def test_client_stream_joins_only_its_first_authoritative_snapshot(early, 
                     )
 
     def read_rows():
+        from local_operator.session import open_trace
+
+        open_trace.flush()
         return [json.loads(line) for line in path.read_text().splitlines()]
 
     def first_snapshot_chars(response):

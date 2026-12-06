@@ -522,6 +522,7 @@ def test_recovery_does_not_log_speculative_rows(
     assert canary not in caplog.text
     if span is not None:
         span.finish("synthetic")
+        open_trace.flush()
         trace_data = trace_path.read_text()
         assert canary not in trace_data
         assert json.loads(trace_data)["lookup_outcome"] == (

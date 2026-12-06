@@ -2463,7 +2463,10 @@ def read_condensed_tail_streaming(
         )
 
     started = time.monotonic()
-    deadline = started + max(0.01, max_seconds)
+    # Reserve part of a tight wall budget for post-walk run partitioning and
+    # wire-budget bounding so total latency stays within ``max_seconds``.
+    budget_s = max(0.01, max_seconds)
+    deadline = started + (budget_s * 0.55 if budget_s <= 0.25 else budget_s)
     limit_clamped = max(1, min(int(limit_turns), CONDENSED_MAX_LIMIT))
     wire_budget = (
         max(1, int(max_wire_bytes))
@@ -2575,10 +2578,20 @@ def read_condensed_tail_streaming(
                 bytes_scanned = scan_end - chunk_start
                 stop_line_idx = -1
                 for line_idx, raw in enumerate(lines):
+                    if line_idx > 0 and (line_idx & 31) == 0 and time.monotonic() >= deadline:
+                        hit_budget = True
+                        break
+                    raw_len = len(raw)
                     if not raw.strip() or _can_head_skip_cold_line(raw):
+                        if raw_len > 65536 and time.monotonic() >= deadline:
+                            hit_budget = True
+                            break
                         continue
                     entry = TranscriptEntry.from_json(raw.decode("utf-8", errors="replace"))
                     if entry is None:
+                        if raw_len > 65536 and time.monotonic() >= deadline:
+                            hit_budget = True
+                            break
                         continue
                     backward_rev.append(entry)
                     starts_run, _, _ = _is_run_boundary_entry(entry)
@@ -2609,6 +2622,11 @@ def read_condensed_tail_streaming(
                                         backward_rev.append(peek_entry)
                                         stop_line_idx = peek_idx
                             break
+                    if raw_len > 65536 and time.monotonic() >= deadline:
+                        hit_budget = True
+                        break
+                if hit_budget:
+                    break
                 if stop_walk:
                     # Only reached BOF if this chunk started at byte 0 AND no
                     # non-empty older lines remain after ``stop_line_idx`` in it.
@@ -2789,6 +2807,43 @@ def read_condensed_tail_streaming(
             visible_raw_pairs.append((s, entry))
 
     visible_raw_pairs.sort(key=lambda pair: pair[0] if pair[0] is not None else -1)
+    pre_capped_older = False
+    if around_id is None and len(visible_raw_pairs) > 64:
+        # When tail-slicing a huge unsettled active run (hundreds/thousands of
+        # rows), _bound_condensed_page keeps ONLY the newest suffix that fits
+        # inside ``wire_budget``. Walk backward with a fast conservative size
+        # floor before running full strip + json.dumps so discarded older rows
+        # never blow past the tight streaming wall budget.
+        kept_rev: list[tuple[int | None, TranscriptEntry]] = []
+        est_bytes = 0
+        # Generous 2x slack guarantees exact parity with _bound_condensed_page
+        # even after stripping internal/heavy metadata fields; each row is at
+        # most OPEN_FRAME_MAX_BYTES after clipping.
+        est_cap = max(wire_budget * 2, OPEN_FRAME_MAX_BYTES * 4)
+        for pair in reversed(visible_raw_pairs):
+            entry = pair[1]
+            # Conservative floor: minimum JSON envelope + capped text content
+            # size (never over-count unclipped huge blobs that clip_row shrinks).
+            row_est = 128
+            payload = entry.payload if isinstance(entry.payload, Mapping) else None
+            if payload is not None:
+                content = payload.get("content")
+                if isinstance(content, list):
+                    for blk in content:
+                        if isinstance(blk, Mapping):
+                            txt = blk.get("text")
+                            if isinstance(txt, str):
+                                row_est += len(txt)
+                elif isinstance(content, str):
+                    row_est += len(content)
+            kept_rev.append(pair)
+            est_bytes += min(row_est, OPEN_FRAME_MAX_BYTES)
+            if est_bytes >= est_cap and len(kept_rev) >= 64:
+                pre_capped_older = len(kept_rev) < len(visible_raw_pairs)
+                break
+        if pre_capped_older:
+            kept_rev.reverse()
+            visible_raw_pairs = kept_rev
     entries, surviving_raw, entry_seqs = _strip_and_clip_entries(
         visible_raw_pairs,
         session_id=session_id,
@@ -2815,13 +2870,13 @@ def read_condensed_tail_streaming(
         inline_ui=inline_ui,
     )
 
-    has_more = has_more or bounded.capped_older
+    has_more = has_more or bounded.capped_older or pre_capped_older
     if around_id is not None:
         has_newer = bool(has_newer) or bounded.capped_newer
 
     # Earliest raw entry id covered by the served page.
     next_before_id: str | None = None
-    if bounded.capped_older:
+    if bounded.capped_older or pre_capped_older:
         next_before_id = bounded.earliest_item_id
     elif runs:
         next_before_id = runs[0].first_id
