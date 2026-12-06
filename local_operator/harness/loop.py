@@ -5463,15 +5463,18 @@ class AgentLoop:
             # call's spend as an ESTIMATE rather than as unknown (review m3; see
             # ``ChatRequest._consumer_cut``).
             cut_receipt = request.arm_consumer_cut()
-            from local_operator.guard import _trace_recorder as _guard_tr
-            from local_operator.guard import work_runtime as _guard_rt
+            _guard_model_builder = None
+            _guard_model_span = None
+            if "local_operator.guard.work_runtime" in sys.modules:
+                from local_operator.guard import _trace_recorder as _guard_tr
+                from local_operator.guard import work_runtime as _guard_rt
 
-            _guard_model_builder = _guard_rt.current_active_trace()
-            _guard_model_span = (
-                _guard_model_builder.start_span(_guard_tr._SpanKind.MODEL_CALL)
-                if _guard_model_builder is not None
-                else None
-            )
+                _guard_model_builder = _guard_rt.current_active_trace()
+                _guard_model_span = (
+                    _guard_model_builder.start_span(_guard_tr._SpanKind.MODEL_CALL)
+                    if _guard_model_builder is not None
+                    else None
+                )
             provider_stream = config.stream_fn(request, signal)
             stream = _abortable_stream(provider_stream, signal, degeneration_cut)
             from local_operator.providers.failover import _one_turn_scrub_stream_event
@@ -6978,10 +6981,20 @@ class AgentLoop:
                         call, tool.name, text=_ONE_TURN_SECRET_TOOL_ERROR
                     )
             try:
-                from local_operator.guard import _trace_recorder as _guard_tr
-                from local_operator.guard import work_runtime as _guard_rt
+                if "local_operator.guard.work_runtime" in sys.modules:
+                    from local_operator.guard import _trace_recorder as _guard_tr
+                    from local_operator.guard import work_runtime as _guard_rt
 
-                with _guard_rt.trace_span(_guard_tr._SpanKind.APPROVAL_WAIT):
+                    with _guard_rt.trace_span(_guard_tr._SpanKind.APPROVAL_WAIT):
+                        approved = await ask_approval(
+                            tool_context.request_approval,
+                            sanitize_prompt_line(call.name, limit=120),
+                            summary,
+                            tool_context.job_id,
+                            taint_raised=egress.taint_raised,
+                            bridge_latched=egress.bridge_latched,
+                        )
+                else:
                     approved = await ask_approval(
                         tool_context.request_approval,
                         sanitize_prompt_line(call.name, limit=120),
@@ -7386,14 +7399,19 @@ class AgentLoop:
 
                 cwd_token = REMOVAL_CWD.set(item.eval_removal_cwd)
             try:
-                from local_operator.guard import _trace_recorder as _guard_tr
-                from local_operator.guard import decisions as _guard_dec
-                from local_operator.guard import work_runtime as _guard_rt
+                if "local_operator.guard.work_runtime" in sys.modules:
+                    from local_operator.guard import _trace_recorder as _guard_tr
+                    from local_operator.guard import decisions as _guard_dec
+                    from local_operator.guard import work_runtime as _guard_rt
 
-                with _guard_rt.trace_span(
-                    _guard_tr._SpanKind.TOOL_WORK,
-                    tool_class=_guard_dec.tool_class_of(tool.name),
-                ):
+                    with _guard_rt.trace_span(
+                        _guard_tr._SpanKind.TOOL_WORK,
+                        tool_class=_guard_dec.tool_class_of(tool.name),
+                    ):
+                        result = await tool.execute(
+                            call.id, item.args, signal, on_update, execution_context
+                        )
+                else:
                     result = await tool.execute(
                         call.id, item.args, signal, on_update, execution_context
                     )
