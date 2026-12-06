@@ -348,3 +348,26 @@ def test_order_without_keenable_prints_no_keenable_notice(monkeypatch, tmp_path,
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "config"))
     assert search_command(_args("order", "duckduckgo", "tavily")) == 0
     assert "Keenable" not in capsys.readouterr().out
+
+
+def test_keenable_enable_discloses_before_reactivating(monkeypatch, tmp_path, capsys) -> None:
+    """Once listed, `search enable keenable` must print the notice before it writes."""
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "config"))
+    from local_operator.web_search import service as service_module
+    from local_operator.web_search.providers import KEENABLE_SELECTION_NOTICE
+
+    assert search_command(_args("order", "duckduckgo", "keenable")) == 0
+    capsys.readouterr()
+
+    seen_at_save: list[str] = []
+    real = service_module.set_provider_enabled
+
+    def spy(manager, provider, enabled):
+        seen_at_save.append(capsys.readouterr().out)
+        return real(manager, provider, enabled)
+
+    monkeypatch.setattr(service_module, "set_provider_enabled", spy)
+    assert search_command(_args("enable", "keenable")) == 0
+    after = capsys.readouterr().out
+    assert seen_at_save and KEENABLE_SELECTION_NOTICE in seen_at_save[0]
+    assert KEENABLE_SELECTION_NOTICE in after

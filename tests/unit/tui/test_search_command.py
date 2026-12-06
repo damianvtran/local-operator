@@ -288,3 +288,63 @@ async def test_keenable_enable_is_not_activation_and_order_discloses(monkeypatch
         assert text.index("logs it and the returned results") < text.index(
             "search order: duckduckgo, keenable"
         )
+
+
+@pytest.mark.asyncio
+async def test_search_setup_keenable_does_not_show_duckduckgo_instructions(
+    monkeypatch, tmp_path
+) -> None:
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "config"))
+    session = FakeSession()
+    app = OperatorApp(lambda: _factory(session))
+
+    async with app.run_test(size=(160, 50)) as pilot:
+        await pilot.pause()
+        app._run_slash_command("/search setup keenable")
+        await pilot.pause()
+        text = " ".join(_transcript_text(app).split())
+
+    assert "DuckDuckGo" not in text
+    assert "works keyless" in text
+    assert "search setup keenable --api-key" in text
+
+
+@pytest.mark.asyncio
+async def test_keenable_enable_after_listing_discloses_before_the_write(
+    monkeypatch, tmp_path
+) -> None:
+    """Re-enabling a listed Keenable (clearing an exclusion) discloses first."""
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "config"))
+    from local_operator.web_search import service as service_module
+    from local_operator.web_search.providers import KEENABLE_SELECTION_NOTICE
+
+    session = FakeSession()
+    app = OperatorApp(lambda: _factory(session))
+    seen_at_save: list[int] = []
+    real = service_module.set_provider_enabled
+
+    def spy(manager, provider, enabled):
+        # Snapshot the transcript length at the write so we can prove the
+        # notice was already painted.
+        seen_at_save.append(len(_transcript_text(app)))
+        return real(manager, provider, enabled)
+
+    monkeypatch.setattr(service_module, "set_provider_enabled", spy)
+
+    async with app.run_test(size=(160, 50)) as pilot:
+        await pilot.pause()
+        app._run_slash_command("/search order duckduckgo keenable")
+        await pilot.pause()
+        app._run_slash_command("/search disable keenable")
+        await pilot.pause()
+        seen_at_save.clear()
+        app._run_slash_command("/search enable keenable")
+        await pilot.pause()
+        text = _transcript_text(app)
+
+    assert seen_at_save and seen_at_save[0] > 0
+    before = text[: seen_at_save[0]]
+    assert "logs it and the returned results" in before
+    assert "logs it and the returned results" in " ".join(text.split())
+    assert "docs.keenable.ai/data-privacy.md" in " ".join(text.split())
+    _ = KEENABLE_SELECTION_NOTICE

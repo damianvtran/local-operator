@@ -564,7 +564,9 @@ from local_operator.tui.widgets.settings_view import (
     SettingsView,
     SettingsViewDismissed,
 )
-from local_operator.tui.widgets.status_line import AGENT_PROFILE_CELLS
+from local_operator.tui.widgets.status_line import (
+    AGENT_PROFILE_CELLS,
+)
 from local_operator.tui.widgets.status_line import (
     FORK_PENDING_TEXT as _FORK_PENDING_TEXT,
 )
@@ -53333,6 +53335,14 @@ class OperatorApp(App[None]):
                 if provider not in PROVIDER_IDS:
                     notice(f"unknown search provider: {provider}", "warning")
                     return
+                if command == "enable" and provider == "keenable":
+                    prior = load_search_settings(manager)
+                    if "keenable" in prior.providers:
+                        from local_operator.web_search.providers import (
+                            KEENABLE_SELECTION_NOTICE,
+                        )
+
+                        notice(KEENABLE_SELECTION_NOTICE)
                 settings = set_provider_enabled(
                     manager,
                     cast(SearchProviderId, provider),
@@ -53435,6 +53445,13 @@ class OperatorApp(App[None]):
                         "deepseek`; it joins the chain automatically in the paid "
                         "band, after every free provider"
                     )
+                elif provider == "keenable":
+                    from local_operator.i18n.keys import (
+                        web_search_keenable as keenable_copy,
+                    )
+                    from local_operator.i18n.text import tr
+
+                    notice(tr("web_search.keenable")(keenable_copy.setup()))
                 elif provider in ("brave", "exa", "serpapi", "parallel", "perplexity"):
                     if provider in ("exa", "parallel"):
                         # Their keyless MCP tier is the default, so `--api-key` is an

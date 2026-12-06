@@ -368,6 +368,7 @@ def search_command(args: argparse.Namespace) -> int:
     """Dispatch ``search`` configuration and smoke-test commands."""
     from local_operator.web_search.providers import provider_order_note
     from local_operator.web_search.service import (
+        load_search_settings,
         set_provider_enabled,
         set_provider_order,
         set_search_enabled,
@@ -388,6 +389,14 @@ def search_command(args: argparse.Namespace) -> int:
         print("Web search disabled. Reload a running session to remove the tool.")
         return 0
     if command in ("enable", "disable"):
+        if command == "enable" and args.provider == "keenable":
+            prior = load_search_settings(manager)
+            if "keenable" in prior.providers:
+                from local_operator.web_search.providers import (
+                    KEENABLE_SELECTION_NOTICE,
+                )
+
+                print(KEENABLE_SELECTION_NOTICE)
         settings = set_provider_enabled(manager, args.provider, command == "enable")
         if command == "disable":
             # Name the way back: `disable` is the only verb that can leave a chain
