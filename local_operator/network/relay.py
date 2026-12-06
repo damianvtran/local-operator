@@ -9980,7 +9980,10 @@ class RelayServer:
         from local_operator import resume
         from local_operator.session import temporary
         from local_operator.session.archived import archived_ids
-        from local_operator.session.catalog import session_directory_name
+        from local_operator.session.catalog import (
+            session_activity_mtime,
+            session_directory_name,
+        )
         from local_operator.session.placement import local_placement, read_stamp
         from local_operator.session.runtime import registry
 
@@ -10013,18 +10016,7 @@ class RelayServer:
             or not resume.is_user_session(session_dir)
         ):
             return None
-        mtime: float | None = None
-        for fname in (
-            "transcript.jsonl",
-            "transcript.jsonl.zst",
-            "transcript.jsonl.gz",
-            "events.jsonl",
-        ):
-            try:
-                mtime = (session_dir / fname).stat().st_mtime
-                break
-            except OSError:
-                continue
+        mtime = session_activity_mtime(session_dir)
         stamp = read_stamp(self.root, session_id)
         if mtime is None:
             if stamp is None or stamp.placement.mode == "local":
@@ -10215,7 +10207,10 @@ class RelayServer:
         from local_operator import resume
         from local_operator.session import temporary
         from local_operator.session.archived import archived_ids
-        from local_operator.session.catalog import session_directory_name
+        from local_operator.session.catalog import (
+            session_activity_mtime,
+            session_directory_name,
+        )
         from local_operator.session.placement import local_placement, read_stamp
         from local_operator.session.runtime import registry
 
@@ -10258,18 +10253,7 @@ class RelayServer:
                                 entry_dir
                             ):
                                 continue
-                            act_mtime: float | None = None
-                            for fname in (
-                                "transcript.jsonl",
-                                "transcript.jsonl.zst",
-                                "transcript.jsonl.gz",
-                                "events.jsonl",
-                            ):
-                                try:
-                                    act_mtime = os.stat(os.path.join(entry.path, fname)).st_mtime
-                                    break
-                                except OSError:
-                                    continue
+                            act_mtime = session_activity_mtime(entry_dir)
                             if act_mtime is not None:
                                 stored_pairs.append((act_mtime, sid))
                             else:
