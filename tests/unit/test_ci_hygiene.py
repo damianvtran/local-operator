@@ -5768,9 +5768,9 @@ def test_ci_lint_scopes_pull_requests_to_changed_python_files_and_falls_back_saf
     out_none, _, _ = _run_lint_targets(step_script, repo, tmp_path / "none", event="pull_request")
     assert out_none["mode"] == "none"
 
-    # 5. Touching any lint config or ci.yml falls back to `mode=full`;
+    # 5. Touching any unconditional lint config or ci.yml falls back to `mode=full`;
     #    mutating FULL_FALLBACK_PATHS to drop that path must break the fallback.
-    for cfg_rel in ("pyproject.toml", ".flake8", ".github/workflows/ci.yml"):
+    for cfg_rel in (".flake8", ".github/workflows/ci.yml"):
         cfg_path = repo / cfg_rel
         cfg_path.parent.mkdir(parents=True, exist_ok=True)
         existing = cfg_path.read_text(encoding="utf-8") if cfg_path.exists() else ""
@@ -5791,6 +5791,179 @@ def test_ci_lint_scopes_pull_requests_to_changed_python_files_and_falls_back_saf
         assert (
             out_mut["mode"] == "changed"
         ), f"mutation control failed: removing {cfg_rel} still yielded full"
+
+    # 6. pyproject.toml edits stay scoped when only non-lint metadata (version,
+    #    dependencies, comments) changes, but fall back to `mode=full` when any
+    #    lint-relevant section changes or TOML parsing fails (with mutation controls).
+    pyproject_path = repo / "pyproject.toml"
+    base_pyproject = pyproject_path.read_text(encoding="utf-8")
+
+    # 6a. Real non-lint TOML value edits (version, dependencies, non-lint tool section)
+    #     alone -> mode=none; paired with a .py edit -> mode=changed.
+    assert 'version = "' in base_pyproject
+    bumped_pyproject = re.sub(
+        r'(?m)^version = "[^"]+"', 'version = "9.9.9"', base_pyproject, count=1
+    )
+    assert bumped_pyproject != base_pyproject
+    pyproject_path.write_text(bumped_pyproject, encoding="utf-8")
+    _commit_all(repo, "chore: non-lint pyproject version value edit only")
+    out_pyproj_none, _, _ = _run_lint_targets(
+        step_script, repo, tmp_path / "pyproj-non-lint-none", event="pull_request"
+    )
+    assert out_pyproj_none["mode"] == "none"
+
+    non_lint_dep = bumped_pyproject + "\n[tool.non_lint_probe]\nenabled = true\n"
+    pyproject_path.write_text(non_lint_dep, encoding="utf-8")
+    (repo / "local_operator" / "foo.py").write_text("x = 42\n", encoding="utf-8")
+    _commit_all(repo, "feat: non-lint pyproject tool table + python file")
+    out_pyproj_changed, _, lists_pyproj = _run_lint_targets(
+        step_script, repo, tmp_path / "pyproj-non-lint-changed", event="pull_request"
+    )
+    assert out_pyproj_changed["mode"] == "changed"
+    assert lists_pyproj["black"] == ["local_operator/foo.py"]
+    assert lists_pyproj["isort"] == ["local_operator/foo.py"]
+
+    # Restore clean base before section fallback matrix.
+    pyproject_path.write_text(base_pyproject, encoding="utf-8")
+    _commit_all(repo, "chore: restore clean base pyproject")
+
+    # 6b. Lint-section edits in pyproject.toml fall back to mode=full (mutation controlled).
+    lint_section_cases = (
+        ("black", "line-length = 100", "line-length = 88"),
+        ("isort", 'profile = "black"', 'profile = "attrs"'),
+        ("requires-python", 'requires-python = ">=3.12"', 'requires-python = ">=3.13"'),
+    )
+    for idx, (key_name, old_snip, new_snip) in enumerate(lint_section_cases, start=1):
+        current = pyproject_path.read_text(encoding="utf-8")
+        assert old_snip in current, f"expected {old_snip!r} in fixture pyproject.toml"
+        pyproject_path.write_text(current.replace(old_snip, new_snip, 1), encoding="utf-8")
+        (repo / "local_operator" / "foo.py").write_text(f"x = {idx + 100}\n", encoding="utf-8")
+        _commit_all(repo, f"chore: edit pyproject {key_name}")
+
+        out_sec, _, _ = _run_lint_targets(
+            step_script, repo, tmp_path / f"pyproj-sec-{key_name}", event="pull_request"
+        )
+        assert out_sec == {"mode": "full"}, f"editing {key_name} did not fall back to mode=full"
+
+        mutated_sec = step_script.replace(f'    "{key_name}",\n', "")
+        assert mutated_sec != step_script, f"expected {key_name!r} in pyproject lint keys"
+        out_sec_mut, _, _ = _run_lint_targets(
+            mutated_sec, repo, tmp_path / f"pyproj-sec-mut-{key_name}", event="pull_request"
+        )
+        assert (
+            out_sec_mut["mode"] == "changed"
+        ), f"mutation control failed: removing {key_name} still yielded full"
+
+        # Restore valid base pyproject before next case so diffs stay single-section.
+        pyproject_path.write_text(base_pyproject, encoding="utf-8")
+        _commit_all(repo, f"chore: restore pyproject after {key_name}")
+
+    # 6c. Adding an empty [tool.flake8] table triggers mode=full; deleting or corrupting
+    #     pyproject.toml (or invalid UTF-8 at HEAD^1) fails open to mode=full with a warning.
+    pyproject_path.write_text(base_pyproject + "\n[tool.flake8]\n", encoding="utf-8")
+    (repo / "local_operator" / "foo.py").write_text("x = 201\n", encoding="utf-8")
+    _commit_all(repo, "chore: add empty tool.flake8 table")
+    out_empty_tbl, _, _ = _run_lint_targets(
+        step_script, repo, tmp_path / "pyproj-empty-flake8", event="pull_request"
+    )
+    assert out_empty_tbl == {"mode": "full"}
+    pyproject_path.write_text(base_pyproject, encoding="utf-8")
+    _commit_all(repo, "chore: restore after tool.flake8")
+
+    pyproject_path.write_text("[tool.black\nbroken = true\n", encoding="utf-8")
+    (repo / "local_operator" / "foo.py").write_text("x = 999\n", encoding="utf-8")
+    _commit_all(repo, "chore: malformed pyproject.toml")
+    out_bad, proc_bad, _ = _run_lint_targets(
+        step_script, repo, tmp_path / "pyproj-malformed", event="pull_request"
+    )
+    assert out_bad == {"mode": "full"} and "::warning" in proc_bad.stdout
+
+    pyproject_path.write_bytes(b"\xff\xfeinvalid utf8\n")
+    _commit_all(repo, "chore: invalid utf8 pyproject at parent")
+    pyproject_path.write_text(base_pyproject, encoding="utf-8")
+    (repo / "local_operator" / "foo.py").write_text("x = 1001\n", encoding="utf-8")
+    _commit_all(repo, "chore: restore valid utf8 pyproject")
+    out_utf8, proc_utf8, _ = _run_lint_targets(
+        step_script, repo, tmp_path / "pyproj-bad-parent-utf8", event="pull_request"
+    )
+    assert out_utf8 == {"mode": "full"} and "::warning" in proc_utf8.stdout
+
+    pyproject_path.unlink()
+    (repo / "local_operator" / "foo.py").write_text("x = 1002\n", encoding="utf-8")
+    _commit_all(repo, "chore: delete pyproject.toml")
+    out_del, proc_del, _ = _run_lint_targets(
+        step_script, repo, tmp_path / "pyproj-deleted", event="pull_request"
+    )
+    assert out_del == {"mode": "full"} and "::warning" in proc_del.stdout
+
+    # 7. Full-tree isort uses parallel workers (-j -1) AND replays serial --diff
+    #    for failing files (working around isort==5.13.2 dropping show_diff under -j).
+    isort_step = next(s for s in steps if s.get("name") == "Run isort")
+    isort_run = str(isort_step.get("run") or "")
+    assert "isort --check --diff -j -1 ." in isort_run
+
+    shim_bin = tmp_path / "isort_shim_bin"
+    shim_bin.mkdir()
+    shim_log = tmp_path / "isort_shim_calls.txt"
+    shim_script = shim_bin / "isort"
+    shim_script.write_text(
+        f"#!{sys.executable}\n"
+        "import os, pathlib, sys\n"
+        "argv = sys.argv[1:]\n"
+        f"with open({str(shim_log)!r}, 'a', encoding='utf-8') as fh:\n"
+        "    fh.write(repr(argv) + '\\n')\n"
+        "mode = os.environ['SHIM_MODE']\n"
+        "if mode == 'clean':\n"
+        "    sys.stderr.write('advisory warning\\n')\n"
+        "    raise SystemExit(0)\n"
+        "if mode == 'fatal':\n"
+        "    sys.stderr.write('CRITICAL: broken config\\n')\n"
+        "    raise SystemExit(2)\n"
+        "if '-j' in argv:\n"
+        "    # Replicate isort==5.13.2: -j prints ERROR on stderr and omits diff on stdout.\n"
+        "    sys.stderr.write(\n"
+        "        'ERROR: dir with space/bad.py Imports are incorrectly sorted '\n"
+        "        'and/or formatted.\\n'\n"
+        "    )\n"
+        "    raise SystemExit(1)\n"
+        "if '--diff' in argv and 'dir with space/bad.py' in argv:\n"
+        "    sys.stdout.write(\n"
+        "        '--- dir with space/bad.py\\n+++ dir with space/bad.py\\n'\n"
+        "        '@@ -1,2 +1,2 @@\\n-import sys\\n+import os\\n'\n"
+        "    )\n"
+        "    raise SystemExit(1)\n"
+        "raise SystemExit(99)\n",
+        encoding="utf-8",
+    )
+    shim_script.chmod(0o755)
+    shim_run = isort_run.replace("python - ", f"{shlex.quote(sys.executable)} - ")
+    base_env = {
+        "PATH": f"{shim_bin}:{os.environ.get('PATH', '')}",
+        "LINT_MODE": "full",
+    }
+
+    for mode, expected_rc in (("clean", 0), ("dirty", 1), ("fatal", 2)):
+        rt = tmp_path / f"isort-rt-{mode}"
+        rt.mkdir()
+        shim_log.write_text("", encoding="utf-8")
+        proc = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", shim_run],
+            cwd=str(repo),
+            env={**base_env, "RUNNER_TEMP": str(rt), "SHIM_MODE": mode},
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == expected_rc, (mode, proc.returncode, proc.stdout, proc.stderr)
+        calls = shim_log.read_text(encoding="utf-8").splitlines()
+        if mode == "clean":
+            assert len(calls) == 1 and "'-j'" in calls[0]
+            assert "advisory warning" in proc.stderr
+        elif mode == "dirty":
+            assert len(calls) == 2 and "'-j'" in calls[0] and "'-j'" not in calls[1]
+            assert "@@ -1,2 +1,2 @@" in proc.stdout
+            assert "dir with space/bad.py" in proc.stderr
+        else:
+            assert len(calls) == 1 and "CRITICAL: broken config" in proc.stderr
 
 
 def _helpdesk_reconcile_timeout_problems(doc: Mapping[str, Any]) -> list[str]:
