@@ -517,7 +517,7 @@ def test_python_reporter_generation_deadline_and_stale_capture(monkeypatch):
             return False
 
     monkeypatch.setattr(watchdog.threading, "Thread", NoThread)
-    monkeypatch.setattr(watchdog.time, "monotonic", lambda: 10.0)
+    monkeypatch.setattr(watchdog, "_monotonic", lambda: 10.0)
     reporter = watchdog._PythonReporter()
     handle = io.StringIO()
     reporter.arm("first", 4, handle)
@@ -1376,3 +1376,41 @@ def test_two_concurrent_runs_never_read_or_delete_each_others_dumps(monkeypatch,
     assert "run-111" in report and "run-222" in report
     assert "test_mine.py" in report and "test_theirs.py" in report
     assert "exceeded 900s" not in report
+
+
+def test_watchdog_ignores_global_time_monotonic_monkeypatch(monkeypatch) -> None:
+    """Tests patching stdlib ``time.monotonic`` must neither forge stalls nor mask real ones."""
+    import io
+    import threading
+
+    real_now = watchdog._monotonic()
+    captured = threading.Event()
+    monkeypatch.setattr(
+        watchdog,
+        "_python_snapshot",
+        lambda: (captured.set(), ("captured", ["frame"]))[1],
+    )
+
+    reporter = watchdog._PythonReporter()
+    controller = watchdog._Controller(seconds=240.0, sink=_Sink())
+    handle = io.StringIO()
+    try:
+        # Jump stdlib time.monotonic far into the future (as fake-clock fixtures do
+        # on fresh CI runners whose uptime is < 1000 s).
+        reporter.arm("tests/unit/fake_clock.py::test_jump_forward", 240.0, handle)
+        controller.started("tests/unit/fake_clock.py::test_jump_forward")
+        monkeypatch.setattr(time, "monotonic", lambda: real_now + 10_000.0)
+        with reporter._condition:
+            reporter._condition.notify()
+        assert not captured.wait(timeout=0.05), "fake forward clock forged a worker stall dump"
+        assert watchdog.PYTHON_MARKER not in handle.getvalue()
+        assert controller.report_if_stalled() is False
+
+        # Freeze stdlib time.monotonic at 0.0: real short deadline must still fire.
+        monkeypatch.setattr(time, "monotonic", lambda: 0.0)
+        reporter.arm("tests/unit/fake_clock.py::test_real_short_stall", 0.03, handle)
+        assert captured.wait(timeout=1.0), "fake backward clock masked a real worker stall"
+        assert watchdog.PYTHON_MARKER in handle.getvalue()
+    finally:
+        reporter.disarm()
+        assert reporter.stop()
