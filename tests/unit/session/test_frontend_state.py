@@ -3511,3 +3511,255 @@ def _job_summary_wire(job: JobState) -> dict[str, Any]:
     from local_operator.session.frontend_state import _job_summary
 
     return _job_summary(job)
+
+
+def test_freeze_new_store_state_and_public_snapshot_isolate_caller_mutations() -> None:
+    """Fast detach/freeze paths must isolate caller mutations and clone Pydantic shells."""
+    from local_operator.session.frontend_state import (
+        _detach_safe,
+        _freeze_frontend_usage,
+        freeze_new_store_state,
+    )
+
+    nested_extra: dict[str, Any] = {"tags": ["alpha"], "meta": {"depth": 1}}
+    component = Usage(input_tokens=5, output_tokens=3)
+    job_usage = Usage(input_tokens=10, output_tokens=4, cost_components=[component])
+    desc_usage = FrontendUsage.model_validate(
+        {
+            "input_tokens": 20,
+            "output_tokens": 8,
+            "cost_components": [{"input_tokens": 2, "output_tokens": 1}],
+            "vendor_extra": nested_extra,
+        }
+    )
+    frozen_extra_usage = _freeze_frontend_usage(FrontendUsage(input_tokens=7, output_tokens=2))
+    job = JobState(
+        id="job-detach-1",
+        type="subagent",
+        label="detach-check",
+        usage=job_usage,
+        descendant_usage=[desc_usage],
+        trajectory=[{"type": "tool_execution_start", "tool_name": "read", "args": {"p": "a.py"}}],
+    )
+    caller_usage = FrontendUsage.model_validate(
+        {
+            "input_tokens": 30,
+            "output_tokens": 12,
+            "cost_components": [{"input_tokens": 1, "output_tokens": 1}],
+            "caller_meta": {"items": [1, 2]},
+        }
+    )
+    state = FrontendSessionState.model_validate(
+        {
+            "session_id": "sess-detach-1",
+            "epoch": "epoch-detach-1",
+            "last_usage": caller_usage,
+            "usage_components": [caller_usage],
+            "jobs": [job],
+            "extra_frozen": frozen_extra_usage,
+        }
+    )
+
+    canonical = freeze_new_store_state(state)
+    store = FrontendStateStore(state, frozen=canonical)
+    public = store.state
+
+    # Mutate every caller-owned mutable structure after store construction.
+    nested_extra["tags"].append("mutated")
+    nested_extra["meta"]["depth"] = 999
+    caller_usage.input_tokens = 9999
+    assert caller_usage.model_extra is not None
+    cast(dict[str, Any], caller_usage.model_extra["caller_meta"])["items"].append(3)
+    job_usage.input_tokens = 8888
+    job.trajectory[0]["args"]["p"] = "mutated.py"
+
+    # Canonical state and public snapshot must remain untouched.
+    assert canonical.last_usage is not None
+    assert canonical.last_usage.input_tokens == 30
+    assert canonical.last_usage.model_extra is not None
+    assert canonical.last_usage.model_extra["caller_meta"]["items"] == [1, 2]
+    assert canonical.usage_components[0].input_tokens == 30
+    assert canonical.jobs[0].usage is not None
+    assert canonical.jobs[0].usage.input_tokens == 10
+    assert canonical.jobs[0].descendant_usage[0].model_extra is not None
+    assert canonical.jobs[0].descendant_usage[0].model_extra["vendor_extra"]["tags"] == ("alpha",)
+    assert canonical.jobs[0].trajectory[0]["args"]["p"] == "a.py"
+
+    # Public snapshot clones every owning Pydantic shell (including frozen usage shells)
+    # while sharing immutable retained payload wrappers.
+    assert public is not canonical
+    assert public.last_usage is not None
+    assert public.last_usage is not canonical.last_usage
+    assert public.usage_components[0] is not canonical.usage_components[0]
+    assert public.model_extra is not None
+    assert canonical.model_extra is not None
+    assert public.model_extra["extra_frozen"] is not canonical.model_extra["extra_frozen"]
+    assert public.model_extra["extra_frozen"] is not frozen_extra_usage
+    assert public.jobs[0] is not canonical.jobs[0]
+    assert public.jobs[0].usage is not canonical.jobs[0].usage
+    assert public.jobs[0].descendant_usage[0] is not canonical.jobs[0].descendant_usage[0]
+    assert public.jobs[0].trajectory is canonical.jobs[0].trajectory
+
+    # Cyclic containers must fall back cleanly to copy.deepcopy without RecursionError.
+    cyclic: dict[str, Any] = {"name": "loop"}
+    cyclic["self"] = cyclic
+    detached_cyclic = _detach_safe(cyclic)
+    assert detached_cyclic is not cyclic
+    assert detached_cyclic["self"] is detached_cyclic
+    assert detached_cyclic["name"] == "loop"
+
+
+def test_freeze_usage_fast_path_matches_model_validate_parity() -> None:
+    """Fast exact-type usage freezing matches model_validate on dump, extras, and privates."""
+    from pydantic import ValidationError
+
+    from local_operator.session.frontend_state import (
+        _freeze_frontend_usage,
+        _freeze_usage,
+        _freeze_value,
+        _FrozenFrontendUsage,
+        _FrozenUsage,
+    )
+
+    def _legacy_freeze_usage(value: Usage) -> _FrozenUsage:
+        frozen = _FrozenUsage.model_validate(value.model_dump(mode="python"))
+        updates = {name: _freeze_value(item) for name, item in frozen.__dict__.items()}
+        for name, item in (frozen.model_extra or {}).items():
+            updates[name] = _freeze_value(item)
+        return frozen.model_copy(update=updates)
+
+    def _legacy_freeze_frontend_usage(value: FrontendUsage) -> _FrozenFrontendUsage:
+        frozen = _FrozenFrontendUsage.model_validate(value.model_dump(mode="python"))
+        updates = {name: _freeze_value(item) for name, item in frozen.__dict__.items()}
+        for name, item in (frozen.model_extra or {}).items():
+            updates[name] = _freeze_value(item)
+        return frozen.model_copy(update=updates)
+
+    raw_usage = Usage(
+        input_tokens=123,
+        output_tokens=45,
+        at_ms=1700000000,
+        billing_basis="api_key",
+        openai_long_context=True,
+        cost_components=[Usage(input_tokens=10, output_tokens=5)],
+    )
+    raw_usage._decode_window = (500, 20)
+    raw_usage._cache_diagnostics_id = "req-1"
+
+    fast_usage = _freeze_usage(raw_usage)
+    ref_usage = _legacy_freeze_usage(raw_usage)
+    assert type(fast_usage) is _FrozenUsage
+    assert fast_usage == ref_usage
+    assert fast_usage.model_dump(mode="json") == ref_usage.model_dump(mode="json")
+    assert fast_usage._decode_window is None
+    assert fast_usage._cache_diagnostics_id is None
+    with pytest.raises(ValidationError):
+        fast_usage.input_tokens = 0  # type: ignore[misc]
+
+    # Unset optional provenance stamps stay omitted on wire serialization.
+    minimal_usage = Usage(input_tokens=7, output_tokens=3)
+    fast_minimal = _freeze_usage(minimal_usage)
+    ref_minimal = _legacy_freeze_usage(minimal_usage)
+    assert fast_minimal == ref_minimal
+    assert fast_minimal.model_dump(mode="json") == ref_minimal.model_dump(mode="json")
+    assert "at_ms" not in fast_minimal.model_dump(mode="json")
+    assert "billing_basis" not in fast_minimal.model_dump(mode="json")
+    assert "openai_long_context" not in fast_minimal.model_dump(mode="json")
+
+    raw_frontend = FrontendUsage(
+        input_tokens=50,
+        output_tokens=10,
+        cost_components=[],
+        extra_nested={1: ["x", {"k": "v"}], "1": ["override"]},  # type: ignore[call-arg]
+    )
+    fast_frontend = _freeze_frontend_usage(raw_frontend)
+    ref_frontend = _legacy_freeze_frontend_usage(raw_frontend)
+    assert type(fast_frontend) is _FrozenFrontendUsage
+    assert fast_frontend == ref_frontend
+    assert fast_frontend.model_dump(mode="json") == ref_frontend.model_dump(mode="json")
+    with pytest.raises(ValidationError):
+        fast_frontend.output_tokens = 99  # type: ignore[misc]
+
+
+def test_lower_bound_serialized_exceeds_never_overestimates_exact_json_size() -> None:
+    """Lower bound must never report exceeds=True when exact JSON fits within limit."""
+    from local_operator.session.frontend_state import _lower_bound_serialized_exceeds
+
+    class _EmptyStr:
+        def __str__(self) -> str:
+            return ""
+
+    samples: list[Any] = [
+        None,
+        True,
+        False,
+        0,
+        -1,
+        10**18,
+        0.0,
+        1.25,
+        "",
+        "plain ascii " * 20,
+        'quotes " and \\ slashes \n\t\x00\x1f\x7f',
+        "unicode emoji 🚀 and CJK 中文",
+        [],
+        {},
+        [0, 1, True, False, None, ""],
+        (1, "two", [3]),
+        {"": 0},
+        {"a": 1, "b": [True, False, None, {"nested": "value"}]},
+        {2: 0, None: False, True: ""},
+        {"empty_custom": _EmptyStr(), "arr": [_EmptyStr(), _EmptyStr()]},
+    ]
+    for sample in samples:
+        exact = len(json.dumps(sample, default=str))
+        assert not _lower_bound_serialized_exceeds(sample, exact), f"overestimated {sample!r}"
+        assert not _lower_bound_serialized_exceeds(sample, exact + 1), f"overestimated {sample!r}"
+
+    # Verify the fast-path actually fires for large plain payloads when over limit.
+    big = {"details": {"blob": "x" * 5000}}
+    assert _lower_bound_serialized_exceeds(big, 1000)
+    assert not _lower_bound_serialized_exceeds(big, len(json.dumps(big)))
+
+    # Cyclic structures exceed any bounded limit cleanly (matching _live_row_cost fallback).
+    cyclic: dict[str, Any] = {}
+    cyclic["self"] = cyclic
+    assert _lower_bound_serialized_exceeds(cyclic, 100)
+
+
+def test_live_block_cost_matches_exact_live_row_cost() -> None:
+    """ASCII fast path in _live_block_cost must match _live_row_cost bit-for-bit."""
+    from local_operator.session.frontend_state import (
+        LIVE_EVENT_TEXT_FRAME_BUDGET_CHARS,
+        _live_block_cost,
+        _live_row_cost,
+    )
+
+    class _ExplodingStr:
+        def __str__(self) -> str:
+            raise RuntimeError("boom")
+
+    long_ascii = "abcdefghij" * 20  # 200 chars, hits > 128 fast path
+    blocks: list[dict[str, Any]] = [
+        {"type": "text", "text": "short"},
+        {"type": "text", "text": long_ascii},
+        {"type": "text", "text": long_ascii + '"'},
+        {"type": "text", "text": long_ascii + "\\"},
+        {"type": "text", "text": long_ascii + "\n"},
+        {"type": "text", "text": long_ascii + "\x00"},
+        {"type": "text", "text": long_ascii + "\x1f"},
+        {"type": "text", "text": long_ascii + "\x7f"},
+        {"type": "text", "text": long_ascii + "é"},
+        {"type": "text", "text": long_ascii, "extra": {"k": [1, True, None]}},
+        {"type": "image", "data": "a" * 300},
+    ]
+    for block in blocks:
+        expected = len(json.dumps(block, default=str))
+        assert _live_block_cost(block) == expected
+        assert _live_block_cost(block) == _live_row_cost(block)
+
+    # An unserializable sibling must still hit the fail-closed sentinel even when
+    # `text` qualifies for the plain-ASCII fast path.
+    exploding_block = {"type": "text", "text": long_ascii, "bad": _ExplodingStr()}
+    assert _live_block_cost(exploding_block) == LIVE_EVENT_TEXT_FRAME_BUDGET_CHARS + 1
+    assert _live_row_cost(exploding_block) == LIVE_EVENT_TEXT_FRAME_BUDGET_CHARS + 1
