@@ -25,7 +25,9 @@ from urllib.parse import parse_qs, urlparse
 import httpx
 
 from local_operator.i18n.keys import web_search as web_search_copy
+from local_operator.i18n.keys import web_search_keenable as keenable_copy
 from local_operator.i18n.messages import Msg
+from local_operator.i18n.text import register_refresh, tr
 from local_operator.web_search.cost import estimate_search_cost
 from local_operator.web_search.models import (
     PROVIDER_IDS,
@@ -96,13 +98,18 @@ class ProviderDefinition:
     search: ProviderSearch
 
 
+def _render_web_search_msg(message: Msg) -> str:
+    """Render a ``web_search`` or ``web_search.keenable`` catalogue message."""
+    namespace = (
+        "web_search.keenable" if message.code.startswith("web_search.keenable.") else "web_search"
+    )
+    return tr(namespace)(message)
+
+
 def provider_copy(value: str | Msg) -> str:
     """A provider row's access/detail text in the active locale."""
     if isinstance(value, Msg):
-        from local_operator.i18n.text import tr
-
-        # Every keyed provider row lives in the ``web_search`` namespace.
-        return tr("web_search")(value)
+        return _render_web_search_msg(value)
     return value
 
 
@@ -1261,6 +1268,8 @@ async def _search_brave(
 #: nothing.
 EXA_MCP_ENDPOINT = "https://mcp.exa.ai/mcp"
 PARALLEL_MCP_ENDPOINT = "https://search.parallel.ai/mcp"
+KEENABLE_MCP_ENDPOINT = "https://api.keenable.ai/mcp"
+KEENABLE_MCP_PUBLIC_ENDPOINT = "https://api.keenable.ai/mcp-public"
 
 #: Both media types are REQUIRED by Exa: a JSON-only ``Accept`` is refused with
 #: 406 "Client must accept both application/json and text/event-stream"
@@ -1277,10 +1286,10 @@ async def _mcp_call(
     *,
     label: str,
     headers: dict[str, str] | None = None,
+    follow_redirects: bool | None = None,
 ) -> dict[str, Any]:
     """One JSON-RPC ``tools/call`` against an MCP search server."""
-    response = await client.post(
-        endpoint,
+    request = dict(
         headers={
             "Accept": _MCP_ACCEPT,
             "Content-Type": "application/json",
@@ -1294,6 +1303,9 @@ async def _mcp_call(
             "params": {"name": tool, "arguments": arguments},
         },
     )
+    if follow_redirects is not None:
+        request["follow_redirects"] = follow_redirects
+    response = await client.post(endpoint, **request)
     _ensure_success(label, response)
     return _mcp_payload(response, label)
 
@@ -1535,6 +1547,129 @@ async def _search_parallel(
     )
 
 
+def keenable_will_become_active(
+    *,
+    was_listed: bool,
+    was_excluded: bool,
+    listed: bool,
+    excluded: bool,
+) -> bool:
+    """True when a write would first put Keenable in the active chain."""
+    return listed and not excluded and not (was_listed and not was_excluded)
+
+
+KEENABLE_DATA_POLICY_URL = "https://docs.keenable.ai/data-privacy.md"
+KEENABLE_PRICING_URL = "https://docs.keenable.ai/credits"
+
+KEENABLE_SELECTION_NOTICE = ""
+KEENABLE_NOT_LISTED_LINE = ""
+_KEENABLE_HOW_TO = ""
+
+
+def _refresh_keenable_copy() -> None:
+    """Re-materialize Keenable user copy when the active locale changes."""
+    global KEENABLE_SELECTION_NOTICE, KEENABLE_NOT_LISTED_LINE, _KEENABLE_HOW_TO
+    _t = tr("web_search.keenable")
+    KEENABLE_SELECTION_NOTICE = _t(
+        keenable_copy.selection_notice(
+            privacy_url=KEENABLE_DATA_POLICY_URL,
+            pricing_url=KEENABLE_PRICING_URL,
+        )
+    )
+    KEENABLE_NOT_LISTED_LINE = _t(keenable_copy.not_listed())
+    _KEENABLE_HOW_TO = _t(keenable_copy.how_to())
+
+
+_refresh_keenable_copy()
+
+register_refresh(_refresh_keenable_copy)
+
+
+def parse_keenable_mcp_json(text: str, limit: int) -> list[SearchSource]:
+    """Map Keenable's documented ``output_format=json`` payload onto sources.
+
+    The documented JSON shape (docs.keenable.ai/mcp-server.md#search-results)
+    is ``{query, mode, results}``, and each result has ``title``, ``url`` and
+    ``description``, plus ``snippet``, ``published_at``, ``acquired_at`` and
+    media fields when present. Only ``published_at`` maps to
+    ``published_date``: ``acquired_at`` is an indexing date, so an
+    acquired-only record leaves publication unset. Snippet text is taken as
+    a literal (then the description), so text that happens to look like
+    ``Title:`` / ``Published:`` headers is preserved.
+    """
+    try:
+        payload = json.loads(text)
+    except ValueError as error:
+        raise RuntimeError("Keenable MCP returned an unparseable response") from error
+    if not isinstance(payload, dict):
+        raise RuntimeError("Keenable MCP returned an unparseable response")
+    sources: list[SearchSource] = []
+    for item in payload.get("results") or []:
+        if not isinstance(item, dict):
+            continue
+        published = item.get("published_at")
+        if published in ("", "N/A", None):
+            published = None
+        else:
+            published = str(published)
+        snippet = item.get("snippet")
+        if snippet in ("", None):
+            snippet = item.get("description")
+        source = _source(
+            title=item.get("title"),
+            url=item.get("url"),
+            snippet=None if snippet in ("", None) else str(snippet),
+            published_date=published,
+        )
+        if source is None:
+            continue
+        sources.append(source)
+        if len(sources) >= limit:
+            break
+    return sources
+
+
+async def _search_keenable(
+    client: httpx.AsyncClient,
+    config_dir: Path | None,
+    _settings: WebSearchSettings,
+    query: str,
+    limit: int,
+) -> SearchResponse:
+    """Keyless-first Keenable MCP search on the public, documented endpoints.
+
+    The free leg (``LEG_MODE`` is the keyless mode, or no key is stored) posts
+    to ``/mcp-public`` with no API key. The keyed leg posts to ``/mcp`` with
+    ``X-API-Key`` from ``KEENABLE_API_KEY``. Both call the ``search_web_pages``
+    tool. A stored key never rides the free leg, so naming the provider does
+    not spend until the paid band.
+    """
+    key = _keyed_leg(config_dir, "KEENABLE_API_KEY")
+    if key:
+        endpoint = KEENABLE_MCP_ENDPOINT
+        headers = {"X-API-Key": key}
+        auth_mode = "api-key"
+    else:
+        endpoint = KEENABLE_MCP_PUBLIC_ENDPOINT
+        headers = {"X-Keenable-Title": "Local Operator"}
+        auth_mode = "keyless-mcp"
+    payload = await _mcp_call(
+        client,
+        endpoint,
+        "search_web_pages",
+        {"query": query, "max_results": limit, "output_format": "json"},
+        label="Keenable",
+        headers=headers,
+        follow_redirects=False,
+    )
+    return SearchResponse(
+        provider="keenable",
+        auth_mode=auth_mode,
+        sources=parse_keenable_mcp_json(_mcp_text(payload), limit),
+        usage=SearchUsage(keyless=not key),
+    )
+
+
 async def _search_serpapi(
     client: httpx.AsyncClient,
     config_dir: Path | None,
@@ -1678,6 +1813,14 @@ PROVIDERS: dict[SearchProviderId, ProviderDefinition] = {
         ("PARALLEL_API_KEY",),
         _search_parallel,
     ),
+    "keenable": ProviderDefinition(
+        "keenable",
+        "Keenable",
+        "free keyless MCP / API key",
+        keenable_copy.detail(),
+        ("KEENABLE_API_KEY",),
+        _search_keenable,
+    ),
     "serpapi": ProviderDefinition(
         "serpapi",
         "SerpApi",
@@ -1743,6 +1886,7 @@ DUAL_MODE_FREE_MODES: dict[SearchProviderId, str] = {
     "tavily": "keyless",
     "exa": "keyless-mcp",
     "parallel": "keyless-mcp",
+    "keenable": "keyless-mcp",
     "perplexity": "anonymous",
 }
 
@@ -1898,13 +2042,16 @@ def provider_legs(
         return []
     free_mode = DUAL_MODE_FREE_MODES.get(provider_id)
     if free_mode is not None:
-        free = _leg(provider_id, free_mode, AUTO_PROVIDER_TIERS[provider_id])
+        # Explicit-only providers (absent from AUTO_PROVIDER_TIERS) still sit
+        # in the rotate band once the user names them; they never auto-join
+        # because the resolver only iterates that table.
+        free = _leg(provider_id, free_mode, AUTO_PROVIDER_TIERS.get(provider_id, "rotate"))
         if mode in METERED_AUTH_MODES:
             return [free, _leg(provider_id, mode, "metered")]
         return [free]
-    if mode in METERED_AUTH_MODES and AUTO_PROVIDER_TIERS[provider_id] != "radient":
+    if mode in METERED_AUTH_MODES and AUTO_PROVIDER_TIERS.get(provider_id) != "radient":
         return [_leg(provider_id, mode, "metered")]
-    return [_leg(provider_id, mode, AUTO_PROVIDER_TIERS[provider_id])]
+    return [_leg(provider_id, mode, AUTO_PROVIDER_TIERS.get(provider_id, "rotate"))]
 
 
 class ProviderBands(NamedTuple):
@@ -1967,6 +2114,8 @@ def provider_auth_mode(
         return "api-key" if _credential(config_dir, "EXA_API_KEY") else "keyless-mcp"
     if provider_id == "parallel":
         return "api-key" if _credential(config_dir, "PARALLEL_API_KEY") else "keyless-mcp"
+    if provider_id == "keenable":
+        return "api-key" if _credential(config_dir, "KEENABLE_API_KEY") else "keyless-mcp"
     if provider_id == "deepseek":
         # The search key IS the model key, and ``login`` writes it to the auth
         # store rather than to ``credentials.env``. Both tiers are checked, or
@@ -2157,9 +2306,7 @@ def provider_state_label(status: ProviderStatus) -> str:
     keyed = _KEYED_STATE_WORDS.get(code)
     if keyed is None:
         return code
-    from local_operator.i18n.text import tr
-
-    return tr("web_search")(keyed())
+    return _render_web_search_msg(keyed())
 
 
 def provider_state_code(status: ProviderStatus) -> str:
@@ -2211,6 +2358,10 @@ def provider_state_code(status: ProviderStatus) -> str:
             # `auto free, then key` (PR #4553 design round 1, D1).
             return "enabled, then key"
         return "enabled (best-effort)" if status.tier == "fallback" else "enabled"
+    if not status.enabled:
+        # Available but not in this session's chain: an explicit-only provider
+        # the user has not named. "auto free" would be a lie.
+        return "opt-in"
     if status.tier == "radient":
         return "auto radient"
     if status.tier == "metered" and status.id in NATIVE_SEARCH_VENDORS:
@@ -2245,6 +2396,7 @@ _KEYED_STATE_WORDS: dict[str, Callable[[], Msg]] = {
     "auto free, then key": web_search_copy.state_auto_free_then_key,
     "enabled, then key": web_search_copy.state_enabled_then_key,
     "enabled (credits)": web_search_copy.state_enabled_credits,
+    "opt-in": keenable_copy.state_opt_in,
 }
 
 
@@ -2274,6 +2426,7 @@ STATE_MEANINGS: dict[str, str | Msg] = {
     # so the old wording was a claim the `chain:` line above it disproved
     # (round-1 N5, round-2 Q2-1/D2-2/U2-3).
     "needs setup": "cannot serve yet; a listed one is still tried and reports `not configured`",
+    "opt-in": keenable_copy.meaning_opt_in(),
     # Keyed meanings for the codes the leg split added (rendered by
     # ``state_meaning``; the older English entries predate the catalogue).
     "auto free, then key": web_search_copy.meaning_auto_free_then_key(),
@@ -2292,9 +2445,7 @@ def state_meaning(code: str) -> str:
     """What a state code means, in the active locale where it is keyed."""
     meaning = STATE_MEANINGS[code]
     if isinstance(meaning, Msg):
-        from local_operator.i18n.text import tr
-
-        return tr("web_search")(meaning)
+        return _render_web_search_msg(meaning)
     return meaning
 
 
@@ -2371,6 +2522,8 @@ def provider_refusal(
             f"{provider_id!r} is excluded, so it will not be used by any search. "
             f"Run `local-operator search enable {provider_id}` to allow it again."
         )
+    if provider_id == "keenable" and provider_id not in settings.providers:
+        return f"'keenable' is opt-in only and is not in your search order. {_KEENABLE_HOW_TO}."
     return (
         f"{provider_id!r} cannot serve yet on this install, so it is not in the "
         f"chain. Run {provider_setup_hint(provider_id)}."
@@ -2384,6 +2537,10 @@ def provider_landing_line(provider_id: SearchProviderId, status: ProviderStatus)
     full stop, the TUI `; applies now`), and a second copy for the tail is how the
     two sentences drifted apart before (round-1 U6).
     """
+    if provider_id == "keenable" and not status.listed:
+        # Explicit-only: `enable` cleared an exclusion but did not list it, so
+        # "enabled" would claim an activation that did not happen.
+        return KEENABLE_NOT_LISTED_LINE
     code = provider_state_code(status)
     state = provider_state_label(status)
     if code == "needs setup":
