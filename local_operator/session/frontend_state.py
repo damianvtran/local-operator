@@ -2006,60 +2006,46 @@ _LIVE_ROW_COST_ENCODER = json.JSONEncoder(default=str).encode
 _ASCII_JSON_ESCAPE_RE = re.compile(r'[\x00-\x1f\x7f"\\]')
 
 
-def _freeze_value(value: Any, *, detach: bool = False) -> Any:
+def _freeze_value(value: Any) -> Any:
     value_type = type(value)
     if value is None or value_type in _ATOMIC_FREEZE_TYPES:
         return value
-    if value_type is _FrozenSequence or value_type is _FrozenMapping:
+    if (
+        value_type is _FrozenSequence
+        or value_type is _FrozenMapping
+        or value_type is _FrozenUsage
+        or value_type is _FrozenFrontendUsage
+    ):
         return value
-    if value_type is _FrozenUsage:
-        return (
-            _clone_frozen_usage(value, _FrozenUsage, detach=True, preserve_private=True)
-            if detach
-            else value
-        )
-    if value_type is _FrozenFrontendUsage:
-        return (
-            _clone_frozen_usage(value, _FrozenFrontendUsage, detach=True, preserve_private=True)
-            if detach
-            else value
-        )
     if value_type is dict:
         if all(type(key) is str for key in value):
             return tuple.__new__(
-                _FrozenMapping,
-                tuple((key, _freeze_value(item, detach=detach)) for key, item in value.items()),
+                _FrozenMapping, tuple((key, _freeze_value(item)) for key, item in value.items())
             )
-        return _FrozenMapping(
-            {str(key): _freeze_value(item, detach=detach) for key, item in value.items()}
-        )
+        return _FrozenMapping({str(key): _freeze_value(item) for key, item in value.items()})
     if value_type is list:
-        return tuple.__new__(
-            _FrozenSequence, tuple(_freeze_value(item, detach=detach) for item in value)
-        )
+        return tuple.__new__(_FrozenSequence, tuple(_freeze_value(item) for item in value))
     if value_type is tuple:
-        return tuple(_freeze_value(item, detach=detach) for item in value)
+        return tuple(_freeze_value(item) for item in value)
     if value_type is FrontendUsage:
-        return _freeze_frontend_usage(value, detach=detach)
+        return _freeze_frontend_usage(value)
     if value_type is Usage:
-        return _freeze_usage(value, detach=detach)
+        return _freeze_usage(value)
     if isinstance(value, (str, int, float, bool, bytes)):
         return value
     if isinstance(value, (_FrozenSequence, _FrozenMapping)):
         return value
     if isinstance(value, FrontendUsage):
-        return _freeze_frontend_usage(value, detach=detach)
+        return _freeze_frontend_usage(value)
     if isinstance(value, Usage):
-        return _freeze_usage(value, detach=detach)
+        return _freeze_usage(value)
     if isinstance(value, BaseModel):
         # Unknown future job extras have no stable attribute contract. Preserve
         # all their data as a recursively immutable mapping rather than sharing
         # a mutable model the older follower cannot know how to freeze safely.
-        return _freeze_value(value.model_dump(mode="python"), detach=detach)
+        return _freeze_value(value.model_dump(mode="python"))
     if isinstance(value, MutableMapping):
-        return _FrozenMapping(
-            {str(key): _freeze_value(item, detach=detach) for key, item in value.items()}
-        )
+        return _FrozenMapping({str(key): _freeze_value(item) for key, item in value.items()})
     if isinstance(value, bytearray):
         # bytearray is the remaining built-in mutable container accepted by an
         # unconstrained extra; bytes preserves its Pydantic JSON string shape.
@@ -2067,16 +2053,16 @@ def _freeze_value(value: Any, *, detach: bool = False) -> Any:
     if isinstance(value, memoryview):
         return bytes(value)
     if isinstance(value, (MutableSequence, deque)):
-        return _FrozenSequence(_freeze_value(item, detach=detach) for item in value)
+        return _FrozenSequence(_freeze_value(item) for item in value)
     if isinstance(value, MutableSet):
         # ``frozenset`` preserves set equality/membership and Pydantic's JSON
         # serializer emits the same array shape as a mutable set. Nested values
         # are frozen first so a hashable mutable wrapper cannot retain an alias.
-        return frozenset(_freeze_value(item, detach=detach) for item in value)
+        return frozenset(_freeze_value(item) for item in value)
     if isinstance(value, tuple):
-        return tuple(_freeze_value(item, detach=detach) for item in value)
+        return tuple(_freeze_value(item) for item in value)
     if isinstance(value, frozenset):
-        return frozenset(_freeze_value(item, detach=detach) for item in value)
+        return frozenset(_freeze_value(item) for item in value)
     # Closed boundary: Pydantic is the wire serializer, so anything beyond the
     # known fast paths is admitted only if that serializer can reduce it to JSON
     # values. Dataclasses/namedtuples become mappings/lists; datetime/path/enums
@@ -2090,7 +2076,72 @@ def _freeze_value(value: Any, *, detach: bool = False) -> Any:
         ) from exc
     if serialized is value:
         raise TypeError(f"unsupported canonical frontend value: {type(value).__qualname__}")
-    return _freeze_value(serialized, detach=detach)
+    return _freeze_value(serialized)
+
+
+def _freeze_detached_value(value: Any) -> Any:
+    """Like :func:`_freeze_value`, but always clones owning Pydantic usage shells.
+
+    Kept separate from :func:`_freeze_value` so the module-global 1-arg
+    ``_freeze_value`` / ``_freeze_usage`` contracts (and their test spies) stay
+    unchanged.
+    """
+    value_type = type(value)
+    if (
+        value is None
+        or value_type in _ATOMIC_FREEZE_TYPES
+        or value_type is _FrozenSequence
+        or value_type is _FrozenMapping
+    ):
+        return value
+    if value_type is _FrozenUsage:
+        return _clone_frozen_usage(value, _FrozenUsage, detach=True, preserve_private=True)
+    if value_type is _FrozenFrontendUsage:
+        return _clone_frozen_usage(value, _FrozenFrontendUsage, detach=True, preserve_private=True)
+    if value_type is dict:
+        if all(type(key) is str for key in value):
+            return tuple.__new__(
+                _FrozenMapping,
+                tuple((key, _freeze_detached_value(item)) for key, item in value.items()),
+            )
+        return _FrozenMapping(
+            {str(key): _freeze_detached_value(item) for key, item in value.items()}
+        )
+    if value_type is list:
+        return tuple.__new__(_FrozenSequence, tuple(_freeze_detached_value(item) for item in value))
+    if value_type is tuple:
+        return tuple(_freeze_detached_value(item) for item in value)
+    if value_type is FrontendUsage:
+        return _freeze_detached_frontend_usage(value)
+    if value_type is Usage:
+        return _freeze_detached_usage(value)
+    if isinstance(value, (str, int, float, bool, bytes)):
+        return value
+    if isinstance(value, (_FrozenSequence, _FrozenMapping)):
+        return value
+    if isinstance(value, FrontendUsage):
+        return _freeze_detached_frontend_usage(value)
+    if isinstance(value, Usage):
+        return _freeze_detached_usage(value)
+    if isinstance(value, BaseModel):
+        return _freeze_detached_value(value.model_dump(mode="python"))
+    if isinstance(value, MutableMapping):
+        return _FrozenMapping(
+            {str(key): _freeze_detached_value(item) for key, item in value.items()}
+        )
+    if isinstance(value, bytearray):
+        return bytes(value)
+    if isinstance(value, memoryview):
+        return bytes(value)
+    if isinstance(value, (MutableSequence, deque)):
+        return _FrozenSequence(_freeze_detached_value(item) for item in value)
+    if isinstance(value, MutableSet):
+        return frozenset(_freeze_detached_value(item) for item in value)
+    if isinstance(value, tuple):
+        return tuple(_freeze_detached_value(item) for item in value)
+    if isinstance(value, frozenset):
+        return frozenset(_freeze_detached_value(item) for item in value)
+    return _freeze_value(value)
 
 
 def _is_frozen_value(value: Any) -> bool:
@@ -3204,17 +3255,17 @@ def _freeze_detached_job(job: "JobState") -> "JobState":
         _mark_frozen_job(detached)
         return detached
     values = {
-        name: _freeze_value(value, detach=True)
+        name: _freeze_detached_value(value)
         for name, value in job.__dict__.items()
         if name not in {"usage", "descendant_usage"}
     }
-    values["usage"] = _freeze_usage(job.usage, detach=True) if job.usage is not None else None
+    values["usage"] = _freeze_detached_usage(job.usage) if job.usage is not None else None
     values["descendant_usage"] = tuple.__new__(
         _FrozenSequence,
-        tuple(_freeze_frontend_usage(component, detach=True) for component in job.descendant_usage),
+        tuple(_freeze_detached_frontend_usage(component) for component in job.descendant_usage),
     )
     for name, value in (job.model_extra or {}).items():
-        values[name] = _freeze_value(value, detach=True)
+        values[name] = _freeze_detached_value(value)
     frozen = job.model_copy(update=values)
     _mark_frozen_job(frozen)
     return frozen
@@ -3773,6 +3824,7 @@ def _clone_frozen_usage(
     obj = object.__new__(target_cls)
     src_dict = value.__dict__
     new_dict = src_dict.copy()
+    freeze_item = _freeze_detached_value if detach else _freeze_value
     for name, item in src_dict.items():
         if item is not None and type(item) not in _ATOMIC_FREEZE_TYPES:
             if name == "cost_components":
@@ -3781,22 +3833,18 @@ def _clone_frozen_usage(
                 elif detach:
                     new_dict[name] = tuple.__new__(
                         _FrozenSequence,
-                        tuple(_freeze_value(component, detach=True) for component in item),
+                        tuple(_freeze_detached_value(component) for component in item),
                     )
                 else:
                     new_dict[name] = _freeze_value(item)
             else:
-                new_dict[name] = _freeze_value(item, detach=detach)
+                new_dict[name] = freeze_item(item)
     object.__setattr__(obj, "__dict__", new_dict)
     extras = value.__pydantic_extra__
     object.__setattr__(
         obj,
         "__pydantic_extra__",
-        (
-            {name: _freeze_value(item, detach=detach) for name, item in extras.items()}
-            if extras
-            else {}
-        ),
+        {name: freeze_item(item) for name, item in extras.items()} if extras else {},
     )
     object.__setattr__(obj, "__pydantic_fields_set__", set(value.__pydantic_fields_set__))
     if preserve_private:
@@ -3856,39 +3904,55 @@ def _clone_frozen_usage_shell(value: _FrozenUsage | _FrozenFrontendUsage) -> Any
     return obj
 
 
-def _freeze_usage(value: Usage, *, detach: bool = False) -> _FrozenUsage:
-    if type(value) is _FrozenUsage:
-        return (
-            _clone_frozen_usage(value, _FrozenUsage, detach=True, preserve_private=True)
-            if detach
-            else value
-        )
+def _freeze_usage(value: Usage) -> _FrozenUsage:
     if isinstance(value, _FrozenUsage):
-        return copy.deepcopy(value) if detach else value
+        return value
     if type(value) is Usage:
-        return _clone_frozen_usage(value, _FrozenUsage, detach=detach)
+        return _clone_frozen_usage(value, _FrozenUsage)
     frozen = _FrozenUsage.model_validate(value.model_dump(mode="python"))
-    updates = {name: _freeze_value(item, detach=detach) for name, item in frozen.__dict__.items()}
+    updates = {name: _freeze_value(item) for name, item in frozen.__dict__.items()}
     for name, item in (frozen.model_extra or {}).items():
-        updates[name] = _freeze_value(item, detach=detach)
+        updates[name] = _freeze_value(item)
     return frozen.model_copy(update=updates)
 
 
-def _freeze_frontend_usage(value: FrontendUsage, *, detach: bool = False) -> _FrozenFrontendUsage:
-    if type(value) is _FrozenFrontendUsage:
-        return (
-            _clone_frozen_usage(value, _FrozenFrontendUsage, detach=True, preserve_private=True)
-            if detach
-            else value
-        )
-    if isinstance(value, _FrozenFrontendUsage):
-        return copy.deepcopy(value) if detach else value
-    if type(value) is FrontendUsage:
-        return _clone_frozen_usage(value, _FrozenFrontendUsage, detach=detach)
-    frozen = _FrozenFrontendUsage.model_validate(value.model_dump(mode="python"))
-    updates = {name: _freeze_value(item, detach=detach) for name, item in frozen.__dict__.items()}
+def _freeze_detached_usage(value: Usage) -> _FrozenUsage:
+    if type(value) is _FrozenUsage:
+        return _clone_frozen_usage(value, _FrozenUsage, detach=True, preserve_private=True)
+    if isinstance(value, _FrozenUsage):
+        return copy.deepcopy(value)
+    if type(value) is Usage:
+        return _clone_frozen_usage(value, _FrozenUsage, detach=True)
+    frozen = _FrozenUsage.model_validate(value.model_dump(mode="python"))
+    updates = {name: _freeze_detached_value(item) for name, item in frozen.__dict__.items()}
     for name, item in (frozen.model_extra or {}).items():
-        updates[name] = _freeze_value(item, detach=detach)
+        updates[name] = _freeze_detached_value(item)
+    return frozen.model_copy(update=updates)
+
+
+def _freeze_frontend_usage(value: FrontendUsage) -> _FrozenFrontendUsage:
+    if isinstance(value, _FrozenFrontendUsage):
+        return value
+    if type(value) is FrontendUsage:
+        return _clone_frozen_usage(value, _FrozenFrontendUsage)
+    frozen = _FrozenFrontendUsage.model_validate(value.model_dump(mode="python"))
+    updates = {name: _freeze_value(item) for name, item in frozen.__dict__.items()}
+    for name, item in (frozen.model_extra or {}).items():
+        updates[name] = _freeze_value(item)
+    return frozen.model_copy(update=updates)
+
+
+def _freeze_detached_frontend_usage(value: FrontendUsage) -> _FrozenFrontendUsage:
+    if type(value) is _FrozenFrontendUsage:
+        return _clone_frozen_usage(value, _FrozenFrontendUsage, detach=True, preserve_private=True)
+    if isinstance(value, _FrozenFrontendUsage):
+        return copy.deepcopy(value)
+    if type(value) is FrontendUsage:
+        return _clone_frozen_usage(value, _FrozenFrontendUsage, detach=True)
+    frozen = _FrozenFrontendUsage.model_validate(value.model_dump(mode="python"))
+    updates = {name: _freeze_detached_value(item) for name, item in frozen.__dict__.items()}
+    for name, item in (frozen.model_extra or {}).items():
+        updates[name] = _freeze_detached_value(item)
     return frozen.model_copy(update=updates)
 
 
@@ -4784,7 +4848,7 @@ class _FollowerTrajectoryWindows:
 def _clone_public_model(value: Any) -> Any:
     value_type = type(value)
     if value_type is _FrozenUsage or value_type is _FrozenFrontendUsage:
-        return _clone_frozen_usage_shell(value)
+        return _detach_safe(value)
     if isinstance(value, BaseModel):
         return copy.deepcopy(value)
     return value
