@@ -5768,9 +5768,9 @@ def test_ci_lint_scopes_pull_requests_to_changed_python_files_and_falls_back_saf
     out_none, _, _ = _run_lint_targets(step_script, repo, tmp_path / "none", event="pull_request")
     assert out_none["mode"] == "none"
 
-    # 5. Touching any lint config or ci.yml falls back to `mode=full`;
+    # 5. Touching any unconditional lint config or ci.yml falls back to `mode=full`;
     #    mutating FULL_FALLBACK_PATHS to drop that path must break the fallback.
-    for cfg_rel in ("pyproject.toml", ".flake8", ".github/workflows/ci.yml"):
+    for cfg_rel in (".flake8", ".github/workflows/ci.yml"):
         cfg_path = repo / cfg_rel
         cfg_path.parent.mkdir(parents=True, exist_ok=True)
         existing = cfg_path.read_text(encoding="utf-8") if cfg_path.exists() else ""
@@ -5791,6 +5791,75 @@ def test_ci_lint_scopes_pull_requests_to_changed_python_files_and_falls_back_saf
         assert (
             out_mut["mode"] == "changed"
         ), f"mutation control failed: removing {cfg_rel} still yielded full"
+
+    # 6. pyproject.toml edits stay scoped when only non-lint metadata (version,
+    #    dependencies, comments) changes, but fall back to `mode=full` when any
+    #    lint-relevant section changes or TOML parsing fails (with mutation controls).
+    pyproject_path = repo / "pyproject.toml"
+    base_pyproject = pyproject_path.read_text(encoding="utf-8")
+
+    # 6a. Non-lint pyproject.toml edit alone -> mode=none; paired with .py -> mode=changed.
+    pyproject_path.write_text(base_pyproject + "\n# dependency metadata touch\n", encoding="utf-8")
+    _commit_all(repo, "chore: non-lint pyproject touch only")
+    out_pyproj_none, _, _ = _run_lint_targets(
+        step_script, repo, tmp_path / "pyproj-non-lint-none", event="pull_request"
+    )
+    assert out_pyproj_none["mode"] == "none"
+
+    non_lint_dep = base_pyproject.replace('version = "', '# dep-touch\nversion = "', 1)
+    pyproject_path.write_text(non_lint_dep, encoding="utf-8")
+    (repo / "local_operator" / "foo.py").write_text("x = 42\n", encoding="utf-8")
+    _commit_all(repo, "feat: non-lint pyproject edit + python file")
+    out_pyproj_changed, _, lists_pyproj = _run_lint_targets(
+        step_script, repo, tmp_path / "pyproj-non-lint-changed", event="pull_request"
+    )
+    assert out_pyproj_changed["mode"] == "changed"
+    assert lists_pyproj["black"] == ["local_operator/foo.py"]
+    assert lists_pyproj["isort"] == ["local_operator/foo.py"]
+
+    # 6b. Lint-section edits in pyproject.toml fall back to mode=full (mutation controlled).
+    lint_section_cases = (
+        ("black", "line-length = 100", "line-length = 88"),
+        ("isort", 'profile = "black"', 'profile = "attrs"'),
+        ("requires-python", 'requires-python = ">=3.12"', 'requires-python = ">=3.13"'),
+    )
+    for idx, (key_name, old_snip, new_snip) in enumerate(lint_section_cases, start=1):
+        current = pyproject_path.read_text(encoding="utf-8")
+        assert old_snip in current, f"expected {old_snip!r} in fixture pyproject.toml"
+        pyproject_path.write_text(current.replace(old_snip, new_snip, 1), encoding="utf-8")
+        (repo / "local_operator" / "foo.py").write_text(f"x = {idx + 100}\n", encoding="utf-8")
+        _commit_all(repo, f"chore: edit pyproject {key_name}")
+
+        out_sec, _, _ = _run_lint_targets(
+            step_script, repo, tmp_path / f"pyproj-sec-{key_name}", event="pull_request"
+        )
+        assert out_sec == {"mode": "full"}, f"editing {key_name} did not fall back to mode=full"
+
+        mutated_sec = step_script.replace(f'    "{key_name}",\n', "")
+        assert mutated_sec != step_script, f"expected {key_name!r} in pyproject lint keys"
+        out_sec_mut, _, _ = _run_lint_targets(
+            mutated_sec, repo, tmp_path / f"pyproj-sec-mut-{key_name}", event="pull_request"
+        )
+        assert (
+            out_sec_mut["mode"] == "changed"
+        ), f"mutation control failed: removing {key_name} still yielded full"
+
+        # Restore valid base pyproject before next case so diffs stay single-section.
+        pyproject_path.write_text(base_pyproject, encoding="utf-8")
+        _commit_all(repo, f"chore: restore pyproject after {key_name}")
+
+    # 6c. Malformed TOML in pyproject.toml fails open to mode=full with a warning.
+    pyproject_path.write_text("[tool.black\nbroken = true\n", encoding="utf-8")
+    (repo / "local_operator" / "foo.py").write_text("x = 999\n", encoding="utf-8")
+    _commit_all(repo, "chore: malformed pyproject.toml")
+    out_bad, proc_bad, _ = _run_lint_targets(
+        step_script, repo, tmp_path / "pyproj-malformed", event="pull_request"
+    )
+    assert out_bad == {"mode": "full"} and "::warning" in proc_bad.stdout
+
+    # 7. Full-tree isort uses parallel workers (-j -1) so 5k-file sweeps stay fast.
+    isort_step = next(s for s in steps if s.get("name") == "Run isort")
+    assert "isort --check --diff -j -1 ." in str(isort_step.get("run") or "")
 
 
 def _helpdesk_reconcile_timeout_problems(doc: Mapping[str, Any]) -> list[str]:
