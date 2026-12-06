@@ -31,7 +31,7 @@ dependencies = [
     # flows; pydantic is the schema layer the whole harness is typed against.
     # Exact environment routing uses one isolated HTTPX mount-pattern
     # compatibility seam; verify proxy parity before widening this range.
-    "httpx>=0.27,<0.29",
+    "httpx>=0.27,<0.30",
     # Listing deadlines wrap public network-backend APIs rather than httpx's
     # private pools. Declare that direct contract instead of a transitive import.
     "httpcore>=1.0.9,<2",
