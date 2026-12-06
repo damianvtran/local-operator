@@ -57,9 +57,15 @@ GOOGLE_AUTHORIZE_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 GOOGLE_ISSUERS = ("https://accounts.google.com", "accounts.google.com")
 
-#: Dark-build client IDs; real native-client IDs are wired under operator gate B-2.
-DEFAULT_GOOGLE_CLIENT_ID = "radient-vault-lop-google-native"
-DEFAULT_MICROSOFT_CLIENT_ID = "radient-vault-lop-microsoft-native"
+#: Production native desktop OAuth 2.0 public client IDs (B-2, 2026-12-06; zero secrets).
+#: Google: ``Radient Vault CLI Enrol (lop)``, Desktop app, GCP project ``778402241192``
+#: (distinct from web login and approval clients).
+DEFAULT_GOOGLE_CLIENT_ID = (
+    "778402241192-b3hj7611pah7icu2q94grn8hu8k8si2n.apps.googleusercontent.com"
+)
+#: Microsoft Entra: ``Radient Vault CLI Enrol (lop)``, multitenant public native desktop
+#: app with zero client secrets (distinct from ``ce6f7818-fa68-4063-ae88-5c4888bc4f9f``).
+DEFAULT_MICROSOFT_CLIENT_ID = "3e145baf-714f-40bd-af80-1b537331d7e0"
 
 FORBIDDEN_MICROSOFT_TENANTS = frozenset({"common", "organizations", "consumers"})
 MICROSOFT_TENANT_GUID_RE = re.compile(

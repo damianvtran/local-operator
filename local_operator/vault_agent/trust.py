@@ -10,9 +10,10 @@ SECURITY INVARIANTS (Spec §4.3 & §5.4):
   and ``ae``). Any rollback or corrupt HWM file fails closed.
 * Withheld bootstrap/KRL/floor on an epoch bump fails closed — never downgrades
   to unsigned objects or Gen 1.
-* Production ``RELEASE_ROOT_PK`` is pinned per release (dark build leaves it
-  ``None``, which fails closed until the B-1 root ceremony pins the real key).
-  Test/fixture overrides are injected ONLY via explicit Python constructor DI
+* Production ``RELEASE_ROOT_PK`` is pinned per release from the 2026-12-06
+  offline Ed25519 root ceremony (public key only; zero secret material).
+  Explicit ``TrustAnchor(root_pk=None)`` still fails closed. Test/fixture
+  overrides are injected ONLY via explicit Python constructor DI
   (``TrustAnchor(root_pk=...)``), never via CLI flags or environment variables.
 """
 
@@ -34,10 +35,12 @@ from typing import Any, Final
 
 from local_operator.vault_agent import crypto, wire
 
-#: Release-pinned 32-byte Ed25519 root public key. Left ``None`` in the dark
-#: build until the operator-authorized B-1 root ceremony pins the production key;
-#: ``TrustAnchor.default()`` fails closed while unpinned.
-RELEASE_ROOT_PK: Final[bytes | None] = None
+#: Release-pinned 32-byte Ed25519 root public key from the 2026-12-06 production
+#: offline root ceremony (B-1; public key only, zero secret material).
+#: Explicit ``TrustAnchor(root_pk=None)`` continues to fail closed.
+RELEASE_ROOT_PK: Final[bytes | None] = bytes.fromhex(
+    "d03080aa3a393688fa2d07774177fcb8efbab37e0da523e172f8fdb414d9f3e8"
+)
 RELEASE_MIN_KRL_EPOCH: Final[int] = 1
 RELEASE_MIN_FLOOR_SERIAL: Final[int] = 1
 RELEASE_MIN_GENERATION: Final[int] = 2
@@ -633,7 +636,7 @@ class TrustAnchor:
         if root_pk is None:
             raise TrustError(
                 "trust_anchor_unconfigured",
-                "Radient Vault v2.1 root trust anchor is not pinned in this dark build.",
+                "Radient Vault v2.1 root trust anchor is not pinned.",
             )
         try:
             self.root_pk = crypto.validate_ed25519_public_key(root_pk)
