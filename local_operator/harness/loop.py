@@ -1639,8 +1639,25 @@ _WaveKind = Literal["read", "write", "exec", "orchestration", "mcp", "other"]
 
 # Pure read-only builtins whose execution never mutates workspace/external
 # state, so contiguous calls can always fan out in the same wave.
-_READ_ONLY_TOOL_NAMES: frozenset[str] = frozenset(
-    {"read", "glob", "grep", "read_variable", "list_variables", "jobs"}
+_READ_ONLY_TOOL_NAMES: frozenset[str] = (
+    frozenset(
+        {
+            "read",
+            "glob",
+            "grep",
+            "read_variable",
+            "list_variables",
+            "jobs",
+            "lsp",
+            "web_search",
+            "web_fetch",
+            "web_read",
+            "public_copy",
+            "video_status",
+            "music_status",
+        }
+    )
+    | PUBLIC_COPY_TOOLS
 )
 _FILE_MUTATION_TOOL_NAMES: frozenset[str] = frozenset({"write", "edit"})
 _EXEC_TOOL_NAMES: frozenset[str] = frozenset({"bash", "eval"})
@@ -1690,13 +1707,21 @@ def _is_explicitly_read_only(tool: AgentTool | None) -> bool:
     return False
 
 
-def _normalize_write_path(raw: str) -> str | None:
+def _normalize_write_path(
+    raw: str,
+    *,
+    cwd: str | None = None,
+    scratchpad_dir: str | None = None,
+) -> str | None:
     """Pure, I/O-free path normalization for WAW conflict detection.
 
     Deliberately avoids ``Path.resolve()`` because wave partitioning runs on
     the event loop and must remain pure/deterministic with zero filesystem
     probes. Builtin ``write``/``edit`` calls that ran through ``_plan_call``
-    also carry off-thread canonical/inode keys in ``item.resources``.
+    also carry off-thread canonical/inode keys in ``item.resources``. When
+    ``cwd`` / ``scratchpad_dir`` are provided, relative paths join against
+    ``cwd`` and ``scratchpad://<rel>`` resolves against ``scratchpad_dir`` so
+    mixed URI/literal or relative/absolute spellings collide cleanly.
     """
     text = raw.strip()
     if not text:
@@ -1710,28 +1735,46 @@ def _normalize_write_path(raw: str) -> str | None:
         norm_rest = posixpath.normpath(rest_clean)
         if norm_rest in ("", "."):
             return None
+        if scheme == "scratchpad" and scratchpad_dir and scratchpad_dir.strip():
+            pad_root = os.path.expanduser(scratchpad_dir.strip())
+            if not os.path.isabs(pad_root) and cwd and cwd.strip():
+                pad_root = os.path.join(os.path.expanduser(cwd.strip()), pad_root)
+            norm = os.path.normpath(os.path.join(pad_root, norm_rest))
+            return "path:" + unicodedata.normalize("NFC", norm.casefold())
         return "uri:" + unicodedata.normalize("NFC", f"{scheme}://{norm_rest}".casefold())
     expanded = os.path.expanduser(text)
+    if not os.path.isabs(expanded) and cwd and cwd.strip():
+        expanded = os.path.join(os.path.expanduser(cwd.strip()), expanded)
     norm = os.path.normpath(expanded)
     return "path:" + unicodedata.normalize("NFC", norm.casefold())
 
 
-def _extract_write_keys(item: _PlannedCall) -> frozenset[str] | None:
+def _extract_write_keys(
+    item: _PlannedCall,
+    *,
+    cwd: str | None = None,
+    scratchpad_dir: str | None = None,
+) -> frozenset[str] | None:
     """Collect normalized conflict keys for a file-mutation call, or None if unkeyed."""
     keys: set[str] = set()
     if item.resources:
         keys.update(item.resources)
-    raw_path: object = None
+    raw_path: str | None = None
     for mapping in (item.args, item.call.arguments):
         if isinstance(mapping, Mapping):
             for key in _WRITE_PATH_ARG_KEYS:
-                if key in mapping:
-                    raw_path = mapping[key]
+                val = mapping.get(key)
+                if isinstance(val, str) and val.strip():
+                    raw_path = val
                     break
             if raw_path is not None:
                 break
-    if isinstance(raw_path, str):
-        normalized = _normalize_write_path(raw_path)
+    if raw_path is not None:
+        normalized = _normalize_write_path(
+            raw_path,
+            cwd=cwd,
+            scratchpad_dir=scratchpad_dir,
+        )
         if normalized is not None:
             keys.add(normalized)
     return frozenset(keys) if keys else None
@@ -1743,29 +1786,36 @@ def _extract_mcp_server(name: str, tool: AgentTool | None) -> str:
     ``tool_bridge.py`` sets ``label="{server_name}/{raw_name}"``, which recovers
     the exact server name even when it contains underscores (e.g.
     ``desktop_actions/click``). When no slash label is present (e.g. synthetic
-    tools), fall back to parsing the ``mcp__<server>_<tool>`` prefix.
+    tools), split consistently on the first ``_`` after ``mcp__`` so tools on
+    the same unlabelled server never diverge when one tool name contains ``__``.
     """
     if tool is not None and isinstance(tool.label, str) and "/" in tool.label:
         server = tool.label.split("/", 1)[0].strip().lower()
         if server:
             return server
     rest = name[len("mcp__") :].strip().lower()
-    if "__" in rest:
-        server = rest.split("__", 1)[0]
-    elif "_" in rest:
+    if "_" in rest:
         server = rest.split("_", 1)[0]
     else:
         server = rest
     return server or name.lower()
 
 
-def _classify_tool_for_wave(item: _PlannedCall) -> _ToolWaveClass:
+def _classify_tool_for_wave(
+    item: _PlannedCall,
+    *,
+    cwd: str | None = None,
+    scratchpad_dir: str | None = None,
+) -> _ToolWaveClass:
     """Classify a runnable tool call for intra-batch read/write/exec wave barriers."""
     name = item.tool.name if item.tool is not None else item.call.name
     if name in _READ_ONLY_TOOL_NAMES:
         return _ToolWaveClass(kind="read")
     if name in _FILE_MUTATION_TOOL_NAMES:
-        return _ToolWaveClass(kind="write", write_keys=_extract_write_keys(item))
+        return _ToolWaveClass(
+            kind="write",
+            write_keys=_extract_write_keys(item, cwd=cwd, scratchpad_dir=scratchpad_dir),
+        )
     if name in _EXEC_TOOL_NAMES:
         return _ToolWaveClass(kind="exec")
     if name in _ORCHESTRATION_TOOL_NAMES:
@@ -1779,6 +1829,9 @@ def _classify_tool_for_wave(item: _PlannedCall) -> _ToolWaveClass:
 
 def _partition_tool_waves(
     runnable: Sequence[tuple[int, _PlannedCall]],
+    *,
+    cwd: str | None = None,
+    scratchpad_dir: str | None = None,
 ) -> list[list[tuple[int, _PlannedCall]]]:
     """Partition runnable calls into sequential dependency-safe waves.
 
@@ -1826,7 +1879,7 @@ def _partition_tool_waves(
 
     for entry in runnable:
         _, item = entry
-        cls = _classify_tool_for_wave(item)
+        cls = _classify_tool_for_wave(item, cwd=cwd, scratchpad_dir=scratchpad_dir)
         if not current_wave:
             _start_wave(entry, cls)
             continue
@@ -7915,7 +7968,16 @@ class AgentLoop:
                     continue
                 runnable.append((slot, item))
 
-            waves = _partition_tool_waves(runnable)
+            from local_operator.scratchpad import scratchpad_dir_of
+
+            tool_context = context.tool_context
+            batch_cwd = tool_context.cwd if tool_context is not None else None
+            batch_scratchpad = scratchpad_dir_of(tool_context)
+            waves = _partition_tool_waves(
+                runnable,
+                cwd=batch_cwd,
+                scratchpad_dir=batch_scratchpad,
+            )
             coordinator_task: asyncio.Task[None] | None = None
 
             def _skip_for_steering(skipped: Sequence[tuple[int, _PlannedCall]]) -> None:

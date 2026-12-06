@@ -43,6 +43,7 @@ from local_operator.harness.types import (
 )
 from local_operator.tools.builtin import (
     build_bash_tool,
+    build_edit_tool,
     build_read_tool,
     build_write_tool,
 )
@@ -1032,3 +1033,234 @@ async def test_planning_failure_between_waves_keeps_slot_order_and_verdict() -> 
     assert not tool_msgs[0].is_error
     assert tool_msgs[1].is_error and "Tool not found" in tool_msgs[1].text
     assert not tool_msgs[2].is_error
+
+
+# ---------------------------------------------------------------------------
+# Wave 1 review regressions (MAJOR-1, MAJOR-2, MINOR-1, MINOR-2)
+# ---------------------------------------------------------------------------
+
+
+def test_partition_shared_readonly_builtins_and_mutating_other_raw_barrier() -> None:
+    """All pure read-only shared builtins fan out together and barrier against mutating 'other'."""
+    mixed_reads = [
+        _planned(0, "read", args={"path": "a.py"}),
+        _planned(1, "lsp", args={"operation": "hover"}),
+        _planned(2, "web_search", args={"query": "python"}),
+        _planned(3, "web_fetch", args={"url": "https://example.com"}),
+        _planned(4, "web_read", args={"url": "https://example.com"}),
+        _planned(5, "read_public_copy", args={"key": "k"}),
+        _planned(6, "public_copy", args={"key": "k"}),
+        _planned(7, "video_status", args={"id": "v1"}),
+        _planned(8, "music_status", args={"id": "m1"}),
+        _planned(9, "read", args={"path": "b.py"}),
+    ]
+    assert _wave_slots(_partition_tool_waves(mixed_reads)) == [[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]]
+
+    # Mutating 'other' tool followed by read-only builtin enforces RAW barrier (and WAR reverse).
+    assert _wave_slots(
+        _partition_tool_waves([_planned(0, "generate_image"), _planned(1, "lsp")])
+    ) == [[0], [1]]
+    assert _wave_slots(
+        _partition_tool_waves([_planned(0, "lsp"), _planned(1, "generate_image")])
+    ) == [[0], [1]]
+
+
+@pytest.mark.asyncio
+async def test_mixed_readonly_builtins_execute_concurrently_in_loop() -> None:
+    """[read, lsp, web_search, web_fetch] overlap in a single wave inside AgentLoop."""
+    entered: set[str] = set()
+    all_entered = asyncio.Event()
+
+    def _make_ro(name: str) -> AgentTool:
+        async def execute(call_id, args, signal, update, context):
+            entered.add(name)
+            if len(entered) == 4:
+                all_entered.set()
+            await asyncio.wait_for(all_entered.wait(), timeout=5.0)
+            return ToolResult(
+                tool_call_id=call_id, tool_name=name, content=[TextContent(text=name)]
+            )
+
+        return AgentTool(name=name, parameters={"type": "object"}, execute=execute)
+
+    tools = [_make_ro(n) for n in ("read", "lsp", "web_search", "web_fetch")]
+    await _run_loop(
+        tools,
+        [_calls([("read", {}), ("lsp", {}), ("web_search", {}), ("web_fetch", {})]), _done()],
+    )
+    assert entered == {"read", "lsp", "web_search", "web_fetch"}
+
+
+def test_partition_cwd_and_scratchpad_normalization_catches_mixed_spellings() -> None:
+    """Relative-vs-absolute and scratchpad://-vs-literal paths collide when cwd/pad are given."""
+    # scratchpad:// URI collides with literal <scratchpad_dir>/<rel>.
+    assert _wave_slots(
+        _partition_tool_waves(
+            [
+                _planned(0, "write", args={"path": "scratchpad://x.txt"}),
+                _planned(1, "edit", args={"path": "/tmp/pad/x.txt"}),
+            ],
+            scratchpad_dir="/tmp/pad",
+        )
+    ) == [[0], [1]]
+
+    assert _wave_slots(
+        _partition_tool_waves(
+            [
+                _planned(0, "write", args={"path": "scratchpad://sub/x.txt"}),
+                _planned(1, "edit", args={"path": "/tmp/pad/sub/./x.txt"}),
+            ],
+            scratchpad_dir="/tmp/pad",
+        )
+    ) == [[0], [1]]
+
+    # Distinct scratchpad files still share a wave.
+    assert _wave_slots(
+        _partition_tool_waves(
+            [
+                _planned(0, "write", args={"path": "scratchpad://a.txt"}),
+                _planned(1, "write", args={"path": "/tmp/pad/b.txt"}),
+            ],
+            scratchpad_dir="/tmp/pad",
+        )
+    ) == [[0, 1]]
+
+    # Relative scratchpad_dir joined against cwd also collides cleanly.
+    assert _wave_slots(
+        _partition_tool_waves(
+            [
+                _planned(0, "write", args={"path": "scratchpad://x.txt"}),
+                _planned(1, "edit", args={"path": "/work/proj/pad/x.txt"}),
+            ],
+            cwd="/work/proj",
+            scratchpad_dir="pad",
+        )
+    ) == [[0], [1]]
+
+    # Relative path collides with absolute <cwd>/<rel>; distinct paths stay concurrent.
+    assert _wave_slots(
+        _partition_tool_waves(
+            [
+                _planned(0, "write", args={"path": "foo.txt"}),
+                _planned(1, "edit", args={"path": "/work/proj/foo.txt"}),
+            ],
+            cwd="/work/proj",
+        )
+    ) == [[0], [1]]
+
+    assert _wave_slots(
+        _partition_tool_waves(
+            [
+                _planned(0, "write", args={"path": "foo.txt"}),
+                _planned(1, "write", args={"path": "/work/proj/bar.txt"}),
+            ],
+            cwd="/work/proj",
+        )
+    ) == [[0, 1]]
+
+
+@pytest.mark.asyncio
+async def test_write_scratchpad_uri_then_edit_literal_path_serializes_with_real_tools(
+    tmp_path,
+) -> None:
+    """Real [write('scratchpad://x.txt'), edit('<pad>/x.txt')] runs sequentially in ONE turn."""
+    pad = tmp_path / "pad"
+    pad.mkdir()
+    literal_target = pad / "x.txt"
+    tools = [build_write_tool(), build_edit_tool()]
+    context, stream, events = await _run_loop(
+        tools,
+        [
+            _calls(
+                [
+                    ("write", {"path": "scratchpad://x.txt", "content": "hello world"}),
+                    (
+                        "edit",
+                        {
+                            "path": str(literal_target),
+                            "old_text": "world",
+                            "new_text": "waves",
+                        },
+                    ),
+                ]
+            ),
+            _done(),
+        ],
+        tool_context=ToolContext(cwd=str(tmp_path), scratchpad_dir=str(pad)),
+    )
+
+    assert len(stream.requests) == 2
+    tool_msgs = [m for m in context.messages if isinstance(m, Message) and m.role == "tool"]
+    assert [m.tool_call_id for m in tool_msgs] == ["0:0", "0:1"]
+    assert all(not m.is_error for m in tool_msgs), [m.text for m in tool_msgs]
+    assert literal_target.read_text(encoding="utf-8") == "hello waves"
+
+    lifecycle = [
+        (type(e).__name__, e.tool_call_id)
+        for e in events
+        if isinstance(e, (ToolExecutionStartEvent, ToolExecutionEndEvent))
+    ]
+    assert lifecycle == [
+        ("ToolExecutionStartEvent", "0:0"),
+        ("ToolExecutionEndEvent", "0:0"),
+        ("ToolExecutionStartEvent", "0:1"),
+        ("ToolExecutionEndEvent", "0:1"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_relative_and_absolute_writes_serialize_via_tool_context_cwd(tmp_path) -> None:
+    """Unkeyed/shared [write('foo.txt'), edit('<cwd>/foo.txt')] serializes via ToolContext.cwd."""
+    active = peak = 0
+    order: list[str] = []
+
+    async def execute(call_id, args, signal, update, context):
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0.01)
+        order.append(call_id)
+        active -= 1
+        return ToolResult(tool_call_id=call_id, tool_name="write", content=[TextContent(text="ok")])
+
+    write_tool = AgentTool(name="write", parameters={"type": "object"}, execute=execute)
+    edit_tool = AgentTool(name="edit", parameters={"type": "object"}, execute=execute)
+    await _run_loop(
+        [write_tool, edit_tool],
+        [
+            _calls(
+                [
+                    ("write", {"path": "foo.txt"}),
+                    ("edit", {"path": str(tmp_path / "foo.txt")}),
+                ]
+            ),
+            _done(),
+        ],
+        tool_context=ToolContext(cwd=str(tmp_path)),
+    )
+    assert peak == 1
+    assert order == ["0:0", "0:1"]
+
+
+def test_partition_write_keys_falls_through_null_or_whitespace_path() -> None:
+    """Null or whitespace 'path' falls through to 'file_path' / 'target_path'."""
+    distinct = [
+        _planned(0, "write", args={"path": None, "file_path": "a.txt"}),
+        _planned(1, "write", args={"path": "   ", "file_path": "b.txt"}),
+    ]
+    assert _wave_slots(_partition_tool_waves(distinct)) == [[0, 1]]
+
+    colliding = [
+        _planned(0, "write", args={"path": None, "file_path": "a.txt"}),
+        _planned(1, "edit", args={"path": "   ", "target_path": "./a.txt"}),
+    ]
+    assert _wave_slots(_partition_tool_waves(colliding)) == [[0], [1]]
+
+
+def test_partition_unlabelled_mcp_with_double_underscore_serializes_same_server() -> None:
+    """Unlabelled mcp__foo_a__b and mcp__foo_c share server prefix 'foo' and serialize."""
+    runnable = [
+        _planned(0, "mcp__foo_a__b"),
+        _planned(1, "mcp__foo_c"),
+    ]
+    assert _wave_slots(_partition_tool_waves(runnable)) == [[0], [1]]
