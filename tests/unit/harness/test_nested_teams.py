@@ -137,6 +137,7 @@ def make_root(tmp_path: Path, registry: TeamRegistry | None, team: str | None = 
         stream_fn=NoStream(),
         tools=[],
         transcript=Transcript(tmp_path / "root"),
+        cwd=str(tmp_path),
         system_blocks_provider=lambda: ["stable", "env"],
         team_registry=registry,
         agent_registry=AgentRegistry(registry.config_dir) if registry is not None else None,

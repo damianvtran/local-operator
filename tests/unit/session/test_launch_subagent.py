@@ -92,11 +92,13 @@ class OneShotStream:
 
 def make_session(tmp_path, stream, **kwargs) -> Session:
     transcript = Transcript(tmp_path / "sess")
-    # Default cwd to tmp_path so WipCheckpointer does not run `git add -A`
-    # against the host 19k-file repository or write refs/lop/wip/* commits
-    # into the shared .git store on every subagent launch (also eliminated the
-    # 15 s git timeout / 5 s wait_for flake in job 146133593354).
-    kwargs.setdefault("cwd", str(tmp_path))
+    # Default cwd to tmp_path (including explicit cwd=None, which Session
+    # coerces to ".") so WipCheckpointer does not run `git add -A` against the
+    # host 19k-file repository or write refs/lop/wip/* commits into the shared
+    # .git store on every subagent launch (also eliminated the 15 s git timeout
+    # / 5 s wait_for flake in job 146133593354).
+    if not kwargs.get("cwd"):
+        kwargs["cwd"] = str(tmp_path)
     return Session(
         model=MODEL,
         stream_fn=stream,
