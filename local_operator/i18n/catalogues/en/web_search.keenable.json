@@ -1,0 +1,9 @@
+{
+  "web_search.keenable.selection_notice": "Keenable receives each search query and logs it and the returned results on its default data policy ({privacy_url}). The keyless leg is always on that policy, including the first attempt when a key that qualifies for zero data retention is stored. Do not search for secrets or personal data. With KEENABLE_API_KEY stored, keyed searches past the free monthly allowance are billed ({pricing_url}).",
+  "web_search.keenable.not_listed": "keenable is not excluded, but it is opt-in only and is NOT in the search chain yet; a stored key does not add it. To use it, name it in `search order <providers...> keenable`",
+  "web_search.keenable.detail": "Opt-in only: name it in `local-operator search order` (which writes web_search.providers); `search enable`/`search setup` alone do not add it. Keyless MCP search (free, rate-limited); KEENABLE_API_KEY raises the limits and is billed past the free monthly allowance. Keenable logs each query and its results on its default data policy, keyless always; do not search for secrets or personal data.",
+  "web_search.keenable.setup": "keenable is opt-in and works keyless (free MCP tier). Name it with /search order … keenable to add it to the chain; run in a shell: local-operator search setup keenable --api-key to store a key",
+  "web_search.keenable.state_opt_in": "opt-in",
+  "web_search.keenable.meaning_opt_in": "not used until you name it in `search order` (web_search.providers)",
+  "web_search.keenable.how_to": "To use it, name it in `search order <providers...> keenable`"
+}

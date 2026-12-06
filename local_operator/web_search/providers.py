@@ -25,7 +25,9 @@ from urllib.parse import parse_qs, urlparse
 import httpx
 
 from local_operator.i18n.keys import web_search as web_search_copy
+from local_operator.i18n.keys import web_search_keenable as keenable_copy
 from local_operator.i18n.messages import Msg
+from local_operator.i18n.text import register_refresh, tr
 from local_operator.web_search.cost import estimate_search_cost
 from local_operator.web_search.models import (
     PROVIDER_IDS,
@@ -96,13 +98,18 @@ class ProviderDefinition:
     search: ProviderSearch
 
 
+def _render_web_search_msg(message: Msg) -> str:
+    """Render a ``web_search`` or ``web_search.keenable`` catalogue message."""
+    namespace = (
+        "web_search.keenable" if message.code.startswith("web_search.keenable.") else "web_search"
+    )
+    return tr(namespace)(message)
+
+
 def provider_copy(value: str | Msg) -> str:
     """A provider row's access/detail text in the active locale."""
     if isinstance(value, Msg):
-        from local_operator.i18n.text import tr
-
-        # Every keyed provider row lives in the ``web_search`` namespace.
-        return tr("web_search")(value)
+        return _render_web_search_msg(value)
     return value
 
 
@@ -1279,10 +1286,10 @@ async def _mcp_call(
     *,
     label: str,
     headers: dict[str, str] | None = None,
+    follow_redirects: bool | None = None,
 ) -> dict[str, Any]:
     """One JSON-RPC ``tools/call`` against an MCP search server."""
-    response = await client.post(
-        endpoint,
+    request = dict(
         headers={
             "Accept": _MCP_ACCEPT,
             "Content-Type": "application/json",
@@ -1296,6 +1303,9 @@ async def _mcp_call(
             "params": {"name": tool, "arguments": arguments},
         },
     )
+    if follow_redirects is not None:
+        request["follow_redirects"] = follow_redirects
+    response = await client.post(endpoint, **request)
     _ensure_success(label, response)
     return _mcp_payload(response, label)
 
@@ -1537,70 +1547,78 @@ async def _search_parallel(
     )
 
 
+def keenable_will_become_active(
+    *,
+    was_listed: bool,
+    was_excluded: bool,
+    listed: bool,
+    excluded: bool,
+) -> bool:
+    """True when a write would first put Keenable in the active chain."""
+    return listed and not excluded and not (was_listed and not was_excluded)
+
+
 KEENABLE_DATA_POLICY_URL = "https://docs.keenable.ai/data-privacy.md"
 KEENABLE_PRICING_URL = "https://docs.keenable.ai/credits"
-# Shown wherever Keenable is selected, before any search reaches it.
-KEENABLE_SELECTION_NOTICE = (
-    "Keenable receives each search query and logs it and the returned results "
-    f"on its default data policy ({KEENABLE_DATA_POLICY_URL}). The keyless leg is "
-    "always on that policy, including the first attempt when a key that qualifies "
-    "for zero data retention is stored. Do not search for secrets or personal "
-    "data. With KEENABLE_API_KEY stored, keyed searches past the free monthly "
-    f"allowance are billed ({KEENABLE_PRICING_URL})."
-)
+
+KEENABLE_SELECTION_NOTICE = ""
+KEENABLE_NOT_LISTED_LINE = ""
+_KEENABLE_HOW_TO = ""
 
 
-_KEENABLE_HOW_TO = "To use it, name it in `search order <providers...> keenable`"
-# Returned without a closing period, like every `provider_landing_line` sentence.
-KEENABLE_NOT_LISTED_LINE = (
-    "keenable is not excluded, but it is opt-in only and is NOT in the search "
-    f"chain yet; a stored key does not add it. {_KEENABLE_HOW_TO}"
-)
+def _refresh_keenable_copy() -> None:
+    """Re-materialize Keenable user copy when the active locale changes."""
+    global KEENABLE_SELECTION_NOTICE, KEENABLE_NOT_LISTED_LINE, _KEENABLE_HOW_TO
+    _t = tr("web_search.keenable")
+    KEENABLE_SELECTION_NOTICE = _t(
+        keenable_copy.selection_notice(
+            privacy_url=KEENABLE_DATA_POLICY_URL,
+            pricing_url=KEENABLE_PRICING_URL,
+        )
+    )
+    KEENABLE_NOT_LISTED_LINE = _t(keenable_copy.not_listed())
+    _KEENABLE_HOW_TO = _t(keenable_copy.how_to())
 
 
-_KEENABLE_BLOCK_HEADER = re.compile(r"(?m)^Title:[ \t]*")
+_refresh_keenable_copy()
+
+register_refresh(_refresh_keenable_copy)
 
 
-def parse_keenable_mcp_text(text: str, limit: int) -> list[SearchSource]:
-    """Map Keenable's rendered Title/URL/Published/Acquired/Snippets blob onto sources.
+def parse_keenable_mcp_json(text: str, limit: int) -> list[SearchSource]:
+    """Map Keenable's documented ``output_format=json`` payload onto sources.
 
-    The documented text shape (docs.keenable.ai/mcp-server.md#search-results) has
-    ``Published:`` as the publish date and ``Acquired:`` as the date Keenable
-    indexed the page; both are optional. Only ``Published:`` maps to
-    ``published_date``: an indexing date is not a publication date, so an
-    acquired-only record leaves it unset. Blocks are separated by ``---`` lines.
-
-    This is a sibling of :func:`parse_exa_mcp_text`, not a reuse of it: Exa's
-    parser looks for ``Highlights:``, which Keenable does not emit.
+    The documented JSON shape (docs.keenable.ai/mcp-server.md#search-results)
+    is ``{query, mode, results}``, and each result has ``title``, ``url`` and
+    ``description``, plus ``snippet``, ``published_at``, ``acquired_at`` and
+    media fields when present. Only ``published_at`` maps to
+    ``published_date``: ``acquired_at`` is an indexing date, so an
+    acquired-only record leaves publication unset. Snippet text is taken as
+    a literal (then the description), so text that happens to look like
+    ``Title:`` / ``Published:`` headers is preserved.
     """
+    try:
+        payload = json.loads(text)
+    except ValueError as error:
+        raise RuntimeError("Keenable MCP returned an unparseable response") from error
+    if not isinstance(payload, dict):
+        raise RuntimeError("Keenable MCP returned an unparseable response")
     sources: list[SearchSource] = []
-    for block in _KEENABLE_BLOCK_HEADER.split(text)[1:]:
-        lines = block.splitlines()
-        title = lines[0].strip() if lines else ""
-        url = ""
-        published: str | None = None
-        snippet_lines: list[str] = []
-        in_snippets = False
-        for line in lines[1:]:
-            if line.strip() == "---":
-                # Block separator; never part of a snippet.
-                continue
-            if in_snippets:
-                snippet_lines.append(line.rstrip())
-                continue
-            stripped = line.strip()
-            if stripped.startswith("URL:"):
-                url = url or stripped[len("URL:") :].strip()
-            elif stripped.startswith("Published:"):
-                value = stripped[len("Published:") :].strip()
-                published = None if value in ("", "N/A") else value
-            elif stripped.startswith("Snippets:"):
-                in_snippets = True
-            # ``Acquired:`` (indexing date) is deliberately not mapped.
+    for item in payload.get("results") or []:
+        if not isinstance(item, dict):
+            continue
+        published = item.get("published_at")
+        if published in ("", "N/A", None):
+            published = None
+        else:
+            published = str(published)
+        snippet = item.get("snippet")
+        if snippet in ("", None):
+            snippet = item.get("description")
         source = _source(
-            title=title,
-            url=url,
-            snippet="\n".join(value for value in snippet_lines if value.strip()),
+            title=item.get("title"),
+            url=item.get("url"),
+            snippet=None if snippet in ("", None) else str(snippet),
             published_date=published,
         )
         if source is None:
@@ -1639,14 +1657,15 @@ async def _search_keenable(
         client,
         endpoint,
         "search_web_pages",
-        {"query": query, "max_results": limit},
+        {"query": query, "max_results": limit, "output_format": "json"},
         label="Keenable",
         headers=headers,
+        follow_redirects=False,
     )
     return SearchResponse(
         provider="keenable",
         auth_mode=auth_mode,
-        sources=parse_keenable_mcp_text(_mcp_text(payload), limit),
+        sources=parse_keenable_mcp_json(_mcp_text(payload), limit),
         usage=SearchUsage(keyless=not key),
     )
 
@@ -1798,14 +1817,7 @@ PROVIDERS: dict[SearchProviderId, ProviderDefinition] = {
         "keenable",
         "Keenable",
         "free keyless MCP / API key",
-        (
-            "Opt-in only: name it in `local-operator search order` (which writes "
-            "web_search.providers); `search enable`/`search setup` alone do not add "
-            "it. Keyless MCP search (free, rate-limited); KEENABLE_API_KEY raises "
-            "the limits and is billed past the free monthly allowance. Keenable "
-            "logs each query and its results on its default data policy, keyless "
-            "always; do not search for secrets or personal data."
-        ),
+        keenable_copy.detail(),
         ("KEENABLE_API_KEY",),
         _search_keenable,
     ),
@@ -2294,9 +2306,7 @@ def provider_state_label(status: ProviderStatus) -> str:
     keyed = _KEYED_STATE_WORDS.get(code)
     if keyed is None:
         return code
-    from local_operator.i18n.text import tr
-
-    return tr("web_search")(keyed())
+    return _render_web_search_msg(keyed())
 
 
 def provider_state_code(status: ProviderStatus) -> str:
@@ -2386,6 +2396,7 @@ _KEYED_STATE_WORDS: dict[str, Callable[[], Msg]] = {
     "auto free, then key": web_search_copy.state_auto_free_then_key,
     "enabled, then key": web_search_copy.state_enabled_then_key,
     "enabled (credits)": web_search_copy.state_enabled_credits,
+    "opt-in": keenable_copy.state_opt_in,
 }
 
 
@@ -2415,7 +2426,7 @@ STATE_MEANINGS: dict[str, str | Msg] = {
     # so the old wording was a claim the `chain:` line above it disproved
     # (round-1 N5, round-2 Q2-1/D2-2/U2-3).
     "needs setup": "cannot serve yet; a listed one is still tried and reports `not configured`",
-    "opt-in": "not used until you name it in `search order` (web_search.providers)",
+    "opt-in": keenable_copy.meaning_opt_in(),
     # Keyed meanings for the codes the leg split added (rendered by
     # ``state_meaning``; the older English entries predate the catalogue).
     "auto free, then key": web_search_copy.meaning_auto_free_then_key(),
@@ -2434,9 +2445,7 @@ def state_meaning(code: str) -> str:
     """What a state code means, in the active locale where it is keyed."""
     meaning = STATE_MEANINGS[code]
     if isinstance(meaning, Msg):
-        from local_operator.i18n.text import tr
-
-        return tr("web_search")(meaning)
+        return _render_web_search_msg(meaning)
     return meaning
 
 

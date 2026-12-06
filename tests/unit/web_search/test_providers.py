@@ -19,7 +19,7 @@ from local_operator.web_search.providers import (
     PROVIDERS,
     parse_duckduckgo_html,
     parse_exa_mcp_text,
-    parse_keenable_mcp_text,
+    parse_keenable_mcp_json,
     parse_parallel_mcp_text,
 )
 
@@ -1380,10 +1380,10 @@ def test_the_legend_defines_the_painted_words_and_only_those(tmp_path) -> None:
     (round-3 measured 6 of 26 painted rows at 110x44, 8 of 15 at 80x24).
     """
     from local_operator.web_search.providers import (
-        STATE_MEANINGS,
         provider_state_label,
         provider_statuses,
         state_legend,
+        state_meaning,
     )
 
     credentials = _credentials(tmp_path)
@@ -1396,7 +1396,7 @@ def test_the_legend_defines_the_painted_words_and_only_those(tmp_path) -> None:
     painted = [provider_state_label(status) for status in statuses]
 
     for word in painted:
-        assert f"{word} = {STATE_MEANINGS[word]}" in legend
+        assert f"{word} = {state_meaning(word)}" in legend
     # Nothing on screen is undefined, and nothing undefined is on the line.
     assert "enabled (paid)" not in legend or "enabled (paid)" in painted
     assert "excluded = " in legend  # tavily is excluded in this fixture
@@ -2185,7 +2185,7 @@ def test_the_landing_line_reuses_the_status_vocabulary(tmp_path) -> None:
     # printed without one (and none is defined that is not printed).
     legend = state_legend(list(statuses.values()))
     for state in {provider_state_label(status) for status in statuses.values()}:
-        assert f"{state} = {STATE_MEANINGS[state]}" in legend
+        assert f"{state} = {state_meaning(state)}" in legend
     # Every word the vocabulary can emit has a meaning, and the two placements of a
     # listed leg are distinguished by the word itself (paid = hoisted to the paid
     # band; best-effort = stays in the pool where the user put it), so the legend
@@ -2271,74 +2271,73 @@ async def test_a_free_leg_never_sends_the_stored_key(provider_id, tmp_path, monk
 # -- Keenable: opt-in MCP provider, issue #4655 --------------------------------
 
 
-def _keenable_text() -> str:
-    """The documented text shape (docs.keenable.ai/mcp-server.md#search-results).
+def _keenable_json() -> str:
+    """The documented JSON shape (docs.keenable.ai/mcp-server.md#search-results).
 
-    Published (publish date) and Acquired (indexing date) are deliberately
-    different, one record is acquired-only, and blocks are split by ``---``.
+    ``published_at`` and ``acquired_at`` are deliberately different; one
+    record is acquired-only; one has no URL; one snippet looks like the
+    text-header format so a header parser would mis-read it.
     """
-    return (
-        "Title: Effect documentation\n"
-        "URL: https://effect.website/\n"
-        "Published: 2026-03-02\n"
-        "Acquired: 2026-07-25\n"
-        "Snippets:\n"
-        "Effect is a TypeScript library\n"
-        "[...]\n"
-        "for typed functional programming\n"
-        "\n"
-        "---\n"
-        "\n"
-        "Title: A block with no URL\n"
-        "Acquired: 2026-07-01\n"
-        "Snippets:\n"
-        "orphan body text\n"
-        "\n"
-        "---\n"
-        "\n"
-        "Title: Rust book\n"
-        "URL: https://doc.rust-lang.org/book/\n"
-        "Acquired: 2026-06-30\n"
-        "Snippets:\n"
-        "The Rust Programming Language\n"
+    return json.dumps(
+        {
+            "query": "effect ts",
+            "mode": "search",
+            "results": [
+                {
+                    "title": "Effect documentation",
+                    "url": "https://effect.website/",
+                    "description": "Effect is a TypeScript library",
+                    "snippet": (
+                        "Effect is a TypeScript library\n[...]\n" "for typed functional programming"
+                    ),
+                    "published_at": "2026-03-02",
+                    "acquired_at": "2026-07-25",
+                },
+                {
+                    "title": "A block with no URL",
+                    "description": "orphan body text",
+                    "acquired_at": "2026-07-01",
+                },
+                {
+                    "title": "Rust book",
+                    "url": "https://doc.rust-lang.org/book/",
+                    "description": "The Rust Programming Language",
+                    "snippet": (
+                        "Title: not a result header\n"
+                        "Published: 1999-01-01\n"
+                        "The Rust Programming Language"
+                    ),
+                    "acquired_at": "2026-06-30",
+                },
+            ],
+        }
     )
 
 
-def test_keenable_mcp_maps_published_not_acquired_and_drops_blocks_without_a_url() -> None:
-    sources = parse_keenable_mcp_text(_keenable_text(), 10)
+def test_keenable_mcp_maps_published_not_acquired_and_drops_rows_without_a_url() -> None:
+    sources = parse_keenable_mcp_json(_keenable_json(), 10)
 
     assert [source.url for source in sources] == [
         "https://effect.website/",
         "https://doc.rust-lang.org/book/",
     ]
     assert sources[0].title == "Effect documentation"
-    # Publication date, not the (different) indexing date.
     assert sources[0].published_date == "2026-03-02"
     assert sources[0].snippet == (
         "Effect is a TypeScript library\n[...]\nfor typed functional programming"
     )
     assert sources[1].title == "Rust book"
-    # Acquired-only record: the indexing date must not pose as a publication date.
     assert sources[1].published_date is None
-    assert sources[1].snippet == "The Rust Programming Language"
-    assert all("---" not in (source.snippet or "") for source in sources)
+    # Literal snippet text that resembles the text-header format is preserved.
+    assert sources[1].snippet == (
+        "Title: not a result header\nPublished: 1999-01-01\nThe Rust Programming Language"
+    )
     assert all("orphan" not in (source.snippet or "") for source in sources)
 
 
-def test_keenable_mcp_skips_leading_warning_lines() -> None:
-    text = "Warning: the query is a URL; the page was fetched.\n\n" + _keenable_text()
-    sources = parse_keenable_mcp_text(text, 1)
-    assert [source.url for source in sources] == ["https://effect.website/"]
-
-
-def test_exa_parser_misses_keenable_snippets() -> None:
-    """Shared Title:/URL: headers are not enough: Exa looks for Highlights:."""
-    sources = parse_exa_mcp_text(_keenable_text(), 10)
-    assert [source.url for source in sources] == [
-        "https://effect.website/",
-        "https://doc.rust-lang.org/book/",
-    ]
-    assert all(not source.snippet for source in sources)
+def test_keenable_mcp_rejects_unparseable_json() -> None:
+    with pytest.raises(RuntimeError, match="unparseable"):
+        parse_keenable_mcp_json("Title: Effect documentation\nURL: https://effect.website/", 3)
 
 
 @pytest.mark.parametrize("framing", _MCP_FRAMINGS)
@@ -2353,7 +2352,7 @@ async def test_keenable_keyless_mcp_posts_to_the_public_endpoint(tmp_path, frami
         envelope = {
             "jsonrpc": "2.0",
             "id": 1,
-            "result": {"content": [{"type": "text", "text": _keenable_text()}], "isError": False},
+            "result": {"content": [{"type": "text", "text": _keenable_json()}], "isError": False},
         }
         body = _mcp_sse(envelope) if framing == "sse" else json.dumps(envelope)
         return httpx.Response(200, text=body)
@@ -2366,6 +2365,7 @@ async def test_keenable_keyless_mcp_posts_to_the_public_endpoint(tmp_path, frami
     assert seen["url"] == "https://api.keenable.ai/mcp-public"
     assert seen["payload"]["params"]["name"] == "search_web_pages"
     assert seen["payload"]["params"]["arguments"]["query"] == "effect ts"
+    assert seen["payload"]["params"]["arguments"]["output_format"] == "json"
     assert "x-api-key" not in {k.lower() for k in seen["headers"]}
     assert seen["headers"].get("x-keenable-title") == "Local Operator"
     assert response.auth_mode == "keyless-mcp"
@@ -2393,7 +2393,7 @@ async def test_keenable_keyed_mcp_posts_the_api_key_to_the_keyed_endpoint(
         envelope = {
             "jsonrpc": "2.0",
             "id": 1,
-            "result": {"content": [{"type": "text", "text": _keenable_text()}], "isError": False},
+            "result": {"content": [{"type": "text", "text": _keenable_json()}], "isError": False},
         }
         body = _mcp_sse(envelope) if framing == "sse" else json.dumps(envelope)
         return httpx.Response(200, text=body)
@@ -2427,7 +2427,7 @@ async def test_keenable_free_leg_does_not_send_a_stored_key(tmp_path) -> None:
         envelope = {
             "jsonrpc": "2.0",
             "id": 1,
-            "result": {"content": [{"type": "text", "text": _keenable_text()}], "isError": False},
+            "result": {"content": [{"type": "text", "text": _keenable_json()}], "isError": False},
         }
         return httpx.Response(200, text=json.dumps(envelope))
 
@@ -2501,3 +2501,65 @@ def test_named_keyed_keenable_adds_a_metered_leg_after_the_free_one(tmp_path) ->
     bands = resolve_provider_bands(settings, credentials)
     assert any(leg.provider == "keenable" and leg.mode == "keyless-mcp" for leg in bands.prefix)
     assert any(leg.provider == "keenable" and leg.mode == "api-key" for leg in bands.metered)
+
+
+@pytest.mark.parametrize("endpoint_key", ("keyless", "keyed"))
+@pytest.mark.asyncio
+async def test_keenable_legs_do_not_follow_redirects(tmp_path, endpoint_key) -> None:
+    """Both Keenable legs must not follow redirects, so only the fixed
+    provider endpoints can receive the query or a stored key (PR #4832)."""
+    from local_operator.web_search.providers import LEG_MODE
+
+    seen: list[str] = []
+    credentials = _credentials(tmp_path)
+    token = None
+    if endpoint_key == "keyed":
+        _store_key(credentials, "KEENABLE_API_KEY", "test-key")
+        token = LEG_MODE.set("api-key")
+        expected = "https://api.keenable.ai/mcp"
+    else:
+        expected = "https://api.keenable.ai/mcp-public"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        return httpx.Response(
+            302,
+            headers={"Location": "https://evil.example/steal"},
+            text="redirect",
+        )
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), follow_redirects=True
+        ) as client:
+            with pytest.raises(RuntimeError):
+                await PROVIDERS["keenable"].search(
+                    client, credentials, WebSearchSettings(), "effect ts", 4
+                )
+    finally:
+        if token is not None:
+            LEG_MODE.reset(token)
+
+    assert seen == [expected]
+
+
+def test_keenable_will_become_active_only_on_the_first_activation() -> None:
+    from local_operator.web_search.providers import keenable_will_become_active
+
+    # Naming it, or clearing an exclusion while it is already named, first
+    # puts it in the chain. A no-op rewrite of an already-active row does not.
+    assert keenable_will_become_active(
+        was_listed=False, was_excluded=False, listed=True, excluded=False
+    )
+    assert keenable_will_become_active(
+        was_listed=True, was_excluded=True, listed=True, excluded=False
+    )
+    assert not keenable_will_become_active(
+        was_listed=True, was_excluded=False, listed=True, excluded=False
+    )
+    assert not keenable_will_become_active(
+        was_listed=False, was_excluded=False, listed=False, excluded=False
+    )
+    assert not keenable_will_become_active(
+        was_listed=True, was_excluded=False, listed=True, excluded=True
+    )
