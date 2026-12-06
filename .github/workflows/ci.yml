@@ -555,7 +555,7 @@ jobs:
 
       - name: Restore cached mobile web bundle
         id: mobile_web_cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: local_operator/mobile/web/dist
           key: mobile-web-dist-v2-${{ hashFiles('local_operator/mobile/web/**', '!local_operator/mobile/web/dist/**', '!local_operator/mobile/web/node_modules/**') }}
