@@ -87,11 +87,32 @@ def _make_repo(tmp_path: Path) -> Path:
 
 
 def test_core_smoke_and_e2e_packs_exist_in_real_repo() -> None:
-    """Every curated smoke target in CORE_SMOKE_PACK and CORE_E2E_SMOKE must exist."""
+    """Every curated smoke target and global reader nodeid must exist in the real repo."""
+    import ast
+    import re
+
     missing_unit = [p for p in merge_gate_plan.CORE_SMOKE_PACK if not (REPO / p).is_file()]
     missing_e2e = [p for p in merge_gate_plan.CORE_E2E_SMOKE if not (REPO / p).is_file()]
     assert not missing_unit, f"missing CORE_SMOKE_PACK files: {missing_unit}"
     assert not missing_e2e, f"missing CORE_E2E_SMOKE files: {missing_e2e}"
+
+    target_re = re.compile(r"tests/unit/[\w./\-]+\.py(?:::[\w.\[\]\-]+)?")
+    for entry in (
+        *merge_gate_plan.GLOBAL_TEST_READERS,
+        *merge_gate_plan.GLOBAL_LONG_LIVED_PY_READERS,
+    ):
+        assert target_re.fullmatch(entry), f"invalid global reader target: {entry}"
+        file_part, *rest = entry.split("::", 1)
+        path = REPO / file_part
+        assert path.is_file(), f"missing global reader file: {file_part}"
+        if rest:
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            fn_names = {
+                node.name
+                for node in ast.walk(tree)
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            }
+            assert rest[0] in fn_names, f"missing global reader test function: {entry}"
 
 
 @pytest.mark.parametrize("event", ["push", "schedule", "workflow_dispatch"])
@@ -520,6 +541,278 @@ def test_tier3a_retains_i18n_aux_mirror_subdir_fixtures_and_global_readers(
     for reader in merge_gate_plan.GLOBAL_TEST_READERS:
         file_part = reader.split("::", 1)[0]
         assert reader in real_unit_sel or file_part in real_unit_sel
+
+
+def test_tier3a_bounds_high_fanout_modules_and_preserves_monotonicity() -> None:
+    """High-fan-out modules stay bounded inside Tier 3A without dropping Tier 2 tests."""
+    tui_init = merge_gate_plan.plan(
+        REPO,
+        event="pull_request",
+        base="HEAD^",
+        changed_paths=["local_operator/tui/__init__.py"],
+    )
+    assert tui_init.tier == "3a" and tui_init.lane == "tiered"
+    tui_init_sel = {t for s in tui_init.unit_shards for t in s}
+    assert len(tui_init_sel) < 250, len(tui_init_sel)
+    assert tui_init.projected_unit_seconds < 4000.0, tui_init.projected_unit_seconds
+
+    # Pairing a high-fan-out module with a HUB_FILE remains strictly set-monotonic.
+    tui_init_plus_app = merge_gate_plan.plan(
+        REPO,
+        event="pull_request",
+        base="HEAD^",
+        changed_paths=["local_operator/tui/__init__.py", "local_operator/tui/app.py"],
+    )
+    assert tui_init_plus_app.tier == "3a"
+    assert tui_init_sel <= {t for s in tui_init_plus_app.unit_shards for t in s}
+
+    # Normal Tier 2 TUI module retains 100% of direct importers when paired with a hub.
+    theme_alone = merge_gate_plan.plan(
+        REPO,
+        event="pull_request",
+        base="HEAD^",
+        changed_paths=["local_operator/tui/theme.py"],
+    )
+    theme_plus_app = merge_gate_plan.plan(
+        REPO,
+        event="pull_request",
+        base="HEAD^",
+        changed_paths=["local_operator/tui/theme.py", "local_operator/tui/app.py"],
+    )
+    assert theme_alone.tier == "2" and theme_plus_app.tier == "3a"
+    assert {t for s in theme_alone.unit_shards for t in s} <= {
+        t for s in theme_plus_app.unit_shards for t in s
+    }
+
+    # Cross-subsystem high-fan-out module keeps owning subsystem + bounded extras.
+    transcript = merge_gate_plan.plan(
+        REPO,
+        event="pull_request",
+        base="HEAD^",
+        changed_paths=["local_operator/session/transcript.py"],
+    )
+    assert transcript.tier == "3a" and transcript.lane == "tiered"
+    transcript_sel = {t for s in transcript.unit_shards for t in s}
+    assert any(t.startswith("tests/unit/session/") for t in transcript_sel)
+    cross_subsys = [
+        t
+        for t in transcript_sel
+        if not t.startswith("tests/unit/session/")
+        and t not in merge_gate_plan.CORE_SMOKE_PACK
+        and t not in merge_gate_plan.GLOBAL_LONG_LIVED_PY_READERS
+    ]
+    assert len(cross_subsys) <= merge_gate_plan.TIER3A_FANOUT_MAX_FILES, len(cross_subsys)
+    assert transcript.projected_unit_seconds < 3200.0, transcript.projected_unit_seconds
+    for reader in merge_gate_plan.GLOBAL_LONG_LIVED_PY_READERS:
+        file_part = reader.split("::", 1)[0]
+        assert reader in transcript_sel or file_part in transcript_sel
+
+
+def test_tier3a_reuses_precomputed_importers_for_non_app_tui_and_scales_shards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Non-app TUI files reuse precomputed importers; heavy Tier 3A plans scale to 3-4 shards."""
+    scan_calls: list[tuple[int, list[str]]] = []
+    orig_scan = merge_gate_plan._find_direct_importers_by_module
+
+    def spy_scan(root: Path, unit_tests: list[str], mods: set[str]) -> dict[str, set[str]]:
+        scan_calls.append((len(unit_tests), sorted(mods)))
+        return orig_scan(root, unit_tests, mods)
+
+    monkeypatch.setattr(merge_gate_plan, "_find_direct_importers_by_module", spy_scan)
+    merge_gate_plan.plan(
+        REPO,
+        event="pull_request",
+        base="HEAD^",
+        changed_paths=["local_operator/session_factory.py", "local_operator/tui/theme.py"],
+    )
+    assert len(scan_calls) == 1, scan_calls
+
+    # Synthetic heavy Tier 3A shard boundaries: 2 (<=4800s), 3 (4801..7200s), 4 (>7200s, clamped).
+    monkeypatch.undo()
+    repo = _make_repo(tmp_path)
+    for i in range(4):
+        _write(repo, f"tests/unit/session/test_heavy_{i}.py", "def test_h():\n    assert True\n")
+    durations_path = repo / "tests" / "durations.json"
+    base_data = json.loads(durations_path.read_text(encoding="utf-8"))
+    for per_file_sec, expected_shards in (
+        (1100.0, 2),  # ~4415s <= 4800s
+        (1500.0, 3),  # ~6015s in (4800s, 7200s]
+        (1800.0, 4),  # ~7215s > 7200s
+        (4500.0, 4),  # ~18015s clamped to TIER3A_MAX_SHARDS=4
+    ):
+        data = {"durations": dict(base_data["durations"]), "fallback_seconds": 5.0}
+        for i in range(4):
+            data["durations"][f"tests/unit/session/test_heavy_{i}.py"] = per_file_sec
+        durations_path.write_text(json.dumps(data), encoding="utf-8")
+        heavy = merge_gate_plan.plan(
+            repo,
+            event="pull_request",
+            base="HEAD^",
+            changed_paths=["local_operator/session/session.py"],
+        )
+        assert heavy.tier == "3a" and heavy.lane == "tiered"
+        assert len(heavy.shards) == expected_shards
+        assert len(heavy.unit_shards) == expected_shards
+
+
+def test_tier1_to_tier3a_monotonicity_for_high_fanout_test_modules(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """High-fan-out tests/** modules must never drop tests when paired with a HUB_FILE."""
+    real_paths = (
+        "tests/__init__.py",
+        "tests/unit/tui/__init__.py",
+        "tests/unit/session/__init__.py",
+    )
+    deleted_pilot = "tests/unit/tui/test_app_pilot.py"
+    all_mods = {
+        "tests",
+        "tests.unit.tui",
+        "tests.unit.session",
+        "tests.unit.tui.test_app_pilot",
+    }
+    real_scan = merge_gate_plan._find_direct_importers_by_module
+    cached_full: dict[str, set[str]] | None = None
+
+    def _cached_scan(
+        root: Path, unit_tests: list[str], target_modules: set[str]
+    ) -> dict[str, set[str]]:
+        nonlocal cached_full
+        if root == REPO and target_modules <= all_mods:
+            if cached_full is None:
+                cached_full = real_scan(root, unit_tests, all_mods)
+            unit_set = set(unit_tests)
+            return {m: cached_full.get(m, set()) & unit_set for m in target_modules}
+        return real_scan(root, unit_tests, target_modules)
+
+    monkeypatch.setattr(merge_gate_plan, "_find_direct_importers_by_module", _cached_scan)
+
+    for fp in real_paths:
+        alone = merge_gate_plan.plan(REPO, event="pull_request", base="HEAD^", changed_paths=[fp])
+        with_hub = merge_gate_plan.plan(
+            REPO,
+            event="pull_request",
+            base="HEAD^",
+            changed_paths=[fp, "local_operator/session_factory.py"],
+        )
+        s_alone = {t for s in alone.unit_shards for t in s}
+        s_hub = {t for s in with_hub.unit_shards for t in s}
+        dropped = [t for t in s_alone if t not in s_hub and t.split("::", 1)[0] not in s_hub]
+        assert not dropped, (fp, len(dropped), dropped[:5])
+
+    # Simulated deletion of a high-fan-out unit test helper preserves all direct importers.
+    orig_is_file = Path.is_file
+    target_del = (REPO / deleted_pilot).resolve()
+
+    def _without_pilot(self: Path) -> bool:
+        if self.resolve() == target_del:
+            return False
+        return orig_is_file(self)
+
+    monkeypatch.setattr(Path, "is_file", _without_pilot)
+    del_alone = merge_gate_plan.plan(
+        REPO, event="pull_request", base="HEAD^", changed_paths=[deleted_pilot]
+    )
+    del_with_hub = merge_gate_plan.plan(
+        REPO,
+        event="pull_request",
+        base="HEAD^",
+        changed_paths=[deleted_pilot, "local_operator/session_factory.py"],
+    )
+    s_del_alone = {t for s in del_alone.unit_shards for t in s}
+    s_del_hub = {t for s in del_with_hub.unit_shards for t in s}
+    assert not [
+        t for t in s_del_alone if t not in s_del_hub and t.split("::", 1)[0] not in s_del_hub
+    ]
+
+
+def test_select_select_guard_covers_allowlisted_files_and_skips_non_target_paths(
+    tmp_path: Path,
+) -> None:
+    """Whole-file test_no_select_select.py runs on all ALLOWED files, never on non-targets."""
+    from tests.unit import test_no_select_select
+
+    guard_file = "tests/unit/test_no_select_select.py"
+    for allowed_rel in sorted(test_no_select_select.ALLOWED):
+        p = merge_gate_plan.plan(
+            REPO, event="pull_request", base="HEAD^", changed_paths=[allowed_rel]
+        )
+        sel = {t for s in p.unit_shards for t in s}
+        assert guard_file in sel, (allowed_rel, p.tier)
+
+    # Editing the guard file itself selects it once with no nodeid duplicate.
+    p_self = merge_gate_plan.plan(
+        REPO, event="pull_request", base="HEAD^", changed_paths=[guard_file]
+    )
+    self_hits = [t for s in p_self.unit_shards for t in s if t.startswith(guard_file)]
+    assert self_hits == [guard_file], self_hits
+
+    # Non-target trees do not incur the whole-tree regex scan.
+    for non_target in (
+        "scripts/slim_wheel.py",
+        "i18n/en.json",
+        "local_operator/tui/local_operator.tcss",
+        "docs/guide.md",
+    ):
+        p = merge_gate_plan.plan(
+            REPO, event="pull_request", base="HEAD^", changed_paths=[non_target]
+        )
+        sel = {t for s in p.unit_shards for t in s}
+        assert guard_file not in sel, (non_target, sel)
+
+    # Tier 2 recomputes selected_weight after attaching global readers (1 -> 2 shards).
+    repo = _make_repo(tmp_path)
+    _write(repo, guard_file, "def test_no_select_select_outside_the_allowlist():\n    pass\n")
+    _write(repo, "tests/unit/other/test_bulk.py", "def test_b():\n    assert True\n")
+    durations_path = repo / "tests" / "durations.json"
+    data = json.loads(durations_path.read_text(encoding="utf-8"))
+    data["durations"]["tests/unit/other/test_bulk.py"] = 12000.0
+    data["durations"]["tests/unit/asks/test_queue.py"] = 2395.0
+    data["durations"][guard_file] = 13.0
+    durations_path.write_text(json.dumps(data), encoding="utf-8")
+    p_bump = merge_gate_plan.plan(
+        repo, event="pull_request", base="HEAD^", changed_paths=["local_operator/asks/queue.py"]
+    )
+    assert p_bump.tier == "2" and p_bump.shards == (0, 1)
+    assert p_bump.projected_unit_seconds == 2408.0
+
+
+def test_deleted_test_importers_empty_i18n_and_global_reader_dedup(tmp_path: Path) -> None:
+    """Pin deleted-test helper importers, empty i18n escalation, and reader deduplication."""
+    repo = _make_repo(tmp_path)
+    _write(
+        repo,
+        "tests/unit/asks/test_consumer.py",
+        "from tests.unit.asks import test_removed\n\ndef test_c():\n    assert test_removed\n",
+    )
+    for base_paths, expected_tier in (
+        (["local_operator/asks/queue.py", "tests/unit/asks/test_removed.py"], "2"),
+        (["local_operator/session_factory.py", "tests/unit/asks/test_removed.py"], "3a"),
+    ):
+        p = merge_gate_plan.plan(repo, event="pull_request", base="HEAD^", changed_paths=base_paths)
+        assert p.tier == expected_tier
+        assert "tests/unit/asks/test_consumer.py" in {t for s in p.unit_shards for t in s}
+
+    # Empty tests/unit/i18n/ escalates i18n edits to Tier 3B in both Tier 2 and Tier 3A.
+    _write(repo, "i18n/en.json", '{"hi": "hello"}\n')
+    for paths in (["i18n/en.json"], ["local_operator/session_factory.py", "i18n/en.json"]):
+        p = merge_gate_plan.plan(repo, event="pull_request", base="HEAD^", changed_paths=paths)
+        assert p.tier == "3b" and p.lane == "full"
+
+    # GLOBAL_TEST_READERS is not duplicated as file::node when owning file is already selected.
+    reader_node = merge_gate_plan.GLOBAL_TEST_READERS[0]
+    reader_file = reader_node.split("::", 1)[0]
+    _write(
+        repo, reader_file, "def test_no_test_still_pins_the_retired_refusal_sentence():\n    pass\n"
+    )
+    for paths in (
+        ["local_operator/asks/queue.py", reader_file],
+        ["local_operator/session_factory.py", reader_file],
+    ):
+        p = merge_gate_plan.plan(repo, event="pull_request", base="HEAD^", changed_paths=paths)
+        sel = {t for s in p.unit_shards for t in s}
+        assert reader_file in sel and reader_node not in sel
 
 
 def test_cli_writes_outputs_and_plan_json(tmp_path: Path) -> None:
