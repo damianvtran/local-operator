@@ -2982,3 +2982,34 @@ def test_agents_store_present_counts_both_store_shapes(tmp_path: Path) -> None:
     shutil.rmtree(root / "agents")
     (root / "agents.json").write_text("[]\n", encoding="utf-8")
     assert agents_store_present(root) is True
+
+
+def test_staged_agent_create_cleans_up_on_write_failure_and_ignores_dot_dirs(
+    temp_agents_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Staged new-agent creation leaves no half-created dir or phantom row on failure,
+    and ``_scan_agents_metadata`` ignores dot-prefixed staging directories even if they
+    already contain an ``agent.yml``."""
+    import local_operator.agents as agents_module
+
+    registry = AgentRegistry(temp_agents_dir)
+
+    # A dot-prefixed staging dir containing a valid agent.yml must not load as a live row.
+    stray_staging = registry.agents_dir / ".staged-agent-id.tmp123"
+    stray_staging.mkdir(parents=True, exist_ok=True)
+    (stray_staging / "agent.yml").write_text(_valid_agent_yaml("staged-agent-id", "Staged"))
+    registry._refresh_agents_metadata()
+    assert "staged-agent-id" not in {a.id for a in registry.list_agents()}
+    shutil.rmtree(stray_staging)
+
+    # Failure during staged agent.yml write leaves zero visible or dot-prefixed dirs.
+    def fail_write(path: Path, text: str) -> None:
+        del path, text
+        raise OSError("disk full")
+
+    monkeypatch.setattr(agents_module, "_write_text_atomically", fail_write)
+    with pytest.raises(Exception, match="Failed to save agent metadata"):
+        registry.create_agent(_new_agent_fields(name="Staged Fail"))
+
+    assert list(registry.agents_dir.iterdir()) == []
+    assert registry.list_agents() == []
