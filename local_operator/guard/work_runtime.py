@@ -1587,6 +1587,10 @@ class WorkV2Uploader:
                 families=families,
                 ts=int(self._clock()),
                 observability_enrichment=enriched,
+                # Decided here, under the handoff lock, from the consent just re-read by
+                # ``_gate_destination_locked``: a grant narrowed or revoked after a row was
+                # queued strips its team name before signing, not only for future rows.
+                team_attribution=ingest.team_attribution_consented(scopes),
             )
             envelope = ingest.sign(key, payload)
             return {
@@ -1863,6 +1867,7 @@ def _serialize_buffer_records(
     live_scopes: set[str] | frozenset[str],
     env_enrichment: Mapping[str, Any] | None = None,
     decision_contexts: Mapping[str, Mapping[str, Any]] | None = None,
+    destination_team_label: str | None = None,
 ) -> tuple[
     list[dict[str, Any]],
     list[dict[str, Any]],
@@ -1877,6 +1882,9 @@ def _serialize_buffer_records(
         # Enrich every decision record with scrubbed optional attribution metadata,
         # preferring per-decision captured context over session-wide env_enrichment.
         base_meta = ingest.sanitize_decision_metadata(env_enrichment)
+        # Gate at promotion as well as at signing so a team name is not even stored in the
+        # local queue for a member whose grant does not cover it.
+        team_attribution = ingest.team_attribution_consented(live_scopes)
         for r in decisions:
             base_entry: dict[str, Any] = {
                 "record_id": r.record_id,
@@ -1891,6 +1899,18 @@ def _serialize_buffer_records(
                 merged_meta.update(
                     ingest.sanitize_decision_metadata(decision_contexts[r.record_id])
                 )
+            # A decision's team name comes from ONE place: the team bound to the destination
+            # these rows are promoted for (``destination_team_label``). The turn's active-team
+            # label and per-decision captured context are NOT used: a manually bound work session
+            # keeps its original org destination across a ``/team`` switch while the session's
+            # active team moves, so a captured label could name team B on a decision bound for
+            # org A. No verified destination label, or no live consent for team attribution,
+            # means no key at all.
+            merged_meta.pop("team_label", None)
+            if team_attribution:
+                bound = ingest._sanitize_team_label(destination_team_label)
+                if bound is not None:
+                    merged_meta["team_label"] = bound
             enriched_entry = {**base_entry, **merged_meta}
             if ingest.validate_record(FAMILY_DECISIONS, enriched_entry):
                 decisions_payload.append(enriched_entry)
@@ -2020,6 +2040,7 @@ def settle_auto_work_turn(
                 live_scopes=dest.live_scopes,
                 env_enrichment=merged_enrichment,
                 decision_contexts=decision_contexts,
+                destination_team_label=dest.team_name,
             )
         )
         if decisions_payload or tasks_payload or reviews_payload or traces_payload:
@@ -2185,7 +2206,7 @@ def finish_work_session(
             return get_session_guard_status(root, session_id)
 
         store = WorkScopeStore(root, clock=clock)
-        eligible, _gen, _tname = store.is_team_eligible(
+        eligible, _gen, bound_team_name = store.is_team_eligible(
             binding.account_id,
             binding.tenant_id,
             binding.team_id,
@@ -2243,6 +2264,13 @@ def finish_work_session(
                     live_scopes=live_scopes,
                     env_enrichment=finish_enrichment,
                     decision_contexts=buf.snapshot_decision_contexts(),
+                    # The name just verified for the BOUND team under this lock, and only when the
+                    # buffer really is that binding's (a mismatch means uncertain provenance).
+                    destination_team_label=(
+                        bound_team_name
+                        if buf.tenant_id == binding.tenant_id and buf.team_id == binding.team_id
+                        else None
+                    ),
                 )
             )
             discard_session_buffer(root, session_id)

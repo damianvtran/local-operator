@@ -57,7 +57,7 @@ import hashlib
 import math
 import re
 import secrets
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any, Final, Protocol
@@ -335,6 +335,13 @@ _PATH_ROOT_SEGMENTS: Final = frozenset(
 MAX_RECORDS_PER_FAMILY: Final = 500
 
 FAMILY_DECISIONS: Final = "decisions"
+#: The live consent scopes under which a decision may carry ``team_label``. They mirror what
+#: agent-server requires before it will look a label up or store one on a security event
+#: (``adminShareAtIngest = scopes["admin_share"] && scopes["trace_detail"]``,
+#: ``guard_ingest_service.go``). A ``decisions``-only grant, with or without ``reports``,
+#: consents to outcomes and rule types, not to which team the member works in, so the name must
+#: not leave the computer: the server's registry check runs only AFTER Radient has received it.
+TEAM_ATTRIBUTION_SCOPES: Final = frozenset({"admin_share", "trace_detail"})
 FAMILY_TASK_TIME: Final = "task_time"
 FAMILY_REVIEW_CYCLES: Final = "review_cycles"
 FAMILY_POSTURE: Final = "posture"
@@ -1219,6 +1226,12 @@ def validate_record(family: str, record: Mapping[str, Any]) -> bool:
     return False
 
 
+def team_attribution_consented(live_scopes: Iterable[str]) -> bool:
+    """True only when the live grant covers every scope in ``TEAM_ATTRIBUTION_SCOPES``."""
+
+    return TEAM_ATTRIBUTION_SCOPES <= set(live_scopes)
+
+
 def legacy_event(family: str, record: Mapping[str, Any]) -> dict[str, Any]:
     if family == FAMILY_DECISIONS:
         return {k: v for k, v in record.items() if k not in _DECISION_OPTIONAL_KEYS}
@@ -1236,8 +1249,15 @@ def build_payload(
     namespace_epoch: int | None = None,
     nonce: str | None = None,
     observability_enrichment: bool = False,
+    team_attribution: bool = False,
 ) -> dict[str, Any]:
-    """The signed v2 work-only payload. Refuses posture, unknown families, and bad values."""
+    """The signed v2 work-only payload. Refuses posture, unknown families, and bad values.
+
+    ``team_attribution`` is the caller's statement that the member's live consent covers
+    ``TEAM_ATTRIBUTION_SCOPES`` right now (see ``team_attribution_consented``). It defaults to
+    ``False`` so a caller that never looked at consent cannot send a team name, and it is read
+    at signing time so rows queued under an earlier, wider grant are stripped after a revoke.
+    """
 
     payload: dict[str, Any] = {
         "schema": BATCH_SCHEMA,
@@ -1266,22 +1286,23 @@ def build_payload(
             entry = dict(record)
             if family == FAMILY_DECISIONS:
                 if observability_enrichment is True:
-                    # ``team_label`` rides the same gates as ``harness``/``client_version``/
-                    # ``model_id``: the server advertised ``observability_enrichment_v1`` (else the
-                    # ``legacy_event`` branch below strips it), and the decisions family is in the
-                    # live consent scopes (``WorkV2Uploader._prepare_event_chunk`` discards queued
-                    # decisions otherwise). The queued value was bound to this tenant's selected
-                    # work-scope team, never free text.
+                    # ``team_label`` is the one decision attribute that is a NAME the member or a
+                    # local team author chose, so unlike ``harness``/``model_id`` it also needs
+                    # consent beyond ``decisions``: the caller passes ``team_attribution`` only
+                    # when the live grant covers ``TEAM_ATTRIBUTION_SCOPES`` (admin_share +
+                    # trace_detail, the same pair agent-server requires before it stores a label),
+                    # and the value on the queued row was bound to the destination's own team
+                    # (``work_runtime._serialize_buffer_records``), never the session's active one.
+                    # Capability negotiation alone is not consent: a decisions-only member sends
+                    # no label even to a server that advertises ``observability_enrichment_v1``.
                     #
-                    # This used to be popped on the theory that a selected local team's name is not
-                    # proof it is in the tenant's Hub. The client cannot prove that, and does not
-                    # need to: agent-server's ``ResolveTeamName`` is authoritative. At ingest it
-                    # exact-matches the label (normalised) against the tenant's org ``hub_teams``
-                    # registry and stores the registry's canonical display name, or ``""`` for an
-                    # unregistered / local-only / mistyped name or any lookup failure (fail
-                    # closed). It persists it on the security event only for an install holding
-                    # live ``admin_share`` + ``trace_detail`` consent. Dropping it here left every
-                    # guardrail event without a TEAM in the Console feed, even from current clients.
+                    # This used to be popped unconditionally on the theory that a selected local
+                    # team's name is not proof it is in the tenant's Hub. The client cannot prove
+                    # that and the server does: agent-server's ``ResolveTeamName`` exact-matches
+                    # the label (normalised) against the tenant's org ``hub_teams`` registry and
+                    # stores the registry's canonical name, or ``""`` for an unregistered /
+                    # local-only / mistyped name or any lookup failure (fail closed). Dropping it
+                    # left every guardrail event without a TEAM in the Console feed.
                     #
                     # ``WorkScopeStore.is_team_eligible`` does not promise the label equals a Hub
                     # display name (a local-source selection carries the local team's own name), so
@@ -1290,7 +1311,10 @@ def build_payload(
                     # grammar failure is a 400 for the whole batch, not just this key.
                     entry.pop("team_label", None)
                     entry.pop("model_id", None)
-                    if (team := _sanitize_team_label(record.get("team_label"))) is not None:
+                    if (
+                        team_attribution is True
+                        and (team := _sanitize_team_label(record.get("team_label"))) is not None
+                    ):
                         entry["team_label"] = team
                     if (model := canonical_observability_model(record.get("model_id"))) is not None:
                         entry["model_id"] = model

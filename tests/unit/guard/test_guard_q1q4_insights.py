@@ -50,6 +50,16 @@ from local_operator.tools import guard_tool
 
 ACCOUNT = "acct_q1q4"
 ORG_A = "ten_acme_q1q4"
+# The grant under which a decision may carry its team name (ingest.TEAM_ATTRIBUTION_SCOPES) on top
+# of the default bootstrap scopes.
+_ATTRIBUTION_SCOPES = [
+    "decisions",
+    "task_time",
+    "review_cycles",
+    "reports",
+    "trace_detail",
+    "admin_share",
+]
 ORG_B = "ten_other_q1q4"
 TERMS = "sha256:" + "ab" * 32
 
@@ -194,6 +204,11 @@ class _GuardQ1Q4Server:
                         _verify_envelope(pub, C.SIGNING_DOMAIN, body)
                         owner.grants.append(body)
                     self._send(200, {"result": {"kind": "started"}})
+                    return
+
+                if parsed.path == "/v1/guard/consents/revoke":
+                    # Same minimal answer as the work-only launch fake: the member's own stop.
+                    self._send(200, {"result": {"status": "revoked"}})
                     return
 
                 if parsed.path == "/v1/guard/ingest":
@@ -3516,7 +3531,9 @@ def test_decision_record_attribution_enrichment_auto_and_finish_gated_plus_sanit
         encoding="utf-8",
     )
     key_store = _MemoryKeyStore()
-    install_id = _bootstrap_org_consent(tmp_path, guard_server, key_store, tenant_id=ORG_A)
+    install_id = _bootstrap_org_consent(
+        tmp_path, guard_server, key_store, tenant_id=ORG_A, scopes=_ATTRIBUTION_SCOPES
+    )
     team_id = _create_team(tmp_path, "lop-dev", label="Local Operator Development")
     WS.WorkScopeStore(tmp_path).set_selected_teams(ACCOUNT, ORG_A, [team_id])
     WR.ensure_work_runtime_sinks()
@@ -3617,9 +3634,17 @@ def test_decision_record_attribution_enrichment_auto_and_finish_gated_plus_sanit
 
 
 def _decisions_wire(
-    row_extra: dict[str, Any], *, enriched: bool = True, **kwargs: Any
+    row_extra: dict[str, Any],
+    *,
+    enriched: bool = True,
+    team_attribution: bool = True,
+    **kwargs: Any,
 ) -> dict[str, Any]:
-    """Build one ``guard_batch_v2`` payload around a single synthetic block decision."""
+    """Build one ``guard_batch_v2`` payload around a single synthetic block decision.
+
+    ``team_attribution`` defaults ON here so the grammar tests reach the label; the consent gate
+    itself is pinned by the tests that pass it explicitly.
+    """
 
     row = {
         "record_id": "2" * 32,
@@ -3639,6 +3664,7 @@ def _decisions_wire(
         nonce="0" * 32,
         families={ingest.FAMILY_DECISIONS: [row]},
         observability_enrichment=enriched,
+        team_attribution=team_attribution,
         **kwargs,
     )
 
@@ -3686,6 +3712,33 @@ def test_decisions_wire_sends_the_sanitized_team_label_only_with_the_capability(
     # The label is the only difference between this and the pre-fix enriched body.
     without = _decisions_wire(attribution, enriched=True)["decisions"][0]
     assert {k: v for k, v in row.items() if k != "team_label"} == without
+
+    # Capability negotiation is not consent: without the caller's consent statement the enriched
+    # body is the pre-fix one, whatever the queued row carries.
+    unconsented = _decisions_wire(queued, enriched=True, team_attribution=False)
+    assert "team_label" not in unconsented["decisions"][0]
+    assert "Synthetic" not in json.dumps(unconsented)
+    assert unconsented["decisions"][0] == without
+    assert unconsented["decisions"][0]["harness"] == "local-operator"  # capability still on
+
+
+def test_team_attribution_needs_both_admin_share_and_trace_detail_live() -> None:
+    """The client-side mirror of agent-server's ``admin_share && trace_detail`` label gate."""
+
+    assert ingest.TEAM_ATTRIBUTION_SCOPES == {"admin_share", "trace_detail"}
+    base = {"decisions", "task_time", "review_cycles", "reports", "posture"}
+    for scopes, expected in (
+        (set(), False),
+        ({"decisions"}, False),
+        ({"decisions", "reports"}, False),
+        (base, False),
+        (base | {"trace_detail"}, False),
+        (base | {"admin_share"}, False),
+        ({"decisions", "trace_detail", "admin_share"}, True),
+        (base | {"trace_detail", "admin_share"}, True),
+    ):
+        assert ingest.team_attribution_consented(scopes) is expected, scopes
+    assert ingest.team_attribution_consented(("admin_share", "trace_detail")) is True
 
 
 def test_decisions_wire_without_a_team_sends_no_team_label_key() -> None:
@@ -3744,6 +3797,273 @@ def test_decisions_wire_keeps_a_label_at_the_grammar_boundary() -> None:
     assert len(longest) == 64 and longest == longest.strip()
     for label in (longest, "ml-infra.prod_v2", "Team 1"):
         assert _decisions_wire({"team_label": label})["decisions"][0]["team_label"] == label
+
+
+def _run_auto_settled_block(
+    tmp_path: Path,
+    guard_server: _GuardQ1Q4Server,
+    key_store: _MemoryKeyStore,
+    team_id: str,
+    sid: str,
+    team_label: str,
+) -> int:
+    """Settle one automatic selected-team turn holding a real built-in guardrail block."""
+
+    from local_operator.guardrails import check as gcheck
+
+    _make_session_dir(tmp_path, sid)
+    with WR.active_work_session(tmp_path, sid, team_id=team_id):
+        builder = WR.begin_active_trace(workflow_class=act.WORKFLOW_GENERAL, team_id=team_id)
+        assert builder is not None
+        WR.set_turn_context(tmp_path, sid, team_label=team_label)
+        span = builder.start_span(tr._SpanKind.MODEL_CALL)
+        time.sleep(0.002)
+        # The real built-in dangerous-delete seam (journal -> emit_decision), not a hand-built row.
+        gcheck._journal(gcheck.DANGEROUS_DELETE_RULE, "critical", "block", 0.0, "t")
+        builder.end_span(span)
+        return WR.settle_auto_work_turn(
+            tmp_path,
+            sid,
+            team_id=team_id,
+            settled_normally=True,
+            background_flush=False,
+            transport_factory=lambda: (guard_server.client(), ACCOUNT),
+            key_store=key_store,
+        )
+
+
+@pytest.mark.parametrize(
+    "scopes,expect_label",
+    [
+        (["decisions"], False),
+        (["decisions", "reports"], False),
+        (["decisions", "trace_detail"], False),
+        (["decisions", "admin_share"], False),
+        (["decisions", "trace_detail", "admin_share"], True),
+    ],
+)
+def test_decision_team_label_leaves_the_computer_only_under_admin_share_and_trace_detail(
+    tmp_path: Path, guard_server: _GuardQ1Q4Server, scopes: list[str], expect_label: bool
+) -> None:
+    """Capability negotiation is not consent.
+
+    A name the member or a local author chose reaches Radient before any server-side registry
+    check can drop it, so it needs the grant under which agent-server stores a label at all.
+    Observed on the signature-verifying loopback receiver, with the capability advertised.
+    """
+
+    key_store = _MemoryKeyStore()
+    _bootstrap_org_consent(tmp_path, guard_server, key_store, scopes=scopes)
+    synthetic = "Orchid Planning"
+    team_id = _create_team(tmp_path, "orchid-planning", label=synthetic)
+    WS.WorkScopeStore(tmp_path).set_selected_teams(ACCOUNT, ORG_A, [team_id])
+    WR.ensure_work_runtime_sinks()
+
+    promoted = _run_auto_settled_block(
+        tmp_path, guard_server, key_store, team_id, "sess_attr_scopes", synthetic
+    )
+    assert promoted >= 1
+    assert len(guard_server.ingests) == 1
+    row = guard_server.ingests[0]["payload"]["decisions"][0]
+    # The other attribution travels (capability on, decisions live), so only consent differs.
+    assert row["harness"] == "local-operator"
+    assert ("team_label" in row) is expect_label
+    assert (synthetic in json.dumps(guard_server.ingests)) is expect_label
+    if expect_label:
+        assert row["team_label"] == synthetic
+
+
+def test_decision_team_label_stops_when_the_grant_is_narrowed_or_revoked_after_queueing(
+    tmp_path: Path, guard_server: _GuardQ1Q4Server
+) -> None:
+    """The gate reads the live grant at signing, so rows queued under a wider one are stripped."""
+
+    key_store = _MemoryKeyStore()
+    install_id = _bootstrap_org_consent(
+        tmp_path, guard_server, key_store, scopes=_ATTRIBUTION_SCOPES
+    )
+    team_id = _create_team(tmp_path, "orchid-planning", label="Orchid Planning")
+    pol = WS.WorkScopeStore(tmp_path).set_selected_teams(ACCOUNT, ORG_A, [team_id])
+    sid = "sess_attr_narrow"
+    _make_session_dir(tmp_path, sid)
+    day = datetime.now(UTC).date().isoformat()
+    queue = V2Q.GuardV2Queue(tmp_path)
+
+    def queue_decision(ident: str) -> None:
+        record = {
+            "record_id": ident * 32,
+            "schema": gd.DECISION_SCHEMA,
+            "day": day,
+            "outcome": "block",
+            "rule_class": "dangerous_delete",
+            "tool_class": "shell",
+            "harness": "local-operator",
+            "team_label": "Orchid Planning",
+        }
+        assert (
+            queue.promote(
+                account_id=ACCOUNT,
+                tenant_id=ORG_A,
+                install_id=install_id,
+                team_id=team_id,
+                session_id=sid,
+                policy_gen=pol.policy_gen,
+                decisions=[record],
+            )
+            == 1
+        )
+
+    def flush() -> None:
+        WR.WorkV2Uploader(
+            tmp_path,
+            transport_factory=lambda: (guard_server.client(), ACCOUNT),
+            key_store=key_store,
+        ).flush_destination(ACCOUNT, ORG_A, install_id)
+
+    # Control: under the full grant the queued label is signed and sent.
+    queue_decision("a")
+    flush()
+    assert len(guard_server.ingests) == 1
+    assert guard_server.ingests[0]["payload"]["decisions"][0]["team_label"] == "Orchid Planning"
+
+    # The member's live grant loses admin_share; the next flush must not sign the name.
+    narrowed = [s for s in _ATTRIBUTION_SCOPES if s != "admin_share"]
+    host = C.GuardConsentHost(tmp_path, transport=guard_server.client(), key_store=key_store)
+    conn = host._store.connect()
+    try:
+        conn.execute(
+            "UPDATE consents SET scopes = ? WHERE tenant = ?", (json.dumps(narrowed), ORG_A)
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    assert "admin_share" not in next(c for c in host.live_consents())["scopes"]
+    queue_decision("b")
+    flush()
+    assert len(guard_server.ingests) == 2
+    row = guard_server.ingests[1]["payload"]["decisions"][0]
+    assert row["harness"] == "local-operator" and "team_label" not in row
+
+    # A revoke ends collection entirely: nothing more is sent, so no name can follow it.
+    assert host.revoke(ORG_A).status == "revoked"
+    queue_decision("c")
+    flush()
+    assert len(guard_server.ingests) == 2
+    assert "Orchid Planning" not in json.dumps(guard_server.ingests[1:])
+
+
+def test_promotion_takes_the_decision_team_label_from_the_destination_binding_only() -> None:
+    """Per-decision captured context and the session's enrichment carry the ACTIVE team's name;
+    the promoted row must carry the name of the team the destination is bound to, or nothing."""
+
+    record = gd.GuardDecisionRecord(gd.OUTCOME_BLOCK, gd.RULE_CLASS_DANGEROUS_DELETE, "shell")
+    captured = {record.record_id: {"harness": "local-operator", "team_label": "Orchid Beta"}}
+    env = {"team_label": "Orchid Beta", "harness": "local-operator"}
+    full = {"decisions", "trace_detail", "admin_share"}
+
+    def serialize(scopes: set[str], bound: str | None) -> dict[str, Any]:
+        decisions, *_ = WR._serialize_buffer_records(
+            [record],
+            [],
+            [],
+            [],
+            live_scopes=scopes,
+            env_enrichment=env,
+            decision_contexts=captured,
+            destination_team_label=bound,
+        )
+        return decisions[0]
+
+    assert serialize(full, "Orchid Alpha")["team_label"] == "Orchid Alpha"  # never the captured B
+    for unverified in (None, "", "   ", "org/alpha", "x" * 65):
+        row = serialize(full, unverified)
+        assert "team_label" not in row, unverified
+        assert row["harness"] == "local-operator"  # the rest of the attribution is untouched
+    for narrow in ({"decisions"}, {"decisions", "trace_detail"}, {"decisions", "admin_share"}):
+        assert "team_label" not in serialize(narrow, "Orchid Alpha"), narrow
+
+
+@pytest.mark.parametrize("stale_buffer", [False, True])
+def test_manual_binding_labels_decisions_with_the_bound_team_not_the_switched_active_team(
+    tmp_path: Path, guard_server: _GuardQ1Q4Server, stale_buffer: bool
+) -> None:
+    """A manual work binding survives a ``/team`` switch while the turn context starts carrying the
+    NEW active team's name. The decision uploaded for org A must name team A or nothing, and no
+    body may reach another tenant. A buffer that is not the binding's (uncertain provenance) gets
+    nothing."""
+
+    key_store = _MemoryKeyStore()
+    install_id = _bootstrap_org_consent(
+        tmp_path,
+        guard_server,
+        key_store,
+        tenant_id=ORG_A,
+        org_name="Acme",
+        scopes=_ATTRIBUTION_SCOPES,
+    )
+    _bootstrap_org_consent(
+        tmp_path,
+        guard_server,
+        key_store,
+        tenant_id=ORG_B,
+        org_name="Beta",
+        scopes=_ATTRIBUTION_SCOPES,
+    )
+    team_a = _create_team(tmp_path, "orchid-alpha", label="Orchid Alpha")
+    team_b = _create_team(tmp_path, "orchid-beta", label="Orchid Beta")
+    scope = WS.WorkScopeStore(tmp_path)
+    scope.set_selected_teams(ACCOUNT, ORG_A, [team_a])
+    scope.set_selected_teams(ACCOUNT, ORG_B, [team_b])
+    WR.ensure_work_runtime_sinks()
+
+    sid = "sess_manual_switch"
+    _make_session_dir(tmp_path, sid)
+    SS.bind_work_session(
+        tmp_path,
+        sid,
+        account_id=ACCOUNT,
+        install_id=install_id,
+        tenant_id=ORG_A,
+        team_id=team_a,
+        require_fresh=True,
+    )
+    # The member switched the active team to B; the binding (and its destination) is still org A.
+    with WR.active_work_session(tmp_path, sid, team_id=team_b):
+        builder = WR.begin_active_trace(workflow_class="coder", team_id=team_b)
+        assert builder is not None
+        WR.set_turn_context(tmp_path, sid, team_label="Orchid Beta")
+        span = builder.start_span(tr._SpanKind.MODEL_CALL)
+        time.sleep(0.002)
+        gd.emit_decision(gd.OUTCOME_BLOCK, gd.RULE_CLASS_DANGEROUS_DELETE, "shell")
+        builder.end_span(span)
+        WR.settle_auto_work_turn(
+            tmp_path, sid, team_id=team_b, enrichment={"team_label": "Orchid Beta"}
+        )
+
+    if stale_buffer:
+        buf = WR.get_session_buffer(tmp_path, sid)
+        assert buf is not None and buf.team_id == team_a
+        buf.team_id = "tm_not_the_binding"
+
+    status = WR.finish_work_session(
+        tmp_path,
+        sid,
+        messages=[
+            {"role": "user", "content": "Tidy the build."},
+            {"role": "assistant", "content": "Done."},
+        ],
+        transport_factory=lambda: (guard_server.client(), ACCOUNT),
+        key_store=key_store,
+        enable_loopback_llm=False,
+    )
+    assert status["share_state"] == SS.SHARE_STATE_SHARED
+    assert guard_server.ingests, "the decision must have been uploaded"
+    for body in guard_server.ingests:
+        assert body["payload"]["tenant"] == ORG_A
+        rows = body["payload"]["decisions"]
+        expected = None if stale_buffer else "Orchid Alpha"
+        assert rows and all(r.get("team_label") == expected for r in rows)
+    assert "Orchid Beta" not in json.dumps(guard_server.ingests)
 
 
 def test_report_v2_optional_team_label_and_model_id_plus_legacy_digest_preservation(
@@ -5609,7 +5929,9 @@ def test_signed_writer_negotiates_without_losing_records(
     scenario: str,
 ) -> None:
     key_store = _MemoryKeyStore()
-    install_id = _bootstrap_org_consent(tmp_path, guard_server, key_store)
+    install_id = _bootstrap_org_consent(
+        tmp_path, guard_server, key_store, scopes=_ATTRIBUTION_SCOPES
+    )
     team_id = _create_team(tmp_path, "release-team")
     pol = WS.WorkScopeStore(tmp_path).set_selected_teams(ACCOUNT, ORG_A, [team_id])
     sid = "guard_wire_upgrade"
