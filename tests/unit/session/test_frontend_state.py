@@ -3763,3 +3763,129 @@ def test_live_block_cost_matches_exact_live_row_cost() -> None:
     exploding_block = {"type": "text", "text": long_ascii, "bad": _ExplodingStr()}
     assert _live_block_cost(exploding_block) == LIVE_EVENT_TEXT_FRAME_BUDGET_CHARS + 1
     assert _live_row_cost(exploding_block) == LIVE_EVENT_TEXT_FRAME_BUDGET_CHARS + 1
+
+
+def test_store_replace_and_frozen_shell_detach_preserve_isolation_and_fields_set() -> None:
+    """Wave-1 regressions: replace(), already-frozen jobs/usages, nested shells, fields_set."""
+    from local_operator.session.frontend_state import (
+        _clone_frozen_usage_shell,
+        _detach_safe,
+        _freeze_frontend_usage,
+        _freeze_job,
+        _freeze_usage,
+        _FrozenFrontendUsage,
+        _FrozenUsage,
+        freeze_new_store_state,
+    )
+
+    # 1. Production store.replace(store.state.model_copy(...)) path must never alias
+    #    job/usage/descendant_usage shells with the caller's snapshot.
+    initial_job = JobState(
+        id="job-replace-1",
+        type="subagent",
+        label="replace-check",
+        usage=Usage(input_tokens=11, output_tokens=5, cost_components=[Usage(input_tokens=3)]),
+        descendant_usage=[FrontendUsage(input_tokens=19, output_tokens=7)],
+        trajectory=[{"type": "tool_execution_start", "tool_name": "read", "args": {"p": "x.py"}}],
+    )
+    initial_state = FrontendSessionState(
+        session_id="sess-replace-1",
+        epoch="epoch-replace-1",
+        last_usage=FrontendUsage(input_tokens=42),
+        jobs=[initial_job],
+    )
+    store = FrontendStateStore(initial_state)
+    next_state = store.state.model_copy(update={"epoch": "epoch-replace-2"})
+    store.replace(next_state)
+
+    canonical_after = store.state_reference()
+    assert canonical_after.jobs[0] is not next_state.jobs[0]
+    assert canonical_after.jobs[0].usage is not None
+    assert next_state.jobs[0].usage is not None
+    assert canonical_after.jobs[0].usage is not next_state.jobs[0].usage
+    assert (
+        canonical_after.jobs[0].usage.cost_components[0]
+        is not next_state.jobs[0].usage.cost_components[0]
+    )
+    assert canonical_after.jobs[0].descendant_usage[0] is not next_state.jobs[0].descendant_usage[0]
+    # Retained immutable trajectory stays shared across replace().
+    assert canonical_after.jobs[0].trajectory is next_state.jobs[0].trajectory
+
+    # Mutating private attrs on the caller's usage shell must not leak into canonical state.
+    next_state.jobs[0].usage._decode_window = (999, 1)
+    assert canonical_after.jobs[0].usage._decode_window is None
+
+    # 2. Already-frozen JobState and directly-passed _FrozenUsage / _FrozenFrontendUsage
+    #    must be detached on freeze_new_store_state / store.replace.
+    already_frozen_job = _freeze_job(initial_job)
+    frozen_direct_usage = _freeze_usage(Usage(input_tokens=4))
+    frozen_direct_desc = _freeze_frontend_usage(FrontendUsage(input_tokens=6))
+    frozen_extra_usage = _freeze_usage(Usage(input_tokens=8))
+    job_with_frozen_fields = JobState.model_validate(
+        {
+            "id": "job-frozen-fields",
+            "type": "subagent",
+            "usage": frozen_direct_usage,
+            "descendant_usage": [frozen_direct_desc],
+            "extra_usage": frozen_extra_usage,
+        }
+    )
+    state_with_frozen = FrontendSessionState(
+        session_id="sess-frozen-1",
+        epoch="epoch-frozen-1",
+        jobs=[already_frozen_job, job_with_frozen_fields],
+    )
+    installed = freeze_new_store_state(state_with_frozen)
+    assert installed.jobs[0] is not already_frozen_job
+    assert installed.jobs[0].usage is not already_frozen_job.usage
+    assert installed.jobs[1] is not job_with_frozen_fields
+    assert installed.jobs[1].usage is not frozen_direct_usage
+    assert installed.jobs[1].descendant_usage[0] is not frozen_direct_desc
+    assert installed.jobs[1].model_extra is not None
+    assert installed.jobs[1].model_extra["extra_usage"] is not frozen_extra_usage
+
+    # 3. _clone_frozen_usage_shell must isolate nested _FrozenUsage in model_extra and
+    #    mutable containers on directly-constructed _FrozenFrontendUsage instances.
+    mutable_list = [1, 2]
+    nested_frozen = _FrozenUsage(input_tokens=9)
+    direct_frozen = _FrozenFrontendUsage.model_validate(
+        {
+            "input_tokens": 5,
+            "mutable_list": mutable_list,
+            "nested_frozen": nested_frozen,
+        }
+    )
+    cloned_shell = _clone_frozen_usage_shell(direct_frozen)
+    detached_direct = _detach_safe(direct_frozen)
+    mutable_list.append(99)
+    assert cloned_shell is not direct_frozen
+    assert cloned_shell.model_extra["mutable_list"] == [1, 2]
+    assert cloned_shell.model_extra["nested_frozen"] is not nested_frozen
+    assert detached_direct is not direct_frozen
+    assert detached_direct.model_extra["mutable_list"] == [1, 2]
+    assert detached_direct.model_extra["nested_frozen"] is not nested_frozen
+
+    # 4. _detach_safe and _detach_state_with_jobs must preserve model_fields_set so
+    #    model_dump(exclude_unset=True) matches model_copy(deep=True).
+    sparse_usage = Usage(input_tokens=5)
+    detached_usage = _detach_safe(sparse_usage)
+    assert detached_usage.model_fields_set == {"input_tokens"}
+    assert detached_usage.model_dump(exclude_unset=True) == {"input_tokens": 5}
+
+    sparse_frontend_usage = FrontendUsage(input_tokens=15)
+    detached_frontend_usage = _detach_safe(sparse_frontend_usage)
+    assert detached_frontend_usage.model_fields_set == {"input_tokens"}
+    assert detached_frontend_usage.model_dump(exclude_unset=True) == {"input_tokens": 15}
+
+    sparse_state = FrontendSessionState(
+        session_id="sess-sparse",
+        epoch="epoch-sparse",
+    ).model_copy(update={"last_usage": sparse_frontend_usage})
+    frozen_sparse = freeze_new_store_state(sparse_state)
+    assert frozen_sparse.model_fields_set == {"session_id", "epoch", "last_usage", "jobs"}
+    assert frozen_sparse.last_usage is not None
+    assert frozen_sparse.last_usage.model_fields_set == {"input_tokens"}
+    store_sparse = FrontendStateStore(sparse_state, frozen=frozen_sparse)
+    assert store_sparse.state.model_fields_set == {"session_id", "epoch", "last_usage", "jobs"}
+    assert store_sparse.state.last_usage is not None
+    assert store_sparse.state.last_usage.model_fields_set == {"input_tokens"}
