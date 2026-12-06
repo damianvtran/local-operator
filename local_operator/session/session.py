@@ -4578,7 +4578,13 @@ class Session:
         # latched and writes its own latch row, so a resumed child stays
         # latched (team-bridge-egress.md: "Propagation between sessions"). Tighten-only.
         inherited_bridge_taint: bool = False,
+        #: Inject the TUI working-line ``i`` narration field into tool schemas
+        #: built or rebuilt by this session (capability merges, read-only shell
+        #: rebuild, effort-tier refresh, web-tool reconcile, and inherited by
+        #: subagent children). ``False`` for headless/SDK and verifier sessions.
+        include_tool_intent: bool = True,
     ) -> None:
+        self._include_tool_intent: bool = bool(include_tool_intent)
         self._model = model
         # Tri-state conversation choice: None follows the global setting/agent
         # pin; True/False are explicit overrides journaled for resume.
@@ -8312,7 +8318,10 @@ class Session:
                 names = [name for name in names if name in self._construction_tools]
             if not names:
                 return
-            capability = create_tools(self._build_tool_context(), enabled=names)
+            intent_kwargs: dict[str, Any] = (
+                {"include_intent": False} if not self._include_tool_intent else {}
+            )
+            capability = create_tools(self._build_tool_context(), enabled=names, **intent_kwargs)
         except Exception:  # tooling must never break session construction
             return
         if not capability:
@@ -11358,7 +11367,13 @@ class Session:
                 # (``build_bash_tool``). The executor reads the full per-turn
                 # context, which carries the same root.
                 context = ToolContext(shell_write_root=self._shell_write_root)
-                rebuilt = {tool.name: tool for tool in create_tools(context, enabled=["bash"])}
+                intent_kwargs: dict[str, Any] = (
+                    {"include_intent": False} if not self._include_tool_intent else {}
+                )
+                rebuilt = {
+                    tool.name: tool
+                    for tool in create_tools(context, enabled=["bash"], **intent_kwargs)
+                }
                 tools = [rebuilt.get(tool.name, tool) for tool in tools]
             except Exception:  # noqa: BLE001 — fail closed: drop the shell, never keep it open
                 logger.warning("could not rebuild the scout's sandboxed bash", exc_info=True)
@@ -28331,7 +28346,7 @@ class Session:
         if reasoning_effort is None:
             return None
         wanted = str(reasoning_effort).strip().lower()
-        if not wanted:
+        if not wanted or wanted == "inherit":
             return None
         from local_operator.model.effort import (
             EFFORT_ORDER,
@@ -28652,6 +28667,9 @@ class Session:
                     profile_override=verifier_profile(),
                     surface=surface,
                     announce=False,
+                    # Internal verifier child has no TUI working line; omit the
+                    # ``i`` narration property from its tool schemas and prompt.
+                    include_tool_intent=False,
                 )
             except Exception as error:  # noqa: BLE001 -- a refused launch is a skip
                 logger.warning("completion verifier could not launch", exc_info=True)
@@ -43884,9 +43902,16 @@ class Session:
         try:
             from local_operator.tools.registry import create_tools
 
+            intent_kwargs: dict[str, Any] = (
+                {"include_intent": False} if not self._include_tool_intent else {}
+            )
             rebuilt = {
                 tool.name: tool
-                for tool in create_tools(self._build_tool_context(), enabled=sorted(present))
+                for tool in create_tools(
+                    self._build_tool_context(),
+                    enabled=sorted(present),
+                    **intent_kwargs,
+                )
             }
         except Exception:  # noqa: BLE001 — a schema refresh must never break a live session
             logger.warning("could not rebuild effort-tier tool schemas", exc_info=True)
@@ -44100,7 +44125,10 @@ class Session:
                 context.web_fetch_settings = (
                     dict(fetch_raw) if isinstance(fetch_raw, Mapping) else None
                 )
-                fresh = create_tools(context, enabled=to_add)
+                intent_kwargs: dict[str, Any] = (
+                    {"include_intent": False} if not self._include_tool_intent else {}
+                )
+                fresh = create_tools(context, enabled=to_add, **intent_kwargs)
                 if fresh:
                     self.refresh_tools(_splice_in_registry_order(self._tools, fresh))
             self._web_tools_dirty = False

@@ -291,6 +291,10 @@ def test_spec_field_surface_is_pinned() -> None:
         # ``Session.set_public_research`` in ``open_session(mode="own")``,
         # never the namespace; attach and spawn refuse a non-None value.
         "public_research",
+        # Headless/SDK zero-intent toggle (default True keeps interactive
+        # TUI/CLI narration identical; False strips injected ``i`` from native
+        # and MCP schemas and omits ``has_intent`` prose from ``system.md``).
+        "include_tool_intent",
     }
 
 
@@ -451,3 +455,11 @@ def test_the_spec_format_vocabulary_matches_the_contracts() -> None:
     from local_operator.session import spec as spec_module
 
     assert spec_module._OUTPUT_FORMATS == OUTPUT_FORMATS
+
+
+def test_include_tool_intent_defaults_true_and_stays_off_exec_namespace() -> None:
+    assert SessionSpec().include_tool_intent is True
+    off = SessionSpec(include_tool_intent=False)
+    assert off.include_tool_intent is False
+    assert off.with_resume("abc123def456").include_tool_intent is False
+    assert "include_tool_intent" not in vars(off.to_namespace())

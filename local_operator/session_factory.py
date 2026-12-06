@@ -5809,6 +5809,7 @@ async def _prepare(
     world_root: Path | None = None,
     defer_index_build: bool = False,
     has_local_foreground_input: Callable[[], bool] | None = None,
+    include_tool_intent: bool = True,
 ) -> _SessionPlan:
     """Shared wiring core used by :func:`create_session` and
     :func:`build_initial_blocks`. Returns the Session kwargs plus the blocks
@@ -6379,11 +6380,14 @@ async def _prepare(
     construction_tools: frozenset[str] | None = getattr(args, "construction_tools", None)
     # Filter the usual build order, not the declaration order (wire/cache
     # identity). An MCP-only declaration builds zero builtins, not defaults.
+    # Pass include_intent only when opted out so tests patching create_tools
+    # with a minimal stub remain unaffected on the default True path.
+    intent_kwargs: dict[str, Any] = {"include_intent": False} if not include_tool_intent else {}
     if construction_tools is None:
-        tools = create_tools(tool_context)
+        tools = create_tools(tool_context, **intent_kwargs)
     else:
         enabled = [name for name in DEFAULT_TOOL_NAMES if name in construction_tools]
-        tools = create_tools(tool_context, enabled=enabled)
+        tools = create_tools(tool_context, enabled=enabled, **intent_kwargs)
     # The mesh credential binding recorder: created with the transcript in hand
     # (it appends the durable rows), gated on THIS root holding a credential
     # placement document plus an identity — deliberately NOT on
@@ -6540,6 +6544,10 @@ async def _prepare(
         # path's kwargs dict cannot drift from what existing callers built;
         # see local_operator.tools.confinement for the mechanism and limits.
         session_kwargs["confinement_root"] = str(world_root)
+    if not include_tool_intent:
+        # Omitted on the default ``True`` path so existing callers' kwargs
+        # snapshots stay identical; ``Session`` defaults to ``True``.
+        session_kwargs["include_tool_intent"] = False
     # H5 (Team Bridge): the runtime resolved above is the same object the tool
     # table was built against. It is attached to EVERY writer session of the
     # enrolled owner: the collaboration surface (directory/dm/channel_post and
@@ -6687,6 +6695,7 @@ async def wire_mcp_into_session(
     has_ui: bool = False,
     _deferred_boot: bool = False,
     boundary: Path | None = None,
+    include_tool_intent: bool | None = None,
 ) -> McpManager | None:
     """Discover MCPs but expose their schemas only after explicit reads.
 
@@ -6750,6 +6759,11 @@ async def wire_mcp_into_session(
         # reduced host may implement neither, and the manager treats `None` as
         # "no registration" rather than requiring a stub.
         variables = getattr(session, "variables", None)
+        effective_include_intent = (
+            bool(getattr(session, "_include_tool_intent", True))
+            if include_tool_intent is None
+            else bool(include_tool_intent)
+        )
         manager, mcp_tools, errors = await discover_and_load_mcp_tools(
             cwd,
             auth_store=auth_store,
@@ -6764,6 +6778,7 @@ async def wire_mcp_into_session(
                 # themselves (the manager carries it), so a caller that cannot
                 # receive it cannot be a session's real loader.
                 boundary=boundary,
+                include_tool_intent=effective_include_intent,
             ),
         )
     except Exception as exc:  # noqa: BLE001 — degradation is the contract
@@ -7671,6 +7686,7 @@ async def create_session(
     defer_mcp_wiring: bool = False,
     mcp_publication_gate: "PublicationGate | None" = None,
     owner_prompt_consent: bool = False,
+    include_tool_intent: bool = True,
 ) -> "SessionProtocol":
     """Build a fully-wired harness session from parsed CLI args.
 
@@ -7859,6 +7875,7 @@ async def create_session(
         world_root=world_root,
         defer_index_build=defer_mcp_wiring,
         has_local_foreground_input=has_local_foreground_input,
+        include_tool_intent=include_tool_intent,
     )
     if owner_prompt_consent:
         # Only the hosts that put a person in front of the session (the CLI
@@ -7996,6 +8013,7 @@ async def create_session(
                     has_ui=has_ui,
                     _deferred_boot=True,
                     boundary=world_root,
+                    **({"include_tool_intent": False} if not include_tool_intent else {}),
                 )
                 if manager is not None:
                     attach_mcp_dispose(session, manager)
@@ -8051,6 +8069,7 @@ async def create_session(
         auth_store=plan.auth_store,
         has_ui=has_ui,
         boundary=world_root,
+        **({"include_tool_intent": False} if not include_tool_intent else {}),
     )
     if mcp_manager is not None:
         attach_mcp_dispose(session, mcp_manager)

@@ -718,13 +718,18 @@ async def _build_session(
         factory_args.birth_effort = spec.birth_effort
         factory_args.prefer_birth_effort = True
     try:
+        create_kwargs: dict[str, Any] = {
+            "has_ui": mode == "attach",
+            "cwd": str(roots.cwd_path),
+            "world_root": world_root,
+        }
+        if not spec.include_tool_intent:
+            create_kwargs["include_tool_intent"] = False
         session: Any = await create_session(
             factory_args,
             config_manager,
             agent_registry,
-            has_ui=(mode == "attach"),
-            cwd=str(roots.cwd_path),
-            world_root=world_root,
+            **create_kwargs,
         )
     except HostingNotConfiguredError as error:
         if mode != "attach":
@@ -1199,6 +1204,8 @@ def _refuse_attach_extras(spec: SessionSpec, *, warm_tool_prefix: bool = False) 
     # by the parametrized attach test.
     if spec.respect_tool_deferral:
         set_fields.append("respect_tool_deferral")  # i18n: ignore spec field identifier
+    if not spec.include_tool_intent:
+        set_fields.append("include_tool_intent")  # i18n: ignore spec field identifier
     if spec.approvals != ApprovalPolicy.refuse():
         set_fields.append("approvals")
     if spec.yolo or spec.train or spec.workstream or set_fields:
@@ -1244,6 +1251,8 @@ def _refuse_spawn_extras(spec: SessionSpec) -> None:
         if value not in (None, False)
     ]
     # Post-open state like the rest: no channel carries it to a NEW child.
+    if not spec.include_tool_intent:
+        blockers.append("include_tool_intent")  # i18n: ignore spec field identifier
     if spec.mcp_ready_timeout_s != _DEFAULT_MCP_READY_TIMEOUT_S:
         blockers.append("mcp_ready_timeout_s")  # i18n: ignore spec field identifier
     output_fields = [

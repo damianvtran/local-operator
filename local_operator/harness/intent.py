@@ -208,13 +208,21 @@ def _strip_titles(value: Any) -> Any:
     return value
 
 
-def apply_intent_schema(parameters: Mapping[str, Any] | None) -> dict[str, Any]:
-    """Return ``parameters`` with the intent property declared.
+def apply_intent_schema(
+    parameters: Mapping[str, Any] | None,
+    *,
+    include_intent: bool = True,
+) -> dict[str, Any]:
+    """Return ``parameters`` with pydantic titles stripped and optionally ``i`` declared.
 
     Injected at the few places an :class:`AgentTool` is built rather than
     added to each params model: a narration with holes is worse than none —
     the working line would flip register mid-turn — and a per-tool opt-in list
     drifts silently as tools are added.
+
+    ``include_intent=False`` skips injecting ``i`` for headless/SDK sessions
+    and internal verifier children that never render a TUI working line, while
+    still running :func:`_strip_titles` so schema token savings remain intact.
 
     ``i`` goes FIRST in ``properties`` because models emit object keys in
     schema order, and a leading intent is what lets
@@ -235,12 +243,36 @@ def apply_intent_schema(parameters: Mapping[str, Any] | None) -> dict[str, Any]:
     cannot develop holes as tools are added.
     """
     schema: dict[str, Any] = _strip_titles(dict(parameters)) if parameters else {}
+    if not include_intent:
+        return schema
     properties = schema.get("properties")
     if isinstance(properties, dict) and INTENT_FIELD in properties:
         return schema
     existing: Mapping[str, Any] = properties if isinstance(properties, dict) else {}
     schema["properties"] = {INTENT_FIELD: dict(INTENT_PROPERTY), **existing}
     return schema
+
+
+def strip_injected_intent(parameters: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Return ``parameters`` with our injected ``i`` property removed.
+
+    Only strips ``i`` when :func:`intent_is_injected` confirms it is our
+    injected narration field — a tool that declares its own ``i`` parameter is
+    returned untouched. Non-destructive: builds new containers when stripping
+    so shared parent/manager tool schemas are never mutated.
+    """
+    if not parameters:
+        return {}
+    if not intent_is_injected(parameters):
+        return dict(parameters)
+    properties = parameters.get("properties")
+    if not isinstance(properties, Mapping):
+        return dict(parameters)
+    stripped = dict(parameters)
+    stripped["properties"] = {
+        key: value for key, value in properties.items() if key != INTENT_FIELD
+    }
+    return stripped
 
 
 def intent_is_injected(parameters: Mapping[str, Any] | None) -> bool:

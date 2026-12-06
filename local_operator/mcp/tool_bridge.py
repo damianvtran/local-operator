@@ -859,13 +859,17 @@ def build_agent_tool(
     server_name: str,
     mcp_tool: Tool | dict[str, Any],
     call_fn: ToolExecuteFn,
+    *,
+    include_intent: bool = True,
 ) -> AgentTool:
     """Wrap one MCP tool as a harness ``AgentTool``.
 
     ``mcp_tool`` may be an SDK ``Tool`` model or a cached plain dict with
     ``name`` / ``description`` / ``inputSchema``. ``call_fn`` is the manager's
     execute coroutine — deferred vs live behavior lives there, so this
-    wrapper is identical for both.
+    wrapper is identical for both. ``include_intent=False`` skips injecting the
+    TUI-only ``i`` narration field while preserving schema normalization, title
+    stripping, and any server-declared ``i`` argument.
     """
     raw_name: str
     description: str
@@ -902,15 +906,19 @@ def build_agent_tool(
         name=create_mcp_tool_name(server_name, raw_name),
         label=f"{server_name}/{raw_name}",
         description=description,
-        # MCP tools get `i` too. Their schemas are server-owned, so this is
-        # the one place where injection could reach a foreign process — but
-        # the loop lifts the key before `execute`, `prepare_outbound_args`
-        # drops it again against the SERVER's schema (never this one), and a
-        # server that declares its own `i` is left alone by
-        # `apply_intent_schema`. Skipping MCP instead would put a hole in the
-        # narration exactly where the user has least idea what is happening:
-        # a remote call whose name is `mcp__linear_save_issue`.
-        parameters=apply_intent_schema(normalize_input_schema(input_schema)),
+        # MCP tools get `i` too (unless opted out for headless/SDK runs). Their
+        # schemas are server-owned, so this is the one place where injection
+        # could reach a foreign process — but the loop lifts the key before
+        # `execute`, `prepare_outbound_args` drops it again against the
+        # SERVER's schema (never this one), and a server that declares its own
+        # `i` is left alone by `apply_intent_schema`. Skipping MCP in
+        # interactive runs would put a hole in the narration exactly where the
+        # user has least idea what is happening: a remote call whose name is
+        # `mcp__linear_save_issue`.
+        parameters=apply_intent_schema(
+            normalize_input_schema(input_schema),
+            include_intent=include_intent,
+        ),
         approval_tier="exec",  # unknown external side effects default to exec
         interruptible=True,
         mcp_annotations=annotations,

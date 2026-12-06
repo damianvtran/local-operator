@@ -2063,8 +2063,12 @@ class McpManager:
         register_secret: Callable[[str], object] | None = None,
         boundary: Path | None = None,
         detach_stdio: bool | None = None,
+        include_tool_intent: bool = True,
     ) -> None:
         self.cwd = str(cwd)
+        # Headless/SDK sessions that never render a TUI working line opt out of
+        # injecting the ``i`` narration property into bridged MCP tool schemas.
+        self._include_tool_intent = bool(include_tool_intent)
         # ``None`` keeps the platform rule (:func:`stdio_start_new_session`).
         # ``False`` is for a manager whose OWNER is reaped by process group:
         # the wake supervisor's parked-monitor probe is killed with ``killpg``,
@@ -4721,7 +4725,12 @@ class McpManager:
                 deferred=deferred,
             )
 
-        agent_tool = build_agent_tool(server_name, tool, _call)
+        agent_tool = build_agent_tool(
+            server_name,
+            tool,
+            _call,
+            include_intent=self._include_tool_intent,
+        )
         self._tool_by_origin[origin] = agent_tool
         self._meta_by_origin[origin] = {
             "server_name": server_name,

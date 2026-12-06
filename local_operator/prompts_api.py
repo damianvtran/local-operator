@@ -249,6 +249,7 @@ TOOL_GATED_PROSE_FLAGS: dict[str, frozenset[str]] = {
     "has_no_reply": frozenset({"no_reply"}),
     "has_eval": frozenset({"eval"}),
     "has_todo": frozenset({"todo"}),
+    "has_jobs": frozenset({"jobs", "wait"}),
     "has_subagents": frozenset({"task", "hub"}),
     "has_sessions": frozenset({"sessions", "send"}),
     "has_tags": frozenset({"tags"}),
@@ -339,10 +340,15 @@ def tool_gated_prose_flags(tool_names: Collection[str]) -> dict[str, bool]:
     """``TOOL_GATED_PROSE_FLAGS`` and ``CAPABILITY_CLASS_FLAGS`` against one
     session's tool names."""
     held = set(tool_names)
-    return {
+    flags = {
         flag: bool(names & held)
         for flag, names in (TOOL_GATED_PROSE_FLAGS | CAPABILITY_CLASS_FLAGS).items()
     }
+    # Synchronous-bash vs backgrounding guidance applies only when the session
+    # holds BOTH ``bash`` and a background-job observer (``jobs`` or ``wait``),
+    # never on ``eval``-only or ``bash``-without-``jobs``/``wait`` surfaces.
+    flags["has_bash_jobs"] = "bash" in held and flags["has_jobs"]
+    return flags
 
 
 def _capability_layout_flags(seed: dict[str, Any]) -> dict[str, Any]:
@@ -405,7 +411,12 @@ def _capability_layout_flags(seed: dict[str, Any]) -> dict[str, Any]:
     seed.setdefault("no_reply_joins", bool(seed["wake_joins"] or seed["has_wake_monitor"]))
     seed.setdefault("notify_joins", bool(seed["no_reply_joins"] or seed["has_no_reply"]))
     seed.setdefault("has_tools_lead", bool(seed["notify_joins"] or seed.get("has_notify")))
-    seed.setdefault("has_spill_line", bool(seed["has_eval"] or seed["has_resources"]))
+    seed.setdefault("has_bash_jobs", bool(seed["has_shell"] and seed.get("has_jobs", True)))
+    seed.setdefault("spill_joins", bool(seed["has_bash_jobs"] or seed["has_eval"]))
+    seed.setdefault(
+        "has_spill_line",
+        bool(seed["has_bash_jobs"] or seed["has_eval"] or seed["has_resources"]),
+    )
     seed.setdefault("has_scratch_line", bool(seed["has_files"] or seed["has_resources"]))
     return seed
 

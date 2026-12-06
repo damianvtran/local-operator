@@ -246,10 +246,10 @@ class TestConfigAndSurface:
         assert loaded.model == "gpt-5.4"
         assert loaded.max_usd == 2.5
         assert loaded.verifier_wall_s == 300.0
-        assert loaded.verifier_max_commands == 8
+        assert loaded.verifier_max_commands == 6
         assert loaded.verifier_challenge_on_inconclusive is False
-        assert loaded.verifier_reasoning_effort == "medium"
-        assert loaded.verifier_repair_max_requests == 24
+        assert loaded.verifier_reasoning_effort is None
+        assert loaded.verifier_repair_max_requests == 16
         assert loaded.subagent_max_requests == 20
         assert loaded.compaction_threshold_tokens is None
         assert MAX_RECOVERABLE_ERROR_RETRIES == 4
@@ -301,6 +301,19 @@ class TestConfigAndSurface:
             _base_config(tmp_path, max_usd=0.0)
 
     def test_native_tool_names_exist_in_registry_and_exclude_host_tools(self) -> None:
+        assert GUEST_WORKER_NATIVE_TOOLS == (
+            "read",
+            "write",
+            "edit",
+            "glob",
+            "grep",
+            "bash",
+            "eval",
+            "todo",
+            "task",
+            "jobs",
+            "wait",
+        )
         for tool_name in GUEST_WORKER_NATIVE_TOOLS:
             assert tool_name in TOOL_BUILDERS, f"{tool_name!r} missing from TOOL_BUILDERS"
 
@@ -314,6 +327,9 @@ class TestConfigAndSurface:
         assert "mcp__desktop_ask_user" in surface_with_ask
 
         excluded = {
+            "agent",
+            "hub",
+            "team",
             "web_search",
             "web_fetch",
             "browser",
@@ -2881,10 +2897,10 @@ class TestMatchedEvaluationHooks:
             }
         )
         assert cfg.verifier_rounds == 1
-        assert cfg.verifier_max_commands == 8
+        assert cfg.verifier_max_commands == 6
         assert cfg.verifier_challenge_on_inconclusive is False
-        assert cfg.verifier_reasoning_effort == "medium"
-        assert cfg.verifier_repair_max_requests == 24
+        assert cfg.verifier_reasoning_effort is None
+        assert cfg.verifier_repair_max_requests == 16
         assert cfg.subagent_max_requests == 20
 
         outcome = await run_guest_worker(
@@ -2895,14 +2911,15 @@ class TestMatchedEvaluationHooks:
         assert outcome["status"] == "completed"
         assert len(seen_specs) == 1
         assert seen_specs[0].respect_tool_deferral is True
+        assert seen_specs[0].include_tool_intent is False
         assert fake.subagent_max_requests_calls == [20]
         assert fake._subagent_max_requests == 20
         assert len(fake.verify_calls) == 1
         call = fake.verify_calls[0]
-        assert call["limits"].max_commands == 8
+        assert call["limits"].max_commands == 6
         assert call["limits"].local_tool_allowance == 0
-        assert call["limits"].max_requests == 10
-        assert call["reasoning_effort"] == "medium"
+        assert call["limits"].max_requests == 8
+        assert call["reasoning_effort"] is None
         # ONE repair pass ran, NO second verifier inspection, Round-1 FAIL retained honestly.
         assert len(fake.prompts) == 2
         assert "Footer line missing" in fake.prompts[1][0]
@@ -3098,6 +3115,13 @@ class TestMatchedEvaluationHooks:
                 _base_config(tmp_path, subagent_max_requests=bad)
         cfg_blank = _base_config(tmp_path, verifier_reasoning_effort="   ")
         assert cfg_blank.verifier_reasoning_effort is None
+        cfg_inherit = _base_config(tmp_path, verifier_reasoning_effort="INHERIT")
+        assert cfg_inherit.verifier_reasoning_effort is None
+        cfg_medium = _base_config(tmp_path, verifier_reasoning_effort="medium")
+        assert cfg_medium.verifier_reasoning_effort == "medium"
+        kickoff = build_kickoff_prompt(cfg_inherit)
+        assert "hub, jobs" not in kickoff
+        assert "agent, team" not in kickoff
         cfg_none = _base_config(
             tmp_path, verifier_repair_max_requests=None, subagent_max_requests=None
         )

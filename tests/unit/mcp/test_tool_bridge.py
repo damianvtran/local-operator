@@ -1684,3 +1684,83 @@ class TestMcpPngCompression:
         assert isinstance(unstamped_block, HarnessImageContent)
         assert unstamped_block.captured_frame is None
         assert unstamped_block.source_sha256 is None
+
+
+class TestIncludeIntentToggle:
+    def test_build_agent_tool_include_intent_false_omits_i_and_preserves_server_i(self) -> None:
+        from local_operator.harness.intent import INTENT_FIELD, intent_is_injected
+
+        async def noop(*_args: Any, **_kwargs: Any) -> Any:
+            raise AssertionError("not called")
+
+        regular = {
+            "name": "search",
+            "description": "Search records",
+            "inputSchema": {
+                "type": "object",
+                "title": "SearchInput",
+                "properties": {"query": {"type": "string", "title": "Query"}},
+                "required": ["query"],
+            },
+        }
+        default_tool = build_agent_tool("demo", regular, noop)
+        assert intent_is_injected(default_tool.parameters) is True
+
+        no_intent_tool = build_agent_tool("demo", regular, noop, include_intent=False)
+        assert intent_is_injected(no_intent_tool.parameters) is False
+        assert INTENT_FIELD not in no_intent_tool.parameters["properties"]
+        assert "title" not in no_intent_tool.parameters
+        assert "title" not in no_intent_tool.parameters["properties"]["query"]
+
+        own_i = {
+            "name": "pick",
+            "description": "Pick item i",
+            "inputSchema": {
+                "type": "object",
+                "properties": {INTENT_FIELD: {"type": "integer", "description": "Row index"}},
+                "required": [INTENT_FIELD],
+            },
+        }
+        own_i_tool = build_agent_tool("demo", own_i, noop, include_intent=False)
+        assert intent_is_injected(own_i_tool.parameters) is False
+        assert own_i_tool.parameters["properties"][INTENT_FIELD] == {
+            "type": "integer",
+            "description": "Row index",
+        }
+
+    def test_mcp_manager_include_tool_intent_false_bridges_without_i(self, tmp_path: Any) -> None:
+        from local_operator.harness.intent import INTENT_FIELD, intent_is_injected
+        from local_operator.mcp.manager import McpManager
+
+        manager = McpManager(str(tmp_path), include_tool_intent=False)
+        tool = manager._build_tool(
+            "demo",
+            {
+                "name": "ping",
+                "description": "Ping server",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"host": {"type": "string"}},
+                    "required": ["host"],
+                },
+            },
+            deferred=False,
+        )
+        assert intent_is_injected(tool.parameters) is False
+        assert INTENT_FIELD not in tool.parameters["properties"]
+
+        default_manager = McpManager(str(tmp_path))
+        default_tool = default_manager._build_tool(
+            "demo",
+            {
+                "name": "ping",
+                "description": "Ping server",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"host": {"type": "string"}},
+                    "required": ["host"],
+                },
+            },
+            deferred=False,
+        )
+        assert intent_is_injected(default_tool.parameters) is True
