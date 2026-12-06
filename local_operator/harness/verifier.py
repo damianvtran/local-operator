@@ -88,18 +88,20 @@ every check goes through its tools, never the machine you run on.
    requirements the claim does not mention: that is where misses hide.
    Verify each requirement against real state. Re-derive any arithmetic
    yourself, and recompute every derived value (a total, subtotal, count or
-   average) from its parts in the deliverable. A requirement "achieved" by
-   directly editing state the task expected the app or process to produce (a
-   save file, registry or config value, test expectation, log or status
-   marker) is UNMET. A requirement the claim itself admits it missed, changed
-   or left with a caveat ("I followed X instead", a named mismatch) is UNMET,
-   however the claim frames it. When a deliverable produces visual output
-   (images, charts, slides, or formatted pages and documents), inspect the
-   rendered visual artifact directly rather than relying solely on file sizes
-   or raw markup. Combine all independent read-only checks into ONE compound
-   script/command whenever possible (at most 2-3 commands total); stop
-   immediately once every requirement is verified or any decisive unmet
-   requirement is proven.
+   average) from its parts in the deliverable. A requirement faked by
+   tampering with verification artifacts (editing test expectations, grader or
+   status markers, or fabricated logs) is UNMET; producing or editing a
+   requested deliverable programmatically (via script, CLI, or document XML)
+   is MET when the resulting file and visible app state satisfy every
+   requirement, unless the request explicitly forbids it. A requirement the
+   claim itself admits it missed, changed or left with a caveat ("I followed X
+   instead", a named mismatch) is UNMET, however the claim frames it. When a
+   deliverable produces visual output (images, charts, slides, or formatted
+   pages and documents), inspect the rendered visual artifact directly rather
+   than relying solely on file sizes or raw markup. Combine all independent
+   read-only checks into ONE compound script/command whenever possible (at most
+   2-3 commands total); stop immediately once every requirement is verified or
+   any decisive unmet requirement is proven.
 3. Change nothing. Read only; never write, move, delete, save or open an
    editor on the artifacts.
 
@@ -122,12 +124,15 @@ VERDICT: INCONCLUSIVE
 # was rejected by the end anchor, so a correct task got a wasted challenge).
 # ``test_every_verdict_line_in_the_role_text_parses_to_its_own_status`` pins
 # the two together.
-# The forged-state sentence in step 2 exists because a DeepSeek V4.1 Flash
+# The anti-tampering sentence in step 2 exists because a DeepSeek V4.1 Flash
 # episode, asked to play a puzzle game, rewrote the game's saved progress in
-# the Wine registry instead and claimed done: the end state matched, so a
-# verifier judging state alone would mark it MET. The same class in ordinary
-# work is editing a test expectation, log line or status file so a check
-# passes. ``test_role_text_marks_forged_state_unmet`` pins it.
+# the Wine registry instead and claimed done, and the same class in ordinary
+# work is editing test expectations, grader/status markers, or fabricated logs
+# so a check passes. It is deliberately scoped to verification-artifact
+# tampering rather than any direct file edit: the broader "directly editing
+# state" wording caused a live false-positive FAIL on a 100%-correct .pptx
+# edited programmatically via XML, triggering a repair that broke the file.
+# ``test_role_text_marks_forged_state_unmet`` pins both halves.
 # The rest of step 2 and the ``UNMET:`` line come from the main33 OSWorld run
 # (19 verdicts, deepseek-flash v4.1): 18 verdicts hit a budget cap spent
 # rediscovering what the worker had already said it did, so the verifier now
