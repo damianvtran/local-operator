@@ -1144,3 +1144,42 @@ def test_watchdog_mid_scan_oserror_no_double_count_and_feed_leaving(
     r_live = types.SimpleNamespace(pid=1, busy=False, pending=None, leaving="")
     r_leaving = types.SimpleNamespace(pid=1, busy=False, pending=None, leaving="stopping")
     assert _record_status_identity(r_live, "live") != _record_status_identity(r_leaving, "live")
+
+
+def test_serving_handle_attention_revision_tracks_publish_ack_and_republish_due(
+    tmp_path: Path,
+) -> None:
+    """ServingSessionHandle.attention_revision answers server capability safely off-loop."""
+    from local_operator.session.attention import AttentionStore
+    from local_operator.session.runtime.serving import ServingSessionHandle
+
+    handle = ServingSessionHandle.__new__(ServingSessionHandle)
+    handle._config_dir = tmp_path
+    session = types.SimpleNamespace(_attention_republish_due=False)
+    handle._session = cast(Any, session)
+
+    db_path = tmp_path / "attention.db"
+    assert handle.attention_revision() == (0, 0, 0)
+    assert not db_path.exists()
+
+    store = AttentionStore(db_path)
+    tok = "00000000-0000-4000-8000-000000000001"
+    store.publish("session/a1da00000017", tok, "anc-1", "complete")
+    rev_pub = asyncio.run(asyncio.to_thread(handle.attention_revision))
+    assert rev_pub is not None and rev_pub[0] >= 1 and rev_pub[1] == 0
+
+    store.acknowledge("session/a1da00000017", tok)
+    rev_ack = asyncio.run(asyncio.to_thread(handle.attention_revision))
+    assert rev_ack is not None and rev_ack != rev_pub and rev_ack[1] >= 1
+
+    # Repeated off-loop reads close their mode=ro connection without leaking FDs.
+    fd_dir = Path("/dev/fd")
+    before_fds = len(os.listdir(fd_dir)) if fd_dir.is_dir() else 0
+    for _ in range(25):
+        assert handle.attention_revision() == rev_ack
+    after_fds = len(os.listdir(fd_dir)) if fd_dir.is_dir() else 0
+    assert after_fds <= before_fds + 2
+
+    # Deferred republish returns None so _attention_loop does not suppress refresh_attention.
+    session._attention_republish_due = True
+    assert handle.attention_revision() is None

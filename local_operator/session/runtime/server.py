@@ -5030,13 +5030,15 @@ class RuntimeServer:
             if not self._clients:
                 continue
             try:
+                rev: Any = None
                 rev_fn = getattr(self._handle, "attention_revision", None)
                 if callable(rev_fn):
                     rev = await asyncio.to_thread(rev_fn)
-                    if rev == previous_rev and previous is not None:
+                    if rev is not None and rev == previous_rev and previous is not None:
                         continue
-                    previous_rev = rev
                 state = await cast(Any, self._handle).refresh_attention()
+                if rev is not None:
+                    previous_rev = rev
                 if state != previous:
                     previous = state
                     self._schedule_push()
