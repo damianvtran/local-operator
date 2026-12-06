@@ -31,12 +31,22 @@ from tests.fd_probe import open_fds_on
 
 REPO = Path(__file__).resolve().parents[2]
 
-#: A ``with`` statement whose context manager is a bare ``sqlite3.connect(...)``.
-_BARE_WITH = re.compile(r"\bwith\s+sqlite3\.connect\(")
+#: A ``with`` statement whose context manager is a bare ``sqlite3.connect(...)``
+#: (including the ``import sqlite3 as _sqlite3`` alias used inside some tests).
+_BARE_WITH = re.compile(r"\bwith\s+_?sqlite3\.connect\(")
 
 CONVERTED = (
+    "tests/unit/secrets/test_roundtrip.py",
+    "tests/unit/secrets/test_tamper.py",
+    "tests/unit/team_bridge/test_batch_screening.py",
     "tests/unit/team_bridge/test_body_turn_e2e.py",
+    "tests/unit/team_bridge/test_conversation_delivery.py",
+    "tests/unit/team_bridge/test_conversation_ref_migration.py",
+    "tests/unit/team_bridge/test_multi_frame_turn.py",
+    "tests/unit/team_bridge/test_routed_delivery.py",
+    "tests/unit/team_bridge/test_screening.py",
     "tests/unit/team_bridge/test_screening_status.py",
+    "tests/unit/team_bridge/test_wake_every_message.py",
 )
 
 

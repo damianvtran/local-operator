@@ -11,6 +11,7 @@ untouched.
 from __future__ import annotations
 
 import time
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -609,7 +610,7 @@ def test_a_recovery_card_goes_to_the_routed_session(tmp_path, monkeypatch) -> No
     monkeypatch.setattr(conversation_mod, "deliver_wake", deliver)
     held = asyncio.run(att._deliver(owner, ref, tmp_path, hub))
     assert held["action"] == "hold"
-    with sqlite3.connect(tmp_path / "team_bridge" / "state.sqlite3") as conn:
+    with closing(sqlite3.connect(tmp_path / "team_bridge" / "state.sqlite3")) as conn, conn:
         conn.execute("UPDATE body_reservations SET routed_session = ?", (ASKER,))
     # No faked receipt: the recovery proof compares the stored envelope digest
     # and creator generation, and only the receipt the rig's own screen wrote
