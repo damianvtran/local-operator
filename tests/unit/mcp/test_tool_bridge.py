@@ -1378,7 +1378,7 @@ class TestMcpPngCompression:
         )
 
         assert _MCP_PNG_COMPRESS_MIN_BYTES == PNG_WIRE_COMPRESS_MIN_BYTES == 64 * 1024
-        assert _MCP_JPEG_QUALITY == PNG_WIRE_JPEG_QUALITY == 88
+        assert _MCP_JPEG_QUALITY == PNG_WIRE_JPEG_QUALITY == 78
 
         # Genuine < 64 KiB PNG stays verbatim.
         tiny = self._make_screenshot_like_rgb(220, 124)
@@ -1627,3 +1627,60 @@ class TestMcpPngCompression:
         assert isinstance(block, HarnessImageContent)
         assert block.mime_type == "image/png"
         assert block.data == payload
+
+    def test_captured_frame_stamps_pre_compression_source_sha256_and_never_drops_in_bridge(
+        self,
+    ) -> None:
+        """``format_mcp_result`` stamps ``source_sha256`` from pre-compression
+        original bytes (even after PNG->JPEG wire compression), keeps unstamped
+        images clean (``source_sha256=None``), and NEVER drops consecutive
+        duplicate frames inside ``tool_bridge.py``."""
+        import hashlib
+
+        from local_operator.mcp.tool_bridge import CAPTURE_CLAIM_META_KEY
+
+        png_bytes = self._save_bytes(self._make_screenshot_like_rgb(1280, 720), "PNG")
+        expected_sha = hashlib.sha256(png_bytes).hexdigest()
+        payload = base64.b64encode(png_bytes).decode("ascii")
+
+        # 1. Captured PNG compressed to JPEG still carries pre-compression PNG SHA-256.
+        captured_result = CallToolResult(
+            content=[
+                ImageContent(
+                    type="image",
+                    data=payload,
+                    mime_type="image/png",
+                    _meta={CAPTURE_CLAIM_META_KEY: {"stream_id": "screen", "revision_id": "r1"}},
+                ),
+                ImageContent(
+                    type="image",
+                    data=payload,
+                    mime_type="image/png",
+                    _meta={CAPTURE_CLAIM_META_KEY: {"stream_id": "screen", "revision_id": "r2"}},
+                ),
+            ],
+            is_error=False,
+        )
+        formatted = format_mcp_result(captured_result, producer_scope="mcp:sess:desktop:shot")
+        blocks = [b for b in formatted.content if isinstance(b, HarnessImageContent)]
+        assert len(blocks) == 2, "tool_bridge must never drop duplicate images"
+        for rev, blk in zip(("r1", "r2"), blocks):
+            assert blk.mime_type == "image/jpeg"
+            assert blk.captured_frame == CapturedFrame(
+                stream_id="screen", revision_id=rev, producer_scope="mcp:sess:desktop:shot"
+            )
+            assert blk.source_sha256 == expected_sha
+            assert hashlib.sha256(base64.b64decode(blk.data)).hexdigest() != expected_sha
+
+        # 2. Unstamped image keeps source_sha256=None.
+        unstamped = format_mcp_result(
+            CallToolResult(
+                content=[ImageContent(type="image", data=payload, mime_type="image/png")],
+                is_error=False,
+            ),
+            producer_scope="mcp:sess:desktop:shot",
+        )
+        unstamped_block = unstamped.content[0]
+        assert isinstance(unstamped_block, HarnessImageContent)
+        assert unstamped_block.captured_frame is None
+        assert unstamped_block.source_sha256 is None

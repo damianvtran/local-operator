@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import base64
 import copy
+import hashlib
 import re
 import threading
 from collections.abc import Iterable, Sequence
@@ -337,11 +338,10 @@ def _model_block_text(block: ContentBlock) -> str | None:
 _MCP_PNG_COMPRESS_MIN_BYTES = 64 * 1024
 
 #: JPEG quality for same-dimension re-encoding of opaque MCP PNGs (mirrors
-#: ``imaging.PNG_WIRE_JPEG_QUALITY``). Slightly higher than
-#: ``imaging.IMAGE_JPEG_QUALITY`` (85) because MCP screenshots carry sharp UI
-#: text kept at native pixel resolution for visual grounding and click-
-#: coordinate accuracy.
-_MCP_JPEG_QUALITY = 88
+#: ``imaging.PNG_WIRE_JPEG_QUALITY``). Quality 78 with ``optimize=True`` trims
+#: ~25-30% of wire bytes versus 88 while keeping native-resolution UI text
+#: crisp for visual grounding and click-coordinate accuracy.
+_MCP_JPEG_QUALITY = 78
 
 
 def _maybe_compress_mcp_png(decoded: bytes, *, max_pixels: int) -> bytes | None:
@@ -358,6 +358,43 @@ def _maybe_compress_mcp_png(decoded: bytes, *, max_pixels: int) -> bytes | None:
         min_bytes=_MCP_PNG_COMPRESS_MIN_BYTES,
         quality=_MCP_JPEG_QUALITY,
     )
+
+
+def _decode_image_content(
+    data: str, mime_type: str, *, compute_source_sha256: bool = False
+) -> tuple[ImageContent | None, str | None]:
+    """Decode, validate, and optionally JPEG-compress an MCP image payload.
+
+    Returns ``(image, source_sha256)`` where ``source_sha256`` (when requested)
+    is the SHA-256 hex digest of the PRE-COMPRESSION original decoded bytes so
+    downstream capture deduplication compares raw source pixels even after
+    PNG->JPEG wire compression.
+    """
+    if not data or not mime_type:
+        return None, None
+    from local_operator.imaging import IMAGE_MAX_BYTES, IMAGE_MAX_PIXELS
+
+    try:
+        decoded = base64.b64decode(data, validate=True)
+    except ValueError:
+        return None, None
+    if len(decoded) > IMAGE_MAX_BYTES:
+        return None, None
+    source_sha256 = hashlib.sha256(decoded).hexdigest() if compute_source_sha256 else None
+    if (
+        mime_type.split(";", 1)[0].strip().lower() == "image/png"
+        and len(decoded) >= _MCP_PNG_COMPRESS_MIN_BYTES
+    ):
+        jpeg_bytes = _maybe_compress_mcp_png(decoded, max_pixels=IMAGE_MAX_PIXELS)
+        if jpeg_bytes is not None:
+            return (
+                ImageContent(
+                    data=base64.b64encode(jpeg_bytes).decode("ascii"),
+                    mime_type="image/jpeg",
+                ),
+                source_sha256,
+            )
+    return ImageContent(data=data, mime_type=mime_type), source_sha256
 
 
 def _image_content(data: str, mime_type: str) -> ImageContent | None:
@@ -378,7 +415,7 @@ def _image_content(data: str, mime_type: str) -> ImageContent | None:
       unbounded slice of a session's context.
 
     Opaque non-animated PNGs (>= :data:`_MCP_PNG_COMPRESS_MIN_BYTES`) are
-    re-encoded to quality-88 JPEG at the exact original ``(width, height)``
+    re-encoded to quality-78 JPEG at the exact original ``(width, height)``
     when doing so cuts raw wire bytes by at least 2x. Visual MCP servers
     (Playwright, desktop, Figma, simulator) commonly emit 100-950 KiB
     uncompressed PNG screenshots that trip wire-byte flush ceilings every few
@@ -390,51 +427,38 @@ def _image_content(data: str, mime_type: str) -> ImageContent | None:
     compact flat PNGs without >=2x savings, non-PNG media, and environments
     without Pillow are all forwarded verbatim.
     """
-    if not data or not mime_type:
-        return None
-    from local_operator.imaging import IMAGE_MAX_BYTES, IMAGE_MAX_PIXELS
-
-    try:
-        decoded = base64.b64decode(data, validate=True)
-    except ValueError:
-        return None
-    if len(decoded) > IMAGE_MAX_BYTES:
-        return None
-    if (
-        mime_type.split(";", 1)[0].strip().lower() == "image/png"
-        and len(decoded) >= _MCP_PNG_COMPRESS_MIN_BYTES
-    ):
-        jpeg_bytes = _maybe_compress_mcp_png(decoded, max_pixels=IMAGE_MAX_PIXELS)
-        if jpeg_bytes is not None:
-            return ImageContent(
-                data=base64.b64encode(jpeg_bytes).decode("ascii"),
-                mime_type="image/jpeg",
-            )
-    return ImageContent(data=data, mime_type=mime_type)
+    image, _ = _decode_image_content(data, mime_type)
+    return image
 
 
-def _block_image(block: Any) -> tuple[ImageContent | None, str | None]:
+def _block_image(
+    block: Any, *, compute_source_sha256: bool = False
+) -> tuple[ImageContent | None, str | None, str | None]:
     """Classify one content block, both wire shapes, as image or not.
 
-    Returns ``(image, placeholder)``: ``(content, None)`` for an image that
-    may be inlined, ``(None, text)`` for an image that must fall back to a
-    placeholder (missing or oversized payload), and ``(None, None)`` for a
-    block of any other kind -- the caller renders those as text.
+    Returns ``(image, placeholder, source_sha256)``: ``(content, placeholder,
+    sha)`` for an image that may be inlined, ``(None, text, None)`` for an
+    image that must fall back to a placeholder (missing or oversized payload),
+    and ``(None, None, None)`` for a block of any other kind -- the caller
+    renders those as text.
     """
     if isinstance(block, dict):
         if block.get("type") != "image":
-            return None, None
+            return None, None, None
         mime = str(block.get("mimeType") or block.get("mime_type") or "image")
         data = block.get("data")
     else:
         if block.type != "image":
-            return None, None
+            return None, None, None
         mime = block.mime_type or "image"
         data = block.data
     placeholder = f"[Image: {mime}]"
     if isinstance(data, str) and data:
-        return _image_content(data, mime), placeholder
-    return None, placeholder
+        image, source_sha256 = _decode_image_content(
+            data, mime, compute_source_sha256=compute_source_sha256
+        )
+        return image, placeholder, source_sha256
+    return None, placeholder, None
 
 
 #: MCP ``_meta`` key under which a producer may attach its own bounded capture
@@ -507,26 +531,35 @@ def _capture_claim_of(block: Any) -> tuple[str, str] | None:
 
 
 def _with_capture_claim(
-    image: ImageContent, block: Any, producer_scope: str | None
+    image: ImageContent,
+    block: Any,
+    producer_scope: str | None,
+    *,
+    source_sha256: str | None = None,
 ) -> ImageContent:
     """Stamp harness-scoped capture provenance when the producer claimed one.
 
     No scope (the caller had no real producer identity) or no valid claim
     means the image keeps ``captured_frame=None`` -- exactly what compaction
     reads as PROTECTED, so every failure mode here degrades to retention.
+    When ``source_sha256`` is provided (the SHA-256 of the pre-compression
+    original bytes) and the image does not already carry one, it is stamped
+    alongside ``captured_frame`` so ``Session`` can elide consecutive
+    byte-identical frames on the same stream without losing canonical pixels.
     """
     if producer_scope is None:
         return image
     claim = _capture_claim_of(block)
     if claim is None:
         return image
-    return image.model_copy(
-        update={
-            "captured_frame": CapturedFrame(
-                stream_id=claim[0], revision_id=claim[1], producer_scope=producer_scope
-            )
-        }
-    )
+    update: dict[str, Any] = {
+        "captured_frame": CapturedFrame(
+            stream_id=claim[0], revision_id=claim[1], producer_scope=producer_scope
+        )
+    }
+    if source_sha256 is not None and image.source_sha256 is None:
+        update["source_sha256"] = source_sha256
+    return image.model_copy(update=update)
 
 
 def _without_redundant_content_text(server_result: dict[str, Any]) -> dict[str, Any]:
@@ -730,10 +763,13 @@ def _format_mcp_result(
     parts: list[str] = []
     images: list[ImageContent] = []
     for block in blocks:
-        image, placeholder = _block_image(block)
+        has_claim = producer_scope is not None and _capture_claim_of(block) is not None
+        image, placeholder, source_sha256 = _block_image(block, compute_source_sha256=has_claim)
         if placeholder is not None:
             if image is not None:
-                images.append(_with_capture_claim(image, block, producer_scope))
+                images.append(
+                    _with_capture_claim(image, block, producer_scope, source_sha256=source_sha256)
+                )
             else:
                 parts.append(placeholder)
             continue

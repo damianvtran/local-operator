@@ -1102,13 +1102,16 @@ def _save_img(image: Image.Image, fmt: str, **kwargs) -> bytes:
 
 def test_maybe_compress_opaque_png_to_jpeg_threshold_and_geometry() -> None:
     """< 64 KiB PNG stays None; >= 64 KiB opaque screenshot compresses to
-    same-dimension quality-88 JPEG with >= 2x savings."""
+    same-dimension quality-78 optimized JPEG with >= 2x savings and meaningful
+    reduction versus quality 88."""
     from local_operator.imaging import (
         PNG_WIRE_COMPRESS_MIN_BYTES,
+        PNG_WIRE_JPEG_QUALITY,
         maybe_compress_opaque_png_to_jpeg,
     )
 
     assert PNG_WIRE_COMPRESS_MIN_BYTES == 64 * 1024
+    assert PNG_WIRE_JPEG_QUALITY == 78
 
     below = _save_img(_screenshot_rgb(220, 124), "PNG")
     assert len(below) < PNG_WIRE_COMPRESS_MIN_BYTES
@@ -1122,6 +1125,16 @@ def test_maybe_compress_opaque_png_to_jpeg_threshold_and_geometry() -> None:
     with Image.open(io.BytesIO(jpeg)) as out:
         assert out.format == "JPEG"
         assert out.size == (320, 180)
+
+    # Quality 78 + optimize=True measurably trims wire bytes vs legacy q88 at exact 1280x720.
+    hd = _save_img(_screenshot_rgb(1280, 720), "PNG")
+    hd_q78 = maybe_compress_opaque_png_to_jpeg(hd)
+    hd_q88 = maybe_compress_opaque_png_to_jpeg(hd, quality=88)
+    assert hd_q78 is not None and hd_q88 is not None
+    assert len(hd_q78) < len(hd_q88) * 0.85
+    with Image.open(io.BytesIO(hd_q78)) as out:
+        assert out.format == "JPEG"
+        assert out.size == (1280, 720)
 
     # Generic bound_image_for_model verbatim contract stays untouched.
     verbatim_payload, verbatim_mime, _ = bound_image_for_model(above, _sniffed(above))

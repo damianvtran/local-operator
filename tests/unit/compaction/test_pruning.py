@@ -1719,3 +1719,97 @@ def test_stale_flush_reason_and_debug_logging(caplog):
     with caplog.at_level(logging.DEBUG, logger="local_operator.compaction.pruning"):
         assert stale_flush_due(frames, context_window=1_000_000) is True
     assert any("reason=stale_frames" in record.getMessage() for record in caplog.records)
+
+
+def test_stale_flush_wire_trigger_share_for_route_and_wire_ceiling():
+    """Verified >=10x large-window routes unlock 0.85 stale-flush wire share
+    (17.0 MB on 20 MB Anthropic 1M trigger; 23.8 MB on 28 MB OpenAI trigger),
+    while legacy/small-window/unverified routes stay strictly at 0.65."""
+    import types
+
+    from local_operator.compaction.pruning import (
+        STALE_FLUSH_HIGH_DISCOUNT_LARGE_WIRE_TRIGGER_SHARE,
+        stale_flush_reason,
+        stale_flush_wire_trigger_share_for_route,
+    )
+
+    assert STALE_FLUSH_WIRE_TRIGGER_SHARE == 0.65
+    assert STALE_FLUSH_HIGH_DISCOUNT_LARGE_WIRE_TRIGGER_SHARE == 0.85
+
+    anthropic_1m = types.SimpleNamespace(provider="anthropic", model_id="claude-sonnet-5-5")
+    openai_sol = types.SimpleNamespace(provider="openai", model_id="gpt-6.2-sol")
+    openrouter_sol = types.SimpleNamespace(provider="openrouter", model_id="openai/gpt-6.2-sol")
+
+    # Verified >=10x large-window routes -> 0.85.
+    assert (
+        stale_flush_wire_trigger_share_for_route(
+            model=anthropic_1m, context_window=1_000_000, cache_read_to_write_ratio=0.08
+        )
+        == 0.85
+    )
+    assert (
+        stale_flush_wire_trigger_share_for_route(
+            model=openai_sol, context_window=872_000, cache_read_to_write_ratio=0.05
+        )
+        == 0.85
+    )
+    assert (
+        stale_flush_wire_trigger_share_for_route(
+            model=openrouter_sol, context_window=1_050_000, cache_read_to_write_ratio=0.10
+        )
+        == 0.85
+    )
+
+    # Small windows, non-OpenAI <1M, or unverified/low-discount -> 0.65.
+    for model, window, ratio in (
+        (anthropic_1m, 200_000, 0.08),
+        (anthropic_1m, 872_000, 0.08),
+        (openrouter_sol, 872_000, 0.05),
+        (openai_sol, 200_000, 0.05),
+        (anthropic_1m, 1_000_000, None),
+        (anthropic_1m, 1_000_000, 0.25),
+        (openai_sol, 872_000, float("nan")),
+    ):
+        assert (
+            stale_flush_wire_trigger_share_for_route(
+                model=model, context_window=window, cache_read_to_write_ratio=ratio
+            )
+            == 0.65
+        )
+
+    # 8 stale 2 MB frames (~16 MB stale bytes) + 2 retained frames:
+    # - Under legacy 16 MB * 0.65 = 10.4 MB -> flushes.
+    # - Under Anthropic 1M 20 MB * 0.85 = 17.0 MB -> does NOT flush!
+    frames_16mb = [_frame(f"/shots/hd-{i}.png") for i in range(10)]
+    for message in frames_16mb:
+        message.content[1] = ImageContent(data="A" * 2_000_000, mime_type="image/png")
+    assert (
+        stale_flush_reason(
+            frames_16mb,
+            context_window=1_000_000,
+            wire_bytes_trigger=16_000_000,
+        )
+        == "wire_bytes"
+    )
+    assert (
+        stale_flush_reason(
+            frames_16mb,
+            context_window=1_000_000,
+            wire_bytes_trigger=20_000_000,
+            wire_trigger_share=0.85,
+        )
+        is None
+    )
+    # Adding one more 2 MB stale frame (~18 MB >= 17.0 MB) crosses the 0.85 * 20 MB bar.
+    extra = _frame("/shots/hd-10.png")
+    extra.content[1] = ImageContent(data="A" * 2_000_000, mime_type="image/png")
+    frames_16mb.append(extra)
+    assert (
+        stale_flush_reason(
+            frames_16mb,
+            context_window=1_000_000,
+            wire_bytes_trigger=20_000_000,
+            wire_trigger_share=0.85,
+        )
+        == "wire_bytes"
+    )

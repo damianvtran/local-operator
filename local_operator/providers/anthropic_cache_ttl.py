@@ -149,11 +149,13 @@ def mark_automation_session(session: object) -> None:
 def cache_role(purpose: str, delegated: bool) -> CacheRole:
     """Classify a request for the TTL policy from facts the request carries."""
     if purpose == "cache_keepalive":
-        # The keep-alive exists to refresh the MAIN thread's 1h entry, so its
-        # markers must be written at the turn's TTL: the auxiliary 5m would
-        # leave its own tail on the short cache, and it is unmeasured whether
-        # a 5m-marked read resets a 1h entry to a full hour.
-        return "main"
+        # The keep-alive refreshes the owning session's prompt-cache entry, so
+        # its markers must match the session's own turn TTL: main-thread
+        # keep-alives stay "main" (preserving 1h refresh), while delegated
+        # subagent in-turn keep-alives stay "subagent" so a 5m subagent never
+        # accidentally escalates to 1h (2.0x write tariff) on the throwaway
+        # ping suffix.
+        return "subagent" if delegated else "main"
     if purpose != "turn":
         return "auxiliary"
     return "subagent" if delegated else "main"
