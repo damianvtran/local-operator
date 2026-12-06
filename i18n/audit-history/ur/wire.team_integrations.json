@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ur",
   "namespace": "wire.team_integrations",
-  "history_sha256": "57ddc5d61b08ae3ef0b1226e517066f5bfeec130073271844756063a2fe38484",
+  "history_sha256": "9947343f4343dfe5ca8c55f2222dd101a5041317347c46ea1f06489b6b2180a9",
   "entries": [
     {
       "locale": "ur",
@@ -77,6 +77,35 @@
       },
       "status": "passed",
       "note": "Independent audit of new key scope.chat_history: accurate, read-only/cannot-post kept; ؛ per guide; no bidi controls. MINOR accepted: 'کر سکتا' masc. while ur corpus treats ایپ as fem.; suggest 'کر سکتی' in a later translator pass."
+    },
+    {
+      "locale": "ur",
+      "namespace": "wire.team_integrations",
+      "source_sha256": "43ea06d95e087d4a4de54f4c80b9b90c1791c69b4933ed12cd9333f6f076d0bf",
+      "target_sha256": "4cee9a3302ed0acb0219b58dc3c91c531d437079e4e1e8bdc9b4e8af03386c57",
+      "context_sha256": "d23d1db22bd75ca4d5682073aaebbd9e453b6e31cfb0d1d72ca61d169657506b",
+      "translator": {
+        "agent": null,
+        "model": null,
+        "date": "2026-12-05",
+        "provenance": "Translated in commit 7b45c02e660f908d3e295b7347a488b2710ff380 (feat/integrations-hook-control, 2026-12-05); translator subagent session and model were not named in the commit message or audit brief and are not fabricated here. The independent auditor did not author any catalogue bytes."
+      },
+      "auditor": {
+        "agent": "reviewer (lopdev, acting as independent i18n auditor; fresh context, wrote no catalogue bytes)",
+        "session": "e247040b0eaf",
+        "model": "google-vertex/gemini-4-neon",
+        "fallback": "none observed in this session",
+        "date": "2026-12-05",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "minor": 0,
+        "nit": 0,
+        "independent_from_translator": true
+      },
+      "status": "passed",
+      "keys_audited": 24,
+      "note": "Independent i18n audit of wire.team_integrations at 7b45c02e660f908d3e295b7347a488b2710ff380 (1 new key: wire.team_integrations.ask.enable_hook.question; 23 prior keys verified byte-identical to base 6c6a69162e7f). Semantic fidelity verified: 'کیا {source} آٹومیشن “{hook_name}” کو “{app_name}” کے لیے {org_name} میں آن کیا جائے؟' accurately conveys turning on the named automation for the app/org, matches sibling passive subjunctive 'کیا … کو … کیا جائے؟' frame (masculine singular 'کیا جائے' grammatically agrees with کو-marked object), matches corpus 'آن' ('turn on') and sibling 'آٹومیشن', uses typographic quotes “ ” and Urdu question mark '؟' (U+061F) per ur.md, preserves all 4 ICU placeholders ({source}, {hook_name}, {app_name}, {org_name}) with sample render verified, is NFC-normalized in logical order with 0 manual bidi controls; TUI localized_display projection verified balanced RLI/LRI/PDI and byte-identical strip_display_controls round-trip. 0 BLOCKER, 0 MAJOR, 0 MINOR, 0 NIT. No rendered RTL UI frame or native-speaker review claimed."
     }
   ]
 }

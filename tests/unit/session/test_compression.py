@@ -816,6 +816,134 @@ def test_the_cache_is_reused_and_revalidated_against_the_archive(
     assert third is not None and third.exists()
 
 
+@pytest.mark.parametrize("phase", ["before-decode", "after-decode", "before-metadata"])
+def test_verified_cache_refuses_a_mismatching_archive_descriptor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str
+) -> None:
+    from types import SimpleNamespace
+
+    config = _store(tmp_path)
+    directory = _session(config, "cache001")
+    assert compression.compress_session(directory, codec="gzip").status == "compressed"
+    archive = compression.archive_path(directory)
+    assert archive is not None
+    expected = archive.stat()
+    packed = archive.read_bytes()
+    original = os.fstat
+    gzip_open = compression.gzip.open
+    write_metadata = compression._write_json_atomic
+    checked_fds = []
+    decoder_sources = []
+    publishing_metadata = False
+
+    def write_while_checking(path, payload, **kwargs):
+        nonlocal publishing_metadata
+        publishing_metadata = True
+        return write_metadata(path, payload, **kwargs)
+
+    def open_decoder(fileobj, mode):
+        decoder_sources.append(fileobj.fileno() if hasattr(fileobj, "fileno") else None)
+        return gzip_open(fileobj, mode)
+
+    def fstat(fd: int):
+        info = original(fd)
+        if (info.st_dev, info.st_ino) == (expected.st_dev, expected.st_ino):
+            checked_fds.append(fd)
+            mismatch = (
+                (phase == "before-decode" and not decoder_sources)
+                or (phase == "after-decode" and len(checked_fds) == 2)
+                or (phase == "before-metadata" and publishing_metadata)
+            )
+            if mismatch:
+                return SimpleNamespace(
+                    st_mode=info.st_mode,
+                    st_dev=info.st_dev,
+                    st_ino=info.st_ino + 1,
+                    st_size=info.st_size,
+                    st_mtime_ns=info.st_mtime_ns,
+                    st_ctime_ns=info.st_ctime_ns,
+                )
+        return info
+
+    with monkeypatch.context() as context:
+        context.setattr(compression.os, "fstat", fstat)
+        context.setattr(compression.gzip, "open", open_decoder)
+        context.setattr(compression, "_write_json_atomic", write_while_checking)
+        with pytest.raises(compression.ArchiveCorrupt, match="archive changed"):
+            compression.transcript_for_read(directory, read_only=True, verify_source=True)
+    assert len(set(checked_fds)) == 1
+    assert decoder_sources == ([] if phase == "before-decode" else checked_fds[:1])
+    entry = config / "cache" / "decompressed" / directory.name
+    assert not (entry / ".meta.json").exists() and not list(entry.glob("*.tmp"))
+    if phase != "before-metadata":
+        assert not list(entry.iterdir())
+    else:
+        # The plain copy was already staged; without a witness it cannot be
+        # reused. A new clean read must replace it rather than promote it.
+        unverified = (entry / compression.PLAIN_FILENAME).stat()
+        cached = compression.transcript_for_read(directory, read_only=True, verify_source=True)
+        assert cached is not None and cached.stat().st_ino != unverified.st_ino
+    assert archive.read_bytes() == packed and not compression.plain_path(directory).exists()
+
+
+@pytest.mark.parametrize("codec", ["gzip", "zstd"])
+def test_verified_cache_redecodes_without_a_held_descriptor_witness(
+    tmp_path: Path, codec: str
+) -> None:
+    config = _store(tmp_path)
+    body = _transcript()
+    directory = _session(config, "cache001", body=body)
+    if codec == "zstd":
+        decoder = compression.zstd_decoder()
+        if decoder is None:
+            pytest.skip("no zstd decoder in this environment")
+        compression.plain_path(directory).unlink()
+        (directory / "transcript.jsonl.zst").write_bytes(decoder.compress(body))
+    else:
+        assert compression.compress_session(directory, codec="gzip").status == "compressed"
+    archive = compression.archive_path(directory)
+    assert archive is not None
+    packed = archive.read_bytes()
+    stamp = tuple(compression._cache_source_stamp(archive.stat()))
+
+    cached = compression.transcript_for_read(directory, read_only=True)
+    assert cached is not None
+    previous = cached.stat()
+    meta_path = cached.parent / ".meta.json"
+    meta = json.loads(meta_path.read_text())
+    # The previous metadata attested the same stats, but not the decoder FD.
+    meta.pop("source_proof", None)
+    meta_path.write_text(json.dumps(meta))
+    assert not compression.verify_archive_cache_source(directory, archive, stamp, previous)
+    assert compression.transcript_for_read(directory, read_only=True) == cached
+    assert cached.stat().st_ino == previous.st_ino
+
+    cold_receipts: list[compression.ArchiveReadProof] = []
+    assert (
+        compression.transcript_for_read(
+            directory, read_only=True, verify_source=True, archive_proof=cold_receipts
+        )
+        == cached
+    )
+    verified = cached.stat()
+    assert verified.st_ino != previous.st_ino and cached.read_bytes() == body
+    assert compression.verify_archive_cache_source(directory, archive, stamp, verified)
+    # The stricter publication remains usable by desktop's generation check.
+    warm_receipts: list[compression.ArchiveReadProof] = []
+    assert (
+        compression.transcript_for_read(directory, read_only=True, archive_proof=warm_receipts)
+        == cached
+    )
+    assert cold_receipts == warm_receipts and len(warm_receipts) == 1
+    assert warm_receipts[0].for_descriptor(verified) == (
+        archive.name,
+        compression.journal_file_stamp(archive.stat()),
+    )
+    assert compression.transcript_for_read(directory, read_only=True, verify_source=True) == cached
+    assert cached.stat().st_ino == verified.st_ino
+    assert archive.read_bytes() == packed and not compression.plain_path(directory).exists()
+
+
 @pytest.mark.parametrize("replace_archive", [True, False], ids=["archive", "decoded"])
 def test_cache_identity_survives_same_size_mtime_replacement(
     tmp_path: Path, replace_archive: bool
@@ -877,13 +1005,13 @@ def test_cache_miss_does_not_remove_an_inflight_publication(
     original_write = compression._write_json_atomic
     original_decode = compression._materialise
 
-    def gate_receipt(path, value):
+    def gate_receipt(path, value, **kwargs):
         if path.name == ".meta.json" and not new_file.is_set():
             # The second writer has replaced the file, but the sidecar still
             # describes the first writer's inode. Keep that window open.
             new_file.set()
             assert allow_receipt.wait(5)
-        return original_write(path, value)
+        return original_write(path, value, **kwargs)
 
     def gate_replacement(*args, **kwargs):
         saw_miss.set()
@@ -908,6 +1036,78 @@ def test_cache_miss_does_not_remove_an_inflight_publication(
         finally:
             allow_receipt.set()
             allow_replacement.set()
+
+
+@pytest.mark.parametrize("verify_source", [False, True], ids=["desktop", "verified"])
+@pytest.mark.parametrize("held_receipt", [True, False], ids=["held-receipt", "missing-proof"])
+def test_displaced_cache_publication_reuses_only_a_verified_winner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verify_source: bool, held_receipt: bool
+) -> None:
+    body = _transcript(4)
+    directory = _session(_store(tmp_path), "competing-cache-readers", body=body)
+    assert compression.compress_session(directory, codec="gzip").status == "compressed"
+    archive = compression.archive_path(directory)
+    assert archive is not None
+    packed, digest = archive.read_bytes(), _sha(archive)
+    preview = directory / compression.PREVIEW_SIDECAR_NAME
+    preview_bytes = preview.read_bytes()
+    first_file, winner_ready = Event(), Event()
+    original_write = compression._write_json_atomic
+
+    def gate_receipt(path, value, **kwargs):
+        if path.name == ".meta.json" and not first_file.is_set():
+            # The first reader has published its file but not its receipt. Hold
+            # it until the second reader has published and validated both names.
+            first_file.set()
+            assert winner_ready.wait(5)
+        return original_write(path, value, **kwargs)
+
+    monkeypatch.setattr(compression, "_write_json_atomic", gate_receipt)
+    loser_proof: list[compression.ArchiveReadProof] = []
+    winner_proof: list[compression.ArchiveReadProof] = []
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        loser = pool.submit(
+            compression.transcript_for_read,
+            directory,
+            verify_source=verify_source,
+            archive_proof=loser_proof,
+        )
+        try:
+            assert first_file.wait(5)
+            winner = pool.submit(
+                compression.transcript_for_read,
+                directory,
+                read_only=True,
+                verify_source=True,
+                archive_proof=winner_proof,
+            )
+            cached = winner.result(5)
+            assert cached is not None and cached.read_bytes() == body
+            if not held_receipt:
+                # Keep the generation pair but remove the held-decoder proof.
+                meta_path = cached.parent / ".meta.json"
+                meta = json.loads(meta_path.read_text())
+                del meta["source_proof"]
+                meta_path.write_text(json.dumps(meta))
+        finally:
+            winner_ready.set()
+        if held_receipt:
+            resolved = loser.result(5)
+            assert resolved is not None
+            assert resolved == cached and resolved.read_bytes() == body
+            assert loser_proof == winner_proof and len(loser_proof) == 1
+            with resolved.open("rb") as handle:
+                assert loser_proof[0].for_descriptor(os.fstat(handle.fileno())) == (
+                    archive.name,
+                    compression.journal_file_stamp(archive.stat()),
+                )
+        else:
+            with pytest.raises(compression.ArchiveCacheUnavailable, match="publication changed"):
+                loser.result(5)
+            assert not loser_proof
+    assert archive.read_bytes() == packed and _sha(archive) == digest
+    assert preview.read_bytes() == preview_bytes
+    assert not compression.plain_path(directory).exists()
 
 
 def test_a_damaged_archive_is_reported_as_damage_not_as_a_full_disk(tmp_path: Path) -> None:
@@ -939,6 +1139,12 @@ def test_a_damaged_archive_is_reported_as_damage_not_as_a_full_disk(tmp_path: Pa
     assert "not enough space" not in message, message
     assert archive.name in message, message
     assert "ended" in message or "decoded" in message, message
+    # Unlike contention, a real decode failure still takes the compatibility
+    # fallback, which also refuses to restore this genuinely truncated data.
+    with pytest.raises(
+        compression.ArchiveCorrupt, match="could not be decoded into a readable copy"
+    ):
+        compression.transcript_for_read(directory)
     # The archive is untouched and no plain file was published over it.
     assert archive.is_file()
     assert not (directory / compression.PLAIN_FILENAME).exists()

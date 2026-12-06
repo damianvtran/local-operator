@@ -4336,10 +4336,13 @@ class SessionStreamFn:
         # non-interactive (``mark_automation``: ``lop exec`` and the SDK), never
         # inferred here, because this stream cannot tell an exec run from a
         # viewer-less interactive runtime. ``_last_turn_started`` is the
-        # monotonic start of the previous turn request, and ``_had_long_gap``
-        # latches once two of them were far enough apart for a 5m prefix to
-        # have expired in between. Instance state like ``_had_long_call``: a
-        # fork starts clean, and the policy ignores it for subagents anyway.
+        # monotonic start of the previous turn request (or a completed,
+        # non-isolated ``cache_keepalive`` ping that read at least 50% of its
+        # prompt context from cache, proving it refreshed this conversation's
+        # own prefix), and ``_had_long_gap`` latches once a turn starts far
+        # enough after that anchor for a 5m prefix to have expired in between.
+        # Instance state like ``_had_long_call``: a fork starts clean, and the
+        # policy ignores it for subagents anyway.
         self._automation = False
         self._last_turn_started: float | None = None
         self._had_long_gap = False
@@ -4362,6 +4365,10 @@ class SessionStreamFn:
         self._observation_root: SessionStreamFn | None = None
         self._request_observers: RequestSubscriberHolder | None = None
         self._request_admission: RequestAdmission | None = None
+        # Opt-in per-scope request ceilings (e.g. repair turn, bounded subagent
+        # subtree) that compose beneath the root admission policy and inherit
+        # across ``fork()`` so descendants charge the same shared counter.
+        self._scoped_request_budgets: list[Any] = []
         self._request_job_id: str | None = None
         self._request_actor_role: str | None = None
         # The identity this session's PROVIDER CACHE is keyed under, which is
@@ -4384,9 +4391,17 @@ class SessionStreamFn:
         # it, so physical reservation lives on a transport proxy UNDER the
         # client (team_bridge.model_boundary._ChargingAsyncTransport).
         self._wrap_client = wrap_client
-        self._transport = _transport or _SessionTransport(
-            http_client or httpx.AsyncClient(timeout=httpx.Timeout(600.0, connect=30.0))
-        )
+        if _transport is not None:
+            self._transport = _transport
+        else:
+            if http_client is None:
+                from local_operator.providers.clients import STREAM_HTTP_LIMITS
+
+                http_client = httpx.AsyncClient(
+                    timeout=httpx.Timeout(600.0, connect=30.0),
+                    limits=STREAM_HTTP_LIMITS,
+                )
+            self._transport = _SessionTransport(http_client)
         self._http = self._transport.http
         self._closed = False
         # Forked child streams share this scalar counter with their root session.
@@ -5137,6 +5152,9 @@ class SessionStreamFn:
         # streams via ``object.__new__`` and never ran ``__init__``; a stream
         # with no carrier reads exactly like a root with no subscribers.
         child._observation_root = getattr(self, "_observation_root", None) or self
+        # Inherit active scoped request budgets so any descendant spawned during
+        # a bounded repair turn or budgeted subagent shares the same atomic cap.
+        child._scoped_request_budgets = list(getattr(self, "_scoped_request_budgets", ()))
         if cache_lineage_id:
             # A TRUE transcript fork replays a byte-identical prefix, so the
             # parent's host is genuinely warm for it — the same reasoning that
@@ -5206,6 +5224,30 @@ class SessionStreamFn:
             if active:
                 root._request_admission = None
                 active = False
+
+        return uninstall
+
+    def install_scoped_request_budget(self, budget: Any) -> Callable[[], None]:
+        """Attach a scoped request budget to THIS stream and future forks.
+
+        Composes *underneath* the single root ``_request_admission`` policy so
+        wall-clock and USD spend limits stay dominant while one turn or child
+        subtree can enforce an atomic request ceiling across its descendants.
+        """
+        budgets = getattr(self, "_scoped_request_budgets", None)
+        if budgets is None:
+            budgets = []
+            self._scoped_request_budgets = budgets
+        budgets.append(budget)
+        active = True
+
+        def uninstall() -> None:
+            nonlocal active
+            if active:
+                active = False
+                idx = next((i for i, item in enumerate(budgets) if item is budget), None)
+                if idx is not None:
+                    budgets.pop(idx)
 
         return uninstall
 
@@ -5764,8 +5806,15 @@ class SessionStreamFn:
         stream or a long tool. Measured here, before dispatch, so the request
         that ends a long gap is already sent at the main-thread TTL; it pays
         the one rewrite either way, and its fresh write then survives the next
-        gap. Turn requests only: isolated errands and auxiliary purposes do not
-        refresh this conversation's prefix.
+        gap. Turn requests advance the anchor unconditionally at dispatch; a
+        completed, non-isolated ``cache_keepalive`` ping with a warm cache hit
+        (``>= 50%`` of prompt context read from cache, matching the keep-alive
+        loops' circuit breaker) advances ``_last_turn_started`` to its
+        ``started_at`` in ``_record_stream`` once the hit is proven (failed,
+        incomplete, aborted, cold-miss, or partial ``stable_head``-only pings
+        leave the anchor untouched so a genuine expiry still trips
+        ``_had_long_gap``). Isolated errands and other auxiliary purposes do
+        not refresh this conversation's prefix.
         """
         if request.purpose != "turn" or request.isolated:
             return self._had_long_gap
@@ -7706,7 +7755,10 @@ class SessionStreamFn:
     ) -> AsyncIterator[StreamEvent]:
         root = getattr(self, "_observation_root", None) or self
         policy = getattr(root, "_request_admission", None)
+        scoped_budgets: tuple[Any, ...] = tuple(getattr(self, "_scoped_request_budgets", ()))
         admission: tuple[str, AsyncExitStack] | None = None
+        scoped_stack: AsyncExitStack | None = None
+        request_id: str | None = None
         if policy is not None:
             # An evidence companion pre-assigns its id and durably records it
             # before dispatch; admission must reuse it rather than mint a second
@@ -7717,6 +7769,25 @@ class SessionStreamFn:
             if finish is not None:
                 exit_stack.callback(finish)
             admission = request_id, exit_stack
+        if scoped_budgets:
+            # Charge active scoped budgets atomically before dispatch, AFTER root
+            # admission so spend/USD caps stay dominant. If a later scoped budget
+            # refuses, roll back earlier reservations in this call and release root
+            # admission cleanup so no ghost charge leaks.
+            scoped_id = request_id or request._auxiliary_request_id or uuid.uuid4().hex
+            scoped_stack = AsyncExitStack()
+            rollbacks: list[Callable[[], None]] = []
+            try:
+                for budget in scoped_budgets:
+                    scoped_finish, scoped_rollback = budget.admit(scoped_id)
+                    rollbacks.append(scoped_rollback)
+                    scoped_stack.callback(scoped_finish)
+            except BaseException:
+                for rollback in reversed(rollbacks):
+                    rollback()
+                if admission is not None:
+                    await admission[1].aclose()
+                raise
 
         # A quota/preflight pick must stay coherent until THIS request finishes,
         # without granting an unsuccessful pick a durable cache lease. Store-
@@ -7750,6 +7821,8 @@ class SessionStreamFn:
                     if boundary is not None and callable(end):
                         end(self._session_id, boundary)
         finally:
+            if scoped_stack is not None:
+                await scoped_stack.aclose()
             if admission is not None:
                 await admission[1].aclose()
 
@@ -8508,6 +8581,29 @@ class SessionStreamFn:
                 # early (paying the 1h premium, never losing a cache), and the
                 # prefix's write already started ageing at the first attempt.
                 self._had_long_call = True
+            if (
+                ok
+                and outcome != "incomplete"
+                and request.purpose == "cache_keepalive"
+                and not request.isolated
+                and not usage_estimated
+                and final_usage is not None
+                and _is_warm_keepalive_cache_hit(final_usage, request.model.provider)
+                and (self._last_turn_started is None or started_at > self._last_turn_started)
+            ):
+                # A completed, non-isolated keep-alive with a provider-reported
+                # warm cache hit (>= 50% of prompt context read from cache,
+                # matching ``Session._in_turn_keepalive_loop`` and
+                # ``Session._cache_keepalive_fire``) proves the provider
+                # refreshed this conversation's own prompt-cache entry at
+                # ``started_at``. Advance the automation gap anchor so a long
+                # tool call kept warm by keep-alive pings does not falsely trip
+                # ``_had_long_gap`` and trigger a cold 5m -> 1h promotion on
+                # the next turn. Failed, incomplete, aborted, cold-miss, or
+                # partial ``stable_head``-only (< 50% read) pings leave
+                # ``_last_turn_started`` untouched so a genuine expiry still
+                # flips ``_had_long_gap``.
+                self._last_turn_started = started_at
             self._record_usage(
                 request,
                 component_chars,
@@ -9102,6 +9198,34 @@ def _cache_tokens_are_inside_input(provider: str) -> bool:
     # Converse and Anthropic InvokeModel report disjoint cache buckets. This
     # accounting predicate is not authority to select a model's request schema.
     return not (definition is not None and is_anthropic_messages_wire(definition.wire))
+
+
+def _is_warm_keepalive_cache_hit(usage: Usage, provider: str) -> bool:
+    """True when a keep-alive ping read at least half of its prompt context from cache.
+
+    Enforces the same ``>= 50%`` warm-read bar as
+    ``Session._in_turn_keepalive_loop`` and ``Session._cache_keepalive_fire``
+    (and ``anthropic_cache_ttl``'s cache-break definition). Cross-session
+    ``stable_head`` breakpoints (~10-20k tokens shared across sibling sessions
+    on the same account) still report ``cache_read_tokens > 0`` even after this
+    conversation's own 5m history expired and had to be rewritten; requiring
+    ``read * 2 >= total`` prevents a ``stable_head``-only partial read from
+    masking a real expiry and suppressing the ``5m -> 1h`` gap promotion.
+    """
+    read = int(usage.cache_read_tokens or 0)
+    if read <= 0:
+        return False
+    if usage.context_tokens and usage.context_tokens > 0:
+        total = int(usage.context_tokens)
+    else:
+        raw_inp = int(usage.input_tokens or 0)
+        write = int(usage.cache_write_tokens or 0)
+        serving_provider = usage.provider or provider
+        if _cache_tokens_are_inside_input(str(serving_provider)):
+            total = max(raw_inp, read + write)
+        else:
+            total = raw_inp + read + write
+    return total > 0 and read * 2 >= total
 
 
 # OpenAI's published >272k tier is model-specific, not a generic property of

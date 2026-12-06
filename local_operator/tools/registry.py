@@ -425,7 +425,12 @@ def _collapse_one(prop: Any) -> tuple[Any, bool]:
     return {**kept[0], **collapsed}, True
 
 
-def create_tools(context: ToolContext, enabled: Sequence[str] | None = None) -> list[AgentTool]:
+def create_tools(
+    context: ToolContext,
+    enabled: Sequence[str] | None = None,
+    *,
+    include_intent: bool = True,
+) -> list[AgentTool]:
     """Build the tool list for one session.
 
     ``enabled=None`` builds the default set; an explicit sequence selects from
@@ -433,7 +438,9 @@ def create_tools(context: ToolContext, enabled: Sequence[str] | None = None) -> 
     in host config must not produce duplicate provider tools. Names absent
     from the table are skipped — unknown tool names in host config must not
     crash session startup (availability resolves at creation time, never
-    at dispatch time).
+    at dispatch time). ``include_intent=False`` omits the TUI-only ``i``
+    narration property while retaining title stripping and optional-null
+    collapsing.
     """
     if enabled is None:
         names: list[str] = list(DEFAULT_TOOL_NAMES)
@@ -457,7 +464,9 @@ def create_tools(context: ToolContext, enabled: Sequence[str] | None = None) -> 
             # The names stay on the tool and OFF the wire: the validator reads
             # them here, and ``exclude=True`` keeps them out of every dump.
             tool.optional_null_unions = collapsed.unchecked
-            tool.parameters = _without_model_docstring(apply_intent_schema(collapsed.parameters))
+            tool.parameters = _without_model_docstring(
+                apply_intent_schema(collapsed.parameters, include_intent=include_intent)
+            )
             tools.append(tool)
     return tools
 

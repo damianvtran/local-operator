@@ -33,6 +33,7 @@ import threading
 import time
 import uuid
 from collections.abc import Mapping, MutableMapping, Sequence
+from contextvars import copy_context
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import (
@@ -6675,6 +6676,7 @@ class OperatorApp(App[None]):
         # gate armed, and will it still be tomorrow" — and the list, the band
         # and the bare report all have to answer both halves from the same pair.
         self._approvals_default_auto: bool = False
+        self._approvals_default_implicit: bool = False
         # The mode the user typed with `/approvals` in THIS pane, or None.
         # Deliberately the same shape as `Session._explicit_model_choice` (and
         # `ServingSessionHandle._explicit_approvals_mode`, which is the authority
@@ -8633,6 +8635,7 @@ class OperatorApp(App[None]):
                 source.draft.approve_all = self._approvals_default_auto
                 # The machine default, not a choice for this conversation.
                 source.draft.approve_scope = "global"
+                source.draft.approve_implicit_local = self._approvals_default_implicit
             source.preparations = 1
             # A newly leased source starts its clock at birth. Prewarm leases
             # sources the user never visits, and those are parked by
@@ -9194,7 +9197,7 @@ class OperatorApp(App[None]):
                 )
             )
         denied = source.turn.approvals_denied_epoch
-        auto = bool(source.draft.approve_all) and not (
+        auto = _draft_auto_applies(source) and not (
             denied is not None and source.turn.epoch <= denied
         )
         task = session.suspend_viewer_gates(auto_approve=auto, keep_answer=keep_answer)
@@ -9363,7 +9366,7 @@ class OperatorApp(App[None]):
             return self._ask_screen is None and self._approval is None
         if (
             gate.kind == "approval"
-            and bool(source.draft.approve_all)
+            and _draft_auto_applies(source)
             and not require_card
             # An account profile save is never auto-approved, so approve-all
             # does not discharge it: the card is still owed to a person. Nor
@@ -13287,6 +13290,7 @@ class OperatorApp(App[None]):
             # Adopted from the boot default / machine setting: global scope
             # (team-bridge-egress.md: "Grants"). A conversation record read below re-scopes it.
             source.draft.approve_scope = "global"
+            source.draft.approve_implicit_local = self._approvals_default_implicit
         self._interaction = source
         # Load THIS conversation's recorded approval choice (or its absence)
         # on every adoption. Doing it here rather than at boot is what stops
@@ -13910,6 +13914,16 @@ class OperatorApp(App[None]):
             session_id = str(getattr(state, "session_id", "") or "")
             if session_id:
                 self._last_known_states[session_id] = state
+        # An attached pane paints the owner's decision, not this viewer's
+        # machine default. This is a projection only: the attached card path
+        # still requires a person to reply to the owner.
+        owner_mode = getattr(state, "approval_mode", None)
+        if (
+            not self._interaction.display_only
+            and self._gate_is_owned_elsewhere()
+            and owner_mode in ("ask", "auto")
+        ):
+            self._set_approve_all(owner_mode == "auto", scope="keep")
         # Metadata can arrive without a new source row. The card-result hook
         # below retries against actual settled seats if this update won first.
         self._apply_peer_display_records(state)
@@ -14326,6 +14340,7 @@ class OperatorApp(App[None]):
         source: SessionInteraction | None = None,
         taint_raised: bool = False,
         bridge_latched: bool = False,
+        sensitive_reference: bool = False,
     ) -> bool:
         """Enter the real approval surface from a pre-Textual socket task.
 
@@ -14337,6 +14352,31 @@ class OperatorApp(App[None]):
         source = source or self._interaction
         if not self._is_current(source):
             raise asyncio.CancelledError
+
+        session = source.session
+
+        def has_foreground_input() -> bool:
+            if source.session is not session:
+                return False
+            try:
+                proof = getattr(session, "_has_local_foreground_approval_input", None)
+                return callable(proof) and proof() is True
+            except Exception:  # noqa: BLE001 — unavailable proof requires a card
+                logger.debug("could not verify foreground approval input", exc_info=True)
+                return False
+
+        # The proof belongs to the originating Session task, not Textual's
+        # callback task. Capture it before dispatch and keep its context for
+        # queued rechecks, so a run that loses eligibility cannot borrow Auto.
+        foreground_context = (
+            copy_context()
+            if job_id is None and not _is_viewer(session) and has_foreground_input()
+            else None
+        )
+
+        def recheck_local_foreground() -> bool:
+            return foreground_context is not None and foreground_context.run(has_foreground_input)
+
         return bool(
             await self._run_gate_on_app_loop(
                 lambda: self.request_tool_approval(
@@ -14346,6 +14386,8 @@ class OperatorApp(App[None]):
                     source=source,
                     taint_raised=taint_raised,
                     bridge_latched=bridge_latched,
+                    sensitive_reference=sensitive_reference,
+                    _local_foreground=recheck_local_foreground,
                 )
             )
         )
@@ -28841,6 +28883,8 @@ class OperatorApp(App[None]):
         source: SessionInteraction | None = None,
         taint_raised: bool = False,
         bridge_latched: bool = False,
+        sensitive_reference: bool = False,
+        _local_foreground: Callable[[], bool] | None = None,
     ) -> bool:
         """The session's approval gate while this app owns the terminal.
 
@@ -28895,7 +28939,11 @@ class OperatorApp(App[None]):
         # the CARD (fail-closed), so a card whose raiser passed no flag is
         # still person-only.
         latched = bool(bridge_latched) or self._source_bridge_latched(source)
-        if session_grant_covers(self._draft_grant(source), title=tool_name):
+        if session_grant_covers(
+            self._draft_grant(source, local_foreground=_local_foreground),
+            title=tool_name,
+            sensitive_reference=sensitive_reference,
+        ):
             return True
         # ADOPT THE CARD THE REVEAL ALREADY MOUNTED FOR THIS GATE, if there is
         # one. It is not a competing prompt — it IS this gate's card, built by
@@ -28937,7 +28985,11 @@ class OperatorApp(App[None]):
             # The queued asker's waking re-check: the same grant rule as the
             # front of this method, so an approve-all set while it waited
             # answers it exactly as it would answer a fresh call.
-            if session_grant_covers(self._draft_grant(source), title=tool_name):
+            if session_grant_covers(
+                self._draft_grant(source, local_foreground=_local_foreground),
+                title=tool_name,
+                sensitive_reference=sensitive_reference,
+            ):
                 return True
         # The prompt is a transcript block, and the subagent page hides the
         # transcript — mounted behind it the question was invisible while
@@ -31536,6 +31588,9 @@ class OperatorApp(App[None]):
             # Tightening is never refused, latched or not: the way back stays.
             on_set_session_ask=partial(self._set_session_ask_for_card, source),
             person_only=bridge_latched,
+            # An attached reply settles only this call. Leave mode changes to
+            # the separately routed settings rather than promising both with A.
+            allow_combined=not _is_viewer(source.session),
             notice=bridge_card_notice(source.session) if bridge_latched else "",
         )
         # A gate on a PEER's session carries the hint that says where an allow
@@ -31684,7 +31739,7 @@ class OperatorApp(App[None]):
         if pending is None or getattr(pending, "kind", None) != "approval":
             return
         pending_latched = bool(getattr(pending, "bridge_latched", False))
-        if bool(source.draft.approve_all) and not requires_person(
+        if _draft_auto_applies(source) and not requires_person(
             str(getattr(pending, "title", "") or ""), bridge_latched=pending_latched
         ):
             return
@@ -32181,13 +32236,19 @@ class OperatorApp(App[None]):
             reason=card_options_off_notice(),
         )
 
-    def _draft_grant(self, source: SessionInteraction) -> Any:
+    def _draft_grant(
+        self, source: SessionInteraction, *, local_foreground: Callable[[], bool] | None
+    ) -> Any:
         from local_operator.harness.bridge_egress import ApprovalGrant
 
         draft = source.draft
+        auto = _draft_auto_applies(source)
+        if auto and draft.approve_implicit_local:
+            auto = local_foreground is not None and local_foreground()
         return ApprovalGrant(
-            auto=bool(draft.approve_all),
+            auto=auto,
             scope="global" if draft.approve_scope == "global" else "session",
+            implicit_local=draft.approve_implicit_local,
         )
 
     def _latch_approval_answer(self, answer: str) -> None:
@@ -32216,17 +32277,14 @@ class OperatorApp(App[None]):
                 )
             )
 
-    def _set_approve_all(self, approve_all: bool, *, scope: str = "session") -> None:
+    def _set_approve_all(
+        self, approve_all: bool, *, scope: str = "session", implicit: bool | None = None
+    ) -> None:
         """THE writer of the auto-approve mode, band included.
 
-        One method because the band is an ASSERTION about the gate, and the two
-        were set from four places apiece with nothing tying them together. That
-        is not hypothetical tidiness: an owner's frame showed `! auto-approve`
-        beside two tool calls reporting `User denied approval`, and the first
-        hour of diagnosing it went on establishing whether the band was lying —
-        which the code could not answer, because nothing made it impossible.
-        Now the band cannot say anything the gate does not do, since the only
-        way to change either is to change both.
+        The band and the shown mode move together. For a local source that
+        mode also drives its gate. For an attached source it only mirrors the
+        owner; `_draft_auto_applies` never turns that display into a reply.
 
         The persisted default rides along for the same reason: `! auto-approve`
         and `! auto-approve always` are two different promises, and which one is
@@ -32247,6 +32305,11 @@ class OperatorApp(App[None]):
             scope = "session"
         if scope != "keep":
             draft.approve_scope = scope if scope in ("session", "global") else "session"
+            draft.approve_implicit_local = (
+                approve_all
+                and scope == "global"
+                and (self._approvals_default_implicit if implicit is None else implicit)
+            )
         if self._status is not None:
             # The band reports the mode, which IS the effect: since #3928 the
             # Team Bridge latch suspends no grant, so there is no fold here.
@@ -32345,7 +32408,7 @@ class OperatorApp(App[None]):
         default is a separate, deliberate ``/approvals default ask``, and a
         click on a status glyph must not rewrite ``config.yml``.
         """
-        self._cmd_approvals("ask", self._notice)
+        self._run_slash_command("/approvals ask")
 
     def _cmd_approvals(self, arg: str, notice: NoticeFn) -> None:
         """``/approvals [default] [ask|auto]`` — the mode, and how long it lasts.
@@ -32667,10 +32730,8 @@ class OperatorApp(App[None]):
     def _configured_approvals_mode(self) -> str | None:
         """``tool_approval_mode`` as the WATCHER last read it, or ``None``.
 
-        The read-only half of the report above. ``None`` means "no watcher on
-        this process" (a test host, an embed) rather than "no value": the
-        caller falls back to its own cached default instead of inventing a
-        comparison against a file nobody is reading. Never constructs a
+        With no saved key (or no watcher), the caller uses its correctly
+        scoped boot default instead of inventing a file value. Never constructs a
         ``ConfigManager`` — see :meth:`_report_approvals` for why a report path
         must not.
         """
@@ -32718,6 +32779,7 @@ class OperatorApp(App[None]):
             if setting is None:  # pragma: no cover - the key is in the registry
                 raise KeyError("tool_approval_mode is not a registered setting")
             settings_io.write_setting(manager, setting, mode_word(auto))
+            self._approvals_default_implicit = False
             return _home_relative(str(manager.config_file)), ""
         except Exception as error:  # config write failure
             return "", (
@@ -32742,11 +32804,14 @@ class OperatorApp(App[None]):
             from local_operator.config import ConfigManager
             from local_operator.paths import config_dir
 
-            saved = ConfigManager(config_dir()).get_config_value("tool_approval_mode", "ask")
+            manager = ConfigManager(config_dir())
+            saved = manager.get_config_value("tool_approval_mode", "ask")
+            implicit = "tool_approval_mode" not in manager.config.values
         except Exception:
             logger.debug("could not read the saved tool approval mode", exc_info=True)
             return
         self._approvals_default_auto = str(saved).strip().lower() == "auto"
+        self._approvals_default_implicit = self._approvals_default_auto and implicit
         self._explicit_approvals_mode = None
         self._set_approve_all(self._approvals_default_auto, scope="global")
 
@@ -32786,13 +32851,10 @@ class OperatorApp(App[None]):
         warning by the policy module, and that warning is surfaced rather than
         swallowed, because a silent downgrade to prompting is still a change.
 
-        An attached session's gate belongs to its owner's process, so the record
-        is still READ here but it only feeds the card's provenance — moving
-        ``_approve_all`` here would make the band claim a mode this app does not
-        control. The sidecar lives beside the transcript on THIS machine, so an
-        attached local session can show "session override"; a remote mesh
-        session has no local directory, ``read_override`` answers "no record",
-        and the card keeps the global default rather than inventing one.
+        An attached session's gate belongs to its owner. Until its live
+        snapshot arrives, do not paint Auto from the viewer's machine default;
+        only an actual conversation record can supply a saved fallback. The
+        live snapshot wins over that record (e.g. for a run pinned by a flag).
 
         ``first_adoption`` is False when the source already had an in-memory
         ``draft.approve_all`` (a temporary `A` latch), and then the mode is NOT
@@ -32801,8 +32863,12 @@ class OperatorApp(App[None]):
         off. The record is still read for ``_explicit_approvals_mode`` so the
         card's provenance line names the conversation's saved choice.
         """
-        attached = self._gate_is_owned_elsewhere()
+        # Adoption runs before `_bind_viewer`, so `_session` still names the
+        # outgoing pane (or nothing on boot). Read ownership from the incoming one.
+        attached = not getattr(session, "owns_runtime", True)
         self._explicit_approvals_mode = None
+        if attached:
+            self._set_approve_all(False, scope="global")
         source = self._interactions.get(id(session))
         if source is None:
             source = SessionInteraction(session)
@@ -32829,7 +32895,7 @@ class OperatorApp(App[None]):
         # Provenance follows the record on EVERY adoption, even when an
         # in-memory latch keeps the gate itself where it is.
         self._explicit_approvals_mode = override
-        if not attached and first_adoption:
+        if attached or first_adoption:
             self._set_approve_all(override == "auto")
 
     def _persist_approval_override(self, source: SessionInteraction, mode: str | None) -> str:
@@ -33004,7 +33070,7 @@ class OperatorApp(App[None]):
         """
         if auto:
             self._allow_approvals_again()
-        self._set_approve_all(auto, scope="global")
+        self._set_approve_all(auto, scope="global", implicit=False)
 
     def route_approvals_default_from_page(self, view: Any) -> None:
         """Route a settings-page ``auto`` write to the process holding the gate.
@@ -42549,6 +42615,7 @@ class OperatorApp(App[None]):
                 # this save into a conversation-only row by defaulting session.
                 scope="global",
                 expected_definition_revision=revision,
+                user_prose_editor="tui",
             )
         except DefinitionRevisionMismatch:
             page.receipt(translate(keys.revision_changed()))
@@ -45466,7 +45533,14 @@ class OperatorApp(App[None]):
         being printed.
         """
         values = getattr(change, "values", {})
-        mode = str(values.get("tool_approval_mode", "")).strip().lower()
+        if "tool_approval_mode" in values:
+            mode = str(values["tool_approval_mode"]).strip().lower()
+        else:
+            # A reset removed the raw key. Resolve the local default for the
+            # TUI, then let the normal attribution checks decide what can apply.
+            from local_operator.session_factory import local_tool_approval_is_auto
+
+            mode = mode_word(local_tool_approval_is_auto())
         if mode not in ("auto", "ask"):
             # A typo on disk is not "ask" by accident: the watcher only
             # delivers parseable files, so the safe answer is to keep the mode
@@ -45481,7 +45555,18 @@ class OperatorApp(App[None]):
         # where the live gate does not: the file IS the saved default, and
         # `_report_approvals` needs the pair to be able to disagree.
         self._approvals_default_auto = wanted_auto
+        self._approvals_default_implicit = wanted_auto and "tool_approval_mode" not in values
         if wanted_auto == self._approve_all:
+            draft = self._interaction.draft
+            if wanted_auto and draft.approve_scope == "global":
+                # An unchanged mode can still change authority. A reset can
+                # only tighten; promoting implicit to explicit takes an
+                # attributed write in the process holding this gate.
+                if self._approvals_default_implicit or loosening_is_authorised(
+                    source="disk" if announce else "local",
+                    gate_is_here=not self._gate_is_owned_elsewhere(),
+                ):
+                    draft.approve_implicit_local = self._approvals_default_implicit
             self._set_approve_all(
                 self._approve_all, scope="keep"
             )  # re-assert the band's `always` marker
@@ -46211,6 +46296,20 @@ class OperatorApp(App[None]):
         text = str(outcome.get("text", "") or "")
         style = str(outcome.get("style", "info") or "info")
         data = outcome.get("data") or {}
+        if (
+            command == "/approvals"
+            and data.get("ok") is True
+            and data.get("approval_mode") == "ask"
+        ):
+            # Mirror the owner's confirmed Ask in the chip and next card, and
+            # clear the viewer's Allow All without settling any parked card.
+            if data.get("approval_provenance") == "session":
+                self._explicit_approvals_mode = "ask"
+            elif data.get("approval_provenance") == "global":
+                self._explicit_approvals_mode = None
+                self._approvals_default_auto = False
+            self._allow_approvals_again()
+            self._set_approve_all(False)
         if kind == "noop":
             # The invoker hosts the interactive surface itself (bare /model's
             # picker is opened up-front); nothing arrives to print.
@@ -58937,7 +59036,8 @@ class OperatorApp(App[None]):
             return
 
         if verb == "work_settings":
-            self.push_screen(GuardWorkScreen(root), _done)
+            _work_sid = self._session.session_id if self._session is not None else None
+            self.push_screen(GuardWorkScreen(root, session_id=_work_sid), _done)
             return
 
         if verb == "work_finish":
@@ -58984,7 +59084,8 @@ class OperatorApp(App[None]):
 
         if verb == "work_start":
             if not rest:
-                self.push_screen(GuardWorkScreen(root), _done)
+                _work_sid = self._session.session_id if self._session is not None else None
+                self.push_screen(GuardWorkScreen(root, session_id=_work_sid), _done)
                 return
             if self._session is None:
                 emit("No active session to bind. Open a fresh session first.")
@@ -59135,6 +59236,7 @@ class OperatorApp(App[None]):
                 return
             kind = rest[0]
             can_answer = guard_surface.host_can_answer()
+            report_sid = self._session.session_id if self._session is not None else None
 
             async def _report_worker() -> None:
                 try:
@@ -59160,6 +59262,7 @@ class OperatorApp(App[None]):
                         kind,
                         can_answer=can_answer,
                         surface_name="tui",
+                        session_id=report_sid,
                     )
                     emit(f"Guard report sent ({kind}, receipt {receipt['receipt_id']}).")
                 except _dg.GuardRefusal as exc:
@@ -68124,6 +68227,13 @@ def _is_viewer(session: Any) -> TypeGuard[ViewerSessionProtocol]:
     sixteen places to say the same thing.
     """
     return session is not None and not session.owns_runtime
+
+
+def _draft_auto_applies(source: SessionInteraction) -> bool:
+    # An attached draft mirrors the owner's mode for display, not as authority
+    # to answer a pending request. Only a card gesture replies to the owner;
+    # a local gate can still use its own draft, including an Allow All latch.
+    return not _is_viewer(source.session) and bool(source.draft.approve_all)
 
 
 def _canonical_frontend(session: Any) -> bool:

@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import argparse
 import ast
-import fnmatch
+import functools
 import os
 import re
 import subprocess
@@ -43,13 +43,21 @@ FULL_FALLBACK_PATHS: frozenset[str] = frozenset(
     }
 )
 
-#: Above this many files, whole-tree pyright is safer and avoids huge argv lists.
-#: Core modules (e.g. session/transcript/serving) pull ~550-700 depth-1 importers
-#: (~11-14% of the ~5,200-file repo), and the 1,000 longest repo paths total ~55 KB
-#: (well under Linux's ARG_MAX and GNU xargs's 128 KB buffer), so 1,000 keeps
-#: core-module PRs on the fast scoped path instead of falling back to whole-tree.
-MAX_SCOPED_FILES = 1000
+#: Above this many files, whole-tree pyright is safer. Because `ci.yml` batches
+#: large pyright target lists into bounded ~1,100-file invocations (avoiding
+#: both ARG_MAX and V8 heap/GC thrashing), 2,000 (~39% of the ~5,166-file tree)
+#: keeps core hub-module PRs (e.g. config/types/asks with ~1,100-1,600 depth-1
+#: importers) on the fast scoped path instead of running all ~5,166 files.
+MAX_SCOPED_FILES = 2000
 GIT_TIMEOUT_S = 60
+
+#: Pyright 1.1.414 built-in excludes used when `[tool.pyright].exclude` is unset.
+_DEFAULT_PYRIGHT_EXCLUDES: tuple[str, ...] = (
+    "**/node_modules",
+    "**/__pycache__",
+    "**/.*",
+    "**/__editable__.*",
+)
 
 _IMPORT_LINE_RE = re.compile(
     r"^[ \t]*(?:from[ \t]+([A-Za-z_][A-Za-z0-9_.]*)[ \t]+import[ \t]+([^\n#]+)"
@@ -69,23 +77,98 @@ class PyrightScope:
 def _load_pyright_excludes(root: Path) -> list[str]:
     pyproject = root / "pyproject.toml"
     if not pyproject.is_file():
-        return []
+        return list(_DEFAULT_PYRIGHT_EXCLUDES)
     try:
         data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
     except (OSError, tomllib.TOMLDecodeError):
-        return []
-    raw = data.get("tool", {}).get("pyright", {}).get("exclude", [])
+        return list(_DEFAULT_PYRIGHT_EXCLUDES)
+    pyright_cfg = data.get("tool", {}).get("pyright", {})
+    if "exclude" not in pyright_cfg:
+        return list(_DEFAULT_PYRIGHT_EXCLUDES)
+    raw = pyright_cfg.get("exclude", [])
     return [str(x).strip().strip("/").removeprefix("./") for x in raw if str(x).strip()]
 
 
+@functools.lru_cache(maxsize=256)
+def _compile_exclude_pattern(pat: str) -> re.Pattern[str]:
+    """Compile one Pyright-style glob exclude pattern to an anchored regex.
+
+    Matches Pyright's path-glob semantics: ``**/`` matches zero or more path
+    segments, ``**`` matches any substring, ``*`` matches within a single path
+    segment, ``?`` matches one non-slash character, and matching a directory
+    excludes all descendants beneath it.
+    """
+    norm = pat.replace("\\", "/").strip().strip("/").removeprefix("./")
+    out = ["^"]
+    idx = 0
+    length = len(norm)
+    while idx < length:
+        if norm[idx : idx + 3] == "**/":
+            out.append("(?:.*/)?")
+            idx += 3
+        elif norm[idx : idx + 2] == "**":
+            out.append(".*")
+            idx += 2
+        elif norm[idx] == "*":
+            out.append("[^/]*")
+            idx += 1
+        elif norm[idx] == "?":
+            out.append("[^/]")
+            idx += 1
+        else:
+            out.append(re.escape(norm[idx]))
+            idx += 1
+    out.append("(?:/.*)?$")
+    return re.compile("".join(out))
+
+
 def _is_excluded(rel: str, excludes: Sequence[str]) -> bool:
-    parts = Path(rel).parts
+    norm_rel = rel.replace("\\", "/").removeprefix("./")
     for pat in excludes:
-        if rel == pat or rel.startswith(f"{pat}/"):
-            return True
-        if fnmatch.fnmatch(rel, pat) or any(fnmatch.fnmatch(p, pat) for p in parts):
+        if _compile_exclude_pattern(pat).match(norm_rel):
             return True
     return False
+
+
+def discover_project_files(root: Path) -> list[str] | None:
+    """Discover all non-excluded ``.py``/``.pyi`` files matching Pyright's default root scan.
+
+    Returns ``None`` (fail-safe to monolithic ``pyright``) if a separate
+    ``pyrightconfig.json`` exists or ``[tool.pyright]`` defines an explicit
+    ``include`` list, so batched whole-tree invocation can never diverge from
+    custom config discovery rules.
+    """
+    if (root / "pyrightconfig.json").is_file():
+        return None
+    pyproject = root / "pyproject.toml"
+    if pyproject.is_file():
+        try:
+            data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError):
+            return None
+        pyright_cfg = data.get("tool", {}).get("pyright", {})
+        if pyright_cfg.get("include"):
+            return None
+    excludes = _load_pyright_excludes(root)
+    compiled = [_compile_exclude_pattern(pat) for pat in excludes]
+
+    def _excluded(rel: str) -> bool:
+        return any(rx.match(rel) for rx in compiled)
+
+    discovered: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        rel_dir = os.path.relpath(dirpath, root)
+        rel_dir = "" if rel_dir == "." else rel_dir.replace(os.sep, "/")
+        dirnames[:] = sorted(
+            d for d in dirnames if not _excluded(f"{rel_dir}/{d}" if rel_dir else d)
+        )
+        for name in sorted(filenames):
+            if name.endswith((".py", ".pyi")):
+                rel = f"{rel_dir}/{name}" if rel_dir else name
+                if not _excluded(rel):
+                    discovered.append(rel)
+    discovered.sort()
+    return discovered
 
 
 def _module_name(rel: str) -> str | None:

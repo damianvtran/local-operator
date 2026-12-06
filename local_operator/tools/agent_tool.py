@@ -58,6 +58,7 @@ import difflib
 import hashlib
 import logging
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Literal
 
@@ -145,34 +146,31 @@ class AgentParams(BaseModel):
         "revert",
         "org_list",
         "org_pull",
-    ] = Field(description="The op to run.")
+    ] = Field(description="Op.")
     # The no-spaces guidance is a modularity contract, not registry law: the
     # registry itself accepts any string, but a role/specialist name is also a
     # `/agent <name> <message>` argument parsed at the first whitespace, so a
     # spaced name authors a profile the user cannot invoke from that surface.
     name: str | None = Field(
         default=None,
-        description=("Role/specialist name (except search); no spaces; also the /agent argument."),
+        description="Profile name (no spaces).",
     )
     label: str | None = Field(
         default=None,
-        description="create/update: display label; '' resets it.",
+        description="Display label ('' resets).",
     )
-    query: str | None = Field(default=None, description="search: the task, in a sentence.")
+    query: str | None = Field(default=None, description="search query.")
     description: str | None = Field(
         default=None,
-        description="create/update: when to use the profile.",
+        description="When to use.",
     )
     instructions: str | None = Field(
         default=None,
-        description="create/update: short imperatives prepended each turn.",
+        description="System instructions.",
     )
     tools: list[str] | None = Field(
         default=None,
-        description=(
-            "create/update on a ROLE: restrict it to these tools; omit for all. "
-            "Not on a specialist."
-        ),
+        description="Role tool allowlist.",
     )
     # A free string rather than a Literal for the same reason as the ``task``
     # tool's field: a role can only be pinned to a tier the operator has
@@ -181,19 +179,16 @@ class AgentParams(BaseModel):
     # plus the configured tiers; ``_effort_is_configured`` refuses the rest.
     effort: str | None = Field(
         default=None,
-        description=(
-            "create/update on a ROLE: default model tier. 'inherit' clears it. "
-            "A specialist carries no tier pin."
-        ),
+        description="Role model tier ('inherit' clears).",
     )
 
     suggested_model: str | None = Field(
         default=None,
-        description="Local delegation default <provider>/<id>; 'inherit' clears (create/update).",
+        description="Default <provider>/<id> ('inherit' clears).",
     )
     suggested_effort: str | None = Field(
         default=None,
-        description="Reasoning on suggested model, e.g. high; 'inherit' clears (create/update).",
+        description="Reasoning effort ('inherit' clears).",
     )
 
     @field_validator("suggested_model", "suggested_effort")
@@ -216,23 +211,23 @@ class AgentParams(BaseModel):
 
     saver: Literal["on", "off", "inherit"] | None = Field(
         default=None,
-        description="create/update: pin Radient Saver for this role; inherit clears it.",
+        description="Saver pin ('inherit' clears).",
     )
     edits: list[TextEdit] | None = Field(
         default=None,
-        description="update: patch/append long text losslessly.",
+        description="update: text edits.",
     )
     field: Literal["instructions", "description"] | None = Field(
-        default=None, description="show: read this field page by page"
+        default=None, description="show: field."
     )
-    part: int | None = Field(default=None, ge=1, description="show: page, 1-based")
+    part: int | None = Field(default=None, ge=1, description="show: page.")
     base_revision: str | None = Field(
         default=None,
-        description="show/update: show's revision (CAS).",
+        description="show/update: CAS revision.",
     )
     replace: bool = Field(
         default=False,
-        description="update: confirm a rewrite dropping lines.",
+        description="update: allow line drops.",
     )
 
     @field_validator("effort", mode="before")
@@ -294,32 +289,27 @@ class AgentParams(BaseModel):
 
     delegate: bool | None = Field(
         default=None,
-        description="create/update on a role: allow delegation (default no).",
+        description="Role: allow delegation.",
     )
     action_class: Literal["reactive", "proactive"] | None = Field(
         default=None,
-        description="'proactive' only when the user clearly asked; default reactive.",
+        description="reactive|proactive.",
     )
     kind: Literal["role", "specialist"] | None = Field(
         default=None,
-        description="create: role (default) or specialist; fixed after create.",
+        description="create: role|specialist.",
     )
     scope: Literal["global", "session"] | None = Field(
         default=None,
-        description=(
-            "Default: this conversation if it has a store, else the account. "
-            "'global': the account."
-        ),
+        description="session|global.",
     )
     # ``as`` is a Python keyword, so the field carrying the design's ``[as=Y]`` is
     # spelled ``as_name`` on the wire too: one spelling everywhere beats a wire
     # name this module then has to translate.
-    as_name: str | None = Field(
-        default=None, description="promote: copy it under this name (default: its own)."
-    )
+    as_name: str | None = Field(default=None, description="promote: new name.")
     backup_id: str | None = Field(
         default=None,
-        description="revert: backup_id from an account save's receipt.",
+        description="revert: backup id.",
     )
     # ONE field, not ``replace`` + ``confirm_replace``: on this op the flag IS the
     # confirmation (the desktop body and the TUI's typed ``yes`` carry the same
@@ -327,10 +317,7 @@ class AgentParams(BaseModel):
     # it the user's decision.
     confirm_replace: bool = Field(
         default=False,
-        description=(
-            "promote: replace the account's row of that name instead of refusing. "
-            "This IS the user's confirmation — set it only when they asked."
-        ),
+        description="promote: user-confirmed overwrite.",
     )
     # A plain string with an empty-string "unset", NOT ``Literal["", ...]`` and not
     # ``Literal[...] | None``: an empty-string enum member is rejected by the
@@ -343,7 +330,7 @@ class AgentParams(BaseModel):
     # discard the user's copy of a role.
     resolve: str = Field(
         default="",
-        description="sync: local|remote picks a side for a hub conflict.",
+        description="sync: local|remote.",
     )
     # ORG HUB ops (``org_list``/``org_pull``). These three properties and the
     # two enum literals exist on the wire ONLY for a Radient Team account:
@@ -352,11 +339,11 @@ class AgentParams(BaseModel):
     # Radient Team), and ``execute_agent`` refuses the ops there anyway. Plain
     # strings, not Literals/``| None`` (same budget/Gemini reasons as
     # ``resolve``); values are validated in the executor.
-    org: str = Field(default="", description="org_*: tenant id; omit for your only org.")
+    org: str = Field(default="", description="org_*: org id.")
     # Comma-separated, not ``list[str] | None``: the optional list costs an
     # ``anyOf`` null branch on every eligible session's schema.
-    kinds: str = Field(default="", description="org_*: agent,team,skill subset.")
-    on_conflict: str = Field(default="", description="org_pull: see tool://agent.")
+    kinds: str = Field(default="", description="org_*: kinds CSV.")
+    on_conflict: str = Field(default="", description="org_pull: conflict mode.")
 
 
 #: Cap on one rendered row. Two lines at 80 columns: enough for a role to say
@@ -1681,7 +1668,7 @@ def write_profile(
     consent_checked: bool = False,
     before_write: Callable[[], None] | None = None,
     after_write: Callable[[], None] | None = None,
-    desktop_prose_edit: bool = False,
+    user_prose_editor: Literal["desktop", "tui"] | None = None,
 ) -> tuple[str, str, str]:
     """Keep CAS, metadata, instructions and backup within one authored edit.
 
@@ -1741,21 +1728,59 @@ def write_profile(
         )
         transaction_id = "save-" + save_identity if save_identity else None
         completed_binding = None
+        prose_only = False
         if (
-            desktop_prose_edit
+            user_prose_editor is not None
             and not creating
             and target == "global"
             and existing is not None
             and context is None
             and authorized_by is None
+            and params.model_fields_set <= {"op", "name", "description", "instructions"}
+            and (
+                user_prose_editor == "desktop"
+                or (expected_definition_revision is not None and is_role(existing))
+            )
         ):
             from uuid import uuid4
 
-            from local_operator.profile_proposals import desktop_prose_binding
+            from local_operator.profile_proposals import user_editor_prose_binding
 
-            # The existing journal family also holds pre-prose Desktop receipts.
-            transaction_id = "desktop-instructions-" + uuid4().hex
-            completed_binding = desktop_prose_binding
+            # Preserve pre-prose Desktop journals; TUI is a separate writer.
+            family = "desktop-instructions" if user_prose_editor == "desktop" else "tui-prose"
+            transaction_id = family + "-" + uuid4().hex
+            completed_binding = partial(user_editor_prose_binding, actor=user_prose_editor)
+            prose_only = True
+        elif (
+            not creating
+            and target == "global"
+            and existing is not None
+            and is_role(existing)
+            and expected_definition_revision is not None
+            and before_write is not None
+            and context is not None
+            and context.session_dir
+        ):
+            from local_operator.profile_proposals import (
+                account_prose_actor,
+                account_prose_binding,
+            )
+
+            # This is the host-authorized account CAS path, not the model's
+            # requested scope or a user-supplied annotation. Receipt eligibility
+            # is decided separately on the actual before/after canonical images.
+            actor = account_prose_actor(authorized_by, Path(context.session_dir).name)
+            if actor is not None:
+                # Use the same narrow write path as Desktop. Otherwise a
+                # wording-only save can normalize a legacy role's categories
+                # and lose its own proof of being a pure prose revision.
+                prose_only = all(
+                    getattr(params, field) is None
+                    for field, _ in _SAVE_FIELDS
+                    if field not in {"description", "instructions"}
+                )
+                if prose_only:
+                    completed_binding = partial(account_prose_binding, actor=actor)
         with atomic_edit(
             Path(store.config_dir),
             owner=store,
@@ -1774,7 +1799,7 @@ def write_profile(
                 expected_definition_revision=expected_definition_revision,
                 context=context,
                 consent_checked=consent_checked,
-                prose_only=completed_binding is not None,
+                prose_only=prose_only,
             )
             if after_write is not None:
                 after_write()
@@ -2195,7 +2220,7 @@ def _write_profile_locked(
             )
         )
     elif prose_only:
-        # The authenticated Desktop patch named only prose. In particular,
+        # The authorized edit named only prose. In particular,
         # don't normalize a legacy role's categories or rebuild its tags as a
         # side effect. CAS was already checked under the enclosing lock.
         agent = existing
@@ -3535,27 +3560,17 @@ def _effort_pin_description(model_choice: bool, session_model_label: str | None 
     ``configured_effort_tiers()`` for its zero-tier arm.
     """
     if not model_choice:
-        # Names the OPERATOR's route as well as the model's, in place of the
-        # older "the operator sets tier pins": that sentence said the operator
-        # owns pins without saying where one is written, which is the half of
-        # this finding that is not a budget question. The key spelling drops the
-        # ``values.`` prefix for the same reason the tier rows' help does — it
-        # is the spelling the `/settings` page shows and `lop config edit`
-        # takes, so a reader can act on it without translating.
         return (
-            "create/update on a ROLE: no effort tiers are yours to choose "
+            "Role tier: no effort tiers are yours to choose "
             "(subagents.model_choice=operator); 'inherit' clears a pin."
         )
     tiers = configured_effort_tiers()
     if not tiers:
-        return (
-            "create/update on a ROLE: no model tiers are configured (subagents.models); "
-            "'inherit' clears a pin and every role inherits the launching session's model."
-        )
+        return "Role tier: no model tiers are configured; 'inherit' clears a pin."
     return (
-        "create/update on a ROLE: default model tier ("
-        f"{describe_effort_tiers(tiers, session_model_label=session_model_label)}). "
-        "'inherit' clears it."
+        "Role default model tier ("
+        f"{describe_effort_tiers(tiers, session_model_label=session_model_label)}); "
+        "'inherit' clears."
     )
 
 

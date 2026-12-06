@@ -102,10 +102,12 @@ def _handler(fx: _Fixture) -> type[BaseHTTPRequestHandler]:
             elif self.path == "/v1/guard/ingest":
                 with fx.lock:
                     reply = fx.ingest_replies.pop(0) if fx.ingest_replies else None
+                assert body is not None
+                batch = body["payload"]["batch_id"]
                 if reply is None:
-                    assert body is not None
-                    batch = body["payload"]["batch_id"]
                     reply = (200, {"result": {"batch_id": batch, "accepted": 1}})
+                elif reply[0] == 200:
+                    reply[1]["result"].setdefault("batch_id", batch)
                 self._reply(*reply)
             elif self.path == "/v1/guard/traces":
                 with fx.lock:
@@ -770,7 +772,6 @@ def test_per_record_day_closed_inside_the_200_is_retired_with_the_batch(
             200,
             {
                 "result": {
-                    "batch_id": "x",
                     "replayed": False,
                     "accepted": 1,
                     "refused_fields": [],

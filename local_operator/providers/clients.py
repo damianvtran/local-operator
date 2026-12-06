@@ -34,7 +34,7 @@ import unicodedata
 import urllib.parse
 import uuid
 from collections import Counter, OrderedDict
-from collections.abc import AsyncIterator, Collection, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Collection, Mapping, Sequence
 from datetime import timezone
 from itertools import groupby
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol, runtime_checkable
@@ -102,7 +102,13 @@ from local_operator.providers.documents import (
     document_text_cap,
     fallback_document_text,
 )
-from local_operator.providers.failover import ProviderError
+from local_operator.providers.failover import (
+    RADIENT_PROMO_BILLING_CODES,
+    RADIENT_PROMO_ERROR_CODES,
+    ProviderError,
+    extract_radient_promo_code,
+    is_radient_provider,
+)
 from local_operator.providers.image_rejection import stream_with_rejected_image_retry
 from local_operator.providers.replay import (
     REASONING_ECHO_PLACEHOLDER,
@@ -577,18 +583,180 @@ def _extract_error_message(response: httpx.Response, payload: Any = _UNSET) -> s
             upstream = _openrouter_upstream_text(error)
             if message and upstream and upstream not in message:
                 return _capped(f"{message}: {upstream}")
-            resolved = message or upstream or _first_text(error.get("status"), error.get("code"))
+            resolved = (
+                message
+                or upstream
+                or _first_text(error.get("status"), error.get("code"), error.get("type"))
+            )
             if resolved:
                 return _capped(resolved)
         else:
-            direct = _first_text(error, payload.get("message"), payload.get("detail"))
+            direct = _first_text(
+                error,
+                payload.get("message"),
+                payload.get("detail"),
+                payload.get("code"),
+                payload.get("type"),
+            )
             if direct:
                 return _capped(direct)
+        # Never fall back to dumping raw JSON containing an unvalidated
+        # ``action_url`` field when a structured payload has no text.
+        if "action_url" in payload or (isinstance(error, Mapping) and "action_url" in error):
+            return ""
     return _capped(response.text)
 
 
 def _capped(text: str) -> str:
     return text.strip()[:MAX_ERROR_MESSAGE_CHARS].strip()
+
+
+_RESPONSES_EVENT_DISCRIMINATORS: frozenset[str] = frozenset({"response.failed", "error"})
+
+
+def _response_request_url(response: httpx.Response) -> httpx.URL | None:
+    """Return ``response.request.url`` when attached, else ``None``."""
+    try:
+        return response.request.url
+    except RuntimeError:
+        return None
+
+
+def _is_radient_request(
+    provider: str | None = None,
+    url: str | httpx.URL | None = None,
+) -> bool:
+    """Whether a wire error came from Radient (provider flavour or official host).
+
+    Mirrors :meth:`OpenAICompatClient._radient_correlation_headers`: an explicit
+    ``radient`` / ``radient-key`` provider matches even against custom or
+    loopback base URLs, and a custom provider targeting ``api.radienthq.com``
+    matches by host. Any other provider or host stays isolated from Radient
+    promo handling.
+    """
+    if is_radient_provider(provider):
+        return True
+    if url is not None:
+        try:
+            parsed = url if isinstance(url, httpx.URL) else httpx.URL(str(url))
+            if (parsed.host or "").lower() == "api.radienthq.com":
+                return True
+        except Exception:
+            return False
+    return False
+
+
+def _extract_error_code_from_mapping(
+    mapping: Mapping[str, Any],
+    *,
+    prefer_radient_promo: bool = False,
+    skip_types: frozenset[str] = frozenset(),
+) -> str | None:
+    """Extract ``code`` / ``type`` from one error mapping."""
+    candidates: list[str] = []
+    for key in ("code", "type"):
+        raw = mapping.get(key)
+        if not isinstance(raw, str):
+            continue
+        cleaned = raw.strip()
+        if not cleaned:
+            continue
+        if key == "type" and cleaned in skip_types:
+            continue
+        candidates.append(cleaned)
+    if prefer_radient_promo:
+        for candidate in candidates:
+            if candidate.lower() in RADIENT_PROMO_ERROR_CODES:
+                return candidate.lower()
+    return candidates[0] if candidates else None
+
+
+def _extract_error_code(payload: Any, *, prefer_radient_promo: bool = False) -> str | None:
+    """Extract a structured string error code/type from an error JSON payload.
+
+    Inspects nested ``error`` (or ``response.error``) before top-level
+    ``code`` / ``type`` and ignores SSE event discriminators
+    (``response.failed`` / ``error``). Prefers a known Radient promo code over a
+    generic envelope type ONLY when ``prefer_radient_promo=True`` (Radient
+    requests), so e.g. ``{"type": "invalid_request_error", "code":
+    "promo_request_cost_limit"}`` keeps the promo code without affecting other
+    providers.
+    """
+    if not isinstance(payload, Mapping):
+        return None
+    candidates: list[str] = []
+    error = payload.get("error")
+    if isinstance(error, Mapping):
+        nested = _extract_error_code_from_mapping(error, prefer_radient_promo=prefer_radient_promo)
+        if nested is not None:
+            candidates.append(nested)
+    response_obj = payload.get("response")
+    if isinstance(response_obj, Mapping):
+        resp_error = response_obj.get("error")
+        if isinstance(resp_error, Mapping):
+            nested = _extract_error_code_from_mapping(
+                resp_error, prefer_radient_promo=prefer_radient_promo
+            )
+            if nested is not None:
+                candidates.append(nested)
+    top = _extract_error_code_from_mapping(
+        payload,
+        prefer_radient_promo=prefer_radient_promo,
+        skip_types=_RESPONSES_EVENT_DISCRIMINATORS,
+    )
+    if top is not None:
+        candidates.append(top)
+    if prefer_radient_promo:
+        for candidate in candidates:
+            if candidate.lower() in RADIENT_PROMO_ERROR_CODES:
+                return candidate.lower()
+    return candidates[0] if candidates else None
+
+
+def _safe_action_url(value: Any) -> str | None:
+    """Validate a provider-supplied ``action_url`` as a plain ``https://`` URL.
+
+    Rejects non-https schemes, whitespace, terminal control/format characters
+    (C0/C1/bidi), and ``userinfo@`` netlocs before the URL can reach a terminal.
+    """
+    if not isinstance(value, str) or not value:
+        return None
+    for char in value:
+        if char.isspace() or unicodedata.category(char) in ("Cc", "Cf"):
+            return None
+    try:
+        parts = urllib.parse.urlsplit(value)
+    except ValueError:
+        return None
+    if parts.scheme != "https" or not parts.netloc or "@" in parts.netloc:
+        return None
+    return value
+
+
+def _extract_action_url(payload: Any, *, error: Any = None) -> str | None:
+    """Extract and validate an optional ``action_url`` from an error payload."""
+    if isinstance(error, Mapping):
+        resolved = _safe_action_url(error.get("action_url"))
+        if resolved is not None:
+            return resolved
+    if not isinstance(payload, Mapping):
+        return None
+    nested_error = payload.get("error")
+    if isinstance(nested_error, Mapping):
+        resolved = _safe_action_url(nested_error.get("action_url"))
+        if resolved is not None:
+            return resolved
+    response_obj = payload.get("response")
+    if isinstance(response_obj, Mapping):
+        resp_error = response_obj.get("error")
+        if isinstance(resp_error, Mapping):
+            resolved = _safe_action_url(resp_error.get("action_url"))
+            if resolved is not None:
+                return resolved
+        resolved = _safe_action_url(response_obj.get("action_url"))
+        if resolved is not None:
+            return resolved
+    return _safe_action_url(payload.get("action_url"))
 
 
 def _attributed_relay_message(message: str, error: Mapping[str, Any]) -> str:
@@ -1093,7 +1261,12 @@ def _has_competing_stream_choice(chunk: Mapping[str, Any]) -> bool:
 
 
 def _compat_stream_error(
-    chunk: Mapping[str, Any], *, prior_disposition: bool = False, wire_data: str | None = None
+    chunk: Mapping[str, Any],
+    *,
+    prior_disposition: bool = False,
+    wire_data: str | None = None,
+    provider: str = "",
+    url: str | httpx.URL | None = None,
 ) -> ProviderError:
     """An in-band mid-stream failure on an OpenAI-compatible stream.
 
@@ -1147,15 +1320,33 @@ def _compat_stream_error(
         relayed_upstream = _relayed_upstream_failure(status, error)
     else:
         message = _first_text(error)
+    is_radient = _is_radient_request(provider, url)
+    resolved_provider = provider or ("radient" if is_radient else "")
+    error_code = _extract_error_code(chunk, prefer_radient_promo=is_radient)
+    action_url = _extract_action_url(chunk) if is_radient else None
+    promo_code = (
+        extract_radient_promo_code(
+            status, message, error_code=error_code, provider=resolved_provider
+        )
+        if is_radient
+        else None
+    )
+    if promo_code and not message:
+        message = promo_code
     if not message:
         message = error_type or "provider ended the stream with an error"
     elif error_type and error_type not in message:
         message = f"{error_type}: {message}"
+    if promo_code and action_url and action_url not in message:
+        message = f"{message} ({action_url})"
     failure = ProviderError(
         status,
         _capped(message),
         retryable=(relayed_upstream or status is None or status == 429 or status >= 500),
         auth_error=status in (401, 403),
+        provider=resolved_provider,
+        error_code=promo_code or error_code,
+        action_url=action_url,
     )
     failure.in_band_h2_body_read_failure = (
         not prior_disposition
@@ -1278,7 +1469,7 @@ def _encode_json_body(body: Any) -> bytes:
     )
 
 
-def raise_for_status(response: httpx.Response) -> None:
+def raise_for_status(response: httpx.Response, *, provider: str = "") -> None:
     """Map HTTP errors onto ProviderError with failover-relevant flags.
 
     The body is parsed ONCE and handed to both extractors: the message and the
@@ -1311,12 +1502,36 @@ def raise_for_status(response: httpx.Response) -> None:
     # bad-request 404 stays a request defect.
     if _openrouter_no_route(status, message):
         retryable = True
+    req_url = _response_request_url(response)
+    is_radient = _is_radient_request(provider, req_url)
+    resolved_provider = provider or ("radient" if is_radient else "")
+    error_code = _extract_error_code(payload, prefer_radient_promo=is_radient)
+    action_url = _extract_action_url(payload) if is_radient else None
+    promo_code = (
+        extract_radient_promo_code(
+            status, message, error_code=error_code, provider=resolved_provider
+        )
+        if is_radient
+        else None
+    )
+    if promo_code and not message:
+        message = promo_code
+    if promo_code and action_url and action_url not in message:
+        message = _capped(f"{message} ({action_url})")
+    if promo_code in RADIENT_PROMO_BILLING_CODES:
+        # Radient promo 403/400 codes are billing/policy notices on a valid
+        # credential: never flag them as rejected auth or retryable blips.
+        auth_error = False
+        retryable = False
     error = ProviderError(
         status,
         message,
         retryable=retryable,
         retry_after_ms=_parse_retry_after(response, payload),
         auth_error=auth_error,
+        provider=resolved_provider,
+        error_code=promo_code or error_code,
+        action_url=action_url,
     )
     # Verdict match on the error's own FIELDS, uncapped (PR #4212, S-7 / S-12):
     # an upstream echoing the input ahead of its verdict must not push the
@@ -3203,6 +3418,21 @@ def _stream_timeout(total: float) -> httpx.Timeout:
     return httpx.Timeout(total, connect=30.0, read=total, write=120.0)
 
 
+#: Persistent connection-pool limits for streaming LLM HTTP clients.
+#:
+#: ``httpx.DEFAULT_LIMITS`` expires idle keep-alive sockets after 5.0 s, tearing
+#: down TCP+TLS connections to Google GFE and OpenRouter on nearly every tool
+#: call (>5 s) and forcing fresh handshakes on every turn step. Holding idle
+#: sockets for 300.0 s keeps connections warm across ordinary tool steps and
+#: aligns with the 240 s Gemini 4+ in-turn keepalive cadence. HTTP/2 remains
+#: disabled (no ``h2`` dependency and Radient HTTP/2 body-read caveats).
+STREAM_HTTP_LIMITS = httpx.Limits(
+    max_connections=100,
+    max_keepalive_connections=20,
+    keepalive_expiry=300.0,
+)
+
+
 _OPENAI_RESPONSE_ERROR_STATUS = {
     "invalid_api_key": 401,
     "authentication_error": 401,
@@ -3213,22 +3443,77 @@ _OPENAI_RESPONSE_ERROR_STATUS = {
 }
 
 
-def _openai_response_error(payload: Mapping[str, Any]) -> ProviderError:
+def _openai_response_error(
+    payload: Mapping[str, Any],
+    *,
+    provider: str = "",
+    url: str | httpx.URL | None = None,
+) -> ProviderError:
     """Failed/top-level Responses terminal event -> shared ProviderError."""
     response_obj = payload.get("response") or {}
-    error = payload.get("error") or (
+    raw_error = payload.get("error") or (
         response_obj.get("error") if isinstance(response_obj, Mapping) else None
     )
-    if not isinstance(error, Mapping):
-        error = {"message": str(error or payload)}
-    code = str(error.get("code") or error.get("type") or "")
-    message = _first_text(error.get("message")) or code or "OpenAI Responses request failed"
+    is_radient = _is_radient_request(provider, url)
+    resolved_provider = provider or ("radient" if is_radient else "")
+    if isinstance(raw_error, Mapping):
+        error: Mapping[str, Any] = raw_error
+        # Read code/type from the resolved inner error object FIRST so the
+        # outer SSE event discriminator (``response.failed`` / ``error``) can
+        # never shadow the actual error code.
+        code = _extract_error_code_from_mapping(error, prefer_radient_promo=is_radient) or ""
+    else:
+        # Never dump ``str(payload)`` when ``raw_error`` is absent: a payload
+        # with no error message may carry an unvalidated ``action_url``.
+        error_text = _first_text(raw_error) if isinstance(raw_error, str) else ""
+        error = {"message": error_text} if error_text else {}
+        code = (
+            _extract_error_code_from_mapping(
+                payload,
+                prefer_radient_promo=is_radient,
+                skip_types=_RESPONSES_EVENT_DISCRIMINATORS,
+            )
+            or ""
+        )
+    action_url = _extract_action_url(payload, error=error) if is_radient else None
+    raw_message = _first_text(error.get("message"), error.get("detail"), error.get("msg"))
     status = _OPENAI_RESPONSE_ERROR_STATUS.get(code)
+    promo_code = (
+        extract_radient_promo_code(
+            status,
+            raw_message or code,
+            error_code=code or None,
+            provider=resolved_provider,
+        )
+        if is_radient
+        else None
+    )
+    if promo_code:
+        message = raw_message or promo_code
+        if action_url and action_url not in message:
+            message = _capped(f"{message} ({action_url})")
+        else:
+            message = _capped(message)
+        is_billing = promo_code in RADIENT_PROMO_BILLING_CODES
+        return ProviderError(
+            status,
+            message,
+            retryable=not is_billing,
+            auth_error=False,
+            provider=resolved_provider,
+            error_code=promo_code,
+            action_url=action_url,
+        )
+    message = raw_message or code or "OpenAI Responses request failed"
+    rendered_message = f"{code}: {message}" if code and code not in message else message
     return ProviderError(
         status,
-        f"{code}: {message}" if code and code not in message else message,
+        _capped(rendered_message),
         retryable=status is None or status == 429 or status >= 500,
         auth_error=status in (401, 403),
+        provider=resolved_provider,
+        error_code=code or None,
+        action_url=action_url,
     )
 
 
@@ -3751,7 +4036,10 @@ class OpenAICompatClient:
         self._openai_api = openai_api
         self._extra_headers = dict(extra_headers or {})
         self._owns_client = http_client is None
-        self._http = http_client or httpx.AsyncClient(timeout=_stream_timeout(timeout))
+        self._http = http_client or httpx.AsyncClient(
+            timeout=_stream_timeout(timeout),
+            limits=STREAM_HTTP_LIMITS,
+        )
 
     async def aclose(self) -> None:
         if self._owns_client:
@@ -4851,7 +5139,7 @@ class OpenAICompatClient:
             ) as response:
                 if response.status_code >= 400:
                     await response.aread()
-                    raise_for_status(response)
+                    raise_for_status(response, provider=request.model.provider)
                 payloads = (
                     _iter_deepseek_sse_events(response)
                     if direct_deepseek
@@ -4883,7 +5171,11 @@ class OpenAICompatClient:
                         # Raise it NAMED; swallowing it left turns dying as
                         # wordless interruptions (see _compat_stream_error).
                         raise _compat_stream_error(
-                            chunk, prior_disposition=prior_disposition, wire_data=data
+                            chunk,
+                            prior_disposition=prior_disposition,
+                            wire_data=data,
+                            provider=request.model.provider,
+                            url=url,
                         )
                     if not prior_disposition:
                         # A refusal/finish can arrive in a separate SSE frame.
@@ -5386,7 +5678,7 @@ class OpenAICompatClient:
                 await response.aread()
                 self._observe_responses_headers(response.headers)
                 self._observe_responses_error(response)
-                raise_for_status(response)
+                raise_for_status(response, provider=request.model.provider)
             if turn_state is not None and turn_generation is not None:
                 turn_state.receive(turn_generation, response.headers.get("x-codex-turn-state"))
             self._observe_responses_headers(response.headers)
@@ -5406,7 +5698,9 @@ class OpenAICompatClient:
                     # response.completed and must reach the observer above;
                     # late output deltas must not mutate pending calls.
                     if event_type in ("response.failed", "error"):
-                        raise _openai_response_error(payload)
+                        raise _openai_response_error(
+                            payload, provider=request.model.provider, url=url
+                        )
                     continue
                 if event_type == "response.created":
                     created = payload.get("response") or {}
@@ -5689,7 +5983,7 @@ class OpenAICompatClient:
                                 retryable=False,
                             )
                 elif event_type in ("response.failed", "error"):
-                    raise _openai_response_error(payload)
+                    raise _openai_response_error(payload, provider=request.model.provider, url=url)
 
         if terminal_stop is None:
             raise ProviderError(
@@ -5989,20 +6283,26 @@ def _anthropic_cache_marker_ttl_ms(body: dict[str, Any]) -> int:
 _ANTHROPIC_NATIVE_PROTOCOL = "anthropic-messages"
 _CONTINUATION_AFTER = "continuation_after_v1"
 _CONTINUATION_PREFIX = "continuation_prefix_sha256_v1"
+_CONTINUATION_PORTABLE_PREFIX = "continuation_portable_prefix_sha256_v1"
 
 
 class _AnthropicWirePrefix:
     """Digest of rendered content, advancing once across verified checkpoints."""
 
-    def __init__(self, system: Sequence[dict[str, Any]]) -> None:
+    def __init__(self, system: Sequence[dict[str, Any]], *, portable: bool = False) -> None:
         self._digest = hashlib.sha256()
         self._offset = 0
+        self._portable = portable
         self._add("system", system)
 
     def _add(self, role: str, blocks: Sequence[dict[str, Any]]) -> None:
         # Cache annotations belong to the renderer, not the signed content.
         # Do not strip keys inside tool arguments or other nested content.
-        content = [{k: v for k, v in block.items() if k != "cache_control"} for block in blocks]
+        content = [
+            {k: v for k, v in block.items() if k != "cache_control"}
+            for block in blocks
+            if not self._portable or block.get("type") not in ("thinking", "redacted_thinking")
+        ]
         self._digest.update(
             json.dumps([role, content], sort_keys=True, separators=(",", ":")).encode("ascii")
         )
@@ -6018,14 +6318,18 @@ class _AnthropicWirePrefix:
 class _AnthropicRenderedMessages(NamedTuple):
     rows: list[dict[str, Any]]
     continuation_ids: list[str]
-    # (wire row offset, source message position, saved digest)
-    checkpoints: list[tuple[int, int, str]]
+    # (wire row offset, source message position, saved digest, portable)
+    checkpoints: list[tuple[int, int, str, bool]]
+    unverified_from: int | None
     last_assistant_id: str | None
     epoch_block: dict[str, Any] | None
     static_prefix_block: dict[str, Any] | None
     ephemeral_indices: set[int]
-    native: dict[str, list[dict[str, Any]]]
+    native_rows: dict[int, Message]
     prefix_mismatch: bool
+
+
+_NativeCommit = Callable[[dict[str, Any], list[dict[str, Any]]], bool]
 
 
 def _anthropic_native_payload(
@@ -6037,6 +6341,8 @@ def _anthropic_native_payload(
     scope: str | None,
     continuation_ids: Sequence[str] = (),
     continuation_body: dict[str, Any] | None = None,
+    *,
+    commit: _NativeCommit | None = None,
 ) -> dict[str, Any] | None:
     """The ``native_replay`` payload for one streamed response, or ``None``.
 
@@ -6072,16 +6378,22 @@ def _anthropic_native_payload(
         else:
             items.append(block)
     payload = native_payload(model, endpoint, _ANTHROPIC_NATIVE_PROTOCOL, items, text, calls, scope)
+    replay = payload["native_replay"]
+    witnessed = commit is not None and len(items) == len(ordered) and commit(replay, calls)
     if continuation_ids and continuation_body is not None:
         # Anchor IDs locate synthetic rows; the provider signs the contents
         # (including any reconstructed rows), not those IDs. No prompt bytes
         # or transport-only user text need to be persisted in the payload.
         rows = continuation_body["messages"]
-        replay = payload["native_replay"]
+        system = continuation_body.get("system", [])
         replay[_CONTINUATION_AFTER] = list(continuation_ids)
-        replay[_CONTINUATION_PREFIX] = _AnthropicWirePrefix(
-            continuation_body.get("system", [])
-        ).through(rows, len(rows))
+        replay[_CONTINUATION_PREFIX] = _AnthropicWirePrefix(system).through(rows, len(rows))
+        if witnessed:
+            # The Bedrock witness separately validates the ordered native tail.
+            # A valid leading cut must not erase a synthetic continuation row.
+            replay[_CONTINUATION_PORTABLE_PREFIX] = _AnthropicWirePrefix(
+                system, portable=True
+            ).through(rows, len(rows))
     return payload
 
 
@@ -6205,7 +6517,10 @@ class AnthropicClient:
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._owns_client = http_client is None
-        self._http = http_client or httpx.AsyncClient(timeout=_stream_timeout(timeout))
+        self._http = http_client or httpx.AsyncClient(
+            timeout=_stream_timeout(timeout),
+            limits=STREAM_HTTP_LIMITS,
+        )
         # Context size (tokens) from which requests carry the 1h TTL; 0 keeps
         # every request on the default 5m. Defaults OFF at the constructor so a
         # bare ``AnthropicClient()`` (tests, scripts) sends the exact body it
@@ -6790,6 +7105,7 @@ class AnthropicClient:
         *,
         can_continue: bool,
         unsafe_from: int | None = None,
+        recover_anchors: bool = True,
     ) -> _AnthropicRenderedMessages:
         # Request-time document policy for THIS wire (contract amendment 6).
         # The row is the Anthropic document-input form; a model reached through
@@ -6805,7 +7121,24 @@ class AnthropicClient:
         doc_budget = document_budget_for_request(doc_form, request)
         doc_text_cap = document_text_cap(request.model.context_window)
         messages: list[dict[str, Any]] = []
-        wire_messages = request.wire_messages()
+        wire_messages = _without_unrenderable_tool_calls(request.wire_messages())
+        recovery_claims: dict[str, int] = {}
+        if can_continue and recover_anchors:
+            for position, message in enumerate(wire_messages):
+                if unsafe_from is not None and position >= unsafe_from:
+                    break
+                replay = (message.provider_payload or {}).get("native_replay")
+                if (
+                    not isinstance(replay, dict)
+                    or not isinstance(replay.get(_CONTINUATION_PORTABLE_PREFIX), str)
+                    or not isinstance(expected := replay.get(_CONTINUATION_AFTER), list)
+                    or not _anthropic_native_blocks(message, request.model, self._base_url, scope)
+                    or not self._witnessed_native_replay(message, request.model)
+                ):
+                    continue
+                for anchor in expected:
+                    if isinstance(anchor, str):
+                        recovery_claims.setdefault(anchor, position)
         foreign_calls: dict[int, list[dict[str, Any]]] = {}
         # Radient Saver (contract §4): the rendered block that ENDS the frozen
         # prefix. The rendered list is not 1:1 with the request (tool rows merge
@@ -6817,11 +7150,12 @@ class AnthropicClient:
         seen_first_persistent_user = False
         static_prefix_block: dict[str, Any] | None = None
         continuation_ids: list[str] = []
-        checkpoints: list[tuple[int, int, str]] = []
+        checkpoints: list[tuple[int, int, str, bool]] = []
         last_assistant_id: str | None = None
-        rendered_native: dict[str, list[dict[str, Any]]] = {}
+        unverified_from: int | None = None
+        native_rows: dict[int, Message] = {}
         prefix_mismatch = False
-        for position, message in enumerate(_without_unrenderable_tool_calls(wire_messages)):
+        for position, message in enumerate(wire_messages):
             # Anthropic 400s on an assistant message whose content array is
             # empty, which is exactly what an errored/aborted model turn
             # replays as. Same drop as the OpenAI paths; see
@@ -6839,11 +7173,32 @@ class AnthropicClient:
             if is_first_persistent_user:
                 seen_first_persistent_user = True
             native = _anthropic_native_blocks(message, request.model, self._base_url, scope)
+            if (
+                native is None
+                and message.role == "assistant"
+                and last_assistant_id is not None
+                and (claim := recovery_claims.get(last_assistant_id)) is not None
+                and claim > position
+            ):
+                # The next assistant lost its envelope, but a later witnessed
+                # turn still names this boundary. The candidate row can only
+                # be sent after a checkpoint confirms the resulting prefix.
+                ephemeral_indices.add(len(messages))
+                messages.append(_anthropic_continuation_row())
+                continuation_ids.append(last_assistant_id)
+                unverified_from = claim if unverified_from is None else min(claim, unverified_from)
             if native is not None:
+                original_native = native
                 replay = (message.provider_payload or {}).get("native_replay", {})
                 if _CONTINUATION_AFTER in replay or _CONTINUATION_PREFIX in replay:
                     expected = replay.get(_CONTINUATION_AFTER)
-                    digest = replay.get(_CONTINUATION_PREFIX)
+                    portable_digest = (
+                        replay.get(_CONTINUATION_PORTABLE_PREFIX)
+                        if self._witnessed_native_replay(message, request.model)
+                        else None
+                    )
+                    portable = isinstance(portable_digest, str)
+                    digest = portable_digest if portable else replay.get(_CONTINUATION_PREFIX)
                     if (
                         not can_continue
                         or not isinstance(digest, str)
@@ -6851,27 +7206,41 @@ class AnthropicClient:
                     ):
                         native = None
                     elif expected == continuation_ids and continuation_ids:
-                        checkpoints.append((len(messages), position, digest))
+                        checkpoints.append((len(messages), position, digest, portable))
+                        if portable:
+                            unverified_from = None
                     elif last_assistant_id and expected == [*continuation_ids, last_assistant_id]:
                         # Reconstruct provisionally; only the rendered prefix
                         # after result grouping/ID aliasing can validate it.
                         ephemeral_indices.add(len(messages))
                         messages.append(_anthropic_continuation_row())
                         continuation_ids.append(last_assistant_id)
-                        checkpoints.append((len(messages), position, digest))
+                        checkpoints.append((len(messages), position, digest, portable))
+                        if portable:
+                            unverified_from = None
                     else:
                         native = None
                 elif continuation_ids:
                     # A legacy block was not generated with these extra rows.
                     native = None
-                prefix_mismatch |= native is None
+                if native is None:
+                    prefix_mismatch = True
+                    if self._witnessed_native_replay(message, request.model):
+                        # A rejected continuation cannot carry its signatures,
+                        # but its already validated visible wire blocks can.
+                        portable_blocks = [
+                            block
+                            for block in original_native
+                            if block["type"] not in ("thinking", "redacted_thinking")
+                        ]
+                        native = portable_blocks or None
             if native is not None:
-                rendered_native[message.id] = native
                 # The model's own content array, thinking first and in its
                 # original order. Per-block copies because the cache-breakpoint
                 # pass below writes ``cache_control`` into rendered blocks IN
                 # PLACE, and the stored payload must stay byte-identical for
                 # every later request (and on disk).
+                native_rows[len(messages)] = message
                 messages.append({"role": "assistant", "content": [dict(b) for b in native]})
             elif message.role == "assistant" and message.tool_calls:
                 content = self._message_blocks(message, doc_form, doc_budget, doc_text_cap)
@@ -6945,11 +7314,12 @@ class AnthropicClient:
             messages,
             continuation_ids,
             checkpoints,
+            unverified_from,
             last_assistant_id,
             epoch_block,
             static_prefix_block,
             ephemeral_indices,
-            rendered_native,
+            native_rows,
             prefix_mismatch,
         )
 
@@ -6975,23 +7345,43 @@ class AnthropicClient:
         )
         hint_at_head = hint_row is not None and thinking_binds_prefix(request.model)
         can_continue = self._rejects_assistant_prefill(request.model)
-        rendered = self._render_message_rows(request, scope, can_continue=can_continue)
-        if rendered.checkpoints:
-            # Verify only after native blocks, grouped results and aliased IDs
-            # are final. A rejected block or its marker changes later prefixes,
-            # so rebuild once from the first failure, keeping visible tool pairs.
-            rows = (
-                [hint_row, *rendered.rows]
-                if hint_at_head and hint_row is not None
-                else rendered.rows
-            )
-            prefix = _AnthropicWirePrefix(system)
-            for offset, position, expected in rendered.checkpoints:
-                if prefix.through(rows, offset + int(hint_at_head)) != expected:
-                    rendered = self._render_message_rows(
-                        request, scope, can_continue=can_continue, unsafe_from=position
-                    )
+        head = hint_row if hint_at_head else None
+
+        def first_unproved(rendered: _AnthropicRenderedMessages) -> int | None:
+            # Independently validate the rendered wire after grouping results
+            # and aliasing IDs, including every provisionally restored row.
+            rows = [head, *rendered.rows] if head is not None else rendered.rows
+            prefixes: dict[bool, _AnthropicWirePrefix] = {}
+            cutoff = rendered.unverified_from
+            for offset, position, expected, portable in rendered.checkpoints:
+                if cutoff is not None and position >= cutoff:
                     break
+                if portable not in prefixes:
+                    prefixes[portable] = _AnthropicWirePrefix(system, portable=portable)
+                if prefixes[portable].through(rows, offset + int(head is not None)) != expected:
+                    return position
+            return cutoff
+
+        rendered = self._render_message_rows(request, scope, can_continue=can_continue)
+        if (cutoff := first_unproved(rendered)) is not None:
+            rendered = self._render_message_rows(
+                request, scope, can_continue=can_continue, unsafe_from=cutoff
+            )
+            if first_unproved(rendered) is not None:
+                # A failed later claim can also change an earlier provisional
+                # prefix. Fall back to adjacent, directly evidenced markers;
+                # the classic cutoff cannot change any prefix before itself.
+                rendered = self._render_message_rows(
+                    request, scope, can_continue=can_continue, recover_anchors=False
+                )
+                if (cutoff := first_unproved(rendered)) is not None:
+                    rendered = self._render_message_rows(
+                        request,
+                        scope,
+                        can_continue=can_continue,
+                        unsafe_from=cutoff,
+                        recover_anchors=False,
+                    )
         messages = rendered.rows
         # Inspect the final rendered role, not the saved tail: blank assistants
         # and invalid tool pairs may already be gone. Valid results are user
@@ -7008,33 +7398,11 @@ class AnthropicClient:
         if continuation_ids is not None:
             continuation_ids.extend(rendered.continuation_ids)
 
-        # Bind after credentials/replay gates are known, before output sizing.
-        # The tracker includes only the appended native suffix over its already
-        # provider-counted prefix; cold or edited history counts all retained
-        # thinking. Anthropic's binding deliberately survives new user turns.
-        request = bind_native_context(
-            request,
-            self._base_url,
-            _ANTHROPIC_NATIVE_PROTOCOL,
-            scope,
-            _estimate_slope(request.model),
-            extra_native_tokens=_inline_ui_hint_tokens(request)
-            + (
-                len(rendered.continuation_ids) * _continuation_tokens()
-                if rendered.continuation_ids
-                else 0
-            ),
-            selected_native=(
-                [rendered.native.get(message.id) for message in request.messages]
-                if rendered.prefix_mismatch
-                else None
-            ),
-        )
         body: dict[str, Any] = {
             "model": request.model.model_id,
             "stream": True,
             "messages": messages,
-            "max_tokens": _effective_max_tokens(request),
+            "max_tokens": 0,  # Bound after the complete prefix is rendered, below.
         }
         # Rendered marker-free first: the TTL every marker will carry is
         # decided once messages, tools and system text are ALL in the body, so
@@ -7051,6 +7419,43 @@ class AnthropicClient:
                 }
                 for tool in request.tools
             ]
+        # Resolve any transport-specific prefix binding before both output
+        # sizing and cache decoration. These passes must see the actual blocks
+        # that will go out, and the prefix proof excludes only cache markers.
+        native_rows = rendered.native_rows
+        if hint_at_head and hint_row is not None and native_rows:
+            # The eventual head is part of every signature's prefix. Project
+            # it here without moving upstream's cache targets or TTL estimate.
+            body["messages"] = [hint_row, *messages]
+            native_rows = {row + 1: message for row, message in native_rows.items()}
+        exact_checkpoints = {
+            offset + int(head is not None): expected
+            for offset, _, expected, portable in rendered.checkpoints
+            if not portable
+        }
+        selected = self._select_native_replay(request, body, native_rows, scope, exact_checkpoints)
+        body["messages"] = messages
+        if selected is None and rendered.prefix_mismatch:
+            native_by_id = {
+                message.id: messages[row]["content"]
+                for row, message in rendered.native_rows.items()
+            }
+            selected = [native_by_id.get(message.id) for message in request.messages]
+        request = bind_native_context(
+            request,
+            self._base_url,
+            _ANTHROPIC_NATIVE_PROTOCOL,
+            scope,
+            _estimate_slope(request.model),
+            extra_native_tokens=_inline_ui_hint_tokens(request)
+            + (
+                len(rendered.continuation_ids) * _continuation_tokens()
+                if rendered.continuation_ids
+                else 0
+            ),
+            selected_native=selected,
+        )
+        body["max_tokens"] = _effective_max_tokens(request)
         ttl = self._cache_ttl_for(request, body, oauth=oauth, account=account)
         if request.cache_markers != "auto":
             # One-shot auxiliary calls (see ``ChatRequest.cache_markers``):
@@ -7258,6 +7663,21 @@ class AnthropicClient:
     # ``_stream_once`` did inline before the extraction (pinned by
     # ``tests/unit/providers/bedrock/test_client.py`` T4 regression cells).
 
+    def _witnessed_native_replay(self, message: Message, model: ModelSpec) -> bool:
+        """Does this transport validate native thinking independently of continuation rows?"""
+        return False
+
+    def _select_native_replay(
+        self,
+        request: ChatRequest,
+        body: dict[str, Any],
+        native_rows: dict[int, Message],
+        scope: str | None,
+        exact_checkpoints: dict[int, str],
+    ) -> list[Any] | None:
+        """Optional transport proof; return the exact selection for admission."""
+        return None
+
     async def _messages_request(
         self,
         body: dict[str, Any],
@@ -7265,8 +7685,11 @@ class AnthropicClient:
         api_key: str | None,
         *,
         evidence_binding: Any = None,
-    ) -> tuple[str, bytes, dict[str, str]]:
-        """``(url, exact body bytes, headers)`` for one Messages POST.
+        proof_scope: str | None = None,
+    ) -> tuple[str, bytes, dict[str, str], _NativeCommit | None]:
+        """URL, exact bytes, headers and optional completed-response binder.
+
+        ``proof_scope`` is absent if any request-private overlay is armed.
 
         Async because a signing transport may have to resolve credentials
         (network) and must sign the EXACT bytes that go on the wire — which is
@@ -7274,8 +7697,8 @@ class AnthropicClient:
         ``json=``. Called once per send, so the diagnostics retry below
         re-encodes (and a signer re-signs) after the body changed.
         """
-        del api_key  # first party authenticates through ``headers`` already
-        return f"{self._base_url}/v1/messages", _encode_json_body(body), headers
+        del api_key, evidence_binding, proof_scope  # first party uses ``headers`` for auth
+        return f"{self._base_url}/v1/messages", _encode_json_body(body), headers, None
 
     def _iter_events(self, response: httpx.Response) -> AsyncIterator[Any]:
         """Decoded Anthropic stream events, in order (first party: SSE ``data:``)."""
@@ -7291,7 +7714,7 @@ class AnthropicClient:
 
     def _raise_for_status(self, response: httpx.Response) -> None:
         """Map an HTTP error response (already read) onto ``ProviderError``."""
-        raise_for_status(response)
+        raise_for_status(response, provider="anthropic")
 
     @contextlib.asynccontextmanager
     async def _open_messages_stream(
@@ -7301,7 +7724,8 @@ class AnthropicClient:
         api_key: str | None = None,
         *,
         evidence_binding: Any = None,
-    ) -> AsyncIterator[httpx.Response]:
+        proof_scope: str | None = None,
+    ) -> AsyncIterator[tuple[httpx.Response, _NativeCommit | None]]:
         """Open the Messages stream, shedding a refused ``diagnostics`` key once.
 
         The fail-closed half of cache diagnostics: if the API answers 400
@@ -7311,17 +7735,16 @@ class AnthropicClient:
         identical request is sent again. Nothing has been streamed yet, so the
         retry is invisible to the turn; every other status passes through.
         """
-        evidence_kwargs = (
-            {"evidence_binding": evidence_binding} if evidence_binding is not None else {}
-        )
-        url, content, sent_headers = await self._messages_request(
-            body, headers, api_key, **evidence_kwargs
+        url, content, sent_headers, commit = await self._messages_request(
+            body, headers, api_key, evidence_binding=evidence_binding, proof_scope=proof_scope
         )
         async with self._http.stream(
             "POST", url, content=content, headers=sent_headers
         ) as response:
             if not ("diagnostics" in body and await _refuses_diagnostics(response)):
-                yield response
+                # A redirect under a supplied HTTP pool must not attest to a
+                # different route than the one which actually produced output.
+                yield response, commit if not response.history else None
                 return
         _ANTHROPIC_DIAGNOSTICS_REFUSED[0] = True
         body.pop("diagnostics", None)
@@ -7329,13 +7752,13 @@ class AnthropicClient:
             "anthropic: cache diagnostics refused by the API (HTTP 400); "
             "disabled for this process"
         )
-        url, content, sent_headers = await self._messages_request(
-            body, headers, api_key, **evidence_kwargs
+        url, content, sent_headers, commit = await self._messages_request(
+            body, headers, api_key, evidence_binding=evidence_binding, proof_scope=proof_scope
         )
         async with self._http.stream(
             "POST", url, content=content, headers=sent_headers
         ) as response:
-            yield response
+            yield response, commit if not response.history else None
 
     async def stream(
         self,
@@ -7405,6 +7828,9 @@ class AnthropicClient:
         #: request names the ROUTE the harness asked for, never the checkpoint
         #: that answered; last carrier wins, ``None`` when the wire never sends it.
         served_model: str | None = None
+        native_complete = False
+        native_started = False
+        native_open: set[int] = set()
 
         async with self._open_messages_stream(
             body,
@@ -7424,12 +7850,14 @@ class AnthropicClient:
                 ),
             ),
             api_key,
-            **(
-                {"evidence_binding": request._evidence_binding}
-                if request._evidence_binding is not None and request.model.provider == "bedrock"
-                else {}
+            evidence_binding=(
+                request._evidence_binding if request.model.provider == "bedrock" else None
             ),
-        ) as response:
+            # A raw one-turn overlay must never become a durable digest, even
+            # if a caller uses this codec below the router's payload scrubber.
+            proof_scope=None if request.has_one_turn_secrets else scope,
+        ) as (response, commit):
+            native_proven = commit is not None
             if overage_account:
                 # Before the status check: a 429 carries the same headers, and
                 # "plan limits spent, overage allowed" is exactly what the NEXT
@@ -7445,6 +7873,53 @@ class AnthropicClient:
             record_inline_ui_wire_receipt(1 if request.inline_ui_hint is not None else None)
             async for event in self._iter_events(response):
                 event_type = event.get("type")
+                if native_proven:
+                    # Prove only stream shapes the existing native decoder
+                    # reconstructs exactly. Unknown block/delta types can be
+                    # visible to the model without appearing in our envelope.
+                    if event_type == "message_start":
+                        native_proven = not native_started and not (event.get("message") or {}).get(
+                            "content"
+                        )
+                        native_started = True
+                    elif event_type == "content_block_start":
+                        index = event.get("index")
+                        block = event.get("content_block") or {}
+                        kind = block.get("type")
+                        native_proven = (
+                            native_started
+                            and not native_complete
+                            and not native_open
+                            and isinstance(index, int)
+                            and index == len(native_blocks)
+                            and (
+                                kind in ("thinking", "redacted_thinking")
+                                or block == {"type": "text", "text": ""}
+                                or (
+                                    kind == "tool_use"
+                                    and block.keys() == {"type", "id", "name", "input"}
+                                    and block["input"] == {}
+                                )
+                            )
+                        )
+                        if native_proven:
+                            native_open.add(index)
+                    elif event_type in ("content_block_delta", "content_block_stop"):
+                        index = event.get("index")
+                        native_proven = isinstance(index, int) and index in native_open
+                        if native_proven and event_type == "content_block_stop":
+                            native_open.discard(index)
+                        elif native_proven:
+                            target = native_blocks[index]["type"]
+                            native_proven = (event.get("delta") or {}).get("type") in {
+                                "thinking": ("thinking_delta", "signature_delta"),
+                                "redacted_thinking": (),
+                                "text": ("text_delta",),
+                                "tool_use": ("input_json_delta",),
+                            }[target]
+                    elif event_type == "message_stop":
+                        native_proven = native_started and not native_open and not native_complete
+                        native_complete = True
                 if event_type == USAGE_FILL_EVENT:
                     # Synthesised by a transport, never sent by Anthropic: the
                     # receipt a wrapper carries OUTSIDE the Messages events
@@ -7613,6 +8088,11 @@ class AnthropicClient:
                 scope,
                 continuation_ids,
                 body,
+                commit=(
+                    commit
+                    if native_proven and native_complete and mapped in ("stop", "toolUse")
+                    else None
+                ),
             ),
         )
 
@@ -7857,14 +8337,21 @@ def _google_prefix_snapshot(
     body: Mapping[str, Any],
     *,
     has_inline_ui_suffix: bool = False,
+    has_continuation_suffix: bool = False,
     model_id: str = "",
     vertex: bool = False,
 ) -> _GooglePrefixSnapshot:
     contents = body.get("contents") or []
-    # This classifier attributes changes to the durable history. The builder's
-    # own final discovery row moves after new messages, without rewriting any
-    # of them. Do not alter the actual POST or the provider's token receipts.
+    # This classifier attributes changes to the durable history. Both
+    # synthetic tail rows move after new messages without rewriting any durable
+    # prefix bytes: ``_google_user_boundary`` appends ``_HARNESS_CONTINUATION``
+    # first and ``_build_body_with_meta`` appends ``inline_ui_hint`` last, so
+    # stripping ``inline_ui_hint`` first and ``_HARNESS_CONTINUATION`` second
+    # removes the exact transient suffix(es) in reverse order. Do not alter the
+    # actual POST or the provider's token receipts.
     if has_inline_ui_suffix:
+        contents = contents[:-1]
+    if has_continuation_suffix:
         contents = contents[:-1]
     generation_config = body.get("generationConfig")
     gen_cfg = generation_config if isinstance(generation_config, Mapping) else {}
@@ -8022,7 +8509,10 @@ class GoogleClient:
         self._base_url = base_url.rstrip("/")
         self._vertex = vertex
         self._owns_client = http_client is None
-        self._http = http_client or httpx.AsyncClient(timeout=_stream_timeout(timeout))
+        self._http = http_client or httpx.AsyncClient(
+            timeout=_stream_timeout(timeout),
+            limits=STREAM_HTTP_LIMITS,
+        )
 
     async def aclose(self) -> None:
         if self._owns_client:
@@ -8097,6 +8587,16 @@ class GoogleClient:
         scope: str | None = None,
         oauth_access: "OAuthAccess | None" = None,
     ) -> dict[str, Any]:
+        body, _ = self._build_body_with_meta(request, scope=scope, oauth_access=oauth_access)
+        return body
+
+    def _build_body_with_meta(
+        self,
+        request: ChatRequest,
+        *,
+        scope: str | None = None,
+        oauth_access: "OAuthAccess | None" = None,
+    ) -> tuple[dict[str, Any], bool]:
         # Request-time document policy: Gemini's row is the only one this wire
         # may use, and its limits are checked per block (contract amendment 6).
         doc_form = document_form(
@@ -8219,6 +8719,7 @@ class GoogleClient:
                 contents.append({"role": role, "parts": parts or [{"text": EMPTY_USER_TEXT}]})
 
         boundary_tokens = _google_user_boundary(contents, native=True)
+        has_continuation_suffix = boundary_tokens > 0
         request = bind_native_context(
             request,
             self._base_url,
@@ -8325,7 +8826,7 @@ class GoogleClient:
             # per-account/per-project cache stickiness.
             ttl_ms = 3_600_000 if is_gemini_4_or_later(request.model.model_id) else 300_000
             set_wire_hint(request, mode, ttl_ms, "bounded-heuristic")
-        return body
+        return body, has_continuation_suffix
 
     @staticmethod
     def _tool_response_content(message: Message) -> str:
@@ -8409,7 +8910,7 @@ class GoogleClient:
                 "thinkingConfig" in body.get("generationConfig", {})
                 and _refuses_thinking_level(response)
             ):
-                raise_for_status(response)
+                raise_for_status(response, provider=request.model.provider)
         generation_config = dict(body["generationConfig"])
         refused = generation_config.pop("thinkingConfig")
         refused_level = refused.get("thinkingLevel") if isinstance(refused, Mapping) else None
@@ -8429,7 +8930,7 @@ class GoogleClient:
         async with self._http.stream("POST", url, json=retry_body, headers=headers) as response:
             if response.status_code >= 400:
                 await response.aread()
-                raise_for_status(response)
+                raise_for_status(response, provider=request.model.provider)
             yield response, retry_body
 
     def _vertex_endpoint_and_headers(
@@ -8564,7 +9065,9 @@ class GoogleClient:
         #: carrier wins and ``None`` means it was never named.
         served_model: str | None = None
 
-        body = self._build_body(request, scope=scope, oauth_access=oauth_access)
+        body, has_continuation_suffix = self._build_body_with_meta(
+            request, scope=scope, oauth_access=oauth_access
+        )
         is_vertex = self._is_vertex(request)
         cache_key = _google_chain_key(request, _google_route_key(url), is_vertex, scope)
         prefix: _GooglePrefixSnapshot | None = None
@@ -8583,6 +9086,7 @@ class GoogleClient:
                     prefix = _google_prefix_snapshot(
                         effective_body,
                         has_inline_ui_suffix=request.inline_ui_hint is not None,
+                        has_continuation_suffix=has_continuation_suffix,
                         model_id=request.model.model_id,
                         vertex=is_vertex,
                     )

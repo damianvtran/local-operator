@@ -16,6 +16,7 @@ import sys
 import time
 from collections.abc import Sequence
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -37,6 +38,7 @@ from local_operator.harness.message_types import (
     TEAM_BRIDGE_MESSAGE_TYPE,
 )
 from local_operator.harness.types import CustomMessage, Message, TextContent
+from local_operator.session.runtime import registry as runtime_registry
 
 SID = "aaaaaaaaaaaa"
 CHILD = "bbbbbbbbbbbb"
@@ -125,6 +127,27 @@ def test_resolver_detects_creation_shapes(tmp_path: Path) -> None:
 
 
 # -- ledger ranking --------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("sep", "root"), [("/", "/"), ("\\", "C:\\")], ids=["posix", "windows"])
+def test_recorded_descendants_use_native_ledger_separator(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sep: str, root: str
+) -> None:
+    parent = f"{root}outside"
+    child = sep.join((parent, "nested", "recorded"))
+    sibling = f"{parent}{chr(ord(sep) + 1)}sibling"
+    entries = [(path, "mkdir") for path in (root, parent, child, sibling)]
+    # Exercise the real SQLite writer and reader on either host. Only the
+    # platform separator and stat of synthetic ledger paths are simulated.
+    st = tmp_path.stat()
+    monkeypatch.setattr(prov, "os", SimpleNamespace(sep=sep, stat=lambda _: st))
+    assert prov.write_records(
+        entries, owners=[SID], creator=SID, command="", state_root=tmp_path
+    ) == [root, parent, child, sibling]
+    assert prov.recorded_descendant_paths([parent], state_root=tmp_path, limit=10) == [child]
+    assert prov.recorded_descendant_paths([root], state_root=tmp_path, limit=10) == sorted(
+        [parent, child, sibling]
+    )
 
 
 def test_own_mkdir_ranks_low_and_unrecorded_stays_high(home: Path) -> None:
@@ -272,6 +295,9 @@ def _git(*args: str, cwd: Path) -> None:
 
 @pytest.fixture
 def repo(home: Path) -> Path:
+    # Exact plain worktree cleanup needs a readable owner inventory. Other
+    # provenance tests must not inherit proof that their creator has ended.
+    runtime_registry.ensure_run_dir(home / ".local-operator")
     repo = home / "proj"
     repo.mkdir()
     _git("init", "-q", "-b", "main", cwd=repo)
@@ -1447,6 +1473,7 @@ def test_state_root_glob_outside_evidence_is_low(home: Path) -> None:
         "ORIGIN.JSON",
         "Transcript.JSONL",
         "created.sqlite-wal",
+        "removed.sqlite-shm",
         "lineage.jsonl-journal",
         "orig*.json",
     ],
@@ -1456,8 +1483,15 @@ def test_evidence_names_case_globs_and_side_files(home: Path, name: str) -> None
     assert _verdict(home, f"cd $(echo x) && touch {name}").risk is Risk.HIGH
     from local_operator.guardrails.classify import _is_evidence_name
 
-    if "*" not in name and "lineage" not in name and "created" not in name:
+    if "*" not in name and not name.startswith(("lineage", "created", "removed")):
         assert _is_evidence_name(name)
+
+
+@pytest.mark.parametrize("suffix", ["", "-shm", "-wal", "-journal"])
+def test_the_removal_ledger_uses_the_creation_ledger_fence(home: Path, suffix: str) -> None:
+    path = f"~/.local-operator/guardrails/removed.sqlite{suffix}"
+    assert _verdict(home, f"rm -f {path}").risk is Risk.CRITICAL
+    assert _verdict(home, f"echo x >> {path}").risk is Risk.CRITICAL
 
 
 # -- round 8: bash glob semantics, relative glob mentions --------------------------------

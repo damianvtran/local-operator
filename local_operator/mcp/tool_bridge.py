@@ -13,10 +13,10 @@ from __future__ import annotations
 
 import base64
 import copy
-import io
+import hashlib
 import re
 import threading
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -329,96 +329,72 @@ def _model_block_text(block: ContentBlock) -> str | None:
     return None
 
 
-#: Raw decoded-byte threshold above which an opaque, non-animated MCP PNG is
-#: considered for same-dimension JPEG re-encoding. Small PNGs (icons, compact
-#: crops, screenshots <= 256 KiB) stay verbatim to avoid unnecessary decode/
-#: encode work and lossy compression on already-compact assets.
-_MCP_PNG_COMPRESS_MIN_BYTES = 256 * 1024
+#: Raw decoded-byte floor above which an opaque, non-animated MCP PNG is
+#: considered for same-dimension JPEG re-encoding (mirrors
+#: ``imaging.PNG_WIRE_COMPRESS_MIN_BYTES`` without importing ``imaging`` at
+#: module load time). Small PNGs (< 64 KiB: icons, compact crops, flat
+#: captures) stay verbatim to avoid unnecessary decode/encode work and lossy
+#: compression on already-compact assets.
+_MCP_PNG_COMPRESS_MIN_BYTES = 64 * 1024
 
-#: JPEG quality for same-dimension re-encoding of large opaque MCP PNGs.
-#: Slightly higher than ``imaging.IMAGE_JPEG_QUALITY`` (85) because MCP
-#: screenshots carry sharp UI text kept at native pixel resolution for visual
-#: grounding and click-coordinate accuracy.
-_MCP_JPEG_QUALITY = 88
-
-#: EXIF Orientation tag id; PNGs with non-default orientation stay verbatim so
-#: JPEG re-encoding cannot drop orientation metadata and shift coordinates.
-_EXIF_ORIENTATION_TAG = 274
+#: JPEG quality for same-dimension re-encoding of opaque MCP PNGs (mirrors
+#: ``imaging.PNG_WIRE_JPEG_QUALITY``). Quality 78 with ``optimize=True`` trims
+#: ~25-30% of wire bytes versus 88 while keeping native-resolution UI text
+#: crisp for visual grounding and click-coordinate accuracy.
+_MCP_JPEG_QUALITY = 78
 
 
 def _maybe_compress_mcp_png(decoded: bytes, *, max_pixels: int) -> bytes | None:
-    """Re-encode a large opaque non-animated PNG to JPEG at identical dimensions.
+    """Re-encode an opaque non-animated MCP PNG to JPEG at identical dimensions.
 
-    Returns JPEG bytes ONLY when re-encoding succeeds at the exact original
-    ``(width, height)`` and reduces raw payload size by at least 2x
-    (``len(jpeg) * 2 <= len(decoded)``). Returns ``None`` to forward the
-    original PNG verbatim in all other cases: missing Pillow, decode failure,
-    pixel-count bomb guard, non-PNG bytes, animated PNG, transparency (alpha
-    channel with any pixel < 255 or a PNG ``tRNS`` chunk), bilevel/palette/
-    high-bit-depth modes, non-identity EXIF orientation, or insufficient byte
-    savings.
+    Delegates to :func:`local_operator.imaging.maybe_compress_opaque_png_to_jpeg`
+    (imported lazily so text-only MCP traffic never pays for ``imaging``).
     """
+    from local_operator.imaging import maybe_compress_opaque_png_to_jpeg
+
+    return maybe_compress_opaque_png_to_jpeg(
+        decoded,
+        max_pixels=max_pixels,
+        min_bytes=_MCP_PNG_COMPRESS_MIN_BYTES,
+        quality=_MCP_JPEG_QUALITY,
+    )
+
+
+def _decode_image_content(
+    data: str, mime_type: str, *, compute_source_sha256: bool = False
+) -> tuple[ImageContent | None, str | None]:
+    """Decode, validate, and optionally JPEG-compress an MCP image payload.
+
+    Returns ``(image, source_sha256)`` where ``source_sha256`` (when requested)
+    is the SHA-256 hex digest of the PRE-COMPRESSION original decoded bytes so
+    downstream capture deduplication compares raw source pixels even after
+    PNG->JPEG wire compression.
+    """
+    if not data or not mime_type:
+        return None, None
+    from local_operator.imaging import IMAGE_MAX_BYTES, IMAGE_MAX_PIXELS
+
     try:
-        from local_operator.helpers import pillow_image_module
-
-        image_module = pillow_image_module()
-    except Exception:  # noqa: BLE001 — optional imaging extra degrades to verbatim PNG
-        return None
-    if image_module is None:
-        return None
-
-    try:
-        with image_module.open(io.BytesIO(decoded)) as img:
-            if img.format != "PNG":
-                return None
-            width, height = img.size
-            if width <= 0 or height <= 0 or width * height > max_pixels:
-                return None
-            if getattr(img, "is_animated", False) or getattr(img, "n_frames", 1) > 1:
-                return None
-            # Only re-encode 8-bit grayscale/RGB or fully opaque alpha variants.
-            # Bilevel ("1"), palette ("P"/"PA"), and high-bit-depth modes stay
-            # lossless PNG verbatim.
-            mode = img.mode
-            if mode not in {"RGB", "L", "RGBA", "LA"}:
-                return None
-            # PNG tRNS chunks can designate a transparent key color even on RGB/L.
-            if "transparency" in img.info:
-                return None
-            getexif = getattr(img, "getexif", None)
-            exif = getexif() if callable(getexif) else None
-            if isinstance(exif, Mapping) and exif.get(_EXIF_ORIENTATION_TAG, 1) != 1:
-                return None
-
-            img.load()
-
-            encode_img: Any = img
-            converted: Any = None
-            try:
-                if mode in {"RGBA", "LA"}:
-                    if img.getchannel("A").getextrema() != (255, 255):
-                        return None
-                    converted = img.convert("RGB" if mode == "RGBA" else "L")
-                    encode_img = converted
-
-                # Critical invariant: NEVER resize or crop — click/tap coordinates
-                # calibrated against the MCP server's screenshot require strictly
-                # identical pixel geometry.
-                if encode_img.size != (width, height):
-                    return None
-
-                buf = io.BytesIO()
-                encode_img.save(buf, format="JPEG", quality=_MCP_JPEG_QUALITY, optimize=True)
-                jpeg_bytes = buf.getvalue()
-            finally:
-                if converted is not None:
-                    converted.close()
-    except Exception:  # noqa: BLE001 — any Pillow/codec failure falls back to verbatim PNG
-        return None
-
-    if not jpeg_bytes or len(jpeg_bytes) * 2 > len(decoded):
-        return None
-    return jpeg_bytes
+        decoded = base64.b64decode(data, validate=True)
+    except ValueError:
+        return None, None
+    if len(decoded) > IMAGE_MAX_BYTES:
+        return None, None
+    source_sha256 = hashlib.sha256(decoded).hexdigest() if compute_source_sha256 else None
+    if (
+        mime_type.split(";", 1)[0].strip().lower() == "image/png"
+        and len(decoded) >= _MCP_PNG_COMPRESS_MIN_BYTES
+    ):
+        jpeg_bytes = _maybe_compress_mcp_png(decoded, max_pixels=IMAGE_MAX_PIXELS)
+        if jpeg_bytes is not None:
+            return (
+                ImageContent(
+                    data=base64.b64encode(jpeg_bytes).decode("ascii"),
+                    mime_type="image/jpeg",
+                ),
+                source_sha256,
+            )
+    return ImageContent(data=data, mime_type=mime_type), source_sha256
 
 
 def _image_content(data: str, mime_type: str) -> ImageContent | None:
@@ -438,63 +414,51 @@ def _image_content(data: str, mime_type: str) -> ImageContent | None:
       one content block from an arbitrary configured server could claim an
       unbounded slice of a session's context.
 
-    Large opaque non-animated PNGs (> :data:`_MCP_PNG_COMPRESS_MIN_BYTES`) are
-    re-encoded to quality-88 JPEG at the exact original ``(width, height)``
+    Opaque non-animated PNGs (>= :data:`_MCP_PNG_COMPRESS_MIN_BYTES`) are
+    re-encoded to quality-78 JPEG at the exact original ``(width, height)``
     when doing so cuts raw wire bytes by at least 2x. Visual MCP servers
-    (Playwright, desktop, Figma, simulator) commonly emit ~700-950 KiB
-    uncompressed PNG screenshots (~1 MiB base64 each) that trip wire-byte flush
-    ceilings every few turns and invalidate the prompt cache. Preserving exact
-    pixel dimensions keeps click/tap coordinates calibrated against the
-    server's screenshot 100% accurate while avoiding multi-MB screenshot wire
-    bloat. Small PNGs, transparent or animated PNGs, bilevel/palette/
-    high-bit-depth PNGs, compact flat PNGs without >=2x savings, non-PNG
-    media, and environments without Pillow are all forwarded verbatim.
+    (Playwright, desktop, Figma, simulator) commonly emit 100-950 KiB
+    uncompressed PNG screenshots that trip wire-byte flush ceilings every few
+    turns and invalidate the prompt cache. Preserving exact pixel dimensions
+    keeps click/tap coordinates calibrated against the server's screenshot
+    100% accurate while avoiding multi-MB screenshot wire bloat. Small PNGs
+    (< 64 KiB), transparent or animated PNGs, low-color high-contrast line
+    art (including RGB-expanded glyphs), bilevel/palette/high-bit-depth PNGs,
+    compact flat PNGs without >=2x savings, non-PNG media, and environments
+    without Pillow are all forwarded verbatim.
     """
-    if not data or not mime_type:
-        return None
-    from local_operator.imaging import IMAGE_MAX_BYTES, IMAGE_MAX_PIXELS
-
-    try:
-        decoded = base64.b64decode(data, validate=True)
-    except ValueError:
-        return None
-    if len(decoded) > IMAGE_MAX_BYTES:
-        return None
-    if (
-        mime_type.split(";", 1)[0].strip().lower() == "image/png"
-        and len(decoded) > _MCP_PNG_COMPRESS_MIN_BYTES
-    ):
-        jpeg_bytes = _maybe_compress_mcp_png(decoded, max_pixels=IMAGE_MAX_PIXELS)
-        if jpeg_bytes is not None:
-            return ImageContent(
-                data=base64.b64encode(jpeg_bytes).decode("ascii"),
-                mime_type="image/jpeg",
-            )
-    return ImageContent(data=data, mime_type=mime_type)
+    image, _ = _decode_image_content(data, mime_type)
+    return image
 
 
-def _block_image(block: Any) -> tuple[ImageContent | None, str | None]:
+def _block_image(
+    block: Any, *, compute_source_sha256: bool = False
+) -> tuple[ImageContent | None, str | None, str | None]:
     """Classify one content block, both wire shapes, as image or not.
 
-    Returns ``(image, placeholder)``: ``(content, None)`` for an image that
-    may be inlined, ``(None, text)`` for an image that must fall back to a
-    placeholder (missing or oversized payload), and ``(None, None)`` for a
-    block of any other kind -- the caller renders those as text.
+    Returns ``(image, placeholder, source_sha256)``: ``(content, placeholder,
+    sha)`` for an image that may be inlined, ``(None, text, None)`` for an
+    image that must fall back to a placeholder (missing or oversized payload),
+    and ``(None, None, None)`` for a block of any other kind -- the caller
+    renders those as text.
     """
     if isinstance(block, dict):
         if block.get("type") != "image":
-            return None, None
+            return None, None, None
         mime = str(block.get("mimeType") or block.get("mime_type") or "image")
         data = block.get("data")
     else:
         if block.type != "image":
-            return None, None
+            return None, None, None
         mime = block.mime_type or "image"
         data = block.data
     placeholder = f"[Image: {mime}]"
     if isinstance(data, str) and data:
-        return _image_content(data, mime), placeholder
-    return None, placeholder
+        image, source_sha256 = _decode_image_content(
+            data, mime, compute_source_sha256=compute_source_sha256
+        )
+        return image, placeholder, source_sha256
+    return None, placeholder, None
 
 
 #: MCP ``_meta`` key under which a producer may attach its own bounded capture
@@ -567,26 +531,35 @@ def _capture_claim_of(block: Any) -> tuple[str, str] | None:
 
 
 def _with_capture_claim(
-    image: ImageContent, block: Any, producer_scope: str | None
+    image: ImageContent,
+    block: Any,
+    producer_scope: str | None,
+    *,
+    source_sha256: str | None = None,
 ) -> ImageContent:
     """Stamp harness-scoped capture provenance when the producer claimed one.
 
     No scope (the caller had no real producer identity) or no valid claim
     means the image keeps ``captured_frame=None`` -- exactly what compaction
     reads as PROTECTED, so every failure mode here degrades to retention.
+    When ``source_sha256`` is provided (the SHA-256 of the pre-compression
+    original bytes) and the image does not already carry one, it is stamped
+    alongside ``captured_frame`` so ``Session`` can elide consecutive
+    byte-identical frames on the same stream without losing canonical pixels.
     """
     if producer_scope is None:
         return image
     claim = _capture_claim_of(block)
     if claim is None:
         return image
-    return image.model_copy(
-        update={
-            "captured_frame": CapturedFrame(
-                stream_id=claim[0], revision_id=claim[1], producer_scope=producer_scope
-            )
-        }
-    )
+    update: dict[str, Any] = {
+        "captured_frame": CapturedFrame(
+            stream_id=claim[0], revision_id=claim[1], producer_scope=producer_scope
+        )
+    }
+    if source_sha256 is not None and image.source_sha256 is None:
+        update["source_sha256"] = source_sha256
+    return image.model_copy(update=update)
 
 
 def _without_redundant_content_text(server_result: dict[str, Any]) -> dict[str, Any]:
@@ -790,10 +763,13 @@ def _format_mcp_result(
     parts: list[str] = []
     images: list[ImageContent] = []
     for block in blocks:
-        image, placeholder = _block_image(block)
+        has_claim = producer_scope is not None and _capture_claim_of(block) is not None
+        image, placeholder, source_sha256 = _block_image(block, compute_source_sha256=has_claim)
         if placeholder is not None:
             if image is not None:
-                images.append(_with_capture_claim(image, block, producer_scope))
+                images.append(
+                    _with_capture_claim(image, block, producer_scope, source_sha256=source_sha256)
+                )
             else:
                 parts.append(placeholder)
             continue
@@ -883,13 +859,17 @@ def build_agent_tool(
     server_name: str,
     mcp_tool: Tool | dict[str, Any],
     call_fn: ToolExecuteFn,
+    *,
+    include_intent: bool = True,
 ) -> AgentTool:
     """Wrap one MCP tool as a harness ``AgentTool``.
 
     ``mcp_tool`` may be an SDK ``Tool`` model or a cached plain dict with
     ``name`` / ``description`` / ``inputSchema``. ``call_fn`` is the manager's
     execute coroutine — deferred vs live behavior lives there, so this
-    wrapper is identical for both.
+    wrapper is identical for both. ``include_intent=False`` skips injecting the
+    TUI-only ``i`` narration field while preserving schema normalization, title
+    stripping, and any server-declared ``i`` argument.
     """
     raw_name: str
     description: str
@@ -926,15 +906,19 @@ def build_agent_tool(
         name=create_mcp_tool_name(server_name, raw_name),
         label=f"{server_name}/{raw_name}",
         description=description,
-        # MCP tools get `i` too. Their schemas are server-owned, so this is
-        # the one place where injection could reach a foreign process — but
-        # the loop lifts the key before `execute`, `prepare_outbound_args`
-        # drops it again against the SERVER's schema (never this one), and a
-        # server that declares its own `i` is left alone by
-        # `apply_intent_schema`. Skipping MCP instead would put a hole in the
-        # narration exactly where the user has least idea what is happening:
-        # a remote call whose name is `mcp__linear_save_issue`.
-        parameters=apply_intent_schema(normalize_input_schema(input_schema)),
+        # MCP tools get `i` too (unless opted out for headless/SDK runs). Their
+        # schemas are server-owned, so this is the one place where injection
+        # could reach a foreign process — but the loop lifts the key before
+        # `execute`, `prepare_outbound_args` drops it again against the
+        # SERVER's schema (never this one), and a server that declares its own
+        # `i` is left alone by `apply_intent_schema`. Skipping MCP in
+        # interactive runs would put a hole in the narration exactly where the
+        # user has least idea what is happening: a remote call whose name is
+        # `mcp__linear_save_issue`.
+        parameters=apply_intent_schema(
+            normalize_input_schema(input_schema),
+            include_intent=include_intent,
+        ),
         approval_tier="exec",  # unknown external side effects default to exec
         interruptible=True,
         mcp_annotations=annotations,

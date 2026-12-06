@@ -43,6 +43,7 @@ import re
 import time
 import uuid
 from collections.abc import Iterable, Iterator, Mapping, Set
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO, Callable, Literal, Sequence, TextIO
@@ -87,6 +88,7 @@ from local_operator.session.channel_spend import (
 )
 from local_operator.session.creation import (
     ensure_session_created_at,
+    record_session_cwd,
     session_created_at,
 )
 from local_operator.session.credential_binding import SESSION_BINDING_CUSTOM_TYPE
@@ -1775,6 +1777,37 @@ def _locate_row_in_bytes(handle: BinaryIO, end_of_file: int, raw: bytes) -> int 
     return None
 
 
+@contextmanager
+def _verify_page_source(
+    handle: BinaryIO, expected_source: tuple[int, int, int, int, int] | None
+) -> Iterator[None]:
+    if expected_source is None:
+        yield
+        return
+    from local_operator.session.tail_anchor import source_stamp
+
+    # A path stat cannot prove that the descriptor behind a page (including
+    # a cursor miss) saw the generation that licensed prunes and ranges.
+    def check() -> None:
+        if source_stamp(os.fstat(handle.fileno())) != expected_source:
+            raise OSError("journal source changed while reading page")
+
+    check()
+    try:
+        yield
+    finally:
+        check()
+
+
+def _transcript_page_entry(raw: bytes, *, strict: bool) -> TranscriptEntry | None:
+    if not strict:
+        return TranscriptEntry.from_json(raw.decode("utf-8", errors="replace"))
+    entry = TranscriptEntry.from_json(raw.decode("utf-8"), warn_malformed=False)
+    if entry is None:
+        raise OSError("journal page contains a malformed row")
+    return entry
+
+
 #: Maximum line length the cursor-offset hint verifier will read before
 #: declining to the full byte-search locator. Matches `_CUSTOM_NEEDLE_LOOKBACK_BYTES`.
 _MAX_CURSOR_HINT_LINE_BYTES = 4 << 20
@@ -1830,6 +1863,8 @@ def _read_around_page(
     after: int | None,
     limit: int,
     cursor_offset_hint: int | None = None,
+    anchor_end: int | None = None,
+    expected_source: tuple[int, int, int, int, int] | None = None,
     archive_proof: compression.ArchiveReadProof | None = None,
 ) -> TranscriptPage:
     """The anchored page behind ``read_transcript_page(around_id=...)``.
@@ -1867,11 +1902,18 @@ def _read_around_page(
         before = limit // 2
     if after is None:
         after = max(0, limit - before - 1)
-    with path.open("rb") as handle:
+    strict = expected_source is not None
+    with path.open("rb") as handle, _verify_page_source(handle, expected_source):
         source = _page_source_signature(os.fstat(handle.fileno()))
         handle.seek(0, os.SEEK_END)
         end_of_file = handle.tell()
-        located_end = _verify_cursor_offset_hint(handle, end_of_file, around_id, cursor_offset_hint)
+        # An exact-source range has already supplied the row end. A caller's
+        # hint is only a byte start and must be verified on this open handle.
+        located_end = anchor_end
+        if located_end is None:
+            located_end = _verify_cursor_offset_hint(
+                handle, end_of_file, around_id, cursor_offset_hint
+            )
         if located_end is None:
             located_end = _locate_cursor_row(handle, end_of_file, around_id)
         anchor: TranscriptEntry | None = None
@@ -1883,7 +1925,7 @@ def _read_around_page(
             for raw in lines:
                 if not raw.strip():
                     continue
-                entry = TranscriptEntry.from_json(raw.decode("utf-8", errors="replace"))
+                entry = _transcript_page_entry(raw, strict=strict)
                 if entry is None:
                     continue
                 if anchor is None:
@@ -1918,16 +1960,23 @@ def _read_around_page(
                 return TranscriptPage((), False, True)
         newer: list[TranscriptEntry] = []
         has_newer = False
-        for raw in _iter_complete_lines_forward(handle, located_end, end_of_file=end_of_file):
+        forward = (
+            _iter_complete_lines_forward(handle, located_end, end_of_file=end_of_file)
+            if after or not strict
+            else ()
+        )
+        for raw in forward:
             if not raw.strip():
                 continue
-            entry = TranscriptEntry.from_json(raw.decode("utf-8", errors="replace"))
+            entry = _transcript_page_entry(raw, strict=strict)
             if entry is None:
                 continue
             newer.append(entry)
             if len(newer) > after:
                 has_newer = True
                 break
+        if strict and not after:
+            has_newer = located_end < end_of_file
         page = tuple(reversed(older[:before])) + (anchor,) + tuple(newer[:after])
         end_stat = os.fstat(handle.fileno())
         verified = source if _page_source_signature(end_stat) == source else None
@@ -1977,6 +2026,7 @@ def read_transcript_page(
     after: int | None = None,
     limit: int = 100,
     cursor_offset_hint: int | None = None,
+    read_only: bool = False,
 ) -> TranscriptPage:
     """Read a tail page, or the page immediately before ``before_id``.
 
@@ -2059,6 +2109,11 @@ def read_transcript_page(
     own walk means an anchor that exists only under a row layout the needle
     cannot name is still served (see :func:`_read_around_page`).
 
+    ``cursor_offset_hint`` is an optional byte start for the requested cursor.
+    It only skips the byte search when the row verifies on the open handle.
+    ``read_only`` allows a cached copy of a compressed journal but never
+    restores that journal in place just to serve a page.
+
     TWO DELIBERATE, NAMED DIFFERENCES from the forward reader, both about inputs
     that are already anomalous:
 
@@ -2078,12 +2133,49 @@ def read_transcript_page(
     """
     validate_page_request(before_id, through_id, around_id, before, after, limit)
     archive_proof: list[compression.ArchiveReadProof] = []
-    path = _resolved_transcript_path(directory, archive_proof=archive_proof)
+    path = _resolved_transcript_path(directory, read_only=read_only, archive_proof=archive_proof)
     if path is None:
         # Same answer the plain-only reader gave for an absent file: the
         # callers distinguish "no journal" with FileNotFoundError, and a
         # compressed journal is NOT absent.
         raise FileNotFoundError(Path(directory) / TRANSCRIPT_FILENAME)
+    page = _read_resolved_transcript_page(
+        path,
+        before_id=before_id,
+        through_id=through_id,
+        around_id=around_id,
+        before=before,
+        after=after,
+        limit=limit,
+        cursor_offset_hint=cursor_offset_hint,
+        archive_proof=archive_proof[0] if archive_proof else None,
+        source_is_plain=path == Path(directory) / TRANSCRIPT_FILENAME,
+    )
+    if before_id is not None and page.reconciled:
+        # Legacy fallback asks for the current tail, which can now belong to a
+        # different source generation. Resolve it again and keep its receipt.
+        return replace(
+            read_transcript_page(directory, limit=limit, read_only=read_only), reconciled=True
+        )
+    return page
+
+
+def _read_resolved_transcript_page(
+    path: Path,
+    *,
+    before_id: str | None = None,
+    through_id: str | None = None,
+    around_id: str | None = None,
+    before: int | None = None,
+    after: int | None = None,
+    limit: int,
+    cursor_offset_hint: int | None = None,
+    anchor_end: int | None = None,
+    expected_source: tuple[int, int, int, int, int] | None = None,
+    archive_proof: compression.ArchiveReadProof | None = None,
+    source_is_plain: bool | None = None,
+) -> TranscriptPage:
+    """Read one resolved path; an expected source also requires strict parsing."""
     if around_id is not None:
         return _read_around_page(
             path,
@@ -2092,7 +2184,9 @@ def read_transcript_page(
             after=after,
             limit=limit,
             cursor_offset_hint=cursor_offset_hint,
-            archive_proof=archive_proof[0] if archive_proof else None,
+            anchor_end=anchor_end,
+            expected_source=expected_source,
+            archive_proof=archive_proof,
         )
     # Newest-first, holding at most ``limit + 1`` rows: the extra row is the
     # forward reader's lookahead, kept here only so ``has_more`` can be answered
@@ -2104,7 +2198,8 @@ def read_transcript_page(
     # row is kept the moment it matches; ``before_id`` is exclusive, so its row
     # only ends the skip.
     skipping = before_id is not None or through_id is not None
-    with path.open("rb") as handle:
+    strict = expected_source is not None
+    with path.open("rb") as handle, _verify_page_source(handle, expected_source):
         source = _page_source_signature(os.fstat(handle.fileno()))
         handle.seek(0, os.SEEK_END)
         end_of_file = handle.tell()
@@ -2121,7 +2216,7 @@ def read_transcript_page(
             for raw in lines:
                 if not raw.strip():
                     continue
-                entry = TranscriptEntry.from_json(raw.decode("utf-8", errors="replace"))
+                entry = _transcript_page_entry(raw, strict=strict)
                 if entry is None:
                     continue
                 if entry.id == before_id:
@@ -2142,26 +2237,16 @@ def read_transcript_page(
         end_stat = os.fstat(handle.fileno())
         verified = source if _page_source_signature(end_stat) == source else None
         archive_generation = (
-            archive_proof[0].for_descriptor(end_stat) if verified and archive_proof else None
+            archive_proof.for_descriptor(end_stat) if verified and archive_proof else None
         )
-    if through_id is not None and not found:
+    if not found:
         return TranscriptPage((), False, True)
-    if before_id is not None and not found:
-        tail = read_transcript_page(directory, limit=limit)
-        return TranscriptPage(
-            tail.entries,
-            tail.has_more,
-            True,
-            source_signature=tail.source_signature,
-            source_is_plain=tail.source_is_plain,
-            archive_generation=tail.archive_generation,
-        )
     rows = tuple(reversed(retained[:limit]))
     return TranscriptPage(
         entries=rows,
         has_more=len(retained) > limit,
         source_signature=verified,
-        source_is_plain=path == Path(directory) / TRANSCRIPT_FILENAME,
+        source_is_plain=source_is_plain,
         archive_generation=archive_generation,
     )
 
@@ -3519,9 +3604,17 @@ class Transcript:
         *,
         defer_materialise: bool = False,
         read_only: bool = False,
+        cwd: str | None = None,
     ) -> None:
         self.directory = Path(directory)
         self._read_only = read_only
+        # THE CREATOR'S WORKING DIRECTORY, recorded at birth beside the created-at
+        # sidecar (``creation.CWD_RECORD_NAME``). Only the session factory knows it
+        # (``build_session``'s ``effective_cwd``); every other constructor passes
+        # nothing and records nothing. Kept on the object because a deferred
+        # (speculative) transcript materialises its directory only at the first
+        # append, which is where the second birth write below runs.
+        self._birth_cwd = cwd
         # ``defer_materialise`` is what makes a speculative runtime leave
         # nothing behind: a viewer's first keystroke warms a runtime BEFORE
         # the user has committed to a message, and an abandoned draft must not
@@ -3611,6 +3704,11 @@ class Transcript:
             self._created_at = ensure_session_created_at(
                 self.directory, self._created_at if self._created_at is not None else time.time()
             )
+            # Write-once (``source="birth"``): an existing record is the creator's or
+            # a runtime's later one, and a reopen from another folder must not win.
+            # An idle exec/TUI session has no other durable cwd record, which is how
+            # a move left its worktree behind (``mobility._session_cwd_at``).
+            record_session_cwd(self.directory, self._birth_cwd, source="birth")
         self._lock = asyncio.Lock()
         self._entries: list[TranscriptEntry] = []
         # Paging tokens survive appends, but not a replay-changing mutation or
@@ -4534,7 +4632,9 @@ class Transcript:
         """
         written: os.stat_result | None = None
         previous: os.stat_result | None = None
+        append_base: os.stat_result | None = None
         appended_tail = ""
+        appended_bytes = 0
         # A VANISHED PLAIN FILE WITH AN ARCHIVE BESIDE IT IS NOT A MISSING
         # JOURNAL. The rebuild below writes this object's in-memory rows over the
         # plain name; when the file went away because a compression pass replaced
@@ -4571,15 +4671,20 @@ class Transcript:
                 )
                 try:
                     with self.path.open("a", encoding="utf-8") as handle:
+                        append_base = os.fstat(handle.fileno())
                         _keep_private(handle.fileno())
                         for entry in entries:
                             # Retain the LAST row's bytes: the selection ledger's
                             # boundary digest is otherwise a 2 MB backward read of
                             # a file this writer already holds in memory, per turn.
                             appended_tail = entry.to_json() + "\n"
+                            # to_json emits ASCII, so these character lengths
+                            # give the exact byte advance of the writer batch.
+                            appended_bytes += len(appended_tail)
                             handle.write(appended_tail)
                         handle.flush()
                         os.fsync(handle.fileno())
+                        self._restore_mtime(previous_mtime)
                         written = os.fstat(handle.fileno())
                 except FileNotFoundError:
                     rebuild = True
@@ -4599,8 +4704,6 @@ class Transcript:
                         pass
                     self._restore_mtime(previous_mtime)
                     raise
-                else:
-                    self._restore_mtime(previous_mtime)
         if rebuild and self._prefix is not None:
             # I4: the rebuild writes this object's RESIDENT rows, which under a
             # lazily dropped prefix are only the suffix. Publishing them would
@@ -4616,6 +4719,9 @@ class Transcript:
             self._created_at = ensure_session_created_at(
                 self.directory, self._created_at if self._created_at is not None else time.time()
             )
+            # The deferred transcript's birth: same write-once record as the
+            # constructor's (see there), now that the directory exists.
+            record_session_cwd(self.directory, self._birth_cwd, source="birth")
             try:
                 with self.path.open("w", encoding="utf-8") as handle:
                     _keep_private(handle.fileno())
@@ -4631,6 +4737,7 @@ class Transcript:
                     pass
                 raise
         assert written is not None
+        committed_source = written
         # Keep the writer descriptor's identity. Adopt a bookkeeping-restored
         # mtime only for that same inode/size, never a replacement file's stamp.
         try:
@@ -4641,13 +4748,28 @@ class Transcript:
             written = current
         # Shared by _append and append_imported, after journal fsync. A failed
         # sidecar write cannot reject committed rows; stale hints fail validation.
-        from local_operator.session.tail_anchor import update_selection_after_commit
+        from local_operator.session.tail_anchor import (
+            source_stamp,
+            update_selection_after_commit,
+        )
 
+        # The witness may reuse a prefix only for the descriptor that actually
+        # received this batch, and never when another append advanced its end.
+        previous_source = (
+            append_base
+            if not rebuild
+            and previous is not None
+            and append_base is not None
+            and source_stamp(previous) == source_stamp(append_base)
+            and append_base.st_size + appended_bytes == committed_source.st_size
+            else None
+        )
         update_selection_after_commit(
             self.directory,
-            previous_source=None if rebuild else previous,
+            previous_source=previous_source,
             appended_end=None if rebuild else written.st_size,
             tail_row=None if rebuild else appended_tail.encode("utf-8"),
+            committed_source=committed_source,
         )
         return _page_source_signature(written)
 
@@ -6306,13 +6428,14 @@ def read_indexed_raw_rows(
     ids: list[str],
     *,
     max_bytes: int = 512 * 1024,
+    resolved_path: Path | None = None,
 ) -> dict[str, Any] | None:
     """PROTOTYPE bounded raw read, NOT an arbitrary settled-body projector.
 
     The same index's offsets and ordinals share a source witness. A complete
-    line/identity check and FD/path recheck refuse rewrites while reading. This
-    does not detect preserved-stat external mutation or discover prune/call/
-    injection dependencies; callers must not label these raw bodies projected.
+    line/identity check and FD/path recheck refuse rewrites while reading. An
+    exact-source scan adds a full descriptor stamp; a persisted index only has
+    its legacy signature. Neither makes these raw bodies a settled projection.
     None means source unavailable, never an absence partition.
     """
     if (
@@ -6324,15 +6447,16 @@ def read_indexed_raw_rows(
     if type(max_bytes) is not int or max_bytes <= 0:
         raise ValueError("positive byte budget required")
     source = (index.sig.get("inode"), index.sig.get("size"), index.sig.get("mtime"))
-    path = directory / "transcript.jsonl"
-    if compression.archive_path(directory) is not None:
-        # An indexed read's spans are byte offsets into the PLAIN journal and its
-        # witness is that journal's inode. A compressed session has neither:
-        # the bytes are the same conversation, but no file exists whose identity
-        # can be re-checked under the read. The honest answer is "unavailable"
-        # (None) — never an invented absence — and answering it here avoids
-        # decompressing an archive only to fail the witness on the cache copy.
-        return None
+    exact_source = getattr(index, "exact_source_stamp", None)
+    if resolved_path is not None:
+        # Its ranges must come from the resolved file itself, not the live index.
+        path = resolved_path
+    else:
+        # Default callers hold ranges for the plain inode. An archive cannot
+        # supply that witness, even if decoded to an identical cache copy.
+        if compression.archive_path(directory) is not None:
+            return None
+        path = directory / TRANSCRIPT_FILENAME
     rows, missing, remaining, unavailable = [], [], [], []
     used = 0
 
@@ -6340,7 +6464,7 @@ def read_indexed_raw_rows(
         return st.st_ino, st.st_size, st.st_mtime
 
     try:
-        with path.open("rb") as handle:
+        with path.open("rb") as handle, _verify_page_source(handle, exact_source):
             if witness(os.fstat(handle.fileno())) != source:
                 return None
             for id_ in dict.fromkeys(ids):

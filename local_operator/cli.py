@@ -2650,6 +2650,46 @@ def build_cli_parser() -> LocalizedArgumentParser:
         help=_in.status().envelope(locale=help_locale)["text"],
         parents=[parent_parser],
     )
+    install_subparsers.add_parser(
+        "check",
+        help=_in.check().envelope(locale=help_locale)["text"],
+        parents=[parent_parser],
+    )
+    repair_parser = install_subparsers.add_parser(
+        "repair",
+        help=_in.repair().envelope(locale=help_locale)["text"],
+        parents=[parent_parser],
+    )
+    repair_parser.add_argument(
+        "--force",
+        action="store_true",
+        default=False,
+        help=_in.force().envelope(locale=help_locale)["text"],
+    )
+    repair_parser.add_argument(
+        "--no-services",
+        action="store_true",
+        default=False,
+        help=_in.no_services().envelope(locale=help_locale)["text"],
+    )
+    rollback_parser = install_subparsers.add_parser(
+        "rollback",
+        help=_in.rollback().envelope(locale=help_locale)["text"],
+        parents=[parent_parser],
+    )
+    rollback_parser.add_argument(
+        "generation",
+        nargs="?",
+        default=None,
+        metavar="GENERATION",
+        help=_in.generation().envelope(locale=help_locale)["text"],
+    )
+    rollback_parser.add_argument(
+        "--no-services",
+        action="store_true",
+        default=False,
+        help=_in.no_services().envelope(locale=help_locale)["text"],
+    )
 
     # wire.exec is deferred from client bundles: render these plain-string
     # argparse consumers in-process, using the parser build's locale snapshot.
@@ -8348,6 +8388,9 @@ def _sessions_move_yes_declined(
       process can unset it — so this is defence in depth, never a security
       boundary; the receiver's own ``workset_import`` grant stays the enforcement
       point.
+    * ``cwd_unknown`` — the session's working folder is not recorded and it mentions
+      git folders (``Manifest.cwd_gap``): whether they hold its work is the user's
+      call, which ``--yes`` cannot make.
     * ``carry_unavailable`` — the preflight says the files cannot travel (no
       ``workset_import`` grant on the destination, an older destination). Leaving
       them behind is a decision the caller states with ``--without-working-set`` or
@@ -8376,6 +8419,28 @@ def _sessions_move_yes_declined(
     if in_agent_shell():
         message = _sessions_move_agent_message("--yes", surfaces)
         return _sessions_move_declined("agent_shell", message, block, surfaces)
+    if block.get("cwd_unknown_reason") == "rejected" or any(
+        isinstance(row, Mapping) and row.get("sources") == ["cwd:rejected"]
+        for row in block.get("worktrees") or []
+    ):
+        # The record exists but is not safe to inspect. Reuse the explicit
+        # files-stay choice, not a claim that it was never recorded or that the
+        # destination could fix this by accepting files on a retry.
+        message = _wsh.needs_confirmation(
+            source=workset_text.source_label(block, "?"),
+            digest=str(block.get("scope_digest") or ""),
+        )
+        return _sessions_move_declined("cwd_rejected", message, block, surfaces)
+    if block.get("cwd_known") is False and block.get("mentioned"):
+        # THE CWD GAP IS ITS OWN REASON (review #4403, U1/R1-m1/Q-2; coordinator ruling
+        # 2). Its plan never carries files, so it used to fall into
+        # ``carry_unavailable`` below — "{device} cannot take the working files … try
+        # again once it can" — which is false when the destination holds the grant,
+        # and a retry that can never work. The truth: nobody knows whether the
+        # mentioned folders are this conversation's work, and ``--yes`` must not decide
+        # that. Same condition as ``workset.Manifest.cwd_gap``.
+        message = _wsh.yes_cwd_unknown(source=workset_text.source_label(block, "?"))
+        return _sessions_move_declined("cwd_unknown", message, block, surfaces)
     if not block.get("carries_files"):
         message = _wsh.yes_carry_unavailable(device=device)
         return _sessions_move_declined("carry_unavailable", message, block, surfaces)
@@ -8715,7 +8780,13 @@ def _sessions_move_workset_words(
     if code in ("working_set_unconfirmed", "working_set_changed"):
         digest = str(block.get("scope_digest") or "")
         keeper = workset_text.source_label(block, "?")
-        lines.append(render_resolved(_wsh.needs_confirmation(source=keeper, digest=digest)))
+        if workset_text.cwd_gap(block):
+            # UX #4403 U4: "has working files … --confirm-working-set" read as "send
+            # them"; in the gap, confirming LEAVES the mentioned folders, so say so.
+            line = _wsh.needs_confirmation_cwd_unknown(source=keeper, digest=digest)
+        else:
+            line = _wsh.needs_confirmation(source=keeper, digest=digest)
+        lines.append(render_resolved(line))
     return lines
 
 
@@ -20263,8 +20334,11 @@ def main() -> int:
             # they install nothing from a network, so they never consult PyPI.
             from local_operator.update import (
                 DEFAULT_KEEP_GENERATIONS,
+                install_check_command,
                 install_migrate_command,
                 install_prune_command,
+                install_repair_command,
+                install_rollback_command,
                 install_status_command,
             )
 
@@ -20280,7 +20354,22 @@ def main() -> int:
                 return install_migrate_command()
             if action == "status":
                 return install_status_command()
-            print("usage: lop install {status, prune, migrate}", file=sys.stderr)
+            if action == "check":
+                return install_check_command()
+            if action == "repair":
+                return install_repair_command(
+                    force=bool(getattr(args, "force", False)),
+                    services=not bool(getattr(args, "no_services", False)),
+                )
+            if action == "rollback":
+                return install_rollback_command(
+                    generation=getattr(args, "generation", None),
+                    services=not bool(getattr(args, "no_services", False)),
+                )
+            print(
+                "usage: lop install {status, check, repair, rollback, prune, migrate}",
+                file=sys.stderr,
+            )
             return 1
         elif args.subcommand == "exec":
             # The positional refusal lives in one helper because the remote

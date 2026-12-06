@@ -373,6 +373,14 @@ class ImageContent(BaseModel):
     #: never emit this bookkeeping object, exactly as they never emit
     #: ``marker``.
     captured_frame: CapturedFrame | None = None
+    #: SHA-256 hex digest of the PRE-COMPRESSION original image bytes when
+    #: stamped by a capture producer (e.g. ``mcp/tool_bridge.py`` before
+    #: optional PNG->JPEG wire compression). Used by ``Session`` to elide
+    #: consecutive byte-identical frames on the same ``(producer_scope,
+    #: stream_id)`` in the outbound wire projection while preserving canonical
+    #: pixels in durable history. Omitted from dumps while unset so pre-existing
+    #: image rows stay byte-identical; never emitted on provider wires.
+    source_sha256: str | None = Field(default=None, min_length=64, max_length=64)
     #: The file's ABSOLUTE ORIGIN PATH, when the client had one (a drag from
     #: Finder, a picked file). Provenance and display only: no provider
     #: serializer reads it, and it is persisted so history can show where the
@@ -398,6 +406,8 @@ class ImageContent(BaseModel):
         if isinstance(data, dict):
             if data.get("captured_frame") is None:
                 data.pop("captured_frame", None)
+            if data.get("source_sha256") is None:
+                data.pop("source_sha256", None)
             if data.get("path") is None:
                 data.pop("path", None)
         return data
@@ -1423,6 +1433,10 @@ class Usage(BaseModel):
     # Live wire completeness is not a zero token count; keep it off bounded
     # serialized frames, like cache evidence. Legacy/manual usage remains None.
     _token_counts_reported: bool | None = PrivateAttr(default=None)
+    # Per-call cache diagnosis stamped by AgentLoop from StreamStartEvent (Anthropic)
+    # or StreamEndEvent (Google); private so serialized frames and transcripts pay zero bytes.
+    _cache_miss_type: str | None = PrivateAttr(default=None)
+    _cache_missed_tokens: int = PrivateAttr(default=0)
 
     @model_serializer(mode="wrap")
     def _serialize_usage_without_unset_stamp(
@@ -2617,6 +2631,26 @@ class ToolContext(BaseModel):
     #: guardrail creation ledger writes a child's creations under these ids
     #: too, so a parent may clean up after its subagents.
     ancestor_session_ids: tuple[str, ...] = ()
+    # A default or Pydantic-coerced empty tuple is not a root assertion. Only
+    # the host stamps its independently verified session ID; this marker is
+    # neither constructor data nor serialized tool input.
+    _bridge_roster_root_id: str | None = PrivateAttr(default=None)
+
+    def bind_bridge_roster_root(self, session_id: str, raw_ancestry: object) -> None:
+        """Bind the host's verified root ID to this context's uncoerced lineage."""
+        if type(raw_ancestry) is tuple and not raw_ancestry and session_id == self.session_id:
+            self._bridge_roster_root_id = session_id
+
+    def has_bridge_roster_root(self) -> bool:
+        ancestry = getattr(self, "ancestor_session_ids", None)
+        return bool(
+            self._bridge_roster_root_id
+            and self._bridge_roster_root_id == getattr(self, "session_id", None)
+            and "ancestor_session_ids" in self.model_fields_set
+            and type(ancestry) is tuple
+            and not ancestry
+        )
+
     #: The session's Team Bridge taint latch (``harness/bridge_egress.py``
     #: ``BridgeTaintLatch``), owned by the session and injected per turn. The
     #: loop's tier seam and the web tools' provider filter read it; ``None`` on
@@ -2853,6 +2887,13 @@ class ToolContext(BaseModel):
     # 2026-11-20: 11 such fetches across three arms). ``True`` by default so
     # every host that does not derive it keeps today's footer.
     spill_readable: bool = True
+    #: Whether ``bash`` may detach commands into background jobs (explicit
+    #: ``background=true`` or ``bash.auto_background_seconds``). ``True`` by
+    #: default for standalone/interactive contexts; DERIVED from the live
+    #: inventory in ``Session._build_tool_context`` (``"jobs" in active tools``)
+    #: so sessions without ``jobs`` run ``bash`` synchronously up to ``timeout``
+    #: and never detach commands into unreachable background jobs.
+    allow_background_jobs: bool = True
     # The user's persistent agent registry (``local_operator.agents``), behind
     # the ``agent`` tool and behind role resolution for ``task(agent=...)``.
     # Typed ``Any`` because that module is heavy (dill, yaml, the whole agent
@@ -4594,6 +4635,10 @@ class LoopConfig(BaseModel):
     max_follow_up_continuations: int = 64
     # Bound live tool work even when the model emits a very wide batch.
     max_parallel_tools: int = Field(default=DEFAULT_MAX_PARALLEL_TOOLS, ge=1)
+    # Optional synchronous pre-execution gate (e.g. an active ScopedRequestBudget
+    # reserving the final request for a concise handoff). Returning a string
+    # refuses the call with that cue instead of executing the tool.
+    tool_gate: Callable[[], str | None] | None = Field(default=None, exclude=True)
 
 
 # ---------------------------------------------------------------------------
@@ -5931,6 +5976,30 @@ def cache_diagnostics_id_of(usage: Any) -> str | None:
     """The diagnosed response id stamped on ``usage``, or ``None``."""
     value = getattr(usage, "_cache_diagnostics_id", None)
     return value if isinstance(value, str) and value else None
+
+
+def stamp_cache_diagnosis(usage: Any, miss_type: str, missed_tokens: int = 0) -> None:
+    """Record per-call cache diagnosis on ``usage`` (private, zero wire/frame bytes).
+
+    Best-effort like :func:`stamp_cache_diagnostics_id`: telemetry must never fail a call.
+    """
+    try:
+        usage._cache_miss_type = miss_type
+        usage._cache_missed_tokens = max(0, int(missed_tokens or 0))
+    except Exception:  # noqa: BLE001 — telemetry must never fail a call
+        pass
+
+
+def cache_diagnosis_of(usage: Any) -> tuple[str | None, int]:
+    """Return ``(cache_miss_type, cache_missed_tokens)`` stamped on ``usage``."""
+    raw_type = getattr(usage, "_cache_miss_type", None)
+    miss_type = raw_type if isinstance(raw_type, str) and raw_type else None
+    raw_tokens = getattr(usage, "_cache_missed_tokens", 0)
+    try:
+        missed = max(0, int(raw_tokens or 0)) if not isinstance(raw_tokens, bool) else 0
+    except (TypeError, ValueError):
+        missed = 0
+    return miss_type, missed
 
 
 def decode_window_of(usage: Any) -> tuple[int, int] | None:

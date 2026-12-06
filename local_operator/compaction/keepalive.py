@@ -31,9 +31,18 @@ from dataclasses import dataclass
 from typing import Any, Iterable, Literal, Sequence
 
 __all__ = [
+    "ANTHROPIC_5M_CACHE_TTL_S",
+    "ANTHROPIC_5M_IN_TURN_KEEPALIVE_INTERVAL_S",
+    "ANTHROPIC_5M_IN_TURN_KEEPALIVE_MAX_PINGS",
+    "ANTHROPIC_5M_IN_TURN_KEEPALIVE_MIN_CONTEXT_TOKENS",
     "DEFAULT_KEEPALIVE_DAILY_MAX",
     "DEFAULT_KEEPALIVE_MAX_CONSECUTIVE",
     "DEFAULT_KEEPALIVE_MODE",
+    "GEMINI_IN_TURN_KEEPALIVE_COLD_MIN_CONTEXT_TOKENS",
+    "GEMINI_IN_TURN_KEEPALIVE_INTERVAL_S",
+    "GEMINI_IN_TURN_KEEPALIVE_MAX_PINGS",
+    "GEMINI_IN_TURN_KEEPALIVE_MIN_CONTEXT_TOKENS",
+    "IN_TURN_KEEPALIVE_ENV_VAR",
     "KEEPALIVE_FIRE_CUSTOM_TYPE",
     "KEEPALIVE_KIND",
     "KEEPALIVE_LEAD_S",
@@ -48,6 +57,8 @@ __all__ = [
     "KeepaliveMode",
     "arm_decision",
     "fire_decision",
+    "in_turn_keepalive_decision",
+    "in_turn_keepalive_schedule",
     "prefix_digest",
     "row_id",
 ]
@@ -115,6 +126,93 @@ KEEPALIVE_MAX_TOKENS = 64
 #: max and still inside the lead's 80 s left after the supervisor (190 s) and
 #: MCP (30 s) budgets above.
 KEEPALIVE_PING_TIMEOUT_S = 60.0
+
+#: Gemini 4+ in-turn tool-wait keep-alive cadence (4 min).
+#:
+#: Live 48 h ``analytics.db`` telemetry on ``google-vertex/gemini-4-neon`` shows
+#: cache eviction climbing steeply past 4-5 min (22 % miss at 3-4 m, 25 % at
+#: 4-5 m, 36 % at 5-10 m, 64 % at 10-30 m), and an evicted cache incurs Vertex's
+#: 2-touch cold re-admission miss on the next step (~630 k lost cached tokens in
+#: one 15-min subagent ``wait()``). Pinging every 240 s sits safely inside the
+#: ~5 min RAM cache cliff and matches Antigravity's ``keepalive.go`` cadence.
+GEMINI_IN_TURN_KEEPALIVE_INTERVAL_S: float = 240.0
+
+#: Minimum prompt context size to keep warm during a long tool wait when the
+#: previous step already read from cache. Below 64 k tokens a cold re-read is
+#: cheap enough that periodic pings are not worth the tail spend.
+GEMINI_IN_TURN_KEEPALIVE_MIN_CONTEXT_TOKENS: int = 64_000
+
+#: Higher minimum context size when ``cached_tokens <= 0`` (first step of a
+#: large turn or just re-admitted): prevents burning pings on small cold turns
+#: while still protecting very large contexts (>=128 k) that are about to pay a
+#: steep 2-touch penalty if evicted mid-wait.
+GEMINI_IN_TURN_KEEPALIVE_COLD_MIN_CONTEXT_TOKENS: int = 128_000
+
+#: Maximum in-turn pings per contiguous tool-wait window (~16 min total).
+#: Bounds worst-case ping spend on a stuck or hour-long tool call while covering
+#: typical subagent ``wait()`` and CI/build windows.
+GEMINI_IN_TURN_KEEPALIVE_MAX_PINGS: int = 4
+
+#: Anthropic 5-minute ephemeral prompt-cache TTL ceiling (seconds). Any session
+#: already on a longer TTL (e.g. 1 h = 3600 s) does not expire during a 4-15 min
+#: tool wait and is excluded from in-turn keep-alive pings.
+ANTHROPIC_5M_CACHE_TTL_S: float = 300.0
+
+#: Anthropic 5m in-turn tool-wait keep-alive cadence (230 s = 70 s safety lead
+#: before the 300 s TTL expires). A single read-only keep-alive ping over a
+#: 189k-token warm cache costs ~$0.015 versus ~$0.77 for a cold 5m rewrite
+#: after a long build/render/subagent wait (~50x ROI).
+ANTHROPIC_5M_IN_TURN_KEEPALIVE_INTERVAL_S: float = 230.0
+
+#: Minimum prompt context size to keep warm during a long tool wait on
+#: Anthropic 5m caches. Below 40k tokens a cold rewrite is small enough that
+#: periodic pings are not worth the tail overhead.
+ANTHROPIC_5M_IN_TURN_KEEPALIVE_MIN_CONTEXT_TOKENS: int = 40_000
+
+#: Maximum in-turn pings per contiguous tool-wait window on Anthropic 5m caches
+#: (~15.3 min total), bounding worst-case spend on a stuck tool call.
+ANTHROPIC_5M_IN_TURN_KEEPALIVE_MAX_PINGS: int = 4
+
+#: Environment kill switch for in-turn prompt-cache keep-alive (falsy values
+#: ``0`` / ``false`` / ``no`` / ``off`` disable it).
+IN_TURN_KEEPALIVE_ENV_VAR: str = "LOP_IN_TURN_CACHE_KEEPALIVE"
+
+
+def _is_anthropic_claude_model_id(model_id: str) -> bool:
+    """Whether ``model_id`` names an Anthropic Claude model across providers.
+
+    Pure string check (no ``local_operator.model`` or ``providers`` import) so
+    :mod:`local_operator.compaction.keepalive` stays import-isolated while
+    covering ``anthropic``, ``bedrock``, ``openrouter``, and ``radient`` slugs.
+    """
+    return bool(model_id) and "claude" in model_id.casefold()
+
+
+def in_turn_keepalive_schedule(model_id: str) -> tuple[float, int] | None:
+    """Return ``(interval_s, max_pings)`` for a supported in-turn keep-alive model."""
+    if _is_gemini_4_or_later_model_id(model_id):
+        return (GEMINI_IN_TURN_KEEPALIVE_INTERVAL_S, GEMINI_IN_TURN_KEEPALIVE_MAX_PINGS)
+    if _is_anthropic_claude_model_id(model_id):
+        return (
+            ANTHROPIC_5M_IN_TURN_KEEPALIVE_INTERVAL_S,
+            ANTHROPIC_5M_IN_TURN_KEEPALIVE_MAX_PINGS,
+        )
+    return None
+
+
+def _is_gemini_4_or_later_model_id(model_id: str) -> bool:
+    """Whether ``model_id`` names Gemini 4+, keeping ``model`` off import time.
+
+    Deferred import is load-bearing for ``compaction`` import isolation (matching
+    ``compaction/pruning.py``): short-circuiting non-Gemini ids avoids touching
+    ``local_operator.model`` on Anthropic/OpenAI/mock paths while delegating
+    Gemini version parsing to :func:`local_operator.model.ids.is_gemini_4_or_later`.
+    """
+    if not model_id or "gemini" not in model_id.casefold():
+        return False
+    from local_operator.model.ids import is_gemini_4_or_later
+
+    return is_gemini_4_or_later(model_id)
 
 
 def row_id(anchor_ms: int) -> str:
@@ -289,3 +387,53 @@ def fire_decision(
     if not stored_digest or current_digest != stored_digest:
         return KeepaliveDecision(False, "prefix_changed")
     return KeepaliveDecision(True, "ping")
+
+
+def in_turn_keepalive_decision(
+    *,
+    model_id: str,
+    context_tokens: int,
+    cached_tokens: int,
+    saver_active: bool,
+    env_disabled: bool = False,
+    mode: str = DEFAULT_KEEPALIVE_MODE,
+    cache_ttl_s: float | None = None,
+) -> KeepaliveDecision:
+    """Whether a live tool batch should run bounded in-turn keep-alive pings.
+
+    Unlike idle-gap :func:`arm_decision` (which is scoped to always-on
+    Anthropic 1 h sessions), in-turn keep-alive protects active sessions — main
+    and subagents — while blocked inside a long tool call on:
+
+    - **Gemini 4+** (Vertex AI, AI Studio, OpenRouter, Radient, Google OAuth):
+      ``>= 64k`` warm or ``>= 128k`` cold context, 240 s cadence.
+    - **Anthropic Claude 5-minute prompt caches** (Anthropic, Bedrock,
+      OpenRouter, Radient): only when ``cache_ttl_s is None or cache_ttl_s <=
+      300.0`` (1 h caches return ``long_ttl``), ``context_tokens >= 40_000``,
+      and ``cached_tokens > 0`` (must already have a warm cache entry — never
+      fire a cold write as a keep-alive ping), 230 s cadence.
+
+    Setting ``mode="off"`` or setting :data:`IN_TURN_KEEPALIVE_ENV_VAR` to a
+    falsy value opts out explicitly.
+    """
+    if env_disabled:
+        return KeepaliveDecision(False, "env_disabled")
+    if mode == "off":
+        return KeepaliveDecision(False, "mode_off")
+    if saver_active:
+        return KeepaliveDecision(False, "saver_active")
+    if _is_gemini_4_or_later_model_id(model_id):
+        if context_tokens < GEMINI_IN_TURN_KEEPALIVE_MIN_CONTEXT_TOKENS:
+            return KeepaliveDecision(False, "below_min_context")
+        if cached_tokens <= 0 and context_tokens < GEMINI_IN_TURN_KEEPALIVE_COLD_MIN_CONTEXT_TOKENS:
+            return KeepaliveDecision(False, "not_warm")
+        return KeepaliveDecision(True, "ok")
+    if _is_anthropic_claude_model_id(model_id):
+        if cache_ttl_s is not None and cache_ttl_s > ANTHROPIC_5M_CACHE_TTL_S:
+            return KeepaliveDecision(False, "long_ttl")
+        if context_tokens < ANTHROPIC_5M_IN_TURN_KEEPALIVE_MIN_CONTEXT_TOKENS:
+            return KeepaliveDecision(False, "below_min_context")
+        if cached_tokens <= 0:
+            return KeepaliveDecision(False, "not_warm")
+        return KeepaliveDecision(True, "ok")
+    return KeepaliveDecision(False, "unsupported_model")

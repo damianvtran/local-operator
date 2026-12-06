@@ -665,7 +665,9 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             "exactly one; 'resume' fans one message out to every target you "
             "name, so a batch of failed subagents can be resumed in a single call.\n"
             "- ``peek`` is usually the last few steps when neither `range` nor "
-            "`steps` is given."
+            "`steps` is given; `range` step numbers are 1-based and stable across "
+            "peeks (`steps` overrides `range`). `message` is required for "
+            "send/ask/steer/resume and recorded as the stop reason for pause/cancel."
         ),
     ),
     # -- network ------------------------------------------------------------
@@ -860,6 +862,15 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
                     # duplicate was what paid for the one-channel wire clause.
                     "Tenant-visible channels your owner has "
                     "not joined come back discoverable with a member count."
+                ),
+            ),
+            ToolDocOp(
+                op="channel_members",
+                gated=True,
+                blurb=(
+                    "Designated chief of staff only. Read active members and pending invitations "
+                    "in open, non-built-in groups/channels you belong to. Use the latest "
+                    "`channels` page's `id` as `channel_id`; look up names in `directory`."
                 ),
             ),
             ToolDocOp(

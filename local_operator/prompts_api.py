@@ -249,6 +249,7 @@ TOOL_GATED_PROSE_FLAGS: dict[str, frozenset[str]] = {
     "has_no_reply": frozenset({"no_reply"}),
     "has_eval": frozenset({"eval"}),
     "has_todo": frozenset({"todo"}),
+    "has_jobs": frozenset({"jobs", "wait"}),
     "has_subagents": frozenset({"task", "hub"}),
     "has_sessions": frozenset({"sessions", "send"}),
     "has_tags": frozenset({"tags"}),
@@ -339,10 +340,15 @@ def tool_gated_prose_flags(tool_names: Collection[str]) -> dict[str, bool]:
     """``TOOL_GATED_PROSE_FLAGS`` and ``CAPABILITY_CLASS_FLAGS`` against one
     session's tool names."""
     held = set(tool_names)
-    return {
+    flags = {
         flag: bool(names & held)
         for flag, names in (TOOL_GATED_PROSE_FLAGS | CAPABILITY_CLASS_FLAGS).items()
     }
+    # Synchronous-bash vs backgrounding guidance applies only when the session
+    # holds BOTH ``bash`` and a background-job observer (``jobs`` or ``wait``),
+    # never on ``eval``-only or ``bash``-without-``jobs``/``wait`` surfaces.
+    flags["has_bash_jobs"] = "bash" in held and flags["has_jobs"]
+    return flags
 
 
 def _capability_layout_flags(seed: dict[str, Any]) -> dict[str, Any]:
@@ -405,8 +411,34 @@ def _capability_layout_flags(seed: dict[str, Any]) -> dict[str, Any]:
     seed.setdefault("no_reply_joins", bool(seed["wake_joins"] or seed["has_wake_monitor"]))
     seed.setdefault("notify_joins", bool(seed["no_reply_joins"] or seed["has_no_reply"]))
     seed.setdefault("has_tools_lead", bool(seed["notify_joins"] or seed.get("has_notify")))
-    seed.setdefault("has_spill_line", bool(seed["has_eval"] or seed["has_resources"]))
+    seed.setdefault("has_bash_jobs", bool(seed["has_shell"] and seed.get("has_jobs", True)))
+    seed.setdefault("spill_joins", bool(seed["has_bash_jobs"] or seed["has_eval"]))
+    seed.setdefault(
+        "has_spill_line",
+        bool(seed["has_bash_jobs"] or seed["has_eval"] or seed["has_resources"]),
+    )
     seed.setdefault("has_scratch_line", bool(seed["has_files"] or seed["has_resources"]))
+    # Interactive resource catalog prose (`guide://`, `skill://`, `<guides>`,
+    # `<skills>`). Follows `has_resources` when omitted so existing callers and
+    # tests keep byte-identical output; callers opting out via
+    # `include_resources_catalog=False` suppress interactive catalogs while
+    # keeping `has_resources` True for `spill://`, `scratchpad://`, and `tool://`.
+    if "has_resources_catalog" not in seed:
+        seed["has_resources_catalog"] = bool(seed["has_resources"])
+    else:
+        seed["has_resources_catalog"] = bool(
+            seed["has_resources_catalog"] and seed["has_resources"]
+        )
+    has_deferred_mcps = bool(seed.get("has_deferred_mcps", False) and seed["has_resources"])
+    seed["has_deferred_mcps"] = has_deferred_mcps
+    seed.setdefault(
+        "has_resources_section",
+        bool(seed["has_resources_catalog"] or has_deferred_mcps),
+    )
+    seed.setdefault(
+        "has_mcps_line",
+        bool(seed["has_resources_catalog"] or has_deferred_mcps),
+    )
     return seed
 
 
@@ -612,6 +644,7 @@ def render_tool_inventory_block(
     host_has_browser: bool | None = None,
     host_has_console: bool | None = None,
     deferred: Collection[str] = (),
+    include_absence_notes: bool = True,
 ) -> str:
     """The complete "## Available tools" block for ``tools``.
 
@@ -649,7 +682,9 @@ def render_tool_inventory_block(
     block (and costs no ``[session-state]`` delta).
     """
     block = f"{TOOL_INVENTORY_HEADING}\n\n{_render_tool_inventory(tools, deferred)}"
-    if not (CAPABILITY_CLASS_FLAGS["has_shell"] & {tool.name for tool in tools}):
+    if not include_absence_notes or not (
+        CAPABILITY_CLASS_FLAGS["has_shell"] & {tool.name for tool in tools}
+    ):
         # Every absence note below forbids SUBSTITUTING a browser engine or a
         # terminal emulator — an install only a command runner can attempt — and
         # redirects to `bash`. A session with no shell can do neither, so the
@@ -1347,6 +1382,8 @@ def build_system_blocks(
     has_bridge: bool | None = None,
     identity_name: str = "",
     renamed_to: str = "",
+    include_resources_catalog: bool = True,
+    has_deferred_mcps: bool | None = None,
 ) -> list[str]:
     """Build the system prompt blocks; see the module docstring.
 
@@ -1528,6 +1565,21 @@ def build_system_blocks(
     # child's detach/attach/detach. So the "No `ask` tool" line rides
     # ``no_ask`` (derived from membership) even where the tail's proceed body
     # says much the same; the overlap costs far less than one cold prefix.
+    has_resources = bool(CAPABILITY_CLASS_FLAGS["has_resources"] & {t.name for t in tools})
+    has_resources_catalog = bool(has_resources and include_resources_catalog)
+    if not has_resources:
+        effective_skills_block = ""
+    elif include_resources_catalog:
+        effective_skills_block = skills_block or "<skills/>"
+    else:
+        # Suppress automatic interactive <guides>/<skills>/<resource_recommendations>
+        # catalogs while preserving deferred <mcps> discovery when present.
+        effective_skills_block = split_tail_sections(skills_block or "").get("mcps", "")
+    effective_has_deferred_mcps = (
+        bool(has_resources and "<mcps>" in effective_skills_block)
+        if has_deferred_mcps is None
+        else bool(has_resources and has_deferred_mcps)
+    )
     instructions = render_template(
         "system.md",
         # The setup playbook is gated on the HOST, never on this role's list.
@@ -1573,6 +1625,8 @@ def build_system_blocks(
             # Prose about one tool ships only with that tool (deferred counts);
             # see ``TOOL_GATED_PROSE_FLAGS`` for the why and the constraints.
             **tool_gated_prose_flags([tool.name for tool in tools]),
+            "has_resources_catalog": has_resources_catalog,
+            "has_deferred_mcps": effective_has_deferred_mcps,
             # The ``i`` narration rule is about a PROPERTY of the schemas, so
             # it is derived from the schemas the session declares rather than a
             # name list: ``apply_intent_schema`` injects it into every builtin
@@ -1679,12 +1733,13 @@ def build_system_blocks(
     # The knowledge piece (selected ``<guides>``/``<skills>``, the ``<mcps>``
     # hint, ``<resource_recommendations>``) is a list of ``guide://`` /
     # ``skill://`` / ``mcp://`` / ``tool://`` URLs; only ``read`` opens them, so
-    # a session without it gets none (see CAPABILITY_CLASS_FLAGS). The block
-    # list stays fixed-arity (bd19aafbcbd3): the leading separator the first
-    # later section adds is dropped below, and an otherwise-empty tail keeps the
-    # historical placeholder.
-    has_resources = bool(CAPABILITY_CLASS_FLAGS["has_resources"] & {t.name for t in tools})
-    tail = (skills_block or "<skills/>") if has_resources else ""
+    # a session without it gets none (see CAPABILITY_CLASS_FLAGS). When
+    # ``include_resources_catalog=False``, interactive catalogs are withheld and
+    # only deferred ``<mcps>`` discovery survives. The block list stays
+    # fixed-arity (bd19aafbcbd3): the leading separator the first later section
+    # adds is dropped below, and an otherwise-empty tail keeps the historical
+    # placeholder.
+    tail = effective_skills_block
     if goal and goal_status != "done":
         # Phrased as a standing objective so the model carries it as context
         # for every turn instead of re-acknowledging a fresh instruction. A
@@ -1793,7 +1848,7 @@ def build_system_blocks(
             f"{listed}\n"
             "</session-credentials>"
         )
-    if not has_resources:
+    if not effective_skills_block:
         tail = tail.removeprefix("\n\n") or "<skills/>"
 
     # Order is load-bearing; see ``STABLE_HEAD_BLOCK_COUNT`` for why the env

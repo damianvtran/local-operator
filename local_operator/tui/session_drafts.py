@@ -183,6 +183,7 @@ class SessionDraftStore:
             # Round-tripped with the mode it qualifies (S-57): dropping these
             # would restore every grant at its default scope.
             "approve_scope": draft.approve_scope,
+            "approve_implicit_local": draft.approve_implicit_local,
             "approve_global_issued_here": draft.approve_global_issued_here,
             "recoveries": [self._encode_draft(item) for item in draft.recoveries],
             "notices": draft.notices,
@@ -277,6 +278,7 @@ class SessionDraftStore:
             # session grant. A legacy ``approve_granted_while_latched`` key is
             # ignored: the latch no longer reads it (#3928).
             approve_scope="global" if data.get("approve_scope") == "global" else "session",
+            approve_implicit_local=data.get("approve_implicit_local") is True,
             approve_global_issued_here=data.get("approve_global_issued_here") is True,
             recoveries=[self._decode_draft(item) for item in data.get("recoveries", [])],
             notices=notices,

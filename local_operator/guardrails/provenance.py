@@ -346,22 +346,38 @@ def legacy_lineage_cutoff(state_root: str | os.PathLike[str] | None = None) -> f
     return live if live is not None else registry_born
 
 
-def read_lineage(state_root: str | os.PathLike[str] | None = None) -> dict[str, dict[str, Any]]:
-    """``child → row``; the FIRST row for a child wins (a later row cannot re-parent it)."""
+def read_lineage(
+    state_root: str | os.PathLike[str] | None = None, *, strict: bool = False
+) -> dict[str, dict[str, Any]]:
+    """``child → row``; the FIRST row for a child wins (a later row cannot re-parent it).
+
+    A missing registry is normal before the first recorded spawn. Use ``strict``
+    when absence of a row affects authority: read and parse errors must not look
+    like an empty registry. Evidence collectors keep their best-effort default.
+    """
     out: dict[str, dict[str, Any]] = {}
     try:
-        fd = _open_lineage_nofollow(lineage_path(state_root), os.O_RDONLY)
-        with os.fdopen(fd, encoding="utf-8", errors="replace") as fh:
+        try:
+            fd = _open_lineage_nofollow(lineage_path(state_root), os.O_RDONLY)
+        except FileNotFoundError:
+            return out
+        with os.fdopen(fd, encoding="utf-8", errors="strict" if strict else "replace") as fh:
             for line in fh:
                 try:
                     row = json.loads(line)
                 except ValueError:
+                    if strict:
+                        raise
                     continue
                 child = row.get("child") if isinstance(row, dict) else None
-                if isinstance(child, str) and child and child not in out:
+                if not isinstance(child, str) or not child:
+                    if strict:
+                        raise ValueError("lineage row has no child session id")
+                elif child not in out:
                     out[child] = row
     except OSError:
-        pass
+        if strict:
+            raise
     return out
 
 
@@ -912,7 +928,8 @@ class ForeignCreations:
                 self._identity[path] = (st.st_dev, st.st_ino, creation_stamp(st))
         return self._identity[path]
 
-    def _gitfile_holds(self, conn: sqlite3.Connection, rec: CreationRecord, owner: str) -> bool:
+    @staticmethod
+    def _gitfile_holds(conn: sqlite3.Connection, rec: CreationRecord, owner: str) -> bool:
         """A ``worktree`` row whose dir stamp moved is still live via its ``.git`` row.
 
         WHY (rebase of PR #3987 onto #3835): ``owned_record`` already accepts
@@ -1737,12 +1754,15 @@ _MERGED_WALK_ENTRIES = 300_000
 _BARE_REPO_MARKERS = frozenset({"HEAD", "objects", "refs"})
 
 
-def _no_repository_below(physical: str) -> bool:
+def _no_repository_below(physical: str, *, casefold_metadata: bool = False) -> bool:
     """Full-depth walk: ``False`` on any ``.git``, a bare-repository layout
     (``HEAD`` + ``objects`` + ``refs`` in one directory, the directory itself
     included), an unreadable directory or overflow. Stricter than
     :func:`_holds_git` (depth 4, skips unlistable directories), because
     this shedding reaches other sessions' trees."""
+    bare_markers = _BARE_REPO_MARKERS
+    if casefold_metadata:
+        bare_markers = frozenset(marker.casefold() for marker in bare_markers)
     seen = 0
     stack = [physical]
     while stack:
@@ -1754,11 +1774,14 @@ def _no_repository_below(physical: str) -> bool:
         seen += len(entries)
         if seen > _MERGED_WALK_ENTRIES:
             return False
-        if _BARE_REPO_MARKERS <= {child.name for child in entries}:
+        names = (
+            {child.name.casefold() for child in entries}
+            if casefold_metadata
+            else {child.name for child in entries}
+        )
+        if ".git" in names or bare_markers <= names:
             return False
         for child in entries:
-            if child.name == ".git":
-                return False
             try:
                 if child.is_dir(follow_symlinks=False):
                     stack.append(child.path)
@@ -2653,16 +2676,26 @@ class CleanupIdentity:
     origin: str
 
 
-def cleanup_identity(path: str) -> CleanupIdentity | None:
-    """Pin both sides of the linked registration across the proof's I/O."""
+def _cleanup_registration(
+    path: str, *, root: str | None = None
+) -> tuple[tuple[str, int, int, int], ...] | None:
+    """Pin both sides of the linked registration; ``root`` pins plain Git's repo."""
     dotgit = os.path.join(path, ".git")
-    dirs = _git(
-        ["rev-parse", "--absolute-git-dir", "--path-format=absolute", "--git-common-dir"], path
-    )
-    lines = (dirs or "").splitlines()
-    if len(lines) != 2 or os.path.realpath(path) != path:
+    args = ["rev-parse", "--absolute-git-dir", "--path-format=absolute", "--git-common-dir"]
+    if root is not None:
+        args.append("--show-toplevel")
+    lines = (_git(args, path) or "").splitlines()
+    if os.path.realpath(path) != path or len(lines) != (3 if root is not None else 2):
         return None
-    git_dir, common = lines
+    git_dir, common = lines[:2]
+    if root is not None:
+        if common != os.path.join(root, ".git") or lines[2] != path:
+            return None
+        if os.path.realpath(git_dir) != git_dir:
+            return None
+        primary = _git(["rev-parse", "--absolute-git-dir", "--show-toplevel"], root)
+        if (primary or "").splitlines() != [common, root]:
+            return None
     if os.path.dirname(git_dir) != os.path.join(common, "worktrees"):
         return None
     back = os.path.join(git_dir, "gitdir")
@@ -2682,17 +2715,143 @@ def cleanup_identity(path: str) -> CleanupIdentity | None:
         with open(back, encoding="utf-8") as fh:
             if os.path.realpath(os.path.join(git_dir, fh.read().rstrip("\n"))) != dotgit:
                 return None
+        if root is not None:
+            # Git changes HEAD via lock + rename. Pin it on this route so a
+            # new checkout/detach during the disk walk invalidates its proof.
+            head = os.path.join(git_dir, "HEAD")
+            st = os.lstat(head)
+            if not stat.S_ISREG(st.st_mode):
+                return None
+            items.append((head, st.st_dev, st.st_ino, creation_stamp(st)))
     except (OSError, UnicodeError):
         return None
+    return tuple(items)
+
+
+def _cleanup_head(path: str) -> tuple[str | None, str] | None:
     symbolic = _git_proc(["symbolic-ref", "--quiet", "HEAD"], path)
     if symbolic is None or symbolic.returncode not in (0, 1):
         return None
     ref = symbolic.stdout.rstrip("\n") if symbolic.returncode == 0 else None
     if ref is not None and not ref.startswith("refs/heads/"):
         return None
-    head = (_git(["rev-parse", "--verify", "HEAD"], path) or "").strip()
+    head = (_git(["rev-parse", "--verify", "HEAD^{commit}"], path) or "").strip()
+    return (ref, head) if head else None
+
+
+def cleanup_identity(path: str) -> CleanupIdentity | None:
+    """Pin registration, commit and remote for cleanup that needs merge proof."""
+    registration = _cleanup_registration(path)
+    head = _cleanup_head(path) if registration is not None else None
+    if registration is None or head is None:
+        return None
     origin = (_git(["remote", "get-url", "origin"], path) or "").rstrip("\n")
-    return CleanupIdentity(path, tuple(items), ref, head, origin) if head and origin else None
+    return CleanupIdentity(path, registration, *head, origin) if origin else None
+
+
+def registered_plain_worktree(
+    path: str, root: str, session_id: str, *, own: Callable[[], bool]
+) -> tuple[str, WorktreeActivity | None]:
+    """Prove one exact plain removal without forge merge or ignored-file inventory."""
+    registration = _cleanup_registration(path, root=root)
+    if registration is None:
+        return "exact Git registration could not be verified", None
+    head = _cleanup_head(path)
+    if head is None:
+        return "Git HEAD could not be verified", None
+    ref, commit = head
+    activity = worktree_activity(path, session_id)
+    if activity.pr_state == "open":
+        return "open change", activity
+    branch = ref.removeprefix("refs/heads/") if ref is not None else None
+    if activity.branch != branch:
+        return "Git branch could not be verified", activity
+    if activity.owners_running:
+        return "busy", activity
+
+    def owner_hold() -> tuple[str, WorktreeActivity | None] | None:
+        # Best-effort activity can name a holder but cannot prove there is none.
+        # Missing attribution is fine only with a readable or absent ledger
+        # and a complete fresh registry scan.
+        try:
+            owners = _running_owners(
+                path, session_id, strict=True, allow_unattributed=True, allow_ancestor_creators=True
+            )
+        except Exception:  # noqa: BLE001 — incomplete owner facts are unknown, not idle
+            return "worktree owners could not be verified", None
+        if owners:
+            return "busy", replace(activity, owners_running=owners)
+        return None
+
+    if (activity.pr_state != "none" or activity.git_merged) and not (
+        (activity.pr_detail == "no GitHub or GitLab remote" and _only_local_remotes(path)) or own()
+    ):
+        # Legacy can rank LOW on Git merge evidence, which says nothing about owners.
+        return owner_hold() or ("open PR/MR could not be ruled out", activity)
+    lock = os.path.join(os.path.dirname(registration[-1][0]), "locked")  # beside HEAD
+    try:
+        os.lstat(lock)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return "Git lock could not be verified", activity
+    else:
+        return "locked", activity
+    if _live_cwd_inside(path, fresh=True) is not False:
+        return "busy", activity
+    if ref is None:
+        refs = _git(
+            [
+                "for-each-ref",
+                "--count=1",
+                "--contains",
+                commit,
+                "refs/heads",
+                "refs/remotes",
+                "refs/tags",
+            ],
+            path,
+        )
+        if not (refs or "").strip():
+            return "detached HEAD has no durable ref", activity
+    payload = registered_plain_payload(path, own=own)
+    if payload != "clean":
+        return payload, activity
+    # Keep the direct LOW's fresh owner read after the disk walk.
+    if (hold := owner_hold()) is not None:
+        return hold
+    # The registration could change while the forge, status or disk is read.
+    # Recheck identity cheaply without running a second set of Git probes.
+    try:
+        for name, dev, ino, stamp in registration:
+            st = os.lstat(name)
+            if (st.st_dev, st.st_ino, creation_stamp(st)) != (dev, ino, stamp):
+                return "exact Git registration changed during verification", activity
+        os.lstat(lock)
+    except FileNotFoundError as exc:
+        if exc.filename == lock:
+            return "clean", activity
+    except OSError:
+        pass
+    return "exact Git registration or lock changed during verification", activity
+
+
+def _only_local_remotes(path: str) -> bool:
+    """Distinguish an offline-only repo from an unknown/unreadable forge."""
+    remotes = _git(["remote", "-v"], path)
+    if remotes is None:
+        return False
+    checked: set[str] = set()
+    for row in remotes.splitlines():
+        _, sep, url = row.partition("\t")
+        target, _, kind = url.rpartition(" ")
+        if not sep or kind not in ("(fetch)", "(push)") or not os.path.isabs(target):
+            return False
+        if target not in checked:
+            if (_git(["rev-parse", "--is-bare-repository"], target) or "").strip() != "true":
+                return False
+            checked.add(target)
+    return True
 
 
 def cleanup_activity_known(identity: CleanupIdentity, activity: WorktreeActivity) -> bool:
@@ -2712,7 +2871,9 @@ def cleanup_activity_known(identity: CleanupIdentity, activity: WorktreeActivity
     )
 
 
-def _shared_dependencies_link(real: str, entry: str) -> bool:
+def _shared_dependencies_link(
+    real: str, entry: str, *, own: Callable[[], bool] | None = None
+) -> bool:
     if entry != "node_modules" or os.path.basename(os.path.dirname(real)) != ".worktrees":
         return False
     root = os.path.dirname(os.path.dirname(real))
@@ -2745,7 +2906,16 @@ def _shared_dependencies_link(real: str, entry: str) -> bool:
             for p in (root, real)
         ):
             return True
-    return False
+    # On the exact plain route only, the legacy creation proof can cover a
+    # stale lockfile. Git unlinks this known external dependency path without
+    # touching its bytes, but an unreadable target or a nested repo still holds.
+    # Git can open mixed-case metadata on a case-insensitive volume, even
+    # though the directory walk returns the names with their original casing.
+    return (
+        own is not None
+        and own()
+        and _no_repository_below(os.path.join(root, entry), casefold_metadata=True)
+    )
 
 
 def _finder_metadata_file(real: str, entry: str) -> bool:
@@ -3092,25 +3262,24 @@ def _tagged_cache_has_no_repository(physical: str) -> bool:
     return True
 
 
+_CLEANUP_STATUS_ARGS = (
+    "-c",
+    "core.ignorestat=false",
+    "-c",
+    "core.trustctime=true",
+    "-c",
+    "core.checkStat=default",
+    "status",
+    "--porcelain=v1",
+    "-z",
+    "--no-renames",
+    "--untracked-files=normal",
+    "--ignore-submodules=none",
+)
+
+
 def _strict_cleanup_status(real: str) -> str | None:
-    return _git_quiet(
-        [
-            "-c",
-            "core.ignorestat=false",
-            "-c",
-            "core.trustctime=true",
-            "-c",
-            "core.checkStat=default",
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--no-renames",
-            "--untracked-files=normal",
-            "--ignored=matching",
-            "--ignore-submodules=none",
-        ],
-        real,
-    )
+    return _git_quiet([*_CLEANUP_STATUS_ARGS, "--ignored=matching"], real)
 
 
 def _cleanup_status_path(row: str) -> str | None:
@@ -3177,6 +3346,116 @@ def _no_sensitive_below(physical: str) -> bool:
     except OSError:
         return False
     return True
+
+
+def registered_plain_payload(real: str, *, own: Callable[[], bool]) -> str:
+    """Read ordinary Git cleanliness once, then look only for payload Git would not protect.
+
+    `--untracked-files=normal` checks the same classes of changes as plain
+    `git worktree remove`, even when config hides them from ordinary status.
+    Git need not enumerate ignored paths: after a clean status, an on-disk
+    file absent from the index is local payload. Walk all physical directories
+    (including caches), but don't open file contents or recurse down links.
+    """
+    status = _git_quiet(_CLEANUP_STATUS_ARGS, real, timeout=_WORKTREE_STATUS_TIMEOUT_S)
+    if status is None:
+        return "Git cleanliness could not be verified"
+    if any(row.startswith(("D  ", " D ")) for row in status.split("\0")):
+        return "tracked deletions remain"
+    if status:
+        return "dirty"
+    # Git can report clean despite these index flags, and a gitlink would
+    # otherwise treat an independently valuable submodule as an ordinary file.
+    index = _git_quiet(["ls-files", "-v", "--stage", "-z"], real)
+    if index is None:
+        return "Git index could not be verified"
+    tracked: set[str] = set()
+    for row in index.split("\0"):
+        if not row:
+            continue
+        header, sep, name = row.partition("\t")
+        if not sep or not header.startswith(("H 100644 ", "H 100755 ", "H 120000 ")):
+            return "dirty (hidden index entries or submodules)"
+        tracked.add(name)
+    return _registered_plain_disk_payload(real, tracked, own=own)
+
+
+def _registered_plain_disk_payload(real: str, tracked: set[str], *, own: Callable[[], bool]) -> str:
+    tracked_dirs = {os.fspath(p) for name in tracked for p in Path(name).parents}
+    stack: list[tuple[str, str, bool, bool, str | None]] = [(real, "", False, False, None)]
+    off_list_counts: dict[str, int] = {}
+    seen = 0
+    try:
+        dev = os.lstat(real).st_dev
+        while stack:
+            current, relative, sensitive_parent, regenerable_parent, off_list_root = stack.pop()
+            current_stat = os.lstat(current)
+            if current_stat.st_dev != dev or not stat.S_ISDIR(current_stat.st_mode):
+                return "local payload could not be verified"
+            markers: set[str] = set()
+            with os.scandir(current) as entries:
+                for child in entries:
+                    seen += 1
+                    if seen > _MERGED_WALK_ENTRIES:
+                        return "local payload could not be verified"
+                    if off_list_root is not None:
+                        count = off_list_counts[off_list_root] + 1
+                        if count > _PYCACHE_SCAN_LIMIT:
+                            return "local payload could not be verified"
+                        off_list_counts[off_list_root] = count
+                    if not relative and child.name == ".git":
+                        continue  # the one .git file pinned by registration
+                    name = child.name.casefold()
+                    if name == ".git":
+                        return "nested Git repository"
+                    if name in ("head", "objects", "refs"):
+                        markers.add(name)
+                    key = os.path.join(relative, child.name)
+                    sensitive = sensitive_parent or _is_sensitive_ignored_name(name)
+                    if child.is_symlink() and key not in tracked:
+                        if _shared_dependencies_link(real, key, own=own):
+                            continue
+                        # Unlinking an ignored file link (even .env or a
+                        # dangling link) removes no target bytes. Do not use
+                        # that witness for links into Git metadata or for
+                        # directory targets that may conceal repositories.
+                        link_target = os.path.realpath(child.path)
+                        if os.path.basename(link_target).casefold() == ".git":
+                            return "unverified local payload"
+                        try:
+                            target_stat = os.stat(child.path)
+                        except FileNotFoundError:
+                            continue  # dangling; other stat failures remain unknown
+                        if stat.S_ISDIR(target_stat.st_mode):
+                            return "unverified local payload"
+                        continue
+                    if child.is_dir(follow_symlinks=False):
+                        if (
+                            child.name in _OS_METADATA_FILES
+                            or name.startswith("._")
+                            or name == "next-env.d.ts"
+                        ) and not own():
+                            return "unverified local payload"
+                        if sensitive and key not in tracked_dirs and not own():
+                            return "sensitive ignored payload"
+                        # A regenerable ignored subtree shares the full walk
+                        # budget, including unnamed children such as target/debug.
+                        # An inner cache name cannot reset an enclosing off-list
+                        # cap; neither budget skips sensitivity or repository checks.
+                        ignored = key not in tracked_dirs
+                        regenerable = regenerable_parent or (ignored and child.name in _REGENERABLE)
+                        child_root = off_list_root
+                        if child_root is None and ignored and not regenerable:
+                            child_root = key
+                            off_list_counts[key] = 0
+                        stack.append((child.path, key, sensitive, regenerable, child_root))
+                    elif sensitive and key not in tracked and not own():
+                        return "sensitive ignored payload"
+            if {"head", "objects", "refs"} <= markers:
+                return "nested Git repository"
+    except OSError:
+        return "local payload could not be verified"
+    return "clean"
 
 
 def _plain_non_sensitive_sheds(real: str, entry: str) -> bool:
@@ -3698,7 +3977,12 @@ def linked_worktrees_reached(paths: Iterable[str], *, resolved: bool = False) ->
     return sorted(reached)
 
 
-def recorded_creators(path: str, *, state_root: str | os.PathLike[str] | None = None) -> list[str]:
+def recorded_creators(
+    path: str,
+    *,
+    state_root: str | os.PathLike[str] | None = None,
+    worktree_generation: bool = False,
+) -> list[str]:
     """Creators of the ledger rows recording exactly ``path`` (same inode generation).
 
     For the judge brief of a FOREIGN worktree: whose work it is, which this
@@ -3710,21 +3994,58 @@ def recorded_creators(path: str, *, state_root: str | os.PathLike[str] | None = 
         if conn is None:
             return []
         try:
+            st = os.stat(real)
+            stamp = creation_stamp(st)
+            creators = set()
             rows = conn.execute(
-                "SELECT dev, ino, creator, stamp FROM created WHERE path = ?", (real,)
+                "SELECT owner, path, dev, ino, created_at, creator, kind, command, stamp"
+                " FROM created WHERE path = ?",
+                (real,),
             ).fetchall()
+            for owner, *fields in rows:
+                rec = CreationRecord(*fields)
+                if (rec.dev, rec.ino) == (st.st_dev, st.st_ino) and (
+                    rec.stamp == stamp
+                    or (worktree_generation and ForeignCreations._gitfile_holds(conn, rec, owner))
+                ):
+                    creators.add(rec.creator)
+            return sorted(creators)
         finally:
             conn.close()
-        st = os.stat(real)
-    except (OSError, sqlite3.Error):
+    except (OSError, sqlite3.Error, ValueError):
         return []
-    return sorted(
-        {
-            creator
-            for dev, ino, creator, stamp in rows
-            if (dev, ino) == (st.st_dev, st.st_ino) and stamp == creation_stamp(st)
-        }
-    )
+
+
+def recorded_descendant_paths(
+    roots: Iterable[str], *, state_root: Path | None = None, limit: int
+) -> list[str]:
+    """Read a bounded index prefix; callers still verify each directory generation."""
+    try:
+        conn = _connect(ledger_path(state_root), create=False)
+        if conn is None:
+            return []
+        try:
+            paths: list[str] = []
+            for root in roots:
+                if len(paths) >= limit:
+                    break
+                prefix = root.rstrip(os.sep)
+                # SQLite's binary order puts every longer key with the native
+                # separator in this interval. The strict lower bound excludes
+                # the root itself even when its canonical spelling ends in sep.
+                paths.extend(
+                    path
+                    for (path,) in conn.execute(
+                        "SELECT DISTINCT path FROM created WHERE path > ? AND path < ?"
+                        " AND kind NOT IN ('symlink', 'worktree-gitfile') ORDER BY path LIMIT ?",
+                        (prefix + os.sep, prefix + chr(ord(os.sep) + 1), limit - len(paths)),
+                    )
+                )
+            return paths
+        finally:
+            conn.close()
+    except (OSError, sqlite3.Error, ValueError):
+        return []
 
 
 #: How many dirty entries a judge brief or refusal reason shows per worktree.
@@ -4274,7 +4595,17 @@ def worktree_creators(real: str, *, strict: bool = True) -> frozenset[str]:
     """Current generation attribution for strict cleanup (missing is unknown)."""
     creators: set[str] = set()
     try:
-        conn = _connect(ledger_path(), create=False)
+        path = ledger_path()
+        conn = _connect(path, create=False)
+        if conn is None and strict:
+            # Path.exists() can swallow I/O errors, and follows symlinks. On
+            # a strict read only an actually absent ledger means no records.
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                raise OSError("creation ledger could not be opened")
         if conn is not None:
             try:
                 st = os.stat(real) if strict else None
@@ -4300,7 +4631,12 @@ def worktree_creators(real: str, *, strict: bool = True) -> frozenset[str]:
 
 
 def _running_owners(
-    real: str, session_id: str, *, strict: bool = False, allow_unattributed: bool = False
+    real: str,
+    session_id: str,
+    *,
+    strict: bool = False,
+    allow_unattributed: bool = False,
+    allow_ancestor_creators: bool = False,
 ) -> tuple[str, ...]:
     """Running sessions (not the caller) that own the worktree at ``real``.
 
@@ -4312,12 +4648,15 @@ def _running_owners(
     owner. ``strict`` requires current-generation attribution and a complete
     registry, raising on missing/unreadable facts rather than claiming idle.
 
-    ``allow_unattributed`` (strict only; the operator's exact-path approval
-    waiver, PR #4493 Q-R2-1): a tree made in a terminal, before the ledger,
-    or whose Linux ctime stamp drifted has NO recorded creator, so the only
-    owner left to find is a live session whose cwd is inside it, and the
-    strict registry scan below still finds that (and still raises when the
-    registry is incomplete). An unreadable ledger still raises.
+    ``allow_unattributed`` (strict only; exact plain cleanup and the operator's
+    exact-path approval waiver, PR #4493 Q-R2-1): a tree made in a terminal,
+    before the ledger, or whose Linux ctime stamp drifted has NO recorded
+    creator. The strict registry scan still finds a live session whose cwd is
+    inside it and raises if the registry is incomplete or the ledger unreadable.
+
+    ``allow_ancestor_creators`` preserves plain cleanup's delegator exemption
+    while requiring complete owner evidence. Strict force/consent reads keep
+    counting running ancestors.
     """
     try:
         creators = worktree_creators(real, strict=strict)
@@ -4332,7 +4671,7 @@ def _running_owners(
     # Parent links only (``subagent_ancestors``). A family member whose CWD is
     # inside the tree still counts below, and a running sibling or cousin
     # creator always counts: only the delegation chain above is waived.
-    if session_id and not strict and creators:
+    if session_id and creators and (not strict or allow_ancestor_creators):
         creators -= set(subagent_ancestors(session_id))
     running: list[str] = []
     try:
@@ -4364,11 +4703,17 @@ def worktree_activity(path: str, session_id: str = "") -> WorktreeActivity:
     """Open-PR and owning-session facts for a linked worktree (see the class)."""
     real = os.path.realpath(path)
     owners = _running_owners(real, session_id)
-    branch = _git(["symbolic-ref", "--quiet", "--short", "HEAD"], real)
-    branch = (branch or "").strip() or None
-    if branch is None:
+    # Git's abbreviated ref can be `heads/name` when a tag shares the name.
+    # Forge lookups and the pinned cleanup identity need the literal branch name.
+    ref = (_git(["symbolic-ref", "--quiet", "HEAD"], real) or "").rstrip("\n")
+    if not ref:
         # Detached: no branch, so no PR can be headed by it.
         return WorktreeActivity(None, "none", owners_running=owners)
+    if not ref.startswith("refs/heads/"):
+        return WorktreeActivity(
+            None, "unknown", pr_detail="Git branch could not be verified", owners_running=owners
+        )
+    branch = ref.removeprefix("refs/heads/")
     repo = _github_repo(real)
     tool, label, lookup, open_lookup = "gh", "PR #", _gh_prs, _gh_open_prs
     if repo is None:
@@ -5197,14 +5542,15 @@ def content_merged(real: str, tip: str, default_tip: str) -> bool:
     return not ({p for p in changed.split("\0") if p} & {p for p in differs.split("\0") if p})
 
 
-def _git_quiet(args: Sequence[str], real: str) -> str | None:
+def _git_quiet(args: Sequence[str], real: str, *, timeout: float = _GIT_TIMEOUT_S) -> str | None:
     """:func:`_git` with repo-configured programs switched off (review m1, PR #4098).
 
     ``core.fsmonitor`` and hooks are the configured executables a read-only
     probe could otherwise start; the object-store reads that use this need
     neither.
     """
-    return _git(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", *args], real)
+    quiet = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", *args]
+    return _git(quiet, real, timeout=timeout) if timeout != _GIT_TIMEOUT_S else _git(quiet, real)
 
 
 def _ignored_unregenerable(real: str) -> bool:

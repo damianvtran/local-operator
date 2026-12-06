@@ -5591,6 +5591,27 @@ async def desktop_vault_status(
     return reply(result)
 
 
+_VAULT_SECRET_RESPONSE_FIELDS: frozenset[str] = frozenset(
+    {"value", "username", "mac_key", "value_mac_key", "sealed"}
+)
+
+
+def _normalize_vault_item_metadata(item: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize a Vault item metadata row for the desktop UI (v2.1 dark boundary).
+
+    Agent-shared Gen 2 items classify ``name`` as secret and return ``name: null``
+    (or omit ``name``) alongside ``origin: "agent"``. Normalize missing/blank
+    ``name`` cleanly to ``None`` and strip any unexpected secret fields so the
+    desktop metadata proxy can never fail or leak plaintext.
+    """
+
+    cleaned = {k: v for k, v in item.items() if k not in _VAULT_SECRET_RESPONSE_FIELDS}
+    raw_name = cleaned.get("name")
+    if raw_name is None or (isinstance(raw_name, str) and not raw_name.strip()):
+        cleaned["name"] = None
+    return cleaned
+
+
 @router.get(
     "/v1/desktop/vault/items/{vault_id}/{item_id}/status",
     response_model=CRUDResponse[Any],
@@ -5611,6 +5632,8 @@ async def desktop_vault_item_status(
     result = await _desktop_vault_call(
         config_manager, lambda client: client.item_status(vault_id=vault_id, item_id=item_id)
     )
+    if isinstance(result, Mapping):
+        result = _normalize_vault_item_metadata(result)
     return reply(result)
 
 
@@ -5658,4 +5681,13 @@ async def desktop_vault_list_items(
         config_manager,
         lambda client: client.list_items(vault_id=vault_id, cursor=cursor, limit=limit),
     )
+    if isinstance(result, Mapping):
+        normalized = dict(result)
+        items = normalized.get("items")
+        if isinstance(items, list):
+            normalized["items"] = [
+                _normalize_vault_item_metadata(entry) if isinstance(entry, Mapping) else entry
+                for entry in items
+            ]
+        result = normalized
     return reply(result)

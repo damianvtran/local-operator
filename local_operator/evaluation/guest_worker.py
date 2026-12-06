@@ -10,11 +10,10 @@ Key properties:
 * **Benchmark-agnostic by construction.** Zero benchmark-specific prompts,
   hints, or evaluator dependencies.
 * **Native + GUI hybrid surface.** Pins ``SessionSpec.tools`` to the native
-  local working set (``read``, ``write``, ``edit``, ``glob``, ``grep``,
-  ``bash``, ``eval``, ``todo``, ``task``, ``hub``, ``jobs``, ``wait``,
-  ``agent``, ``team``) plus the declared ``desktop`` MCP tools from
-  :mod:`local_operator.evaluation.desktop_mcp`, excluding host-only and
-  interactive-only tools.
+  local execution surface (``read``, ``write``, ``edit``, ``glob``, ``grep``,
+  ``bash``, ``eval``, ``todo``) plus the declared ``desktop`` MCP tools from
+  :mod:`local_operator.evaluation.desktop_mcp`, excluding host-only,
+  delegation/polling, multi-agent-catalog, and interactive-only tools.
 * **Spend & wall-time guardrails.** Enforces ``wall_s`` via ``session.abort``
   and optional ``max_usd`` via :class:`CappedAllowance` + ``RequestAdmission``.
 * **Native completion verification.** Runs up to ``verifier_rounds`` (0..2)
@@ -84,7 +83,10 @@ from local_operator.evaluation.desktop_mcp import (
     validate_service_prefix,
 )
 from local_operator.evaluation.receipts import CappedAllowance
-from local_operator.harness.request_admission import RequestAdmissionRefused
+from local_operator.harness.request_admission import (
+    RequestAdmissionRefused,
+    ScopedRequestBudget,
+)
 from local_operator.harness.types import (
     AgentEndEvent,
     AgentEvent,
@@ -99,6 +101,7 @@ from local_operator.harness.verifier import (
     NOT_DISPATCHED_DETAIL,
     VerifierLimits,
     build_verdict_challenge,
+    unmet_requirements,
 )
 from local_operator.harness.verifier_evidence import (
     VerifierEvidence,
@@ -129,10 +132,14 @@ from local_operator.tools.shell_env import (
 )
 
 #: Native local-operator tools granted to the target-resident desktop worker.
-#: Deliberately excludes host-only and interactive-only tools such as
+#: Deliberately excludes host-only, delegation/background-polling,
+#: persistent-catalog/multi-agent-room, and interactive-only tools such as
+#: ``task``, ``jobs``, ``wait``, ``agent``, ``hub``, ``team``,
 #: ``web_search``, ``web_read``, ``web_fetch``, ``browser``, ``bridge``,
 #: ``network``, ``sessions``, ``send``, ``wake``, ``monitor``, ``notify``,
-#: ``ask``, and ``ask_withdraw``.
+#: ``ask``, and ``ask_withdraw``. Persistent daemons use
+#: ``mcp__desktop_start_service`` and long commands run synchronously via
+#: ``bash(timeout=...)``.
 GUEST_WORKER_NATIVE_TOOLS: tuple[str, ...] = (
     "read",
     "write",
@@ -142,12 +149,6 @@ GUEST_WORKER_NATIVE_TOOLS: tuple[str, ...] = (
     "bash",
     "eval",
     "todo",
-    "task",
-    "hub",
-    "jobs",
-    "wait",
-    "agent",
-    "team",
 )
 
 #: Per-server MCP client request timeout (milliseconds). Sized above the 300 s
@@ -161,6 +162,14 @@ MIN_VERIFIER_REMAINING_WALL_S = 120.0
 #: Safety headroom reserved when sizing a verifier round's ``wall_s`` inside the
 #: remaining episode wall budget.
 VERIFIER_WALL_HEADROOM_S = 30.0
+
+#: Physical-RAM auto cap fraction seeded for dedicated single-task guest VMs.
+#: Shared multi-session hosts keep ``memory_guard``'s strict 0.25 cap; an
+#: isolated desktop VM has no peer sessions competing for RAM, so raising the
+#: physical cap to 0.75 avoids false-positive kills on legitimate renders (e.g.
+#: an 8 GB video render on a 31 GB VM with >24 GB available) while preserving
+#: pressure-sensitive ``0.75 x available``, OS reserve, and swap-floor guards.
+_DEDICATED_VM_MEMORY_PHYSICAL_CAP_FRACTION = 0.75
 
 #: Bounded shutdown timeout when draining owned child/subagent work at exit.
 DEFAULT_SHUTDOWN_TIMEOUT_S = 30.0
@@ -342,10 +351,13 @@ class GuestWorkerConfig(BaseModel):
     allow_ambient: bool = True
     wall_s: float = Field(default=3600.0, gt=0.0)
     max_usd: float | None = Field(default=None, gt=0.0)
-    verifier_rounds: int = Field(default=2, ge=0, le=2)
-    verifier_challenge_on_inconclusive: bool = True
-    verifier_max_commands: int = Field(default=20, ge=1)
+    verifier_rounds: int = Field(default=1, ge=0, le=2)
+    verifier_challenge_on_inconclusive: bool = False
+    verifier_max_commands: int = Field(default=3, ge=1)
     verifier_wall_s: float = Field(default=300.0, gt=0.0)
+    verifier_reasoning_effort: str | None = Field(default=None)
+    verifier_repair_max_requests: int | None = Field(default=8, ge=1)
+    subagent_max_requests: int | None = Field(default=20, ge=1)
     compaction_threshold_tokens: int | None = Field(default=None, gt=0)
     screenshot_url: str | None = None
     a11y_url: str | None = None
@@ -440,13 +452,28 @@ class GuestWorkerConfig(BaseModel):
             raise ValueError("max_usd must be finite")
         return value
 
-    @field_validator("compaction_threshold_tokens", mode="before")
+    @field_validator("verifier_reasoning_effort")
     @classmethod
-    def _reject_bool_compaction_threshold_tokens(cls, value: Any) -> Any:
+    def _normalize_verifier_reasoning_effort(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        if not stripped or stripped.lower() == "inherit":
+            return None
+        return stripped
+
+    @field_validator(
+        "compaction_threshold_tokens",
+        "verifier_repair_max_requests",
+        "subagent_max_requests",
+        mode="before",
+    )
+    @classmethod
+    def _reject_bool_positive_int(cls, value: Any) -> Any:
         # Pydantic v2 coerces bool -> int in non-strict mode (True -> 1), which
-        # would silently pass gt=0; reject booleans explicitly.
+        # would silently pass ge=1/gt=0; reject booleans explicitly.
         if isinstance(value, bool):
-            raise ValueError("compaction_threshold_tokens must be a positive integer, not bool")
+            raise ValueError("integer budget field must be a positive integer, not bool")
         return value
 
 
@@ -615,6 +642,11 @@ def _seed_config_dir(config: GuestWorkerConfig, config_dir: Path) -> DesktopMcpD
             "model_name": config.model,
             "auto_save_conversation": False,
             "shell_environment": shell_env_block,
+            "bash": {
+                "memory": {
+                    "physical_cap_fraction": _DEDICATED_VM_MEMORY_PHYSICAL_CAP_FRACTION,
+                }
+            },
         }
         if config.compaction_threshold_tokens is not None:
             values["compaction"] = {
@@ -640,6 +672,19 @@ def _seed_config_dir(config: GuestWorkerConfig, config_dir: Path) -> DesktopMcpD
                 changed = True
             if "shell_environment" not in values:
                 values["shell_environment"] = shell_env_block
+                changed = True
+            bash_block = values.get("bash")
+            if not isinstance(bash_block, dict):
+                bash_block = {}
+                values["bash"] = bash_block
+                changed = True
+            memory_block = bash_block.get("memory")
+            if not isinstance(memory_block, dict):
+                memory_block = {}
+                bash_block["memory"] = memory_block
+                changed = True
+            if "physical_cap_fraction" not in memory_block:
+                memory_block["physical_cap_fraction"] = _DEDICATED_VM_MEMORY_PHYSICAL_CAP_FRACTION
                 changed = True
             if config.compaction_threshold_tokens is not None:
                 compaction_block = values.get("compaction")
@@ -690,9 +735,8 @@ def build_kickoff_prompt(config: GuestWorkerConfig) -> str:
     lines = [
         "You are operating directly inside the target desktop machine.",
         (
-            "You have your full native tools (read, write, edit, glob, grep, bash, eval, "
-            "todo, task, hub, jobs, wait, agent, team) for direct file, shell, Python, and "
-            "subagent work alongside desktop GUI MCP tools:"
+            "You have your native local tools (read, write, edit, glob, grep, bash, eval, "
+            "todo) for direct file, shell, and Python work alongside desktop GUI MCP tools:"
         ),
         (
             f"- `{actions_tool}`: drive mouse/keyboard actions in model_visible coordinates "
@@ -1650,8 +1694,13 @@ async def run_guest_worker(
             model=config.model,
             birth_effort=config.reasoning_effort,
             tools=tool_surface,
+            respect_tool_deferral=True,
             approvals=ApprovalPolicy.auto(),
             mcp_ready_timeout_s=config.mcp_ready_timeout_s,
+            # Headless target-resident SDK worker has no TUI working line and
+            # does not use interactive lop <guides>/<skills> catalogs.
+            include_tool_intent=False,
+            include_resources_catalog=False,
         )
         roots = SessionRoots(
             config_dir=config_dir,
@@ -1671,6 +1720,13 @@ async def run_guest_worker(
 
         session: Any = await context.__aenter__()
         try:
+            # Configure the opt-in per-subtree subagent request cap directly on
+            # the opened Session so SessionSpec's i18n-pinned validation surface
+            # stays untouched and interactive sessions remain unbounded.
+            if config.subagent_max_requests is not None and hasattr(
+                session, "set_subagent_max_requests"
+            ):
+                session.set_subagent_max_requests(config.subagent_max_requests)
 
             def _on_event(event: AgentEvent) -> None:
                 nonlocal final_text, last_agent_end, compaction_after_error
@@ -1746,6 +1802,7 @@ async def run_guest_worker(
                 prompt_text: str,
                 *,
                 images: Sequence[ImageContent] | None = None,
+                repair_budget: ScopedRequestBudget | None = None,
             ) -> None:
                 """Send a prompt, continuing up to ``MAX_RECOVERABLE_ERROR_RETRIES`` times
                 when a turn fails on a recoverable size/context/image error where the
@@ -1767,6 +1824,7 @@ async def run_guest_worker(
                         or wall_fired
                         or time.monotonic() >= deadline
                         or (admission is not None and admission.stop is not None)
+                        or (repair_budget is not None and repair_budget.exhausted)
                         or retries >= MAX_RECOVERABLE_ERROR_RETRIES
                     ):
                         return
@@ -1792,6 +1850,14 @@ async def run_guest_worker(
                         # admit() latches SpendStop and raises RequestAdmissionRefused.
                         admission.admit(f"recovery-preflight-{retries}")
                         return
+                    if repair_budget is not None and (
+                        repair_budget.exhausted or repair_budget.remaining <= 0
+                    ):
+                        # Zero repair requests remain for a retry: mark the
+                        # repair budget exhausted and exit without sleeping
+                        # backoff or appending a futile continuation prompt.
+                        repair_budget.exhausted = True
+                        return
                     if transient_upstream:
                         remaining_wall = max(0.0, deadline - time.monotonic())
                         backoff_s = min(float(config.recoverable_retry_backoff_s), remaining_wall)
@@ -1801,6 +1867,11 @@ async def run_guest_worker(
                             return
                         if admission is not None and admission.is_exhausted():
                             admission.admit(f"recovery-post-sleep-{retries}")
+                            return
+                        if repair_budget is not None and (
+                            repair_budget.exhausted or repair_budget.remaining <= 0
+                        ):
+                            repair_budget.exhausted = True
                             return
                         current_text = _TRANSIENT_ERROR_CONTINUATION_PROMPT
                     else:
@@ -1812,6 +1883,7 @@ async def run_guest_worker(
             # Capture initial desktop screenshot before turn 1 (best-effort).
             _, initial_image, _ = _capture_bounded_screenshot(capture_fn)
             kickoff = build_kickoff_prompt(config)
+            repair_stopped_at_budget = False
             try:
                 await _prompt_with_recovery(
                     kickoff,
@@ -1819,7 +1891,16 @@ async def run_guest_worker(
                 )
 
                 # Native Session.verify_completion loop (0..verifier_rounds).
+                # Inspections and repair permission are DECOUPLED:
+                # - verifier_rounds=0: neither inspection nor repair.
+                # - verifier_rounds=1: one fresh inspection; if FAIL with
+                #   concrete UNMET findings (or INCONCLUSIVE when enabled),
+                #   allow at most one bounded repair pass with NO second
+                #   inspection, retaining the Round-1 verdict/findings honestly.
+                # - verifier_rounds=2: Round-1 inspection -> at most one
+                #   bounded repair pass -> Round-2 reinspection.
                 round_idx = 0
+                repairs_attempted = 0
                 while (
                     round_idx < config.verifier_rounds
                     and not wall_fired
@@ -1863,6 +1944,9 @@ async def run_guest_worker(
                         secrets=secrets,
                         deadline=time.monotonic() + round_wall_s,
                     )
+                    # Host-inspector-only surface withdraws local tools
+                    # (``verifier_ceiling``), so set ``local_tool_allowance=0``
+                    # instead of padding the request cap for unavailable tools.
                     verdict = await session.verify_completion(
                         request=config.instruction,
                         claim=final_text,
@@ -1871,10 +1955,12 @@ async def run_guest_worker(
                         host_tools=[inspector_tool],
                         limits=VerifierLimits(
                             max_commands=config.verifier_max_commands,
+                            local_tool_allowance=0,
                             wall_s=round_wall_s,
                         ),
+                        reasoning_effort=config.verifier_reasoning_effort,
                     )
-                    verdict_record = {"round": round_idx + 1, **verdict.as_record()}
+                    verdict_record: dict[str, Any] = {"round": round_idx + 1, **verdict.as_record()}
                     verifier_verdicts.append(verdict_record)
                     if verdict.job_id and verdict.transcript_dir:
                         verifier_transcript_dirs[str(verdict.job_id)] = str(verdict.transcript_dir)
@@ -1883,26 +1969,60 @@ async def run_guest_worker(
                         break
 
                     round_idx += 1
-                    # FAIL always challenges when another verifier round remains;
-                    # INCONCLUSIVE (e.g. unreachable/stopped external state with zero
-                    # failed checks) challenges only when configured, otherwise stop
-                    # cleanly rather than paying for a redundant agent + verifier turn.
-                    should_challenge = verdict.status == "FAIL" or (
+                    # Challenge on FAIL only when concrete evidenced UNMET lines
+                    # exist; challenge on INCONCLUSIVE only when configured.
+                    should_challenge = (
+                        verdict.status == "FAIL" and bool(unmet_requirements(verdict.findings))
+                    ) or (
                         verdict.status == "INCONCLUSIVE"
                         and config.verifier_challenge_on_inconclusive
                     )
                     if not should_challenge:
                         break
                     if (
-                        round_idx < config.verifier_rounds
+                        repairs_attempted < 1
                         and not wall_fired
                         and (admission is None or admission.stop is None)
                     ):
+                        repairs_attempted += 1
                         challenge = build_verdict_challenge(verdict.status, verdict.findings)
-                        await _prompt_with_recovery(
-                            challenge,
-                            images=[screen_img] if screen_img is not None else None,
+                        repair_requests_before = request_count
+                        repair_budget: ScopedRequestBudget | None = (
+                            ScopedRequestBudget(
+                                config.verifier_repair_max_requests,
+                                scope="verifier-repair",
+                            )
+                            if config.verifier_repair_max_requests is not None
+                            else None
                         )
+                        repair_uninstall: Callable[[], None] | None = None
+                        if repair_budget is not None and hasattr(
+                            session, "install_scoped_request_budget"
+                        ):
+                            repair_uninstall = session.install_scoped_request_budget(repair_budget)
+                        try:
+                            await _prompt_with_recovery(
+                                challenge,
+                                images=[screen_img] if screen_img is not None else None,
+                                repair_budget=repair_budget,
+                            )
+                        finally:
+                            if repair_uninstall is not None:
+                                repair_uninstall()
+                        repair_used = (
+                            repair_budget.used
+                            if repair_budget is not None and repair_budget.used > 0
+                            else max(0, request_count - repair_requests_before)
+                        )
+                        repair_hit = bool(repair_budget is not None and repair_budget.exhausted)
+                        # Record repair attempt honestly on the Round-1 verdict
+                        # row while retaining its findings/status verbatim.
+                        verdict_record["repair_attempted"] = True
+                        verdict_record["repair_requests"] = repair_used
+                        verdict_record["repair_budget_hit"] = repair_hit
+                        if repair_hit:
+                            repair_stopped_at_budget = True
+                            break
             except RequestAdmissionRefused as refusal:
                 if admission is None or admission.stop is None:
                     raise
@@ -1941,6 +2061,9 @@ async def run_guest_worker(
         elif admission is not None and admission.stop is not None:
             status = "budget_cap"
             terminal_reason = admission.stop.reason
+        elif repair_stopped_at_budget:
+            status = "completed"
+            terminal_reason = "repair-request-budget"
         elif not _turn_ended_cleanly(last_agent_end):
             status = "failed"
             terminal_reason = _extract_stop_reason(last_agent_end) or "turn-error"

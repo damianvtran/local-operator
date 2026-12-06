@@ -150,7 +150,9 @@ from local_operator.imaging import (
     IMAGE_JPEG_QUALITY,
     IMAGE_MAX_BYTES,
     IMAGE_MAX_PIXELS,
+    PNG_WIRE_COMPRESS_MIN_BYTES,
     bound_image_for_model,
+    maybe_compress_opaque_png_to_jpeg,
 )
 from local_operator.interpreter import python_argv, session_python_argv
 from local_operator.media import ImageInfo, sniff_image_file
@@ -2873,6 +2875,7 @@ def _configured_memory_budget(override_mb: float | None) -> memory_guard.Budget:
     limit_mb = memory_guard.BASH_MEMORY_LIMIT_MB_DEFAULT
     soft_fraction = memory_guard.BASH_MEMORY_SOFT_FRACTION_DEFAULT
     enabled = memory_guard.BASH_MEMORY_ENABLED_DEFAULT
+    physical_cap_fraction = memory_guard.BASH_MEMORY_PHYSICAL_CAP_FRACTION_DEFAULT
     try:
         config = ConfigManager(config_dir())
         mode = config.get_nested_value(memory_guard.BASH_MEMORY_MODE_PATH, mode)
@@ -2881,6 +2884,9 @@ def _configured_memory_budget(override_mb: float | None) -> memory_guard.Budget:
             memory_guard.BASH_MEMORY_SOFT_FRACTION_PATH, soft_fraction
         )
         enabled = config.get_nested_value(memory_guard.BASH_MEMORY_ENABLED_PATH, enabled)
+        physical_cap_fraction = config.get_nested_value(
+            memory_guard.BASH_MEMORY_PHYSICAL_CAP_FRACTION_PATH, physical_cap_fraction
+        )
     except Exception:  # noqa: BLE001 — config trouble must never block a command
         pass
     # Guard the TYPES as well as the values: a hand-edited config.yml can hold a
@@ -2896,6 +2902,12 @@ def _configured_memory_budget(override_mb: float | None) -> memory_guard.Budget:
         ),
         override_mb=override_mb,
         enabled=enabled if isinstance(enabled, bool) else memory_guard.BASH_MEMORY_ENABLED_DEFAULT,
+        physical_cap_fraction=(
+            float(physical_cap_fraction)
+            if isinstance(physical_cap_fraction, (int, float))
+            and not isinstance(physical_cap_fraction, bool)
+            else memory_guard.BASH_MEMORY_PHYSICAL_CAP_FRACTION_DEFAULT
+        ),
     )
 
 
@@ -5051,6 +5063,20 @@ async def execute_bash(
         return _validation_error(tool_call_id, "bash", exc)
     if not params.command.strip():
         return _error(tool_call_id, "bash", "command must be a non-empty string")
+    # Background jobs require the ``jobs`` tool in the session's active surface
+    # so detached work stays observable and cancellable. Standalone/direct
+    # contexts default to True; ``Session._build_tool_context`` sets False when
+    # ``jobs`` is absent.
+    allow_bg = True if context is None else bool(getattr(context, "allow_background_jobs", True))
+    if params.background and not allow_bg:
+        return _error(
+            tool_call_id,
+            "bash",
+            "background=true is unavailable because this session has no `jobs` tool; "
+            "re-run synchronously without `background` "
+            "(set `timeout` if the command needs longer).",
+            details={FAULT_KEY: FAULT_INVALID_ARGUMENTS},
+        )
 
     # Unbounded-search interception: a recursive grep/find from the repository
     # root walks vendored and generated trees that cannot hold the answer.
@@ -5956,6 +5982,9 @@ async def execute_bash(
             else max(deadline - loop.time(), 0.0)
         )
         effective_timeout = detached_timeout if detached_timeout is not None else params.timeout
+        from local_operator.guardrails.removals import CURRENT_SETTLEMENT
+
+        removal = CURRENT_SETTLEMENT.get()
 
         async def _detached(job_id: str, job_signal: Any, report_progress: Any) -> str:
             # Owns the process from here: waits with the ORIGINAL timeout
@@ -6090,6 +6119,9 @@ async def execute_bash(
                 # job row settles as cancelled rather than completed/failed.
                 await cleanup(kill=True)
                 raise
+            finally:
+                if removal is not None:
+                    removal.finish()
 
             out, err = await asyncio.to_thread(
                 _decode_and_redact_streams, stdout_chunks, stderr_chunks, context
@@ -6171,6 +6203,8 @@ async def execute_bash(
             for reader in readers:
                 if not reader.done():
                     reader.cancel()
+            if removal is not None:
+                removal.finish()
 
         try:
             bg_job_id = cast(Any, jobs).register(
@@ -6192,6 +6226,8 @@ async def execute_bash(
         except Exception:  # noqa: BLE001 — no manager slot: kill, don't leak
             _kill()
             raise
+        if removal is not None:
+            removal.deferred = True
         # Point the pipe readers at the job BEFORE reporting it, and seed the
         # tail with what the foreground phase already collected, so a peek
         # covers the command's whole life rather than starting from whenever it
@@ -6245,7 +6281,7 @@ async def execute_bash(
             "its result auto-delivers when it finishes.",
         )
 
-    auto_bg_s = _auto_background_seconds()
+    auto_bg_s = _auto_background_seconds() if allow_bg else 0.0
     started = query_started
     try:
         while True:
@@ -6294,7 +6330,8 @@ async def execute_bash(
                 break
             jobs = getattr(context, "jobs", None)
             if (
-                jobs is not None
+                allow_bg
+                and jobs is not None
                 and not getattr(context, "monitor_check", False)
                 and auto_bg_s > 0
                 and params.timeout > auto_bg_s
@@ -6350,8 +6387,8 @@ async def execute_bash(
             _kill()
             raise
         jobs = context.jobs if context is not None else None
-        if jobs is None:
-            # No job manager to own a detached child: kill rather than leak.
+        if jobs is None or not allow_bg:
+            # No job manager or no ``jobs`` tool to observe a detached child: kill rather than leak.
             _kill()
             raise
         if pad_exceeded:
@@ -6785,18 +6822,53 @@ _WRITE_CONFINED_BASH_NOTE = (
 )
 
 
+def without_bash_background_schema(parameters: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of ``bash``'s JSON schema with ``background`` removed.
+
+    Sessions without the ``jobs`` tool cannot observe or cancel detached
+    background jobs, so advertising ``background`` invites models to spawn
+    unreachable jobs.
+    """
+    props = parameters.get("properties")
+    if not isinstance(props, dict) or "background" not in props:
+        return parameters
+    updated = dict(parameters)
+    updated["properties"] = {key: value for key, value in props.items() if key != "background"}
+    required = parameters.get("required")
+    if isinstance(required, list) and "background" in required:
+        updated["required"] = [name for name in required if name != "background"]
+    return updated
+
+
+def sync_bash_tool_background_schema(tool: AgentTool, *, allow_background: bool) -> AgentTool:
+    """Return ``tool`` with ``bash``'s ``background`` parameter omitted when disallowed."""
+    if tool.name != "bash" or allow_background:
+        return tool
+    stripped = without_bash_background_schema(tool.parameters)
+    if stripped is tool.parameters:
+        return tool
+    return tool.model_copy(update={"parameters": stripped})
+
+
 def build_bash_tool(context: ToolContext | None = None) -> AgentTool:
     """The ``bash`` tool; write-confined when ``context`` carries a root.
 
     ``context`` is the construction-time context (``TOOL_BUILDERS``). Only
-    ``shell_write_root`` is read, and only to describe the sandbox and lower
-    the approval tier: enforcement is ``execute_bash``'s, which reads the
-    per-turn context and wraps or refuses on its own. The two cannot disagree
-    in the dangerous direction -- a ``read``-tier schema with an unwrapped
-    executor -- because the scout child's construction and per-turn contexts
-    carry the same root (``harness.subagent``).
+    ``shell_write_root`` and ``allow_background_jobs`` are read to shape the
+    schema/description and approval tier: enforcement is ``execute_bash``'s,
+    which reads the per-turn context and wraps, refuses, or keeps commands
+    synchronous on its own. The two cannot disagree in the dangerous direction
+    -- a ``read``-tier schema with an unwrapped executor -- because the scout
+    child's construction and per-turn contexts carry the same root
+    (``harness.subagent``).
     """
     write_confined = shell_write_confinement_of(context) is not None
+    allow_background = (
+        True if context is None else bool(getattr(context, "allow_background_jobs", True))
+    )
+    parameters = BashParams.model_json_schema()
+    if not allow_background:
+        parameters = without_bash_background_schema(parameters)
     return AgentTool(
         name="bash",
         label="Shell",
@@ -6825,7 +6897,7 @@ def build_bash_tool(context: ToolContext | None = None) -> AgentTool:
             "For multi-step Python, prefer `eval`."
             + (_WRITE_CONFINED_BASH_NOTE if write_confined else "")
         ),
-        parameters=BashParams.model_json_schema(),
+        parameters=parameters,
         # ``read`` ONLY when write-confined: such a call can run inside the
         # write/network-denying sandbox or be refused, never run on the host
         # (``execute_bash``'s ``elif shell_write`` branch). It changes nothing
@@ -8043,6 +8115,40 @@ def _read_file_snapshot(path: Path) -> tuple[int, ImageInfo | None, bytes | None
         limit = READ_IMAGE_LIMIT_BYTES if info else READ_FILE_LIMIT_BYTES
         data = None if size > limit else path.read_bytes()
         return size, info, data
+
+
+def _bound_read_image(data: bytes, info: ImageInfo) -> tuple[bytes, str, str]:
+    """Bound an image for the ``read`` tool and apply guarded wire PNG->JPEG compression.
+
+    Keeps :func:`bound_image_for_model` untouched for generic callers while
+    giving the model-view ``read`` path the same >=64 KiB opaque PNG->JPEG
+    wire compression (at identical dimensions, >=2x reduction, line-art safe)
+    that MCP screenshots receive. Updates the summary caption honestly so the
+    model sees the actual wire MIME, compressed byte count, preserved
+    dimensions, and original on-disk source metadata.
+    """
+    payload, wire_mime, summary = bound_image_for_model(data, info)
+    if wire_mime != "image/png" or len(payload) < PNG_WIRE_COMPRESS_MIN_BYTES:
+        return payload, wire_mime, summary
+    jpeg_bytes = maybe_compress_opaque_png_to_jpeg(payload, max_pixels=READ_IMAGE_MAX_PIXELS)
+    if jpeg_bytes is None:
+        return payload, wire_mime, summary
+    head, sep, tail = summary.partition("; ")
+    parts = head.split(", ")
+    if len(parts) == 3 and parts[0] == "image/png":
+        dims = parts[1]
+        new_head = f"image/jpeg, {dims}, {len(jpeg_bytes)} bytes"
+        if tail.startswith("source "):
+            new_summary = f"{new_head}; {tail}"
+        else:
+            source_dims = f"{info.width}x{info.height}" if info.width and info.height else dims
+            source_clause = f"source {source_dims} {info.mime_type}"
+            new_summary = (
+                f"{new_head}; {source_clause}; {tail}" if sep else f"{new_head}; {source_clause}"
+            )
+    else:
+        new_summary = f"image/jpeg, {len(jpeg_bytes)} bytes; source {info.mime_type}"
+    return jpeg_bytes, "image/jpeg", new_summary
 
 
 def _decode_text_lines(data: bytes) -> tuple[str, list[str]]:
@@ -10816,7 +10922,7 @@ async def _read_path(
 
     if info:
         try:
-            payload, wire_mime, summary = await asyncio.to_thread(bound_image_for_model, data, info)
+            payload, wire_mime, summary = await asyncio.to_thread(_bound_read_image, data, info)
         except ValueError as exc:
             # A text error, never an image block. Forwarding undecodable bytes
             # gets a 400 from the provider that no retry clears, because the
@@ -36170,10 +36276,9 @@ def _task_tool_description(model_choice: bool) -> str:
     # (scripts/bench_context_budget.py) and why this wording is compressed
     # rather than merely complete.
     return (
-        "Launch background subagents — one, or a concurrent batch "
-        "('tasks' + shared 'context') in one call. 'agent' names a "
-        "vetted-guidance role (reviewer, coder, architect, manager, "
-        "designer, scout — see the `agent` tool). "
+        "Launch background subagents ('tasks'+'context' batches) when "
+        "independent work justifies fresh-context cost or team policy requires it. "
+        "Roles: reviewer, coder, architect, manager, designer, scout. "
         f"{effort}"
     )
 
@@ -38382,12 +38487,7 @@ def _coerce_hub_to(value: Any) -> Any:
 class HubParams(BaseModel):
     model: str | None = Field(
         default=None,
-        description=(
-            # Trimmed again in review round 2 (context-budget CI was 3 tokens
-            # over): same facts, the tool:// ops table carries the detail.
-            "resume/set_model. Omit: role/tier default. 'inherit': the parent's, "
-            "skipping role pins; provider/model-id pins this run."
-        ),
+        description="resume/set_model: 'inherit' or provider/model-id.",
     )
 
     @field_validator("model")
@@ -38399,42 +38499,17 @@ class HubParams(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    # The per-op breakdown USED to live here (list/peek/send/ask/steer/pause/
-    # cancel/resume, each with its semantics) at ~260 billed tokens on every
-    # request. It moved to the tool:// doc's ops table in the slimming wave
-    # (audit items 2+3): `read tool://hub` renders the same blurbs, and the
-    # tool description above already names every verb at a fraction of the
-    # cost. The enum literals stay, so a reader still learns the op set here.
+    # Per-op semantics live in ``tool://hub`` (``TOOL_NOTES["hub"]``); keep
+    # wire descriptions terse because this schema rides every request.
     op: Literal[
         "list", "peek", "send", "ask", "steer", "pause", "cancel", "resume", "set_model"
-    ] = Field(description="The verb to run.")
+    ] = Field(description="Op.")
     # ``set_model`` (2026-11 quota incident): switch a RUNNING child in place.
-    # Two fields, kept terse because this schema rides every request of the
-    # top session and of every delegating child; the contract lives in the
-    # tool:// ops table. ``effort`` is a reasoning LEVEL on the chosen model,
-    # not a task tier: the child is already running, there is no launch to
-    # route through a tier.
-    effort: str | None = Field(
-        default=None, description="set_model: reasoning level, or lo|med|hi tier."
-    )
-    cascade: bool = Field(default=False, description="set_model: also running descendants.")
-    # A plain array, NOT ``str | list[str]``: pydantic renders a union as
-    # ``anyOf``, and this module's schemas reach Gemini verbatim as
-    # ``function_declarations`` (providers/clients.py builds the body with
-    # ``tool.parameters`` untouched). A construct one provider rejects would
-    # fail every request in the session, not just the hub call — no builtin
-    # here uses a non-nullable anyOf, and this is not the tool to be first.
-    # Nullable rather than absent for op='list', which addresses nobody. The
-    # anyOf this renders is the NULLABLE kind (``[array, null]``), the same
-    # shape ``message`` below has always had and the one every provider in the
-    # matrix accepts; the construct the comment above warns about is a
-    # non-nullable union of two real types.
+    effort: str | None = Field(default=None, description="set_model: level or lo|med|hi.")
+    cascade: bool = Field(default=False, description="set_model: + descendants.")
     to: list[str] | None = Field(
         default=None,
-        description=(
-            "Job ids (see 'hub op=list'), labels, or [\"all\"] (every running "
-            "subagent); 'ask'/'peek' take exactly one. Omit for list."
-        ),
+        description='Job ids/labels or ["all"] (1 for ask/peek; omit for list).',
     )
 
     # Models that serialize the array themselves send ``to`` as a string (a
@@ -38447,11 +38522,7 @@ class HubParams(BaseModel):
 
     message: str | None = Field(
         default=None,
-        description=(
-            # Trimmed with the set_model fields (context budget): same facts.
-            "Body: required for send/ask/steer/resume; pause/cancel record it as "
-            "why the child ended."
-        ),
+        description="Message or pause/cancel reason.",
     )
     timeout_ms: int = Field(
         # The default is a BUDGET for a busy child to finish its current step
@@ -38464,19 +38535,16 @@ class HubParams(BaseModel):
         default=300_000,
         gt=0,
         le=600_000,
-        description="op='ask' only: how long to wait for the answer.",
+        description="ask: wait ms.",
     )
     range: str | None = Field(
         default=None,
-        description=(
-            "op='peek': transcript steps to read, as 'start-end' or 'start[-]' "
-            "(1-based, stable across peeks); steps= reads the last N."
-        ),
+        description="peek: 1-based steps ('start-end' or 'start-').",
     )
     steps: int | None = Field(
         default=None,
         ge=1,
-        description=("op='peek': the last N steps (overrides range; default 5)."),
+        description="peek: last N steps (default 5).",
     )
 
 
@@ -38485,9 +38553,7 @@ class HubChildParams(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    message: str = Field(
-        description="What to tell the parent agent. Answers its question when it asked one."
-    )
+    message: str = Field(description="Message to parent.")
 
     # Children see the PARENT's hub tool in their own transcripts (the parent
     # used it to launch and message them) and a large share of them mirror the
@@ -39340,10 +39406,8 @@ def build_hub_tool(context: ToolContext) -> AgentTool | None:
             name="hub",
             label="Message parent",
             description=(
-                "Send a message to the parent agent that delegated this task. Use it to "
-                "answer a question it asked you, or to report unprompted that you are "
-                "blocked, that the task is wrong, or that you found something it needs "
-                "to know now rather than at the end."
+                "Message the parent agent to answer its question or report a blocker "
+                "or urgent finding."
             ),
             parameters=HubChildParams.model_json_schema(),
             # A child talking to its own parent starts nothing and touches
@@ -39359,13 +39423,8 @@ def build_hub_tool(context: ToolContext) -> AgentTool | None:
         label="Subagent hub",
         describe_approval=_describe_hub_approval,
         description=(
-            "Talk to and control the subagents you launched with 'task': list them all "
-            "with their status (including finished, failed and paused ones 'jobs' no "
-            "longer shows), send a note, ask one a question and get its answer (use "
-            "this to find out whether a quiet child is stuck), steer one onto a "
-            "different course, pause one so it can be picked up later, cancel one, or "
-            "resume a stopped, paused or failed one (or a whole batch of them at once) "
-            "against its own transcript so it continues where it left off."
+            "Inspect, message, control, or resume subagents launched with 'task'. "
+            "Read tool://hub for op details."
             + (
                 # Only a delegating child reads this; the top session's
                 # description (a cache-prefix string) is unchanged.

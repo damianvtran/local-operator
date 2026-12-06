@@ -718,13 +718,20 @@ async def _build_session(
         factory_args.birth_effort = spec.birth_effort
         factory_args.prefer_birth_effort = True
     try:
+        create_kwargs: dict[str, Any] = {
+            "has_ui": mode == "attach",
+            "cwd": str(roots.cwd_path),
+            "world_root": world_root,
+        }
+        if not spec.include_tool_intent:
+            create_kwargs["include_tool_intent"] = False
+        if not spec.include_resources_catalog:
+            create_kwargs["include_resources_catalog"] = False
         session: Any = await create_session(
             factory_args,
             config_manager,
             agent_registry,
-            has_ui=(mode == "attach"),
-            cwd=str(roots.cwd_path),
-            world_root=world_root,
+            **create_kwargs,
         )
     except HostingNotConfiguredError as error:
         if mode != "attach":
@@ -830,7 +837,14 @@ async def _build_session(
                 )
             )
     if inventory is not None:
-        session.set_tool_inventory(inventory, unattended=spec.approvals.stands_as_approval)
+        if spec.respect_tool_deferral:
+            session.set_tool_inventory(
+                inventory,
+                unattended=spec.approvals.stands_as_approval,
+                respect_deferral=True,
+            )
+        else:
+            session.set_tool_inventory(inventory, unattended=spec.approvals.stands_as_approval)
     if spec.goal is not None:
         session.set_goal(spec.goal)
     if spec.name is not None:
@@ -1010,6 +1024,7 @@ def open_session(
     mode: Literal["own"] = "own",
     allow_multi_root: bool = False,
     verbose: bool = False,
+    warm_tool_prefix: bool = False,
 ) -> AbstractAsyncContextManager[OwningSessionProtocol]: ...
 
 
@@ -1043,6 +1058,7 @@ async def open_session(
     mode: Literal["own", "attach"] = "own",
     allow_multi_root: bool = False,
     verbose: bool = False,
+    warm_tool_prefix: bool = False,
 ) -> AsyncIterator["SessionProtocol"]:
     """Open a session against explicit ``roots``; yield it; dispose on exit.
 
@@ -1060,6 +1076,12 @@ async def open_session(
     subscription. Configure a handler in your app (for example,
     ``logging.basicConfig()`` in a standalone script), then enable INFO with
     ``logging.getLogger("local_operator.sdk").setLevel(logging.INFO)``.
+
+    Experimental (owner only): ``warm_tool_prefix=True`` may re-offer a
+    previously published built-in ``library`` schema at a matching native
+    Bedrock Messages dispatch. It is not discovery, permission restore, or a
+    guaranteed cache hit. Declared tools, multi-root/ambient sessions, worlds
+    with MCP configured, and opaque credential namespaces are ineligible.
 
     The environment is scoped to ``roots`` for the whole ``async with`` body:
     construction, the caller's turns, and every lazy resolver in between see
@@ -1082,7 +1104,7 @@ async def open_session(
             from local_operator.i18n.keys import wire_errors_sdk_spec
 
             raise SessionSpecError(spec_refusal_text(wire_errors_sdk_spec.attach_resume_required()))
-        _refuse_attach_extras(spec)
+        _refuse_attach_extras(spec, warm_tool_prefix=warm_tool_prefix)
     else:
         _guard_agent_shell()
 
@@ -1097,9 +1119,14 @@ async def open_session(
             _check_resolved_roots(roots)
             session = await _build_session(spec, roots, mode=mode, world_root=world_root)
             unsub_trace: Callable[[], None] | None = None
+            prefix_hint = None
             try:
                 if mode == "own":
                     _assert_session_dir_under_root(session, roots)
+                    if warm_tool_prefix and not allow_multi_root:
+                        from local_operator.session.warm_tool_prefix import enrol
+
+                        prefix_hint = enrol(session, spec, roots, world_root)
                 if verbose:
                     unsub_trace = trace_events(session)
                 yield session
@@ -1107,6 +1134,9 @@ async def open_session(
                 try:
                     if unsub_trace is not None:
                         unsub_trace()
+                    if prefix_hint is not None:
+                        # Persist while the owner still holds the session lease.
+                        prefix_hint.close()
                 finally:
                     await session.dispose()
 
@@ -1116,7 +1146,7 @@ async def open_session(
 _DEFAULT_MCP_READY_TIMEOUT_S = SessionSpec.__dataclass_fields__["mcp_ready_timeout_s"].default
 
 
-def _refuse_attach_extras(spec: SessionSpec) -> None:
+def _refuse_attach_extras(spec: SessionSpec, *, warm_tool_prefix: bool = False) -> None:
     """Attach opens a viewer; nothing but ``resume`` may be set on the spec.
 
     A viewer observes and steers a session someone else owns. Attaching a team,
@@ -1151,6 +1181,8 @@ def _refuse_attach_extras(spec: SessionSpec) -> None:
     # setting would never be consulted, so only the default passes.
     if spec.mcp_ready_timeout_s != _DEFAULT_MCP_READY_TIMEOUT_S:
         set_fields.append("mcp_ready_timeout_s")  # i18n: ignore spec field identifier
+    if warm_tool_prefix:
+        set_fields.append("warm_tool_prefix")  # i18n: ignore SDK keyword identifier
     occupancy = [
         name
         for name, value in (
@@ -1172,6 +1204,12 @@ def _refuse_attach_extras(spec: SessionSpec) -> None:
     # who spells it out is indistinguishable from one who does not — and every
     # other preset (auto/declared/callback) is refused, each enum value covered
     # by the parametrized attach test.
+    if spec.respect_tool_deferral:
+        set_fields.append("respect_tool_deferral")  # i18n: ignore spec field identifier
+    if not spec.include_tool_intent:
+        set_fields.append("include_tool_intent")  # i18n: ignore spec field identifier
+    if not spec.include_resources_catalog:
+        set_fields.append("include_resources_catalog")  # i18n: ignore spec field identifier
     if spec.approvals != ApprovalPolicy.refuse():
         set_fields.append("approvals")
     if spec.yolo or spec.train or spec.workstream or set_fields:
@@ -1208,6 +1246,7 @@ def _refuse_spawn_extras(spec: SessionSpec) -> None:
             ("team", spec.team),
             ("profile", spec.profile),
             ("tools", spec.tools),
+            ("respect_tool_deferral", spec.respect_tool_deferral),
             ("name", spec.name),
             ("goal", spec.goal),
             ("world_root", spec.world_root),
@@ -1216,6 +1255,10 @@ def _refuse_spawn_extras(spec: SessionSpec) -> None:
         if value not in (None, False)
     ]
     # Post-open state like the rest: no channel carries it to a NEW child.
+    if not spec.include_tool_intent:
+        blockers.append("include_tool_intent")  # i18n: ignore spec field identifier
+    if not spec.include_resources_catalog:
+        blockers.append("include_resources_catalog")  # i18n: ignore spec field identifier
     if spec.mcp_ready_timeout_s != _DEFAULT_MCP_READY_TIMEOUT_S:
         blockers.append("mcp_ready_timeout_s")  # i18n: ignore spec field identifier
     output_fields = [

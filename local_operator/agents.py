@@ -995,7 +995,7 @@ class AgentRegistry:
             return AgentData.model_validate(agent_data)
 
         for agent_dir in self.agents_dir.iterdir():
-            if not agent_dir.is_dir():
+            if agent_dir.name.startswith(".") or not agent_dir.is_dir():
                 continue
 
             agent_config_file = agent_dir / "agent.yml"
@@ -1171,14 +1171,50 @@ class AgentRegistry:
             agent_metadata.name
         )
 
-        # Add to in-memory agents
-        self._agents[agent_metadata.id] = agent_metadata
-
-        # Create agent directory if it doesn't exist
+        # Stage brand-new agent directories under a dot-prefixed temp dir inside
+        # ``agents_dir`` and publish atomically via ``os.replace`` (matching
+        # ``TeamRegistry``). Creating ``agents/<id>/`` before ``agent.yml`` lands
+        # lets concurrent readers — including the desktop feed's authoring probe
+        # — observe a half-created row and emit two authoring revisions for one
+        # create, or leave a visible half-created directory on write failure.
+        data_filenames = (
+            "conversation.jsonl",
+            "execution_history.jsonl",
+            "learnings.jsonl",
+            "schedules.jsonl",  # Added schedules.jsonl
+        )
         if not agent_dir.exists():
-            agent_dir.mkdir(parents=True, exist_ok=True)
+            self.agents_dir.mkdir(parents=True, exist_ok=True)
+            staging_dir = Path(
+                tempfile.mkdtemp(prefix=f".{agent_metadata.id}.", dir=self.agents_dir)
+            )
+            try:
+                try:
+                    _write_text_atomically(
+                        staging_dir / "agent.yml",
+                        yaml.dump(agent_metadata.model_dump(), default_flow_style=False),
+                    )
+                except Exception as e:
+                    raise Exception(f"Failed to save agent metadata: {str(e)}") from e
+                try:
+                    for filename in data_filenames:
+                        (staging_dir / filename).touch()
+                except Exception as e:
+                    raise Exception(f"Failed to create agent files: {str(e)}") from e
+                try:
+                    os.replace(staging_dir, agent_dir)
+                except Exception as e:
+                    raise Exception(f"Failed to save agent metadata: {str(e)}") from e
+            except BaseException:
+                shutil.rmtree(staging_dir, ignore_errors=True)
+                raise
+            _AGENT_YAML_CACHE.invalidate(agent_dir / "agent.yml")
+            self._agents[agent_metadata.id] = agent_metadata
+            return agent_metadata
 
-        # Save agent metadata to agent.yml
+        # Existing agent directory: update metadata atomically in place and ensure
+        # the empty data files exist.
+        self._agents[agent_metadata.id] = agent_metadata
         try:
             _write_text_atomically(
                 agent_dir / "agent.yml",
@@ -1187,23 +1223,17 @@ class AgentRegistry:
             _AGENT_YAML_CACHE.invalidate(agent_dir / "agent.yml")
         except Exception as e:
             # Remove from in-memory if file save fails
-            self._agents.pop(agent_metadata.id)
+            self._agents.pop(agent_metadata.id, None)
             raise Exception(f"Failed to save agent metadata: {str(e)}")
 
-        # Create empty data files
         try:
-            for filename in [
-                "conversation.jsonl",
-                "execution_history.jsonl",
-                "learnings.jsonl",
-                "schedules.jsonl",  # Added schedules.jsonl
-            ]:
+            for filename in data_filenames:
                 file_path = agent_dir / filename
                 if not file_path.exists():
                     file_path.touch()
         except Exception as e:
             # Clean up metadata if file creation fails
-            self._agents.pop(agent_metadata.id)
+            self._agents.pop(agent_metadata.id, None)
             if agent_dir.exists():
                 shutil.rmtree(agent_dir)
             raise Exception(f"Failed to create agent files: {str(e)}")

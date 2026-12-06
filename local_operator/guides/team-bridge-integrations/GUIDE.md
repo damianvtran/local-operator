@@ -82,14 +82,29 @@ Scopes are a closed set: `alerts:ingest`, `chat:write`, `chat:write.thread`,
    Publishing activates the app, adds it to the channels and seals the bundled
    credential into `secret_name`.
 6. **Verify** with `lop secret describe <NAME>` (existence and description; it
-   never prints the value).
+   never prints the value) or `integrations op=get_app app_id=…` (inspects the
+   app's installations, tokens, and automations — including each automation's
+   `status`, routes, and `ingest_path` — with zero secrets returned).
+7. **For an Automation: wire the source, then turn it on.** Newly created
+   automations start with `status: "off"` so nothing fires before the vendor
+   has the URL and secret. After giving the source its ingest URL and sealed
+   secret (§4), call `integrations op=enable_hook app_id=… hook_id=…`. Like
+   other widening ops, it files one approval card showing the source,
+   automation name, destination channels (routes plus any canary channel),
+   app scopes, and `Credential: none.` — end the turn, and repeat the same
+   call once the user approves to switch it to `"on"`. Calling `enable_hook`
+   on an automation that is already `"on"` short-circuits cleanly without
+   filing a card.
 
 Later changes use the same two steps — call, end the turn, repeat the
-**same** call after the answer: `add_to_channel`, `create_hook`, `mint_token`,
-`rotate_token` (writes over the existing secret with `update`; give the grace
-overlap in `grace_seconds`: 0, 3600 or 86400). `revoke` (a `token_id` or
-`hook_id`) takes effect at once and needs no card; it leaves the local secret in
-place for the user to delete.
+**same** call after the answer: `add_to_channel`, `create_hook`, `enable_hook`,
+`mint_token`, `rotate_token` (writes over the existing secret with `update`;
+give the grace overlap in `grace_seconds`: 0, 3600 or 86400). Narrowing ops
+take effect at once and need no card: `disable_hook` (`app_id` + `hook_id`,
+switches the automation back to `"off"` without deleting it or its secret) and
+`revoke` (a `token_id` or `hook_id`, permanently revokes it on Radient and
+leaves the local secret in place for the user to delete). `list` and `get_app`
+are read-only inspections.
 
 What each answer means for you:
 
@@ -129,10 +144,13 @@ example `${{ secrets.RADIENT_APP_SCRAPER_TOKEN }}`) and sends it as
 `Authorization: Bearer …`.
 
 For an Automation, give the vendor its URL — `https://api.radienthq.com` plus
-the `ingest_path` the tool returned — and its secret through the vendor's own
-secret field, piping from `lop secret get` the same way (e.g. a Terraform or
-Helm value from stdin). The hook id in the URL is not secret; the hook secret
-is.
+the `ingest_path` the tool returned (or from `integrations op=get_app`) — and
+its secret through the vendor's own secret field, piping from `lop secret get`
+the same way (e.g. a Terraform or Helm value from stdin). The hook id in the
+URL is not secret; the hook secret is. Once the vendor is configured, run
+`integrations op=enable_hook app_id=… hook_id=…` (two-step approval) so alerts
+start delivering; pause delivery anytime with `integrations op=disable_hook
+app_id=… hook_id=…`.
 
 ## 5. Safety: app posts are data, responders are the human's choice
 

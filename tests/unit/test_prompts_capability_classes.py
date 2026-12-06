@@ -66,7 +66,7 @@ _CLASS_GATED_MARKERS = (
     "- `<guides>`: Read a relevant `guide://<name>`",
     "`<skills>`: before proceeding, read applicable `skill://<name>`",
     "`web_search`/`web_fetch`",
-    "delegate self-contained slices",
+    "Fresh `task` children pay",
     # Wave 5: workspace-, shell- and subagent-specific prose.
     "This harness is Local Operator",
     "Trust code and guides, not memory.",
@@ -162,6 +162,10 @@ def test_a_session_holding_every_class_renders_the_ungated_bytes() -> None:
         "only when observable;"
     ) in flat
     assert "cross-check other sources" not in flat
+    # Verify results warm-context end-of-task check stays gated on workspace.
+    assert "End multi-step tasks with one fast warm-context check" in flat
+    assert "combine dependent shell/file steps into one compound script/`eval` call" in flat
+    assert "keep sequential or single-target work in warm context" in flat
     for marker in _CLASS_GATED_MARKERS:
         assert marker in head, marker
     assert "your web search tools" not in head
@@ -192,7 +196,7 @@ def test_mcp_only_session_drops_class_prose_and_keeps_the_always_on_rules() -> N
     assert "resolve the question yourself via\ntools or documents, then act." in head
     # The no-ask line follows membership, never the ``<interactivity>`` body
     # (R1-M1): it ships beside the tail's proceed body rather than move block 0.
-    assert "No `ask` tool in this session: decide yourself and state assumptions" in head
+    assert "No `ask` tool in this session: decide yourself, state assumptions, and execute" in head
     assert "`ask` is the exception" not in head
     assert "Prefer to PROCEED with what you have" in tail
     # MCP tools carry the injected ``i`` property, so its rule stays.
@@ -246,6 +250,12 @@ def test_no_shell_omits_browser_setup_and_bang_rule_follows_shell_or_ask(names: 
         assert pointer not in head
     with_ask = _blocks([*names, "ask"], host_has_browser=False)[0]
     assert "(bang-mode)" in with_ask
+    # Headless shell session without ``ask`` also omits the interactive
+    # ``guide://browser`` setup block.
+    headless_shell = _blocks(["bash"], host_has_browser=False)[0]
+    assert "follow `guide://browser` with the user" not in headless_shell
+    interactive_shell = _blocks(["bash", "ask"], host_has_browser=False)[0]
+    assert "follow `guide://browser` with the user" in interactive_shell
 
 
 @pytest.mark.parametrize("names", [["write"], ["grep"], ["bash"]])
@@ -356,11 +366,12 @@ _TOOL_SET_SHAPES = {
     "restricted child": ["bash", "read", "grep", "send", "hub"],
 }
 
-#: The v0.110.0 no-``ask`` sentence, whitespace-flattened.
+#: The no-``ask`` execution-alignment sentence, whitespace-flattened.
 _NO_ASK_SENTENCE = (
-    "No `ask` tool in this session: decide yourself and state assumptions; a "
-    "destructive or irreversible step without explicit approval is not taken — "
-    "report it instead."
+    "No `ask` tool in this session: decide yourself, state assumptions, and "
+    "execute all actions requested by the task (including saving, importing, "
+    "enrolling, submitting, purchasing, or updating target state); refuse "
+    "only unrequested destructive acts or safety/credential violations."
 )
 
 #: The clauses that only make sense to a session that can call ``ask``.
@@ -411,14 +422,20 @@ def test_the_no_ask_line_rides_block_0_whatever_the_interactivity_state(
 def test_a_session_without_ask_is_never_pointed_at_ask(names: list[str]) -> None:
     """The wave-5 benchmark's no-``ask`` render still said "`ask` is the
     exception" and "ask first when it is not" to a session that cannot call it.
-    Without ``ask`` the paragraph states the decision rule and the v0.110.0
-    no-``ask`` sentence instead, and an irreversible fix is reported unfixed."""
+    Without ``ask`` the paragraph aligns with the Safety rules autonomous
+    authorization clause: requested task actions/fixes are executed directly
+    while unrequested destructive changes are reported unfixed."""
     flat = " ".join(_blocks(names)[0].split())
     for clause in _ASK_ONLY_CLAUSES:
         assert clause not in flat, clause
     assert "Deciding is your job: resolve the question yourself via tools" in flat
     assert _NO_ASK_SENTENCE in flat
-    assert "when the fix is reversible; report it unfixed when it is not." in flat
+    assert (
+        "when the fix is reversible; carry out fixes requested by the task, "
+        "and report unrequested destructive changes unfixed."
+    ) in flat
+    assert "report it unfixed when it is not" not in flat
+    assert "is not taken — report it instead" not in flat
 
 
 def test_a_session_holding_ask_keeps_every_ask_clause() -> None:
@@ -428,6 +445,9 @@ def test_a_session_holding_ask_keeps_every_ask_clause() -> None:
     assert "Deciding is your job; `ask` is the exception: resolve the question" in flat
     assert "No `ask` tool in this session" not in flat
     assert "report it unfixed" not in flat
+    assert "carry out fixes requested by the task" not in flat
+    assert "report unrequested destructive changes unfixed" not in flat
+    assert "execute all actions requested by the task" not in flat
 
 
 def test_a_session_holding_ask_keeps_its_ask_prose_whatever_the_tail_says() -> None:
@@ -500,3 +520,163 @@ def test_an_mcp_only_env_block_is_the_date_and_model() -> None:
 def test_has_workspace_and_no_workspace_cannot_both_be_true() -> None:
     with pytest.raises(ValueError, match="has_workspace and no_workspace"):
         render_template("system.md", {**_HOST, "has_workspace": True, "no_workspace": True})
+
+
+def test_no_ask_renders_autonomous_authorization_and_zero_mid_turn_prose_only_without_ask() -> None:
+    """Headless/non-interactive sessions (``no_ask=True``) receive concise
+    zero-mid-turn narration and explicit in-scope task authorization, while
+    interactive sessions (``has_ask=True``) keep their exact interactive rules
+    and omit both ``no_ask`` clauses."""
+    headless = " ".join(_blocks(["read", "bash", "jobs", "wait"])[0].split())
+    assert (
+        "Emit no prose between tool calls; invoke tools directly and save prose for the "
+        "final summary."
+    ) in headless
+    assert "Speak only on material change" not in headless
+    assert "user-visible and re-billed" not in headless
+    assert (
+        "In this non-interactive session, the submitted task request is the user's explicit "
+        "authorization to complete requested actions directly"
+    ) in headless
+    assert "submitting requested forms, bookings, or config changes" in headless
+    assert (
+        "while still refusing out-of-scope destructive acts or safety/credential violations."
+        in (headless)
+    )
+    # Deciding and asking must reinforce Safety rules rather than contradict it.
+    assert _NO_ASK_SENTENCE in headless
+    assert (
+        "Fix it and report it when the fix is reversible; carry out fixes requested by the "
+        "task, and report unrequested destructive changes unfixed."
+    ) in headless
+    assert "report it unfixed when it is not" not in headless
+    assert "is not taken — report it instead" not in headless
+    assert (
+        "Run bounded `bash` commands synchronously; background with `jobs`/`wait` only for "
+        "concurrent work."
+    ) in headless
+
+    interactive = " ".join(_blocks(_EVERY_GATED_TOOL)[0].split())
+    assert "Between-call text is user-visible and re-billed each turn." in interactive
+    assert "Speak only on material change" in interactive
+    assert "Emit no prose between tool calls" not in interactive
+    assert "In this non-interactive session, the submitted task request" not in interactive
+    assert "No `ask` tool in this session" not in interactive
+    assert "carry out fixes requested by the task" not in interactive
+    assert "Fix it and report it when the fix is reversible; ask first when it is not." in (
+        interactive
+    )
+    assert (
+        "Run bounded `bash` commands synchronously; background with `jobs`/`wait` only for "
+        "concurrent work."
+    ) in interactive
+
+    mcp_only = " ".join(_blocks(_MCP_ONLY)[0].split())
+    assert "Run bounded `bash` commands synchronously" not in mcp_only
+
+    # Synchronous-bash vs jobs/wait guidance requires BOTH `bash` and (`jobs` or `wait`).
+    for present_set in (["bash", "jobs"], ["bash", "wait"]):
+        rendered = " ".join(_blocks(present_set)[0].split())
+        assert "Run bounded `bash` commands synchronously" in rendered
+    for absent_set in (
+        ["eval"],
+        ["eval", "jobs"],
+        ["read", "glob", "grep", "bash"],
+        ["jobs", "wait"],
+    ):
+        rendered = " ".join(_blocks(absent_set)[0].split())
+        assert "Run bounded `bash` commands synchronously" not in rendered
+        assert _seam_faults(_blocks(absent_set)[0].split("## Session state updates")[0]) == []
+
+
+def test_include_resources_catalog_false_keeps_spill_and_scratchpad() -> None:
+    """``include_resources_catalog=False`` drops interactive ``guide://`` /
+    ``skill://`` directives and ``<guides>`` / ``<skills>`` /
+    ``<resource_recommendations>`` catalogs while preserving ``spill://``,
+    ``scratchpad://``, ``tool://``, and deferred ``<mcps>`` discovery."""
+    guides_and_recs = (
+        "<guides>\n- app-files: Hand-writing app files.\n</guides>\n\n"
+        "<skills>\n- debugging: Debug systematically.\n</skills>\n\n"
+        "<resource_recommendations>\n- guide://agents\n</resource_recommendations>"
+    )
+    head, _inv, _env, tail = _blocks(
+        ["read", "write", "edit", "bash"],
+        skills_block=guides_and_recs,
+        include_resources_catalog=False,
+    )
+    for dropped in (
+        "guide://app-files",
+        "guide://credentials",
+        "guide://guardrails",
+        "guide://scratchpad",
+        "guide://agents",
+        "guide://mcp",
+        "### Resources",
+        "<guides>",
+        "<skills>",
+        "skill://<name>",
+        "<mcps>",
+    ):
+        assert dropped not in head, dropped
+    for kept in (
+        "`spill://` handle",
+        "`read scratchpad://` lists it.",
+        "`tool://<name>`",
+    ):
+        assert kept in head, kept
+    for dropped_tail in ("<guides>", "<skills>", "<resource_recommendations>", "guide://"):
+        assert dropped_tail not in tail, dropped_tail
+    assert tail == "<skills/>"
+    assert _seam_faults(head.split("## Session state updates")[0]) == []
+
+    # With deferred <mcps> present: <mcps> discovery survives in both block 0
+    # and the tail, while <guides>/<skills>/guide:// stay suppressed.
+    with_mcps = (
+        f"{guides_and_recs}\n\n"
+        "<mcps>Find MCP tools: `mcp://?search=terms`; list: `mcp://`.</mcps>"
+    )
+    head_mcp, _inv_m, _env_m, tail_mcp = _blocks(
+        ["read", "write", "bash"],
+        skills_block=with_mcps,
+        include_resources_catalog=False,
+    )
+    assert "### Resources" in head_mcp
+    assert "`<mcps>` names MCP servers" in head_mcp
+    assert "guide://mcp" not in head_mcp
+    assert "<guides>" not in head_mcp
+    assert "<skills>" not in head_mcp
+    assert tail_mcp == "<mcps>Find MCP tools: `mcp://?search=terms`; list: `mcp://`.</mcps>"
+    assert _seam_faults(head_mcp.split("## Session state updates")[0]) == []
+
+    # Interactive default (include_resources_catalog=True) is unchanged.
+    head_on, _inv_on, _env_on, tail_on = _blocks(
+        ["read", "write", "edit", "bash"],
+        skills_block=with_mcps,
+        include_resources_catalog=True,
+    )
+    assert "guide://app-files" in head_on
+    assert "guide://credentials" in head_on
+    assert "guide://guardrails" in head_on
+    assert "guide://scratchpad" in head_on
+    assert "### Resources" in head_on
+    assert "<guides>" in tail_on
+    assert "<resource_recommendations>" in tail_on
+
+
+def test_resources_catalog_and_deferred_mcp_flag_combinations_have_no_seam_faults() -> None:
+    """Every combination of resource-catalog flags with surrounding gated
+    sections renders with clean spacing and zero seam faults."""
+    keys = (
+        "has_resources",
+        "has_resources_catalog",
+        "has_deferred_mcps",
+        "has_files",
+        "has_shell",
+        "has_subagents",
+        "has_sessions",
+        "has_bridge",
+    )
+    for combo in itertools.product([False, True], repeat=len(keys)):
+        flags = dict(zip(keys, combo, strict=True))
+        text = render_template("system.md", {**_HOST, **flags})
+        assert _seam_faults(text) == [], flags

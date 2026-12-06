@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+from local_operator.config import ConfigManager
 from local_operator.paths import CONFIG_DIR_ENV
 from local_operator.tui.app import OperatorApp
 from local_operator.tui.widgets.transcript import NoticeKind
@@ -553,6 +554,9 @@ async def test_3928_tui_session_and_machine_auto_both_cover_a_latched_session(
     get the SAME outcome once the session latches, and ``/approvals`` and the
     band say what is in effect. Before the fix ``session`` parked a card while
     ``/approvals`` still said auto."""
+    if scope == "global":
+        # The machine grant must come from saved Auto, not a fresh fallback.
+        ConfigManager(config_dir).set_config_value("tool_approval_mode", "auto")
     session = _LatchingSession()
     app = OperatorApp(lambda: _factory(session))
     async with app.run_test(size=(120, 40)) as pilot:

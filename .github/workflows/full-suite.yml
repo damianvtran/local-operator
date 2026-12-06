@@ -849,7 +849,9 @@ jobs:
       - name: Run the serial controls once (shard 0)
         id: serial_controls
         if: matrix.shard == 0 && needs.changes.outputs.run_serial_controls != 'false' && needs.precondition.outputs.run_serial_controls != 'false'
-        timeout-minutes: 7
+        # Measured at 8-11 s across recent main runs; 2 minutes (120 s) leaves
+        # >10x headroom while avoiding reserving 28 test-minutes of idle load on shard 0.
+        timeout-minutes: 2
         env:
           LOCAL_OPERATOR_SHARD_MEMORY_DIR: ${{ runner.temp }}/lo-shard-memory/${{ matrix.python-version }}-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
           RUN_COVERAGE: ${{ needs.precondition.outputs.release_bump_batch == 'true' && 'false' || needs.changes.outputs.run_coverage }}
@@ -858,7 +860,7 @@ jobs:
           if [ "$RUN_COVERAGE" = "true" ]; then
             cov_flags=(--cov=local_operator --cov-append --cov-fail-under=0 --cov-report=)
           fi
-          python scripts/run_bounded.py --timeout 400 --grace 10 --memory-mb 0 -- \
+          python scripts/run_bounded.py --timeout 100 --grace 10 --memory-mb 0 -- \
             python -m pytest $SERIAL_CONTROLS -n0 -q \
             "${cov_flags[@]}" \
             --junit-xml=junit-serial-controls-${{ matrix.python-version }}-0.xml

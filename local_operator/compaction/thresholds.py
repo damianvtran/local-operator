@@ -20,6 +20,7 @@ The numbers here are cache-economics, not cosmetics:
 from __future__ import annotations
 
 import logging
+import math
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
@@ -38,6 +39,9 @@ __all__ = [
     "DEFAULT_THRESHOLD_TOKENS",
     "DEFAULT_WIRE_BYTES_BUDGET",
     "DEFAULT_WIRE_BYTES_TRIGGER",
+    "LARGE_WINDOW_WIRE_BYTES_TRIGGER",
+    "OPENAI_LARGE_WINDOW_WIRE_BYTES_BUDGET",
+    "OPENAI_LARGE_WINDOW_WIRE_BYTES_TRIGGER",
     "DEFAULT_IDLE_ENABLED",
     "DEFAULT_IDLE_MIN_GROWTH_TOKENS",
     "DEFAULT_IDLE_THRESHOLD_TOKENS",
@@ -49,6 +53,7 @@ __all__ = [
     "cleared_wire_headroom",
     "resolve_wire_bytes_budget",
     "resolve_wire_bytes_trigger",
+    "wire_bytes_settings_are_default",
     "wire_landing_bytes",
     "compaction_context_tokens",
     "effective_reserve_tokens",
@@ -102,6 +107,31 @@ DEFAULT_WIRE_BYTES_BUDGET = 24_000_000
 #: that a screenshot-heavy session compacts *properly and early* instead of
 #: surviving by shedding frames at the wall.
 DEFAULT_WIRE_BYTES_TRIGGER = 16_000_000
+
+#: Soft wire-byte trigger for verified >=10x cache-discount large-window
+#: non-OpenAI routes (``context_window >= 1_000_000``, e.g. Anthropic 1M with a
+#: 32 MB API cap and 24 MB hard budget). Paired with the 0.85 stale-flush share
+#: (17.0 MB), this leaves 15 MB under Anthropic's 32 MB cap and 7 MB under the
+#: 24 MB hard budget while stopping premature ~35-frame prefix wipes.
+LARGE_WINDOW_WIRE_BYTES_TRIGGER = 20_000_000
+
+#: Hard wire-byte ceiling for verified >=10x cache-discount large-window
+#: first-party OpenAI routes (``context_window >= 400_000``, e.g. GPT-6.2 Sol
+#: on OpenAI's 50 MB Responses API cap). Leaves 14 MB under the 50 MB cap.
+OPENAI_LARGE_WINDOW_WIRE_BYTES_BUDGET = 36_000_000
+
+#: Soft wire-byte trigger for verified >=10x cache-discount large-window
+#: first-party OpenAI routes. Paired with the 0.85 stale-flush share (23.8 MB),
+#: this leaves 26 MB under OpenAI's 50 MB cap and 8 MB under the 36 MB budget.
+OPENAI_LARGE_WINDOW_WIRE_BYTES_TRIGGER = 28_000_000
+
+#: Route-classification thresholds mirroring ``pruning.stale_flush_ceilings_for_route``
+#: without importing ``pruning``, ``model``, or ``providers`` at module load time.
+_WIRE_HIGH_DISCOUNT_RATIO = 0.10
+_WIRE_HIGH_DISCOUNT_RATIO_EPSILON = 1e-9
+_WIRE_LARGE_WINDOW_MIN = 1_000_000
+_WIRE_OPENAI_LARGE_WINDOW_MIN = 400_000
+_WIRE_OPENAI_PROVIDERS = frozenset({"openai", "openai-device", "openai-api-key"})
 
 # --- Idle / pre-wake compaction defaults (see ``compaction/idle.py``) -------
 #
@@ -606,6 +636,8 @@ def should_compact(
     *,
     advisory_ok: bool = False,
     wire_bytes: int = 0,
+    model: Any | None = None,
+    cache_read_to_write_ratio: float | None = None,
 ) -> bool:
     """Whether the current context exceeds the compaction threshold.
 
@@ -670,11 +702,88 @@ def should_compact(
             threshold = min(threshold, resolve_advisor_floor_tokens(window_tokens, settings))
         if context_tokens > threshold:
             return True
-    byte_trigger = resolve_wire_bytes_trigger(settings)
+    byte_trigger = resolve_wire_bytes_trigger(
+        settings,
+        model=model,
+        context_window=window_tokens if window_tokens > 0 else None,
+        cache_read_to_write_ratio=cache_read_to_write_ratio,
+    )
     return byte_trigger > 0 and wire_bytes > byte_trigger
 
 
-def resolve_wire_bytes_budget(settings: CompactionSettings) -> int:
+def _is_openai_provider(model: Any | None) -> bool:
+    """Whether ``model`` names a first-party OpenAI route without importing ``providers``."""
+    if model is None:
+        return False
+    provider = str(getattr(model, "provider", "") or "").strip().casefold()
+    return provider in _WIRE_OPENAI_PROVIDERS
+
+
+def _is_verified_high_discount_large_window_route(
+    *,
+    model: Any | None = None,
+    context_window: int | None = None,
+    cache_read_to_write_ratio: float | None = None,
+) -> tuple[bool, bool]:
+    """Return ``(is_large_high_discount, is_openai)`` using the verified route gate.
+
+    Mirrors :func:`~local_operator.compaction.pruning.stale_flush_ceilings_for_route`:
+    requires finite ``0.0 < cache_read_to_write_ratio <= 0.10`` plus either a
+    first-party OpenAI route with ``context_window >= 400_000`` or any route
+    with ``context_window >= 1_000_000``. Unverified, unpriced, small-window,
+    or low-discount routes fail closed to ``(False, False)``.
+    """
+    if (
+        context_window is None
+        or cache_read_to_write_ratio is None
+        or not math.isfinite(cache_read_to_write_ratio)
+        or not (
+            0.0
+            < cache_read_to_write_ratio
+            <= _WIRE_HIGH_DISCOUNT_RATIO + _WIRE_HIGH_DISCOUNT_RATIO_EPSILON
+        )
+    ):
+        return (False, False)
+    if _is_openai_provider(model) and context_window >= _WIRE_OPENAI_LARGE_WINDOW_MIN:
+        return (True, True)
+    if context_window >= _WIRE_LARGE_WINDOW_MIN:
+        return (True, False)
+    return (False, False)
+
+
+def _wire_setting_is_default(settings: Any, field: str, default: int) -> bool:
+    """Whether ``field`` on ``settings`` was left at its default (not explicitly set)."""
+    if not hasattr(settings, field):
+        return True
+    fields_set = getattr(settings, "model_fields_set", None)
+    if isinstance(fields_set, (set, frozenset)) and field in fields_set:
+        return False
+    raw = getattr(settings, field, default)
+    try:
+        return int(raw) == default
+    except (TypeError, ValueError):
+        return True
+
+
+def wire_bytes_settings_are_default(settings: Any) -> bool:
+    """Whether BOTH wire-byte settings are at their unset defaults.
+
+    Used to decide whether provider-aware stale-flush wire share headroom may
+    apply: an operator who explicitly configured either ``wire_bytes_budget`` or
+    ``wire_bytes_trigger`` keeps the conservative legacy share (0.65).
+    """
+    return _wire_setting_is_default(
+        settings, "wire_bytes_budget", DEFAULT_WIRE_BYTES_BUDGET
+    ) and _wire_setting_is_default(settings, "wire_bytes_trigger", DEFAULT_WIRE_BYTES_TRIGGER)
+
+
+def resolve_wire_bytes_budget(
+    settings: CompactionSettings,
+    *,
+    model: Any | None = None,
+    context_window: int | None = None,
+    cache_read_to_write_ratio: float | None = None,
+) -> int:
     """THE hard byte ceiling, resolved in one place.
 
     Same discipline as :func:`resolve_threshold_tokens`: one resolver, no
@@ -683,17 +792,41 @@ def resolve_wire_bytes_budget(settings: CompactionSettings) -> int:
     test it the same way; a garbage value falls back to the default rather
     than disabling the guard silently, because a typo here is the difference
     between a session that recovers and one that 413s forever.
+
+    When ``wire_bytes_budget`` is left at its unset default and the caller
+    supplies a verified >=10x cache-discount large-window first-party OpenAI
+    route (``context_window >= 400_000``), resolves to
+    :data:`OPENAI_LARGE_WINDOW_WIRE_BYTES_BUDGET` (36 MB under OpenAI's 50 MB
+    cap). Every other route — and every explicit user override — stays on
+    :data:`DEFAULT_WIRE_BYTES_BUDGET` (24 MB) or the configured value.
     """
     raw = getattr(settings, "wire_bytes_budget", DEFAULT_WIRE_BYTES_BUDGET)
+    is_default = _wire_setting_is_default(settings, "wire_bytes_budget", DEFAULT_WIRE_BYTES_BUDGET)
     try:
         value = int(raw)
     except (TypeError, ValueError):
         logger.warning("compaction.wire_bytes_budget is not an integer; using the default")
+        value = DEFAULT_WIRE_BYTES_BUDGET
+        is_default = True
+    if is_default:
+        is_large, is_openai = _is_verified_high_discount_large_window_route(
+            model=model,
+            context_window=context_window,
+            cache_read_to_write_ratio=cache_read_to_write_ratio,
+        )
+        if is_large and is_openai:
+            return OPENAI_LARGE_WINDOW_WIRE_BYTES_BUDGET
         return DEFAULT_WIRE_BYTES_BUDGET
     return value if value > 0 else 0
 
 
-def resolve_wire_bytes_trigger(settings: CompactionSettings) -> int:
+def resolve_wire_bytes_trigger(
+    settings: CompactionSettings,
+    *,
+    model: Any | None = None,
+    context_window: int | None = None,
+    cache_read_to_write_ratio: float | None = None,
+) -> int:
     """THE soft byte trigger, resolved in one place.
 
     Clamped to the hard budget: a trigger ABOVE the ceiling would mean the
@@ -701,16 +834,48 @@ def resolve_wire_bytes_trigger(settings: CompactionSettings) -> int:
     which inverts the whole design — the soft trigger exists so the session
     summarises with a model call instead of surviving by amputation. Returns
     ``0`` when the byte trigger is disabled.
+
+    When ``wire_bytes_trigger`` is left at its unset default and the caller
+    supplies a verified >=10x cache-discount large-window route:
+
+    - first-party OpenAI (``context_window >= 400_000``) resolves up to
+      :data:`OPENAI_LARGE_WINDOW_WIRE_BYTES_TRIGGER` (28 MB);
+    - non-OpenAI large windows (``context_window >= 1_000_000``) resolve up to
+      :data:`LARGE_WINDOW_WIRE_BYTES_TRIGGER` (20 MB).
+
+    Still strictly clamped to the resolved hard budget so an explicit smaller
+    ``wire_bytes_budget`` is always honoured.
     """
     raw = getattr(settings, "wire_bytes_trigger", DEFAULT_WIRE_BYTES_TRIGGER)
+    is_default = _wire_setting_is_default(
+        settings, "wire_bytes_trigger", DEFAULT_WIRE_BYTES_TRIGGER
+    )
     try:
         value = int(raw)
     except (TypeError, ValueError):
         logger.warning("compaction.wire_bytes_trigger is not an integer; using the default")
         value = DEFAULT_WIRE_BYTES_TRIGGER
+        is_default = True
+    if is_default:
+        is_large, is_openai = _is_verified_high_discount_large_window_route(
+            model=model,
+            context_window=context_window,
+            cache_read_to_write_ratio=cache_read_to_write_ratio,
+        )
+        if is_large:
+            value = (
+                OPENAI_LARGE_WINDOW_WIRE_BYTES_TRIGGER
+                if is_openai
+                else LARGE_WINDOW_WIRE_BYTES_TRIGGER
+            )
     if value <= 0:
         return 0
-    budget = resolve_wire_bytes_budget(settings)
+    budget = resolve_wire_bytes_budget(
+        settings,
+        model=model,
+        context_window=context_window,
+        cache_read_to_write_ratio=cache_read_to_write_ratio,
+    )
     return min(value, budget) if budget > 0 else value
 
 
@@ -765,7 +930,14 @@ def cleared_headroom(residual_tokens: int, threshold_tokens: int) -> int:
 WIRE_RECOVERY_BAND = 0.8
 
 
-def cleared_wire_headroom(residual_bytes: int, settings: CompactionSettings) -> bool:
+def cleared_wire_headroom(
+    residual_bytes: int,
+    settings: CompactionSettings,
+    *,
+    model: Any | None = None,
+    context_window: int | None = None,
+    cache_read_to_write_ratio: float | None = None,
+) -> bool:
     """Whether a pass created real BYTE headroom, for the auto-continue gate.
 
     Returns ``True`` when the byte trigger is disabled, so a session that
@@ -777,7 +949,12 @@ def cleared_wire_headroom(residual_bytes: int, settings: CompactionSettings) -> 
     and is still near the trigger has NOT recovered, and scheduling a
     continuation on it re-enters the same pass next turn.
     """
-    trigger = resolve_wire_bytes_trigger(settings)
+    trigger = resolve_wire_bytes_trigger(
+        settings,
+        model=model,
+        context_window=context_window,
+        cache_read_to_write_ratio=cache_read_to_write_ratio,
+    )
     if trigger <= 0:
         return True
     return residual_bytes <= WIRE_RECOVERY_BAND * trigger
@@ -841,7 +1018,13 @@ def cleared_wire_headroom(residual_bytes: int, settings: CompactionSettings) -> 
 WIRE_LANDING_BAND = 0.5
 
 
-def wire_landing_bytes(settings: CompactionSettings) -> int:
+def wire_landing_bytes(
+    settings: CompactionSettings,
+    *,
+    model: Any | None = None,
+    context_window: int | None = None,
+    cache_read_to_write_ratio: float | None = None,
+) -> int:
     """Byte size a byte-fired pass aims to leave the request at; 0 = disabled.
 
     The ONE definition of the landing target for the two places that must
@@ -853,7 +1036,12 @@ def wire_landing_bytes(settings: CompactionSettings) -> int:
     produce a pass that hits its target and still fails
     :func:`cleared_wire_headroom`.
     """
-    trigger = resolve_wire_bytes_trigger(settings)
+    trigger = resolve_wire_bytes_trigger(
+        settings,
+        model=model,
+        context_window=context_window,
+        cache_read_to_write_ratio=cache_read_to_write_ratio,
+    )
     if trigger <= 0:
         return 0
     return int(min(WIRE_LANDING_BAND, WIRE_RECOVERY_BAND) * trigger)

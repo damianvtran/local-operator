@@ -26,14 +26,19 @@ import pytest
 
 from local_operator.compaction import keepalive
 from local_operator.harness.types import (
+    AgentEndEvent,
+    AgentStartEvent,
     AgentTool,
     ChatRequest,
     ModelSpec,
     TextContent,
+    ToolExecutionStartEvent,
     ToolResult,
+    TurnEndEvent,
+    Usage,
 )
 from local_operator.harness.wake_types import WakeSchedule
-from local_operator.providers.clients import AnthropicClient
+from local_operator.providers.clients import AnthropicClient, GoogleClient
 from local_operator.session.session import Session
 from local_operator.session.transcript import Transcript
 from local_operator.wakes.store import is_cache_keepalive_row
@@ -1023,4 +1028,1612 @@ async def test_always_on_reads_the_sessions_own_root_once(
         session._compaction_settings = CompactionSettings(keepalive_mode="chief_of_staff")
         assert session._keepalive_settings() is None
     finally:
+        await session.dispose()
+
+
+# ---------------------------------------------------------------------------
+# Gemini 4+ bounded in-turn tool-wait prompt-cache keep-alive
+# ---------------------------------------------------------------------------
+
+GEMINI4_VERTEX_SPEC = ModelSpec(
+    provider="google-vertex",
+    model_id="gemini-4-neon",
+    context_window=1_000_000,
+    max_output_tokens=65_536,
+    reasoning=True,
+    reasoning_effort="medium",
+    reasoning_efforts=("low", "medium", "high", "xhigh"),
+    supports_prompt_cache=True,
+)
+
+
+def _google_sse(
+    *,
+    prompt: int = 200_000,
+    cached: int = 190_000,
+    text: str | None = None,
+    tool_calls: list[tuple[str, str, dict[str, Any]]] | None = None,
+) -> bytes:
+    parts: list[dict[str, Any]] = []
+    if tool_calls:
+        for idx, (call_id, name, args) in enumerate(tool_calls):
+            part: dict[str, Any] = {"functionCall": {"id": call_id, "name": name, "args": args}}
+            if idx == 0:
+                part["thoughtSignature"] = "sig-native-g4"
+            parts.append(part)
+    else:
+        parts.append({"text": text or "OK."})
+    payload = {
+        "candidates": [{"content": {"role": "model", "parts": parts}, "finishReason": "STOP"}],
+        "usageMetadata": {
+            "promptTokenCount": prompt,
+            "cachedContentTokenCount": cached,
+            "candidatesTokenCount": 4,
+        },
+    }
+    return f"data: {json.dumps(payload)}\n\n".encode("utf-8")
+
+
+class GoogleWire:
+    """Real ``GoogleClient`` stream_fn backed by ``httpx.MockTransport``."""
+
+    def __init__(
+        self,
+        *,
+        turn_scripts: list[bytes],
+        ping_scripts: list[bytes | int] | None = None,
+        on_ping: Any = None,
+        on_turn: Any = None,
+    ) -> None:
+        self.turn_scripts = list(turn_scripts)
+        self.ping_scripts = list(ping_scripts or [])
+        self.on_ping = on_ping
+        self.on_turn = on_turn
+        self.saver = False
+        self.turn_requests: list[ChatRequest] = []
+        self.turn_bodies: list[dict[str, Any]] = []
+        self.ping_requests: list[ChatRequest] = []
+        self.ping_bodies: list[dict[str, Any]] = []
+        self.ping_signals: list[Any] = []
+        self.ping_in_flight = 0
+        self.overlapped_turn_and_ping = False
+
+    def saver_may_reduce(self, model: Any) -> bool:
+        return self.saver
+
+    def __call__(self, request: ChatRequest, signal: Any = None):
+        is_ping = request.purpose == keepalive.KEEPALIVE_PURPOSE
+        if is_ping:
+            self.ping_requests.append(request)
+            self.ping_signals.append(signal)
+            idx = len(self.ping_requests) - 1
+            script = (
+                self.ping_scripts[idx]
+                if idx < len(self.ping_scripts)
+                else _google_sse(prompt=200_000, cached=190_000, text="OK")
+            )
+        else:
+            if self.ping_in_flight > 0:
+                self.overlapped_turn_and_ping = True
+            self.turn_requests.append(request)
+            idx = len(self.turn_requests) - 1
+            script = self.turn_scripts[idx]
+
+        async def gen():
+            if is_ping:
+                self.ping_in_flight += 1
+            try:
+                if is_ping and self.on_ping is not None:
+                    maybe = self.on_ping(request, signal)
+                    if maybe is not None:
+                        await maybe
+                if not is_ping and self.on_turn is not None:
+                    self.on_turn(request)
+
+                def handler(http_request: httpx.Request) -> httpx.Response:
+                    body = json.loads(http_request.content)
+                    if is_ping:
+                        self.ping_bodies.append(body)
+                    else:
+                        self.turn_bodies.append(body)
+                    if isinstance(script, int):
+                        return httpx.Response(
+                            script,
+                            json={"error": {"message": "upstream unavailable"}},
+                        )
+                    return httpx.Response(
+                        200, content=script, headers={"content-type": "text/event-stream"}
+                    )
+
+                async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+                    client = GoogleClient(vertex=True, http_client=http)
+                    async for event in client.stream(request, "synthetic-vertex-key"):
+                        if signal is not None and signal.aborted:
+                            return
+                        yield event
+            finally:
+                if is_ping:
+                    self.ping_in_flight -= 1
+
+        return gen()
+
+
+def _gated_bash(gates: dict[str, Any], started: list[str] | None = None) -> AgentTool:
+    async def execute(tool_call_id, args, signal, on_update, context):
+        cmd = str(args.get("cmd", ""))
+        if started is not None:
+            started.append(cmd)
+        gate = gates.get(cmd)
+        if gate is not None:
+            await gate.wait()
+        return ToolResult(
+            tool_call_id=tool_call_id,
+            tool_name="bash",
+            content=[TextContent(text=f"done {cmd}")],
+        )
+
+    return AgentTool(
+        name="bash",
+        description="Run shell command",
+        parameters={"type": "object", "properties": {"cmd": {"type": "string"}}},
+        execute=execute,
+    )
+
+
+def _gemini_session(
+    tmp_path: Path,
+    wire: GoogleWire,
+    gates: dict[str, Any],
+    *,
+    model: ModelSpec = GEMINI4_VERTEX_SPEC,
+    parent_session_id: str = "",
+    started: list[str] | None = None,
+) -> Session:
+    return Session(
+        model=model,
+        stream_fn=wire,
+        tools=[_gated_bash(gates, started=started)],
+        transcript=Transcript(tmp_path / "g4-sess"),
+        system_blocks_provider=_provider({"goal": "run long task"}),
+        parent_session_id=parent_session_id,
+    )
+
+
+@pytest.mark.asyncio
+async def test_in_turn_keepalive_pings_during_tool_wait_and_matches_google_prefix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real Session + real GoogleClient: pings keep prefix warm mid-tool and stop before turn 2."""
+    import asyncio
+
+    monkeypatch.setattr(Session, "_in_turn_keepalive_interval_s", lambda self: 0.02)
+    monkeypatch.setattr(Session, "_aida_is_hers", lambda self: False)
+
+    gate = asyncio.Event()
+    wire = GoogleWire(
+        turn_scripts=[
+            _google_sse(
+                prompt=200_000,
+                cached=190_000,
+                tool_calls=[("fc_1", "bash", {"cmd": "slow"})],
+            ),
+            _google_sse(prompt=201_000, cached=195_000, text="all done"),
+        ]
+    )
+    session = _gemini_session(tmp_path, wire, {"slow": gate})
+    events: list[Any] = []
+    session.subscribe(events.append)
+    try:
+        turn_task = asyncio.create_task(session.prompt("wait for build"))
+        await wait_for(lambda: len(wire.ping_bodies) >= 2, timeout=3.0)
+        usage_before_release = session._last_usage
+        gate.set()
+        await turn_task
+        await _drain(session)
+
+        assert not wire.overlapped_turn_and_ping
+        assert session._in_turn_keepalive_task is None
+        assert session._in_turn_active_tools == set()
+        assert session._in_turn_keepalive_signal is None
+        assert len(wire.turn_bodies) == 2
+        assert len(wire.ping_bodies) >= 2
+
+        ping_req = wire.ping_requests[0]
+        assert ping_req.purpose == keepalive.KEEPALIVE_PURPOSE
+        assert ping_req.same_route_retry is True
+        assert ping_req.isolated is False
+        assert ping_req.tool_choice == "none"
+        assert ping_req.max_tokens == keepalive.KEEPALIVE_MAX_TOKENS
+
+        # Byte-identical cached prefix through the real GoogleClient wire:
+        # tools, toolConfig (AUTO, not NONE), systemInstruction, and durable
+        # contents (excluding the transient trailing inline_ui_hint row).
+        turn1, ping1, turn2 = wire.turn_bodies[0], wire.ping_bodies[0], wire.turn_bodies[1]
+        assert ping1["tools"] == turn1["tools"] == turn2["tools"]
+        assert ping1["toolConfig"] == {"functionCallingConfig": {"mode": "AUTO"}}
+        assert ping1["toolConfig"] == turn1["toolConfig"] == turn2["toolConfig"]
+        assert ping1["systemInstruction"] == turn1["systemInstruction"]
+        turn1_durable = (
+            turn1["contents"][:-1]
+            if wire.turn_requests[0].inline_ui_hint is not None
+            else turn1["contents"]
+        )
+        k = len(turn1_durable)
+        assert k >= 1
+        assert ping1["contents"][:k] == turn1_durable
+        assert turn2["contents"][:k] == turn1_durable
+        # The in-flight assistant tool-call turn (with native thoughtSignature)
+        # is also replayed identically between the keep-alive ping and turn 2.
+        assert ping1["contents"][k] == turn2["contents"][k]
+        # Pings never inject messages into the conversation or emit side-channel text.
+        assert all(
+            keepalive.KEEPALIVE_TURN_TEXT not in getattr(m, "text", "")
+            for m in session._context.messages
+        )
+        assert usage_before_release is not None
+        assert usage_before_release.input_tokens == 200_000
+    finally:
+        gate.set()
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_in_turn_keepalive_covers_subagent_and_spans_parallel_tool_batch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Subagents get in-turn keep-alive, and pings continue until the LAST parallel tool ends."""
+    import asyncio
+
+    monkeypatch.setattr(Session, "_in_turn_keepalive_interval_s", lambda self: 0.02)
+    monkeypatch.setattr(Session, "_aida_is_hers", lambda self: False)
+
+    gate_fast = asyncio.Event()
+    gate_slow = asyncio.Event()
+    started: list[str] = []
+    wire = GoogleWire(
+        turn_scripts=[
+            _google_sse(
+                prompt=150_000,
+                cached=0,  # >=128k cold context still qualifies
+                tool_calls=[
+                    ("fc_fast", "bash", {"cmd": "fast"}),
+                    ("fc_slow", "bash", {"cmd": "slow"}),
+                ],
+            ),
+            _google_sse(prompt=151_000, cached=148_000, text="finished"),
+        ]
+    )
+    session = _gemini_session(
+        tmp_path,
+        wire,
+        {"fast": gate_fast, "slow": gate_slow},
+        parent_session_id="parent-session-1",
+        started=started,
+    )
+    try:
+        turn_task = asyncio.create_task(session.prompt("run parallel checks"))
+        # Wait for both tools to enter their bodies AND for Session._run_turn to
+        # drain both ToolExecutionStartEvents from the loop queue into
+        # _in_turn_active_tools before releasing gate_fast.
+        await wait_for(
+            lambda: "fast" in started
+            and "slow" in started
+            and session._in_turn_active_tools == {"fc_fast", "fc_slow"},
+            timeout=3.0,
+        )
+        # End the first tool; keepalive MUST stay alive while the second tool is still running.
+        gate_fast.set()
+        await wait_for(lambda: "fc_fast" not in session._in_turn_active_tools, timeout=3.0)
+        assert session._in_turn_active_tools == {"fc_slow"}
+        count_after_first_end = len(wire.ping_bodies)
+        await wait_for(lambda: len(wire.ping_bodies) > count_after_first_end, timeout=3.0)
+        gate_slow.set()
+        await turn_task
+        await _drain(session)
+        assert session._in_turn_active_tools == set()
+        assert session._in_turn_keepalive_task is None
+    finally:
+        gate_fast.set()
+        gate_slow.set()
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_in_turn_keepalive_aborts_in_flight_ping_before_next_model_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When the last tool ends mid-ping, the ping's AbortSignal fires before turn 2 starts."""
+    import asyncio
+
+    monkeypatch.setattr(Session, "_in_turn_keepalive_interval_s", lambda self: 0.01)
+
+    tool_gate = asyncio.Event()
+    ping_entered = asyncio.Event()
+    timeline: list[str] = []
+
+    async def hanging_ping(request: ChatRequest, signal: Any) -> None:
+        ping_entered.set()
+        timeline.append("ping_entered")
+        assert signal is not None
+        try:
+            await signal.wait()
+            timeline.append("ping_aborted")
+        except asyncio.CancelledError:
+            timeline.append("ping_cancelled")
+            raise
+
+    def on_turn(request: ChatRequest) -> None:
+        timeline.append(f"turn_{len(wire.turn_requests)}")
+
+    wire = GoogleWire(
+        turn_scripts=[
+            _google_sse(
+                prompt=200_000,
+                cached=180_000,
+                tool_calls=[("fc_1", "bash", {"cmd": "slow"})],
+            ),
+            _google_sse(prompt=201_000, cached=195_000, text="done"),
+        ],
+        on_ping=hanging_ping,
+        on_turn=on_turn,
+    )
+    session = _gemini_session(tmp_path, wire, {"slow": tool_gate})
+    try:
+        turn_task = asyncio.create_task(session.prompt("go"))
+        await asyncio.wait_for(ping_entered.wait(), timeout=3.0)
+        assert session._in_turn_keepalive_signal is not None
+        tool_gate.set()
+        await turn_task
+        await _drain(session)
+
+        assert not wire.overlapped_turn_and_ping
+        assert wire.ping_signals[0].aborted is True
+        assert timeline.index("turn_2") > timeline.index("ping_entered")
+        assert "ping_aborted" in timeline or "ping_cancelled" in timeline
+        stop_idx = (
+            timeline.index("ping_aborted")
+            if "ping_aborted" in timeline
+            else timeline.index("ping_cancelled")
+        )
+        assert stop_idx < timeline.index("turn_2")
+    finally:
+        tool_gate.set()
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_in_turn_keepalive_caps_at_max_pings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A single long tool wait sends at most GEMINI_IN_TURN_KEEPALIVE_MAX_PINGS pings."""
+    import asyncio
+
+    monkeypatch.setattr(Session, "_in_turn_keepalive_interval_s", lambda self: 0.01)
+    gate = asyncio.Event()
+    wire = GoogleWire(
+        turn_scripts=[
+            _google_sse(
+                prompt=200_000,
+                cached=190_000,
+                tool_calls=[("fc_1", "bash", {"cmd": "very_slow"})],
+            ),
+            _google_sse(prompt=201_000, cached=195_000, text="done"),
+        ]
+    )
+    session = _gemini_session(tmp_path, wire, {"very_slow": gate})
+    try:
+        turn_task = asyncio.create_task(session.prompt("long wait"))
+        await wait_for(
+            lambda: len(wire.ping_bodies) == keepalive.GEMINI_IN_TURN_KEEPALIVE_MAX_PINGS
+            and session._in_turn_keepalive_task is None,
+            timeout=3.0,
+        )
+        # Wait several more intervals to prove no 5th ping fires.
+        await asyncio.sleep(0.08)
+        assert len(wire.ping_bodies) == keepalive.GEMINI_IN_TURN_KEEPALIVE_MAX_PINGS
+        gate.set()
+        await turn_task
+    finally:
+        gate.set()
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_mode", ["low_cache_read", "provider_error"])
+async def test_in_turn_keepalive_circuit_breaker_stops_without_breaking_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_mode: str
+) -> None:
+    """Cold ping (<50% cache read) or provider error stops loop cleanly; live turn succeeds."""
+    import asyncio
+
+    monkeypatch.setattr(Session, "_in_turn_keepalive_interval_s", lambda self: 0.01)
+    gate = asyncio.Event()
+    ping_script: bytes | int = (
+        _google_sse(prompt=200_000, cached=0, text="OK")
+        if failure_mode == "low_cache_read"
+        else 503
+    )
+    wire = GoogleWire(
+        turn_scripts=[
+            _google_sse(
+                prompt=200_000,
+                cached=190_000,
+                tool_calls=[("fc_1", "bash", {"cmd": "slow"})],
+            ),
+            _google_sse(prompt=201_000, cached=195_000, text="turn survived"),
+        ],
+        ping_scripts=[ping_script],
+    )
+    session = _gemini_session(tmp_path, wire, {"slow": gate})
+    try:
+        turn_task = asyncio.create_task(session.prompt("go"))
+        await wait_for(
+            lambda: len(wire.ping_requests) == 1 and session._in_turn_keepalive_task is None,
+            timeout=3.0,
+        )
+        await asyncio.sleep(0.06)
+        assert len(wire.ping_requests) == 1, "circuit breaker must prevent a 2nd cold/failed ping"
+        gate.set()
+        await turn_task
+        assert any(
+            getattr(m, "role", "") == "assistant" and "turn survived" in getattr(m, "text", "")
+            for m in session._context.messages
+        )
+    finally:
+        gate.set()
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "gate_case",
+    [
+        "env_disabled",
+        "mode_off",
+        "saver_active",
+        "daily_cap",
+        "ledger_unreadable",
+        "non_gemini4",
+        "small_context",
+        "active_fallback",
+    ],
+)
+async def test_in_turn_keepalive_gates_suppress_pings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gate_case: str
+) -> None:
+    """Every opt-out, cap, model, size, saver, and fallback gate suppresses in-turn pings."""
+    import asyncio
+
+    from local_operator.compaction.api import CompactionSettings
+
+    monkeypatch.setattr(Session, "_in_turn_keepalive_interval_s", lambda self: 0.01)
+    if gate_case == "env_disabled":
+        monkeypatch.setenv(keepalive.IN_TURN_KEEPALIVE_ENV_VAR, "0")
+    elif gate_case == "daily_cap":
+        monkeypatch.setattr(Session, "_keepalive_daily_count", lambda self: 24)
+    elif gate_case == "ledger_unreadable":
+        monkeypatch.setattr(Session, "_keepalive_daily_count", lambda self: None)
+
+    model = (
+        ModelSpec(provider="google-vertex", model_id="gemini-3.8-flash", supports_prompt_cache=True)
+        if gate_case == "non_gemini4"
+        else GEMINI4_VERTEX_SPEC
+    )
+    prompt_tokens = 30_000 if gate_case == "small_context" else 200_000
+    cached_tokens = 25_000 if gate_case == "small_context" else 190_000
+    gate = asyncio.Event()
+    wire = GoogleWire(
+        turn_scripts=[
+            _google_sse(
+                prompt=prompt_tokens,
+                cached=cached_tokens,
+                tool_calls=[("fc_1", "bash", {"cmd": "slow"})],
+            ),
+            _google_sse(prompt=prompt_tokens + 1000, cached=cached_tokens, text="ok"),
+        ]
+    )
+    if gate_case == "saver_active":
+        wire.saver = True
+    session = _gemini_session(tmp_path, wire, {"slow": gate}, model=model)
+    if gate_case == "mode_off":
+        session._compaction_settings = CompactionSettings(keepalive_mode="off")
+    if gate_case == "active_fallback":
+        session._active_fallback = ModelSpec(provider="openai", model_id="gpt-5.4")
+    try:
+        turn_task = asyncio.create_task(session.prompt("go"))
+        await wait_for(lambda: len(wire.turn_bodies) == 1, timeout=3.0)
+        await asyncio.sleep(0.06)
+        assert wire.ping_requests == []
+        gate.set()
+        await turn_task
+    finally:
+        gate.set()
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_in_turn_keepalive_abort_and_dispose_clean_up_in_flight_ping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Session.abort() and dispose() immediately abort any in-flight ping and clear state."""
+    import asyncio
+
+    monkeypatch.setattr(Session, "_in_turn_keepalive_interval_s", lambda self: 0.01)
+    tool_gate = asyncio.Event()
+    ping_entered = asyncio.Event()
+
+    async def hanging_ping(request: ChatRequest, signal: Any) -> None:
+        ping_entered.set()
+        await signal.wait()
+
+    wire = GoogleWire(
+        turn_scripts=[
+            _google_sse(
+                prompt=200_000,
+                cached=190_000,
+                tool_calls=[("fc_1", "bash", {"cmd": "slow"})],
+            ),
+        ],
+        on_ping=hanging_ping,
+    )
+    session = _gemini_session(tmp_path, wire, {"slow": tool_gate})
+    try:
+        turn_task = asyncio.create_task(session.prompt("go"))
+        await asyncio.wait_for(ping_entered.wait(), timeout=3.0)
+        active_sig = session._in_turn_keepalive_signal
+        assert active_sig is not None
+        session.abort("user cancelled")
+        assert active_sig.aborted is True
+        tool_gate.set()
+        await turn_task
+        assert session._in_turn_keepalive_task is None
+        assert session._in_turn_keepalive_signal is None
+        assert session._in_turn_active_tools == set()
+    finally:
+        tool_gate.set()
+        await session.dispose()
+
+
+class _GuardTeardownSpy:
+    """Counts the Guard turn-teardown calls ``Session._run_turn`` makes from its ``finally``.
+
+    ``settle_auto_work_turn`` is replaced rather than wrapped: with no team selected
+    it is a no-op in production, and a pure recorder keeps these tests off every
+    Guard key, consent and queue path. ``exit_work_turn`` and ``clear_session_team``
+    call through so the real running-turn count (what Finish reads) is observable.
+    """
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from local_operator.guard import work_runtime as rt
+
+        self.settled: list[dict[str, Any]] = []
+        self.exited: list[tuple[Path | str, str]] = []
+        self.team_cleared: list[tuple[Path | str, str]] = []
+        real_exit = rt.exit_work_turn
+        real_clear = rt.clear_session_team
+
+        def settle(config_dir: Any, session_id: str, **kwargs: Any) -> int:
+            self.settled.append({"session_id": session_id, **kwargs})
+            return 0
+
+        def exit_turn(config_dir: Any, session_id: str) -> None:
+            self.exited.append((config_dir, session_id))
+            real_exit(config_dir, session_id)
+
+        def clear_team(config_dir: Any, session_id: str) -> None:
+            self.team_cleared.append((config_dir, session_id))
+            real_clear(config_dir, session_id)
+
+        monkeypatch.setattr(rt, "settle_auto_work_turn", settle)
+        monkeypatch.setattr(rt, "exit_work_turn", exit_turn)
+        monkeypatch.setattr(rt, "clear_session_team", clear_team)
+
+    def assert_torn_down_once(self, session: Session) -> None:
+        """Settlement, team-clear and the running-count decrement each ran exactly once."""
+        from local_operator.guard import work_runtime as rt
+
+        assert len(self.settled) == 1, self.settled
+        assert self.exited == [(session._config_dir, session._session_id)]
+        assert self.team_cleared == [(session._config_dir, session._session_id)]
+        # What ``finish_work_session`` consults: a leaked count makes Finish refuse
+        # "mid-turn" for a turn that has already ended.
+        assert not rt.is_work_turn_running(session._config_dir, session._session_id)
+        # The turn's ContextVar binding is reset, not left pointing at this session.
+        assert rt.current_work_session() is None
+
+
+@pytest.mark.asyncio
+async def test_a_turn_cancelled_while_joining_an_unwinding_ping_still_settles_guard_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cancelling the turn at ``_run_turn``'s final keep-alive join must not skip Guard teardown.
+
+    ``asyncio.gather(..., return_exceptions=True)`` absorbs the PING's cancellation but
+    still raises when the awaiting TURN is cancelled. That join sits at the head of the
+    turn's ``finally``; without its own ``finally`` the raise skipped Guard settlement,
+    the ContextVar/team reset and ``exit_work_turn`` -- leaving a process-local running
+    count that made Finish refuse after the turn had ended.
+    """
+    import asyncio
+
+    from local_operator.guard import work_runtime as rt
+
+    monkeypatch.setattr(Session, "_in_turn_keepalive_interval_s", lambda self: 0.01)
+    spy = _GuardTeardownSpy(monkeypatch)
+    tool_gate = asyncio.Event()
+    ping_entered = asyncio.Event()
+    ping_unwinding = asyncio.Event()
+    unwind_gate = asyncio.Event()
+
+    async def ping_that_unwinds_slowly(request: ChatRequest, signal: Any) -> None:
+        ping_entered.set()
+        try:
+            # Parked until the join cancels this task; ``signal`` is aborted first but
+            # this stand-in ignores it so the ping is still mid-unwind at the join.
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            ping_unwinding.set()
+            await unwind_gate.wait()
+            raise
+
+    wire = GoogleWire(
+        turn_scripts=[
+            _google_sse(
+                prompt=200_000,
+                cached=190_000,
+                tool_calls=[("fc_1", "bash", {"cmd": "slow"})],
+            ),
+        ],
+        on_ping=ping_that_unwinds_slowly,
+    )
+    session = _gemini_session(tmp_path, wire, {"slow": tool_gate})
+    try:
+        turn_task = asyncio.create_task(session.prompt("go"))
+        await asyncio.wait_for(ping_entered.wait(), timeout=3.0)
+        assert rt.is_work_turn_running(session._config_dir, session._session_id)
+
+        # First cancel unwinds the turn into ``_run_turn``'s finally, which cancels the
+        # ping and parks on the join while the ping unwinds.
+        turn_task.cancel()
+        await asyncio.wait_for(ping_unwinding.wait(), timeout=3.0)
+        assert not turn_task.done()
+        assert spy.settled == [] and spy.exited == []
+
+        # Second cancel lands ON the join: gather re-raises it once the ping settles.
+        turn_task.cancel()
+        unwind_gate.set()
+        with pytest.raises(asyncio.CancelledError):
+            await turn_task
+
+        assert turn_task.cancelled()
+        spy.assert_torn_down_once(session)
+    finally:
+        tool_gate.set()
+        unwind_gate.set()
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_a_failing_keepalive_join_still_settles_guard_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A join that RAISES (not only one that is cancelled) must still reach Guard teardown."""
+    import asyncio
+
+    monkeypatch.setattr(Session, "_in_turn_keepalive_interval_s", lambda self: 0.01)
+    spy = _GuardTeardownSpy(monkeypatch)
+    tool_gate = asyncio.Event()
+    wire = GoogleWire(
+        turn_scripts=[
+            _google_sse(
+                prompt=200_000,
+                cached=190_000,
+                tool_calls=[("fc_1", "bash", {"cmd": "slow"})],
+            ),
+        ],
+    )
+    session = _gemini_session(tmp_path, wire, {"slow": tool_gate})
+
+    async def join_that_raises(self: Session, *, clear_tools: bool = False) -> None:
+        raise RuntimeError("keep-alive join failed")
+
+    real_join = Session._stop_in_turn_keepalive
+    monkeypatch.setattr(Session, "_stop_in_turn_keepalive", join_that_raises)
+    try:
+        turn_task = asyncio.create_task(session.prompt("go"))
+        await wait_for(lambda: len(wire.ping_requests) >= 1, timeout=3.0)
+        tool_gate.set()
+        try:
+            await asyncio.wait_for(turn_task, timeout=5.0)
+        except RuntimeError:
+            pass
+        spy.assert_torn_down_once(session)
+    finally:
+        tool_gate.set()
+        # ``dispose`` joins through the same method; give it the real one back.
+        monkeypatch.setattr(Session, "_stop_in_turn_keepalive", real_join)
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ping_outcome", ["ping_ok", "ping_provider_error"])
+async def test_the_keepalive_join_leaves_guard_teardown_running_exactly_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ping_outcome: str
+) -> None:
+    """Normal completion, with a healthy or a failed ping, tears Guard down once -- not twice."""
+    import asyncio
+
+    monkeypatch.setattr(Session, "_in_turn_keepalive_interval_s", lambda self: 0.01)
+    spy = _GuardTeardownSpy(monkeypatch)
+    tool_gate = asyncio.Event()
+    wire = GoogleWire(
+        turn_scripts=[
+            _google_sse(
+                prompt=200_000,
+                cached=190_000,
+                tool_calls=[("fc_1", "bash", {"cmd": "slow"})],
+            ),
+            _google_sse(prompt=201_000, cached=195_000, text="turn survived"),
+        ],
+        ping_scripts=[503] if ping_outcome == "ping_provider_error" else [],
+    )
+    session = _gemini_session(tmp_path, wire, {"slow": tool_gate})
+    try:
+        turn_task = asyncio.create_task(session.prompt("go"))
+        await wait_for(lambda: len(wire.ping_requests) >= 1, timeout=3.0)
+        tool_gate.set()
+        await asyncio.wait_for(turn_task, timeout=5.0)
+        assert any(
+            getattr(m, "role", "") == "assistant" and "turn survived" in getattr(m, "text", "")
+            for m in session._context.messages
+        )
+        spy.assert_torn_down_once(session)
+    finally:
+        tool_gate.set()
+        await session.dispose()
+
+
+def _slow_unwind_bash(
+    *,
+    tool_started: Any,
+    tool_gate: Any,
+    unwind_gate: Any,
+) -> AgentTool:
+    """Tool that holds open during post-abort unwind until ``unwind_gate`` opens."""
+    import asyncio
+
+    async def execute(tool_call_id, args, signal, on_update, context):
+        tool_started.set()
+        try:
+            await tool_gate.wait()
+        except asyncio.CancelledError:
+            await unwind_gate.wait()
+            raise
+        return ToolResult(
+            tool_call_id=tool_call_id,
+            tool_name="bash",
+            content=[TextContent(text="done slow")],
+        )
+
+    return AgentTool(
+        name="bash",
+        description="Run shell command",
+        parameters={"type": "object", "properties": {"cmd": {"type": "string"}}},
+        execute=execute,
+    )
+
+
+@pytest.mark.asyncio
+async def test_in_turn_keepalive_abort_while_sleeping_during_slow_tool_unwind_sends_zero_pings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Session.abort() during a slow tool unwind cancels keep-alive sleep so zero pings fire."""
+    import asyncio
+
+    monkeypatch.setattr(Session, "_in_turn_keepalive_interval_s", lambda self: 0.05)
+    tool_started = asyncio.Event()
+    tool_gate = asyncio.Event()
+    unwind_gate = asyncio.Event()
+    wire = GoogleWire(
+        turn_scripts=[
+            _google_sse(
+                prompt=200_000,
+                cached=190_000,
+                tool_calls=[("fc_1", "bash", {"cmd": "slow"})],
+            ),
+        ]
+    )
+    session = Session(
+        model=GEMINI4_VERTEX_SPEC,
+        stream_fn=wire,
+        tools=[
+            _slow_unwind_bash(
+                tool_started=tool_started,
+                tool_gate=tool_gate,
+                unwind_gate=unwind_gate,
+            )
+        ],
+        transcript=Transcript(tmp_path / "g4-abort-sleep"),
+        system_blocks_provider=_provider({"goal": "run long task"}),
+    )
+    try:
+        turn_task = asyncio.create_task(session.prompt("go"))
+        await asyncio.wait_for(tool_started.wait(), timeout=3.0)
+        await wait_for(lambda: session._in_turn_keepalive_task is not None, timeout=3.0)
+        assert wire.ping_requests == []
+
+        # Abort while keep-alive is sleeping and the tool is still unwinding.
+        session.abort("user cancelled")
+        await wait_for(lambda: session._in_turn_keepalive_task is None, timeout=3.0)
+        assert not turn_task.done(), "tool must still be unwinding when keep-alive exits"
+        # Starting keep-alive while already aborted is a no-op.
+        session._maybe_start_in_turn_keepalive()
+        assert session._in_turn_keepalive_task is None
+
+        # Wait multiple intervals while the slow tool keeps unwinding: zero pings.
+        await asyncio.sleep(0.12)
+        assert wire.ping_requests == []
+
+        unwind_gate.set()
+        tool_gate.set()
+        await turn_task
+        assert wire.ping_requests == []
+    finally:
+        unwind_gate.set()
+        tool_gate.set()
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_in_turn_keepalive_abort_cancels_in_flight_ping_before_tool_finishes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Session.abort() aborts and cancels an in-flight ping without waiting for the tool."""
+    import asyncio
+
+    monkeypatch.setattr(Session, "_in_turn_keepalive_interval_s", lambda self: 0.01)
+    tool_started = asyncio.Event()
+    tool_gate = asyncio.Event()
+    unwind_gate = asyncio.Event()
+    ping_entered = asyncio.Event()
+    ping_cancelled = asyncio.Event()
+    never = asyncio.Event()
+
+    async def blocked_ping(request: ChatRequest, signal: Any) -> None:
+        ping_entered.set()
+        try:
+            # Block on an event that never sets so exit proves task cancellation
+            # (not merely cooperative polling of signal).
+            await never.wait()
+        except asyncio.CancelledError:
+            ping_cancelled.set()
+            raise
+
+    wire = GoogleWire(
+        turn_scripts=[
+            _google_sse(
+                prompt=200_000,
+                cached=190_000,
+                tool_calls=[("fc_1", "bash", {"cmd": "slow"})],
+            ),
+        ],
+        on_ping=blocked_ping,
+    )
+    session = Session(
+        model=GEMINI4_VERTEX_SPEC,
+        stream_fn=wire,
+        tools=[
+            _slow_unwind_bash(
+                tool_started=tool_started,
+                tool_gate=tool_gate,
+                unwind_gate=unwind_gate,
+            )
+        ],
+        transcript=Transcript(tmp_path / "g4-abort-inflight"),
+        system_blocks_provider=_provider({"goal": "run long task"}),
+    )
+    try:
+        turn_task = asyncio.create_task(session.prompt("go"))
+        await asyncio.wait_for(ping_entered.wait(), timeout=3.0)
+        active_sig = session._in_turn_keepalive_signal
+        assert active_sig is not None
+
+        session.abort("user cancelled")
+        assert active_sig.aborted is True
+        await asyncio.wait_for(ping_cancelled.wait(), timeout=3.0)
+        await wait_for(
+            lambda: session._in_turn_keepalive_task is None
+            and session._in_turn_keepalive_signal is None,
+            timeout=3.0,
+        )
+        assert not turn_task.done(), "in-flight ping must cancel before the slow tool finishes"
+        await asyncio.sleep(0.05)
+        assert len(wire.ping_requests) == 1
+
+        unwind_gate.set()
+        tool_gate.set()
+        await turn_task
+    finally:
+        never.set()
+        unwind_gate.set()
+        tool_gate.set()
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("switch_kind", "use_set_model"),
+    [
+        ("provider", True),
+        ("effort", True),
+        ("provider", False),
+        ("effort", False),
+    ],
+)
+async def test_in_turn_keepalive_route_switch_stops_without_cold_ping(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    switch_kind: str,
+    use_set_model: bool,
+) -> None:
+    """Mid-wait provider or reasoning_effort changes stop keep-alive without a cold ping."""
+    import asyncio
+
+    monkeypatch.setattr(Session, "_in_turn_keepalive_interval_s", lambda self: 0.05)
+    tool_started = asyncio.Event()
+    gate = asyncio.Event()
+    unwind_gate = asyncio.Event()
+    wire = GoogleWire(
+        turn_scripts=[
+            _google_sse(
+                prompt=200_000,
+                cached=190_000,
+                tool_calls=[("fc_1", "bash", {"cmd": "slow"})],
+            ),
+            _google_sse(prompt=201_000, cached=0, text="done"),
+        ]
+    )
+    session = Session(
+        model=GEMINI4_VERTEX_SPEC,
+        stream_fn=wire,
+        tools=[
+            _slow_unwind_bash(
+                tool_started=tool_started,
+                tool_gate=gate,
+                unwind_gate=unwind_gate,
+            )
+        ],
+        transcript=Transcript(tmp_path / "g4-route-switch"),
+        system_blocks_provider=_provider({"goal": "run long task"}),
+    )
+    try:
+        turn_task = asyncio.create_task(session.prompt("go"))
+        await asyncio.wait_for(tool_started.wait(), timeout=3.0)
+        await wait_for(lambda: session._in_turn_keepalive_task is not None, timeout=3.0)
+        assert wire.ping_requests == []
+
+        if switch_kind == "provider":
+            switched = GEMINI4_VERTEX_SPEC.model_copy(update={"provider": "google"})
+        else:
+            switched = GEMINI4_VERTEX_SPEC.model_copy(update={"reasoning_effort": "high"})
+
+        if use_set_model:
+            session.set_model(switched)
+        else:
+            session._model = switched
+
+        await wait_for(lambda: session._in_turn_keepalive_task is None, timeout=3.0)
+        await asyncio.sleep(0.12)
+        assert wire.ping_requests == []
+
+        gate.set()
+        await turn_task
+        assert wire.ping_requests == []
+    finally:
+        unwind_gate.set()
+        gate.set()
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_in_turn_keepalive_turn_end_event_clears_unmatched_tool_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """TurnEndEvent clears _in_turn_active_tools and stops keep-alive on unmatched tool start."""
+    import asyncio
+
+    monkeypatch.setattr(Session, "_in_turn_keepalive_interval_s", lambda self: 0.015)
+    wire = GoogleWire(turn_scripts=[])
+    session = _gemini_session(tmp_path, wire, {})
+    observed: dict[str, Any] = {}
+
+    async def fake_loop_run(initial, context, config, signal, *, generation=0):
+        session._last_usage = Usage(
+            provider="google-vertex",
+            model_id="gemini-4-neon",
+            input_tokens=200_000,
+            context_tokens=200_000,
+            cache_read_tokens=190_000,
+        )
+        yield AgentStartEvent(generation=generation)
+        yield ToolExecutionStartEvent(
+            tool_call_id="fc_orphan",
+            tool_name="bash",
+            args={"cmd": "orphan"},
+        )
+        await wait_for(lambda: len(wire.ping_requests) >= 1, timeout=3.0)
+        observed["tools_before_turn_end"] = set(session._in_turn_active_tools)
+        # Emit TurnEndEvent without any matching ToolExecutionEndEvent.
+        yield TurnEndEvent(message=None, tool_results=[])
+        # Control returns here right after Session._run_turn handles TurnEndEvent
+        # and BEFORE AgentEndEvent / the next model turn.
+        observed["tools_after_turn_end"] = set(session._in_turn_active_tools)
+        observed["task_after_turn_end"] = session._in_turn_keepalive_task
+        observed["signal_after_turn_end"] = session._in_turn_keepalive_signal
+        pings_at_turn_end = len(wire.ping_requests)
+        await asyncio.sleep(0.06)
+        observed["pings_at_turn_end"] = pings_at_turn_end
+        observed["pings_after_wait"] = len(wire.ping_requests)
+        yield AgentEndEvent(messages=[], generation=generation)
+
+    monkeypatch.setattr(session._loop, "run", fake_loop_run)
+    try:
+        await session.prompt("orphan start")
+        assert observed["tools_before_turn_end"] == {"fc_orphan"}
+        assert observed["tools_after_turn_end"] == set()
+        assert observed["task_after_turn_end"] is None
+        assert observed["signal_after_turn_end"] is None
+        assert observed["pings_at_turn_end"] >= 1
+        assert observed["pings_after_wait"] == observed["pings_at_turn_end"]
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_in_turn_keepalive_daily_max_zero_honored_without_session_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """keepalive_daily_max=0 stops in-turn pings even when _session_id is empty."""
+    import asyncio
+
+    from local_operator.compaction.api import CompactionSettings
+
+    monkeypatch.setattr(Session, "_in_turn_keepalive_interval_s", lambda self: 0.01)
+    daily_count_calls = 0
+
+    def fail_if_called(self: Session) -> int:
+        nonlocal daily_count_calls
+        daily_count_calls += 1
+        return 0
+
+    monkeypatch.setattr(Session, "_keepalive_daily_count", fail_if_called)
+    gate = asyncio.Event()
+    started: list[str] = []
+    wire = GoogleWire(
+        turn_scripts=[
+            _google_sse(
+                prompt=200_000,
+                cached=190_000,
+                tool_calls=[("fc_1", "bash", {"cmd": "slow"})],
+            ),
+            _google_sse(prompt=201_000, cached=195_000, text="done"),
+        ]
+    )
+    session = _gemini_session(tmp_path, wire, {"slow": gate}, started=started)
+    session._session_id = ""
+    session._compaction_settings = CompactionSettings(keepalive_daily_max=0)
+    try:
+        turn_task = asyncio.create_task(session.prompt("go"))
+        await wait_for(
+            lambda: "slow" in started and "fc_1" in session._in_turn_active_tools,
+            timeout=3.0,
+        )
+        await wait_for(lambda: session._in_turn_keepalive_task is None, timeout=3.0)
+        await asyncio.sleep(0.05)
+        assert wire.ping_requests == []
+        assert daily_count_calls == 0
+        gate.set()
+        await turn_task
+    finally:
+        gate.set()
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "toggle_case",
+    [
+        "saver_active",
+        "env_disabled",
+        "mode_off",
+        "aborted",
+        "daily_max_zero",
+        "provider_switch",
+        "effort_switch",
+    ],
+)
+async def test_in_turn_keepalive_rechecks_live_gates_after_daily_count_hop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, toggle_case: str
+) -> None:
+    """Toggling Saver/env/mode/abort/daily_max/route during to_thread aborts before dispatch."""
+    import asyncio
+
+    from local_operator.compaction.api import CompactionSettings
+
+    monkeypatch.setattr(Session, "_in_turn_keepalive_interval_s", lambda self: 0.01)
+    gate = asyncio.Event()
+    started: list[str] = []
+    loop = asyncio.get_running_loop()
+    hop_ran = asyncio.Event()
+    wire = GoogleWire(
+        turn_scripts=[
+            _google_sse(
+                prompt=200_000,
+                cached=190_000,
+                tool_calls=[("fc_1", "bash", {"cmd": "slow"})],
+            ),
+            _google_sse(prompt=201_000, cached=195_000, text="done"),
+        ]
+    )
+    session = _gemini_session(tmp_path, wire, {"slow": gate}, started=started)
+    session._session_id = "sess-hop-check"
+
+    def toggle_during_hop() -> int:
+        if toggle_case == "saver_active":
+            wire.saver = True
+        elif toggle_case == "env_disabled":
+            monkeypatch.setenv(keepalive.IN_TURN_KEEPALIVE_ENV_VAR, "0")
+        elif toggle_case == "mode_off":
+            session._compaction_settings = CompactionSettings(keepalive_mode="off")
+        elif toggle_case == "aborted":
+            session._abort_requested = True
+        elif toggle_case == "daily_max_zero":
+            session._compaction_settings = CompactionSettings(keepalive_daily_max=0)
+        elif toggle_case == "provider_switch":
+            session._model = GEMINI4_VERTEX_SPEC.model_copy(update={"provider": "google"})
+        elif toggle_case == "effort_switch":
+            session._model = GEMINI4_VERTEX_SPEC.model_copy(update={"reasoning_effort": "high"})
+        loop.call_soon_threadsafe(hop_ran.set)
+        return 0
+
+    monkeypatch.setattr(session, "_keepalive_daily_count", toggle_during_hop)
+    try:
+        turn_task = asyncio.create_task(session.prompt("go"))
+        await asyncio.wait_for(hop_ran.wait(), timeout=3.0)
+        await wait_for(lambda: session._in_turn_keepalive_task is None, timeout=3.0)
+        await asyncio.sleep(0.05)
+        assert wire.ping_requests == []
+        gate.set()
+        await turn_task
+    finally:
+        gate.set()
+        await session.dispose()
+
+
+# ---------------------------------------------------------------------------
+# Anthropic 5-minute prompt-cache in-turn keep-alive
+# ---------------------------------------------------------------------------
+
+ANTHROPIC_SONNET_SPEC = ModelSpec(
+    provider="anthropic",
+    model_id="claude-sonnet-5-5",
+    context_window=1_000_000,
+    max_output_tokens=65_536,
+    supports_prompt_cache=True,
+    supports_images=True,
+)
+
+
+def _anthropic_5m_sse(
+    step: int,
+    *,
+    input_tokens: int = 12,
+    cache_read: int = 180_000,
+    cache_write_5m: int = 9_000,
+    cache_write_1h: int = 0,
+    tool_cmd: str | None = None,
+    text: str = "OK.",
+) -> bytes:
+    write_total = cache_write_5m + cache_write_1h
+    usage: dict[str, Any] = {
+        "input_tokens": input_tokens,
+        "cache_read_input_tokens": cache_read,
+        "cache_creation_input_tokens": write_total,
+        "cache_creation": {
+            "ephemeral_5m_input_tokens": cache_write_5m,
+            "ephemeral_1h_input_tokens": cache_write_1h,
+        },
+    }
+    if tool_cmd is not None:
+        blocks: list[tuple[str, dict[str, Any]]] = [
+            (
+                "content_block_start",
+                {
+                    "index": 0,
+                    "content_block": {"type": "tool_use", "id": f"tu_{step}", "name": "bash"},
+                },
+            ),
+            (
+                "content_block_delta",
+                {
+                    "index": 0,
+                    "delta": {
+                        "type": "input_json_delta",
+                        "partial_json": json.dumps({"cmd": tool_cmd}),
+                    },
+                },
+            ),
+            ("content_block_stop", {"index": 0}),
+        ]
+    else:
+        blocks = [
+            ("content_block_start", {"index": 0, "content_block": {"type": "text", "text": ""}}),
+            ("content_block_delta", {"index": 0, "delta": {"type": "text_delta", "text": text}}),
+            ("content_block_stop", {"index": 0}),
+        ]
+    return _sse(
+        [
+            ("message_start", {"message": {"id": f"msg_5m_{step}", "usage": usage}}),
+            *blocks,
+            (
+                "message_delta",
+                {
+                    "delta": {"stop_reason": "tool_use" if tool_cmd is not None else "end_turn"},
+                    "usage": {"output_tokens": 5},
+                },
+            ),
+            ("message_stop", {}),
+        ]
+    )
+
+
+class AnthropicInTurnWire:
+    """Real ``AnthropicClient`` stream_fn backed by ``httpx.MockTransport``."""
+
+    def __init__(
+        self,
+        *,
+        turn_scripts: list[bytes],
+        ping_scripts: list[bytes | int] | None = None,
+    ) -> None:
+        self.turn_scripts = list(turn_scripts)
+        self.ping_scripts = list(ping_scripts or [])
+        self.saver = False
+        self.turn_requests: list[ChatRequest] = []
+        self.turn_bodies: list[dict[str, Any]] = []
+        self.ping_requests: list[ChatRequest] = []
+        self.ping_bodies: list[dict[str, Any]] = []
+        self.ping_in_flight = 0
+        self.overlapped_turn_and_ping = False
+
+    def saver_may_reduce(self, model: Any) -> bool:
+        return self.saver
+
+    def __call__(self, request: ChatRequest, signal: Any = None):
+        is_ping = request.purpose == keepalive.KEEPALIVE_PURPOSE
+        if is_ping:
+            self.ping_requests.append(request)
+            idx = len(self.ping_requests) - 1
+            script = (
+                self.ping_scripts[idx]
+                if idx < len(self.ping_scripts)
+                else _anthropic_5m_sse(
+                    100 + idx,
+                    input_tokens=3,
+                    cache_read=189_000,
+                    cache_write_5m=30,
+                    text="OK",
+                )
+            )
+        else:
+            if self.ping_in_flight > 0:
+                self.overlapped_turn_and_ping = True
+            self.turn_requests.append(request)
+            idx = len(self.turn_requests) - 1
+            script = self.turn_scripts[idx]
+
+        async def gen():
+            if is_ping:
+                self.ping_in_flight += 1
+            try:
+
+                def handler(http_request: httpx.Request) -> httpx.Response:
+                    body = json.loads(http_request.content)
+                    if is_ping:
+                        self.ping_bodies.append(body)
+                    else:
+                        self.turn_bodies.append(body)
+                    if isinstance(script, int):
+                        return httpx.Response(
+                            script,
+                            json={"error": {"message": "upstream unavailable"}},
+                        )
+                    return httpx.Response(
+                        200, content=script, headers={"content-type": "text/event-stream"}
+                    )
+
+                async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+                    client = AnthropicClient(http_client=http)
+                    async for event in client.stream(request, KEY):
+                        if signal is not None and signal.aborted:
+                            return
+                        yield event
+            finally:
+                if is_ping:
+                    self.ping_in_flight -= 1
+
+        return gen()
+
+
+@pytest.mark.asyncio
+async def test_anthropic_5m_in_turn_keepalive_pings_match_prefix_and_stop_before_turn_2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real Session + real AnthropicClient: warm 5m Claude sessions ping during
+    long tool waits with a byte-identical cached prefix and stop cleanly before
+    turn 2."""
+    import asyncio
+
+    gate = asyncio.Event()
+    wire = AnthropicInTurnWire(
+        turn_scripts=[
+            _anthropic_5m_sse(
+                1,
+                input_tokens=12,
+                cache_read=180_000,
+                cache_write_5m=9_000,
+                tool_cmd="render_video",
+            ),
+            _anthropic_5m_sse(
+                2,
+                input_tokens=15,
+                cache_read=189_000,
+                cache_write_5m=200,
+                text="render finished",
+            ),
+        ]
+    )
+    session = Session(
+        model=ANTHROPIC_SONNET_SPEC,
+        stream_fn=wire,
+        tools=[_gated_bash({"render_video": gate})],
+        transcript=Transcript(tmp_path / "anth-5m-keepalive"),
+        system_blocks_provider=_provider({"goal": "render video"}),
+    )
+    # Verify real production per-family schedule before shortening for test speed.
+    assert (
+        session._in_turn_keepalive_interval_s()
+        == keepalive.ANTHROPIC_5M_IN_TURN_KEEPALIVE_INTERVAL_S
+        == 230.0
+    )
+    assert (
+        session._in_turn_keepalive_max_pings()
+        == keepalive.ANTHROPIC_5M_IN_TURN_KEEPALIVE_MAX_PINGS
+        == 4
+    )
+
+    monkeypatch.setattr(Session, "_in_turn_keepalive_interval_s", lambda self: 0.02)
+    monkeypatch.setattr(Session, "_aida_is_hers", lambda self: False)
+    try:
+        turn_task = asyncio.create_task(session.prompt("render the 613s video"))
+        await wait_for(lambda: len(wire.ping_bodies) >= 2, timeout=3.0)
+        gate.set()
+        await turn_task
+        await _drain(session)
+
+        assert not wire.overlapped_turn_and_ping
+        assert session._in_turn_keepalive_task is None
+        assert session._in_turn_active_tools == set()
+        assert len(wire.turn_bodies) == 2
+        assert len(wire.ping_bodies) >= 2
+
+        turn1, ping1, turn2 = wire.turn_bodies[0], wire.ping_bodies[0], wire.turn_bodies[1]
+        assert ping1["tools"] == turn1["tools"] == turn2["tools"]
+        assert ping1["tool_choice"] == {"type": "auto"}
+        assert ping1["tool_choice"] == turn1["tool_choice"] == turn2["tool_choice"]
+        assert _without_cache_control(ping1["system"]) == _without_cache_control(turn1["system"])
+        turn1_durable = (
+            turn1["messages"][:-1]
+            if wire.turn_requests[0].inline_ui_hint is not None
+            else turn1["messages"]
+        )
+        k = len(turn1_durable)
+        assert k >= 1
+        assert _without_cache_control(ping1["messages"][:k]) == _without_cache_control(
+            turn1_durable
+        )
+        assert _without_cache_control(turn2["messages"][:k]) == _without_cache_control(
+            turn1_durable
+        )
+        assert _without_cache_control(ping1["messages"][k]) == _without_cache_control(
+            turn2["messages"][k]
+        )
+    finally:
+        gate.set()
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("case", "turn_script", "ping_scripts", "expected_pings"),
+    [
+        # 1h TTL cache does NOT expire during a tool wait -> zero pings (long_ttl).
+        (
+            "long_ttl_1h",
+            _anthropic_5m_sse(
+                1,
+                input_tokens=10,
+                cache_read=180_000,
+                cache_write_5m=0,
+                cache_write_1h=5_000,
+                tool_cmd="slow",
+            ),
+            None,
+            0,
+        ),
+        # Cold 5m write (cache_read == 0) must never fire a keepalive ping (not_warm).
+        (
+            "cold_5m",
+            _anthropic_5m_sse(
+                1,
+                input_tokens=10,
+                cache_read=0,
+                cache_write_5m=189_000,
+                tool_cmd="slow",
+            ),
+            None,
+            0,
+        ),
+        # Below 40k context must never fire (below_min_context).
+        (
+            "small_context",
+            _anthropic_5m_sse(
+                1,
+                input_tokens=10,
+                cache_read=35_000,
+                cache_write_5m=1_000,
+                tool_cmd="slow",
+            ),
+            None,
+            0,
+        ),
+        # Exclusive-input 50% circuit breaker: Anthropic reports input_tokens=3,
+        # cache_read=0, cache_write=189_000 on a cold ping -> trips after 1 ping!
+        (
+            "anthropic_exclusive_circuit_breaker",
+            _anthropic_5m_sse(
+                1,
+                input_tokens=10,
+                cache_read=180_000,
+                cache_write_5m=9_000,
+                tool_cmd="slow",
+            ),
+            [
+                _anthropic_5m_sse(
+                    99,
+                    input_tokens=3,
+                    cache_read=0,
+                    cache_write_5m=189_000,
+                    text="OK",
+                )
+            ],
+            1,
+        ),
+    ],
+)
+async def test_anthropic_in_turn_keepalive_gates_and_exclusive_input_circuit_breaker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    turn_script: bytes,
+    ping_scripts: list[bytes | int] | None,
+    expected_pings: int,
+) -> None:
+    import asyncio
+
+    monkeypatch.setattr(Session, "_in_turn_keepalive_interval_s", lambda self: 0.015)
+    monkeypatch.setattr(Session, "_aida_is_hers", lambda self: False)
+    gate = asyncio.Event()
+    wire = AnthropicInTurnWire(
+        turn_scripts=[
+            turn_script,
+            _anthropic_5m_sse(
+                2, input_tokens=10, cache_read=180_000, cache_write_5m=100, text="ok"
+            ),
+        ],
+        ping_scripts=ping_scripts,
+    )
+    session = Session(
+        model=ANTHROPIC_SONNET_SPEC,
+        stream_fn=wire,
+        tools=[_gated_bash({"slow": gate})],
+        transcript=Transcript(tmp_path / f"anth-gate-{case}"),
+        system_blocks_provider=_provider({"goal": "check gates"}),
+    )
+    try:
+        turn_task = asyncio.create_task(session.prompt("go"))
+        await wait_for(lambda: len(wire.turn_bodies) == 1, timeout=3.0)
+        if expected_pings > 0:
+            await wait_for(
+                lambda: len(wire.ping_requests) == expected_pings
+                and session._in_turn_keepalive_task is None,
+                timeout=3.0,
+            )
+        await asyncio.sleep(0.06)
+        assert len(wire.ping_requests) == expected_pings
+        gate.set()
+        await turn_task
+    finally:
+        gate.set()
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("spec", "ping_usage", "expected_pings"),
+    [
+        # Inclusive-input provider (Google) with write > 0 and no context_tokens:
+        # 90k / max(100k, 90k + 10k) = 90% >= 50% -> must NOT trip circuit breaker!
+        (
+            GEMINI4_VERTEX_SPEC,
+            Usage(
+                input_tokens=100_000,
+                cache_read_tokens=90_000,
+                cache_write_tokens=10_000,
+                context_tokens=0,
+            ),
+            3,
+        ),
+        # Exclusive-input provider (Anthropic) with write == 0 and no context_tokens:
+        # 45k / (55k + 45k + 0) = 45% < 50% -> MUST trip circuit breaker on ping 1!
+        (
+            ANTHROPIC_SONNET_SPEC,
+            Usage(
+                input_tokens=55_000,
+                cache_read_tokens=45_000,
+                cache_write_tokens=0,
+                context_tokens=0,
+            ),
+            1,
+        ),
+    ],
+)
+async def test_in_turn_keepalive_circuit_breaker_fallback_uses_provider_input_convention(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    spec: ModelSpec,
+    ping_usage: Usage,
+    expected_pings: int,
+) -> None:
+    """When ``usage.context_tokens`` is absent, ``_in_turn_keepalive_loop``
+    must consult ``_cache_tokens_are_inside_input`` rather than a heuristic on
+    ``write``/``raw_inp`` so inclusive providers are never double-counted and
+    exclusive partial hits are never under-counted."""
+    monkeypatch.setattr(Session, "_in_turn_keepalive_interval_s", lambda self: 0.005)
+    monkeypatch.setattr(Session, "_in_turn_keepalive_max_pings", lambda self: 3)
+    monkeypatch.setattr(Session, "_aida_is_hers", lambda self: False)
+
+    pings_seen = 0
+
+    async def fake_ping(self: Session, *, signal: Any = None) -> Usage:
+        nonlocal pings_seen
+        pings_seen += 1
+        return ping_usage
+
+    monkeypatch.setattr(Session, "_cache_keepalive_ping", fake_ping)
+
+    session = Session(
+        model=spec,
+        stream_fn=lambda req, sig: None,  # type: ignore[arg-type,return-value]
+        tools=[],
+        transcript=Transcript(tmp_path / f"cb-fallback-{spec.provider}"),
+        system_blocks_provider=_provider({"goal": "circuit breaker fallback"}),
+    )
+    try:
+        session._in_turn_active_tools.add("call-1")
+        expected_route = session._in_turn_keepalive_route()
+        await session._in_turn_keepalive_loop(expected_route)
+        assert pings_seen == expected_pings
+    finally:
+        session._in_turn_active_tools.clear()
         await session.dispose()
