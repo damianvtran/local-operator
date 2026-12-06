@@ -2647,6 +2647,19 @@ _OPENROUTER_CHAT_ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
 # attribution is missing, rejected, or not guaranteed by the wire route.
 _MULTI_UPSTREAM_AGGREGATOR_PROVIDERS = frozenset({"openrouter", "radient", "radient-key"})
 
+# Radient flavours authorized to replay Vertex Gemini ``extra_content.google.thought_signature``
+# blocks captured from Radient's own SSE stream. Signatures never leak to other
+# providers (OpenRouter, OpenAI, Together, DeepSeek, Bedrock, custom gateways).
+# ``agent-server`` strips signatures if an org switches routing tier mid-session
+# away from Gemini, so gating on Radient + Vertex served provider + Gemini served
+# model preserves multi-turn Gemini tool loops safely on both ``radient/auto``
+# and explicit ``radient/google/gemini-*`` routes.
+_RADIENT_REPLAY_PROVIDERS = frozenset({"radient", "radient-key"})
+_RADIENT_VERTEX_SERVED_PROVIDERS = frozenset({"vertexai", "Google Vertex"})
+# Synthetic Vertex sentinel stamped server-side only; ``agent-server`` rejects
+# literal client-supplied values with HTTP 400 ``invalid_thought_signature``.
+_SKIP_THOUGHT_SIGNATURE_SENTINEL = "skip_thought_signature_validator"
+
 _CLAUDE_RELAY_ENDPOINTS = {
     "openrouter": _OPENROUTER_CHAT_ENDPOINT,
     "radient": f"{DEFAULT_RADIENT_API_BASE_URL}/chat/completions",
@@ -3741,6 +3754,62 @@ def _recorded_served_provider(item: Mapping[str, Any]) -> str | None:
     return None
 
 
+def _recorded_served_model(item: Mapping[str, Any]) -> str | None:
+    """Return a validated persisted upstream model slug, or ``None``.
+
+    Re-applies ``_served_model_slug`` verbatim so missing, empty,
+    whitespace-only, oversized, or control-character strings never authorize
+    Gemini ``thought_signature`` replay.
+    """
+    raw = item.get("served_model")
+    if isinstance(raw, str) and _served_model_slug(raw) == raw:
+        return raw
+    return None
+
+
+def _extract_google_thought_signature(extra_content: Any) -> str | None:
+    """Extract a valid ``extra_content.google.thought_signature`` string, or ``None``.
+
+    Rejects non-mappings, non-string values, empty or whitespace-only strings,
+    ASCII control characters, and the synthetic ``skip_thought_signature_validator``
+    sentinel (which ``agent-server`` refuses from clients with HTTP 400).
+    Returns the signature verbatim and never logs raw signature bytes.
+    """
+    if not isinstance(extra_content, Mapping):
+        return None
+    google = extra_content.get("google")
+    if not isinstance(google, Mapping):
+        return None
+    sig = google.get("thought_signature")
+    if not isinstance(sig, str) or not sig or not sig.strip():
+        return None
+    if sig == _SKIP_THOUGHT_SIGNATURE_SENTINEL:
+        return None
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in sig):
+        return None
+    return sig
+
+
+def _charge_google_thought_signature(sig: str, envelope: _StreamOutputEnvelope) -> None:
+    """Charge compact ``extra_content`` JSON bytes against the stream envelope BEFORE retaining."""
+    encoded = json.dumps(
+        {"google": {"thought_signature": sig}},
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    envelope.charge(encoded)
+
+
+def _can_replay_radient_vertex_extra_content(model: ModelSpec, item: Mapping[str, Any]) -> bool:
+    """Whether ``item`` may re-attach Vertex Gemini ``extra_content`` on ``model``."""
+    if model.provider not in _RADIENT_REPLAY_PROVIDERS:
+        return False
+    if _recorded_served_provider(item) not in _RADIENT_VERTEX_SERVED_PROVIDERS:
+        return False
+    recorded_model = _recorded_served_model(item)
+    return recorded_model is not None and is_gemini_model(recorded_model)
+
+
 def _effective_single_upstream(
     provider_obj: Mapping[str, Any],
     *,
@@ -4608,13 +4677,39 @@ class OpenAICompatClient:
         )
         native = replay_items(message, model, endpoint, "openai-chat", scope)
         if native:
+            attached_extra_content = False
             for item in native:
                 for key in ("reasoning_content", "reasoning"):
                     if isinstance(item.get(key), str):
                         entry[key] = item[key]
+                if _can_replay_radient_vertex_extra_content(model, item):
+                    msg_sig = _extract_google_thought_signature(item.get("extra_content"))
+                    if msg_sig is not None:
+                        entry["extra_content"] = {"google": {"thought_signature": msg_sig}}
+                        attached_extra_content = True
+                    raw_call_extras = item.get("tool_call_extra_content")
+                    wire_calls = entry.get("tool_calls")
+                    if (
+                        isinstance(raw_call_extras, list)
+                        and isinstance(wire_calls, list)
+                        and len(raw_call_extras) == len(wire_calls)
+                    ):
+                        for wire_call, raw_call_extra in zip(wire_calls, raw_call_extras):
+                            call_sig = _extract_google_thought_signature(raw_call_extra)
+                            if call_sig is not None and isinstance(wire_call, dict):
+                                wire_call["extra_content"] = {
+                                    "google": {"thought_signature": call_sig}
+                                }
+                                attached_extra_content = True
+                    if attached_extra_content:
+                        # ``agent-server`` rejects messages carrying BOTH
+                        # ``extra_content`` and ``reasoning_details`` with 400
+                        # ``invalid_thought_signature``.
+                        entry.pop("reasoning_details", None)
                 details = item.get("reasoning_details")
                 if (
-                    isinstance(details, list)
+                    not attached_extra_content
+                    and isinstance(details, list)
                     and details
                     and all(isinstance(block, dict) for block in details)
                 ):
@@ -5068,6 +5163,7 @@ class OpenAICompatClient:
         scope = credential_scope(api_key, oauth_access)
         reasoning_parts: dict[str, list[str]] = {}
         reasoning_details: list[dict[str, Any]] = []
+        message_thought_signature: str | None = None
         replay_text: list[str] = []
         replay_calls: dict[int, dict[str, Any]] = {}
         finish_reason: str | None = None
@@ -5326,18 +5422,39 @@ class OpenAICompatClient:
                             replay_text.append(visible)
                             streamed_text = True
                             yield StreamTextDelta(delta=visible)
+                    msg_sig = _extract_google_thought_signature(delta.get("extra_content"))
+                    if msg_sig is not None:
+                        # Charge every non-empty wire signature before retaining
+                        # and keep only the first non-empty signature (never
+                        # concatenate or overwrite across chunks).
+                        _charge_google_thought_signature(msg_sig, envelope)
+                        if message_thought_signature is None:
+                            message_thought_signature = msg_sig
                     refusal = delta.get("refusal")
                     if refusal:
                         envelope.charge(str(refusal))
                         refusal_parts.append(str(refusal))
                     for tool_delta in delta.get("tool_calls") or []:
+                        if not isinstance(tool_delta, Mapping):
+                            continue
                         index = int(tool_delta.get("index", 0))
                         function = tool_delta.get("function") or {}
                         call_id = tool_delta.get("id")
                         name = function.get("name")
+                        call_sig = _extract_google_thought_signature(
+                            tool_delta.get("extra_content")
+                        )
+                        if call_sig is not None:
+                            # Charge before retaining or forwarding tool deltas;
+                            # keep the first non-empty signature per index so
+                            # later argument-delta chunks never concatenate or
+                            # overwrite it.
+                            _charge_google_thought_signature(call_sig, envelope)
                         saved = replay_calls.setdefault(
                             index, {"id": "", "name": "", "arguments": ""}
                         )
+                        if call_sig is not None and "thought_signature" not in saved:
+                            saved["thought_signature"] = call_sig
                         if call_id:
                             saved["id"] = call_id
                         if name:
@@ -5464,24 +5581,56 @@ class OpenAICompatClient:
             # an ELIGIBILITY, not a causal claim: the stream ended without the
             # provider saying why, and retryability is unknown from the wire.
             retryable_interruption = True
-        if reasoning_parts or reasoning_details:
+        has_tool_thought_signatures = any(
+            isinstance(saved.get("thought_signature"), str) and saved["thought_signature"]
+            for saved in replay_calls.values()
+        )
+        if (
+            reasoning_parts
+            or reasoning_details
+            or message_thought_signature is not None
+            or has_tool_thought_signatures
+        ):
             calls = []
+            tool_call_extra_content: list[dict[str, Any] | None] = []
             valid = True
-            for saved in replay_calls.values():
+            # Match AgentLoop's sorted-index tool-call assembly order so both
+            # ``visible_fingerprint`` and positional ``tool_call_extra_content``
+            # stay aligned when SSE deltas arrive with out-of-order indices.
+            for _, saved in sorted(replay_calls.items()):
                 try:
                     arguments = json.loads(saved["arguments"] or "{}")
                 except ValueError:
                     valid = False
                     break
                 calls.append({"id": saved["id"], "name": saved["name"], "args": arguments})
+                call_sig = saved.get("thought_signature")
+                tool_call_extra_content.append(
+                    {"google": {"thought_signature": call_sig}}
+                    if isinstance(call_sig, str) and call_sig
+                    else None
+                )
             if valid:
                 replay_item: dict[str, Any] = {
                     key: "".join(parts) for key, parts in reasoning_parts.items()
                 }
                 if reasoning_details:
                     replay_item["reasoning_details"] = reasoning_details
+                if message_thought_signature is not None:
+                    replay_item["extra_content"] = {
+                        "google": {"thought_signature": message_thought_signature}
+                    }
+                if has_tool_thought_signatures:
+                    replay_item["tool_call_extra_content"] = tool_call_extra_content
+                if (
+                    reasoning_details
+                    or message_thought_signature is not None
+                    or has_tool_thought_signatures
+                ):
                     if served_provider:
                         replay_item["served_provider"] = served_provider
+                    if served_model:
+                        replay_item["served_model"] = served_model
                 provider_payload = {
                     **(provider_payload or {}),
                     **native_payload(
