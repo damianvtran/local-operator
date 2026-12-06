@@ -37,6 +37,7 @@ import fnmatch
 import logging
 import os
 import re
+import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar
@@ -569,6 +570,10 @@ def rule_warn_text(rule: Rule) -> str:
 #: tool name through every ``_journal`` call site. A ContextVar, like
 #: ``_OUTPUT_REDACTOR``, keeps concurrent checks from reading each other's.
 _DECISION_TOOL_CLASS: ContextVar[str] = ContextVar("guard_decision_tool_class", default="other")
+#: Raw tool name for deferred ``tool_class_of`` resolution inside
+#: ``_record_decision`` so calls that emit no decision never cold-import
+#: ``local_operator.guard.decisions`` on the event loop.
+_DECISION_TOOL_NAME: ContextVar[str | None] = ContextVar("guard_decision_tool_name", default=None)
 
 
 def _record_decision(rule: str, risk: str, verdict: str) -> None:
@@ -600,7 +605,15 @@ def _record_decision(rule: str, risk: str, verdict: str) -> None:
         else:
             rule_class = gd.RULE_CLASS_CUSTOM
         outcome = gd.OUTCOME_PASS if (risk == "low" and verdict == "allow") else verdict
-        gd.emit_decision(outcome, rule_class, _DECISION_TOOL_CLASS.get())
+        raw_tool = _DECISION_TOOL_NAME.get()
+        if raw_tool is not None:
+            try:
+                tool_class = gd.tool_class_of(raw_tool)
+            except Exception:  # noqa: BLE001 — telemetry lookup degrades to "other"
+                tool_class = gd.TOOL_CLASS_OTHER
+        else:
+            tool_class = _DECISION_TOOL_CLASS.get()
+        gd.emit_decision(outcome, rule_class, tool_class)
     except Exception:  # noqa: BLE001 — telemetry must never decide a call
         return
 
@@ -3001,22 +3014,20 @@ async def check_tool_call(
 
         return private_judge
 
-    from local_operator.guardrails import provenance as prov
-
-    # The tool-class lookup is telemetry: its import or lookup failing must
-    # degrade to ``other``, never fail the call before the guard has even run
-    # (L1 review MINOR-1, folded into L2a).
-    try:
-        from local_operator.guard.decisions import tool_class_of
-
-        tool_class = tool_class_of(tool_name)
-    except Exception:  # noqa: BLE001
-        tool_class = "other"
-    tool_token = _DECISION_TOOL_CLASS.set(tool_class)
+    tool_name_token = _DECISION_TOOL_NAME.set(tool_name)
     token = _OUTPUT_REDACTOR.set(redact)
     # Never read into ``values``/facts: the provider's output goes only to the
-    # forge CLI child env (``provenance._forge_cli_env``).
-    forge_token = prov.FORGE_AUTH.set(ctx.forge_auth)
+    # forge CLI child env (``provenance._forge_cli_env``). Avoid cold-importing
+    # ``guardrails.provenance`` on the event loop when no forge auth is carried
+    # and the module has never been loaded (an unloaded module's ``FORGE_AUTH``
+    # cannot hold an outer value to mask).
+    forge_var = None
+    forge_token = None
+    if ctx.forge_auth is not None or "local_operator.guardrails.provenance" in sys.modules:
+        from local_operator.guardrails import provenance as prov
+
+        forge_var = prov.FORGE_AUTH
+        forge_token = forge_var.set(ctx.forge_auth)
     try:
         outcome = await _check_tool_call(
             tool_name,
@@ -3045,9 +3056,10 @@ async def check_tool_call(
             rule=GUARD_ERROR_RULE,
         )
     finally:
-        prov.FORGE_AUTH.reset(forge_token)
+        if forge_var is not None and forge_token is not None:
+            forge_var.reset(forge_token)
         _OUTPUT_REDACTOR.reset(token)
-        _DECISION_TOOL_CLASS.reset(tool_token)
+        _DECISION_TOOL_NAME.reset(tool_name_token)
 
 
 async def _check_tool_call(

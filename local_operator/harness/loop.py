@@ -26,8 +26,11 @@ import inspect
 import json
 import logging
 import os
+import posixpath
 import re
+import sys
 import time
+import unicodedata
 import uuid
 from collections import Counter, deque
 from collections.abc import (
@@ -35,6 +38,7 @@ from collections.abc import (
     Awaitable,
     Callable,
     Iterable,
+    Iterator,
     Mapping,
     Sequence,
 )
@@ -1630,6 +1634,295 @@ def _batches_shared(item: _PlannedCall) -> bool:
         or item.tool.concurrency == "shared"
         or item.resources is not None
     )
+
+
+_WaveKind = Literal["read", "write", "exec", "orchestration", "mcp", "other"]
+
+# Pure read-only builtins whose execution never mutates workspace/external
+# state, so contiguous calls can always fan out in the same wave.
+_READ_ONLY_TOOL_NAMES: frozenset[str] = (
+    frozenset(
+        {
+            "read",
+            "glob",
+            "grep",
+            "read_variable",
+            "list_variables",
+            "jobs",
+            "lsp",
+            "web_search",
+            "web_fetch",
+            "web_read",
+            "public_copy",
+            "video_status",
+            "music_status",
+        }
+    )
+    | PUBLIC_COPY_TOOLS
+)
+_FILE_MUTATION_TOOL_NAMES: frozenset[str] = frozenset({"write", "edit"})
+_EXEC_TOOL_NAMES: frozenset[str] = frozenset({"bash", "eval"})
+_ORCHESTRATION_TOOL_NAMES: frozenset[str] = frozenset(
+    {
+        "task",
+        "todo",
+        "wait",
+        "hub",
+        "notify",
+        "ask",
+        "ask_withdraw",
+        "no_reply",
+        "wake",
+        "monitor",
+        "patience",
+        "send",
+    }
+)
+_WRITE_PATH_ARG_KEYS: tuple[str, ...] = ("path", "file_path", "target_path")
+
+
+@dataclass(frozen=True)
+class _ToolWaveClass:
+    """Dependency classification of one runnable call for intra-batch wave barriers."""
+
+    kind: _WaveKind
+    write_keys: frozenset[str] | None = None
+    mcp_server: str | None = None
+
+
+def _is_explicitly_read_only(tool: AgentTool | None) -> bool:
+    """Whether tool metadata explicitly declares read-only semantics.
+
+    Uses strict ``is True`` checks to match the MCP monitor read-only contract
+    (``annotations.readOnlyHint is True``) so truthy strings or absent hints
+    never bypass dependency barriers.
+    """
+    if tool is None:
+        return False
+    if getattr(tool, "read_only", False) is True:
+        return True
+    annotations = getattr(tool, "mcp_annotations", None)
+    if isinstance(annotations, Mapping):
+        if annotations.get("readOnlyHint") is True or annotations.get("read_only") is True:
+            return True
+    return False
+
+
+def _normalize_write_path(
+    raw: str,
+    *,
+    cwd: str | None = None,
+    scratchpad_dir: str | None = None,
+) -> str | None:
+    """Pure, I/O-free path normalization for WAW conflict detection.
+
+    Deliberately avoids ``Path.resolve()`` because wave partitioning runs on
+    the event loop and must remain pure/deterministic with zero filesystem
+    probes. Builtin ``write``/``edit`` calls that ran through ``_plan_call``
+    also carry off-thread canonical/inode keys in ``item.resources``. When
+    ``cwd`` / ``scratchpad_dir`` are provided, relative paths join against
+    ``cwd`` and ``scratchpad://<rel>`` resolves against ``scratchpad_dir`` so
+    mixed URI/literal or relative/absolute spellings collide cleanly.
+    """
+    text = raw.strip()
+    if not text:
+        return None
+    if "://" in text:
+        scheme, rest = text.split("://", 1)
+        scheme = scheme.strip().lower()
+        rest_clean = rest.strip().lstrip("/")
+        if not scheme or not rest_clean:
+            return None
+        norm_rest = posixpath.normpath(rest_clean)
+        if norm_rest in ("", "."):
+            return None
+        if scheme == "scratchpad" and scratchpad_dir and scratchpad_dir.strip():
+            pad_root = os.path.expanduser(scratchpad_dir.strip())
+            if not os.path.isabs(pad_root) and cwd and cwd.strip():
+                pad_root = os.path.join(os.path.expanduser(cwd.strip()), pad_root)
+            norm = os.path.normpath(os.path.join(pad_root, norm_rest))
+            return "path:" + unicodedata.normalize("NFC", norm.casefold())
+        return "uri:" + unicodedata.normalize("NFC", f"{scheme}://{norm_rest}".casefold())
+    expanded = os.path.expanduser(text)
+    if not os.path.isabs(expanded) and cwd and cwd.strip():
+        expanded = os.path.join(os.path.expanduser(cwd.strip()), expanded)
+    norm = os.path.normpath(expanded)
+    return "path:" + unicodedata.normalize("NFC", norm.casefold())
+
+
+def _extract_write_keys(
+    item: _PlannedCall,
+    *,
+    cwd: str | None = None,
+    scratchpad_dir: str | None = None,
+) -> frozenset[str] | None:
+    """Collect normalized conflict keys for a file-mutation call, or None if unkeyed."""
+    keys: set[str] = set()
+    if item.resources:
+        keys.update(item.resources)
+    raw_path: str | None = None
+    for mapping in (item.args, item.call.arguments):
+        if isinstance(mapping, Mapping):
+            for key in _WRITE_PATH_ARG_KEYS:
+                val = mapping.get(key)
+                if isinstance(val, str) and val.strip():
+                    raw_path = val
+                    break
+            if raw_path is not None:
+                break
+    if raw_path is not None:
+        normalized = _normalize_write_path(
+            raw_path,
+            cwd=cwd,
+            scratchpad_dir=scratchpad_dir,
+        )
+        if normalized is not None:
+            keys.add(normalized)
+    return frozenset(keys) if keys else None
+
+
+def _extract_mcp_server(name: str, tool: AgentTool | None) -> str:
+    """Identify the MCP server owning ``mcp__*`` so same-server writes serialize.
+
+    ``tool_bridge.py`` sets ``label="{server_name}/{raw_name}"``, which recovers
+    the exact server name even when it contains underscores (e.g.
+    ``desktop_actions/click``). When no slash label is present (e.g. synthetic
+    tools), split consistently on the first ``_`` after ``mcp__`` so tools on
+    the same unlabelled server never diverge when one tool name contains ``__``.
+    """
+    if tool is not None and isinstance(tool.label, str) and "/" in tool.label:
+        server = tool.label.split("/", 1)[0].strip().lower()
+        if server:
+            return server
+    rest = name[len("mcp__") :].strip().lower()
+    if "_" in rest:
+        server = rest.split("_", 1)[0]
+    else:
+        server = rest
+    return server or name.lower()
+
+
+def _classify_tool_for_wave(
+    item: _PlannedCall,
+    *,
+    cwd: str | None = None,
+    scratchpad_dir: str | None = None,
+) -> _ToolWaveClass:
+    """Classify a runnable tool call for intra-batch read/write/exec wave barriers."""
+    name = item.tool.name if item.tool is not None else item.call.name
+    if name in _READ_ONLY_TOOL_NAMES:
+        return _ToolWaveClass(kind="read")
+    if name in _FILE_MUTATION_TOOL_NAMES:
+        return _ToolWaveClass(
+            kind="write",
+            write_keys=_extract_write_keys(item, cwd=cwd, scratchpad_dir=scratchpad_dir),
+        )
+    if name in _EXEC_TOOL_NAMES:
+        return _ToolWaveClass(kind="exec")
+    if name in _ORCHESTRATION_TOOL_NAMES:
+        return _ToolWaveClass(kind="orchestration")
+    if _is_explicitly_read_only(item.tool):
+        return _ToolWaveClass(kind="read")
+    if name.startswith("mcp__"):
+        return _ToolWaveClass(kind="mcp", mcp_server=_extract_mcp_server(name, item.tool))
+    return _ToolWaveClass(kind="other")
+
+
+def _partition_tool_waves(
+    runnable: Sequence[tuple[int, _PlannedCall]],
+    *,
+    cwd: str | None = None,
+    scratchpad_dir: str | None = None,
+) -> list[list[tuple[int, _PlannedCall]]]:
+    """Partition runnable calls into sequential dependency-safe waves.
+
+    Preserves exact original slot order while keeping maximum safe concurrency:
+    - Contiguous pure read-only calls (including read-only MCP tools) share one wave.
+    - Contiguous orchestration calls (e.g. parallel ``task`` fan-out) share one wave.
+    - Contiguous ``bash`` / ``eval`` calls share one wave.
+    - Contiguous ``write`` / ``edit`` calls on distinct normalized paths share one
+      wave; duplicate or missing paths split into sequential waves (WAW barrier).
+    - Contiguous stateful ``mcp__*`` calls on distinct servers share one wave;
+      same-server calls split into sequential waves so GUI/stateful actions never
+      interleave.
+    - Transitions across read/write/exec/mcp/orchestration/other introduce a wave
+      barrier (enforcing RAW, WAR, exec-after-write, write-after-exec, and
+      MCP-vs-local hazards).
+    """
+    if not runnable:
+        return []
+
+    waves: list[list[tuple[int, _PlannedCall]]] = []
+    current_wave: list[tuple[int, _PlannedCall]] = []
+    wave_kind: _WaveKind | None = None
+    wave_write_keys: set[str] = set()
+    wave_has_unkeyed_write = False
+    wave_mcp_servers: set[str] = set()
+    wave_other_resources: set[str] = set()
+
+    def _start_wave(
+        entry: tuple[int, _PlannedCall],
+        cls: _ToolWaveClass,
+    ) -> None:
+        nonlocal current_wave, wave_kind, wave_write_keys, wave_has_unkeyed_write
+        nonlocal wave_mcp_servers, wave_other_resources
+        if current_wave:
+            waves.append(current_wave)
+        current_wave = [entry]
+        wave_kind = cls.kind
+        wave_write_keys = set(cls.write_keys) if cls.write_keys is not None else set()
+        wave_has_unkeyed_write = cls.kind == "write" and cls.write_keys is None
+        wave_mcp_servers = {cls.mcp_server} if cls.mcp_server is not None else set()
+        _, item = entry
+        wave_other_resources = (
+            set(item.resources) if cls.kind == "other" and item.resources else set()
+        )
+
+    for entry in runnable:
+        _, item = entry
+        cls = _classify_tool_for_wave(item, cwd=cwd, scratchpad_dir=scratchpad_dir)
+        if not current_wave:
+            _start_wave(entry, cls)
+            continue
+
+        if cls.kind != wave_kind:
+            _start_wave(entry, cls)
+            continue
+
+        if cls.kind == "write":
+            if (
+                wave_has_unkeyed_write
+                or cls.write_keys is None
+                or not wave_write_keys.isdisjoint(cls.write_keys)
+            ):
+                _start_wave(entry, cls)
+                continue
+            wave_write_keys.update(cls.write_keys)
+            current_wave.append(entry)
+            continue
+
+        if cls.kind == "mcp":
+            if cls.mcp_server is None or cls.mcp_server in wave_mcp_servers:
+                _start_wave(entry, cls)
+                continue
+            wave_mcp_servers.add(cls.mcp_server)
+            current_wave.append(entry)
+            continue
+
+        if cls.kind == "other" and item.resources:
+            if not wave_other_resources.isdisjoint(item.resources):
+                _start_wave(entry, cls)
+                continue
+            wave_other_resources.update(item.resources)
+            current_wave.append(entry)
+            continue
+
+        # "read", "exec", "orchestration", or non-conflicting "other".
+        current_wave.append(entry)
+
+    if current_wave:
+        waves.append(current_wave)
+    return waves
 
 
 def _limit_cut_arguments(call: ToolCall) -> bool:
@@ -5170,15 +5463,18 @@ class AgentLoop:
             # call's spend as an ESTIMATE rather than as unknown (review m3; see
             # ``ChatRequest._consumer_cut``).
             cut_receipt = request.arm_consumer_cut()
-            from local_operator.guard import _trace_recorder as _guard_tr
-            from local_operator.guard import work_runtime as _guard_rt
+            _guard_model_builder = None
+            _guard_model_span = None
+            if "local_operator.guard.work_runtime" in sys.modules:
+                from local_operator.guard import _trace_recorder as _guard_tr
+                from local_operator.guard import work_runtime as _guard_rt
 
-            _guard_model_builder = _guard_rt.current_active_trace()
-            _guard_model_span = (
-                _guard_model_builder.start_span(_guard_tr._SpanKind.MODEL_CALL)
-                if _guard_model_builder is not None
-                else None
-            )
+                _guard_model_builder = _guard_rt.current_active_trace()
+                _guard_model_span = (
+                    _guard_model_builder.start_span(_guard_tr._SpanKind.MODEL_CALL)
+                    if _guard_model_builder is not None
+                    else None
+                )
             provider_stream = config.stream_fn(request, signal)
             stream = _abortable_stream(provider_stream, signal, degeneration_cut)
             from local_operator.providers.failover import _one_turn_scrub_stream_event
@@ -6685,10 +6981,20 @@ class AgentLoop:
                         call, tool.name, text=_ONE_TURN_SECRET_TOOL_ERROR
                     )
             try:
-                from local_operator.guard import _trace_recorder as _guard_tr
-                from local_operator.guard import work_runtime as _guard_rt
+                if "local_operator.guard.work_runtime" in sys.modules:
+                    from local_operator.guard import _trace_recorder as _guard_tr
+                    from local_operator.guard import work_runtime as _guard_rt
 
-                with _guard_rt.trace_span(_guard_tr._SpanKind.APPROVAL_WAIT):
+                    with _guard_rt.trace_span(_guard_tr._SpanKind.APPROVAL_WAIT):
+                        approved = await ask_approval(
+                            tool_context.request_approval,
+                            sanitize_prompt_line(call.name, limit=120),
+                            summary,
+                            tool_context.job_id,
+                            taint_raised=egress.taint_raised,
+                            bridge_latched=egress.bridge_latched,
+                        )
+                else:
                     approved = await ask_approval(
                         tool_context.request_approval,
                         sanitize_prompt_line(call.name, limit=120),
@@ -7022,15 +7328,6 @@ class AgentLoop:
             pending_removals = (
                 await asyncio.to_thread(_plan_guard_removals, item) if item.removal_paths else ()
             )
-            from local_operator.guardrails.removals import (
-                CURRENT_SETTLEMENT,
-                Settlement,
-                claim,
-            )
-
-            removal = None
-            from local_operator.session.file_provenance import EXECUTION_SOURCE
-
             native_source = {
                 "tool": tool.name,
                 "call_id": call.id,
@@ -7039,11 +7336,14 @@ class AgentLoop:
                 # Cleared when this executor returns: see ``EXECUTION_SOURCE``.
                 "executing": True,
             }
+            execution_source_var = None
+            execution_token = None
             if config.file_provenance is not None:
+                from local_operator.session.file_provenance import EXECUTION_SOURCE
+
+                execution_source_var = EXECUTION_SOURCE
                 await config.file_provenance("executing", call, native_source)
-            execution_token = (
-                EXECUTION_SOURCE.set(native_source) if config.file_provenance is not None else None
-            )
+                execution_token = execution_source_var.set(native_source)
             # The intent was lifted off the arguments in ``_plan_call`` and is
             # not an argument (harness/intent.py rule 1), so a tool that needs
             # the narration reads it here instead. Today that is ``browser``,
@@ -7071,27 +7371,47 @@ class AgentLoop:
                 config.input_epoch() if config.input_epoch is not None else InputEpoch()
             )
             # Claim only at the last host boundary, after approval and hooks.
-            if pending_removals and (receipt := claim(pending_removals)) is not None:
-                removal = Settlement(
-                    lambda: _commit_guard_removals(
-                        receipt, pending_removals, item, execution_context, guard
-                    )
+            # Avoid cold-importing ``guardrails.removals`` on the event loop when
+            # there are no pending removals and the module has never been loaded
+            # (an unloaded module's ``CURRENT_SETTLEMENT`` cannot hold an outer
+            # value that needs masking).
+            removal = None
+            settlement_var = None
+            removal_token = None
+            if pending_removals or "local_operator.guardrails.removals" in sys.modules:
+                from local_operator.guardrails.removals import (
+                    CURRENT_SETTLEMENT,
+                    Settlement,
+                    claim,
                 )
-            removal_token = CURRENT_SETTLEMENT.set(removal)
+
+                settlement_var = CURRENT_SETTLEMENT
+                if pending_removals and (receipt := claim(pending_removals)) is not None:
+                    removal = Settlement(
+                        lambda: _commit_guard_removals(
+                            receipt, pending_removals, item, execution_context, guard
+                        )
+                    )
+                removal_token = settlement_var.set(removal)
             cwd_token = None
             if item.eval_removal_cwd is not None:
                 from local_operator.tools.eval import REMOVAL_CWD
 
                 cwd_token = REMOVAL_CWD.set(item.eval_removal_cwd)
             try:
-                from local_operator.guard import _trace_recorder as _guard_tr
-                from local_operator.guard import decisions as _guard_dec
-                from local_operator.guard import work_runtime as _guard_rt
+                if "local_operator.guard.work_runtime" in sys.modules:
+                    from local_operator.guard import _trace_recorder as _guard_tr
+                    from local_operator.guard import decisions as _guard_dec
+                    from local_operator.guard import work_runtime as _guard_rt
 
-                with _guard_rt.trace_span(
-                    _guard_tr._SpanKind.TOOL_WORK,
-                    tool_class=_guard_dec.tool_class_of(tool.name),
-                ):
+                    with _guard_rt.trace_span(
+                        _guard_tr._SpanKind.TOOL_WORK,
+                        tool_class=_guard_dec.tool_class_of(tool.name),
+                    ):
+                        result = await tool.execute(
+                            call.id, item.args, signal, on_update, execution_context
+                        )
+                else:
                     result = await tool.execute(
                         call.id, item.args, signal, on_update, execution_context
                     )
@@ -7100,7 +7420,8 @@ class AgentLoop:
                     from local_operator.tools.eval import REMOVAL_CWD
 
                     REMOVAL_CWD.reset(cwd_token)
-                CURRENT_SETTLEMENT.reset(removal_token)
+                if settlement_var is not None and removal_token is not None:
+                    settlement_var.reset(removal_token)
                 # A nonzero exit can still remove some operands. An actual
                 # background job takes custody and settles after it stops.
                 if removal is not None and not removal.deferred:
@@ -7108,8 +7429,8 @@ class AgentLoop:
                 native_source["executing"] = False
                 CURRENT_INPUT_EPOCH.reset(epoch_token)
                 CURRENT_TOOL_INTENT.reset(intent_token)
-                if execution_token is not None:
-                    EXECUTION_SOURCE.reset(execution_token)
+                if execution_source_var is not None and execution_token is not None:
+                    execution_source_var.reset(execution_token)
             if config.file_provenance is not None:
                 # The actual executor returned; synthetic/refused branches do
                 # not reach this boundary. Freeze before hooks/copies/queues.
@@ -7618,7 +7939,7 @@ class AgentLoop:
             # acknowledged it.
             aborted_at = time.monotonic()
             aborting = True
-            for task in tasks:
+            for task in list(tasks):
                 if not task.done():
                     task.cancel()
             # WAKE THE DRAIN. It is parked in ``queue.get()``, which the abort
@@ -7676,43 +7997,108 @@ class AgentLoop:
                     continue
                 runnable.append((slot, item))
 
-            pending = iter(enumerate(runnable))
+            from local_operator.scratchpad import scratchpad_dir_of
 
-            async def worker() -> None:
-                # A fixed number of workers refill immediately after completion.
-                # Batch waves would leave seven idle slots behind one slow read;
-                # one task per queued call would instead make memory unbounded.
-                # next() has no await, so each slot has exactly one owner.
-                for position, (slot, item) in pending:
-                    if signal is not None and signal.aborted:
+            tool_context = context.tool_context
+            batch_cwd = tool_context.cwd if tool_context is not None else None
+            batch_scratchpad = scratchpad_dir_of(tool_context)
+            waves = _partition_tool_waves(
+                runnable,
+                cwd=batch_cwd,
+                scratchpad_dir=batch_scratchpad,
+            )
+            coordinator_task: asyncio.Task[None] | None = None
+
+            def _skip_for_steering(skipped: Sequence[tuple[int, _PlannedCall]]) -> None:
+                skipped_calls: list[ToolCall] = []
+                for slot, item in skipped:
+                    park(
+                        slot,
+                        item,
+                        self._synthetic_result(
+                            item.call,
+                            SKIPPED_RESULT_TEXT,
+                            details={FAULT_KEY: FAULT_SKIPPED},
+                        ),
+                    )
+                    skipped_calls.append(item.call)
+                for frame in self._not_run_frames(
+                    skipped_calls,
+                    (
+                        _ONE_TURN_SECRET_SCRUB_ERROR
+                        if context.one_turn_secret_leases
+                        else SKIPPED_RESULT_TEXT
+                    ),
+                    kind=FAULT_SKIPPED,
+                    secret_active=bool(context.one_turn_secret_leases),
+                ):
+                    queue.put_nowait(frame)
+
+            async def run_waves() -> None:
+                # Execute dependency-ordered waves sequentially while preserving
+                # full bounded worker-pool concurrency inside each wave.
+                for wave_index, wave in enumerate(waves):
+                    if aborting or (signal is not None and signal.aborted):
                         break
                     if (
-                        position >= config.max_parallel_tools
+                        wave_index > 0
                         and config.interrupt_mode == "immediate"
                         and self._peek_steering(config)
                     ):
-                        park(
-                            slot,
-                            item,
-                            self._synthetic_result(
-                                item.call,
-                                SKIPPED_RESULT_TEXT,
-                                details={FAULT_KEY: FAULT_SKIPPED},
-                            ),
+                        _skip_for_steering(
+                            [entry for rem_wave in waves[wave_index:] for entry in rem_wave]
                         )
-                        continue
-                    if item.tool is not None and item.tool.interruptible and poll_interruptible:
-                        await interruptible_runner(slot, item)
-                    else:
-                        await runner(slot, item)
+                        break
 
-            tasks.extend(
-                asyncio.ensure_future(worker())
-                for _ in range(min(config.max_parallel_tools, len(runnable)))
-            )
-            # Started AFTER the runner tasks exist, so it can see all of them,
-            # and only when there is a signal to watch. An already-aborted
-            # signal is handled by the same path: ``wait()`` returns at once.
+                    pending: Iterator[tuple[int, tuple[int, _PlannedCall]]] = iter(enumerate(wave))
+
+                    async def worker(
+                        _pending: Iterator[tuple[int, tuple[int, _PlannedCall]]] = pending,
+                        _wave_index: int = wave_index,
+                    ) -> None:
+                        # A fixed number of workers refill immediately after completion
+                        # within a wave (no idle slots behind a slow read), while
+                        # inter-wave barriers wait for the preceding wave to settle.
+                        # next() has no await, so each slot has exactly one owner.
+                        for position, (slot, item) in _pending:
+                            if aborting or (signal is not None and signal.aborted):
+                                break
+                            if (
+                                (_wave_index > 0 or position >= config.max_parallel_tools)
+                                and config.interrupt_mode == "immediate"
+                                and self._peek_steering(config)
+                            ):
+                                _skip_for_steering([(slot, item)])
+                                continue
+                            if (
+                                item.tool is not None
+                                and item.tool.interruptible
+                                and poll_interruptible
+                            ):
+                                await interruptible_runner(slot, item)
+                            else:
+                                await runner(slot, item)
+
+                    wave_tasks = [
+                        asyncio.ensure_future(worker())
+                        for _ in range(min(config.max_parallel_tools, len(wave)))
+                    ]
+                    tasks.extend(wave_tasks)
+                    try:
+                        await asyncio.gather(*wave_tasks, return_exceptions=True)
+                    except asyncio.CancelledError:
+                        for wt in wave_tasks:
+                            if not wt.done():
+                                wt.cancel()
+                        raise
+
+            if waves:
+                coordinator_task = asyncio.ensure_future(run_waves())
+                tasks.append(coordinator_task)
+            # Started AFTER the coordinator task exists, so it can see it (and
+            # any active wave workers appended to ``tasks``), and only when
+            # there is a signal to watch. An already-aborted signal is handled
+            # by the same path: ``wait()`` returns at once.
             if signal is not None and tasks:
                 watcher = asyncio.ensure_future(abort_watcher())
 
@@ -7726,7 +8112,10 @@ class AgentLoop:
             # settled; the queue is FIFO, so everything the runners emitted is
             # already ahead of it and still drains in order.
             async def closer() -> None:
-                await asyncio.gather(*tasks, return_exceptions=True)
+                if coordinator_task is not None:
+                    await asyncio.gather(coordinator_task, return_exceptions=True)
+                if tasks:
+                    await asyncio.gather(*list(tasks), return_exceptions=True)
                 queue.put_nowait(_BATCH_DONE)
 
             close_task = asyncio.ensure_future(closer()) if tasks else None
@@ -7975,7 +8364,7 @@ class AgentLoop:
             if watcher is not None and not watcher.done():
                 watcher.cancel()
             # GeneratorExit / abort: never leave runner tasks behind.
-            for task in tasks:
+            for task in list(tasks):
                 if not task.done():
                     task.cancel()
             if aborting:
@@ -7989,13 +8378,13 @@ class AgentLoop:
                 # retrieves their exceptions so a raising cleanup cannot
                 # surface as an unobserved-task warning.
                 if tasks:
-                    detached = asyncio.gather(*tasks, return_exceptions=True)
+                    detached = asyncio.gather(*list(tasks), return_exceptions=True)
                     detached.add_done_callback(lambda task: task.exception())
                 if close_task is not None and not close_task.done():
                     close_task.cancel()
             else:
                 if tasks:
-                    await asyncio.gather(*tasks, return_exceptions=True)
+                    await asyncio.gather(*list(tasks), return_exceptions=True)
                 if close_task is not None:
                     if not close_task.done():
                         close_task.cancel()
