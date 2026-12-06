@@ -1625,6 +1625,8 @@ class WireMeterProxy:
         )
         http_status = 0
         error_text: str | None = None
+        sse_2xx = False
+        sse_drain_timed_out = False
         sse_headers_started = False
         sse_http_complete = False
         settling_sse = False
@@ -1694,6 +1696,7 @@ class WireMeterProxy:
                     downstream_headers.append((name, value))
 
                 if is_sse and 200 <= http_status < 300:
+                    sse_2xx = True
                     handler.close_connection = True
                     sse_headers_started = True
                     disconnect_deadline: float | None = None
@@ -1708,6 +1711,28 @@ class WireMeterProxy:
                         else None
                     )
 
+                    def _disarm_drain() -> None:
+                        nonlocal drain_finished, drain_timer
+                        with drain_lock:
+                            drain_finished = True
+                            timer = drain_timer
+                            drain_timer = None
+                        if timer is not None:
+                            timer.cancel()
+
+                    # Disarm the stall timer BEFORE ``upstream_resp.close()``
+                    # returns the keep-alive socket to ``httpx``'s pool at EOF
+                    # (``iter_raw()`` calls ``self.close()`` before the loop
+                    # exits), so a late timer can never shut down a socket
+                    # already reused by a follow-up request.
+                    original_resp_close = upstream_resp.close
+
+                    def _close_after_disarm() -> None:
+                        _disarm_drain()
+                        original_resp_close()
+
+                    upstream_resp.close = _close_after_disarm  # type: ignore[method-assign]
+
                     def _abort_stalled_drain() -> None:
                         nonlocal drain_timed_out
                         with drain_lock:
@@ -1720,19 +1745,34 @@ class WireMeterProxy:
                                 except OSError:
                                     pass
 
-                    def _begin_disconnect_drain(exc: OSError) -> None:
-                        nonlocal downstream_error, disconnect_deadline, drain_timer
+                    def _begin_disconnect_drain(exc: OSError, *, completion_seen: bool) -> None:
+                        nonlocal downstream_error, disconnect_deadline, drain_timer, settling_sse
                         if downstream_error is not None:
                             return
                         downstream_error = exc
+                        # Hold max_usd cap admission until this draining stream
+                        # settles its spend, even when the client disconnected
+                        # before semantic completion.
+                        if self._config.max_usd is not None and not settling_sse:
+                            with self._lock:
+                                self._settling_sse += 1
+                                settling_sse = True
+                        # Once semantic completion was already observed, preserve
+                        # post-completion late-usage settlement even when
+                        # _CLIENT_DISCONNECT_DRAIN_TIMEOUT_S is 0.0.
+                        if completion_seen:
+                            return
                         timeout_s = max(0.0, float(_CLIENT_DISCONNECT_DRAIN_TIMEOUT_S))
                         disconnect_deadline = time.monotonic() + timeout_s
                         if timeout_s == 0.0:
                             _abort_stalled_drain()
                         else:
-                            drain_timer = threading.Timer(timeout_s, _abort_stalled_drain)
-                            drain_timer.daemon = True
-                            drain_timer.start()
+                            timer = threading.Timer(timeout_s, _abort_stalled_drain)
+                            timer.daemon = True
+                            with drain_lock:
+                                if not drain_finished:
+                                    drain_timer = timer
+                                    timer.start()
 
                     try:
                         try:
@@ -1743,14 +1783,17 @@ class WireMeterProxy:
                             handler.send_header("Connection", "close")
                             handler.end_headers()
                         except OSError as exc:
-                            _begin_disconnect_drain(exc)
+                            _begin_disconnect_drain(exc, completion_seen=False)
 
                         sse_parser = _IncrementalSseParser(accumulator)
                         try:
                             for chunk in upstream_resp.iter_bytes():
+                                with drain_lock:
+                                    if drain_timed_out:
+                                        break
                                 if (
                                     disconnect_deadline is not None
-                                    and time.monotonic() > disconnect_deadline
+                                    and time.monotonic() >= disconnect_deadline
                                 ):
                                     with drain_lock:
                                         drain_timed_out = True
@@ -1777,7 +1820,9 @@ class WireMeterProxy:
                                         # is still streaming: draining to terminal event
                                         # (bounded by _CLIENT_DISCONNECT_DRAIN_TIMEOUT_S)
                                         # captures exact wire_served_model, usage, and cost.
-                                        _begin_disconnect_drain(exc)
+                                        _begin_disconnect_drain(
+                                            exc, completion_seen=sse_parser.completion_seen
+                                        )
                         except (httpx.HTTPError, OSError, RuntimeError):
                             with drain_lock:
                                 timed_out = drain_timed_out
@@ -1785,14 +1830,11 @@ class WireMeterProxy:
                                 raise
                         sse_parser.finish()
                     finally:
-                        with drain_lock:
-                            drain_finished = True
-                        if drain_timer is not None:
-                            drain_timer.cancel()
+                        _disarm_drain()
 
                     with drain_lock:
-                        timed_out = drain_timed_out
-                    if timed_out and downstream_error is not None:
+                        sse_drain_timed_out = drain_timed_out
+                    if sse_drain_timed_out and downstream_error is not None:
                         error_text = f"client_disconnect_drain_timeout: {downstream_error}"
                     elif accumulator.stream_error is not None:
                         error_text = accumulator.stream_error
@@ -1858,7 +1900,15 @@ class WireMeterProxy:
         finally:
             ts_end = time.time()
             latency_s = time.monotonic() - mono_start
-            rate_card_usd = self._compute_rate_card_usd(accumulator=accumulator)
+            if sse_2xx and (not accumulator.saw_terminal_event or sse_drain_timed_out):
+                # Never synthesize a rate-card price from partial/incomplete or
+                # drain-timed-out 2xx SSE usage (e.g. Anthropic message_start
+                # reports model + output_tokens=1 before generation completes):
+                # fail closed as cost_basis="unknown" unless the provider
+                # explicitly reported a USD cost.
+                rate_card_usd = None
+            else:
+                rate_card_usd = self._compute_rate_card_usd(accumulator=accumulator)
             self._record_ledger_row(
                 ts_start=ts_start,
                 ts_end=ts_end,

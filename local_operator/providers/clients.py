@@ -6073,13 +6073,14 @@ def _anthropic_stream_error(error: Mapping[str, Any]) -> ProviderError:
 #: Revisit with a ``(credential, model)`` key if a real refusal shows up.
 _ANTHROPIC_DIAGNOSTICS_REFUSED: list[bool] = [False]
 
-#: Normalized Messages base URLs that refused ``context_management`` (or its
-#: beta header) with HTTP 400 in this process. Scoped per base URL so one
-#: incompatible third-party relay never disables ``keep: "all"`` on first-party
-#: ``api.anthropic.com`` or another endpoint.
-_ANTHROPIC_CONTEXT_MGMT_REFUSED_URLS: set[str] = set()
-#: Leak ceiling for :data:`_ANTHROPIC_CONTEXT_MGMT_REFUSED_URLS`.
-_ANTHROPIC_CONTEXT_MGMT_REFUSED_URLS_MAX = 256
+#: ``(base_url, model_id)`` pairs that refused ``context_management`` (or its
+#: beta header) with HTTP 400 in this process. Scoped per ``(base_url, model)``
+#: so an incompatible relay or an older model on a shared relay never disables
+#: ``keep: "all"`` on first-party ``api.anthropic.com`` or newer models on the
+#: same endpoint.
+_ANTHROPIC_CONTEXT_MGMT_REFUSED: set[tuple[str, str]] = set()
+#: Leak ceiling for :data:`_ANTHROPIC_CONTEXT_MGMT_REFUSED`.
+_ANTHROPIC_CONTEXT_MGMT_REFUSED_MAX = 256
 
 #: ``StreamStartEvent.cache_miss_type`` values that are NOT a prefix break:
 #: the conversation's first diagnosed request, a compared request whose prefix
@@ -7665,7 +7666,7 @@ class AnthropicClient:
             body["output_config"] = {"effort": effort}
             if (
                 request.model.provider != "bedrock"
-                and self._base_url not in _ANTHROPIC_CONTEXT_MGMT_REFUSED_URLS
+                and (self._base_url, request.model.model_id) not in _ANTHROPIC_CONTEXT_MGMT_REFUSED
             ):
                 # Override Anthropic's server-side default of clearing prior-turn
                 # thinking blocks on adaptive-thinking requests so prior reasoning
@@ -7808,8 +7809,9 @@ class AnthropicClient:
           ``"diagnostics" in body``), and retry.
         - ``context_management``: if the endpoint answers HTTP 400 naming
           ``context_management``, ``clear_thinking``, or
-          :data:`ANTHROPIC_CONTEXT_MANAGEMENT_BETA`, latch ``self._base_url``,
-          pop ``context_management`` IN PLACE, strip the beta header, and retry.
+          :data:`ANTHROPIC_CONTEXT_MANAGEMENT_BETA`, latch
+          ``(self._base_url, model_id)``, pop ``context_management`` IN PLACE,
+          strip the beta header, and retry.
 
         Nothing has been streamed yet, so the retry is invisible to the turn;
         unrelated 400s and every other status pass through untouched.
@@ -7845,18 +7847,17 @@ class AnthropicClient:
                     "disabled for this process"
                 )
             if shed_context_mgmt:
-                if (
-                    len(_ANTHROPIC_CONTEXT_MGMT_REFUSED_URLS)
-                    >= _ANTHROPIC_CONTEXT_MGMT_REFUSED_URLS_MAX
-                ):
-                    _ANTHROPIC_CONTEXT_MGMT_REFUSED_URLS.clear()
-                _ANTHROPIC_CONTEXT_MGMT_REFUSED_URLS.add(self._base_url)
+                refused_model = str(body.get("model") or "")
+                if len(_ANTHROPIC_CONTEXT_MGMT_REFUSED) >= _ANTHROPIC_CONTEXT_MGMT_REFUSED_MAX:
+                    _ANTHROPIC_CONTEXT_MGMT_REFUSED.clear()
+                _ANTHROPIC_CONTEXT_MGMT_REFUSED.add((self._base_url, refused_model))
                 body.pop("context_management", None)
                 _strip_anthropic_beta(active_headers, ANTHROPIC_CONTEXT_MANAGEMENT_BETA)
                 logger.info(
-                    "anthropic: context_management refused by %s (HTTP 400); "
-                    "disabled for this base URL in this process",
+                    "anthropic: context_management refused by %s for model %s (HTTP 400); "
+                    "disabled for this (base URL, model) in this process",
                     self._base_url,
+                    refused_model or "<unknown>",
                 )
 
     async def stream(

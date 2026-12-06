@@ -1979,18 +1979,42 @@ class TestWave1RemediationRegressions:
         parity = check_parity(summary_a, summary_b, allowed_models={served_model})
         assert parity["passed"] is True, parity["failures"]
 
+    @pytest.mark.parametrize("endpoint", ["/v1/responses", "/v1/messages"])
     def test_mid_sse_client_disconnect_upstream_premature_eof_and_stall_fail_closed(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, endpoint: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """If the client disconnects mid-SSE and upstream EITHER closes without
         a terminal event OR stalls past ``_CLIENT_DISCONNECT_DRAIN_TIMEOUT_S``,
-        the proxy aborts promptly and fails closed with a non-null error and
-        ``unknown_cost_requests == 1``."""
+        the proxy aborts promptly and fails closed with a non-null error,
+        ``cost_basis == "unknown"``, ``unknown_cost_requests == 1``, and
+        ``check_parity`` failure — including Anthropic ``/v1/messages`` where
+        ``message_start`` already reported ``model`` and ``output_tokens=1``."""
         import local_operator.evaluation.wire_meter as wm
 
         monkeypatch.setattr(wm, "_CLIENT_DISCONNECT_DRAIN_TIMEOUT_S", 0.25)
 
-        delta = 'data: {"type":"response.output_text.delta","delta":"partial"}\n\n'
+        is_anthropic = endpoint == "/v1/messages"
+        served_model = "anthropic/claude-sonnet-5.5" if is_anthropic else "gpt-6.2-sol"
+        if is_anthropic:
+            delta = (
+                'event: message_start\ndata: {"type":"message_start","message":'
+                f'{{"id":"msg_partial","model":"{served_model}","usage":'
+                '{"input_tokens":400,"output_tokens":1}}}\n\n'
+            )
+            ok_chunks = (
+                delta,
+                'event: message_delta\ndata: {"type":"message_delta","delta":'
+                '{"stop_reason":"end_turn"},"usage":{"output_tokens":25}}\n\n',
+                'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+            )
+        else:
+            delta = 'data: {"type":"response.output_text.delta","delta":"partial"}\n\n'
+            ok_chunks = (
+                'event: response.completed\ndata: {"type":"response.completed","response":'
+                f'{{"model":"{served_model}","usage":{{"input_tokens":400,'
+                '"output_tokens":25}}}\n\n',
+            )
+
         mode = {"kind": "premature_eof"}
         write_entered = threading.Event()
         reset_sent = threading.Event()
@@ -1998,16 +2022,203 @@ class TestWave1RemediationRegressions:
         release_stalled = threading.Event()
         ledger_committed = threading.Event()
 
-        def handle_upstream(handler: _MockUpstreamHandler, _body: bytes) -> None:
+        def handle_upstream(handler: _MockUpstreamHandler, body: bytes) -> None:
+            parsed = json.loads(body) if body else {}
+            if parsed.get("complete"):
+                handler.start_sse(200)
+                for c in ok_chunks:
+                    handler.write_sse_chunk(c)
+                handler.finish_sse()
+                return
             handler.start_sse(200)
             handler.write_sse_chunk(delta)
             assert write_failed.wait(timeout=5.0)
             if mode["kind"] == "premature_eof":
-                # Clean HTTP EOF without response.completed or usage.
+                # Clean HTTP EOF without terminal event.
                 handler.finish_sse()
             else:
                 # Stall silently well past the 0.25s drain timeout.
                 release_stalled.wait(timeout=5.0)
+
+        original_setup = _WireMeterRequestHandler.setup
+
+        def observe_proxy_write(handler: _WireMeterRequestHandler) -> None:
+            original_setup(handler)
+            original_write = handler.wfile.write
+
+            def write(data: bytes) -> int:
+                if delta.encode() not in data or mode["kind"] == "ok":
+                    return original_write(data)
+                write_entered.set()
+                assert reset_sent.wait(timeout=5.0)
+                select.select([handler.connection], [], [], 2.0)
+                try:
+                    return original_write(data)
+                except (BrokenPipeError, ConnectionResetError):
+                    write_failed.set()
+                    raise
+
+            monkeypatch.setattr(handler.wfile, "write", write)
+
+        monkeypatch.setattr(_WireMeterRequestHandler, "setup", observe_proxy_write)
+
+        def _run_disconnect(ledger_path: Path, kind: str) -> tuple[list[dict[str, Any]], float]:
+            write_entered.clear()
+            reset_sent.clear()
+            write_failed.clear()
+            ledger_committed.clear()
+            with _MockUpstreamServer(handle_upstream) as upstream:
+                cfg = WireMeterConfig(
+                    upstream_base_url=upstream.base_url,
+                    ledger_path=ledger_path,
+                    upstream_timeout_s=10.0,
+                )
+                with WireMeterProxy(cfg) as proxy:
+                    # Seed 1 clean completed request so check_parity exercises
+                    # unknown_cost rather than tripping no_ok_requests alone.
+                    mode["kind"] = "ok"
+                    with httpx.Client(timeout=5.0, trust_env=False) as client:
+                        resp = client.post(proxy.base_url + endpoint, json={"complete": True})
+                        assert resp.status_code == 200
+
+                    mode["kind"] = kind
+                    original_record = proxy._record_ledger_row
+
+                    def observe_commit(**row: Any) -> None:
+                        original_record(**row)
+                        ledger_committed.set()
+
+                    monkeypatch.setattr(proxy, "_record_ledger_row", observe_commit)
+                    t0 = time.monotonic()
+                    try:
+                        with socket.create_connection(("127.0.0.1", proxy.port), timeout=5.0) as s:
+                            s.sendall(
+                                f"POST {endpoint} HTTP/1.1\r\nHost: localhost\r\n"
+                                "Content-Length: 2\r\n\r\n{}".encode("ascii")
+                            )
+                            assert write_entered.wait(timeout=5.0)
+                            s.setsockopt(
+                                socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
+                            )
+                    finally:
+                        reset_sent.set()
+                    assert write_failed.wait(timeout=5.0)
+                    assert ledger_committed.wait(timeout=5.0)
+                    elapsed = time.monotonic() - t0
+                release_stalled.set()
+            return _read_ledger(ledger_path), elapsed
+
+        # Case 1: upstream closes prematurely without terminal event.
+        eof_ledger = tmp_path / "disconnect_eof.jsonl"
+        eof_rows, _ = _run_disconnect(eof_ledger, "premature_eof")
+        assert len(eof_rows) == 2
+        assert eof_rows[1]["ok"] is False
+        assert eof_rows[1]["cost_basis"] == "unknown"
+        assert eof_rows[1]["rate_card_usd"] is None
+        assert "incomplete_sse_stream" in (eof_rows[1]["error"] or "")
+        eof_summary = summarize_ledger(eof_ledger)
+        assert eof_summary["unknown_cost_requests"] == 1
+        eof_parity = check_parity(eof_summary, eof_summary, allowed_models={served_model})
+        assert eof_parity["passed"] is False
+        assert any(f["code"] == "unknown_cost" for f in eof_parity["failures"])
+
+        # Case 2: upstream stalls silently past 0.25s drain deadline -> aborts promptly.
+        release_stalled.clear()
+        stall_ledger = tmp_path / "disconnect_stall.jsonl"
+        stall_rows, elapsed = _run_disconnect(stall_ledger, "stall")
+        assert elapsed < 3.0, f"drain stall took {elapsed:.2f}s instead of ~0.25s"
+        assert len(stall_rows) == 2
+        assert stall_rows[1]["ok"] is False
+        assert stall_rows[1]["cost_basis"] == "unknown"
+        assert stall_rows[1]["rate_card_usd"] is None
+        assert "client_disconnect_drain_timeout" in (stall_rows[1]["error"] or "")
+        stall_summary = summarize_ledger(stall_ledger)
+        assert stall_summary["unknown_cost_requests"] == 1
+        stall_parity = check_parity(stall_summary, stall_summary, allowed_models={served_model})
+        assert stall_parity["passed"] is False
+        assert any(f["code"] == "unknown_cost" for f in stall_parity["failures"])
+
+    def test_mid_sse_disconnect_disarms_timer_before_keepalive_socket_reuse(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``httpx.Response.iter_raw()`` calls ``close()`` at EOF before the
+        ``iter_bytes()`` loop returns. The drain timer MUST already be disarmed
+        and cancelled before ``close()`` releases the keep-alive socket back to
+        the pool, so firing a late timer callback cannot shut down a socket
+        reused by Request 2 or mislabel Request 1 as timed out."""
+        import local_operator.evaluation.wire_meter as wm
+
+        delta = 'data: {"type":"response.output_text.delta","delta":"mid"}\n\n'
+        terminal = (
+            'event: response.completed\ndata: {"type":"response.completed","response":'
+            '{"model":"gpt-6.2-sol","usage":{"input_tokens":100,"output_tokens":20,'
+            '"cost":0.05}}}\n\n'
+        )
+        write_entered = threading.Event()
+        reset_sent = threading.Event()
+        write_failed = threading.Event()
+        ledger_committed = threading.Event()
+        client_ports: list[int] = []
+        captured_timers: list[Any] = []
+        cancel_observed_before_pool_release: list[bool] = []
+
+        real_timer = wm.threading.Timer
+
+        class _SpyTimer:
+            def __init__(self, interval: float, fn: Callable[[], None]) -> None:
+                self.interval = interval
+                self.fn = fn
+                self.daemon = False
+                self.cancelled = False
+                captured_timers.append(self)
+
+            def start(self) -> None:
+                return
+
+            def cancel(self) -> None:
+                self.cancelled = True
+
+        monkeypatch.setattr(wm.threading, "Timer", _SpyTimer)
+        orig_response_close = httpx.Response.close
+
+        def spy_response_close(resp: httpx.Response) -> None:
+            if captured_timers:
+                cancel_observed_before_pool_release.append(captured_timers[-1].cancelled)
+            orig_response_close(resp)
+
+        monkeypatch.setattr(httpx.Response, "close", spy_response_close)
+
+        def handle_upstream(handler: _MockUpstreamHandler, body: bytes) -> None:
+            client_ports.append(handler.client_address[1])
+            parsed = json.loads(body) if body else {}
+            if parsed.get("req") == 2:
+                raw = json.dumps(
+                    {
+                        "id": "resp_2",
+                        "model": "gpt-6.2-sol",
+                        "usage": {"input_tokens": 10, "output_tokens": 5, "cost": 0.01},
+                    }
+                ).encode("utf-8")
+                handler.close_connection = False
+                handler.send_response(200)
+                handler.send_header("Content-Type", "application/json")
+                handler.send_header("Content-Length", str(len(raw)))
+                handler.send_header("Connection", "keep-alive")
+                handler.end_headers()
+                handler.wfile.write(raw)
+                handler.wfile.flush()
+                return
+            # Keep-alive HTTP/1.1 chunked SSE stream so httpx returns the socket to the pool.
+            handler.close_connection = False
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            handler.send_header("Transfer-Encoding", "chunked")
+            handler.send_header("Connection", "keep-alive")
+            handler.end_headers()
+            handler.write_sse_chunk(delta)
+            assert write_failed.wait(timeout=5.0)
+            handler.write_sse_chunk(terminal)
+            handler.finish_sse()
 
         original_setup = _WireMeterRequestHandler.setup
 
@@ -2030,60 +2241,222 @@ class TestWave1RemediationRegressions:
             monkeypatch.setattr(handler.wfile, "write", write)
 
         monkeypatch.setattr(_WireMeterRequestHandler, "setup", observe_proxy_write)
+        ledger = tmp_path / "keepalive_race.jsonl"
+        with _MockUpstreamServer(handle_upstream) as upstream:
+            cfg = WireMeterConfig(upstream_base_url=upstream.base_url, ledger_path=ledger)
+            with WireMeterProxy(cfg) as proxy:
+                original_record = proxy._record_ledger_row
 
-        def _run_disconnect(ledger_path: Path, kind: str) -> tuple[list[dict[str, Any]], float]:
-            mode["kind"] = kind
-            write_entered.clear()
-            reset_sent.clear()
-            write_failed.clear()
-            ledger_committed.clear()
-            t0 = time.monotonic()
-            with _MockUpstreamServer(handle_upstream) as upstream:
-                cfg = WireMeterConfig(
-                    upstream_base_url=upstream.base_url,
-                    ledger_path=ledger_path,
-                    upstream_timeout_s=10.0,
-                )
-                with WireMeterProxy(cfg) as proxy:
-                    original_record = proxy._record_ledger_row
+                def observe_commit(**row: Any) -> None:
+                    original_record(**row)
+                    ledger_committed.set()
 
-                    def observe_commit(**row: Any) -> None:
-                        original_record(**row)
-                        ledger_committed.set()
+                monkeypatch.setattr(proxy, "_record_ledger_row", observe_commit)
+                try:
+                    with socket.create_connection(("127.0.0.1", proxy.port), timeout=5.0) as s:
+                        s.sendall(
+                            b"POST /v1/responses HTTP/1.1\r\nHost: localhost\r\n"
+                            b'Content-Length: 9\r\n\r\n{"req":1}'
+                        )
+                        assert write_entered.wait(timeout=5.0)
+                        s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                finally:
+                    reset_sent.set()
+                assert write_failed.wait(timeout=5.0)
+                assert ledger_committed.wait(timeout=5.0)
 
-                    monkeypatch.setattr(proxy, "_record_ledger_row", observe_commit)
-                    try:
-                        with socket.create_connection(("127.0.0.1", proxy.port), timeout=5.0) as s:
-                            s.sendall(
-                                b"POST /v1/responses HTTP/1.1\r\nHost: localhost\r\n"
-                                b"Content-Length: 2\r\n\r\n{}"
-                            )
-                            assert write_entered.wait(timeout=5.0)
-                            s.setsockopt(
-                                socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
-                            )
-                    finally:
-                        reset_sent.set()
-                    assert write_failed.wait(timeout=5.0)
-                    assert ledger_committed.wait(timeout=5.0)
-                    elapsed = time.monotonic() - t0
-                release_stalled.set()
-            return _read_ledger(ledger_path), elapsed
+                assert len(captured_timers) == 1
+                assert cancel_observed_before_pool_release
+                assert cancel_observed_before_pool_release[0] is True
+                # Simulate an already-dispatched late timer callback running
+                # right after the socket returned to the keep-alive pool.
+                captured_timers[0].fn()
 
-        # Case 1: upstream closes prematurely without terminal event.
-        eof_ledger = tmp_path / "disconnect_eof.jsonl"
-        eof_rows, _ = _run_disconnect(eof_ledger, "premature_eof")
-        assert len(eof_rows) == 1
-        assert eof_rows[0]["ok"] is False
-        assert "incomplete_sse_stream" in (eof_rows[0]["error"] or "")
-        assert summarize_ledger(eof_ledger)["unknown_cost_requests"] == 1
+                with httpx.Client(timeout=5.0, trust_env=False) as client:
+                    reply2 = client.post(proxy.base_url + "/v1/responses", json={"req": 2})
+                    assert reply2.status_code == 200
 
-        # Case 2: upstream stalls silently past 0.25s drain deadline -> aborts promptly.
-        release_stalled.clear()
-        stall_ledger = tmp_path / "disconnect_stall.jsonl"
-        stall_rows, elapsed = _run_disconnect(stall_ledger, "stall")
-        assert elapsed < 3.0, f"drain stall took {elapsed:.2f}s instead of ~0.25s"
-        assert len(stall_rows) == 1
-        assert stall_rows[0]["ok"] is False
-        assert "client_disconnect_drain_timeout" in (stall_rows[0]["error"] or "")
-        assert summarize_ledger(stall_ledger)["unknown_cost_requests"] == 1
+        del real_timer
+        # Confirm Request 2 genuinely reused the exact same keep-alive socket.
+        assert len(client_ports) == 2
+        assert client_ports[0] == client_ports[1]
+        rows = _read_ledger(ledger)
+        assert len(rows) == 2
+        assert "client_disconnect_drain_timeout" not in (rows[0]["error"] or "")
+        assert rows[0]["wire_served_model"] == "gpt-6.2-sol"
+        assert rows[0]["effective_usd"] == 0.05
+        assert rows[1]["ok"] is True
+        assert rows[1]["effective_usd"] == 0.01
+
+    def test_mid_sse_disconnect_before_completion_holds_max_usd_admission(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """When Request 1 disconnects mid-SSE BEFORE ``completion_seen`` while
+        ``max_usd`` is configured, ``_settling_sse`` holds admission for Request 2
+        until Request 1 finishes draining and refuses Request 2 with HTTP 402."""
+        delta = 'data: {"type":"response.output_text.delta","delta":"thinking"}\n\n'
+        terminal = (
+            'event: response.completed\ndata: {"type":"response.completed","response":'
+            '{"model":"gpt-6.2-sol","usage":{"input_tokens":100,"output_tokens":50,'
+            '"cost":0.30}}}\n\n'
+        )
+        write_entered = threading.Event()
+        reset_sent = threading.Event()
+        write_failed = threading.Event()
+        req2_waiting = threading.Event()
+        release_upstream = threading.Event()
+
+        def handle_upstream(handler: _MockUpstreamHandler, _body: bytes) -> None:
+            handler.start_sse(200)
+            handler.write_sse_chunk(delta)
+            assert write_failed.wait(timeout=5.0)
+            assert release_upstream.wait(timeout=5.0)
+            handler.write_sse_chunk(terminal)
+            handler.finish_sse()
+
+        original_setup = _WireMeterRequestHandler.setup
+
+        def observe_proxy_write(handler: _WireMeterRequestHandler) -> None:
+            original_setup(handler)
+            original_write = handler.wfile.write
+
+            def write(data: bytes) -> int:
+                if delta.encode() not in data:
+                    return original_write(data)
+                write_entered.set()
+                assert reset_sent.wait(timeout=5.0)
+                select.select([handler.connection], [], [], 2.0)
+                try:
+                    return original_write(data)
+                except (BrokenPipeError, ConnectionResetError):
+                    write_failed.set()
+                    raise
+
+            monkeypatch.setattr(handler.wfile, "write", write)
+
+        monkeypatch.setattr(_WireMeterRequestHandler, "setup", observe_proxy_write)
+        ledger = tmp_path / "cap_disconnect_drain.jsonl"
+        with _MockUpstreamServer(handle_upstream) as upstream:
+            cfg = WireMeterConfig(
+                upstream_base_url=upstream.base_url, ledger_path=ledger, max_usd=0.25
+            )
+            with WireMeterProxy(cfg) as proxy:
+                orig_wait = proxy._budget_cond.wait
+
+                def spy_wait(timeout: float | None = None) -> bool:
+                    req2_waiting.set()
+                    return orig_wait(timeout=timeout)
+
+                monkeypatch.setattr(proxy._budget_cond, "wait", spy_wait)
+                try:
+                    with socket.create_connection(("127.0.0.1", proxy.port), timeout=5.0) as s:
+                        s.sendall(
+                            b"POST /v1/responses HTTP/1.1\r\nHost: localhost\r\n"
+                            b"Content-Length: 2\r\n\r\n{}"
+                        )
+                        assert write_entered.wait(timeout=5.0)
+                        s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                finally:
+                    reset_sent.set()
+                assert write_failed.wait(timeout=5.0)
+                # Poll briefly for _begin_disconnect_drain to increment _settling_sse.
+                deadline = time.monotonic() + 2.0
+                while proxy._settling_sse == 0 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                assert proxy._settling_sse == 1
+
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    fut = pool.submit(
+                        lambda: httpx.post(
+                            proxy.base_url + "/v1/responses",
+                            json={},
+                            timeout=5.0,
+                            trust_env=False,
+                        ).status_code
+                    )
+                    assert req2_waiting.wait(timeout=5.0), "Request 2 did not wait on drain"
+                    release_upstream.set()
+                    assert fut.result(timeout=5.0) == 402
+
+        assert len(upstream.requests) == 1
+        rows = _read_ledger(ledger)
+        assert [r["http_status"] for r in rows] == [200, 402]
+        assert rows[0]["effective_usd"] == 0.30
+        assert rows[1]["refused_by_cap"] is True
+
+    def test_post_completion_disconnect_settles_late_usage_even_with_zero_drain_timeout(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Setting ``_CLIENT_DISCONNECT_DRAIN_TIMEOUT_S = 0.0`` must NOT abort
+        late-usage settlement when ``completion_seen`` was already True."""
+        import local_operator.evaluation.wire_meter as wm
+
+        monkeypatch.setattr(wm, "_CLIENT_DISCONNECT_DRAIN_TIMEOUT_S", 0.0)
+        terminal = (
+            'event: response.completed\ndata: {"type":"response.completed","response":'
+            '{"model":"gpt-6.2-sol","usage":{"input_tokens":100,"output_tokens":50,'
+            '"cost":0.20}}}\n\n'
+        )
+        late_usage = 'data: {"type":"response.usage","usage":{"cost":0.22}}\n\n'
+        write_entered = threading.Event()
+        reset_sent = threading.Event()
+        write_failed = threading.Event()
+        ledger_committed = threading.Event()
+
+        def handle_upstream(handler: _MockUpstreamHandler, _body: bytes) -> None:
+            handler.start_sse(200)
+            handler.write_sse_chunk(terminal)
+            assert write_failed.wait(timeout=5.0)
+            handler.write_sse_chunk(late_usage)
+            handler.finish_sse()
+
+        original_setup = _WireMeterRequestHandler.setup
+
+        def observe_proxy_write(handler: _WireMeterRequestHandler) -> None:
+            original_setup(handler)
+            original_write = handler.wfile.write
+
+            def write(data: bytes) -> int:
+                if terminal.encode() not in data:
+                    return original_write(data)
+                write_entered.set()
+                assert reset_sent.wait(timeout=5.0)
+                select.select([handler.connection], [], [], 2.0)
+                try:
+                    return original_write(data)
+                except (BrokenPipeError, ConnectionResetError):
+                    write_failed.set()
+                    raise
+
+            monkeypatch.setattr(handler.wfile, "write", write)
+
+        monkeypatch.setattr(_WireMeterRequestHandler, "setup", observe_proxy_write)
+        ledger = tmp_path / "post_completion_zero_timeout.jsonl"
+        with _MockUpstreamServer(handle_upstream) as upstream:
+            cfg = WireMeterConfig(upstream_base_url=upstream.base_url, ledger_path=ledger)
+            with WireMeterProxy(cfg) as proxy:
+                original_record = proxy._record_ledger_row
+
+                def observe_commit(**row: Any) -> None:
+                    original_record(**row)
+                    ledger_committed.set()
+
+                monkeypatch.setattr(proxy, "_record_ledger_row", observe_commit)
+                try:
+                    with socket.create_connection(("127.0.0.1", proxy.port), timeout=5.0) as s:
+                        s.sendall(
+                            b"POST /v1/responses HTTP/1.1\r\nHost: localhost\r\n"
+                            b"Content-Length: 2\r\n\r\n{}"
+                        )
+                        assert write_entered.wait(timeout=5.0)
+                        s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                finally:
+                    reset_sent.set()
+                assert write_failed.wait(timeout=5.0)
+                assert ledger_committed.wait(timeout=5.0)
+
+        rows = _read_ledger(ledger)
+        assert len(rows) == 1
+        assert rows[0]["wire_served_model"] == "gpt-6.2-sol"
+        assert rows[0]["effective_usd"] == 0.22
+        assert "client_disconnect_drain_timeout" not in (rows[0]["error"] or "")

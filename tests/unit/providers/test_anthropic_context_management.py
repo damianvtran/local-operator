@@ -33,10 +33,10 @@ from local_operator.providers.failover import ProviderError
 @pytest.fixture(autouse=True)
 def _reset_latches():
     clients._ANTHROPIC_DIAGNOSTICS_REFUSED[0] = False
-    clients._ANTHROPIC_CONTEXT_MGMT_REFUSED_URLS.clear()
+    clients._ANTHROPIC_CONTEXT_MGMT_REFUSED.clear()
     yield
     clients._ANTHROPIC_DIAGNOSTICS_REFUSED[0] = False
-    clients._ANTHROPIC_CONTEXT_MGMT_REFUSED_URLS.clear()
+    clients._ANTHROPIC_CONTEXT_MGMT_REFUSED.clear()
 
 
 def _sse_ok(msg_id: str = "msg_ok") -> bytes:
@@ -229,16 +229,32 @@ async def test_http_400_refusal_strips_body_and_beta_latches_per_base_url_and_re
     assert ANTHROPIC_CONTEXT_MANAGEMENT_BETA in relay_seen[0][1]["anthropic-beta"]
     assert "context_management" not in relay_seen[1][0]
     assert relay_seen[1][1]["anthropic-beta"] == "effort-2025-11-24"
-    assert relay_url in clients._ANTHROPIC_CONTEXT_MGMT_REFUSED_URLS
+    assert (relay_url, "claude-sonnet-5-5") in clients._ANTHROPIC_CONTEXT_MGMT_REFUSED
     assert sum("context_management refused" in r.message for r in caplog.records) == 1
 
-    # Subsequent turn on the refused base URL omits both up front (zero retries).
+    # Subsequent turn on the refused (base URL, model) omits both up front (zero retries).
     await _collect(relay_client.stream(_effort_request(), "sk-test"))
     assert len(relay_seen) == 3
     assert "context_management" not in relay_seen[2][0]
     assert ANTHROPIC_CONTEXT_MANAGEMENT_BETA not in relay_seen[2][1].get("anthropic-beta", "")
 
-    # Another base URL is NOT affected by the relay's refusal latch.
+    # A DIFFERENT model on the SAME relay base URL is NOT suppressed by the latch.
+    same_relay_other_model: list[tuple[dict[str, Any], dict[str, str]]] = []
+
+    def relay_opus_handler(request: httpx.Request) -> httpx.Response:
+        same_relay_other_model.append((json.loads(request.content), dict(request.headers)))
+        return httpx.Response(200, content=_sse_ok(), headers={"content-type": "text/event-stream"})
+
+    relay_opus_client = AnthropicClient(
+        base_url=relay_url,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(relay_opus_handler)),
+    )
+    await _collect(relay_opus_client.stream(_effort_request(model_id="claude-opus-5-5"), "sk-test"))
+    assert len(same_relay_other_model) == 1
+    assert "context_management" in same_relay_other_model[0][0]
+    assert ANTHROPIC_CONTEXT_MANAGEMENT_BETA in same_relay_other_model[0][1]["anthropic-beta"]
+
+    # Another base URL is NOT affected by the relay's refusal latch either.
     await _collect(other_client.stream(_effort_request(), "sk-test"))
     assert len(other_seen) == 1
     assert "context_management" in other_seen[0][0]
@@ -341,4 +357,4 @@ async def test_unrelated_http_400_does_not_latch_or_retry_context_management() -
         await _collect(client.stream(_effort_request(), "sk-test"))
 
     assert calls == 1
-    assert not clients._ANTHROPIC_CONTEXT_MGMT_REFUSED_URLS
+    assert not clients._ANTHROPIC_CONTEXT_MGMT_REFUSED

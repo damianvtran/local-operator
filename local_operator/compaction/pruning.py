@@ -1716,17 +1716,26 @@ def stale_flush_due(
     with ``flush=True``: everything stale goes in ONE batch, costing one break
     instead of one per item. Ceilings, first hit wins (constants above):
 
-    (a) stale images >= ``max_frames`` (defaults to :data:`STALE_FLUSH_MAX_FRAMES`);
-    (b) images in the request >= min(provider limit - margin,
+    (a) stale images >= ``max_frames`` (defaults to :data:`STALE_FLUSH_MAX_FRAMES`,
+        reason ``"stale_frames"``);
+    (b) economic breakeven (reason ``"stale_frames_economic"``): when
+        ``cache_read_to_write_ratio`` is in ``(0.0, 1.0]``, stale images >=
+        :data:`STALE_FLUSH_ECONOMIC_MIN_FRAMES`, freed image tokens >=
+        :data:`STALE_FLUSH_ECONOMIC_MIN_FREED_TOKENS`, and rewriting surviving
+        post-victim tokens repays within
+        :data:`STALE_FLUSH_ECONOMIC_MAX_BREAKEVEN_TURNS` turns;
+    (c) images in the request >= min(provider limit - margin,
         ``max_request_images``), where the provider limit is
         :func:`provider_image_limit` of ``(context_window, model)`` and
-        ``max_request_images`` defaults to :data:`STALE_FLUSH_MAX_REQUEST_IMAGES`;
-    (c) stale wire bytes >= :data:`STALE_FLUSH_WIRE_TRIGGER_SHARE` of
-        ``wire_bytes_trigger`` (skipped when the trigger is 0, i.e. disabled);
-    (d) stale text bytes >= ``max_text_bytes`` (defaults to
-        :data:`STALE_FLUSH_MAX_TEXT_BYTES`).
+        ``max_request_images`` defaults to :data:`STALE_FLUSH_MAX_REQUEST_IMAGES`
+        (reason ``"request_images"``);
+    (d) stale wire bytes >= :data:`STALE_FLUSH_WIRE_TRIGGER_SHARE` of
+        ``wire_bytes_trigger`` (skipped when the trigger is 0, i.e. disabled,
+        reason ``"wire_bytes"``);
+    (e) stale text bytes >= ``max_text_bytes`` (defaults to
+        :data:`STALE_FLUSH_MAX_TEXT_BYTES`, reason ``"text_bytes"``).
 
-    (b) counts every image, stale or not, because the provider's limit does,
+    (c) counts every image, stale or not, because the provider's limit does,
     but it only fires when a flush can free an image: a request whose images
     are all recent or user-authored has nothing to batch.
 
