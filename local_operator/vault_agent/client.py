@@ -96,6 +96,7 @@ class VaultClient:
         headers: Mapping[str, str] | None = None,
         action: str,
         extra_secrets: Sequence[str | None] | None = None,
+        max_response_bytes: int | None = None,
     ) -> dict[str, Any]:
         import requests
 
@@ -146,6 +147,18 @@ class VaultClient:
                     details=err.details,
                 )
             raise err
+        if max_response_bytes is not None:
+            raw_content = getattr(response, "content", None)
+            if (
+                isinstance(raw_content, (bytes, bytearray))
+                and len(raw_content) > max_response_bytes
+            ):
+                raise APIError(
+                    f"Radient response exceeded maximum wire cap ({max_response_bytes} B) "
+                    f"while trying to {action}",
+                    status_code=status,
+                    code="payload_too_large",
+                )
         try:
             body = response.json()
         except ValueError:
@@ -357,4 +370,95 @@ class VaultClient:
             f"/vaults/{vault_id}/items",
             params=params or None,
             action="list Vault items",
+        )
+
+    # -- Agent Delegate v2.1 opaque relay routes (Spec §5.2) -----------------
+
+    def agent_bootstrap(self) -> dict[str, Any]:
+        """``GET /v1/vaults/agent/bootstrap`` (signed beacon, certs, KRL, floor)."""
+
+        return self._call(
+            "GET",
+            "/vaults/agent/bootstrap",
+            action="fetch Vault v2.1 trust bootstrap",
+        )
+
+    def agent_enrol_submit(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        extra_secrets: Sequence[str | None] | None = None,
+    ) -> dict[str, Any]:
+        """``POST /v1/vaults/agent/enrol`` (HPKE-sealed enrolment submission)."""
+
+        return self._call(
+            "POST",
+            "/vaults/agent/enrol",
+            json_body=payload,
+            action="submit Vault device enrolment",
+            extra_secrets=extra_secrets,
+            max_response_bytes=4_096,
+        )
+
+    def agent_enrol_status(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """``POST /v1/vaults/agent/enrol/status`` (device-signed read-only poll)."""
+
+        return self._call(
+            "POST",
+            "/vaults/agent/enrol/status",
+            json_body=payload,
+            action="poll Vault enrolment status",
+            max_response_bytes=8_192,
+        )
+
+    def agent_challenge(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """``POST /v1/vaults/agent/challenge`` (device-signed v2.1 op challenge)."""
+
+        return self._call(
+            "POST",
+            "/vaults/agent/challenge",
+            json_body=payload,
+            action="mint Vault v2.1 challenge",
+            max_response_bytes=8_192,
+        )
+
+    def agent_share(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        extra_secrets: Sequence[str | None] | None = None,
+    ) -> dict[str, Any]:
+        """``POST /v1/vaults/agent/share`` (HPKE-sealed blind share; single shot)."""
+
+        return self._call(
+            "POST",
+            "/vaults/agent/share",
+            json_body=payload,
+            action="share a Vault item",
+            extra_secrets=extra_secrets,
+            max_response_bytes=4_096,
+        )
+
+    def agent_resolve(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """``POST /v1/vaults/agent/resolve`` (HPKE-sealed resolve; enforces 32,768 B cap)."""
+
+        from local_operator.vault_agent.wire import MAX_RESOLVE_RESPONSE_BYTES
+
+        return self._call(
+            "POST",
+            "/vaults/agent/resolve",
+            json_body=payload,
+            action="resolve a Vault item",
+            max_response_bytes=MAX_RESOLVE_RESPONSE_BYTES,
+        )
+
+    def agent_op_status(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """``POST /v1/vaults/agent/op-status`` (device-signed read-only status)."""
+
+        return self._call(
+            "POST",
+            "/vaults/agent/op-status",
+            json_body=payload,
+            action="check Vault operation status",
+            max_response_bytes=8_192,
         )

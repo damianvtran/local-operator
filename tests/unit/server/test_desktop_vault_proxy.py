@@ -414,3 +414,60 @@ async def test_desktop_vault_proxy_all_four_routes_work_on_real_async_loop(
             res = await http.get(path, headers=AUTH)
             assert res.status_code == 200, (path, res.status_code, res.text)
     assert len(recorded_urls) == 4
+
+
+@pytest.mark.asyncio
+async def test_desktop_vault_proxy_tolerates_null_or_omitted_name_on_agent_shared_items(
+    desktop_app, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Agent Delegate v2.1: agent-shared items classify name as secret and return name: null."""
+
+    app, vault_client, _conv = desktop_app
+    vit2 = "vit_" + "2" * 24
+
+    monkeypatch.setattr(
+        vault_client,
+        "item_status",
+        lambda *, vault_id, item_id: {
+            "vault_id": vault_id,
+            "item_id": item_id,
+            "name": None,
+            "kind": "api_key",
+            "origin": "agent",
+            "state": "active",
+            "expires_at": "2026-12-07T00:00:00Z",
+            "value": "must-be-stripped-if-ever-present",
+        },
+    )
+    monkeypatch.setattr(
+        vault_client,
+        "list_items",
+        lambda *, vault_id, cursor=None, limit=None: {
+            "items": [
+                {"id": VIT, "name": None, "kind": "api_key", "origin": "agent"},
+                {"id": vit2, "kind": "login", "origin": "agent", "sealed": "strip-me"},
+                {"id": "vit_" + "3" * 24, "name": "   ", "kind": "token"},
+                {"id": "vit_" + "4" * 24, "name": "Human Named", "kind": "login"},
+            ],
+            "next_cursor": None,
+        },
+    )
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+        r_status = await http.get(f"/v1/desktop/vault/items/{VLT}/{VIT}/status", headers=AUTH)
+        assert r_status.status_code == 200, r_status.text
+        status_res = r_status.json()["result"]
+        assert status_res["name"] is None
+        assert status_res["origin"] == "agent"
+        assert status_res["kind"] == "api_key"
+        assert "value" not in status_res
+
+        r_list = await http.get(f"/v1/desktop/vault/vaults/{VLT}/items", headers=AUTH)
+        assert r_list.status_code == 200, r_list.text
+        items = r_list.json()["result"]["items"]
+        assert items[0]["name"] is None
+        assert items[0]["origin"] == "agent"
+        assert items[1]["name"] is None
+        assert "sealed" not in items[1]
+        assert items[2]["name"] is None
+        assert items[3]["name"] == "Human Named"

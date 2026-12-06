@@ -36,8 +36,19 @@ _SEED_HEX = re.compile(r"^[0-9a-f]{64}$")
 _ROLE = "delegation"
 
 
+def is_authority_endpoint_id(endpoint_id: str) -> bool:
+    """True iff ``endpoint_id`` is an Authority-minted Gen 2 ``eid`` (``vep_<32 hex>``)."""
+
+    return isinstance(endpoint_id, str) and bool(wire.ENDPOINT_ID_V2_RE.fullmatch(endpoint_id))
+
+
 def delegation_secret_name(endpoint_id: str) -> str:
-    """The store name for ``endpoint_id``'s delegation seed."""
+    """The store name for ``endpoint_id``'s delegation seed.
+
+    In Gen 2 v2.1, ``endpoint_id`` is the Authority-minted ``eid`` (``vep_<32 hex>``),
+    or transiently ``intake_id`` (``vei_<32 hex>``) while pending activation.
+    Legacy Gen 1 callers continue to pass ``bep_...`` explicitly.
+    """
 
     from local_operator.secrets.store import DELEGATION_SECRET_PREFIX
 
@@ -137,6 +148,49 @@ def load_or_create_seed(endpoint_id: str, base: Path | None = None) -> tuple[byt
         if callable(close):
             close()
     return seed, True
+
+
+def store_seed(endpoint_id: str, seed: bytes, base: Path | None = None) -> None:
+    """Persist an exact 32-byte Ed25519 ``seed`` under ``endpoint_id`` (fail closed if exists)."""
+
+    from local_operator.secrets.access import open_store
+
+    if len(seed) != 32:
+        raise ValueError("Ed25519 seed must be 32 bytes")
+    store = open_store(base, create=True)
+    try:
+        store.set(
+            delegation_secret_name(endpoint_id),
+            seed.hex().encode("ascii"),
+            description="Radient Vault agent delegation key (managed by `lop vault`).",
+            role=_ROLE,
+        )
+    finally:
+        close = getattr(store, "close", None)
+        if callable(close):
+            close()
+
+
+def delete_seed(endpoint_id: str, base: Path | None = None) -> bool:
+    """Delete one delegation seed by ``endpoint_id``. Return True if removed."""
+
+    from local_operator.secrets.access import open_store
+    from local_operator.secrets.errors import SecretNotFound
+    from local_operator.secrets.keys import store_path
+
+    if not store_path(base).exists():
+        return False
+    store = open_store(base)
+    try:
+        try:
+            store.delete(delegation_secret_name(endpoint_id), role=_ROLE)
+            return True
+        except SecretNotFound:
+            return False
+    finally:
+        close = getattr(store, "close", None)
+        if callable(close):
+            close()
 
 
 def delete_all_seeds(base: Path | None = None) -> int:
