@@ -35536,9 +35536,13 @@ class Session:
                         due_extra["max_frames"] = max_frames
                     if _accepts_kwarg(due, "max_text_bytes"):
                         due_extra["max_text_bytes"] = max_text_bytes
-            wire_trigger = (
-                self._wire_trigger_bytes(compaction_api, settings, cache_ratio=cache_ratio) or 0
-            )
+            wire_trigger_fn: Any = self._wire_trigger_bytes
+            if _accepts_kwarg(wire_trigger_fn, "cache_ratio"):
+                wire_trigger = (
+                    wire_trigger_fn(compaction_api, settings, cache_ratio=cache_ratio) or 0
+                )
+            else:
+                wire_trigger = wire_trigger_fn(compaction_api, settings) or 0
             reason_fn: Any = getattr(compaction_api, "stale_flush_reason", None)
             use_reason = False
             if callable(reason_fn):
@@ -35601,7 +35605,7 @@ class Session:
                 for block in msg.content
                 if isinstance(block, ImageContent) and block.captured_frame is not None
             }
-            if self._duplicate_frame_wire_elisions
+            if getattr(self, "_duplicate_frame_wire_elisions", None)
             else set()
         )
         # ``flush``, ``idle_flush_ms`` and ``victims`` are passed only when they
@@ -35674,7 +35678,7 @@ class Session:
         superseded screenshots from resurrecting on session resume. While an
         anchor stays unpruned, its duplicates stay intact in canonical history.
         """
-        elisions = self._duplicate_frame_wire_elisions
+        elisions = getattr(self, "_duplicate_frame_wire_elisions", None)
         if not elisions or not pruned_anchors:
             return
         swept_by_id = {m.id: m for m in swept if m.id}
