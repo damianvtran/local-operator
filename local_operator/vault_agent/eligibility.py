@@ -52,7 +52,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from local_operator.vault_agent import trust, wire
+from local_operator.vault_agent import wire
 from local_operator.vault_agent.client import VAULT_ID_RE
 
 logger = logging.getLogger(__name__)
@@ -62,6 +62,8 @@ ELIGIBILITY_NAME = "eligibility.json"
 GRANT_NAME = "agent_access.json"
 ENROLLMENT_NAME = "enrollment.json"
 LOCAL_STOP_NAME = "local_stop.json"
+
+_VALID_ENDPOINT_STATES = frozenset({"active", "paused", "revoked"})
 
 #: Same horizon as the hub record: a plan lapse cannot keep the verb offered
 #: indefinitely on a machine that never reaches a refresh boundary.
@@ -235,7 +237,7 @@ def _enrollment_from_mapping(data: Mapping[str, Any]) -> Enrollment | None:
         return None
     if not isinstance(key_fingerprint, str) or not re.fullmatch(r"[0-9a-f]{64}", key_fingerprint):
         return None
-    if not isinstance(state, str) or state not in trust.VALID_ENDPOINT_STATES:
+    if not isinstance(state, str) or state not in _VALID_ENDPOINT_STATES:
         return None
     ae = data.get("ae")
     row_rev = data.get("row_rev")
@@ -284,6 +286,8 @@ def read_enrollment(config_dir: Path, *, check_hwm: bool = True) -> Enrollment |
     if enr is None:
         return None
     if check_hwm:
+        from local_operator.vault_agent import trust
+
         try:
             hwm = trust.read_hwm(config_dir)
         except trust.TrustError:
@@ -325,11 +329,20 @@ def clear_enrollment(config_dir: Path) -> None:
         (vault_dir(Path(config_dir)) / ENROLLMENT_NAME).unlink()
 
 
+def clear_eligibility(config_dir: Path) -> None:
+    """Remove cached ``eligibility.json`` so a fresh enrolment is not masked by stale state."""
+
+    with contextlib.suppress(OSError):
+        (vault_dir(Path(config_dir)) / ELIGIBILITY_NAME).unlink()
+
+
 def is_floor_pinned_gen2(config_dir: Path) -> bool:
     """True when persisted HWMs or enrolment pin this device to Generation >= 2."""
 
     if (vault_dir(Path(config_dir)) / ENROLLMENT_NAME).exists():
         return True
+    from local_operator.vault_agent import trust
+
     try:
         hwm = trust.read_hwm(config_dir)
     except trust.TrustError:
@@ -389,14 +402,17 @@ def _gate(config_dir: Path) -> Gate | None:
         enr = read_enrollment(config_dir, check_hwm=True)
         if enr is None or enr.state != "active" or enr.tenant_id not in orgs:
             return None
-        data = _read_json(vault_dir(config_dir) / ELIGIBILITY_NAME)
-        if data is not None and not _record_open(
-            data,
-            tenant_id=enr.tenant_id,
-            endpoint_id=enr.eid,
-            base=_configured_base_url(config_dir),
-        ):
-            return None
+        elig_path = vault_dir(config_dir) / ELIGIBILITY_NAME
+        if elig_path.exists():
+            # Fail closed if eligibility.json exists and is corrupt or closed (S-9).
+            data = _read_json(elig_path)
+            if data is None or not _record_open(
+                data,
+                tenant_id=enr.tenant_id,
+                endpoint_id=enr.eid,
+                base=_configured_base_url(config_dir),
+            ):
+                return None
         return Gate(
             tenant_id=enr.tenant_id,
             endpoint_id=enr.eid,
@@ -488,15 +504,23 @@ def _refresh(config_dir: Path, *, boundary: str, force: bool) -> Observation:
     from local_operator.hub_org import eligibility as hub
 
     path = vault_dir(config_dir) / ELIGIBILITY_NAME
+    enr_now = read_enrollment(config_dir, check_hwm=True)
     if not force:
         data = _read_json(path)
         if data is not None:
+            # Never skip refresh when a newly enrolled Gen 2 endpoint (or revised
+            # row_rev) disagrees with a pre-enrolment cached eligibility.json (MAJOR-3).
+            enr_changed = enr_now is not None and (
+                data.get("endpoint_id") != enr_now.eid
+                or data.get("tenant_id") != enr_now.tenant_id
+                or data.get("enrollment_row_rev") != enr_now.row_rev
+            )
             now = time.time()
             checked = data.get("checked_at")
             failed = data.get("last_error_at")
             fresh = isinstance(checked, (int, float)) and now - checked < REFRESH_TTL_SECONDS
             backing_off = isinstance(failed, (int, float)) and now - failed < ERROR_BACKOFF_SECONDS
-            if fresh or backing_off:
+            if not enr_changed and (fresh or backing_off):
                 current = gate(config_dir)
                 return Observation(state="open" if current else "cached")
 
@@ -568,6 +592,8 @@ def _refresh(config_dir: Path, *, boundary: str, force: bool) -> Observation:
         "principal_state": principal.get("state") if isinstance(principal, Mapping) else None,
         "last_error_at": None,
     }
+    if enr is not None:
+        record["enrollment_row_rev"] = enr.row_rev
     _write_json(path, record)
     name = orgs[tenant].tenant_name
     base_obs = {"tenant_id": tenant, "endpoint_id": endpoint_id, "tenant_name": name}
@@ -708,6 +734,8 @@ def _grant_to_dict(grant: Grant) -> dict[str, Any]:
 def _grant_passes_hwm(config_dir: Path, grant: Grant) -> bool:
     if not grant.is_gen2:
         return True
+    from local_operator.vault_agent import trust
+
     try:
         hwm = trust.read_hwm(config_dir)
     except trust.TrustError:

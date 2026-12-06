@@ -171,27 +171,10 @@ def refusal_for(
 
     status, code, details = _code(exc)
     if code == "endpoint_revoked":
+        # Clear cached grant only — never permanently overwrite enrollment.json
+        # to state="revoked" from an unsigned HTTP 409 without a signed
+        # endpoint_receipt (S-11).
         eligibility.clear_grant(config_dir)
-        enr = eligibility.read_enrollment(config_dir, check_hwm=False)
-        if enr is not None:
-            eligibility.write_enrollment(
-                config_dir,
-                eligibility.Enrollment(
-                    eid=enr.eid,
-                    tenant_id=enr.tenant_id,
-                    ae=enr.ae,
-                    row_rev=enr.row_rev,
-                    tm_inc=enr.tm_inc,
-                    generation=enr.generation,
-                    key_fingerprint=enr.key_fingerprint,
-                    state="revoked",
-                    label=enr.label,
-                    claimed_bridge_hint=enr.claimed_bridge_hint,
-                    authority_time=enr.authority_time,
-                    krl_epoch=enr.krl_epoch,
-                    floor_serial=enr.floor_serial,
-                ),
-            )
         return VaultAgentRefusal(
             "endpoint_revoked",
             "This device's Radient Vault endpoint has been revoked at the Authority. "
@@ -367,8 +350,12 @@ def query_op_status(
     body = client.agent_op_status({"op": op_id, "eid": eid, "ts": ts, "sig": sig})
     active_bootstrap = bootstrap
     if isinstance(body.get("bootstrap"), dict):
+        purpose = "share-op" if wire.OP_SHARE_ID_RE.fullmatch(op_id) else "resolve-op"
         active_bootstrap = anchor.verify_bootstrap(
-            body["bootstrap"], config_dir=config_dir, now=clock()
+            body["bootstrap"],
+            config_dir=config_dir,
+            now=clock(),
+            required_purposes=(purpose,),
         )
     return anchor.verify_op_status_response(
         body,
@@ -376,6 +363,7 @@ def query_op_status(
         expected_op_id=op_id,
         eid=eid,
         config_dir=config_dir,
+        now=clock(),
     )
 
 
@@ -644,7 +632,11 @@ def _resolve_item_v2(
             ctx=ctx,
             expected_op_id=op_id,
             expected_item_id=item_id,
+            expected_krl_epoch=chal.bootstrap.krl.krl_epoch,
+            expected_floor_serial=chal.bootstrap.floor.serial,
+            expected_generation=chal.generation,
             config_dir=config_dir,
+            now=clock(),
         )
     except trust.TrustError as exc:
         raise VaultAgentRefusal(exc.code, str(exc)) from None
@@ -666,7 +658,9 @@ def _resolve_item_v2(
         )
     if not inner.value.strip():
         raise VaultAgentRefusal("protocol_error", "Radient Vault returned no value for that item.")
-    expires_at = _format_unix_rfc3339(inner.expires_at_unix) or header.expires_at
+    # Trust ONLY authenticated inner.expires_at_unix (0 => durable item, None);
+    # never fall back to unsigned outer header.expires_at (S-4 / MINOR-1).
+    expires_at = _format_unix_rfc3339(inner.expires_at_unix)
     return Resolved(
         value=inner.value,
         username=inner.username if inner.username else None,

@@ -18,12 +18,17 @@ SECURITY INVARIANTS (Spec §4.3 & §5.4):
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import hmac
 import json
+import os
+import re
+import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Final
 
@@ -55,8 +60,16 @@ VALID_ENDPOINT_STATES: Final[frozenset[str]] = frozenset({"active", "paused", "r
 
 HWM_SCHEMA: Final[int] = 1
 HWM_NAME: Final[str] = "trust_hwm.json"
+HWM_LOCK_NAME: Final[str] = ".trust_hwm.lock"
+
+#: Ceiling on certificates accepted inside one bootstrap bundle (S-10).
+MAX_BOOTSTRAP_CERTS: Final[int] = 32
 
 _U64_MAX: Final[int] = (1 << 64) - 1
+_RFC3339_RE: Final[re.Pattern[str]] = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$"
+)
+_HWM_THREAD_LOCK = threading.Lock()
 
 
 class TrustError(Exception):
@@ -158,6 +171,35 @@ class VerifiedBootstrap:
         # Prefer highest serial deterministically.
         matches.sort(key=lambda c: (c.serial, c.valid_until, c.kid), reverse=True)
         return matches[0]
+
+    def check_valid_at(
+        self,
+        now: float | None = None,
+        *,
+        cert: PurposeCert | None = None,
+        check_beacon: bool = False,
+    ) -> None:
+        """Re-enforce hard ``valid_until`` / ``not_before`` (zero grace) on a cached bundle."""
+
+        ts = int(time.time() if now is None else now)
+        if ts >= self.krl.valid_until:
+            raise TrustError("trust_expired", "Verified KRL has expired (zero grace period).")
+        if ts >= self.floor.valid_until:
+            raise TrustError("trust_expired", "Verified Floor GF has expired (zero grace period).")
+        if check_beacon and self.beacon is not None:
+            if ts < self.beacon.not_before:
+                raise TrustError("trust_not_yet_valid", "Enrolment beacon is not valid yet.")
+            if ts >= self.beacon.valid_until:
+                raise TrustError(
+                    "trust_expired", "Enrolment beacon has expired (zero grace period)."
+                )
+        if cert is not None:
+            if ts < cert.not_before:
+                raise TrustError("trust_not_yet_valid", f"Cert {cert.kid!r} is not valid yet.")
+            if ts >= cert.valid_until:
+                raise TrustError(
+                    "trust_expired", f"Cert {cert.kid!r} has expired (zero grace period)."
+                )
 
 
 @dataclass(frozen=True)
@@ -266,6 +308,58 @@ class VerifiedOpStatus:
 
 def _hwm_path(config_dir: Path) -> Path:
     return Path(config_dir) / "vault" / HWM_NAME
+
+
+def _hwm_lock_path(config_dir: Path) -> Path:
+    return Path(config_dir) / "vault" / HWM_LOCK_NAME
+
+
+@contextlib.contextmanager
+def _hwm_lock(config_dir: Path) -> Iterator[None]:
+    """Serialize read-modify-write of ``trust_hwm.json`` across threads and processes (S-5)."""
+
+    lock_path = _hwm_lock_path(config_dir)
+    lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with _HWM_THREAD_LOCK:
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            if os.name == "nt":  # pragma: no cover - Windows xplat lock
+                import msvcrt
+
+                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                try:
+                    yield
+                finally:
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _parse_optional_rfc3339(data: Mapping[str, Any], key: str) -> str | None:
+    """Strictly parse an optional canonical RFC 3339 timestamp with zero control chars (S-4)."""
+
+    raw = data.get(key)
+    if raw is None or raw == "":
+        return None
+    if not isinstance(raw, str) or not _RFC3339_RE.fullmatch(raw):
+        raise TrustError(
+            "trust_invalid_object", f"Field {key!r} must be empty or canonical RFC 3339."
+        )
+    try:
+        datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise TrustError(
+            "trust_invalid_object", f"Field {key!r} is not a valid RFC 3339 instant."
+        ) from exc
+    return raw
 
 
 def _parse_u64(data: Mapping[str, Any], key: str, *, default: int | None = None) -> int:
@@ -418,7 +512,7 @@ def _write_hwm(config_dir: Path, hwm: TrustHWM) -> None:
     )
 
 
-def check_and_advance_hwm(
+def _check_and_advance_hwm_unlocked(
     config_dir: Path | None,
     *,
     krl_epoch: int | None = None,
@@ -429,8 +523,6 @@ def check_and_advance_hwm(
     ae: int | None = None,
     persist: bool = True,
 ) -> TrustHWM:
-    """Enforce monotonicity against persisted HWMs; refuse any rollback."""
-
     current = read_hwm(config_dir) if config_dir is not None else TrustHWM()
     if krl_epoch is not None and krl_epoch < current.krl_epoch:
         raise TrustError(
@@ -480,6 +572,43 @@ def check_and_advance_hwm(
     if config_dir is not None and persist:
         _write_hwm(config_dir, updated)
     return updated
+
+
+def check_and_advance_hwm(
+    config_dir: Path | None,
+    *,
+    krl_epoch: int | None = None,
+    floor_serial: int | None = None,
+    generation: int | None = None,
+    eid: str | None = None,
+    row_rev: int | None = None,
+    ae: int | None = None,
+    persist: bool = True,
+) -> TrustHWM:
+    """Enforce monotonicity against persisted HWMs under thread + file lock; refuse rollback."""
+
+    if config_dir is None:
+        return _check_and_advance_hwm_unlocked(
+            None,
+            krl_epoch=krl_epoch,
+            floor_serial=floor_serial,
+            generation=generation,
+            eid=eid,
+            row_rev=row_rev,
+            ae=ae,
+            persist=False,
+        )
+    with _hwm_lock(config_dir):
+        return _check_and_advance_hwm_unlocked(
+            config_dir,
+            krl_epoch=krl_epoch,
+            floor_serial=floor_serial,
+            generation=generation,
+            eid=eid,
+            row_rev=row_rev,
+            ae=ae,
+            persist=persist,
+        )
 
 
 # -- TrustAnchor ------------------------------------------------------------
@@ -801,15 +930,23 @@ class TrustAnchor:
                 "trust_withheld_bootstrap",
                 f"Beacon floor_serial {floor_serial} exceeds supplied Floor serial {floor.serial}.",
             )
-        if hwm is not None and (krl_epoch < hwm.krl_epoch or floor_serial < hwm.floor_serial):
+        min_krl = max(self.min_krl_epoch, hwm.krl_epoch if hwm is not None else 0)
+        min_floor = max(self.min_floor_serial, hwm.floor_serial if hwm is not None else 0)
+        if krl_epoch < min_krl or floor_serial < min_floor:
             raise TrustError(
                 "trust_hwm_rollback",
-                "Enrolment beacon carries stale krl_epoch or floor_serial below HWM.",
+                "Enrolment beacon carries stale krl_epoch or floor_serial below minimum/HWM.",
             )
         if generation < floor.global_generation:
             raise TrustError(
                 "trust_generation_floor",
                 f"Beacon generation {generation} is below floor {floor.global_generation}.",
+            )
+        if generation > floor.global_generation:
+            raise TrustError(
+                "trust_withheld_bootstrap",
+                f"Beacon generation {generation} exceeds verified floor "
+                f"{floor.global_generation} without a fresh root-signed Floor.",
             )
         return EnrolBeacon(
             beacon_seq=beacon_seq,
@@ -853,6 +990,12 @@ class TrustAnchor:
             raise TrustError(
                 "trust_withheld_bootstrap",
                 "Bootstrap bundle is missing required krl, floor, or certs; failing closed.",
+            )
+        if len(raw_certs) > MAX_BOOTSTRAP_CERTS:
+            raise TrustError(
+                "trust_wire_cap_exceeded",
+                f"Bootstrap bundle carries too many certificates "
+                f"({len(raw_certs)} > {MAX_BOOTSTRAP_CERTS}).",
             )
         hwm = read_hwm(config_dir) if config_dir is not None else TrustHWM()
         krl = self.verify_krl(raw_krl, now=now, hwm=hwm)
@@ -927,6 +1070,12 @@ class TrustAnchor:
                 f"Response generation {generation} is below verified floor "
                 f"{bootstrap.floor.global_generation}.",
             )
+        if generation > bootstrap.floor.global_generation:
+            raise TrustError(
+                "trust_withheld_bootstrap",
+                f"Response generation {generation} exceeds verified floor "
+                f"{bootstrap.floor.global_generation} without a fresh root-signed Floor.",
+            )
         check_and_advance_hwm(
             config_dir,
             krl_epoch=krl_epoch,
@@ -961,6 +1110,7 @@ class TrustAnchor:
         sig = _parse_b64u(raw, "sig", expected_len=64)
 
         cert = bootstrap.cert_for("intake-receipt", kid)
+        bootstrap.check_valid_at(now, cert=cert)
         msg = wire.intake_receipt_sig_message(
             intake_id=intake_id,
             ch_id=expected_ch_id,
@@ -1007,6 +1157,7 @@ class TrustAnchor:
         expected_eid: str | None = None,
         expected_tenant: str | None = None,
         config_dir: Path | None = None,
+        now: float | None = None,
     ) -> VerifiedEndpointReceipt:
         tenant = _parse_str(raw, "tenant")
         eid = _parse_str(raw, "eid")
@@ -1037,6 +1188,7 @@ class TrustAnchor:
         sig = _parse_b64u(raw, "sig", expected_len=64)
 
         cert = bootstrap.cert_for("endpoint-receipt", kid)
+        bootstrap.check_valid_at(now, cert=cert)
         msg = wire.endpoint_receipt_sig_message(
             tenant=tenant,
             eid=eid,
@@ -1053,6 +1205,7 @@ class TrustAnchor:
         )
         if not crypto.verify_ed25519_strict(cert.pk_bytes, msg, sig):
             raise TrustError("trust_invalid_signature", "endpoint_receipt signature invalid.")
+        # Only verified E/ endpoint receipts advance per-eid endpoint_row_revs.
         self._check_fresh_against_bootstrap(
             bootstrap=bootstrap,
             krl_epoch=krl_epoch,
@@ -1091,16 +1244,24 @@ class TrustAnchor:
         config_dir: Path | None = None,
         now: float | None = None,
     ) -> VerifiedChallenge:
+        if expected_op_kind not in ("share", "resolve"):
+            raise TrustError("trust_invalid_object", "Challenge expected_op_kind invalid.")
+        req_purposes: tuple[str, ...] = (
+            ("share-op", "share-recipient") if expected_op_kind == "share" else ("resolve-op",)
+        )
         active_bootstrap = bootstrap
         if isinstance(raw.get("bootstrap"), Mapping):
             active_bootstrap = self.verify_bootstrap(
-                raw["bootstrap"], config_dir=config_dir, now=now
+                raw["bootstrap"],
+                config_dir=config_dir,
+                now=now,
+                required_purposes=req_purposes,
             )
         challenge_id = _parse_str(raw, "challenge")
         if not wire.CHALLENGE_ID_V2_RE.fullmatch(challenge_id):
             raise TrustError("trust_invalid_object", "Invalid vch_ challenge id.")
         op_kind = _parse_str(raw, "op_kind")
-        if op_kind != expected_op_kind or op_kind not in ("share", "resolve"):
+        if op_kind != expected_op_kind:
             raise TrustError("trust_invalid_object", "Challenge op_kind mismatch.")
         tenant = _parse_str(raw, "tenant")
         vault = _parse_str(raw, "vault")
@@ -1128,6 +1289,7 @@ class TrustAnchor:
 
         purpose = "share-op" if op_kind == "share" else "resolve-op"
         cert = active_bootstrap.cert_for(purpose, kid)
+        active_bootstrap.check_valid_at(now, cert=cert)
         msg = wire.challenge_resp_sig_message(
             challenge_id=challenge_id,
             op_kind=op_kind,
@@ -1185,8 +1347,13 @@ class TrustAnchor:
         expected_op_id: str,
         expected_value_mac_digest: bytes,
         eid: str,
+        expected_krl_epoch: int | None = None,
+        expected_floor_serial: int | None = None,
+        expected_generation: int | None = None,
         config_dir: Path | None = None,
+        now: float | None = None,
     ) -> VerifiedShareReceipt:
+        del eid  # Item/op row_rev must never conflate with E/ endpoint_row_revs (BLOCKER-1).
         # Spec §1.3 #2 & §5.1: share_receipt carries NO item name.
         if "name" in raw and raw["name"] is not None:
             raise TrustError(
@@ -1202,8 +1369,7 @@ class TrustAnchor:
         value_mac_digest = _parse_b64u(raw, "value_mac_digest", expected_len=32)
         if not hmac.compare_digest(value_mac_digest, expected_value_mac_digest):
             raise TrustError("trust_invalid_object", "share_receipt value_mac_digest mismatch.")
-        expires_raw = raw.get("expires_at")
-        expires_at = expires_raw if isinstance(expires_raw, str) and expires_raw else None
+        expires_at = _parse_optional_rfc3339(raw, "expires_at")
         generation = _parse_u64(raw, "generation")
         floor_serial = _parse_u64(raw, "floor_serial")
         krl_epoch = _parse_u64(raw, "krl_epoch")
@@ -1211,7 +1377,27 @@ class TrustAnchor:
         kid = _parse_str(raw, "kid")
         sig = _parse_b64u(raw, "sig", expected_len=64)
 
+        # Outer JSON generation/krl_epoch/floor_serial are NOT directly in the share
+        # receipt signature preimage (only bound via ctx_share); reject any relay
+        # mismatch and never persist unauthenticated outer values to HWM (BLOCKER-2).
+        want_krl = bootstrap.krl.krl_epoch if expected_krl_epoch is None else expected_krl_epoch
+        want_floor = (
+            bootstrap.floor.serial if expected_floor_serial is None else expected_floor_serial
+        )
+        want_gen = (
+            bootstrap.floor.global_generation
+            if expected_generation is None
+            else expected_generation
+        )
+        if (krl_epoch, floor_serial, generation) != (want_krl, want_floor, want_gen):
+            raise TrustError(
+                "trust_invalid_object",
+                "share_receipt outer generation/krl_epoch/floor_serial did not match "
+                "verified context; refusing without modifying HWM.",
+            )
+
         cert = bootstrap.cert_for("share-op", kid)
+        bootstrap.check_valid_at(now, cert=cert)
         msg = wire.share_receipt_sig_message(
             ctx=ctx,
             op_id=op_id,
@@ -1226,14 +1412,13 @@ class TrustAnchor:
             raise TrustError(
                 "trust_invalid_signature", "share_receipt signature verification failed."
             )
-        self._check_fresh_against_bootstrap(
-            bootstrap=bootstrap,
-            krl_epoch=krl_epoch,
-            floor_serial=floor_serial,
-            generation=generation,
-            config_dir=config_dir,
-            eid=eid,
-            row_rev=row_rev,
+        # Verify HWM has not advanced past our ctx-bound epochs, without writing outer fields.
+        check_and_advance_hwm(
+            config_dir,
+            krl_epoch=want_krl,
+            floor_serial=want_floor,
+            generation=want_gen,
+            persist=False,
         )
         return VerifiedShareReceipt(
             op_id=op_id,
@@ -1257,7 +1442,11 @@ class TrustAnchor:
         ctx: bytes,
         expected_op_id: str,
         expected_item_id: str,
+        expected_krl_epoch: int | None = None,
+        expected_floor_serial: int | None = None,
+        expected_generation: int | None = None,
         config_dir: Path | None = None,
+        now: float | None = None,
     ) -> tuple[VerifiedResolveHeader, bytes]:
         """Verify Authority ``resolve-op`` Ed25519 signature BEFORE HPKE opening!
 
@@ -1272,8 +1461,7 @@ class TrustAnchor:
         kind = _parse_str(raw, "kind")
         if kind not in wire.ITEM_KIND_CODES:
             raise TrustError("trust_invalid_object", f"Unknown kind {kind!r} in resolve response.")
-        expires_raw = raw.get("expires_at")
-        expires_at = expires_raw if isinstance(expires_raw, str) and expires_raw else None
+        expires_at = _parse_optional_rfc3339(raw, "expires_at")
         sealed = _parse_b64u(raw, "sealed")
         if len(sealed) < crypto.HPKE_MIN_SEALED_BYTES:
             raise TrustError("trust_invalid_object", "resolve sealed ciphertext too short.")
@@ -1285,7 +1473,27 @@ class TrustAnchor:
         authority_time = _parse_u64(raw, "authority_time")
         sig = _parse_b64u(raw, "sig", expected_len=64)
 
+        # Outer JSON generation/krl_epoch/floor_serial are NOT directly in the resolve
+        # response signature preimage (only bound via ctx_resolve); reject any relay
+        # mutation and never persist unauthenticated outer fields to HWM (BLOCKER-2).
+        want_krl = bootstrap.krl.krl_epoch if expected_krl_epoch is None else expected_krl_epoch
+        want_floor = (
+            bootstrap.floor.serial if expected_floor_serial is None else expected_floor_serial
+        )
+        want_gen = (
+            bootstrap.floor.global_generation
+            if expected_generation is None
+            else expected_generation
+        )
+        if (krl_epoch, floor_serial, generation) != (want_krl, want_floor, want_gen):
+            raise TrustError(
+                "trust_invalid_object",
+                "resolve response outer generation/krl_epoch/floor_serial did not match "
+                "verified context; refusing without modifying HWM.",
+            )
+
         cert = bootstrap.cert_for("resolve-op", kid)
+        bootstrap.check_valid_at(now, cert=cert)
         msg = wire.resolve_resp_sig_message(
             ctx=ctx,
             result_digest=result_digest,
@@ -1296,12 +1504,12 @@ class TrustAnchor:
             raise TrustError(
                 "trust_invalid_signature", "resolve response signature verification failed."
             )
-        self._check_fresh_against_bootstrap(
-            bootstrap=bootstrap,
-            krl_epoch=krl_epoch,
-            floor_serial=floor_serial,
-            generation=generation,
-            config_dir=config_dir,
+        check_and_advance_hwm(
+            config_dir,
+            krl_epoch=want_krl,
+            floor_serial=want_floor,
+            generation=want_gen,
+            persist=False,
         )
         return (
             VerifiedResolveHeader(
@@ -1327,7 +1535,9 @@ class TrustAnchor:
         expected_op_id: str,
         eid: str,
         config_dir: Path | None = None,
+        now: float | None = None,
     ) -> VerifiedOpStatus:
+        del eid  # Operation row_rev must never conflate with E/ endpoint_row_revs (BLOCKER-1).
         op_id = _parse_str(raw, "op")
         if op_id != expected_op_id:
             raise TrustError("trust_invalid_object", "op_status op_id mismatch.")
@@ -1344,6 +1554,7 @@ class TrustAnchor:
 
         purpose = "share-op" if wire.OP_SHARE_ID_RE.fullmatch(op_id) else "resolve-op"
         cert = bootstrap.cert_for(purpose, kid)
+        bootstrap.check_valid_at(now, cert=cert)
         msg = wire.op_status_resp_sig_message(
             op_id=op_id,
             state=state,
@@ -1362,8 +1573,6 @@ class TrustAnchor:
             floor_serial=floor_serial,
             generation=generation,
             config_dir=config_dir,
-            eid=eid,
-            row_rev=row_rev if row_rev > 0 else None,
         )
         return VerifiedOpStatus(
             op_id=op_id,

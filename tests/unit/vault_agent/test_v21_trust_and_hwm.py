@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import threading
 from pathlib import Path
 
 import pytest
@@ -164,3 +165,169 @@ def test_standalone_wire_caps_and_floor_legacy_allowlist() -> None:
     verified_floor = anchor.verify_floor(raw_floor, now=NOW)
     assert verified_floor.is_tenant_legacy_allowed(TENANT_V2) is True
     assert verified_floor.is_tenant_legacy_allowed("22222222-2222-4333-8444-555555555555") is False
+
+
+def test_cached_bootstrap_rechecks_zero_grace_valid_until_on_receipt_verify(
+    config_dir: Path,
+) -> None:
+    """MAJOR-1 / S-2: a cached VerifiedBootstrap expires with zero grace at verify time."""
+
+    auth = FixtureAuthority()
+    anchor = auth.anchor()
+    bundle = auth.make_bootstrap(valid_until=NOW + 100, beacon_valid_until=NOW + 50)
+    verified = anchor.verify_bootstrap(bundle, config_dir=config_dir, now=NOW, require_beacon=True)
+
+    receipt = auth.sign_endpoint_receipt(
+        tenant=TENANT_V2, eid=EID_V2, state="active", ae=1, row_rev=1, pk32=auth.dev_pk
+    )
+
+    # 100s past valid_until MUST fail closed and NOT advance HWM.
+    with pytest.raises(trust.TrustError) as exc_past:
+        anchor.verify_endpoint_receipt(
+            receipt,
+            expected_pk32=auth.dev_pk,
+            bootstrap=verified,
+            config_dir=config_dir,
+            now=NOW + 200,
+        )
+    assert exc_past.value.code == "trust_expired"
+    assert EID_V2 not in trust.read_hwm(config_dir).endpoint_row_revs
+
+    # Exact valid_until boundary also fails (zero grace).
+    with pytest.raises(trust.TrustError) as exc_exact:
+        anchor.verify_endpoint_receipt(
+            receipt,
+            expected_pk32=auth.dev_pk,
+            bootstrap=verified,
+            config_dir=config_dir,
+            now=NOW + 100,
+        )
+    assert exc_exact.value.code == "trust_expired"
+
+    # Inside validity window succeeds and advances endpoint_row_revs.
+    verified_rec = anchor.verify_endpoint_receipt(
+        receipt,
+        expected_pk32=auth.dev_pk,
+        bootstrap=verified,
+        config_dir=config_dir,
+        now=NOW + 99,
+    )
+    assert verified_rec.row_rev == 1
+    assert trust.read_hwm(config_dir).endpoint_row_revs[EID_V2] == 1
+
+
+def test_beacon_enforces_generation_upper_bound_and_min_krl_floor(config_dir: Path) -> None:
+    """BLOCKER-2 / S-1: beacon cannot exceed floor generation or regress below min/HWM."""
+
+    auth = FixtureAuthority()
+    anchor = auth.anchor()
+
+    # generation > floor.global_generation -> withheld bootstrap.
+    higher_gen = auth.make_bootstrap(krl_epoch=1, floor_serial=1, generation=2)
+    higher_gen["beacon"] = auth.make_beacon(krl_epoch=1, floor_serial=1, generation=3)
+    with pytest.raises(trust.TrustError) as exc_gen:
+        anchor.verify_bootstrap(
+            higher_gen, config_dir=config_dir, now=NOW, require_beacon=True, persist_hwm=False
+        )
+    assert exc_gen.value.code == "trust_withheld_bootstrap"
+
+    # Stale beacon krl_epoch < anchor.min_krl_epoch -> trust_hwm_rollback even when KRL is fresh.
+    pinned_krl_anchor = trust.TrustAnchor(root_pk=auth.root_pk, min_krl_epoch=5)
+    stale_beacon_krl = auth.make_bootstrap(krl_epoch=5, floor_serial=5, generation=2)
+    stale_beacon_krl["beacon"] = auth.make_beacon(krl_epoch=2, floor_serial=5, generation=2)
+    with pytest.raises(trust.TrustError) as exc_mk:
+        pinned_krl_anchor.verify_bootstrap(
+            stale_beacon_krl,
+            config_dir=config_dir,
+            now=NOW,
+            require_beacon=True,
+            persist_hwm=False,
+        )
+    assert exc_mk.value.code == "trust_hwm_rollback"
+
+    # Stale beacon floor_serial < anchor.min_floor_serial -> trust_hwm_rollback.
+    pinned_floor_anchor = trust.TrustAnchor(root_pk=auth.root_pk, min_floor_serial=7)
+    stale_beacon_floor = auth.make_bootstrap(krl_epoch=5, floor_serial=7, generation=2)
+    stale_beacon_floor["beacon"] = auth.make_beacon(krl_epoch=5, floor_serial=3, generation=2)
+    with pytest.raises(trust.TrustError) as exc_mf:
+        pinned_floor_anchor.verify_bootstrap(
+            stale_beacon_floor,
+            config_dir=config_dir,
+            now=NOW,
+            require_beacon=True,
+            persist_hwm=False,
+        )
+    assert exc_mf.value.code == "trust_hwm_rollback"
+
+
+def test_hwm_concurrent_check_and_advance_is_race_free(config_dir: Path) -> None:
+    """S-5: concurrent read-modify-write on trust_hwm.json loses zero monotone updates."""
+
+    worker_count = 12
+    steps = 5
+    barrier = threading.Barrier(worker_count)
+    errors: list[BaseException] = []
+
+    def _worker(idx: int) -> None:
+        eid = f"vep_{idx:032x}"
+        try:
+            barrier.wait(timeout=5.0)
+            for rev in range(1, steps + 1):
+                trust.check_and_advance_hwm(
+                    config_dir,
+                    krl_epoch=1,
+                    floor_serial=1,
+                    generation=2,
+                    eid=eid,
+                    row_rev=rev,
+                    ae=1,
+                )
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_worker, args=(i,)) for i in range(worker_count)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10.0)
+
+    assert errors == []
+    hwm = trust.read_hwm(config_dir)
+    for i in range(worker_count):
+        eid = f"vep_{i:032x}"
+        assert hwm.endpoint_row_revs.get(eid) == steps
+        assert hwm.endpoint_ae.get(eid) == 1
+
+
+def test_bootstrap_rejects_excessive_cert_count_and_oversized_response(config_dir: Path) -> None:
+    """S-10: bootstrap enforces both cert-count ceiling and 64 KiB HTTP wire cap."""
+
+    from local_operator.clients._http import APIError
+    from local_operator.vault_agent.client import VaultClient
+
+    from .conftest import FakeResponse
+
+    auth = FixtureAuthority()
+    anchor = auth.anchor()
+    bundle = auth.make_bootstrap()
+    certs = list(bundle["certs"])
+    while len(certs) <= trust.MAX_BOOTSTRAP_CERTS:
+        certs.append(certs[0])
+    bundle["certs"] = certs
+    with pytest.raises(trust.TrustError) as exc:
+        anchor.verify_bootstrap(bundle, config_dir=config_dir, now=NOW, persist_hwm=False)
+    assert exc.value.code == "trust_wire_cap_exceeded"
+
+    def _huge_bootstrap(_method: str, _url: str, **_kwargs: object) -> FakeResponse:
+        resp = FakeResponse(200, {})
+        resp.content = b"{" + b" " * 70_000 + b"}"
+        return resp
+
+    client = VaultClient(
+        base_url="https://api.example.test/v1",
+        bearer_headers={"Authorization": "Bearer tok"},
+        request=_huge_bootstrap,
+    )
+    with pytest.raises(APIError) as exc_http:
+        client.agent_bootstrap()
+    assert exc_http.value.code == "payload_too_large"

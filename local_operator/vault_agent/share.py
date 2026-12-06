@@ -617,7 +617,11 @@ def _execute_share_v2(
     except trust.TrustError as exc:
         raise VaultAgentRefusal(exc.code, str(exc)) from None
 
-    share_cert = chal.bootstrap.cert_for("share-recipient")
+    try:
+        share_cert = chal.bootstrap.cert_for("share-recipient")
+        chal.bootstrap.check_valid_at(clock(), cert=share_cert)
+    except trust.TrustError as exc:
+        raise VaultAgentRefusal(exc.code, str(exc)) from None
     op_id = op_id_override or f"vop_{os.urandom(16).hex()}"
     mac = wire.value_mac(r_buf, value_buf, username_buf)
     value_mac_digest = hashlib.sha256(mac).digest()
@@ -723,7 +727,11 @@ def _execute_share_v2(
             expected_op_id=op_id,
             expected_value_mac_digest=value_mac_digest,
             eid=gate.endpoint_id,
+            expected_krl_epoch=chal.bootstrap.krl.krl_epoch,
+            expected_floor_serial=chal.bootstrap.floor.serial,
+            expected_generation=chal.generation,
             config_dir=config_dir,
+            now=clock(),
         )
     except trust.TrustError as exc:
         raise VaultAgentRefusal(exc.code, str(exc)) from None

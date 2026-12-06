@@ -34,6 +34,7 @@ import os
 import re
 import secrets
 import socket
+import socketserver
 import sys
 import threading
 import time
@@ -280,6 +281,19 @@ def _inspect_id_token_claims(
             "nonce_mismatch",
             "OIDC id_token nonce did not match the bound enrolment challenge.",
         )
+    sub = claims.get("sub")
+    if not isinstance(sub, str) or not sub.strip():
+        raise EnrolError("invalid_id_token", "OIDC id_token is missing a non-empty sub claim.")
+    aud = claims.get("aud")
+    aud_ok = (isinstance(aud, str) and hmac.compare_digest(aud, profile.client_id)) or (
+        isinstance(aud, list)
+        and any(isinstance(a, str) and hmac.compare_digest(a, profile.client_id) for a in aud)
+    )
+    if not aud_ok:
+        raise EnrolError(
+            "audience_mismatch",
+            "OIDC id_token aud claim did not match the expected native client_id.",
+        )
     issuer = claims.get("iss")
     if not isinstance(issuer, str) or issuer not in profile.expected_issuers:
         raise EnrolError(
@@ -295,15 +309,26 @@ def _inspect_id_token_claims(
             )
         tid = claims.get("tid")
         if (
-            profile.microsoft_tenant
-            and isinstance(tid, str)
-            and tid.lower() != profile.microsoft_tenant.lower()
+            not profile.microsoft_tenant
+            or not isinstance(tid, str)
+            or not tid.strip()
+            or not hmac.compare_digest(tid.strip().lower(), profile.microsoft_tenant.lower())
         ):
             raise EnrolError(
                 "issuer_mismatch",
-                "OIDC id_token tid claim does not match the pinned Microsoft tenant.",
+                "OIDC id_token tid claim is missing or does not match the pinned Microsoft tenant.",
             )
     return claims
+
+
+class _LoopbackHTTPServer(http.server.ThreadingHTTPServer):
+    """ThreadingHTTPServer bound to 127.0.0.1 without reverse-DNS ``socket.getfqdn()``."""
+
+    def server_bind(self) -> None:
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = int(port)
 
 
 class _LoopbackOAuthServer:
@@ -311,6 +336,7 @@ class _LoopbackOAuthServer:
 
     def __init__(self, *, expected_state: str) -> None:
         self._expected_state = expected_state
+        self._lock = threading.Lock()
         self._event = threading.Event()
         self.code: str | None = None
         self.error: str | None = None
@@ -322,46 +348,7 @@ class _LoopbackOAuthServer:
         parent = self
 
         class _Handler(http.server.BaseHTTPRequestHandler):
-            def do_GET(self) -> None:
-                parsed = urllib.parse.urlsplit(self.path)
-                if parsed.path != CALLBACK_PATH:
-                    self.send_response(404)
-                    self.send_header("Cache-Control", "no-store")
-                    self.end_headers()
-                    return
-                query = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
-                err_param = query.get("error", [None])[0]
-                state_param = query.get("state", [None])[0]
-                code_param = query.get("code", [None])[0]
-
-                if not isinstance(state_param, str) or not hmac.compare_digest(
-                    state_param, parent._expected_state
-                ):
-                    parent.error = "state_mismatch"
-                    status = 400
-                    body = (
-                        b"<html><body>Enrolment callback rejected (state mismatch).</body></html>"
-                    )
-                elif err_param:
-                    parent.error = f"oauth_error:{err_param}"
-                    status = 400
-                    body = (
-                        b"<html><body>Sign-in was cancelled or denied. "
-                        b"You may close this tab.</body></html>"
-                    )
-                elif not isinstance(code_param, str) or not code_param:
-                    parent.error = "missing_code"
-                    status = 400
-                    body = (
-                        b"<html><body>Enrolment callback missing authorization code.</body></html>"
-                    )
-                else:
-                    parent.code = code_param
-                    status = 200
-                    body = (
-                        b"<html><body>Sign-in received. "
-                        b"Return to your terminal to finish Vault enrolment.</body></html>"
-                    )
+            def _reply(self, status: int, body: bytes) -> None:
                 self.send_response(status)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Cache-Control", "no-store")
@@ -371,14 +358,84 @@ class _LoopbackOAuthServer:
                 self.wfile.write(body)
                 self.wfile.flush()
                 self.close_connection = True
-                parent._event.set()
+
+            def do_GET(self) -> None:
+                expected_host = f"{LOOPBACK_HOST}:{parent.port}"
+                host_header = (self.headers.get("Host") or "").strip()
+                if not hmac.compare_digest(host_header, expected_host):
+                    self._reply(
+                        400,
+                        b"<html><body>Enrolment callback rejected (invalid Host).</body></html>",
+                    )
+                    return
+
+                parsed = urllib.parse.urlsplit(self.path)
+                if parsed.path != CALLBACK_PATH:
+                    self._reply(404, b"<html><body>Not found.</body></html>")
+                    return
+
+                query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+                if any(len(vals) != 1 for vals in query.values()):
+                    # Reject duplicate query parameters without aborting an active login (S-6).
+                    self._reply(
+                        400,
+                        b"<html><body>Enrolment callback rejected "
+                        b"(duplicate params).</body></html>",
+                    )
+                    return
+
+                state_param = query.get("state", [None])[0]
+                if not isinstance(state_param, str) or not hmac.compare_digest(
+                    state_param, parent._expected_state
+                ):
+                    # Ignore stray/spoofed probes: reply 400 without setting error or waking waiter.
+                    self._reply(
+                        400,
+                        b"<html><body>Enrolment callback rejected (state mismatch).</body></html>",
+                    )
+                    return
+
+                err_param = query.get("error", [None])[0]
+                code_param = query.get("code", [None])[0]
+                should_signal = False
+                with parent._lock:
+                    if parent.code is not None or parent.error is not None:
+                        status = 409
+                        body = b"<html><body>Enrolment callback already completed.</body></html>"
+                    elif err_param:
+                        parent.error = f"oauth_error:{err_param}"
+                        should_signal = True
+                        status = 400
+                        body = (
+                            b"<html><body>Sign-in was cancelled or denied. "
+                            b"You may close this tab.</body></html>"
+                        )
+                    elif not isinstance(code_param, str) or not code_param:
+                        parent.error = "missing_code"
+                        should_signal = True
+                        status = 400
+                        body = (
+                            b"<html><body>Enrolment callback missing authorization code."
+                            b"</body></html>"
+                        )
+                    else:
+                        parent.code = code_param
+                        should_signal = True
+                        status = 200
+                        body = (
+                            b"<html><body>Sign-in received. "
+                            b"Return to your terminal to finish Vault enrolment.</body></html>"
+                        )
+                self._reply(status, body)
+                if should_signal:
+                    parent._event.set()
 
             def log_message(self, format: str, *args: Any) -> None:
                 # Never log query parameters (contains authorization code & state).
                 return
 
         try:
-            self._server = http.server.ThreadingHTTPServer((LOOPBACK_HOST, 0), _Handler)
+            self._server = _LoopbackHTTPServer((LOOPBACK_HOST, 0), _Handler)
         except OSError as exc:
             raise EnrolError(
                 "headless_unsupported",
@@ -400,15 +457,16 @@ class _LoopbackOAuthServer:
             raise EnrolError(
                 "oauth_timeout", "Timed out waiting for OIDC browser sign-in callback."
             )
-        if self.error is not None:
-            raise EnrolError(
-                "oauth_callback_failed", f"OIDC browser sign-in failed ({self.error})."
-            )
-        if not self.code:
+        with self._lock:
+            err = self.error
+            code = self.code
+        if err is not None:
+            raise EnrolError("oauth_callback_failed", f"OIDC browser sign-in failed ({err}).")
+        if not code:
             raise EnrolError(
                 "oauth_callback_failed", "OIDC callback did not return an authorization code."
             )
-        return self.code
+        return code
 
     def close(self) -> None:
         if self._server is not None:
@@ -626,7 +684,13 @@ def enroll_device(
     )
     _inspect_id_token_claims(id_token, expected_nonce=oidc_nonce, profile=provider_profile)
 
-    # 5. HPKE-seal enrol_inner to certified enrol-recipient + outer Ed25519 signature.
+    # 5. Re-verify bootstrap/cert/beacon validity at seal time (zero grace, MAJOR-1),
+    #    then HPKE-seal enrol_inner to certified enrol-recipient + outer Ed25519 signature.
+    ts_submit = int(clock())
+    try:
+        bootstrap.check_valid_at(ts_submit, cert=enrol_cert, check_beacon=True)
+    except trust.TrustError as exc:
+        raise EnrolError(exc.code, str(exc)) from None
     ctx = wire.ctx_enrol(
         beacon_digest=beacon.beacon_digest,
         ch_id=ch_id,
@@ -649,7 +713,6 @@ def enroll_device(
         profile_id=provider_profile.profile_id,
     )
     sealed = crypto.hpke_seal(inner, enrol_cert.pk_bytes, info=info)
-    ts_submit = int(clock())
     sig_msg = wire.enrol_submit_sig_message(ctx=ctx, sealed=sealed, ts_unix=ts_submit)
     sig = keys.sign_proof(seed, sig_msg)
     submit_payload = {
@@ -772,6 +835,7 @@ def enroll_device(
                         bootstrap=active_bootstrap,
                         expected_pk32=pk32,
                         config_dir=config_dir,
+                        now=clock(),
                     )
                 except trust.TrustError as exc:
                     raise EnrolError(exc.code, str(exc)) from None
@@ -798,6 +862,9 @@ def enroll_device(
                     floor_serial=ep_receipt.floor_serial,
                 )
                 eligibility.write_enrollment(config_dir, enrollment)
+                # Invalidate any pre-enrolment closed eligibility.json so the newly
+                # enrolled Gen 2 endpoint is not masked for 6 hours (MAJOR-3).
+                eligibility.clear_eligibility(config_dir)
                 return EnrolResult(
                     enrollment=enrollment,
                     intake_id=intake_receipt.intake_id,

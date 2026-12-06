@@ -417,6 +417,14 @@ def connect(
 
     out = out or sys.stdout
     err = err or sys.stderr
+    if eligibility.is_locally_stopped(root):
+        # Zero network/disk writes while locally stopped (MINOR-2).
+        print(LOCAL_STOP_PRIMARY, file=err)  # i18n: ignore v2.1 §A6.1 local-stop copy
+        print(  # i18n: ignore v2.1 local-stop connect guidance
+            "Run `lop vault enroll` to re-enable this device before connecting.",
+            file=err,
+        )
+        return EXIT_NOT_CONNECTED
     observation = _refresh(root)
     gate = eligibility.gate(root)
     if gate is None:
@@ -608,8 +616,13 @@ def status(
     err = err or sys.stderr
     local_stopped = eligibility.is_locally_stopped(root)
     enr = eligibility.read_enrollment(root, check_hwm=False)
-    observation = _refresh(root)
-    gate = eligibility.gate(root)
+    if local_stopped:
+        # Zero network/disk writes while locally stopped (MINOR-2).
+        observation = eligibility.Observation(state="local_stopped")
+        gate = None
+    else:
+        observation = _refresh(root)
+        gate = eligibility.gate(root)
     owner: Any | None = gate
     if owner is None and enr is not None:
         owner = type("_EnrOwner", (), {"tenant_id": enr.tenant_id, "endpoint_id": enr.eid})()

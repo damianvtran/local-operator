@@ -381,6 +381,7 @@ class VaultClient:
             "GET",
             "/vaults/agent/bootstrap",
             action="fetch Vault v2.1 trust bootstrap",
+            max_response_bytes=65_536,
         )
 
     def agent_enrol_submit(

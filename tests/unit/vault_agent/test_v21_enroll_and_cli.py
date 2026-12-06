@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import http.server
 import io
 import json
 import threading
+import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
 
 import pytest
+import requests
 
 from local_operator.providers.oauth.pkce import create_pkce_challenge
 from local_operator.vault_agent import (
@@ -131,7 +134,7 @@ class _MockOIDCServer:
             def log_message(self, format: str, *args: Any) -> None:
                 return
 
-        self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self._server = enroll._LoopbackHTTPServer(("127.0.0.1", 0), _Handler)
         self._server.block_on_close = True
         self._server.daemon_threads = False
         port = self._server.server_address[1]
@@ -275,6 +278,26 @@ def test_loopback_pkce_enroll_end_to_end_google_and_authority_verification(
             bearer_headers={"Authorization": "Bearer person-tok"},
             request=relay_request,
         )
+        # Plant a pre-enrolment closed eligibility.json to prove enroll clears it (MAJOR-3).
+        pre_elig = config_dir / "vault" / eligibility.ELIGIBILITY_NAME
+        pre_elig.parent.mkdir(parents=True, exist_ok=True)
+        pre_elig.write_text(
+            json.dumps(
+                {
+                    "base_url": "https://api.example.test/v1",
+                    "checked_at": time.time(),
+                    "delegations_available": False,
+                    "eligible": False,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        def _no_proxy_http_request(method: str, url: str, **kwargs: Any) -> requests.Response:
+            with requests.Session() as session:
+                session.trust_env = False
+                return session.request(method, url, **kwargs)
+
         out = io.StringIO()
         err = io.StringIO()
         rc = cli.enroll(
@@ -286,6 +309,7 @@ def test_loopback_pkce_enroll_end_to_end_google_and_authority_verification(
             trust_anchor=auth.anchor(),
             provider_profile=profile,
             browser_opener=browser,
+            oidc_http_request=_no_proxy_http_request,
             headless_check=lambda: False,
             clock=lambda: float(NOW),
             sleep=lambda _s: None,
@@ -312,8 +336,9 @@ def test_loopback_pkce_enroll_end_to_end_google_and_authority_verification(
         assert enr.row_rev == 1
         assert enr.claimed_bridge_hint == "bep_Hint_99"
         assert keys.load_seed(EID_V2, config_dir) is not None
-        # Pending vei_ seed was cleaned up after activation.
+        # Pending vei_ seed was cleaned up after activation and stale eligibility.json cleared.
         assert keys.load_seed(VEI_V2, config_dir) is None
+        assert not pre_elig.exists()
         assert "Reported bridge hint (not verified): bep_Hint_99" in out.getvalue()
         assert f"Enrolled Vault device {EID_V2}" in out.getvalue()
     finally:
@@ -495,3 +520,210 @@ def test_disconnect_clears_enrollment_and_seeds_but_preserves_hwm(config_dir: Pa
     assert hwm.krl_epoch == 3
     assert hwm.floor_serial == 4
     assert hwm.endpoint_row_revs[EID_V2] == 2
+
+
+def test_loopback_oauth_server_hardens_host_params_and_ignores_state_probes() -> None:
+    """S-6: wrong Host, duplicate params, and mismatched state probes cannot poison capture."""
+
+    server = enroll._LoopbackOAuthServer(expected_state="good-state-123")
+    server.start()
+    try:
+        port = server.port
+
+        def _raw_get(path: str, host_header: str) -> int:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3.0)
+            try:
+                conn.putrequest("GET", path, skip_host=True)
+                conn.putheader("Host", host_header)
+                conn.endheaders()
+                resp = conn.getresponse()
+                resp.read()
+                return resp.status
+            finally:
+                conn.close()
+
+        # 1. Wrong Host header (DNS rebinding probe) -> 400, waiter NOT triggered.
+        assert _raw_get("/callback?code=evil&state=good-state-123", "evil.example:80") == 400
+        assert server.code is None and server.error is None
+
+        # 2. Duplicate query params -> 400, waiter NOT triggered.
+        assert (
+            _raw_get(
+                "/callback?code=a&code=b&state=good-state-123",
+                f"127.0.0.1:{port}",
+            )
+            == 400
+        )
+        assert server.code is None and server.error is None
+
+        # 3. Mismatched state probe -> 400, MUST NOT set server.error or wake waiter!
+        assert (
+            _raw_get(
+                "/callback?code=probe&state=wrong-state",
+                f"127.0.0.1:{port}",
+            )
+            == 400
+        )
+        assert server.code is None and server.error is None
+
+        # 4. Real matching callback still succeeds after all probes!
+        assert (
+            _raw_get(
+                "/callback?code=real-code-xyz&state=good-state-123",
+                f"127.0.0.1:{port}",
+            )
+            == 200
+        )
+        assert server.wait_for_code(timeout=1.0) == "real-code-xyz"
+
+        # 5. Late duplicate callback returns 409 and does NOT clobber captured code.
+        assert (
+            _raw_get(
+                "/callback?code=late-code&state=good-state-123",
+                f"127.0.0.1:{port}",
+            )
+            == 409
+        )
+        assert server.code == "real-code-xyz"
+    finally:
+        server.close()
+
+
+def test_inspect_id_token_claims_enforces_microsoft_tid_aud_and_sub() -> None:
+    """S-7 / MINOR-4: validate sub, aud == client_id, and Microsoft tid == pinned GUID."""
+
+    ms_tid = "22222222-3333-4444-8555-666666666666"
+    prof = enroll.build_microsoft_profile(tenant_id=ms_tid, client_id="ms-client-id")
+    base_claims = {
+        "iss": f"https://login.microsoftonline.com/{ms_tid}/v2.0",
+        "sub": "user-sub-1",
+        "aud": "ms-client-id",
+        "nonce": "expected-nonce",
+        "tid": ms_tid,
+    }
+
+    # Valid string aud and list aud both pass.
+    enroll._inspect_id_token_claims(
+        _make_fake_jws(base_claims), profile=prof, expected_nonce="expected-nonce"
+    )
+    enroll._inspect_id_token_claims(
+        _make_fake_jws({**base_claims, "aud": ["other-aud", "ms-client-id"]}),
+        profile=prof,
+        expected_nonce="expected-nonce",
+    )
+
+    # Missing tid, non-string tid, wrong tid, wrong aud, missing sub all fail closed!
+    bad_variants: list[tuple[dict[str, Any], str]] = [
+        ({k: v for k, v in base_claims.items() if k != "tid"}, "issuer_mismatch"),
+        ({**base_claims, "tid": 12345}, "issuer_mismatch"),
+        ({**base_claims, "tid": "99999999-3333-4444-8555-666666666666"}, "issuer_mismatch"),
+        ({**base_claims, "aud": "wrong-client-id"}, "audience_mismatch"),
+        ({**base_claims, "aud": ["wrong-a", "wrong-b"]}, "audience_mismatch"),
+        ({k: v for k, v in base_claims.items() if k != "sub"}, "invalid_id_token"),
+        ({**base_claims, "sub": "   "}, "invalid_id_token"),
+    ]
+    for bad, expected_code in bad_variants:
+        with pytest.raises(enroll.EnrolError) as exc:
+            enroll._inspect_id_token_claims(
+                _make_fake_jws(bad), profile=prof, expected_nonce="expected-nonce"
+            )
+        assert exc.value.code == expected_code
+
+
+def test_pre_enrollment_closed_eligibility_and_corrupt_eligibility_fail_closed(
+    config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MAJOR-3 & S-9: pre-enroll closed cache refreshes on eid mismatch; corrupt fails closed."""
+
+    from local_operator.hub_org import eligibility as hub
+
+    auth = FixtureAuthority()
+    monkeypatch.setattr(
+        hub,
+        "eligible_orgs",
+        lambda _root: [hub.OrgRef(tenant_id=TENANT_V2, tenant_name="Acme", role="member")],
+    )
+
+    # Write a fresh pre-enrolment closed eligibility.json (for legacy/no endpoint).
+    elig_path = config_dir / "vault" / eligibility.ELIGIBILITY_NAME
+    elig_path.parent.mkdir(parents=True, exist_ok=True)
+    elig_path.write_text(
+        json.dumps(
+            {
+                "base_url": "https://api.radienthq.com/v1",
+                "checked_at": time.time(),
+                "delegations_available": False,
+                "eligible": False,
+                "endpoint_id": "bep_old_legacy",
+                "tenant_id": TENANT_V2,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Now enroll a Gen 2 endpoint at EID_V2.
+    trust.check_and_advance_hwm(
+        config_dir, krl_epoch=1, floor_serial=1, generation=2, eid=EID_V2, row_rev=1, ae=1
+    )
+    eligibility.write_enrollment(
+        config_dir,
+        eligibility.Enrollment(
+            eid=EID_V2,
+            tenant_id=TENANT_V2,
+            ae=1,
+            row_rev=1,
+            tm_inc=1,
+            generation=2,
+            key_fingerprint=keys.fingerprint_for_seed(auth.dev_seed),
+        ),
+    )
+
+    # 1. MAJOR-3: refresh(force=False) MUST NOT short-circuit on fresh checked_at because
+    #    enr.eid != data["endpoint_id"]; it invokes person_client rather than returning "cached".
+    person_calls = {"n": 0}
+
+    def _spy_person_client(_root: Path, _base: str) -> None:
+        person_calls["n"] += 1
+        return None
+
+    monkeypatch.setattr(hub, "person_client", _spy_person_client)
+    obs = eligibility.refresh(config_dir, boundary="test", force=False)
+    assert person_calls["n"] == 1
+    assert obs.state == "signed_out"
+
+    # 2. clear_eligibility (called at the end of enroll_device) removes stale cache so gate opens!
+    eligibility.clear_eligibility(config_dir)
+    assert eligibility.gate(config_dir) is not None
+
+    # 3. S-9: corrupt eligibility.json alongside valid enrollment.json MUST fail closed!
+    elig_path.write_text("{corrupt-json", encoding="utf-8")
+    assert eligibility.gate(config_dir) is None
+
+
+def test_local_stop_prevents_refresh_in_cli_status_and_connect(
+    config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MINOR-2: while locally stopped, status and connect perform zero network refreshes."""
+
+    eligibility.set_local_stop(config_dir, stopped=True)
+    refresh_calls = {"n": 0}
+
+    def _forbidden_refresh(*args: Any, **kwargs: Any) -> Any:
+        refresh_calls["n"] += 1
+        raise AssertionError("refresh must not be called while locally stopped")
+
+    monkeypatch.setattr(eligibility, "refresh", _forbidden_refresh)
+
+    out_s = io.StringIO()
+    rc_s = cli.status(config_dir, out=out_s)
+    assert rc_s == cli.EXIT_OK
+    assert "This device has stopped sending Vault requests." in out_s.getvalue()
+    assert refresh_calls["n"] == 0
+
+    out_c = io.StringIO()
+    err_c = io.StringIO()
+    rc_c = cli.connect(config_dir, out=out_c, err=err_c)
+    assert rc_c == cli.EXIT_NOT_CONNECTED
+    assert "This device has stopped sending Vault requests." in err_c.getvalue()
+    assert "lop vault enroll" in err_c.getvalue()
+    assert refresh_calls["n"] == 0

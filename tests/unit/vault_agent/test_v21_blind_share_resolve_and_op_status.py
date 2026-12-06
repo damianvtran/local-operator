@@ -223,7 +223,10 @@ def test_blind_share_v21_hpke_roundtrip_and_zero_cleartext_on_wire(
     )
     assert len(opened_inners) == 1
     assert len(raw_share_requests) == 1
-    assert trust.read_hwm(config_dir).endpoint_row_revs[EID_V2] == 2
+    # BLOCKER-1 / S-3: item/op row_rev=2 MUST NOT overwrite endpoint_row_revs[eid]=1!
+    assert trust.read_hwm(config_dir).endpoint_row_revs[EID_V2] == 1
+    assert eligibility.read_enrollment(config_dir, check_hwm=True) is not None
+    assert eligibility.gate(config_dir) is not None
 
 
 def test_blind_share_rejects_name_over_256_bytes_and_receipt_with_name(
@@ -252,6 +255,7 @@ def test_blind_share_rejects_name_over_256_bytes_and_receipt_with_name(
         if url.endswith("/vaults/agent/challenge"):
             return FakeResponse(200, auth.sign_challenge(op_kind="share"))
         if url.endswith("/vaults/agent/share"):
+            assert isinstance(body, dict)
             sealed = crypto.b64url_decode_strict(body["sealed"])
             ctx = wire.ctx_share(
                 tenant=TENANT_V2,
@@ -633,6 +637,7 @@ def test_share_ambiguous_transport_checks_op_status_and_maps_closed_v21_errors(
             counts["share"] += 1
             raise requests.exceptions.ConnectionError("broken pipe")
         if url.endswith("/vaults/agent/op-status"):
+            assert isinstance(body, dict)
             counts["op_status"] += 1
             return FakeResponse(200, auth.sign_op_status(op_id=body["op"], state="committed"))
         raise AssertionError(url)
@@ -668,6 +673,387 @@ def test_share_ambiguous_transport_checks_op_status_and_maps_closed_v21_errors(
             config_dir, APIError(code, status_code=status, code=code), operation="resolve"
         )
         assert ref.code == code
-    # endpoint_revoked marks the persisted enrollment revoked and clears cached grants!
+    # S-11: unsigned HTTP 409 endpoint_revoked clears cached grant ONLY; it MUST NOT
+    # permanently overwrite enrollment.json to state="revoked" without a signed receipt.
+    assert (
+        eligibility.read_grant(
+            config_dir,
+            tenant_id=TENANT_V2,
+            endpoint_id=EID_V2,
+            fingerprint=keys.fingerprint_for_seed(auth.dev_seed),
+        )
+        is None
+    )
     enr = eligibility.read_enrollment(config_dir, check_hwm=False)
-    assert enr is not None and enr.state == "revoked"
+    assert enr is not None and enr.state == "active"
+
+
+def test_share_after_pause_resume_with_lower_op_row_rev_succeeds(
+    config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BLOCKER-1 / S-3: endpoint E.row_rev=3, ae=2 accepts share returning op row_rev=1."""
+
+    auth = FixtureAuthority()
+    _setup_gen2_device(config_dir, monkeypatch, auth, ae=2, row_rev=3)
+    bootstrap = auth.make_bootstrap()
+
+    def relay(method: str, url: str, **kwargs: Any) -> FakeResponse:
+        body = kwargs.get("json")
+        if url.endswith("/vaults/agent/bootstrap"):
+            return FakeResponse(200, bootstrap)
+        if url.endswith("/vaults/agent/challenge"):
+            return FakeResponse(200, auth.sign_challenge(op_kind="share", ae=2))
+        if url.endswith("/vaults/agent/share"):
+            assert isinstance(body, dict)
+            assert body["ae"] == 2
+            sealed = crypto.b64url_decode_strict(body["sealed"])
+            ctx = wire.ctx_share(
+                tenant=TENANT_V2,
+                vault=body["vault"],
+                eid=body["eid"],
+                ae=body["ae"],
+                delegation_id=body["delegation"],
+                challenge_id=body["challenge"],
+                ledger=int(body["ledger"]),
+                recipient_pk_sec1=auth.share_pk_sec1,
+                de_epoch=0,
+                dg_epoch=0,
+                generation=2,
+                floor_serial=body["floor_serial"],
+                krl_epoch=body["krl_epoch"],
+                challenge_exp=NOW + 60,
+                kind=body["kind"],
+                ttl=body["ttl"],
+                op_id=body["op"],
+            )
+            inner = wire.decode_share_inner(
+                crypto.hpke_open(sealed, auth.share_priv, info=wire.info_share(ctx))
+            )
+            return FakeResponse(
+                201,
+                auth.sign_share_receipt(
+                    ctx=ctx,
+                    op_id=body["op"],
+                    item_id=ITEM_V2,
+                    value_mac_bytes=inner.value_mac_bytes,
+                    row_rev=1,  # Lower than endpoint E.row_rev=3!
+                ),
+            )
+        raise AssertionError(url)
+
+    client = VaultClient(
+        base_url="https://api.example.test/v1",
+        bearer_headers={"Authorization": "Bearer tok"},
+        request=relay,
+    )
+    shared = share.share_item(
+        config_dir,
+        source_secret="KEY",
+        vault_id=VAULT_V2,
+        name="After Pause Resume",
+        session_credentials={"KEY": "val"},
+        client_factory=lambda _r: client,
+        clock=lambda: float(NOW),
+        trust_anchor=auth.anchor(),
+        op_id_override=VOP_V2,
+    )
+    assert shared.item_id == ITEM_V2
+    assert trust.read_hwm(config_dir).endpoint_row_revs[EID_V2] == 3
+    assert eligibility.gate(config_dir) is not None
+
+
+def test_hostile_relay_cannot_poison_hwm_via_outer_generation_on_share_or_resolve(
+    config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BLOCKER-2 / S-1: mutating outer generation=999_999 fails without modifying trust_hwm.json."""
+
+    auth = FixtureAuthority()
+    _setup_gen2_device(config_dir, monkeypatch, auth)
+    bootstrap = auth.make_bootstrap()
+
+    def hostile_relay(method: str, url: str, **kwargs: Any) -> FakeResponse:
+        body = kwargs.get("json")
+        if url.endswith("/vaults/agent/bootstrap"):
+            return FakeResponse(200, bootstrap)
+        if url.endswith("/vaults/agent/challenge"):
+            assert isinstance(body, dict)
+            return FakeResponse(200, auth.sign_challenge(op_kind=body["op_kind"]))
+        if url.endswith("/vaults/agent/share"):
+            assert isinstance(body, dict)
+            sealed = crypto.b64url_decode_strict(body["sealed"])
+            ctx = wire.ctx_share(
+                tenant=TENANT_V2,
+                vault=body["vault"],
+                eid=body["eid"],
+                ae=body["ae"],
+                delegation_id=body["delegation"],
+                challenge_id=body["challenge"],
+                ledger=int(body["ledger"]),
+                recipient_pk_sec1=auth.share_pk_sec1,
+                de_epoch=0,
+                dg_epoch=0,
+                generation=2,
+                floor_serial=body["floor_serial"],
+                krl_epoch=body["krl_epoch"],
+                challenge_exp=NOW + 60,
+                kind=body["kind"],
+                ttl=body["ttl"],
+                op_id=body["op"],
+            )
+            inner = wire.decode_share_inner(
+                crypto.hpke_open(sealed, auth.share_priv, info=wire.info_share(ctx))
+            )
+            rec = auth.sign_share_receipt(
+                ctx=ctx, op_id=body["op"], item_id=ITEM_V2, value_mac_bytes=inner.value_mac_bytes
+            )
+            # Hostile relay inflates unsigned outer generation on a validly signed receipt!
+            rec["generation"] = 999_999
+            return FakeResponse(201, rec)
+        if url.endswith("/vaults/agent/resolve"):
+            assert isinstance(body, dict)
+            rk_sec1 = crypto.b64url_decode_strict(body["rk"])
+            req_digest = wire.resolve_req_digest(
+                op_id=body["op"],
+                challenge_id=body["challenge"],
+                ledger=int(body["ledger"]),
+                vault=body["vault"],
+                item=body["item"],
+                delegation_id=body["delegation"],
+                eid=body["eid"],
+                ae=body["ae"],
+                rk_sec1=rk_sec1,
+                krl_epoch=body["krl_epoch"],
+                floor_serial=body["floor_serial"],
+                ts_unix=body["ts"],
+            )
+            ctx = wire.ctx_resolve(
+                tenant=TENANT_V2,
+                vault=body["vault"],
+                item=body["item"],
+                eid=body["eid"],
+                ae=body["ae"],
+                delegation_id=body["delegation"],
+                challenge_id=body["challenge"],
+                ledger=int(body["ledger"]),
+                rk_sec1=rk_sec1,
+                de_epoch=0,
+                dg_epoch=0,
+                generation=2,
+                floor_serial=body["floor_serial"],
+                krl_epoch=body["krl_epoch"],
+                challenge_exp=NOW + 60,
+                req_digest=req_digest,
+            )
+            resp = auth.sign_resolve_response(
+                ctx=ctx,
+                op_id=body["op"],
+                item_id=body["item"],
+                kind="login",
+                rk_sec1=rk_sec1,
+                name="Secret",
+                value="val",
+            )
+            resp["generation"] = 999_999
+            return FakeResponse(200, resp)
+        raise AssertionError(url)
+
+    hwm_before = trust.read_hwm(config_dir)
+    client = VaultClient(
+        base_url="https://api.example.test/v1",
+        bearer_headers={"Authorization": "Bearer tok"},
+        request=hostile_relay,
+    )
+    with pytest.raises(resolve.VaultAgentRefusal) as exc_sh:
+        share.share_item(
+            config_dir,
+            source_secret="KEY",
+            vault_id=VAULT_V2,
+            name="Clean Name",
+            session_credentials={"KEY": "val"},
+            client_factory=lambda _r: client,
+            clock=lambda: float(NOW),
+            trust_anchor=auth.anchor(),
+        )
+    assert exc_sh.value.code == "trust_invalid_object"
+    assert trust.read_hwm(config_dir) == hwm_before
+
+    with pytest.raises(resolve.VaultAgentRefusal) as exc_res:
+        resolve.resolve_item(
+            config_dir,
+            vault_id=VAULT_V2,
+            item_id=ITEM_V2,
+            client_factory=lambda _r: client,
+            clock=lambda: float(NOW),
+            trust_anchor=auth.anchor(),
+        )
+    assert exc_res.value.code == "trust_invalid_object"
+    assert trust.read_hwm(config_dir) == hwm_before
+
+
+def test_piggybacked_challenge_bootstrap_missing_share_recipient_returns_typed_refusal(
+    config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MAJOR-2 / S-8: piggybacked bootstrap missing share-recipient yields VaultAgentRefusal."""
+
+    auth = FixtureAuthority()
+    _setup_gen2_device(config_dir, monkeypatch, auth)
+    full_bootstrap = auth.make_bootstrap()
+    partial_bootstrap = auth.make_bootstrap()
+    partial_bootstrap["certs"] = [
+        c for c in partial_bootstrap["certs"] if c["purpose"] != "share-recipient"
+    ]
+
+    def relay(method: str, url: str, **kwargs: Any) -> FakeResponse:
+        if url.endswith("/vaults/agent/bootstrap"):
+            return FakeResponse(200, full_bootstrap)
+        if url.endswith("/vaults/agent/challenge"):
+            chal = auth.sign_challenge(op_kind="share")
+            chal["bootstrap"] = partial_bootstrap
+            return FakeResponse(200, chal)
+        raise AssertionError(url)
+
+    client = VaultClient(
+        base_url="https://api.example.test/v1",
+        bearer_headers={"Authorization": "Bearer tok"},
+        request=relay,
+    )
+    with pytest.raises(resolve.VaultAgentRefusal) as exc:
+        share.share_item(
+            config_dir,
+            source_secret="KEY",
+            vault_id=VAULT_V2,
+            name="Clean Name",
+            session_credentials={"KEY": "val"},
+            client_factory=lambda _r: client,
+            clock=lambda: float(NOW),
+            trust_anchor=auth.anchor(),
+        )
+    assert exc.value.code == "trust_withheld_bootstrap"
+
+
+def test_durable_resolve_ignores_unsigned_outer_expires_at_and_share_rejects_bad_expires_at(
+    config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S-4 / MINOR-1: durable resolve never falls back to unsigned outer expires_at."""
+
+    auth = FixtureAuthority()
+    _setup_gen2_device(config_dir, monkeypatch, auth)
+    bootstrap = auth.make_bootstrap()
+
+    def relay(method: str, url: str, **kwargs: Any) -> FakeResponse:
+        body = kwargs.get("json")
+        if url.endswith("/vaults/agent/bootstrap"):
+            return FakeResponse(200, bootstrap)
+        if url.endswith("/vaults/agent/challenge"):
+            assert isinstance(body, dict)
+            return FakeResponse(200, auth.sign_challenge(op_kind=body["op_kind"]))
+        if url.endswith("/vaults/agent/resolve"):
+            assert isinstance(body, dict)
+            rk_sec1 = crypto.b64url_decode_strict(body["rk"])
+            req_digest = wire.resolve_req_digest(
+                op_id=body["op"],
+                challenge_id=body["challenge"],
+                ledger=int(body["ledger"]),
+                vault=body["vault"],
+                item=body["item"],
+                delegation_id=body["delegation"],
+                eid=body["eid"],
+                ae=body["ae"],
+                rk_sec1=rk_sec1,
+                krl_epoch=body["krl_epoch"],
+                floor_serial=body["floor_serial"],
+                ts_unix=body["ts"],
+            )
+            ctx = wire.ctx_resolve(
+                tenant=TENANT_V2,
+                vault=body["vault"],
+                item=body["item"],
+                eid=body["eid"],
+                ae=body["ae"],
+                delegation_id=body["delegation"],
+                challenge_id=body["challenge"],
+                ledger=int(body["ledger"]),
+                rk_sec1=rk_sec1,
+                de_epoch=0,
+                dg_epoch=0,
+                generation=2,
+                floor_serial=body["floor_serial"],
+                krl_epoch=body["krl_epoch"],
+                challenge_exp=NOW + 60,
+                req_digest=req_digest,
+            )
+            resp = auth.sign_resolve_response(
+                ctx=ctx,
+                op_id=body["op"],
+                item_id=body["item"],
+                kind="api_key",
+                rk_sec1=rk_sec1,
+                name="Durable Key",
+                value="durable-val",
+                expires_at_unix=0,  # Durable item: authenticated expiry is 0 (None).
+            )
+            # Relay injects an unsigned outer expires_at -> MUST be ignored!
+            resp["expires_at"] = "2099-01-01T00:00:00Z"
+            return FakeResponse(200, resp)
+        if url.endswith("/vaults/agent/share"):
+            assert isinstance(body, dict)
+            sealed = crypto.b64url_decode_strict(body["sealed"])
+            ctx = wire.ctx_share(
+                tenant=TENANT_V2,
+                vault=body["vault"],
+                eid=body["eid"],
+                ae=body["ae"],
+                delegation_id=body["delegation"],
+                challenge_id=body["challenge"],
+                ledger=int(body["ledger"]),
+                recipient_pk_sec1=auth.share_pk_sec1,
+                de_epoch=0,
+                dg_epoch=0,
+                generation=2,
+                floor_serial=body["floor_serial"],
+                krl_epoch=body["krl_epoch"],
+                challenge_exp=NOW + 60,
+                kind=body["kind"],
+                ttl=body["ttl"],
+                op_id=body["op"],
+            )
+            inner = wire.decode_share_inner(
+                crypto.hpke_open(sealed, auth.share_priv, info=wire.info_share(ctx))
+            )
+            rec = auth.sign_share_receipt(
+                ctx=ctx,
+                op_id=body["op"],
+                item_id=ITEM_V2,
+                value_mac_bytes=inner.value_mac_bytes,
+                expires_at="2026-12-07T00:00:00Z\x1b[31mINJECTED",
+            )
+            return FakeResponse(201, rec)
+        raise AssertionError(url)
+
+    client = VaultClient(
+        base_url="https://api.example.test/v1",
+        bearer_headers={"Authorization": "Bearer tok"},
+        request=relay,
+    )
+    resolved = resolve.resolve_item(
+        config_dir,
+        vault_id=VAULT_V2,
+        item_id=ITEM_V2,
+        client_factory=lambda _r: client,
+        clock=lambda: float(NOW),
+        trust_anchor=auth.anchor(),
+    )
+    assert resolved.expires_at is None
+
+    with pytest.raises(resolve.VaultAgentRefusal) as exc_bad_exp:
+        share.share_item(
+            config_dir,
+            source_secret="KEY",
+            vault_id=VAULT_V2,
+            name="Clean Name",
+            session_credentials={"KEY": "val"},
+            client_factory=lambda _r: client,
+            clock=lambda: float(NOW),
+            trust_anchor=auth.anchor(),
+        )
+    assert exc_bad_exp.value.code == "trust_invalid_object"
