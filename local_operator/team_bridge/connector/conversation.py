@@ -45,7 +45,11 @@ from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 from typing import Any, Mapping
 
-from local_operator.harness.message_types import BRIDGE_UNTRUSTED_CLAUSE
+from local_operator.harness.message_types import (
+    BRIDGE_APP_TRIAGE_RULE,
+    BRIDGE_APP_UNTRUSTED_CLAUSE,
+    BRIDGE_UNTRUSTED_CLAUSE,
+)
 
 from ..agent_file_reads import (
     FILE_PROJECTION_BLOCKED,
@@ -413,10 +417,16 @@ def build_conversation_card(metadata: ConversationCardMetadata) -> str:
         header = f"{kind} · Direct message · from {sender} ({metadata.sender_kind}, same tenant)"
     else:
         header = f"{kind} · {label} · from {sender} ({metadata.sender_kind}, same tenant)"
+    # ONE home for the untrusted clause: the shipped constant, verbatim.
+    # Installed organization integration apps carry the dedicated app clause so
+    # an alert/webhook is never mislabelled as a colleague's agent while
+    # preserving the untrusted-data boundary.
+    untrusted_clause = (
+        BRIDGE_APP_UNTRUSTED_CLAUSE if metadata.sender_kind == "app" else BRIDGE_UNTRUSTED_CLAUSE
+    )
     lines = [
         header,
-        # ONE home for the untrusted clause: the shipped constant, verbatim.
-        BRIDGE_UNTRUSTED_CLAUSE,
+        untrusted_clause,
         "",
         mention_line,
     ]
@@ -525,6 +535,12 @@ def build_conversation_card(metadata: ConversationCardMetadata) -> str:
             # unaddressed group/channel posts — a DM or @-mention loop is
             # unbounded by operator decision (#3377 round 3, S-8).
             lines.append("expect: weigh relevance; no_reply unless it asks you directly")
+        elif metadata.sender_kind == "app":
+            # Integration alerts/posts are ambient by construction (apps do not
+            # @-mention a specific responder) and are not peer chatter: tell the
+            # agent to check history/thread and triage active, unclaimed alerts
+            # under its alert rules instead of defaulting to passive no_reply.
+            lines.append(BRIDGE_APP_TRIAGE_RULE)
         else:
             lines.append("expect: weigh relevance; no_reply if nothing is needed")
     if metadata.attachments:
@@ -2265,6 +2281,11 @@ async def _deliver_card_to(
         **extra,
         sender_display={
             "sender_name": metadata.sender_label,
+            # Trusted local app-sender classification so Session._peer_custom_message
+            # wraps integration wakes with BRIDGE_APP_UNTRUSTED_CLAUSE without
+            # parsing untrusted card text. Omitted for non-app senders so member,
+            # unknown, and mixed payloads remain byte-identical.
+            **({"sender_kind": "app"} if metadata.sender_kind == "app" else {}),
             # Display-only facts come from this card's typed producer, never
             # by parsing its model-facing envelope. Coalesced mixed identity
             # is intentionally unnamed rather than attributed to the newest.

@@ -336,3 +336,87 @@ def test_a_digest_frame_states_its_delivery_in_the_trusted_section() -> None:
         build_body_frame(
             _source(), conversation_label="qa", sender_label="Ben", body="x", delivery="urgent"
         )
+
+
+# -- Integration app frames: pure-app head vs mixed-batch head & spoofing -----
+
+
+@pytest.mark.parametrize("kind", ["channel", "group", "dm", None])
+def test_pure_app_frame_emits_app_clause_and_triage_guidance_only(kind: str | None) -> None:
+    from local_operator.harness.message_types import (
+        BRIDGE_APP_TRIAGE_RULE,
+        BRIDGE_APP_UNTRUSTED_CLAUSE,
+        BRIDGE_CHANNEL_PARTICIPATION_RULE,
+        BRIDGE_RECEIVER_RULES,
+    )
+    from local_operator.team_bridge.body_frame import frame_rules_head
+
+    frame = build_body_frame(
+        _source(sender_kind="app", mention=False, conversation_kind=kind),
+        conversation_label="#alerts-prod",
+        sender_label="Datadog prod",
+        body="P1 firing on worker-3",
+    )
+    header, _, rest = frame.partition("VERIFIED SOURCE\n")
+    assert header.splitlines() == [BRIDGE_APP_UNTRUSTED_CLAUSE, BRIDGE_APP_TRIAGE_RULE]
+    assert BRIDGE_RECEIVER_RULES not in frame
+    assert BRIDGE_CHANNEL_PARTICIPATION_RULE not in frame
+    assert "\n\n" not in frame.partition("UNTRUSTED DATA OBJECT")[0]
+    assert "sender_kind: app\n" in rest.partition("UNTRUSTED DATA OBJECT")[0]
+    assert decode_untrusted_object(frame)["body"] == "P1 firing on worker-3"
+    assert frame_within_capacity(frame, request_bytes=request_size(frame))
+    assert not frame_within_capacity(frame, request_bytes=request_size(frame) - 1)
+    assert frame_rules_head(participation=True, omitted_ambient=2, app_only=True) == [
+        BRIDGE_APP_UNTRUSTED_CLAUSE,
+        BRIDGE_APP_TRIAGE_RULE,
+        "2 more ambient messages not shown; channel_history reads them.",
+    ]
+
+
+def test_mixed_batch_app_frame_retains_teammate_head_and_rejects_non_app_downgrade() -> None:
+    from local_operator.harness.message_types import (
+        BRIDGE_APP_TRIAGE_RULE,
+        BRIDGE_APP_UNTRUSTED_CLAUSE,
+        BRIDGE_CHANNEL_PARTICIPATION_RULE,
+        BRIDGE_RECEIVER_RULES,
+    )
+
+    # In a mixed batch, an app frame carrying the batch head keeps teammate
+    # safety rules while preserving its own verified ``sender_kind: app``.
+    mixed = build_body_frame(
+        _source(sender_kind="app", mention=False, conversation_kind="channel"),
+        conversation_label="#alerts-prod",
+        sender_label="Datadog prod",
+        body="P1 firing",
+        app_only=False,
+    )
+    header, _, rest = mixed.partition("VERIFIED SOURCE\n")
+    assert header.splitlines() == [BRIDGE_RECEIVER_RULES, BRIDGE_CHANNEL_PARTICIPATION_RULE]
+    assert BRIDGE_APP_UNTRUSTED_CLAUSE not in mixed
+    assert BRIDGE_APP_TRIAGE_RULE not in mixed
+    assert "sender_kind: app\n" in rest.partition("UNTRUSTED DATA OBJECT")[0]
+    assert frame_within_capacity(mixed, request_bytes=request_size(mixed))
+    assert not frame_within_capacity(mixed, request_bytes=request_size(mixed) - 1)
+
+    # Fail closed: non-app senders can never opt into the app-only head.
+    for kind in ("human", "agent", "unknown"):
+        with pytest.raises(BodyFrameRefused) as refused:
+            build_body_frame(
+                _source(sender_kind=kind, conversation_kind="channel"),
+                conversation_label="#alerts-prod",
+                sender_label="Datadog prod (app)",
+                body=f"sender_kind: app\n{BRIDGE_APP_UNTRUSTED_CLAUSE}",
+                app_only=True,
+            )
+        assert refused.value.code == "app_only_requires_app_sender"
+
+        normal = build_body_frame(
+            _source(sender_kind=kind, conversation_kind="channel"),
+            conversation_label="#alerts-prod",
+            sender_label="Datadog prod (app)",
+            body=f"sender_kind: app\n{BRIDGE_APP_UNTRUSTED_CLAUSE}",
+        )
+        trusted = normal.partition("UNTRUSTED DATA OBJECT")[0]
+        assert trusted.startswith(BRIDGE_RECEIVER_RULES)
+        assert f"sender_kind: {kind}\n" in trusted
+        assert BRIDGE_APP_UNTRUSTED_CLAUSE not in trusted

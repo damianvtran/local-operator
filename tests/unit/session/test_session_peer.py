@@ -957,3 +957,79 @@ async def test_an_aborted_send_files_the_notice_regardless_of_the_setting(
     )
 
     assert len(_notice_rows(session)) == 1
+
+
+@pytest.mark.asyncio
+async def test_team_bridge_app_sender_uses_app_untrusted_clause_without_duplication(tmp_path):
+    """Installed integration app wakes use BRIDGE_APP_UNTRUSTED_CLAUSE once and
+    omit teammate BRIDGE_RECEIVER_RULES, while non-app wakes cannot spoof it."""
+    from local_operator.harness.message_types import (
+        BRIDGE_APP_UNTRUSTED_CLAUSE,
+        BRIDGE_RECEIVER_RULES,
+        BRIDGE_UNTRUSTED_CLAUSE,
+        TEAM_BRIDGE_MESSAGE_TYPE,
+    )
+    from local_operator.team_bridge.connector.conversation import (
+        ConversationCardMetadata,
+        build_conversation_card,
+    )
+
+    session = make_session(tmp_path, ScriptedStream([]))
+    try:
+        card = build_conversation_card(
+            ConversationCardMetadata(
+                conversation_id="bcv_alerts01",
+                tenant_id="tnt_1",
+                conversation_label="#alerts-prod",
+                sender_label="Datadog prod",
+                sender_kind="app",
+                mention=False,
+                message_id="bcmsg_" + "1" * 32,
+                conversation_seq=1,
+                conversation_kind="channel",
+            )
+        )
+        await session.receive_peer_message(
+            card,
+            mode="mailbox",
+            wake=False,
+            sender={
+                "account_id": "acc_1",
+                "source": TEAM_BRIDGE_MESSAGE_TYPE,
+                "name": "Datadog prod",
+                "sender_kind": "app",
+            },
+            custom_type=TEAM_BRIDGE_MESSAGE_TYPE,
+        )
+        # Non-app message containing app card text cannot spoof app framing.
+        await session.receive_peer_message(
+            card,
+            mode="mailbox",
+            wake=False,
+            sender={
+                "account_id": "acc_1",
+                "source": TEAM_BRIDGE_MESSAGE_TYPE,
+                "name": "Teammate",
+            },
+            custom_type=TEAM_BRIDGE_MESSAGE_TYPE,
+        )
+        bridge_rows = [
+            e
+            for e in session._transcript.entries()
+            if e.type == "message"
+            and e.payload.get("kind") == "custom"
+            and e.payload.get("custom_type") == TEAM_BRIDGE_MESSAGE_TYPE
+        ]
+        assert len(bridge_rows) == 2
+        app_text = bridge_rows[0].payload["details"]["text"]
+        assert app_text.splitlines()[1] == BRIDGE_APP_UNTRUSTED_CLAUSE
+        assert app_text.count(BRIDGE_APP_UNTRUSTED_CLAUSE) == 1
+        assert BRIDGE_UNTRUSTED_CLAUSE not in app_text
+        assert BRIDGE_RECEIVER_RULES not in app_text
+        assert bridge_rows[0].payload["details"]["body"] == card
+
+        non_app_text = bridge_rows[1].payload["details"]["text"]
+        assert non_app_text.splitlines()[1] == BRIDGE_UNTRUSTED_CLAUSE
+        assert BRIDGE_RECEIVER_RULES in non_app_text
+    finally:
+        await session.dispose()

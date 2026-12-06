@@ -152,6 +152,11 @@ URL is not secret; the hook secret is. Once the vendor is configured, run
 start delivering; pause delivery anytime with `integrations op=disable_hook
 app_id=… hook_id=…`.
 
+**Datadog webhook payload:** set `"priority": "$ALERT_PRIORITY"` (the monitor
+priority `P1`..`P5`), **not** `"$PRIORITY"` (Datadog's event priority
+`"normal"`/`"low"`, which flattens monitor priorities such as `P1` and `P3`
+into `SEV2`).
+
 ## 5. Safety: app posts are data, responders are the human's choice
 
 - Everything an app or automation posts arrives with `origin: "integration"`

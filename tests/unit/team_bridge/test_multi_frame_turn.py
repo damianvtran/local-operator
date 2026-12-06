@@ -624,3 +624,177 @@ def test_a_refused_optional_read_degrades_to_fewer_members(tmp_path) -> None:
         else:
             assert served == [primary, companion]
             assert _state(root, ambient)["state"] == "deferred"
+
+
+# -- Integration app batches (pure-app vs mixed head & exact budget) ----------
+
+
+def test_pure_app_batch_uses_app_head_once_survives_carrier_drop_and_fits_exact_budget(
+    tmp_path: Path,
+) -> None:
+    from local_operator.harness.message_types import (
+        BRIDGE_APP_TRIAGE_RULE,
+        BRIDGE_APP_UNTRUSTED_CLAUSE,
+    )
+    from local_operator.harness.types import Message
+    from local_operator.team_bridge.body_frame import request_size
+
+    async def app_fetch(conversation_id: str, message_id: str) -> FetchedBody | None:
+        return FetchedBody(
+            body=_body(message_id),
+            body_sha256=_sha(message_id),
+            conversation_label="#alerts-prod",
+            sender_label="Datadog prod",
+            sender_kind="integration",
+            conversation_kind="channel",
+        )
+
+    store, epoch = _store(tmp_path)
+    ids = [_reserve(store, epoch, n) for n in range(1, 4)]
+    batch = _batch(tmp_path)
+    assert _open(batch, fetch=app_fetch)
+    call1 = _frames(batch.transform([Message.user("wake card")]))
+    texts = [t for _, t in call1]
+    assert _message_ids(call1) == ids
+    head0 = texts[0].partition("VERIFIED SOURCE\n")[0]
+    assert head0.splitlines() == [BRIDGE_APP_UNTRUSTED_CLAUSE, BRIDGE_APP_TRIAGE_RULE]
+    assert all(BRIDGE_RECEIVER_RULES not in t for t in texts)
+    assert all(BRIDGE_CHANNEL_PARTICIPATION_RULE not in t for t in texts)
+    assert all(t.startswith("VERIFIED SOURCE\n") for t in texts[1:])
+    assert all("sender_kind: app\n" in t.partition("UNTRUSTED DATA OBJECT")[0] for t in texts)
+    exact_total = sum(request_size(t) for t in texts)
+
+    # Carrier drop on Call 2 moves the pure-app head onto the next live frame.
+    _flaky_renew(batch.members[0])
+    call2 = _frames(batch.transform([Message.user("wake card")]))
+    texts2 = [t for _, t in call2]
+    assert _message_ids(call2) == ids[1:]
+    assert texts2[0].partition("VERIFIED SOURCE\n")[0].splitlines() == [
+        BRIDGE_APP_UNTRUSTED_CLAUSE,
+        BRIDGE_APP_TRIAGE_RULE,
+    ]
+    assert all(BRIDGE_RECEIVER_RULES not in t for t in texts2)
+    assert texts2[1].startswith("VERIFIED SOURCE\n")
+
+    # Exact byte budget: exact_total fits all 3; exact_total - 1 defers the 3rd.
+    exact_dir = tmp_path / "exact"
+    s1, e1 = _store(exact_dir)
+    for n in range(1, 4):
+        _reserve(s1, e1, n)
+    b_exact = _batch(exact_dir)
+    assert _open(b_exact, fetch=app_fetch, budget=_budget(exact_total))
+    exact_frames = _frames(b_exact.transform([Message.user("wake")]))
+    assert _message_ids(exact_frames) == ids
+    assert sum(request_size(t) for _, t in exact_frames) == exact_total
+
+    short_dir = tmp_path / "short"
+    s2, e2 = _store(short_dir)
+    for n in range(1, 4):
+        _reserve(s2, e2, n)
+    b_short = _batch(short_dir)
+    assert _open(b_short, fetch=app_fetch, budget=_budget(exact_total - 1))
+    short_frames = _frames(b_short.transform([Message.user("wake")]))
+    assert _message_ids(short_frames) == ids[:2]
+    assert sum(request_size(t) for _, t in short_frames) <= exact_total - 1
+    assert b_short.deferred_for_capacity == [(CONVERSATION_ID, ids[2])]
+
+
+def test_mixed_app_and_teammate_batch_retains_teammate_head_and_exact_upgrade_budget(
+    tmp_path: Path,
+) -> None:
+    from local_operator.harness.message_types import (
+        BRIDGE_APP_TRIAGE_RULE,
+        BRIDGE_APP_UNTRUSTED_CLAUSE,
+    )
+    from local_operator.harness.types import Message
+    from local_operator.team_bridge.body_frame import request_size
+    from local_operator.team_bridge.pending_turn import PendingTurn
+
+    kinds_by_mid = {_mid(1): "integration", _mid(2): "human", _mid(50): "agent"}
+
+    async def mixed_fetch(conversation_id: str, message_id: str) -> FetchedBody | None:
+        raw_kind = kinds_by_mid[message_id]
+        return FetchedBody(
+            body=_body(message_id),
+            body_sha256=_sha(message_id),
+            conversation_label="#alerts-prod",
+            sender_label="Datadog prod" if raw_kind == "integration" else "Ada",
+            sender_kind=raw_kind,
+            conversation_kind="channel",
+        )
+
+    # Full budget: primary (app) + companion (human) -> mixed batch keeps the
+    # teammate head even though the app frame rides first, while preserving
+    # ``sender_kind: app`` on the app frame and ``sender_kind: human`` on the human frame.
+    full_dir = tmp_path / "full"
+    s_full, e_full = _store(full_dir)
+    app_id = _reserve(s_full, e_full, 1)
+    human_id = _reserve(s_full, e_full, 2)
+    b_full = _batch(full_dir)
+    assert _open(b_full, fetch=mixed_fetch)
+    frames = _frames(b_full.transform([Message.user("wake")]))
+    texts = [t for _, t in frames]
+    assert _message_ids(frames) == [app_id, human_id]
+    assert texts[0].partition("VERIFIED SOURCE\n")[0].splitlines() == [
+        BRIDGE_RECEIVER_RULES,
+        BRIDGE_CHANNEL_PARTICIPATION_RULE,
+    ]
+    assert "sender_kind: app\n" in texts[0].partition("UNTRUSTED DATA OBJECT")[0]
+    assert BRIDGE_APP_UNTRUSTED_CLAUSE not in texts[0]
+    assert BRIDGE_APP_TRIAGE_RULE not in texts[0]
+    assert texts[1].startswith("VERIFIED SOURCE\n")
+    assert "sender_kind: human\n" in texts[1].partition("UNTRUSTED DATA OBJECT")[0]
+    exact_mixed = sum(request_size(t) for t in texts)
+
+    # Exact mixed boundary fits both; 1 byte under defers the human companion
+    # (charging the teammate head upgrade delta) and serves the app primary
+    # alone with its pure-app head.
+    exact_dir = tmp_path / "exact_mixed"
+    s_ex, e_ex = _store(exact_dir)
+    _reserve(s_ex, e_ex, 1)
+    _reserve(s_ex, e_ex, 2)
+    b_ex = _batch(exact_dir)
+    assert _open(b_ex, fetch=mixed_fetch, budget=_budget(exact_mixed))
+    ex_frames = _frames(b_ex.transform([Message.user("wake")]))
+    assert _message_ids(ex_frames) == [app_id, human_id]
+    assert sum(request_size(t) for _, t in ex_frames) == exact_mixed
+
+    tight_dir = tmp_path / "tight_mixed"
+    s_tight, e_tight = _store(tight_dir)
+    _reserve(s_tight, e_tight, 1)
+    _reserve(s_tight, e_tight, 2)
+    b_tight = _batch(tight_dir)
+    assert _open(b_tight, fetch=mixed_fetch, budget=_budget(exact_mixed - 1))
+    tight_frames = _frames(b_tight.transform([Message.user("wake")]))
+    assert _message_ids(tight_frames) == [app_id]
+    assert tight_frames[0][1].partition("VERIFIED SOURCE\n")[0].splitlines() == [
+        BRIDGE_APP_UNTRUSTED_CLAUSE,
+        BRIDGE_APP_TRIAGE_RULE,
+    ]
+    assert BRIDGE_RECEIVER_RULES not in tight_frames[0][1]
+    assert sum(request_size(t) for _, t in tight_frames) <= exact_mixed - 1
+    assert b_tight.deferred_for_capacity == [(CONVERSATION_ID, human_id)]
+
+    # Ambient non-app digest must never crowd out an app primary that fits alone.
+    alone_dir = tmp_path / "alone_app"
+    s_alone, e_alone = _store(alone_dir)
+    _reserve(s_alone, e_alone, 1)
+    one = PendingTurn(_owner(), SESSION, config_dir=alone_dir)
+    assert asyncio.run(one.open(budget=_budget(), fetch=mixed_fetch))
+    alone_size = one.frame_size
+
+    digest_dir = tmp_path / "app_with_ambient_agent"
+    s_dig, e_dig = _store(digest_dir)
+    _reserve(s_dig, e_dig, 1)
+    ambient_agent = _reserve(s_dig, e_dig, 50, wake_class="ambient")
+    b_dig = _batch(digest_dir)
+    assert _open(b_dig, fetch=mixed_fetch, budget=_budget(alone_size))
+    dig_frames = _frames(b_dig.transform([Message.user("wake")]))
+    assert _message_ids(dig_frames) == [app_id]
+    assert dig_frames[0][1].partition("VERIFIED SOURCE\n")[0].splitlines() == [
+        BRIDGE_APP_UNTRUSTED_CLAUSE,
+        BRIDGE_APP_TRIAGE_RULE,
+    ]
+    assert request_size(dig_frames[0][1]) == alone_size
+    ambient_row = _state(digest_dir, ambient_agent)
+    assert ambient_row["state"] == "deferred" and ambient_row["attempts"] == 0
