@@ -1312,7 +1312,15 @@ async def test_in_turn_keepalive_covers_subagent_and_spans_parallel_tool_batch(
     )
     try:
         turn_task = asyncio.create_task(session.prompt("run parallel checks"))
-        await wait_for(lambda: "fast" in started and "slow" in started, timeout=3.0)
+        # Wait for both tools to enter their bodies AND for Session._run_turn to
+        # drain both ToolExecutionStartEvents from the loop queue into
+        # _in_turn_active_tools before releasing gate_fast.
+        await wait_for(
+            lambda: "fast" in started
+            and "slow" in started
+            and session._in_turn_active_tools == {"fc_fast", "fc_slow"},
+            timeout=3.0,
+        )
         # End the first tool; keepalive MUST stay alive while the second tool is still running.
         gate_fast.set()
         await wait_for(lambda: "fc_fast" not in session._in_turn_active_tools, timeout=3.0)
@@ -1652,7 +1660,7 @@ async def test_in_turn_keepalive_abort_while_sleeping_during_slow_tool_unwind_se
     try:
         turn_task = asyncio.create_task(session.prompt("go"))
         await asyncio.wait_for(tool_started.wait(), timeout=3.0)
-        assert session._in_turn_keepalive_task is not None
+        await wait_for(lambda: session._in_turn_keepalive_task is not None, timeout=3.0)
         assert wire.ping_requests == []
 
         # Abort while keep-alive is sleeping and the tool is still unwinding.
@@ -1802,7 +1810,7 @@ async def test_in_turn_keepalive_route_switch_stops_without_cold_ping(
     try:
         turn_task = asyncio.create_task(session.prompt("go"))
         await asyncio.wait_for(tool_started.wait(), timeout=3.0)
-        assert session._in_turn_keepalive_task is not None
+        await wait_for(lambda: session._in_turn_keepalive_task is not None, timeout=3.0)
         assert wire.ping_requests == []
 
         if switch_kind == "provider":
@@ -1917,7 +1925,10 @@ async def test_in_turn_keepalive_daily_max_zero_honored_without_session_id(
     session._compaction_settings = CompactionSettings(keepalive_daily_max=0)
     try:
         turn_task = asyncio.create_task(session.prompt("go"))
-        await wait_for(lambda: "slow" in started, timeout=3.0)
+        await wait_for(
+            lambda: "slow" in started and "fc_1" in session._in_turn_active_tools,
+            timeout=3.0,
+        )
         await wait_for(lambda: session._in_turn_keepalive_task is None, timeout=3.0)
         await asyncio.sleep(0.05)
         assert wire.ping_requests == []
