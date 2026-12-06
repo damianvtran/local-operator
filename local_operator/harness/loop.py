@@ -28,6 +28,7 @@ import logging
 import os
 import posixpath
 import re
+import sys
 import time
 import unicodedata
 import uuid
@@ -7314,15 +7315,6 @@ class AgentLoop:
             pending_removals = (
                 await asyncio.to_thread(_plan_guard_removals, item) if item.removal_paths else ()
             )
-            from local_operator.guardrails.removals import (
-                CURRENT_SETTLEMENT,
-                Settlement,
-                claim,
-            )
-
-            removal = None
-            from local_operator.session.file_provenance import EXECUTION_SOURCE
-
             native_source = {
                 "tool": tool.name,
                 "call_id": call.id,
@@ -7331,11 +7323,14 @@ class AgentLoop:
                 # Cleared when this executor returns: see ``EXECUTION_SOURCE``.
                 "executing": True,
             }
+            execution_source_var = None
+            execution_token = None
             if config.file_provenance is not None:
+                from local_operator.session.file_provenance import EXECUTION_SOURCE
+
+                execution_source_var = EXECUTION_SOURCE
                 await config.file_provenance("executing", call, native_source)
-            execution_token = (
-                EXECUTION_SOURCE.set(native_source) if config.file_provenance is not None else None
-            )
+                execution_token = execution_source_var.set(native_source)
             # The intent was lifted off the arguments in ``_plan_call`` and is
             # not an argument (harness/intent.py rule 1), so a tool that needs
             # the narration reads it here instead. Today that is ``browser``,
@@ -7363,13 +7358,28 @@ class AgentLoop:
                 config.input_epoch() if config.input_epoch is not None else InputEpoch()
             )
             # Claim only at the last host boundary, after approval and hooks.
-            if pending_removals and (receipt := claim(pending_removals)) is not None:
-                removal = Settlement(
-                    lambda: _commit_guard_removals(
-                        receipt, pending_removals, item, execution_context, guard
-                    )
+            # Avoid cold-importing ``guardrails.removals`` on the event loop when
+            # there are no pending removals and the module has never been loaded
+            # (an unloaded module's ``CURRENT_SETTLEMENT`` cannot hold an outer
+            # value that needs masking).
+            removal = None
+            settlement_var = None
+            removal_token = None
+            if pending_removals or "local_operator.guardrails.removals" in sys.modules:
+                from local_operator.guardrails.removals import (
+                    CURRENT_SETTLEMENT,
+                    Settlement,
+                    claim,
                 )
-            removal_token = CURRENT_SETTLEMENT.set(removal)
+
+                settlement_var = CURRENT_SETTLEMENT
+                if pending_removals and (receipt := claim(pending_removals)) is not None:
+                    removal = Settlement(
+                        lambda: _commit_guard_removals(
+                            receipt, pending_removals, item, execution_context, guard
+                        )
+                    )
+                removal_token = settlement_var.set(removal)
             cwd_token = None
             if item.eval_removal_cwd is not None:
                 from local_operator.tools.eval import REMOVAL_CWD
@@ -7392,7 +7402,8 @@ class AgentLoop:
                     from local_operator.tools.eval import REMOVAL_CWD
 
                     REMOVAL_CWD.reset(cwd_token)
-                CURRENT_SETTLEMENT.reset(removal_token)
+                if settlement_var is not None and removal_token is not None:
+                    settlement_var.reset(removal_token)
                 # A nonzero exit can still remove some operands. An actual
                 # background job takes custody and settles after it stops.
                 if removal is not None and not removal.deferred:
@@ -7400,8 +7411,8 @@ class AgentLoop:
                 native_source["executing"] = False
                 CURRENT_INPUT_EPOCH.reset(epoch_token)
                 CURRENT_TOOL_INTENT.reset(intent_token)
-                if execution_token is not None:
-                    EXECUTION_SOURCE.reset(execution_token)
+                if execution_source_var is not None and execution_token is not None:
+                    execution_source_var.reset(execution_token)
             if config.file_provenance is not None:
                 # The actual executor returned; synthetic/refused branches do
                 # not reach this boundary. Freeze before hooks/copies/queues.
