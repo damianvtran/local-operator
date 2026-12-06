@@ -1959,7 +1959,16 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
     (
         "local_operator/agents.py::AgentRegistry.save_agent",
         "shutil.rmtree",
-        "agents/<id> rollback of a failed save",
+        "Two calls, both confined to agents/: (1) rollback of a fresh mkdtemp "
+        "dot-prefixed staging directory under agents/ if staged create fails; "
+        "(2) agents/<id> rollback of a failed existing-dir save",
+        2,
+    ),
+    (
+        "local_operator/agents.py::AgentRegistry.save_agent",
+        "os.replace",
+        "atomically publishes a fresh dot-prefixed mkdtemp staging directory "
+        "to a validated new agents/<id> path under agents/, never sessions/",
     ),
     (
         "local_operator/agents.py::AgentRegistry.import_agent",

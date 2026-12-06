@@ -2906,10 +2906,11 @@ class DesktopFeed:
         as a no-op ``save_team`` moving ``teams/``'s ``mtime_ns`` — and the frame
         would then fire once per team save, which is the class of spurious
         refetch this channel exists to remove. ``agents/``'s stat is the same term
-        without the same harm (nothing writes a temp entry into it), so it is left
-        out for the reason the name set is the whole story for create and delete
-        in BOTH registries: a row's directory cannot appear or vanish without its
-        NAME moving, and the name set is the readdir we already pay for.
+        (``save_agent`` also stages new rows through dot-prefixed temp directories
+        inside ``agents/``), so it is left out for the reason the name set is the
+        whole story for create and delete in BOTH registries: a row's directory
+        cannot appear or vanish without its NAME moving, and the name set is the
+        readdir we already pay for.
 
         WHAT IT CANNOT SEE, the honest limit, stated because the client's backstop
         is what covers it: the per-row term is guarded by a STAT comparison, so an
@@ -2957,11 +2958,13 @@ class DesktopFeed:
     def _authoring_row_names(directory: Path) -> tuple[str, ...]:
         """The row names directly under one registry directory, sorted — one readdir.
 
-        DOT-PREFIXED ENTRIES ARE NOT ROWS, which is ``TeamRegistry._load``'s own
-        rule and load-bearing here rather than defensive: the team writer stages
-        and swaps every save through ``.<id>.<rand>`` and ``.<id>.backup.<rand>``
-        directories INSIDE ``teams/``, so counting them would make the probe
-        report a moved token during a save that changed nothing. A team id is
+        DOT-PREFIXED ENTRIES ARE NOT ROWS, which is ``TeamRegistry._load``'s and
+        ``AgentRegistry._scan_agents_metadata``'s own rule and load-bearing here
+        rather than defensive: ``save_team`` stages and swaps through
+        ``.<id>.<rand>`` and ``.<id>.backup.<rand>`` inside ``teams/``, and
+        ``save_agent`` stages new rows through ``.<id>.<rand>`` inside ``agents/``,
+        so counting them would make the probe report a moved token during a save
+        that changed nothing or before a new row is complete. A team id is
         validated to ``[A-Za-z0-9._-]`` and an agent id is a uuid4, so no authored
         row can be hidden.
         """
