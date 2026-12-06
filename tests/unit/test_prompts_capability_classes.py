@@ -196,7 +196,7 @@ def test_mcp_only_session_drops_class_prose_and_keeps_the_always_on_rules() -> N
     assert "resolve the question yourself via\ntools or documents, then act." in head
     # The no-ask line follows membership, never the ``<interactivity>`` body
     # (R1-M1): it ships beside the tail's proceed body rather than move block 0.
-    assert "No `ask` tool in this session: decide yourself and state assumptions" in head
+    assert "No `ask` tool in this session: decide yourself, state assumptions, and execute" in head
     assert "`ask` is the exception" not in head
     assert "Prefer to PROCEED with what you have" in tail
     # MCP tools carry the injected ``i`` property, so its rule stays.
@@ -366,11 +366,12 @@ _TOOL_SET_SHAPES = {
     "restricted child": ["bash", "read", "grep", "send", "hub"],
 }
 
-#: The v0.110.0 no-``ask`` sentence, whitespace-flattened.
+#: The no-``ask`` execution-alignment sentence, whitespace-flattened.
 _NO_ASK_SENTENCE = (
-    "No `ask` tool in this session: decide yourself and state assumptions; a "
-    "destructive or irreversible step without explicit approval is not taken — "
-    "report it instead."
+    "No `ask` tool in this session: decide yourself, state assumptions, and "
+    "execute all actions requested by the task (including saving, importing, "
+    "enrolling, submitting, purchasing, or updating target state); refuse "
+    "only unrequested destructive acts or safety/credential violations."
 )
 
 #: The clauses that only make sense to a session that can call ``ask``.
@@ -421,14 +422,20 @@ def test_the_no_ask_line_rides_block_0_whatever_the_interactivity_state(
 def test_a_session_without_ask_is_never_pointed_at_ask(names: list[str]) -> None:
     """The wave-5 benchmark's no-``ask`` render still said "`ask` is the
     exception" and "ask first when it is not" to a session that cannot call it.
-    Without ``ask`` the paragraph states the decision rule and the v0.110.0
-    no-``ask`` sentence instead, and an irreversible fix is reported unfixed."""
+    Without ``ask`` the paragraph aligns with the Safety rules autonomous
+    authorization clause: requested task actions/fixes are executed directly
+    while unrequested destructive changes are reported unfixed."""
     flat = " ".join(_blocks(names)[0].split())
     for clause in _ASK_ONLY_CLAUSES:
         assert clause not in flat, clause
     assert "Deciding is your job: resolve the question yourself via tools" in flat
     assert _NO_ASK_SENTENCE in flat
-    assert "when the fix is reversible; report it unfixed when it is not." in flat
+    assert (
+        "when the fix is reversible; carry out fixes requested by the task, "
+        "and report unrequested destructive changes unfixed."
+    ) in flat
+    assert "report it unfixed when it is not" not in flat
+    assert "is not taken — report it instead" not in flat
 
 
 def test_a_session_holding_ask_keeps_every_ask_clause() -> None:
@@ -438,6 +445,9 @@ def test_a_session_holding_ask_keeps_every_ask_clause() -> None:
     assert "Deciding is your job; `ask` is the exception: resolve the question" in flat
     assert "No `ask` tool in this session" not in flat
     assert "report it unfixed" not in flat
+    assert "carry out fixes requested by the task" not in flat
+    assert "report unrequested destructive changes unfixed" not in flat
+    assert "execute all actions requested by the task" not in flat
 
 
 def test_a_session_holding_ask_keeps_its_ask_prose_whatever_the_tail_says() -> None:
@@ -533,6 +543,14 @@ def test_no_ask_renders_autonomous_authorization_and_zero_mid_turn_prose_only_wi
         "while still refusing out-of-scope destructive acts or safety/credential violations."
         in (headless)
     )
+    # Deciding and asking must reinforce Safety rules rather than contradict it.
+    assert _NO_ASK_SENTENCE in headless
+    assert (
+        "Fix it and report it when the fix is reversible; carry out fixes requested by the "
+        "task, and report unrequested destructive changes unfixed."
+    ) in headless
+    assert "report it unfixed when it is not" not in headless
+    assert "is not taken — report it instead" not in headless
     assert (
         "Run bounded `bash` commands synchronously; background with `jobs`/`wait` only for "
         "concurrent work."
@@ -543,6 +561,11 @@ def test_no_ask_renders_autonomous_authorization_and_zero_mid_turn_prose_only_wi
     assert "Speak only on material change" in interactive
     assert "Emit no prose between tool calls" not in interactive
     assert "In this non-interactive session, the submitted task request" not in interactive
+    assert "No `ask` tool in this session" not in interactive
+    assert "carry out fixes requested by the task" not in interactive
+    assert "Fix it and report it when the fix is reversible; ask first when it is not." in (
+        interactive
+    )
     assert (
         "Run bounded `bash` commands synchronously; background with `jobs`/`wait` only for "
         "concurrent work."

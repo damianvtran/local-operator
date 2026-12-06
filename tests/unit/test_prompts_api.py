@@ -2252,7 +2252,7 @@ def test_absent_tools_drop_their_prose_and_keep_the_deciding_guidance() -> None:
         "Treat every `ask` as QUEUED",
     ):
         assert absent not in head, absent
-    assert "No `ask` tool in this session: decide yourself and state assumptions" in head
+    assert "No `ask` tool in this session: decide yourself, state assumptions, and execute" in head
     assert "Deciding is your job" in head
     assert "Authorization never extends to a destructive or irreversible step" in head
     # No stray blank-line runs where whole paragraphs dropped out. Scoped to the
