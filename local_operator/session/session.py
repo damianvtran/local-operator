@@ -35725,6 +35725,10 @@ class Session:
                 }
                 if model is not None and _accepts_kwarg(reason_fn, "model"):
                     reason_extra["model"] = model
+                if cache_ratio is not None and _accepts_kwarg(
+                    reason_fn, "cache_read_to_write_ratio"
+                ):
+                    reason_extra["cache_read_to_write_ratio"] = cache_ratio
                 reason: Any = reason_fn(
                     swept,
                     context_window=context_window,
@@ -35738,6 +35742,8 @@ class Session:
                 due_kwargs = dict(due_extra)
                 if model is not None and _accepts_kwarg(due, "model"):
                     due_kwargs["model"] = model
+                if cache_ratio is not None and _accepts_kwarg(due, "cache_read_to_write_ratio"):
+                    due_kwargs["cache_read_to_write_ratio"] = cache_ratio
                 flush = bool(
                     due(
                         swept,
@@ -35787,7 +35793,7 @@ class Session:
                 prune_outputs(swept, now_ms, last_ms, **prune_extra)
             except (ImportError, AttributeError):
                 pass  # optional pruning hook absent; degrade to no pruning
-        if frames:
+        if frames or (stale is not None and bool(getattr(stale, "frames", ()))):
             try:
                 prune_frames = compaction_api.prune_stale_frames_in_place
             except (ImportError, AttributeError):
@@ -35802,6 +35808,12 @@ class Session:
                     frame_extra["idle_flush_ms"] = idle_flush_ms
                 if stale is not None and _accepts_kwarg(prune_frames, "victims"):
                     frame_extra["victims"] = stale.frames
+                if (
+                    stale is not None
+                    and getattr(stale, "reclaimable_frames", None) is not None
+                    and _accepts_kwarg(prune_frames, "reclaimable")
+                ):
+                    frame_extra["reclaimable"] = stale.reclaimable_frames
                 try:
                     prune_frames(swept, now_ms=now_ms, last_activity_ms=last_ms, **frame_extra)
                 except (ImportError, AttributeError):

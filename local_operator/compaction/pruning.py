@@ -92,7 +92,12 @@ from local_operator.harness.types import (
 )
 
 from .marker import marker_exists
-from .tokens import estimate_tokens, estimate_wire_bytes, invalidate_message_cache
+from .tokens import (
+    IMAGE_TOKEN_ESTIMATE,
+    estimate_tokens,
+    estimate_wire_bytes,
+    invalidate_message_cache,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -107,6 +112,9 @@ __all__ = [
     "MIN_PRUNE_TOKENS",
     "PROVIDER_IMAGE_LIMIT_OPENAI",
     "SESSION_KEEP_RECENT_FRAMES",
+    "STALE_FLUSH_ECONOMIC_MAX_BREAKEVEN_TURNS",
+    "STALE_FLUSH_ECONOMIC_MIN_FRAMES",
+    "STALE_FLUSH_ECONOMIC_MIN_FREED_TOKENS",
     "STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_FRAMES",
     "STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_REQUEST_IMAGES",
     "STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_TEXT_BYTES",
@@ -121,6 +129,8 @@ __all__ = [
     "STALE_FLUSH_OPENAI_LARGE_WINDOW_MIN",
     "STALE_FLUSH_WIRE_TRIGGER_SHARE",
     "STALE_FRAME_NOTICE",
+    "STALE_TOOL_READ_IMAGES_KEEP",
+    "STALE_TOOL_READ_IMAGES_TRIGGER",
     "SUPERSEDED_NOTICE",
     "USELESS_NOTICE",
     "apply_capture_elisions",
@@ -341,6 +351,33 @@ STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_REQUEST_IMAGES = 200
 #: tokens) costs ~$0.003/turn at 0.04-0.10x cache-read pricing versus ~$0.25+
 #: for a full-prefix rewrite on large contexts.
 STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_TEXT_BYTES = 512_000
+
+#: Minimum stale image count before the economic breakeven flush check
+#: evaluates whether blanking stale images repays rewriting the surviving
+#: post-victim suffix. Keeps short visual runs completely prefix-stable.
+STALE_FLUSH_ECONOMIC_MIN_FRAMES = 20
+
+#: Minimum estimated image tokens freed (``stale_images * IMAGE_TOKEN_ESTIMATE``)
+#: before an economic stale-image flush may fire.
+STALE_FLUSH_ECONOMIC_MIN_FREED_TOKENS = 20_000
+
+#: Maximum payback horizon (in turns) for an economic stale-image flush:
+#: ``(surviving_rewrite_tokens / cache_read_to_write_ratio) / freed_image_tokens``.
+#: Blanking stale images deletes their ~1,200-token image payload BEFORE cache
+#: rewrite, leaving only surviving post-victim text and kept recent frames to
+#: rewrite while saving ``freed_image_tokens * cache_read_rate`` on every
+#: subsequent turn.
+STALE_FLUSH_ECONOMIC_MAX_BREAKEVEN_TURNS = 18.0
+
+#: Number of unpruned, unstamped ``read`` image messages in history at which
+#: excess tool-read image reclamation activates, bounding long visual
+#: inspection loops that read many distinct image paths without ``captured_frame``
+#: annotations. User-role images are never reclaimed.
+STALE_TOOL_READ_IMAGES_TRIGGER = 16
+
+#: Number of newest unpruned, unstamped ``read`` image messages retained when
+#: :data:`STALE_TOOL_READ_IMAGES_TRIGGER` is reached.
+STALE_TOOL_READ_IMAGES_KEEP = 4
 
 
 def _is_openai_provider(model: Any | None) -> bool:
@@ -1295,6 +1332,44 @@ class _UnsetType:
 _UNSET = _UnsetType()
 
 
+def _excess_tool_read_image_positions(
+    messages: Sequence[Message],
+) -> frozenset[tuple[int, int]]:
+    """Reclaimable image coordinates when unstamped ``read`` images pile up.
+
+    Unstamped ``read`` images (``captured_frame is None``) stay protected below
+    :data:`STALE_TOOL_READ_IMAGES_TRIGGER` so reference images survive alongside
+    screen captures (or in sessions without browser/MCP capture). Once a history
+    accumulates at least :data:`STALE_TOOL_READ_IMAGES_TRIGGER` prunable,
+    non-pruned, non-marker ``role == "tool"``, ``tool_name == "read"`` messages
+    carrying unstamped images (each meeting :data:`MIN_PRUNE_TOKENS`), all but
+    the newest :data:`STALE_TOOL_READ_IMAGES_KEEP` such messages become
+    reclaimable. User-role images and non-``read`` tool images are never touched.
+    """
+    eligible: list[list[tuple[int, int]]] = []
+    for index, message in enumerate(messages):
+        if message.role != "tool" or message.tool_name != "read":
+            continue
+        if not _is_prunable(message) or _is_pruned(message) or marker_exists([message]):
+            continue
+        coords = [
+            (index, position)
+            for position, block in enumerate(message.content)
+            if isinstance(block, ImageContent) and block.captured_frame is None
+        ]
+        if not coords:
+            continue
+        if estimate_tokens(message) < MIN_PRUNE_TOKENS:
+            continue
+        eligible.append(coords)
+    if len(eligible) < STALE_TOOL_READ_IMAGES_TRIGGER:
+        return frozenset()
+    reclaim_messages = (
+        eligible[:-STALE_TOOL_READ_IMAGES_KEEP] if STALE_TOOL_READ_IMAGES_KEEP > 0 else eligible
+    )
+    return frozenset(coord for coords in reclaim_messages for coord in coords)
+
+
 def _reclaimable_frame_positions(
     messages: Sequence[Message],
 ) -> frozenset[tuple[int, int]] | None:
@@ -1306,9 +1381,10 @@ def _reclaimable_frame_positions(
     capture provenance, returning ``None`` preserves the exact legacy
     every-image contract. The moment any image carries ``captured_frame``
     provenance (e.g. MCP screen-capture streams), sweeping narrows to
-    :func:`partition_captures`'s ``reclaimable`` set: unstamped tool/user
-    images (such as ``read`` on a PNG) and every stream's latest capture
-    remain PROTECTED.
+    :func:`partition_captures`'s ``reclaimable`` set plus any excess unstamped
+    ``read`` images above :data:`STALE_TOOL_READ_IMAGES_TRIGGER`: small counts
+    of unstamped tool/user images and every stream's latest capture remain
+    PROTECTED.
     """
     has_annotated = any(
         isinstance(block, ImageContent) and block.captured_frame is not None
@@ -1318,9 +1394,11 @@ def _reclaimable_frame_positions(
     if not has_annotated:
         return None
     partition = partition_captures(messages)
-    return frozenset(
+    annotated = {
         (capture.message_index, capture.content_index) for capture in partition.reclaimable
-    )
+    }
+    excess_reads = _excess_tool_read_image_positions(messages)
+    return frozenset(annotated | excess_reads)
 
 
 def _frame_victims(
@@ -1396,15 +1474,24 @@ def stale_set(
 ) -> StaleSet:
     """The stale candidates in ``messages``, guards aside (see :class:`StaleSet`).
 
-    ``frames=False`` skips the frame walk: a session that never captured a
-    browser or screen view has no frame sweep, so its stale frames are not
-    candidates. Superseded reads use the same predicate :func:`prune_tool_outputs`
-    blanks by, and the same token floor.
+    ``frames=False`` skips the legacy browser/capture frame walk, except when
+    unstamped ``read`` images have crossed :data:`STALE_TOOL_READ_IMAGES_TRIGGER`
+    — in which case only those excess ``read`` image coordinates are marked
+    reclaimable so distinct-path image inspection loops stay bounded even
+    without browser/MCP capture. Superseded reads use the same predicate
+    :func:`prune_tool_outputs` blanks by, and the same token floor.
     """
-    reclaimable = _reclaimable_frame_positions(messages) if frames else None
-    frame_victims = (
-        _frame_victims(messages, keep_recent_frames, reclaimable=reclaimable) if frames else []
-    )
+    if frames:
+        reclaimable = _reclaimable_frame_positions(messages)
+        frame_victims = _frame_victims(messages, keep_recent_frames, reclaimable=reclaimable)
+    else:
+        excess_reads = _excess_tool_read_image_positions(messages)
+        if excess_reads:
+            reclaimable = excess_reads
+            frame_victims = _frame_victims(messages, keep_recent_frames, reclaimable=reclaimable)
+        else:
+            reclaimable = None
+            frame_victims = []
     reads = [
         index
         for index in _superseded_indices(messages)
@@ -1449,6 +1536,7 @@ def _stale_flush_diagnosis(
     max_request_images: int = STALE_FLUSH_MAX_REQUEST_IMAGES,
     wire_trigger_share: float = STALE_FLUSH_WIRE_TRIGGER_SHARE,
     model: Any | None = None,
+    cache_read_to_write_ratio: float | None = None,
 ) -> tuple[str | None, dict[str, int]]:
     """Return ``(reason, metrics)`` for the first crossed batch-flush ceiling."""
     if stale is None:
@@ -1460,18 +1548,58 @@ def _stale_flush_diagnosis(
     read_indices = set(stale.reads)
     reclaimable = stale.reclaimable_frames
     stale_images = 0
+    stale_image_counts: dict[int, int] = {}
     for index in victim_indices:
         message = messages[index]
+        msg_stale_images = 0
         for position, block in enumerate(message.content):
             if not isinstance(block, ImageContent):
                 continue
             if index in read_indices or reclaimable is None or (index, position) in reclaimable:
-                stale_images += 1
+                msg_stale_images += 1
+        if msg_stale_images:
+            stale_images += msg_stale_images
+            stale_image_counts[index] = msg_stale_images
     if stale_images >= max_frames:
         return "stale_frames", {
             "stale_frames": stale_images,
             "max_frames": max_frames,
         }
+    if (
+        cache_read_to_write_ratio is not None
+        and math.isfinite(cache_read_to_write_ratio)
+        and 0.0 < cache_read_to_write_ratio <= 1.0
+        and stale_images >= STALE_FLUSH_ECONOMIC_MIN_FRAMES
+        and stale_image_counts
+    ):
+        # A batch flush lifts the sent-prefix guard for BOTH superseded reads
+        # and stale frames, so the prompt cache invalidates starting at the
+        # earliest mutated message (``victim_indices`` is sorted ascending).
+        # Blanking stale images deletes their tokens BEFORE cache rewrite,
+        # leaving only surviving post-victim text + kept recent frames to
+        # rewrite while saving ``freed_image_tokens * cache_read_rate`` per turn.
+        earliest_victim = victim_indices[0]
+        freed_image_tokens = stale_images * IMAGE_TOKEN_ESTIMATE
+        if freed_image_tokens >= STALE_FLUSH_ECONOMIC_MIN_FREED_TOKENS:
+            surviving_rewrite_tokens = 0
+            for idx in range(earliest_victim, len(messages)):
+                if idx in read_indices:
+                    # Superseded reads are completely blanked to
+                    # ``SUPERSEDED_NOTICE`` (both images and text removed).
+                    continue
+                msg_tokens = estimate_tokens(messages[idx])
+                freed_here = stale_image_counts.get(idx, 0) * IMAGE_TOKEN_ESTIMATE
+                surviving_rewrite_tokens += max(0, msg_tokens - freed_here)
+            write_to_read = 1.0 / cache_read_to_write_ratio
+            breakeven_turns = (surviving_rewrite_tokens * write_to_read) / freed_image_tokens
+            if breakeven_turns <= STALE_FLUSH_ECONOMIC_MAX_BREAKEVEN_TURNS:
+                return "stale_frames_economic", {
+                    "stale_frames": stale_images,
+                    "freed_image_tokens": freed_image_tokens,
+                    "surviving_rewrite_tokens": surviving_rewrite_tokens,
+                    "breakeven_turns_x100": int(round(breakeven_turns * 100)),
+                    "earliest_victim": earliest_victim,
+                }
     if stale_images:
         images = sum(
             1
@@ -1543,11 +1671,12 @@ def stale_flush_reason(
     max_request_images: int = STALE_FLUSH_MAX_REQUEST_IMAGES,
     wire_trigger_share: float = STALE_FLUSH_WIRE_TRIGGER_SHARE,
     model: Any | None = None,
+    cache_read_to_write_ratio: float | None = None,
 ) -> str | None:
     """Name the first batch-flush ceiling crossed, or ``None`` if below all.
 
-    Returns one of ``"stale_frames"``, ``"request_images"``, ``"wire_bytes"``,
-    ``"text_bytes"``, or ``None``.
+    Returns one of ``"stale_frames"``, ``"stale_frames_economic"``,
+    ``"request_images"``, ``"wire_bytes"``, ``"text_bytes"``, or ``None``.
     """
     reason, _metrics = _stale_flush_diagnosis(
         messages,
@@ -1560,6 +1689,7 @@ def stale_flush_reason(
         max_request_images=max_request_images,
         wire_trigger_share=wire_trigger_share,
         model=model,
+        cache_read_to_write_ratio=cache_read_to_write_ratio,
     )
     return reason
 
@@ -1576,6 +1706,7 @@ def stale_flush_due(
     max_request_images: int = STALE_FLUSH_MAX_REQUEST_IMAGES,
     wire_trigger_share: float = STALE_FLUSH_WIRE_TRIGGER_SHARE,
     model: Any | None = None,
+    cache_read_to_write_ratio: float | None = None,
 ) -> bool:
     """Whether the retained stale set has crossed a batch-flush ceiling.
 
@@ -1585,17 +1716,26 @@ def stale_flush_due(
     with ``flush=True``: everything stale goes in ONE batch, costing one break
     instead of one per item. Ceilings, first hit wins (constants above):
 
-    (a) stale images >= ``max_frames`` (defaults to :data:`STALE_FLUSH_MAX_FRAMES`);
-    (b) images in the request >= min(provider limit - margin,
+    (a) stale images >= ``max_frames`` (defaults to :data:`STALE_FLUSH_MAX_FRAMES`,
+        reason ``"stale_frames"``);
+    (b) economic breakeven (reason ``"stale_frames_economic"``): when
+        ``cache_read_to_write_ratio`` is in ``(0.0, 1.0]``, stale images >=
+        :data:`STALE_FLUSH_ECONOMIC_MIN_FRAMES`, freed image tokens >=
+        :data:`STALE_FLUSH_ECONOMIC_MIN_FREED_TOKENS`, and rewriting surviving
+        post-victim tokens repays within
+        :data:`STALE_FLUSH_ECONOMIC_MAX_BREAKEVEN_TURNS` turns;
+    (c) images in the request >= min(provider limit - margin,
         ``max_request_images``), where the provider limit is
         :func:`provider_image_limit` of ``(context_window, model)`` and
-        ``max_request_images`` defaults to :data:`STALE_FLUSH_MAX_REQUEST_IMAGES`;
-    (c) stale wire bytes >= :data:`STALE_FLUSH_WIRE_TRIGGER_SHARE` of
-        ``wire_bytes_trigger`` (skipped when the trigger is 0, i.e. disabled);
-    (d) stale text bytes >= ``max_text_bytes`` (defaults to
-        :data:`STALE_FLUSH_MAX_TEXT_BYTES`).
+        ``max_request_images`` defaults to :data:`STALE_FLUSH_MAX_REQUEST_IMAGES`
+        (reason ``"request_images"``);
+    (d) stale wire bytes >= :data:`STALE_FLUSH_WIRE_TRIGGER_SHARE` of
+        ``wire_bytes_trigger`` (skipped when the trigger is 0, i.e. disabled,
+        reason ``"wire_bytes"``);
+    (e) stale text bytes >= ``max_text_bytes`` (defaults to
+        :data:`STALE_FLUSH_MAX_TEXT_BYTES`, reason ``"text_bytes"``).
 
-    (b) counts every image, stale or not, because the provider's limit does,
+    (c) counts every image, stale or not, because the provider's limit does,
     but it only fires when a flush can free an image: a request whose images
     are all recent or user-authored has nothing to batch.
 
@@ -1613,6 +1753,7 @@ def stale_flush_due(
         max_request_images=max_request_images,
         wire_trigger_share=wire_trigger_share,
         model=model,
+        cache_read_to_write_ratio=cache_read_to_write_ratio,
     )
     if reason is not None:
         logger.debug(
