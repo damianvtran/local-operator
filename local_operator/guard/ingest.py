@@ -301,6 +301,8 @@ _SEGMENT_SECRET_PREFIXES: Final = (
 _HEADER_SECRET_PREFIXES: Final = ("bearer ", "basic ")
 _SECRET_PREFIXES: Final = _SEGMENT_SECRET_PREFIXES + _HEADER_SECRET_PREFIXES
 _SECRET_SEGMENT_SPLIT_RE: Final = re.compile(r"[\s/+:,=]+")
+# agent-server's ``looksLikeOpaqueSecretOrToken`` splits on exactly these three delimiters.
+_GO_LABEL_SEGMENT_SPLIT_RE: Final = re.compile(r"[ /:]+")
 _VERTEX_OBSERVABILITY_ID_RE: Final = re.compile(
     r"(?:(?:google(?:-vertex)?/)?models/|google(?:-vertex)?/|"
     r"publishers/(?:google|anthropic)/models/)?"
@@ -494,6 +496,12 @@ def _looks_like_secret_token(s: str) -> bool:
     if any(lower.startswith(prefix) for prefix in _HEADER_SECRET_PREFIXES) or any(
         f" {prefix}" in lower for prefix in _HEADER_SECRET_PREFIXES
     ):
+        return True
+    # agent-server also refuses a space/slash/colon-delimited segment that is exactly ``bearer``
+    # (no trailing space for the prefix test above to see, e.g. a team named "Bearer"). Mirror
+    # it exactly: a label this screen passes but the server rejects 400s the whole decisions
+    # batch, which then retries forever while the capability stays advertised.
+    if "bearer" in _GO_LABEL_SEGMENT_SPLIT_RE.split(lower):
         return True
     # Check issuer-prefixed tokens across EVERY segment split on common delimiters
     # (M-2/S-4: catches e.g. "openai/sk-..." or "team rad_..." as well as bare values).
@@ -1258,10 +1266,32 @@ def build_payload(
             entry = dict(record)
             if family == FAMILY_DECISIONS:
                 if observability_enrichment is True:
-                    # A selected local team is not evidence its display name is in
-                    # the tenant's Hub. Do not send it without a verified name match.
+                    # ``team_label`` rides the same gates as ``harness``/``client_version``/
+                    # ``model_id``: the server advertised ``observability_enrichment_v1`` (else the
+                    # ``legacy_event`` branch below strips it), and the decisions family is in the
+                    # live consent scopes (``WorkV2Uploader._prepare_event_chunk`` discards queued
+                    # decisions otherwise). The queued value was bound to this tenant's selected
+                    # work-scope team, never free text.
+                    #
+                    # This used to be popped on the theory that a selected local team's name is not
+                    # proof it is in the tenant's Hub. The client cannot prove that, and does not
+                    # need to: agent-server's ``ResolveTeamName`` is authoritative. At ingest it
+                    # exact-matches the label (normalised) against the tenant's org ``hub_teams``
+                    # registry and stores the registry's canonical display name, or ``""`` for an
+                    # unregistered / local-only / mistyped name or any lookup failure (fail
+                    # closed). It persists it on the security event only for an install holding
+                    # live ``admin_share`` + ``trace_detail`` consent. Dropping it here left every
+                    # guardrail event without a TEAM in the Console feed, even from current clients.
+                    #
+                    # ``WorkScopeStore.is_team_eligible`` does not promise the label equals a Hub
+                    # display name (a local-source selection carries the local team's own name), so
+                    # the label is still re-sanitised here to the closed wire grammar the server's
+                    # ``ValidTeamLabel`` enforces. A value outside it is dropped rather than sent: a
+                    # grammar failure is a 400 for the whole batch, not just this key.
                     entry.pop("team_label", None)
                     entry.pop("model_id", None)
+                    if (team := _sanitize_team_label(record.get("team_label"))) is not None:
+                        entry["team_label"] = team
                     if (model := canonical_observability_model(record.get("model_id"))) is not None:
                         entry["model_id"] = model
                 else:

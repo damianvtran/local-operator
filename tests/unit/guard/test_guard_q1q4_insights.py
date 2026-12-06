@@ -3546,7 +3546,9 @@ def test_decision_record_attribution_enrichment_auto_and_finish_gated_plus_sanit
     assert promoted == 2
     auto_dec = guard_server.ingests[-1]["payload"]["decisions"][0]
     assert auto_dec["harness"] == "local-operator"
-    assert "team_label" not in auto_dec  # local display label is not a Hub registry value
+    # The selected work-scope team name rides the decision; agent-server decides at ingest whether
+    # it is a registered Hub team (``ResolveTeamName``), the client does not pre-judge it.
+    assert auto_dec["team_label"] == "Local Operator Development"
     assert auto_dec["model_id"] == "gemini-4-neon"
     assert auto_dec["guardrails_enabled"] is True
     assert auto_dec["critical_override"] is True
@@ -3609,9 +3611,139 @@ def test_decision_record_attribution_enrichment_auto_and_finish_gated_plus_sanit
     assert "model_id" not in fin_decisions[1]  # no shipped catalogue entry
     for row in fin_decisions:
         assert row["harness"] == "local-operator"
-        assert "team_label" not in row
+        assert row["team_label"] == "Local Operator Development"
         assert row["guardrails_enabled"] is True
         assert row["critical_override"] is True
+
+
+def _decisions_wire(
+    row_extra: dict[str, Any], *, enriched: bool = True, **kwargs: Any
+) -> dict[str, Any]:
+    """Build one ``guard_batch_v2`` payload around a single synthetic block decision."""
+
+    row = {
+        "record_id": "2" * 32,
+        "schema": gd.DECISION_SCHEMA,
+        "day": "2026-12-05",
+        "outcome": gd.OUTCOME_BLOCK,
+        "rule_class": gd.RULE_CLASS_DANGEROUS_DELETE,
+        "tool_class": "shell",
+        **row_extra,
+    }
+    return ingest.build_payload(
+        tenant=ORG_A,
+        install_id="inst_1",
+        collection_rev=1,
+        revocation_gen=0,
+        ts=1_764_900_000,
+        nonce="0" * 32,
+        families={ingest.FAMILY_DECISIONS: [row]},
+        observability_enrichment=enriched,
+        **kwargs,
+    )
+
+
+def test_decisions_wire_sends_the_sanitized_team_label_only_with_the_capability() -> None:
+    """The Console security-events TEAM column needs ``team_label`` on the decisions body.
+
+    agent-server resolves it against the tenant's org Hub-team registry at ingest (an unregistered
+    name is stored as ``""``), so the producer sends the work-scope team name whenever the other
+    attribution fields travel, and never to a server that did not advertise the capability.
+    """
+
+    legacy_row = {
+        "record_id": "2" * 32,
+        "schema": gd.DECISION_SCHEMA,
+        "day": "2026-12-05",
+        "outcome": gd.OUTCOME_BLOCK,
+        "rule_class": gd.RULE_CLASS_DANGEROUS_DELETE,
+        "tool_class": "shell",
+    }
+    attribution = {
+        "harness": "local-operator",
+        "client_version": "0.118.14",
+        "model_id": "gemini-4-neon",
+        "guardrails_enabled": True,
+        "critical_override": False,
+    }
+    # Whitespace is normalised exactly as ``sanitize_decision_metadata`` does for a queued row.
+    queued = {**attribution, "team_label": "  Synthetic   Platform Team "}
+
+    modern = _decisions_wire(queued, enriched=True)
+    row = modern["decisions"][0]
+    assert row["team_label"] == "Synthetic Platform Team"
+    assert row["harness"] == "local-operator" and row["client_version"] == "0.118.14"
+    assert ingest.validate_record(ingest.FAMILY_DECISIONS, row) is True
+    assert ingest.carries_observability_enrichment(modern) is True
+
+    # A server that never advertised ``observability_enrichment_v1`` gets the exact legacy 6 keys.
+    legacy = _decisions_wire(queued, enriched=False)
+    assert legacy["decisions"] == [legacy_row]
+    assert "Synthetic" not in json.dumps(legacy)
+    assert legacy["batch_id"] == ingest.batch_id_for(ORG_A, {"decisions": [legacy_row]})
+    assert modern["batch_id"] != legacy["batch_id"]  # distinct receipts per wire projection
+
+    # The label is the only difference between this and the pre-fix enriched body.
+    without = _decisions_wire(attribution, enriched=True)["decisions"][0]
+    assert {k: v for k, v in row.items() if k != "team_label"} == without
+
+
+def test_decisions_wire_without_a_team_sends_no_team_label_key() -> None:
+    """No selected team means no key at all (not an empty string the server would reject)."""
+
+    for extra in ({}, {"team_label": None}):
+        row = _decisions_wire({"harness": "local-operator", **extra})["decisions"][0]
+        assert "team_label" not in row
+        assert row["harness"] == "local-operator"
+
+
+@pytest.mark.parametrize(
+    "bad_label",
+    [
+        "",
+        "   ",
+        123,
+        ["Platform"],
+        "x" * 65,
+        "team " + _SYNTH_RAD,
+        _SYNTH_RAD,
+        "www.evil.com",
+        "https://evil.example/team",
+        "org/team",
+        "org:team",
+        "a\nb",
+        'team "quoted"',
+        "team=<script>alert(1)</script>",
+        # agent-server refuses a segment that is exactly ``bearer`` (found by diffing the two
+        # screens over ~200k generated labels); the client must not be the more permissive side.
+        "Bearer",
+        "v2 bearer",
+    ],
+)
+def test_decisions_wire_drops_an_unsafe_team_label_without_losing_the_record(
+    bad_label: Any,
+) -> None:
+    """A label outside the closed grammar is dropped here, never sent and never a batch failure.
+
+    The server answers a grammar violation with a 400 for the WHOLE batch, so one bad queued value
+    must not take its neighbours (or itself) with it.
+    """
+
+    payload = _decisions_wire({"harness": "local-operator", "team_label": bad_label})
+    row = payload["decisions"][0]
+    assert "team_label" not in row
+    assert row["harness"] == "local-operator"
+    assert ingest.validate_record(ingest.FAMILY_DECISIONS, row) is True
+    dumped = json.dumps(payload)
+    assert _SYNTH_RAD not in dumped and "evil" not in dumped
+
+
+def test_decisions_wire_keeps_a_label_at_the_grammar_boundary() -> None:
+    # Multi-word so the opaque-token heuristic (a long unbroken run) does not apply.
+    longest = ("Platform Team " * 5)[:64]
+    assert len(longest) == 64 and longest == longest.strip()
+    for label in (longest, "ml-infra.prod_v2", "Team 1"):
+        assert _decisions_wire({"team_label": label})["decisions"][0]["team_label"] == label
 
 
 def test_report_v2_optional_team_label_and_model_id_plus_legacy_digest_preservation(
@@ -5492,7 +5624,7 @@ def test_signed_writer_negotiates_without_losing_records(
             rule_class="dangerous_delete",
             tool_class="shell",
             model_id="gemini-4-neon",
-            team_label="Private Project",
+            team_label="Release Team",
             harness="local-operator",
             guardrails_enabled=False,
         )
@@ -5604,8 +5736,13 @@ def test_signed_writer_negotiates_without_losing_records(
         assert (attempts[0]["batch_id"] == attempts[1]["batch_id"]) == (scenario == "mixed")
         modern_payload = attempts[0] if scenario in ("rollback", "mixed") else attempts[1]
         assert set(modern_payload[family][0]) - keys
-        assert "Private Project" not in json.dumps(modern_payload)
-        assert "private-project" not in json.dumps(modern_payload)
+        if family == "decisions":
+            # Only with the negotiated capability; the legacy projection above is the 6-key body.
+            assert modern_payload[family][0]["team_label"] == "Release Team"
+        else:
+            # Trace rows keep their own label but never the local stale-name lists.
+            assert "Private Project" not in json.dumps(modern_payload)
+            assert "private-project" not in json.dumps(modern_payload)
     else:
         assert len(attempts) == 1
     assert all(
