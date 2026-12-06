@@ -598,3 +598,137 @@ async def test_duplicate_frame_elision_guards_pruned_prior_scope_sent_prefix_and
         assert DUPLICATE_CAPTURE_NOTICE_TEMPLATE.format(stream_id="screen") in rendered_dup[-1].text
     finally:
         await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_stale_flush_prunes_and_journals_elided_duplicates_on_anchor_prune_and_resume(
+    tmp_path,
+):
+    """When ``_sweep_stale_outputs`` prunes a superseded anchor ``t1``, all
+    frozen elided duplicate frames referencing ``t1`` must also be pruned in
+    canonical history and journaled to disk so they never resurrect as full
+    ``ImageContent`` screenshots on session resume. While ``t1`` is NOT pruned,
+    its duplicates remain untouched in canonical history."""
+    from local_operator.compaction import api as compaction_api
+    from local_operator.harness.types import TextContent
+
+    sha_1 = "1" * 64
+    sha_2 = "2" * 64
+    sha_3 = "3" * 64
+    b64_1 = base64.b64encode(b"frame-one-pixels" * 300).decode("ascii")
+    b64_2 = base64.b64encode(b"frame-two-pixels" * 300).decode("ascii")
+    b64_3 = base64.b64encode(b"frame-three-pixels" * 300).decode("ascii")
+    scope = "mcp:sess:desktop:shot"
+
+    def _tool_frame(msg_id: str, rev: str, b64: str, sha: str) -> Message:
+        return Message(
+            id=msg_id,
+            role="tool",
+            tool_call_id=f"call-{msg_id}",
+            tool_name="mcp__desktop_shot",
+            content=[
+                TextContent(text=f"captured {rev}"),
+                ImageContent(
+                    data=b64,
+                    mime_type="image/jpeg",
+                    captured_frame=CapturedFrame(
+                        stream_id="screen", revision_id=rev, producer_scope=scope
+                    ),
+                    source_sha256=sha,
+                ),
+            ],
+        )
+
+    transcript_dir = tmp_path / "resume-dup-prune"
+    session = Session(
+        model=VISION_MODEL,
+        stream_fn=ScriptedStream(["ok"]),
+        tools=[],
+        transcript=Transcript(transcript_dir),
+        system_blocks_provider=lambda: ["stable"],
+        compaction_settings=CompactionSettings(keep_recent_tokens=KEEP_RECENT),
+    )
+    try:
+        # Build history step-by-step like a real tool loop so t2..t6 freeze as
+        # elided duplicates anchored to t1.
+        t1 = _tool_frame("t1", "r1", b64_1, sha_1)
+        history: list[Message] = [Message.user("watch"), Message.assistant("a0"), t1]
+        session._context.messages = list(history)
+        session._render_history(list(history))  # t1 sent with pixels
+
+        dups: list[Message] = []
+        for idx in range(2, 7):
+            a_msg = Message.assistant(f"a{idx - 1}")
+            dup = _tool_frame(f"t{idx}", f"r{idx}", b64_1, sha_1)
+            dups.append(dup)
+            history.extend([a_msg, dup])
+            session._context.messages = list(history)
+            projected = session._render_history(list(history))
+            assert not any(isinstance(b, ImageContent) for b in projected[-1].content)
+
+        # Persist everything accumulated so far into the transcript.
+        for msg in history:
+            await session._transcript.append_message(msg)
+
+        # Control: while t1 is still the sole live view on the stream (NOT
+        # superseded / NOT pruned), even an idle sweep leaves t1 and t2..t6
+        # completely intact in canonical history and on disk.
+        session._last_provider_request_ms = 1  # forces idle clock
+        await session._sweep_stale_outputs(
+            compaction_api,
+            CompactionSettings(),
+            session._render_for_compaction(),
+        )
+        assert not (t1.provider_payload or {}).get("pruned")
+        assert all(any(isinstance(b, ImageContent) for b in d.content) for d in dups)
+        assert len(session._duplicate_frame_wire_elisions) == 5
+
+        # Now t7(H2) and t8(H3) arrive and supersede t1 on stream 'screen'.
+        t7 = _tool_frame("t7", "r7", b64_2, sha_2)
+        t8 = _tool_frame("t8", "r8", b64_3, sha_3)
+        newer = [Message.assistant("a6"), t7, Message.assistant("a7"), t8, Message.assistant("a8")]
+        history.extend(newer)
+        session._context.messages = list(history)
+        for msg in newer:
+            await session._transcript.append_message(msg)
+
+        # Sweep now prunes t1 AND must cascade-prune + journal t2..t6.
+        await session._sweep_stale_outputs(
+            compaction_api,
+            CompactionSettings(),
+            session._render_for_compaction(),
+        )
+        assert (t1.provider_payload or {}).get("pruned") is True
+        for dup in dups:
+            assert (dup.provider_payload or {}).get("pruned") is True
+            assert not any(isinstance(b, ImageContent) for b in dup.content)
+        assert not session._duplicate_frame_wire_elisions
+        assert any(isinstance(b, ImageContent) for b in t7.content)
+        assert any(isinstance(b, ImageContent) for b in t8.content)
+    finally:
+        await session.dispose()
+
+    # Resume into a brand-new Session (empty _duplicate_frame_wire_elisions):
+    # ONLY t7 and t8 may carry ImageContent on disk and on the wire!
+    replayed = [m for m in Transcript(transcript_dir).build_llm_history() if isinstance(m, Message)]
+    resumed_img_ids = [
+        m.id for m in replayed if any(isinstance(b, ImageContent) for b in m.content)
+    ]
+    assert resumed_img_ids == ["t7", "t8"]
+
+    resumed_session = Session(
+        model=VISION_MODEL,
+        stream_fn=ScriptedStream(["ok"]),
+        tools=[],
+        transcript=Transcript(transcript_dir),
+        system_blocks_provider=lambda: ["stable"],
+        compaction_settings=CompactionSettings(keep_recent_tokens=KEEP_RECENT),
+    )
+    try:
+        resumed_wire = resumed_session._render_history(list(replayed))
+        wire_img_ids = [
+            m.id for m in resumed_wire if any(isinstance(b, ImageContent) for b in m.content)
+        ]
+        assert wire_img_ids == ["t7", "t8"]
+    finally:
+        await resumed_session.dispose()

@@ -2356,3 +2356,74 @@ async def test_anthropic_in_turn_keepalive_gates_and_exclusive_input_circuit_bre
     finally:
         gate.set()
         await session.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("spec", "ping_usage", "expected_pings"),
+    [
+        # Inclusive-input provider (Google) with write > 0 and no context_tokens:
+        # 90k / max(100k, 90k + 10k) = 90% >= 50% -> must NOT trip circuit breaker!
+        (
+            GEMINI4_VERTEX_SPEC,
+            Usage(
+                input_tokens=100_000,
+                cache_read_tokens=90_000,
+                cache_write_tokens=10_000,
+                context_tokens=0,
+            ),
+            3,
+        ),
+        # Exclusive-input provider (Anthropic) with write == 0 and no context_tokens:
+        # 45k / (55k + 45k + 0) = 45% < 50% -> MUST trip circuit breaker on ping 1!
+        (
+            ANTHROPIC_SONNET_SPEC,
+            Usage(
+                input_tokens=55_000,
+                cache_read_tokens=45_000,
+                cache_write_tokens=0,
+                context_tokens=0,
+            ),
+            1,
+        ),
+    ],
+)
+async def test_in_turn_keepalive_circuit_breaker_fallback_uses_provider_input_convention(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    spec: ModelSpec,
+    ping_usage: Usage,
+    expected_pings: int,
+) -> None:
+    """When ``usage.context_tokens`` is absent, ``_in_turn_keepalive_loop``
+    must consult ``_cache_tokens_are_inside_input`` rather than a heuristic on
+    ``write``/``raw_inp`` so inclusive providers are never double-counted and
+    exclusive partial hits are never under-counted."""
+    monkeypatch.setattr(Session, "_in_turn_keepalive_interval_s", lambda self: 0.005)
+    monkeypatch.setattr(Session, "_in_turn_keepalive_max_pings", lambda self: 3)
+    monkeypatch.setattr(Session, "_aida_is_hers", lambda self: False)
+
+    pings_seen = 0
+
+    async def fake_ping(self: Session, *, signal: Any = None) -> Usage:
+        nonlocal pings_seen
+        pings_seen += 1
+        return ping_usage
+
+    monkeypatch.setattr(Session, "_cache_keepalive_ping", fake_ping)
+
+    session = Session(
+        model=spec,
+        stream_fn=lambda req, sig: None,  # type: ignore[arg-type,return-value]
+        tools=[],
+        transcript=Transcript(tmp_path / f"cb-fallback-{spec.provider}"),
+        system_blocks_provider=_provider({"goal": "circuit breaker fallback"}),
+    )
+    try:
+        session._in_turn_active_tools.add("call-1")
+        expected_route = session._in_turn_keepalive_route()
+        await session._in_turn_keepalive_loop(expected_route)
+        assert pings_seen == expected_pings
+    finally:
+        session._in_turn_active_tools.clear()
+        await session.dispose()

@@ -1746,3 +1746,129 @@ async def test_provider_aware_wire_byte_headroom_in_session_sweep_and_budget(tmp
         )
     finally:
         await s_sol.dispose()
+
+
+@pytest.mark.asyncio
+async def test_wire_headroom_resolves_login_flavor_provider_aliases_on_cold_paint_memo(
+    tmp_path,
+) -> None:
+    """Sync ``_wire_route_cache_ratio()`` normalizes login-flavor provider IDs
+    (``openai-device``, ``openai-api-key``, ``anthropic-key``) when
+    ``_paint_memo`` is cold so they receive the same wire headroom as canonical
+    ``openai`` / ``anthropic`` routes."""
+    from local_operator.compaction import api as compaction_api
+    from local_operator.compaction.thresholds import CompactionSettings
+    from local_operator.model.configure import _paint_memo
+
+    cases = [
+        ("openai-device", "gpt-6.2-sol", 872_000, 36_000_000, 28_000_000),
+        ("openai-api-key", "gpt-6.2-sol", 872_000, 36_000_000, 28_000_000),
+        ("anthropic-key", "claude-sonnet-5-5", 1_000_000, 24_000_000, 20_000_000),
+    ]
+    for provider, model_id, window, expected_budget, expected_trigger in cases:
+        _paint_memo.clear()
+        spec = ModelSpec(
+            provider=provider,
+            model_id=model_id,
+            context_window=window,
+            supports_images=True,
+        )
+        session = _session(tmp_path / f"alias-{provider}", RecordingStream([]), model=spec)
+        try:
+            session._last_usage = Usage(
+                input_tokens=50_000,
+                context_tokens=50_000,
+                cache_read_tokens=5_000,
+                openai_service_tier="default" if provider.startswith("openai") else None,
+            )
+            assert session._wire_bytes_budget() == expected_budget
+            assert (
+                session._wire_trigger_bytes(compaction_api, CompactionSettings())
+                == expected_trigger
+            )
+        finally:
+            await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_explicit_none_cache_ratio_stays_fail_closed_in_wire_helpers_and_sweep(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Explicit ``cache_ratio=None`` must never fall back to
+    ``_wire_route_cache_ratio()``: both wire helpers and ``_sweep_stale_outputs``
+    must fail closed cleanly to ``24 MB / 16 MB / 10.4 MB`` with zero hybrid
+    ``0.65 x 28 MB = 18.2 MB`` mismatch."""
+    from local_operator.compaction import api as compaction_api
+    from local_operator.compaction.thresholds import CompactionSettings
+    from local_operator.harness.types import CapturedFrame, ImageContent, Message
+
+    payload = "B" * 2_000_000
+
+    def _heavy_captured_frames(stale_count: int) -> list[Message]:
+        msgs: list[Message] = [Message.user("inspect")]
+        for i in range(stale_count + 2):
+            msgs.append(Message.assistant(f"step {i}"))
+            msgs.append(
+                Message(
+                    id=f"fc-{i}",
+                    role="tool",
+                    tool_call_id=f"c-{i}",
+                    tool_name="mcp__srv_shot",
+                    content=[
+                        ImageContent(
+                            data=payload,
+                            mime_type="image/jpeg",
+                            captured_frame=CapturedFrame(
+                                stream_id="screen",
+                                revision_id=f"r{i}",
+                                producer_scope="mcp:sess:srv:shot",
+                            ),
+                        )
+                    ],
+                )
+            )
+        msgs.append(Message.assistant("final"))
+        return msgs
+
+    sol_spec = ModelSpec(
+        provider="openai",
+        model_id="gpt-6.2-sol",
+        context_window=872_000,
+        supports_images=True,
+    )
+    session = _session(tmp_path / "fail-closed-none", RecordingStream([]), model=sol_spec)
+    try:
+        session._last_usage = Usage(
+            input_tokens=50_000,
+            context_tokens=50_000,
+            cache_read_tokens=5_000,
+            openai_service_tier="default",
+        )
+        # Sanity: omitted cache_ratio resolves the OpenAI 872k tier (36 MB / 28 MB).
+        assert session._wire_bytes_budget() == 36_000_000
+        assert session._wire_trigger_bytes(compaction_api, CompactionSettings()) == 28_000_000
+        # Explicit cache_ratio=None MUST fail closed to legacy 24 MB / 16 MB.
+        assert session._wire_bytes_budget(cache_ratio=None) == 24_000_000
+        assert (
+            session._wire_trigger_bytes(compaction_api, CompactionSettings(), cache_ratio=None)
+            == 16_000_000
+        )
+
+        # When _stale_flush_cache_ratio() fails closed to None, 14 MB stale frames
+        # MUST flush at 10.4 MB (0.65 x 16 MB), NOT sit below hybrid 18.2 MB!
+        async def _none_ratio() -> float | None:
+            return None
+
+        monkeypatch.setattr(session, "_stale_flush_cache_ratio", _none_ratio)
+        assert (
+            await session._sweep_stale_outputs(
+                compaction_api,
+                CompactionSettings(),
+                _heavy_captured_frames(7),  # 14 MB > 10.4 MB, < 18.2 MB
+                only_if_due=True,
+            )
+            is True
+        )
+    finally:
+        await session.dispose()

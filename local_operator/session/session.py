@@ -3466,6 +3466,13 @@ def _history_captured_browser_views(messages: Sequence[Message]) -> bool:
     return _history_has_browser_screenshots(messages) or _history_has_captured_frames(messages)
 
 
+class _UnsetType:
+    """Sentinel type distinguishing an omitted optional argument from ``None``."""
+
+
+_UNSET = _UnsetType()
+
+
 #: Wire-projection notice replacing a newly arrived captured image whose
 #: pre-compression ``source_sha256`` matches the immediately preceding
 #: pixel-bearing frame on the same ``(producer_scope, stream_id)`` still present
@@ -7335,7 +7342,7 @@ class Session:
 
         return out if any_changed else messages
 
-    def _wire_bytes_budget(self, *, cache_ratio: float | None = None) -> int:
+    def _wire_bytes_budget(self, *, cache_ratio: float | None | _UnsetType = _UNSET) -> int:
         """The resolved hard byte ceiling, or 0 when there is none.
 
         Read through the resolver rather than off the settings model, so the
@@ -7356,7 +7363,11 @@ class Session:
             kwargs: dict[str, Any] = {}
             if _accepts_kwarg(resolve_wire_bytes_budget, "cache_read_to_write_ratio"):
                 model = getattr(self, "effective_model", None)
-                ratio = cache_ratio if cache_ratio is not None else self._wire_route_cache_ratio()
+                ratio = (
+                    self._wire_route_cache_ratio()
+                    if isinstance(cache_ratio, _UnsetType)
+                    else cache_ratio
+                )
                 kwargs = {
                     "model": model,
                     "context_window": getattr(model, "context_window", None),
@@ -33030,7 +33041,7 @@ class Session:
         compaction_api: Any,
         settings: Any,
         *,
-        cache_ratio: float | None = None,
+        cache_ratio: float | None | _UnsetType = _UNSET,
     ) -> int | None:
         """The resolved soft byte trigger, or ``None`` (disabled / unresolvable)."""
         resolve: Any = getattr(compaction_api, "resolve_wire_bytes_trigger", None)
@@ -33040,7 +33051,11 @@ class Session:
             kwargs: dict[str, Any] = {}
             if _accepts_kwarg(resolve, "cache_read_to_write_ratio"):
                 model = getattr(self, "effective_model", None)
-                ratio = cache_ratio if cache_ratio is not None else self._wire_route_cache_ratio()
+                ratio = (
+                    self._wire_route_cache_ratio()
+                    if isinstance(cache_ratio, _UnsetType)
+                    else cache_ratio
+                )
                 kwargs = {
                     "model": model,
                     "context_window": getattr(model, "context_window", None),
@@ -33536,8 +33551,18 @@ class Session:
             if cached is not None and cached[0] == cache_key:
                 return cached[1]
             from local_operator.model.configure import resolve_model_info_paint
+            from local_operator.providers.registry import credential_provider_id
 
-            info, _hit = resolve_model_info_paint(provider_id, model_name)
+            info, hit = resolve_model_info_paint(provider_id, model_name)
+            if not hit and not (info.input_price or info.output_price):
+                # Login-flavor aliases (``openai-device``, ``openai-api-key``,
+                # ``anthropic-key``) miss the unnormalized static registry
+                # fallback when ``_paint_memo`` is cold; retry under the
+                # canonical credential provider ID (still zero-I/O and still
+                # bounded by the verified ``provenance``).
+                canonical = credential_provider_id(provider_id)
+                if canonical != provider_id:
+                    info, _ = resolve_model_info_paint(canonical, model_name)
             return self._compute_stale_flush_cache_ratio_from_info(
                 provider_id, info, count, read_fields, write_fields, provenance, is_openai
             )
@@ -35006,10 +35031,16 @@ class Session:
                 # ``input + cache_read + cache_write``).
                 if usage.context_tokens:
                     inp = int(usage.context_tokens)
-                elif write > 0 or raw_inp < read:
-                    inp = raw_inp + read + write
                 else:
-                    inp = raw_inp
+                    from local_operator.model.configure import (
+                        _cache_tokens_are_inside_input,
+                    )
+
+                    provider = getattr(getattr(self, "effective_model", None), "provider", "") or ""
+                    if _cache_tokens_are_inside_input(str(provider)):
+                        inp = max(raw_inp, read + write)
+                    else:
+                        inp = raw_inp + read + write
                 if inp <= 0:
                     logger.info(
                         "in-turn cache keep-alive ping %d: no usage reported; stopping",
@@ -35562,6 +35593,17 @@ class Session:
         if only_if_due and not flush:
             return False
         pruned_before = _pruned_ids(llm_history)
+        anchors_before: set[tuple[str, str, str]] = (
+            {
+                (msg.id, block.captured_frame.producer_scope, block.captured_frame.stream_id)
+                for msg in swept
+                if msg.id
+                for block in msg.content
+                if isinstance(block, ImageContent) and block.captured_frame is not None
+            }
+            if self._duplicate_frame_wire_elisions
+            else set()
+        )
         # ``flush``, ``idle_flush_ms`` and ``victims`` are passed only when they
         # differ from the default AND the concrete callable accepts them, so
         # duck-typed or monkeypatched legacy hooks keep their old signature.
@@ -35600,8 +35642,123 @@ class Session:
                     prune_frames(swept, now_ms=now_ms, last_activity_ms=last_ms, **frame_extra)
                 except (ImportError, AttributeError):
                     pass  # optional frame sweep absent; degrade to no sweep
+        if anchors_before:
+            anchors_after = {
+                (msg.id, block.captured_frame.producer_scope, block.captured_frame.stream_id)
+                for msg in swept
+                if msg.id
+                for block in msg.content
+                if isinstance(block, ImageContent) and block.captured_frame is not None
+            }
+            pruned_anchors = anchors_before - anchors_after
+            if pruned_anchors:
+                self._prune_elided_duplicates_for_anchors(swept, pruned_anchors, compaction_api)
         await self._journal_prunes(llm_history, pruned_before)
         return flush
+
+    def _prune_elided_duplicates_for_anchors(
+        self,
+        swept: Sequence[Message],
+        pruned_anchors: set[tuple[str, str, str]],
+        compaction_api: Any,
+    ) -> None:
+        """Prune canonical duplicate frames whose anchor was just pruned.
+
+        :meth:`_render_for_compaction` hands :meth:`_sweep_stale_outputs`
+        wire-projected copies where frozen duplicate messages already hold
+        ``TextContent`` notices, so ``prune_stale_frames_in_place`` sees only
+        the pixel-bearing anchor. Once that anchor is actually pruned (because a
+        newer distinct view superseded it on the stream), prune the matching
+        canonical duplicates in ``self._context.messages`` and mirror the prune
+        onto ``swept`` so :meth:`_journal_prunes` persists them — preventing
+        superseded screenshots from resurrecting on session resume. While an
+        anchor stays unpruned, its duplicates stay intact in canonical history.
+        """
+        elisions = self._duplicate_frame_wire_elisions
+        if not elisions or not pruned_anchors:
+            return
+        swept_by_id = {m.id: m for m in swept if m.id}
+        positions_by_msg: dict[str, set[int]] = {}
+        matched_keys: list[tuple[str, int]] = []
+        for (msg_id, pos), (scope, stream_id, anchor_id) in list(elisions.items()):
+            if (anchor_id, scope, stream_id) not in pruned_anchors:
+                continue
+            # Never mutate messages behind Radient Saver's frozen frontier.
+            if msg_id not in swept_by_id:
+                continue
+            positions_by_msg.setdefault(msg_id, set()).add(pos)
+            matched_keys.append((msg_id, pos))
+        if not positions_by_msg:
+            return
+
+        notice = str(
+            getattr(
+                compaction_api,
+                "STALE_FRAME_NOTICE",
+                "[Earlier screenshot omitted — the view has moved on.]",
+            )
+        )
+        try:
+            from local_operator.compaction.pruning import STALE_FRAME_NOTICE
+
+            notice = STALE_FRAME_NOTICE
+        except Exception:  # noqa: BLE001 - optional pruning hook
+            pass
+        from local_operator.compaction.tokens import invalidate_message_cache
+
+        canonical_by_id: dict[str, Message] = {
+            m.id: m for m in self._context.messages if isinstance(m, Message) and m.id
+        }
+        for msg_id, positions in positions_by_msg.items():
+            canonical = canonical_by_id.get(msg_id)
+            swept_msg = swept_by_id.get(msg_id)
+            target = canonical if canonical is not None else swept_msg
+            if target is None or (target.provider_payload or {}).get("pruned"):
+                continue
+            dropped = 0
+            protected_images = 0
+            for pos, block in enumerate(target.content):
+                if isinstance(block, ImageContent):
+                    if pos in positions:
+                        dropped += 1
+                    else:
+                        protected_images += 1
+            if dropped == 0:
+                continue
+            if protected_images == 0:
+                text = "".join(
+                    block.text for block in target.content if isinstance(block, TextContent)
+                ).strip()
+                folded = f"{text}\n{notice}" if text else notice
+                new_content: list[Content] = [TextContent(text=folded)]
+                new_payload = {**(target.provider_payload or {}), "pruned": True}
+                target.content = new_content
+                target.provider_payload = new_payload
+                invalidate_message_cache(target)
+                if swept_msg is not None and swept_msg is not target:
+                    swept_msg.content = list(new_content)
+                    swept_msg.provider_payload = dict(new_payload)
+                    invalidate_message_cache(swept_msg)
+            else:
+                new_blocks: list[Content] = [
+                    (
+                        TextContent(text=notice)
+                        if isinstance(block, ImageContent) and pos in positions
+                        else block
+                    )
+                    for pos, block in enumerate(target.content)
+                ]
+                target.content = new_blocks
+                invalidate_message_cache(target)
+                if swept_msg is not None and swept_msg is not target:
+                    swept_msg.content = [
+                        TextContent(text=notice) if pos in positions else block
+                        for pos, block in enumerate(swept_msg.content)
+                    ]
+                    invalidate_message_cache(swept_msg)
+
+        for key in matched_keys:
+            elisions.pop(key, None)
 
     def _saver_frontier(self, llm_history: Sequence[Message]) -> int:
         """Where pruning may start while Radient Saver is on (contract §7), or 0.
@@ -35823,6 +35980,7 @@ class Session:
         advisor_hint = self._take_advisor_hint(settings) if respect_threshold else None
         advisory_ok = advisor_hint is not None
 
+        route_ratio: float | None = None
         if respect_threshold:
             # Cheap proof first. ``should_compact`` is strictly monotonic in
             # context_tokens and ``compaction_context_tokens`` is monotonic in
@@ -35889,7 +36047,7 @@ class Session:
             advisory_ok,
             self._wire_bytes_of(compaction_api, llm_history),
             model=self.effective_model,
-            cache_read_to_write_ratio=self._wire_route_cache_ratio(),
+            cache_read_to_write_ratio=route_ratio,
         ):
             return CompactionOutcome(ran=False, reason="below_threshold")
 

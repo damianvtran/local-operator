@@ -55,6 +55,8 @@ def _decide(**overrides: Any) -> str | None:
     [
         ("turn", False, "main"),
         ("turn", True, "subagent"),
+        ("cache_keepalive", False, "main"),
+        ("cache_keepalive", True, "subagent"),
         ("compaction", False, "auxiliary"),
         ("naming", True, "auxiliary"),
         ("aside", False, "auxiliary"),
@@ -237,6 +239,73 @@ def test_client_subscription_subagent_is_5m_body_byte_identical_to_api_default()
     )
     assert _ttls(body) == {None}
     assert "ttl" not in json.dumps(body)
+
+
+def test_client_subagent_keepalive_stays_5m_while_main_keepalive_follows_main_ttl() -> None:
+    """Subagent in-turn keepalive pings must stay on 5m TTL (never 1h) under
+    production defaults (150k main / 0 subagent), while main-thread keepalive
+    pings continue respecting the main-session TTL policy."""
+    client = AnthropicClient(cache_ttl_1h_min_context_tokens=150_000)
+
+    subagent_role = cache_role("cache_keepalive", delegated=True)
+    main_role = cache_role("cache_keepalive", delegated=False)
+    assert subagent_role == "subagent"
+    assert main_role == "main"
+
+    # Delegated subagent keepalive: OAuth (60k) and API-key (189k) stay on 5m.
+    sub_oauth_ping = client._build_body(
+        _request(
+            purpose="cache_keepalive",
+            cache_role=subagent_role,
+            context_tokens_hint=60_000,
+        ),
+        oauth=True,
+    )
+    assert _ttls(sub_oauth_ping) == {None}
+    assert "ttl" not in json.dumps(sub_oauth_ping)
+
+    sub_key_ping = client._build_body(
+        _request(
+            purpose="cache_keepalive",
+            cache_role=subagent_role,
+            context_tokens_hint=189_000,
+        ),
+        oauth=False,
+    )
+    assert _ttls(sub_key_ping) == {None}
+    assert "ttl" not in json.dumps(sub_key_ping)
+
+    # Main-session keepalive: OAuth (60k) and API-key (>= 150k) keep 1h;
+    # API-key below the 150k threshold stays 5m.
+    main_oauth_ping = client._build_body(
+        _request(
+            purpose="cache_keepalive",
+            cache_role=main_role,
+            context_tokens_hint=60_000,
+        ),
+        oauth=True,
+    )
+    assert _ttls(main_oauth_ping) == {"1h"}
+
+    main_key_large_ping = client._build_body(
+        _request(
+            purpose="cache_keepalive",
+            cache_role=main_role,
+            context_tokens_hint=189_000,
+        ),
+        oauth=False,
+    )
+    assert _ttls(main_key_large_ping) == {"1h"}
+
+    main_key_small_ping = client._build_body(
+        _request(
+            purpose="cache_keepalive",
+            cache_role=main_role,
+            context_tokens_hint=60_000,
+        ),
+        oauth=False,
+    )
+    assert _ttls(main_key_small_ping) == {None}
 
 
 def test_client_api_key_main_below_threshold_is_5m() -> None:
