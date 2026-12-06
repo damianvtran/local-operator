@@ -3466,6 +3466,16 @@ def _history_captured_browser_views(messages: Sequence[Message]) -> bool:
     return _history_has_browser_screenshots(messages) or _history_has_captured_frames(messages)
 
 
+#: Wire-projection notice replacing a newly arrived captured image whose
+#: pre-compression ``source_sha256`` matches the immediately preceding
+#: pixel-bearing frame on the same ``(producer_scope, stream_id)`` still present
+#: in the current wire epoch. Canonical pixels stay intact in durable history.
+DUPLICATE_CAPTURE_NOTICE_TEMPLATE = (
+    "[Unchanged capture on stream '{stream_id}' — "
+    "identical pixels to previous frame already in context]"
+)
+
+
 def _fit_frames_to_budget(
     messages: list[Message], *, budget: int
 ) -> tuple[list[Message], int, int, int | None]:
@@ -3767,6 +3777,9 @@ def _should_compact(
     settings: Any,
     advisory_ok: bool,
     wire_bytes: int = 0,
+    *,
+    model: Any | None = None,
+    cache_read_to_write_ratio: float | None = None,
 ) -> bool:
     """``should_compact``, calling the pre-advisor signature when it can.
 
@@ -3799,6 +3812,11 @@ def _should_compact(
         kwargs["advisory_ok"] = True
     if wire_bytes > 0:
         kwargs["wire_bytes"] = wire_bytes
+        if cache_read_to_write_ratio is not None and _accepts_kwarg(
+            compaction_api.should_compact, "cache_read_to_write_ratio"
+        ):
+            kwargs["model"] = model
+            kwargs["cache_read_to_write_ratio"] = cache_read_to_write_ratio
     if not kwargs:
         return bool(compaction_api.should_compact(context_tokens, window_tokens, settings))
     try:
@@ -6196,13 +6214,26 @@ class Session:
         # task, not one of the host's, and a relaunched runtime otherwise
         # idle-exits 3 s after the pump and cancels the ping mid-request.
         self._keepalive_fire_task: asyncio.Task[Any] | None = None
-        # Bounded in-turn prompt-cache keep-alive for Gemini 4+ sessions blocked
-        # inside long tool calls (``wait()``, builds, test runs). Tracks active
-        # tool calls in the current batch so pings start only while tools are
-        # running and are aborted/joined before the next model turn dispatches.
+        # Bounded in-turn prompt-cache keep-alive for Gemini 4+ and Anthropic 5m
+        # sessions blocked inside long tool calls (``wait()``, builds, renders).
+        # Tracks active tool calls in the current batch so pings start only
+        # while tools are running and are aborted/joined before the next model
+        # turn dispatches.
         self._in_turn_active_tools: set[str] = set()
         self._in_turn_keepalive_task: asyncio.Task[None] | None = None
         self._in_turn_keepalive_signal: AbortSignal | None = None
+        #: Memoized verified serving-route ``cache_read / cache_write`` ratio
+        #: keyed on route/provenance inputs so sync wire-byte resolvers share
+        #: the exact ratio computed by :meth:`_stale_flush_cache_ratio` without
+        #: blocking the event loop or leaking across route switches.
+        self._route_cache_ratio_cache: tuple[Any, float | None] | None = None
+        #: Wire-epoch elisions of newly arrived consecutive byte-identical
+        #: captured frames: ``(message_id, content_index) -> (producer_scope,
+        #: stream_id, anchor_message_id)``. Frozen across subsequent turns of
+        #: the current wire epoch so the already-sent prefix stays byte-identical
+        #: (zero cache breaks), and cleared on compaction commit so canonical
+        #: images in durable history rematerialize when an anchor is compacted.
+        self._duplicate_frame_wire_elisions: dict[tuple[str, int], tuple[str, str, str]] = {}
         # Kill switch. An advisor-triggered pass that fails to clear the
         # recovery band proved the advice was not merely early but wrong about
         # there being headroom to reclaim, and repeating it is a compaction
@@ -6925,7 +6956,11 @@ class Session:
         )
 
     def _render_history(
-        self, messages: list[AgentMessage], *, keep_images: bool = False
+        self,
+        messages: list[AgentMessage],
+        *,
+        keep_images: bool = False,
+        read_only: bool = False,
     ) -> list[Message]:
         """The configured transcript→LLM conversion, minus anything the active
         model cannot be sent.
@@ -7070,6 +7105,13 @@ class Session:
             # reports on.
             self._announce_text_only_omission_once(rendered)
             return _without_images(rendered, model_incapable=True)
+        if not keep_images and not required_media:
+            # Elide newly arrived consecutive byte-identical captures on the
+            # same ``(producer_scope, stream_id)`` BEFORE rebounding or wire-
+            # budget fitting so duplicate frames skip Pillow decodes and do not
+            # inflate wire pressure, while leaving canonical durable history
+            # (and every already-sent prefix) untouched.
+            rendered = self._elide_duplicate_captured_frames(rendered, read_only=read_only)
         rendered = _rebound_history_images(rendered)
         if required_images:
             from local_operator.harness.verifier_evidence import validate_required_image
@@ -7136,7 +7178,164 @@ class Session:
             self._render_history(messages), world_root=self._confinement_root
         )
 
-    def _wire_bytes_budget(self) -> int:
+    def _elide_duplicate_captured_frames(
+        self, messages: list[Message], *, read_only: bool = False
+    ) -> list[Message]:
+        """Replace newly arrived consecutive byte-identical captures in wire projection.
+
+        Only considers non-error ``role == "tool"`` image blocks carrying both
+        harness-stamped ``captured_frame`` provenance and pre-compression
+        ``source_sha256`` in the not-yet-sent tail (at or after the newest
+        assistant message — never mutating an already-sent prefix). When a
+        newly arrived frame has the exact same ``source_sha256`` as the most
+        recent still-present (unpruned) pixel-bearing frame on the same
+        ``(producer_scope, stream_id)`` in the current wire epoch, ONLY its
+        wire projection becomes a concise text notice; canonical pixels stay
+        intact in ``_context.messages`` and the durable transcript so
+        compaction/resume can rematerialize them if the prior frame leaves.
+
+        Once an outbound render elides a block, that decision is frozen in
+        ``_duplicate_frame_wire_elisions`` for the rest of the current wire
+        epoch so subsequent turns (once the block moves behind the newest
+        assistant message) keep the sent prefix byte-identical instead of
+        flipping back to pixels and breaking the prompt cache.
+        """
+        has_candidate = any(
+            isinstance(block, ImageContent)
+            and block.captured_frame is not None
+            and block.source_sha256 is not None
+            for message in messages
+            if message.role == "tool" and not message.is_error
+            for block in message.content
+        )
+        if not has_candidate:
+            return messages
+
+        recorded: dict[tuple[str, int], tuple[str, str, str]] | None = getattr(
+            self, "_duplicate_frame_wire_elisions", None
+        )
+        active_elisions: dict[tuple[str, int], tuple[str, str, str]] = (
+            {} if recorded is None else (dict(recorded) if read_only else recorded)
+        )
+
+        # Structural sent-prefix boundary matching ``compaction.pruning._sent_prefix_end``:
+        # index of the newest assistant message (0 when none exists yet). Every
+        # message strictly before it was already sent to the provider.
+        sent_end = 0
+        for idx in range(len(messages) - 1, -1, -1):
+            if messages[idx].role == "assistant":
+                sent_end = idx
+                break
+
+        # Which ``(producer_scope, stream_id)`` streams currently carry at least
+        # one unpruned, non-elided pixel-bearing frame in this wire epoch.
+        live_pixel_streams: set[tuple[str, str]] = set()
+        if active_elisions:
+            for msg in messages:
+                for pos, blk in enumerate(msg.content):
+                    if (
+                        isinstance(blk, ImageContent)
+                        and blk.captured_frame is not None
+                        and (msg.id, pos) not in active_elisions
+                    ):
+                        live_pixel_streams.add(
+                            (blk.captured_frame.producer_scope, blk.captured_frame.stream_id)
+                        )
+
+        seen_pixel_msg_ids: set[str] = set()
+        latest_pixel_frame: dict[tuple[str, str], tuple[str, str]] = {}
+        out: list[Message] = []
+        any_changed = False
+        invalidate: Any = None
+
+        for index, message in enumerate(messages):
+            new_content: list[Content] | None = None
+            for pos, block in enumerate(message.content):
+                if not isinstance(block, ImageContent):
+                    if new_content is not None:
+                        new_content.append(block)
+                    continue
+                frame = block.captured_frame
+                if frame is None:
+                    if new_content is not None:
+                        new_content.append(block)
+                    continue
+                stream_key = (frame.producer_scope, frame.stream_id)
+                sha = block.source_sha256
+                key = (message.id, pos)
+
+                frozen = active_elisions.get(key) if message.id else None
+                if frozen is not None:
+                    _f_scope, _f_stream, anchor_id = frozen
+                    if anchor_id in seen_pixel_msg_ids or stream_key in live_pixel_streams:
+                        if new_content is None:
+                            new_content = list(message.content[:pos])
+                        new_content.append(
+                            TextContent(
+                                text=DUPLICATE_CAPTURE_NOTICE_TEMPLATE.format(
+                                    stream_id=frame.stream_id
+                                )
+                            )
+                        )
+                        continue
+                    # Anchor disappeared and no other pixel-bearing frame on
+                    # this stream survives in the epoch: drop the stale elision
+                    # and rematerialize canonical pixels.
+                    active_elisions.pop(key, None)
+
+                prior = latest_pixel_frame.get(stream_key)
+                if (
+                    index >= sent_end
+                    and message.role == "tool"
+                    and not message.is_error
+                    and sha is not None
+                    and prior is not None
+                    and prior[0] == sha
+                ):
+                    if new_content is None:
+                        new_content = list(message.content[:pos])
+                    new_content.append(
+                        TextContent(
+                            text=DUPLICATE_CAPTURE_NOTICE_TEMPLATE.format(stream_id=frame.stream_id)
+                        )
+                    )
+                    if message.id:
+                        active_elisions[key] = (
+                            frame.producer_scope,
+                            frame.stream_id,
+                            prior[1],
+                        )
+                    continue
+
+                if new_content is not None:
+                    new_content.append(block)
+                if message.id:
+                    seen_pixel_msg_ids.add(message.id)
+                if sha is not None:
+                    latest_pixel_frame[stream_key] = (sha, message.id)
+                else:
+                    # An unhashed pixel-bearing capture on the same stream
+                    # supersedes any earlier hash so a later frame cannot match
+                    # across unknown intermediate pixels.
+                    latest_pixel_frame.pop(stream_key, None)
+
+            if new_content is not None:
+                copied = message.model_copy(update={"content": new_content})
+                if invalidate is None:
+                    from local_operator.compaction.tokens import (
+                        invalidate_message_cache,
+                    )
+
+                    invalidate = invalidate_message_cache
+                invalidate(copied)
+                out.append(copied)
+                any_changed = True
+            else:
+                out.append(message)
+
+        return out if any_changed else messages
+
+    def _wire_bytes_budget(self, *, cache_ratio: float | None = None) -> int:
         """The resolved hard byte ceiling, or 0 when there is none.
 
         Read through the resolver rather than off the settings model, so the
@@ -7154,7 +7353,16 @@ class Session:
             return 0
         settings = self._compaction_settings or CompactionSettings()
         try:
-            budget = int(resolve_wire_bytes_budget(settings))
+            kwargs: dict[str, Any] = {}
+            if _accepts_kwarg(resolve_wire_bytes_budget, "cache_read_to_write_ratio"):
+                model = getattr(self, "effective_model", None)
+                ratio = cache_ratio if cache_ratio is not None else self._wire_route_cache_ratio()
+                kwargs = {
+                    "model": model,
+                    "context_window": getattr(model, "context_window", None),
+                    "cache_read_to_write_ratio": ratio,
+                }
+            budget = int(resolve_wire_bytes_budget(settings, **kwargs))
         except Exception:  # noqa: BLE001 — a duck-typed settings double must not break rendering
             return 0
         if budget > 0 and self._wire_budget_override is not None:
@@ -7569,6 +7777,7 @@ class Session:
                 if not _is_ephemeral_for_compaction(message)
             ],
             keep_images=keep_images,
+            read_only=True,
         )
 
     def _restore_custom_sources(self, kept: list[Message]) -> list[AgentMessage]:
@@ -7715,7 +7924,7 @@ class Session:
             # re-enabling it behind their back. Nothing to ratchet.
             return False
 
-        rendered = self._render_history(list(self._context.messages))
+        rendered = self._render_history(list(self._context.messages), read_only=True)
         frames_left = sum(
             1
             for message in rendered
@@ -8948,10 +9157,13 @@ class Session:
             self, "_bridge_history_transform"
         ):
             combined = self._bridge_history_transform(combined, read_only=True)
+        render_kwargs: dict[str, Any] = (
+            {"read_only": True} if _accepts_kwarg(self._render_history, "read_only") else {}
+        )
         return blocks, normalise_replay_tool_names(
             bound_replay_payloads(
                 with_attachment_hints(
-                    self._render_history(combined),
+                    self._render_history(combined, **render_kwargs),
                     world_root=self._confinement_root,
                 )
             ),
@@ -9153,7 +9365,7 @@ class Session:
                 for tool in self._side_channel_tools()
             ),
             "messages": estimate_messages_tokens(
-                self._render_history(list(self._context.messages))
+                self._render_history(list(self._context.messages), read_only=True)
             ),
             # The EFFECTIVE model's window: the breakdown predicts whether the
             # NEXT request fits, and while a fallback serves that request goes
@@ -20727,7 +20939,7 @@ class Session:
         # mutable session state to a worker thread is how a snapshot tears. The
         # render is a list walk over messages already in memory; the tokenizing
         # of its text is the part that scales, and that still crosses.
-        rendered = self._render_history(list(self._context.messages))
+        rendered = self._render_history(list(self._context.messages), read_only=True)
 
         def count() -> int:
             total = sum(approx_text_tokens(text) for text in resolved)
@@ -32490,7 +32702,7 @@ class Session:
             # measured 2 sweeps in 142 boundaries and requests of 112 images.
             # Before the render below, so the bound reads the flushed history.
             await self._flush_stale_if_due(compaction_api, settings)
-            rendered = self._render_history(messages)
+            rendered = self._render_history(messages, read_only=True)
             # RADIENT SAVER (contract §7, agent review R-8): the contract says the
             # trigger "reads provider usage (now reduced), so compaction fires
             # later". It does not, here, ON PURPOSE: the gate takes
@@ -32503,13 +32715,22 @@ class Session:
             # behind it. Recorded under "Where the contract did not fit" in the
             # PR; firing later is an LO2 decision once the badge can show it.
             current_bound = compaction_api.messages_tokens_upper_bound(rendered)
+            wire_bytes = self._wire_bytes_of(compaction_api, rendered)
+            route_ratio = self._wire_route_cache_ratio()
+            default_wire_trigger = int(
+                getattr(compaction_api, "DEFAULT_WIRE_BYTES_TRIGGER", 16_000_000)
+            )
+            if wire_bytes > default_wire_trigger and route_ratio is None:
+                route_ratio = await self._stale_flush_cache_ratio()
             if not _should_compact(
                 compaction_api,
                 max(provider_reported, current_bound),
                 self.effective_model.context_window,
                 settings,
                 self._has_pending_advisory(settings),
-                self._wire_bytes_of(compaction_api, rendered),
+                wire_bytes,
+                model=self.effective_model,
+                cache_read_to_write_ratio=route_ratio,
             ):
                 # A background pass that just landed still has to reach the
                 # loop, or the run accumulator keeps the history the pass
@@ -32751,8 +32972,22 @@ class Session:
         if not callable(cleared):
             return True
         try:
-            rendered = self._render_history(list(self._context.messages))
-            return bool(cleared(self._wire_bytes_of(compaction_api, rendered), plan.settings))
+            rendered = self._render_history(list(self._context.messages), read_only=True)
+            cleared_kwargs: dict[str, Any] = {}
+            if _accepts_kwarg(cleared, "cache_read_to_write_ratio"):
+                model = getattr(self, "effective_model", None)
+                cleared_kwargs = {
+                    "model": model,
+                    "context_window": getattr(model, "context_window", None),
+                    "cache_read_to_write_ratio": self._wire_route_cache_ratio(),
+                }
+            return bool(
+                cleared(
+                    self._wire_bytes_of(compaction_api, rendered),
+                    plan.settings,
+                    **cleared_kwargs,
+                )
+            )
         except Exception:  # noqa: BLE001 — never let the band break turn bookkeeping
             logger.debug(
                 "wire recovery band check failed; allowing the continuation", exc_info=True
@@ -32790,13 +33025,28 @@ class Session:
             return self._wire_landing_bytes(compaction_api, plan.settings)
         return self._wire_band_bytes(compaction_api, plan.settings)
 
-    def _wire_trigger_bytes(self, compaction_api: Any, settings: Any) -> int | None:
+    def _wire_trigger_bytes(
+        self,
+        compaction_api: Any,
+        settings: Any,
+        *,
+        cache_ratio: float | None = None,
+    ) -> int | None:
         """The resolved soft byte trigger, or ``None`` (disabled / unresolvable)."""
         resolve: Any = getattr(compaction_api, "resolve_wire_bytes_trigger", None)
         if not callable(resolve):
             return None
         try:
-            trigger = resolve(settings)
+            kwargs: dict[str, Any] = {}
+            if _accepts_kwarg(resolve, "cache_read_to_write_ratio"):
+                model = getattr(self, "effective_model", None)
+                ratio = cache_ratio if cache_ratio is not None else self._wire_route_cache_ratio()
+                kwargs = {
+                    "model": model,
+                    "context_window": getattr(model, "context_window", None),
+                    "cache_read_to_write_ratio": ratio,
+                }
+            trigger = resolve(settings, **kwargs)
         except Exception:  # noqa: BLE001 — a ruler failure must not fail the pass
             logger.debug("wire trigger resolution failed; wire band skipped", exc_info=True)
             return None
@@ -32852,7 +33102,15 @@ class Session:
         if self._wire_trigger_bytes(compaction_api, settings) is None:
             return None
         try:
-            target: Any = landing(settings)
+            landing_kwargs: dict[str, Any] = {}
+            if _accepts_kwarg(landing, "cache_read_to_write_ratio"):
+                model = getattr(self, "effective_model", None)
+                landing_kwargs = {
+                    "model": model,
+                    "context_window": getattr(model, "context_window", None),
+                    "cache_read_to_write_ratio": self._wire_route_cache_ratio(),
+                }
+            target: Any = landing(settings, **landing_kwargs)
         except Exception:  # noqa: BLE001 — a ruler failure must not fail the pass
             logger.debug("wire landing resolution failed; wire band skipped", exc_info=True)
             return None
@@ -33095,6 +33353,198 @@ class Session:
             logger.debug("economic compaction: pricing failed", exc_info=True)
             return None
 
+    def _prepare_stale_flush_ratio_inputs(
+        self,
+    ) -> (
+        tuple[
+            Any,
+            str,
+            str,
+            int,
+            dict[str, Any],
+            dict[str, Any],
+            dict[str, Any],
+            bool,
+        ]
+        | None
+    ):
+        """Validate serving-route provenance and build ratio lookup inputs.
+
+        Shared by :meth:`_stale_flush_cache_ratio` (async full discovery) and
+        :meth:`_wire_route_cache_ratio` (sync memo/paint-registry lookup) so
+        the two can never disagree on fail-closed provenance rules.
+        """
+        model = getattr(self, "effective_model", None)
+        if model is None:
+            return None
+        idle_route = getattr(self, "_idle_cache_route", None)
+        provider, model_id = idle_route or (model.provider, model.model_id)
+        provider_id = str(provider or "")
+        model_name = str(model_id or "")
+        count = int(self._idle_gate_tokens() or 0)
+        if not provider_id or not model_name or count <= 0:
+            return None
+        from local_operator.compaction.idle import CACHE_TTL_1H_S
+        from local_operator.model.configure import (
+            _OPENAI_FAST_DOUBLE_MODELS,
+            _cache_tokens_are_inside_input,
+        )
+        from local_operator.providers.registry import credential_provider_id
+
+        is_openai = credential_provider_id(provider_id) == "openai"
+        provenance = self._economic_price_provenance(provider_id)
+        usage = getattr(self, "_last_usage", None)
+        if provenance is None:
+            if not is_openai:
+                return None
+            current_route = (str(model.provider), str(model.model_id))
+            if idle_route is not None and (str(idle_route[0]), str(idle_route[1])) != current_route:
+                return None
+            if (
+                usage is None
+                or usage.openai_service_tier is not None
+                or int(getattr(usage, "cache_read_tokens", 0) or 0) <= 0
+                or not _OPENAI_FAST_DOUBLE_MODELS.fullmatch(model_name)
+            ):
+                return None
+            # Verify ``_last_usage`` actually belongs to ``current_route``.
+            # ``set_model()``, failover route switches, and cold transcript
+            # resume all leave ``_idle_cache_route`` as ``None`` while keeping
+            # the departed route's ``_last_usage``; without checking the
+            # receipt's own stamp and ``_idle_cache_generation``, a cached
+            # foreign/non-double receipt (which also carries
+            # ``openai_service_tier=None``) would unlock large ceilings before
+            # the current OpenAI route has ever proved caching.
+            usage_provider = str(getattr(usage, "provider", None) or "")
+            usage_model_id = str(getattr(usage, "model_id", None) or "")
+            if (usage_provider and usage_provider != current_route[0]) or (
+                usage_model_id and usage_model_id != current_route[1]
+            ):
+                return None
+            if idle_route is None and not (usage_provider and usage_model_id):
+                # Unstamped (or partially stamped) usage cannot prove it came
+                # from ``current_route`` after an in-process route switch
+                # (which increments ``_idle_cache_generation``) or when seeded
+                # cold from a legacy transcript before any live turn has run.
+                if (
+                    getattr(self, "_idle_cache_generation", 0) > 0
+                    or getattr(self, "_resumed_last_usage", None) is usage
+                ):
+                    return None
+            provenance = {
+                "openai_service_tier": None,
+                "openai_long_context": bool(getattr(usage, "openai_long_context", False)),
+            }
+
+        inclusive = _cache_tokens_are_inside_input(provider_id)
+        ttl = float(getattr(self, "_idle_cache_ttl_s", None) or 0.0)
+        write_fields: dict[str, Any] = {"cache_write_tokens": count}
+        write_fields[
+            "cache_write_1h_tokens" if ttl >= CACHE_TTL_1H_S else "cache_write_5m_tokens"
+        ] = count
+        if inclusive:
+            write_fields["input_tokens"] = count
+        read_fields: dict[str, Any] = {"cache_read_tokens": count}
+        if inclusive:
+            read_fields["input_tokens"] = count
+
+        cache_key = (
+            provider_id,
+            model_name,
+            int(getattr(model, "context_window", 0) or 0),
+            int(getattr(self, "_idle_cache_generation", 0) or 0),
+            idle_route,
+            ttl >= CACHE_TTL_1H_S,
+            provenance.get("openai_service_tier"),
+            bool(provenance.get("openai_long_context", False)),
+            count,
+        )
+        return (
+            cache_key,
+            provider_id,
+            model_name,
+            count,
+            read_fields,
+            write_fields,
+            provenance,
+            is_openai,
+        )
+
+    @staticmethod
+    def _compute_stale_flush_cache_ratio_from_info(
+        provider_id: str,
+        info: Any,
+        count: int,
+        read_fields: dict[str, Any],
+        write_fields: dict[str, Any],
+        provenance: dict[str, Any],
+        is_openai: bool,
+    ) -> float | None:
+        from local_operator.model.configure import cost_for_usage
+
+        if not (info.input_price or info.output_price):
+            return None
+        read_usd = cost_for_usage(provider_id, info, Usage(**read_fields, **provenance))
+        input_usd = cost_for_usage(provider_id, info, Usage(input_tokens=count, **provenance))
+        if is_openai and provenance.get("openai_service_tier") is None:
+            # Unstamped OpenAI proxy receipts lack write-TTL provenance
+            # just like verified direct receipts; use the same conservative
+            # ``p_read / p_input`` upper bound rather than catalog 12h
+            # ``cache_writes_price``.
+            write_usd = input_usd
+        else:
+            try:
+                write_usd = cost_for_usage(provider_id, info, Usage(**write_fields, **provenance))
+            except ValueError:
+                if not is_openai:
+                    return None
+                write_usd = input_usd
+        write_ref = max(write_usd, input_usd)
+        if (
+            math.isfinite(read_usd)
+            and math.isfinite(write_ref)
+            and read_usd > 0.0
+            and write_ref > 0.0
+        ):
+            return read_usd / write_ref
+        return None
+
+    def _wire_route_cache_ratio(self) -> float | None:
+        """Non-blocking verified ``cache_read / cache_write`` ratio for wire sizing.
+
+        Reuses the memo populated by :meth:`_stale_flush_cache_ratio` when its
+        route/provenance key matches, and falls back to the zero-I/O in-memory
+        :func:`resolve_model_info_paint` lookup so sync render/trigger callers
+        never block on disk or network discovery. Unpriced or unverified routes
+        fail closed to ``None``.
+        """
+        try:
+            prepared = self._prepare_stale_flush_ratio_inputs()
+            if prepared is None:
+                return None
+            (
+                cache_key,
+                provider_id,
+                model_name,
+                count,
+                read_fields,
+                write_fields,
+                provenance,
+                is_openai,
+            ) = prepared
+            cached = getattr(self, "_route_cache_ratio_cache", None)
+            if cached is not None and cached[0] == cache_key:
+                return cached[1]
+            from local_operator.model.configure import resolve_model_info_paint
+
+            info, _hit = resolve_model_info_paint(provider_id, model_name)
+            return self._compute_stale_flush_cache_ratio_from_info(
+                provider_id, info, count, read_fields, write_fields, provenance, is_openai
+            )
+        except Exception:  # noqa: BLE001 - a pricing failure must fail closed, never break render
+            logger.debug("wire route cache ratio lookup failed", exc_info=True)
+            return None
+
     async def _stale_flush_cache_ratio(self) -> float | None:
         """Serving-route ``cache_read / cache_write`` rate ratio, or ``None``.
 
@@ -33127,121 +33577,34 @@ class Session:
         ``_OPENAI_FAST_DOUBLE_MODELS``, and live wire usage proves
         ``cache_read_tokens > 0`` (the serving proxy actually caches prompts).
         """
-        provider, model_id = self._idle_cache_route or (
-            self.effective_model.provider,
-            self.effective_model.model_id,
-        )
-        provider_id = str(provider or "")
-        model_name = str(model_id or "")
-        count = int(self._idle_gate_tokens() or 0)
-        if not provider_id or not model_name or count <= 0:
+        prepared = self._prepare_stale_flush_ratio_inputs()
+        if prepared is None:
             return None
-        from local_operator.compaction.idle import CACHE_TTL_1H_S
-        from local_operator.model.configure import (
-            _OPENAI_FAST_DOUBLE_MODELS,
-            _cache_tokens_are_inside_input,
-            cost_for_usage,
-            resolve_model_info,
-        )
-        from local_operator.providers.registry import credential_provider_id
-
-        is_openai = credential_provider_id(provider_id) == "openai"
-        provenance = self._economic_price_provenance(provider_id)
-        if provenance is None:
-            if not is_openai:
-                return None
-            current_route = (
-                str(self.effective_model.provider),
-                str(self.effective_model.model_id),
-            )
-            route = self._idle_cache_route
-            if route is not None and (str(route[0]), str(route[1])) != current_route:
-                return None
-            usage = self._last_usage
-            if (
-                usage is None
-                or usage.openai_service_tier is not None
-                or int(getattr(usage, "cache_read_tokens", 0) or 0) <= 0
-                or not _OPENAI_FAST_DOUBLE_MODELS.fullmatch(model_name)
-            ):
-                return None
-            # Verify ``_last_usage`` actually belongs to ``current_route``.
-            # ``set_model()``, failover route switches, and cold transcript
-            # resume all leave ``_idle_cache_route`` as ``None`` while keeping
-            # the departed route's ``_last_usage``; without checking the
-            # receipt's own stamp and ``_idle_cache_generation``, a cached
-            # foreign/non-double receipt (which also carries
-            # ``openai_service_tier=None``) would unlock large ceilings before
-            # the current OpenAI route has ever proved caching.
-            usage_provider = str(getattr(usage, "provider", None) or "")
-            usage_model_id = str(getattr(usage, "model_id", None) or "")
-            if (usage_provider and usage_provider != current_route[0]) or (
-                usage_model_id and usage_model_id != current_route[1]
-            ):
-                return None
-            if route is None and not (usage_provider and usage_model_id):
-                # Unstamped (or partially stamped) usage cannot prove it came
-                # from ``current_route`` after an in-process route switch
-                # (which increments ``_idle_cache_generation``) or when seeded
-                # cold from a legacy transcript before any live turn has run.
-                if (
-                    getattr(self, "_idle_cache_generation", 0) > 0
-                    or getattr(self, "_resumed_last_usage", None) is usage
-                ):
-                    return None
-            provenance = {
-                "openai_service_tier": None,
-                "openai_long_context": bool(getattr(usage, "openai_long_context", False)),
-            }
-
-        inclusive = _cache_tokens_are_inside_input(provider_id)
-        ttl = float(self._idle_cache_ttl_s or 0.0)
-        write_fields: dict[str, Any] = {"cache_write_tokens": count}
-        write_fields[
-            "cache_write_1h_tokens" if ttl >= CACHE_TTL_1H_S else "cache_write_5m_tokens"
-        ] = count
-        if inclusive:
-            write_fields["input_tokens"] = count
-        read_fields: dict[str, Any] = {"cache_read_tokens": count}
-        if inclusive:
-            read_fields["input_tokens"] = count
+        (
+            cache_key,
+            provider_id,
+            model_name,
+            count,
+            read_fields,
+            write_fields,
+            provenance,
+            is_openai,
+        ) = prepared
+        from local_operator.model.configure import resolve_model_info
 
         def lookup() -> float | None:
             info = resolve_model_info(provider_id, model_name)
-            if not (info.input_price or info.output_price):
-                return None
-            read_usd = cost_for_usage(provider_id, info, Usage(**read_fields, **provenance))
-            input_usd = cost_for_usage(provider_id, info, Usage(input_tokens=count, **provenance))
-            if is_openai and provenance.get("openai_service_tier") is None:
-                # Unstamped OpenAI proxy receipts lack write-TTL provenance
-                # just like verified direct receipts; use the same conservative
-                # ``p_read / p_input`` upper bound rather than catalog 12h
-                # ``cache_writes_price``.
-                write_usd = input_usd
-            else:
-                try:
-                    write_usd = cost_for_usage(
-                        provider_id, info, Usage(**write_fields, **provenance)
-                    )
-                except ValueError:
-                    if not is_openai:
-                        return None
-                    write_usd = input_usd
-            write_ref = max(write_usd, input_usd)
-            if (
-                math.isfinite(read_usd)
-                and math.isfinite(write_ref)
-                and read_usd > 0.0
-                and write_ref > 0.0
-            ):
-                return read_usd / write_ref
-            return None
+            return self._compute_stale_flush_cache_ratio_from_info(
+                provider_id, info, count, read_fields, write_fields, provenance, is_openai
+            )
 
         try:
-            return await asyncio.to_thread(lookup)
+            ratio = await asyncio.to_thread(lookup)
         except Exception:  # noqa: BLE001 - an optimization never breaks a sweep
             logger.debug("stale flush: cache-ratio pricing failed", exc_info=True)
             return None
+        self._route_cache_ratio_cache = (cache_key, ratio)
+        return ratio
 
     def _economic_price_provenance(self, provider: str) -> dict[str, Any] | None:
         """Only carry a tariff stamp from the route that actually served it."""
@@ -33796,6 +34159,7 @@ class Session:
         self._idle_cache_route = None
         self._idle_cache_ttl_s = None
         self._idle_cache_anchor_ms = 0
+        self._route_cache_ratio_cache = None
 
     def _invalidate_idle_cache_route(self, model: ModelSpec) -> None:
         if self._idle_cache_route != (model.provider, model.model_id):
@@ -34387,10 +34751,22 @@ class Session:
         return usage
 
     def _in_turn_keepalive_interval_s(self) -> float:
-        """Interval between Gemini 4+ in-turn keep-alive pings (test seam)."""
+        """Interval between in-turn keep-alive pings for the active model family (test seam)."""
         from local_operator.compaction import keepalive
 
+        schedule = keepalive.in_turn_keepalive_schedule(self._model.model_id)
+        if schedule is not None:
+            return schedule[0]
         return keepalive.GEMINI_IN_TURN_KEEPALIVE_INTERVAL_S
+
+    def _in_turn_keepalive_max_pings(self) -> int:
+        """Maximum in-turn keep-alive pings per tool batch for the active model family."""
+        from local_operator.compaction import keepalive
+
+        schedule = keepalive.in_turn_keepalive_schedule(self._model.model_id)
+        if schedule is not None:
+            return schedule[1]
+        return keepalive.GEMINI_IN_TURN_KEEPALIVE_MAX_PINGS
 
     @staticmethod
     def _in_turn_keepalive_env_disabled() -> bool:
@@ -34462,6 +34838,9 @@ class Session:
             or 0
         )
         cached_tokens = int(usage.cache_read_tokens or 0) if usage is not None else 0
+        cache_ttl_s = _idle_cache_ttl_from_usage(usage) if usage is not None else None
+        if cache_ttl_s is None:
+            cache_ttl_s = self._idle_cache_ttl_s
         decision = keepalive.in_turn_keepalive_decision(
             model_id=self._model.model_id,
             context_tokens=context_tokens,
@@ -34469,6 +34848,7 @@ class Session:
             saver_active=self._keepalive_saver_active(),
             env_disabled=self._in_turn_keepalive_env_disabled(),
             mode=mode,
+            cache_ttl_s=cache_ttl_s,
         )
         if not decision.ok:
             logger.debug("in-turn cache keep-alive skipped: %s", decision.reason)
@@ -34511,19 +34891,20 @@ class Session:
             await asyncio.gather(task, return_exceptions=True)
 
     async def _in_turn_keepalive_loop(self, expected_route: tuple[str, str, str | None]) -> None:
-        """Periodically ping Gemini 4+'s prompt cache while a tool batch runs.
+        """Periodically ping the prompt cache while a tool batch runs.
 
-        Bounded to ``GEMINI_IN_TURN_KEEPALIVE_MAX_PINGS`` pings spaced by
-        ``GEMINI_IN_TURN_KEEPALIVE_INTERVAL_S`` (4 min), with a 50 % cache-read
-        circuit-breaker so a cold cache never triggers a second cold write.
-        Total: any provider error or timeout ends the loop silently without
-        ever failing or delaying the live tool turn.
+        Bounded to the model family's max pings (4 for Gemini 4+ at 240 s and
+        Anthropic 5m caches at 230 s), with a 50 % cache-read circuit-breaker
+        so a cold cache never triggers a second cold write. Total: any provider
+        error or timeout ends the loop silently without ever failing or
+        delaying the live tool turn.
         """
         from local_operator.compaction import api as compaction_api
         from local_operator.compaction import keepalive
 
         try:
-            for ping_idx in range(keepalive.GEMINI_IN_TURN_KEEPALIVE_MAX_PINGS):
+            max_pings = self._in_turn_keepalive_max_pings()
+            for ping_idx in range(max_pings):
                 await asyncio.sleep(self._in_turn_keepalive_interval_s())
                 if (
                     self._disposed
@@ -34609,14 +34990,32 @@ class Session:
                 finally:
                     if self._in_turn_keepalive_signal is sig:
                         self._in_turn_keepalive_signal = None
-                if usage is None or usage.input_tokens <= 0:
+                if usage is None:
                     logger.info(
                         "in-turn cache keep-alive ping %d: no usage reported; stopping",
                         ping_idx + 1,
                     )
                     break
                 read = int(usage.cache_read_tokens or 0)
-                inp = int(usage.input_tokens)
+                raw_inp = int(usage.input_tokens or 0)
+                write = int(usage.cache_write_tokens or 0)
+                # Normalize across inclusive-input providers (Gemini:
+                # ``input_tokens`` already includes ``cache_read_tokens``) and
+                # exclusive-input providers (Anthropic/Bedrock: ``input_tokens``
+                # counts only uncached tail tokens while ``context_tokens`` is
+                # ``input + cache_read + cache_write``).
+                if usage.context_tokens:
+                    inp = int(usage.context_tokens)
+                elif write > 0 or raw_inp < read:
+                    inp = raw_inp + read + write
+                else:
+                    inp = raw_inp
+                if inp <= 0:
+                    logger.info(
+                        "in-turn cache keep-alive ping %d: no usage reported; stopping",
+                        ping_idx + 1,
+                    )
+                    break
                 logger.info(
                     "in-turn cache keep-alive ping %d: cache_read=%d input=%d",
                     ping_idx + 1,
@@ -35020,10 +35419,18 @@ class Session:
             default_max_request_images = int(
                 getattr(compaction_api, "STALE_FLUSH_MAX_REQUEST_IMAGES", 50)
             )
+            default_wire_trigger_share = float(
+                getattr(compaction_api, "STALE_FLUSH_WIRE_TRIGGER_SHARE", 0.65)
+            )
             context_window = getattr(model, "context_window", None)
-            wire_trigger = self._wire_trigger_bytes(compaction_api, settings) or 0
             route_resolver: Any = getattr(compaction_api, "stale_flush_ceilings_for_route", None)
             ceilings_resolver: Any = getattr(compaction_api, "stale_flush_ceilings_for_model", None)
+            share_resolver: Any = getattr(
+                compaction_api, "stale_flush_wire_trigger_share_for_route", None
+            )
+            default_wire_check: Any = getattr(
+                compaction_api, "wire_bytes_settings_are_default", None
+            )
             due_extra: dict[str, Any] = {}
             cache_ratio: float | None = None
             if callable(route_resolver):
@@ -35076,6 +35483,20 @@ class Session:
                     due, "max_request_images"
                 ):
                     due_extra["max_request_images"] = max_request_images
+                wire_settings_default = (
+                    bool(default_wire_check(settings)) if callable(default_wire_check) else False
+                )
+                if wire_settings_default and callable(share_resolver):
+                    resolved_share_raw: Any = share_resolver(
+                        model=model,
+                        context_window=context_window,
+                        cache_read_to_write_ratio=cache_ratio,
+                    )
+                    resolved_share = float(resolved_share_raw)
+                    if resolved_share != default_wire_trigger_share and _accepts_kwarg(
+                        due, "wire_trigger_share"
+                    ):
+                        due_extra["wire_trigger_share"] = resolved_share
             elif callable(ceilings_resolver):
                 resolved_ceilings: Any = ceilings_resolver(model)
                 max_frames, max_text_bytes = resolved_ceilings
@@ -35084,6 +35505,9 @@ class Session:
                         due_extra["max_frames"] = max_frames
                     if _accepts_kwarg(due, "max_text_bytes"):
                         due_extra["max_text_bytes"] = max_text_bytes
+            wire_trigger = (
+                self._wire_trigger_bytes(compaction_api, settings, cache_ratio=cache_ratio) or 0
+            )
             reason_fn: Any = getattr(compaction_api, "stale_flush_reason", None)
             use_reason = False
             if callable(reason_fn):
@@ -35426,6 +35850,12 @@ class Session:
             # avoid. ``should_compact`` stays monotonic in this argument, so
             # the upper-bound proof on the token side is unaffected.
             wire_bytes = self._wire_bytes_of(compaction_api, llm_history)
+            route_ratio = self._wire_route_cache_ratio()
+            default_wire_trigger = int(
+                getattr(compaction_api, "DEFAULT_WIRE_BYTES_TRIGGER", 16_000_000)
+            )
+            if wire_bytes > default_wire_trigger and route_ratio is None:
+                route_ratio = await self._stale_flush_cache_ratio()
             if not _should_compact(
                 compaction_api,
                 compaction_api.compaction_context_tokens(provider_reported, bound),
@@ -35433,6 +35863,8 @@ class Session:
                 settings,
                 advisory_ok,
                 wire_bytes,
+                model=self.effective_model,
+                cache_read_to_write_ratio=route_ratio,
             ):
                 return CompactionOutcome(ran=False, reason="below_threshold")
 
@@ -35456,6 +35888,8 @@ class Session:
             settings,
             advisory_ok,
             self._wire_bytes_of(compaction_api, llm_history),
+            model=self.effective_model,
+            cache_read_to_write_ratio=self._wire_route_cache_ratio(),
         ):
             return CompactionOutcome(ran=False, reason="below_threshold")
 
@@ -36569,6 +37003,12 @@ class Session:
             excerpt_memo = getattr(self, "_bridge_excerpt_memo", None)
             if excerpt_memo is not None:
                 excerpt_memo.clear()
+            # Compaction starts a new wire epoch: drop frozen duplicate-frame
+            # wire elisions so any canonical image that survived in ``kept``
+            # after its prior anchor was compacted away rematerializes cleanly.
+            dup_elisions = getattr(self, "_duplicate_frame_wire_elisions", None)
+            if dup_elisions is not None:
+                dup_elisions.clear()
             # The advisory-guidance memo (``BridgeRuntime.advised_guidance``)
             # records "this session's context already shows that note". The
             # summary just replaced the tool results that carried it, so the
@@ -36873,7 +37313,8 @@ class Session:
             trigger_bytes = self._wire_trigger_bytes(compaction_api, plan.settings) or 0
             before = self._wire_bytes_of(compaction_api, plan.llm_history)
             after = self._wire_bytes_of(
-                compaction_api, self._render_history(list(self._context.messages))
+                compaction_api,
+                self._render_history(list(self._context.messages), read_only=True),
             )
             over_bytes = trigger_bytes > 0 and before > trigger_bytes
             # The token term by itself, without advice: the resolved threshold,
@@ -36941,6 +37382,8 @@ class Session:
             settings,
             False,
             wire_bytes,
+            model=self.effective_model,
+            cache_read_to_write_ratio=self._wire_route_cache_ratio(),
         )
 
     def _pass_may_run_off_the_turn(self, plan: _CompactionPlan) -> bool:

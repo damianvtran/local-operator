@@ -328,3 +328,232 @@ def test_the_legacy_ceiling_key_is_still_respected_over_the_new_default():
     s = CompactionSettings.model_validate({"max_threshold_tokens": 600_000})
     assert s.threshold_tokens == 600_000
     assert resolve_threshold_tokens(1_000_000, s) == 600_000
+
+
+def test_provider_aware_wire_bytes_headroom_and_explicit_user_overrides():
+    """Verified >=10x large-window routes unlock provider-aware wire-byte headroom,
+    while unknown/small-window/low-discount routes and explicit user settings stay
+    strictly on legacy defaults or user-configured values."""
+    import types
+
+    from local_operator.compaction.thresholds import (
+        DEFAULT_WIRE_BYTES_BUDGET,
+        DEFAULT_WIRE_BYTES_TRIGGER,
+        LARGE_WINDOW_WIRE_BYTES_TRIGGER,
+        OPENAI_LARGE_WINDOW_WIRE_BYTES_BUDGET,
+        OPENAI_LARGE_WINDOW_WIRE_BYTES_TRIGGER,
+        cleared_wire_headroom,
+        resolve_wire_bytes_budget,
+        resolve_wire_bytes_trigger,
+        wire_bytes_settings_are_default,
+        wire_landing_bytes,
+    )
+
+    assert DEFAULT_WIRE_BYTES_BUDGET == 24_000_000
+    assert DEFAULT_WIRE_BYTES_TRIGGER == 16_000_000
+    assert LARGE_WINDOW_WIRE_BYTES_TRIGGER == 20_000_000
+    assert OPENAI_LARGE_WINDOW_WIRE_BYTES_BUDGET == 36_000_000
+    assert OPENAI_LARGE_WINDOW_WIRE_BYTES_TRIGGER == 28_000_000
+
+    anthropic_1m = types.SimpleNamespace(provider="anthropic", model_id="claude-sonnet-5-5")
+    gemini_1m = types.SimpleNamespace(provider="google", model_id="gemini-4-neon")
+    openai_sol = types.SimpleNamespace(provider="openai", model_id="gpt-6.2-sol")
+    openai_device = types.SimpleNamespace(provider="openai-device", model_id="gpt-6.2-sol")
+    openai_key = types.SimpleNamespace(provider="openai-api-key", model_id="gpt-6.2-sol")
+    openrouter_sol = types.SimpleNamespace(provider="openrouter", model_id="openai/gpt-6.2-sol")
+
+    default_settings = CompactionSettings()
+    assert wire_bytes_settings_are_default(default_settings) is True
+
+    # Legacy 1-arg call stays byte-identical.
+    assert resolve_wire_bytes_budget(default_settings) == 24_000_000
+    assert resolve_wire_bytes_trigger(default_settings) == 16_000_000
+
+    # Large-window non-OpenAI (>=1M, ratio <= 0.10): budget 24 MB, trigger 20 MB.
+    for model, window, ratio in (
+        (anthropic_1m, 1_000_000, 0.08),
+        (gemini_1m, 1_048_576, 0.05),
+        (openrouter_sol, 1_050_000, 0.10),
+    ):
+        assert (
+            resolve_wire_bytes_budget(
+                default_settings,
+                model=model,
+                context_window=window,
+                cache_read_to_write_ratio=ratio,
+            )
+            == 24_000_000
+        )
+        assert (
+            resolve_wire_bytes_trigger(
+                default_settings,
+                model=model,
+                context_window=window,
+                cache_read_to_write_ratio=ratio,
+            )
+            == 20_000_000
+        )
+        assert (
+            should_compact(
+                100_000,
+                window,
+                default_settings,
+                wire_bytes=19_500_000,
+                model=model,
+                cache_read_to_write_ratio=ratio,
+            )
+            is False
+        )
+        assert (
+            should_compact(
+                100_000,
+                window,
+                default_settings,
+                wire_bytes=20_000_001,
+                model=model,
+                cache_read_to_write_ratio=ratio,
+            )
+            is True
+        )
+        assert (
+            wire_landing_bytes(
+                default_settings,
+                model=model,
+                context_window=window,
+                cache_read_to_write_ratio=ratio,
+            )
+            == 10_000_000
+        )
+        assert (
+            cleared_wire_headroom(
+                16_000_000,
+                default_settings,
+                model=model,
+                context_window=window,
+                cache_read_to_write_ratio=ratio,
+            )
+            is True
+        )
+
+    # Large-window first-party OpenAI (>=400k, ratio <= 0.10): budget 36 MB, trigger 28 MB.
+    for model in (openai_sol, openai_device, openai_key):
+        for window in (400_000, 872_000, 1_050_000):
+            assert (
+                resolve_wire_bytes_budget(
+                    default_settings,
+                    model=model,
+                    context_window=window,
+                    cache_read_to_write_ratio=0.05,
+                )
+                == 36_000_000
+            )
+            assert (
+                resolve_wire_bytes_trigger(
+                    default_settings,
+                    model=model,
+                    context_window=window,
+                    cache_read_to_write_ratio=0.05,
+                )
+                == 28_000_000
+            )
+            assert (
+                should_compact(
+                    100_000,
+                    window,
+                    default_settings,
+                    wire_bytes=27_500_000,
+                    model=model,
+                    cache_read_to_write_ratio=0.05,
+                )
+                is False
+            )
+            assert (
+                should_compact(
+                    100_000,
+                    window,
+                    default_settings,
+                    wire_bytes=28_000_001,
+                    model=model,
+                    cache_read_to_write_ratio=0.05,
+                )
+                is True
+            )
+
+    # Small windows, non-OpenAI <1M, or bad/unverified ratios fail closed to 24 MB / 16 MB.
+    for model, window, ratio in (
+        (anthropic_1m, 200_000, 0.08),
+        (anthropic_1m, 872_000, 0.08),
+        (openrouter_sol, 872_000, 0.05),
+        (openai_sol, 399_999, 0.05),
+        (openai_sol, 872_000, None),
+        (openai_sol, 872_000, 0.0),
+        (openai_sol, 872_000, -0.05),
+        (openai_sol, 872_000, 0.11),
+        (openai_sol, 872_000, float("nan")),
+        (openai_sol, 872_000, float("inf")),
+        (None, 872_000, 0.05),
+    ):
+        assert (
+            resolve_wire_bytes_budget(
+                default_settings,
+                model=model,
+                context_window=window,
+                cache_read_to_write_ratio=ratio,
+            )
+            == 24_000_000
+        )
+        assert (
+            resolve_wire_bytes_trigger(
+                default_settings,
+                model=model,
+                context_window=window,
+                cache_read_to_write_ratio=ratio,
+            )
+            == 16_000_000
+        )
+
+    # Explicit user overrides (even pinning legacy defaults) are ALWAYS honoured.
+    pinned_trigger = CompactionSettings(wire_bytes_trigger=16_000_000)
+    assert wire_bytes_settings_are_default(pinned_trigger) is False
+    assert (
+        resolve_wire_bytes_trigger(
+            pinned_trigger,
+            model=openai_sol,
+            context_window=872_000,
+            cache_read_to_write_ratio=0.05,
+        )
+        == 16_000_000
+    )
+    pinned_budget = CompactionSettings(wire_bytes_budget=24_000_000)
+    assert wire_bytes_settings_are_default(pinned_budget) is False
+    assert (
+        resolve_wire_bytes_budget(
+            pinned_budget,
+            model=openai_sol,
+            context_window=872_000,
+            cache_read_to_write_ratio=0.05,
+        )
+        == 24_000_000
+    )
+    # Clamping still applies when user sets a tighter custom budget than route trigger.
+    tight_budget = CompactionSettings(wire_bytes_budget=18_000_000)
+    assert (
+        resolve_wire_bytes_trigger(
+            tight_budget,
+            model=anthropic_1m,
+            context_window=1_000_000,
+            cache_read_to_write_ratio=0.08,
+        )
+        == 18_000_000
+    )
+    # Disabled trigger stays disabled.
+    disabled = CompactionSettings(wire_bytes_trigger=0)
+    assert (
+        resolve_wire_bytes_trigger(
+            disabled,
+            model=openai_sol,
+            context_window=872_000,
+            cache_read_to_write_ratio=0.05,
+        )
+        == 0
+    )

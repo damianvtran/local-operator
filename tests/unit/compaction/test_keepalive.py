@@ -272,23 +272,100 @@ def _in_turn(**overrides: Any) -> keepalive.KeepaliveDecision:
         # Cold threshold boundary: 128k inclusive when cached_tokens <= 0.
         ({"context_tokens": 128_000, "cached_tokens": 0}, "ok"),
         ({"context_tokens": 127_999, "cached_tokens": 0}, "not_warm"),
-        # Unsupported models (non-Gemini, Gemini <4, Gemma, empty).
-        ({"model_id": "claude-opus-4-6"}, "unsupported_model"),
+        # Anthropic Claude 5-minute prompt caches across providers.
+        ({"model_id": "claude-sonnet-5-5", "context_tokens": 40_000, "cached_tokens": 1}, "ok"),
+        (
+            {
+                "model_id": "claude-opus-4-6",
+                "context_tokens": 189_000,
+                "cached_tokens": 180_000,
+                "cache_ttl_s": 300.0,
+            },
+            "ok",
+        ),
+        (
+            {
+                "model_id": "anthropic/claude-sonnet-5-5",
+                "context_tokens": 100_000,
+                "cached_tokens": 90_000,
+                "cache_ttl_s": None,
+            },
+            "ok",
+        ),
+        (
+            {
+                "model_id": "us.anthropic.claude-sonnet-4-6-v1:0",
+                "context_tokens": 80_000,
+                "cached_tokens": 75_000,
+            },
+            "ok",
+        ),
+        # Anthropic 1h TTL does NOT expire during a 4-minute tool wait -> long_ttl.
+        (
+            {
+                "model_id": "claude-sonnet-5-5",
+                "context_tokens": 200_000,
+                "cached_tokens": 180_000,
+                "cache_ttl_s": 3600.0,
+            },
+            "long_ttl",
+        ),
+        (
+            {
+                "model_id": "claude-opus-5-5",
+                "context_tokens": 200_000,
+                "cached_tokens": 180_000,
+                "cache_ttl_s": 301.0,
+            },
+            "long_ttl",
+        ),
+        # Anthropic below 40k context or cold (cached_tokens == 0) never fires.
+        (
+            {
+                "model_id": "claude-sonnet-5-5",
+                "context_tokens": 39_999,
+                "cached_tokens": 35_000,
+                "cache_ttl_s": 300.0,
+            },
+            "below_min_context",
+        ),
+        (
+            {
+                "model_id": "claude-sonnet-5-5",
+                "context_tokens": 200_000,
+                "cached_tokens": 0,
+                "cache_ttl_s": 300.0,
+            },
+            "not_warm",
+        ),
+        # Unsupported models (OpenAI, Gemini <4, Gemma, empty).
         ({"model_id": "gpt-5.4"}, "unsupported_model"),
+        ({"model_id": "gpt-6.2-sol"}, "unsupported_model"),
         ({"model_id": "gemini-3.8-flash"}, "unsupported_model"),
         ({"model_id": "gemini-2.5-pro"}, "unsupported_model"),
         ({"model_id": "google/gemma-4-27b-it"}, "unsupported_model"),
         ({"model_id": ""}, "unsupported_model"),
         # Rejection precedence: env_disabled > mode_off > saver_active > unsupported_model.
         ({"env_disabled": True, "mode": "off", "saver_active": True}, "env_disabled"),
-        ({"mode": "off", "saver_active": True, "model_id": "claude-opus-4-6"}, "mode_off"),
-        ({"saver_active": True, "model_id": "claude-opus-4-6"}, "saver_active"),
+        ({"mode": "off", "saver_active": True, "model_id": "gpt-5.4"}, "mode_off"),
+        ({"saver_active": True, "model_id": "gpt-5.4"}, "saver_active"),
     ],
 )
 def test_in_turn_keepalive_decision_table(overrides: dict[str, Any], reason: str) -> None:
     decision = _in_turn(**overrides)
     assert decision.reason == reason
     assert decision.ok is (reason == "ok")
+
+
+def test_in_turn_keepalive_schedule_per_family() -> None:
+    assert keepalive.ANTHROPIC_5M_IN_TURN_KEEPALIVE_INTERVAL_S == 230.0
+    assert keepalive.ANTHROPIC_5M_IN_TURN_KEEPALIVE_MIN_CONTEXT_TOKENS == 40_000
+    assert keepalive.ANTHROPIC_5M_IN_TURN_KEEPALIVE_MAX_PINGS == 4
+    assert keepalive.in_turn_keepalive_schedule("gemini-4-neon") == (240.0, 4)
+    assert keepalive.in_turn_keepalive_schedule("claude-sonnet-5-5") == (230.0, 4)
+    assert keepalive.in_turn_keepalive_schedule("us.anthropic.claude-opus-5-5-v1:0") == (230.0, 4)
+    assert keepalive.in_turn_keepalive_schedule("gpt-6.2-sol") is None
+    assert keepalive.in_turn_keepalive_schedule("gemini-3.8-flash") is None
 
 
 def test_keepalive_module_preserves_import_isolation() -> None:
@@ -302,10 +379,14 @@ def test_keepalive_module_preserves_import_isolation() -> None:
     probe = (
         "import json, sys;"
         "from local_operator.compaction import keepalive;"
-        "d = keepalive.in_turn_keepalive_decision("
+        "d_claude = keepalive.in_turn_keepalive_decision("
         "model_id='claude-opus-4-6', context_tokens=200_000, cached_tokens=180_000, "
+        "saver_active=False, cache_ttl_s=300.0);"
+        "assert d_claude == keepalive.KeepaliveDecision(True, 'ok');"
+        "d_gpt = keepalive.in_turn_keepalive_decision("
+        "model_id='gpt-5.4', context_tokens=200_000, cached_tokens=180_000, "
         "saver_active=False);"
-        "assert d == keepalive.KeepaliveDecision(False, 'unsupported_model');"
+        "assert d_gpt == keepalive.KeepaliveDecision(False, 'unsupported_model');"
         "print(json.dumps(sorted(sys.modules)))"
     )
     completed = subprocess.run(

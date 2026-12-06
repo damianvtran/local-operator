@@ -373,6 +373,14 @@ class ImageContent(BaseModel):
     #: never emit this bookkeeping object, exactly as they never emit
     #: ``marker``.
     captured_frame: CapturedFrame | None = None
+    #: SHA-256 hex digest of the PRE-COMPRESSION original image bytes when
+    #: stamped by a capture producer (e.g. ``mcp/tool_bridge.py`` before
+    #: optional PNG->JPEG wire compression). Used by ``Session`` to elide
+    #: consecutive byte-identical frames on the same ``(producer_scope,
+    #: stream_id)`` in the outbound wire projection while preserving canonical
+    #: pixels in durable history. Omitted from dumps while unset so pre-existing
+    #: image rows stay byte-identical; never emitted on provider wires.
+    source_sha256: str | None = Field(default=None, min_length=64, max_length=64)
     #: The file's ABSOLUTE ORIGIN PATH, when the client had one (a drag from
     #: Finder, a picked file). Provenance and display only: no provider
     #: serializer reads it, and it is persisted so history can show where the
@@ -398,6 +406,8 @@ class ImageContent(BaseModel):
         if isinstance(data, dict):
             if data.get("captured_frame") is None:
                 data.pop("captured_frame", None)
+            if data.get("source_sha256") is None:
+                data.pop("source_sha256", None)
             if data.get("path") is None:
                 data.pop("path", None)
         return data
