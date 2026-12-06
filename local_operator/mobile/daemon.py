@@ -6117,7 +6117,7 @@ class MobileDaemon:
         await self._maybe_arm_push_lane()
         push_worker = self.push_worker
         if push_worker is not None:
-            await self._refresh_push_count()
+            await self._maybe_refresh_push_count_on_scan()
             try:
                 # BOUNDED (review round 1, m3). The transport is required to
                 # bound its own call — that is stated where the Protocol is — and
@@ -6148,6 +6148,25 @@ class MobileDaemon:
                 )
             except Exception:  # noqa: BLE001 — a push fault must not cost the tick
                 logger.warning("push heartbeat failed", exc_info=True)
+
+    async def _maybe_refresh_push_count_on_scan(self) -> None:
+        """Scan-loop gate around :meth:`_refresh_push_count`.
+
+        Direct calls to :meth:`_refresh_push_count` execute unconditionally so
+        callers and bare-daemon unit tests get full revision/retry semantics.
+        On the periodic scan loop, when neither ``push_lane`` nor
+        ``push_worker`` is armed and no phone list subscriber is attached, mark
+        summaries dirty and return WITHOUT advancing ``_push_count_revision``
+        so late-arming or a new subscriber rebuilds on the very next tick.
+        """
+        if (
+            self.push_lane is None
+            and getattr(self, "push_worker", None) is None
+            and not self.table.list_subscribers
+        ):
+            self.table._summaries_dirty = True
+            return
+        await self._refresh_push_count()
 
     async def _refresh_push_count(self) -> None:
         """Rebuild the listing snapshot the push count reads, when it can have moved.
@@ -6189,17 +6208,6 @@ class MobileDaemon:
         try:
             revision = await asyncio.to_thread(AttentionStore().revision)
             if revision == self._push_count_revision:
-                return
-            if (
-                self.push_lane is None
-                and getattr(self, "push_worker", None) is None
-                and not self.table.list_subscribers
-            ):
-                # Nobody is reading badges or receiving push counts: mark dirty
-                # and return WITHOUT advancing ``_push_count_revision`` so
-                # late-arming ``push_lane`` (or a new list subscriber) rebuilds
-                # ``listing_unread_count()`` on the very next tick.
-                self.table._summaries_dirty = True
                 return
             self.table.invalidate_summaries_cache()
             await self.table.summaries()

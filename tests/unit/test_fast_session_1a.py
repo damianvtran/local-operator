@@ -27,9 +27,10 @@ def test_watchdog_defaults_and_reaper_grace(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setenv(process.DEBUG_STACKS_ENV, "1")
     assert process.debug_stacks_enabled() is True
     assert sw.EVIDENCE_POLL_S == 5.0
-    assert process.REAP_CHECK_S == 1.0
-    assert process.PROBE_DEFER_BOUND == 60
-    # Wall-clock grace stays identical to the historical 240 * 0.25 s = 60 s.
+    assert process.REAP_CHECK_S == 0.25
+    assert process._IDLE_REAP_CHECK_S == 1.0
+    assert process.PROBE_DEFER_BOUND == 240
+    # Wall-clock grace stays identical to the frozen 240 * 0.25 s = 60 s.
     assert process.REAP_CHECK_S * process.PROBE_DEFER_BOUND == pytest.approx(60.0)
 
 
@@ -1037,23 +1038,30 @@ def test_mobile_daemon_status_meta_pending_and_late_arm_push_count(
     fake_daemon.table = _FakeTable()
 
     async def _run() -> None:
-        await md.MobileDaemon._refresh_push_count(fake_daemon)
+        await md.MobileDaemon._maybe_refresh_push_count_on_scan(fake_daemon)
         assert fake_daemon.table._summaries_dirty is True
         assert fake_daemon._push_count_revision is None
         assert rebuilt == 0
-        # Bare injected push_worker should NOT be skipped.
+        # Bare injected push_worker should NOT be skipped on scan.
         fake_daemon.push_worker = object()
-        await md.MobileDaemon._refresh_push_count(fake_daemon)
+        await md.MobileDaemon._maybe_refresh_push_count_on_scan(fake_daemon)
         assert rebuilt == 1
         assert fake_daemon._push_count_revision is not None
-        # Reset and verify late-arming push_lane rebuilds.
+        # Reset and verify late-arming push_lane rebuilds on next scan.
+        fake_daemon.push_worker = None
+        fake_daemon._push_count_revision = None
+        await md.MobileDaemon._maybe_refresh_push_count_on_scan(fake_daemon)
+        assert rebuilt == 1 and fake_daemon._push_count_revision is None
+        fake_daemon.push_lane = object()
+        await md.MobileDaemon._maybe_refresh_push_count_on_scan(fake_daemon)
+        assert rebuilt == 2
+        assert fake_daemon._push_count_revision is not None
+        # Direct _refresh_push_count calls execute unconditionally even on a bare daemon.
+        fake_daemon.push_lane = None
         fake_daemon.push_worker = None
         fake_daemon._push_count_revision = None
         await md.MobileDaemon._refresh_push_count(fake_daemon)
-        assert rebuilt == 1 and fake_daemon._push_count_revision is None
-        fake_daemon.push_lane = object()
-        await md.MobileDaemon._refresh_push_count(fake_daemon)
-        assert rebuilt == 2
+        assert rebuilt == 3
         assert fake_daemon._push_count_revision is not None
 
     asyncio.run(_run())

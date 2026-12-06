@@ -98,7 +98,13 @@ logger = logging.getLogger(__name__)
 #: one event loop. Viewer TRAFFIC is not an input to this loop (a chatty
 #: viewer does not reset the drain); viewer PRESENCE is, through term 3 of
 #: the predicate.
-REAP_CHECK_S = 1.0
+REAP_CHECK_S = 0.25
+
+#: Slower outer-loop cadence used in :func:`_reaper` while a runtime is healthy
+#: and neither draining for retirement nor accumulating probe-defer failures.
+#: Keeps the frozen :data:`REAP_CHECK_S` literal (and the 3.0 s shutdown grace
+#: countdown resolution) intact while cutting idle wakeups from 4 Hz to 1 Hz.
+_IDLE_REAP_CHECK_S = 1.0
 
 #: Idle runtimes are disposable once their durable session state is
 #: quiescent. This is a drain for newly arriving work, not a reconnect grace.
@@ -191,7 +197,7 @@ KEEP_ALIVE_SCAN_S = 5.0
 #: Deliberately a linear COUNT and not a deadline: the reaper samples
 #: ``_should_exit`` once per :data:`REAP_CHECK_S`, so counting the samples counts
 #: the wall clock at the one cadence that exists, and a count cannot be warped
-#: by a clock jump (the same reason ``_buildwatch`` counts checks). At 1.0 s
+#: by a clock jump (the same reason ``_buildwatch`` counts checks). At 0.25 s
 #: per sample this is ~60 s.
 #:
 #: THE STATE THIS BOUNDS is the one term that can pin a runtime BY
@@ -222,7 +228,7 @@ KEEP_ALIVE_SCAN_S = 5.0
 #: direction: leaving early loses at most the turn the transcript resumes on the
 #: next engage, while pinning forever costs a resident process that no surface in
 #: the product can even see.
-PROBE_DEFER_BOUND = 60
+PROBE_DEFER_BOUND = 240
 
 # The build-watch timings, the env readers that shorten them for the e2e stage,
 # and the changed-and-settled comparison `_build_changed` live in ONE module that
@@ -2046,7 +2052,15 @@ async def _reaper(handle: object, runtime: object, stop: asyncio.Event) -> bool:
         return await _drain_for(drain, handle, runtime, stop, read=read_build)
 
     while not stop.is_set():
-        await asyncio.sleep(REAP_CHECK_S)
+        # Sleep at 1 Hz only while healthy and idle (not draining for retirement
+        # and not counting a probe-defer streak toward PROBE_DEFER_BOUND). Keep
+        # monkeypatched fast REAP_CHECK_S (< 0.25 s) verbatim for unit tests.
+        idle_sleep_s = (
+            _IDLE_REAP_CHECK_S
+            if drain is None and _probe_defers.streak == 0 and REAP_CHECK_S >= 0.25
+            else REAP_CHECK_S
+        )
+        await asyncio.sleep(idle_sleep_s)
         if stop.is_set():
             continue
         if await refresh_check():
