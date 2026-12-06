@@ -2644,6 +2644,37 @@ def _peer_cycle_child_row(child: dict[str, Any]) -> TranscriptEntry:
     )
 
 
+def effective_owner_identity(session: Any) -> dict[str, str] | None:
+    identity = getattr(session, "effective_identity", None)
+    # Reduced hosts and older payloads are unknown, not an affirmative clear.
+    if not isinstance(identity, dict):
+        return None
+    keys = ("speaker", "team", "role_of_speaker")
+    if not all(isinstance(identity.get(key), str) for key in keys):
+        return None
+    return {key: identity[key] for key in keys}
+
+
+def bind_owner_identity(
+    fold: ProjectionFold, session: Any, notify: Callable[[], None]
+) -> Callable[[], None]:
+    """Mirror idle attachment changes, which publish state but no turn event."""
+    store = getattr(session, "_frontend_state_store", None)
+    subscribe = getattr(store, "subscribe_updates", None)
+    if not callable(subscribe):
+        return lambda: None
+
+    def on_update(update: Any) -> None:
+        if "effective_identity" in update.changes and fold.set_effective_identity(
+            effective_owner_identity(session)
+        ):
+            # The callback only schedules the registrant's projection push;
+            # do not re-enter the canonical frontend publisher from here.
+            notify()
+
+    return cast(Callable[[], None], subscribe(on_update, internal=True))
+
+
 class ProjectionFold:
     """Incremental fold of one session's events into a SessionProjection."""
 
@@ -5106,6 +5137,13 @@ class ProjectionFold:
             self._subagents.values(),
             key=lambda row: (row.status != "running", row.job_id),
         )
+
+    def set_effective_identity(self, identity: dict[str, str] | None) -> bool:
+        if self.projection.effective_identity == identity:
+            return False
+        self.projection.effective_identity = identity
+        self._bump()
+        return True
 
     def set_settings_result(self, kind: str, result: dict[str, Any]) -> None:
         """Record the latest settings outcome of ``kind`` for the phone (R1-M2).

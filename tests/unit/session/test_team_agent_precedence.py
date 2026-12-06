@@ -433,6 +433,69 @@ async def routed_without_a_team_seam(tmp_path: Path, registries: Any) -> Any:
         await session.dispose()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("host", ["serving", "tui"])
+async def test_phone_projection_tracks_idle_team_commands(host, routed, registries) -> None:
+    from local_operator.mobile.daemon import _slash_receipt
+    from local_operator.mobile.tui_handle import TuiSessionHandle
+    from local_operator.mobile.types import SessionProjection, SessionRecord, _projection_from_json
+    from local_operator.session.frontend_state import SlashResult
+    from local_operator.tui.app import OperatorApp
+
+    serving, session = routed
+    _, teams = registries
+    # A reserved verb must be reachable as a literal without running promotion.
+    teams.save_team(_team("promote"))
+    app = SimpleNamespace(
+        _session=session,
+        _loop=asyncio.get_running_loop(),
+        _sync_team_band=lambda: None,
+        _sync_agent_band=lambda: None,
+        _team_display_form=OperatorApp._team_display_form,
+        _team_talk_name=OperatorApp._team_talk_name,
+    )
+    app._team_detach_receipt = lambda: OperatorApp._team_detach_receipt(app)
+    handle = serving if host == "serving" else TuiSessionHandle(app)
+    frames = []
+
+    def push() -> None:
+        frames.append(handle.session_projection_seed.to_json())
+
+    async def run(args: str) -> tuple[str, str, bool]:
+        if host == "serving":
+            outcome = await serving.run_slash_authoritative("team", args, [])
+        else:
+            outcome = OperatorApp._team_attach_slash_result(app, args, teams, SlashResult)
+            outcome = outcome.model_dump(mode="json")
+        return _slash_receipt(outcome, "team")
+
+    unbound = {"speaker": "", "team": "", "role_of_speaker": ""}
+    assert handle.session_projection_seed.to_json()["effective_identity"] == unbound
+    unsubscribe = handle.subscribe(push)
+    try:
+        history = session.history()
+        for args, expected in [("=lopdev", "lopdev"), ("=promote", "promote"), ("clear", "")]:
+            assert (await run(args))[1:] == ("success", False)
+            assert frames[-1]["effective_identity"] == (
+                {"speaker": MANAGER, "team": expected, "role_of_speaker": "manager"}
+                if expected
+                else unbound
+            )
+            assert frames[-1]["session_id"] == session.session_id
+            if expected:
+                seen = frames[-1]["effective_identity"]
+                assert (await run("=missing"))[1:] == ("neutral", True)
+                assert frames[-1]["effective_identity"] == seen
+        assert session.history() == history
+        record = SessionRecord(17, "tui", session.session_id, "", "", "", 0, "")
+        assert _projection_from_json(frames[-1], record).effective_identity == unbound
+        older = SessionProjection(session_id=session.session_id, pid=0, kind="tui").to_json()
+        assert "effective_identity" not in older
+        assert "effective_identity" not in _projection_from_json(older, record).to_json()
+    finally:
+        unsubscribe()
+
+
 class TestTheRoutedCommands:
     @pytest.mark.asyncio
     async def test_slash_team_claims_the_slot(self, routed) -> None:

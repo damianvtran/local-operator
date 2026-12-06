@@ -8854,7 +8854,9 @@ class FrontendStateStore:
         """
         return self._join(callback, internal=True)
 
-    def subscribe_updates(self, callback: Callable[[FrontendUpdate], None]) -> Callable[[], None]:
+    def subscribe_updates(
+        self, callback: Callable[[FrontendUpdate], None], *, internal: bool = False
+    ) -> Callable[[], None]:
         """``subscribe`` for a caller that never reads the joining snapshot.
 
         Returns only the unsubscribe. The desktop bridge subscribes to relay
@@ -8863,9 +8865,10 @@ class FrontendStateStore:
         builds for ``sync`` was thrown away -- ~0.28 s on the serving loop for
         a 2,000-job roster on every cold open (PR #4012, QA round 1, Q1).
         Same admit step under ``_publish_lock``, so delivery is unchanged: every
-        update installed after registration, exactly once, in order.
+        update installed after registration, exactly once, in order. Internal
+        observers, like the phone's projection fold, are not counted as viewers.
         """
-        _state_ref, unsubscribe = self._register(callback, internal=False)
+        _state_ref, unsubscribe = self._register(callback, internal=internal)
         return unsubscribe
 
     def _join(

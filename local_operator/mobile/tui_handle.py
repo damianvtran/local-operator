@@ -51,7 +51,11 @@ from typing import TYPE_CHECKING, Any, Callable, Iterable, cast
 
 from local_operator.asks.surfaces import UNVERIFIED as UNVERIFIED_SURFACE
 from local_operator.mobile.command_reservation import CommandReservations
-from local_operator.mobile.projection import ProjectionFold
+from local_operator.mobile.projection import (
+    ProjectionFold,
+    bind_owner_identity,
+    effective_owner_identity,
+)
 from local_operator.mobile.types import (
     PendingRequest,
     SessionProjection,
@@ -197,6 +201,7 @@ class TuiSessionHandle(SessionHandle):
             model_selector=_selector(session),
             effort=_current_effort(session),
             effort_ladder=_ladder(session),
+            effective_identity=effective_owner_identity(session),
         )
         # THE ASK GATE's mode (design docs/design/ask-gate.md §3 row 8): this
         # handle owns the session, so the fold is told once — see
@@ -328,6 +333,7 @@ class TuiSessionHandle(SessionHandle):
         # rebinds without the projection subscription that would refresh it.
         self._projection.conversation_name = getattr(session, "conversation_name", "") or ""
         self._projection.model_label = _effective_label(session)
+        self._projection.effective_identity = effective_owner_identity(session)
         self._projection.transcript.clear()
         self._projection.todos.clear()
         self._projection.subagents.clear()
@@ -461,10 +467,12 @@ class TuiSessionHandle(SessionHandle):
         unsubscribe_peer_source = bind_owner_peer_cycles(
             self._fold, session, on_projection, getattr(self._app, "_loop", None)
         )
+        unsubscribe_identity = bind_owner_identity(self._fold, session, on_projection)
         unsubscribe_events = session.subscribe(handler)
 
         def unsubscribe() -> None:
             unsubscribe_peer_source()
+            unsubscribe_identity()
             unsubscribe_events()
 
         comms = getattr(session, "_subagent_comms", None)
@@ -2185,6 +2193,7 @@ class TuiSessionHandle(SessionHandle):
 
     def _refresh_state(self, *, roster: bool = True) -> None:
         session = self._session()
+        self._fold.set_effective_identity(effective_owner_identity(session))
         self._fold.set_state(
             model_label=_effective_label(session),
             model_selector=_selector(session),
