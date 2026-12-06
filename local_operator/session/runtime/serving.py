@@ -93,7 +93,11 @@ if TYPE_CHECKING:
     from local_operator.session.runtime.publication import PublicationGate
 
 from local_operator.mobile.command_reservation import CommandReservations
-from local_operator.mobile.projection import ProjectionFold
+from local_operator.mobile.projection import (
+    ProjectionFold,
+    bind_owner_identity,
+    effective_owner_identity,
+)
 from local_operator.mobile.types import (
     PendingRequest,
     SessionProjection,
@@ -1518,6 +1522,7 @@ class ServingSessionHandle(SessionHandle):
             model_selector=_selector(session),
             effort=_current_effort(session),
             effort_ladder=_ladder(session),
+            effective_identity=effective_owner_identity(session),
         )
         # THE ASK GATE's mode, read where the session is at hand (design
         # docs/design/ask-gate.md §3 row 8): the serving layer that builds the
@@ -4651,10 +4656,12 @@ class ServingSessionHandle(SessionHandle):
         unsubscribe_peer_source = bind_owner_peer_cycles(
             self._fold, self._session, self._notify, self._loop
         )
+        unsubscribe_identity = bind_owner_identity(self._fold, self._session, on_projection)
         unsubscribe_events = self._session.subscribe(handler)
 
         def unsubscribe() -> None:
             unsubscribe_peer_source()
+            unsubscribe_identity()
             unsubscribe_events()
 
         try:
@@ -13775,6 +13782,7 @@ class ServingSessionHandle(SessionHandle):
             self._fold.set_subagent_details(comms)
 
     def _refresh_state(self, *, roster: bool = True) -> None:
+        self._fold.set_effective_identity(effective_owner_identity(self._session))
         self._fold.set_state(
             model_label=_effective_label(self._session),
             model_selector=_selector(self._session),
