@@ -6,6 +6,7 @@ import gzip
 import http.server
 import importlib
 import json
+import select
 import socket
 import struct
 import threading
@@ -763,6 +764,7 @@ class TestBudgetCapAndSecretScrubbing:
                     return original_write(data)
                 write_entered.set()
                 assert reset_sent.wait(timeout=5.0)
+                select.select([handler.connection], [], [], 2.0)
                 try:
                     return original_write(data)
                 except (BrokenPipeError, ConnectionResetError):
@@ -1825,3 +1827,263 @@ class TestWave1RemediationRegressions:
             rows = _read_ledger(ledger)
             assert rows[0]["request_model"] == f"bad-{REDACTION_MARKER}"
             assert rows[1]["request_model"] is None
+
+    @pytest.mark.parametrize("endpoint", ["/v1/responses", "/v1/messages"])
+    def test_mid_sse_client_disconnect_before_completion_drains_upstream_billing(
+        self, endpoint: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """When the client closes its socket mid-SSE BEFORE semantic completion
+        (e.g. an agent hitting ``wall_s``), the proxy keeps draining upstream
+        to capture exact ``wire_served_model``, tokens, and cost so parity
+        passes with zero ``unknown_cost_requests``."""
+        import local_operator.evaluation.wire_meter as wm
+
+        assert wm._CLIENT_DISCONNECT_DRAIN_TIMEOUT_S == 30.0
+        assert wm._STOP_DRAIN_TIMEOUT_S == 15.0
+
+        ledger_a = tmp_path / "disconnect_a.jsonl"
+        ledger_b = tmp_path / "disconnect_b.jsonl"
+        write_entered = threading.Event()
+        reset_sent = threading.Event()
+        write_failed = threading.Event()
+        ledger_committed = threading.Event()
+        is_anthropic = endpoint == "/v1/messages"
+        served_model = "anthropic/claude-sonnet-5.5" if is_anthropic else "gpt-6.2-sol"
+
+        if is_anthropic:
+            first_delta = (
+                'event: message_start\ndata: {"type":"message_start","message":'
+                f'{{"id":"msg_1","model":"{served_model}","usage":'
+                '{"input_tokens":400,"output_tokens":1}}}\n\n'
+            )
+            second_delta = (
+                'event: content_block_delta\ndata: {"type":"content_block_delta",'
+                '"index":0,"delta":{"type":"text_delta","text":"working..."}}\n\n'
+            )
+            final_chunks = (
+                'event: message_delta\ndata: {"type":"message_delta","delta":'
+                '{"stop_reason":"end_turn"},"usage":{"output_tokens":120,"cost":0.18}}\n\n',
+                'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+            )
+        else:
+            first_delta = 'data: {"type":"response.output_text.delta","delta":"step 1"}\n\n'
+            second_delta = 'data: {"type":"response.output_text.delta","delta":"step 2"}\n\n'
+            final_chunks = (
+                'event: response.completed\ndata: {"type":"response.completed","response":'
+                f'{{"model":"{served_model}","usage":{{"input_tokens":400,'
+                '"output_tokens":120,"cost":0.18}}}\n\n',
+            )
+
+        call_num = {"n": 0}
+
+        def handle_upstream(handler: _MockUpstreamHandler, _body: bytes) -> None:
+            call_num["n"] += 1
+            n = call_num["n"]
+            handler.start_sse(200)
+            handler.write_sse_chunk(first_delta)
+            if n == 2:
+                # Wait until client has reset the socket mid-stream BEFORE
+                # sending the terminal event and final usage/cost.
+                handler.write_sse_chunk(second_delta)
+                assert write_failed.wait(timeout=5.0), "expected downstream write failure"
+            for chunk in final_chunks:
+                handler.write_sse_chunk(chunk)
+            handler.finish_sse()
+
+        original_setup = _WireMeterRequestHandler.setup
+
+        def observe_proxy_write(handler: _WireMeterRequestHandler) -> None:
+            original_setup(handler)
+            original_write = handler.wfile.write
+
+            def write(data: bytes) -> int:
+                if second_delta.encode() not in data:
+                    return original_write(data)
+                write_entered.set()
+                assert reset_sent.wait(timeout=5.0)
+                # Wait deterministically until the kernel delivers the loopback RST
+                # to the server socket so original_write cannot race it.
+                select.select([handler.connection], [], [], 2.0)
+                try:
+                    return original_write(data)
+                except (BrokenPipeError, ConnectionResetError):
+                    write_failed.set()
+                    raise
+
+            monkeypatch.setattr(handler.wfile, "write", write)
+
+        monkeypatch.setattr(_WireMeterRequestHandler, "setup", observe_proxy_write)
+        req_payload = {
+            "model": served_model,
+            "stream": True,
+            "tools": [{"name": "bash"}],
+            "messages": [{"role": "user", "content": "hi"}],
+        }
+        body_bytes = json.dumps(req_payload).encode("utf-8")
+
+        with _MockUpstreamServer(handle_upstream) as upstream:
+            cfg_a = WireMeterConfig(upstream_base_url=upstream.base_url, ledger_path=ledger_a)
+            with WireMeterProxy(cfg_a) as proxy:
+                # Request 1: normal completed turn.
+                with httpx.Client(timeout=5.0, trust_env=False) as client:
+                    resp = client.post(proxy.base_url + endpoint, json=req_payload)
+                    assert resp.status_code == 200
+
+                # Request 2: client aborts socket mid-SSE before completion.
+                original_record = proxy._record_ledger_row
+
+                def observe_commit(**row: Any) -> None:
+                    original_record(**row)
+                    ledger_committed.set()
+
+                monkeypatch.setattr(proxy, "_record_ledger_row", observe_commit)
+                try:
+                    with socket.create_connection(("127.0.0.1", proxy.port), timeout=5.0) as sock:
+                        sock.sendall(
+                            f"POST {endpoint} HTTP/1.1\r\nHost: localhost\r\n"
+                            f"Content-Type: application/json\r\n"
+                            f"Content-Length: {len(body_bytes)}\r\n\r\n".encode("ascii")
+                            + body_bytes
+                        )
+                        assert write_entered.wait(timeout=5.0)
+                        sock.setsockopt(
+                            socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
+                        )
+                finally:
+                    reset_sent.set()
+                assert write_failed.wait(timeout=5.0)
+                assert ledger_committed.wait(timeout=5.0)
+
+            # Arm B: normal single completed turn for parity comparison.
+            cfg_b = WireMeterConfig(upstream_base_url=upstream.base_url, ledger_path=ledger_b)
+            with WireMeterProxy(cfg_b) as proxy_b:
+                with httpx.Client(timeout=5.0, trust_env=False) as client:
+                    resp = client.post(proxy_b.base_url + endpoint, json=req_payload)
+                    assert resp.status_code == 200
+
+        rows_a = _read_ledger(ledger_a)
+        assert len(rows_a) == 2
+        drained = rows_a[1]
+        assert drained["http_status"] == 200
+        assert drained["wire_served_model"] == served_model
+        assert drained["input_tokens"] == 400
+        assert drained["output_tokens"] == 120
+        assert drained["effective_usd"] == 0.18
+        assert drained["cost_basis"] == "provider_reported"
+
+        summary_a = summarize_ledger(ledger_a)
+        summary_b = summarize_ledger(ledger_b)
+        assert summary_a["unknown_cost_requests"] == 0
+        assert summary_a["missing_wire_model_requests"] == 0
+        assert summary_a["effective_usd"] == pytest.approx(0.36)
+        parity = check_parity(summary_a, summary_b, allowed_models={served_model})
+        assert parity["passed"] is True, parity["failures"]
+
+    def test_mid_sse_client_disconnect_upstream_premature_eof_and_stall_fail_closed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """If the client disconnects mid-SSE and upstream EITHER closes without
+        a terminal event OR stalls past ``_CLIENT_DISCONNECT_DRAIN_TIMEOUT_S``,
+        the proxy aborts promptly and fails closed with a non-null error and
+        ``unknown_cost_requests == 1``."""
+        import local_operator.evaluation.wire_meter as wm
+
+        monkeypatch.setattr(wm, "_CLIENT_DISCONNECT_DRAIN_TIMEOUT_S", 0.25)
+
+        delta = 'data: {"type":"response.output_text.delta","delta":"partial"}\n\n'
+        mode = {"kind": "premature_eof"}
+        write_entered = threading.Event()
+        reset_sent = threading.Event()
+        write_failed = threading.Event()
+        release_stalled = threading.Event()
+        ledger_committed = threading.Event()
+
+        def handle_upstream(handler: _MockUpstreamHandler, _body: bytes) -> None:
+            handler.start_sse(200)
+            handler.write_sse_chunk(delta)
+            assert write_failed.wait(timeout=5.0)
+            if mode["kind"] == "premature_eof":
+                # Clean HTTP EOF without response.completed or usage.
+                handler.finish_sse()
+            else:
+                # Stall silently well past the 0.25s drain timeout.
+                release_stalled.wait(timeout=5.0)
+
+        original_setup = _WireMeterRequestHandler.setup
+
+        def observe_proxy_write(handler: _WireMeterRequestHandler) -> None:
+            original_setup(handler)
+            original_write = handler.wfile.write
+
+            def write(data: bytes) -> int:
+                if delta.encode() not in data:
+                    return original_write(data)
+                write_entered.set()
+                assert reset_sent.wait(timeout=5.0)
+                select.select([handler.connection], [], [], 2.0)
+                try:
+                    return original_write(data)
+                except (BrokenPipeError, ConnectionResetError):
+                    write_failed.set()
+                    raise
+
+            monkeypatch.setattr(handler.wfile, "write", write)
+
+        monkeypatch.setattr(_WireMeterRequestHandler, "setup", observe_proxy_write)
+
+        def _run_disconnect(ledger_path: Path, kind: str) -> tuple[list[dict[str, Any]], float]:
+            mode["kind"] = kind
+            write_entered.clear()
+            reset_sent.clear()
+            write_failed.clear()
+            ledger_committed.clear()
+            t0 = time.monotonic()
+            with _MockUpstreamServer(handle_upstream) as upstream:
+                cfg = WireMeterConfig(
+                    upstream_base_url=upstream.base_url,
+                    ledger_path=ledger_path,
+                    upstream_timeout_s=10.0,
+                )
+                with WireMeterProxy(cfg) as proxy:
+                    original_record = proxy._record_ledger_row
+
+                    def observe_commit(**row: Any) -> None:
+                        original_record(**row)
+                        ledger_committed.set()
+
+                    monkeypatch.setattr(proxy, "_record_ledger_row", observe_commit)
+                    try:
+                        with socket.create_connection(("127.0.0.1", proxy.port), timeout=5.0) as s:
+                            s.sendall(
+                                b"POST /v1/responses HTTP/1.1\r\nHost: localhost\r\n"
+                                b"Content-Length: 2\r\n\r\n{}"
+                            )
+                            assert write_entered.wait(timeout=5.0)
+                            s.setsockopt(
+                                socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
+                            )
+                    finally:
+                        reset_sent.set()
+                    assert write_failed.wait(timeout=5.0)
+                    assert ledger_committed.wait(timeout=5.0)
+                    elapsed = time.monotonic() - t0
+                release_stalled.set()
+            return _read_ledger(ledger_path), elapsed
+
+        # Case 1: upstream closes prematurely without terminal event.
+        eof_ledger = tmp_path / "disconnect_eof.jsonl"
+        eof_rows, _ = _run_disconnect(eof_ledger, "premature_eof")
+        assert len(eof_rows) == 1
+        assert eof_rows[0]["ok"] is False
+        assert "incomplete_sse_stream" in (eof_rows[0]["error"] or "")
+        assert summarize_ledger(eof_ledger)["unknown_cost_requests"] == 1
+
+        # Case 2: upstream stalls silently past 0.25s drain deadline -> aborts promptly.
+        release_stalled.clear()
+        stall_ledger = tmp_path / "disconnect_stall.jsonl"
+        stall_rows, elapsed = _run_disconnect(stall_ledger, "stall")
+        assert elapsed < 3.0, f"drain stall took {elapsed:.2f}s instead of ~0.25s"
+        assert len(stall_rows) == 1
+        assert stall_rows[0]["ok"] is False
+        assert "client_disconnect_drain_timeout" in (stall_rows[0]["error"] or "")
+        assert summarize_ledger(stall_ledger)["unknown_cost_requests"] == 1

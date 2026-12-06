@@ -95,6 +95,7 @@ def test_transform_pops_first_party_keys_and_moves_betas() -> None:
         "stream": True,
         "speed": "fast",
         "diagnostics": {"previous_message_id": None},
+        "context_management": {"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]},
         "future_first_party_key": 1,
         "max_tokens": 10,
         "messages": [
@@ -109,10 +110,20 @@ def test_transform_pops_first_party_keys_and_moves_betas() -> None:
         "tools": [{"name": "bash", "input_schema": {}, "cache_control": {"type": "ephemeral"}}],
     }
     headers = {
-        "anthropic-beta": "oauth-2025-04-20,effort-2025-11-24,interleaved-thinking-2025-05-14"
+        "anthropic-beta": (
+            "oauth-2025-04-20,context-management-2025-06-27,"
+            "effort-2025-11-24,interleaved-thinking-2025-05-14"
+        )
     }
     out = transform_body(body, headers)
-    for dropped in ("model", "stream", "speed", "diagnostics", "future_first_party_key"):
+    for dropped in (
+        "model",
+        "stream",
+        "speed",
+        "diagnostics",
+        "context_management",
+        "future_first_party_key",
+    ):
         assert dropped not in out
     assert out["anthropic_version"] == "bedrock-2023-05-31"
     assert out["anthropic_beta"] == ["effort-2025-11-24", "interleaved-thinking-2025-05-14"]

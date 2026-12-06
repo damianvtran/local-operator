@@ -42,6 +42,7 @@ import math
 import os
 import re
 import signal
+import socket
 import sys
 import threading
 import time
@@ -95,6 +96,16 @@ _MAX_REQUEST_BODY_BYTES = 64 * 1024 * 1024
 
 #: Maximum single chunk-size or trailer header line length in chunked requests.
 _MAX_CHUNK_LINE_BYTES = 8192
+
+#: Maximum seconds to keep draining an upstream HTTP 200 SSE stream after the
+#: downstream client disconnects mid-stream (e.g. an agent hitting ``wall_s``),
+#: so exact upstream usage/model/cost still settles into the ledger rather than
+#: failing parity with ``unknown_cost_requests=1``.
+_CLIENT_DISCONNECT_DRAIN_TIMEOUT_S: float = 30.0
+
+#: Maximum seconds :meth:`WireMeterProxy.stop` waits for in-flight handlers
+#: (including draining SSE streams) before closing the shared ``httpx.Client``.
+_STOP_DRAIN_TIMEOUT_S: float = 15.0
 
 _HEX_DIGITS_RE = re.compile(rb"^[0-9A-Fa-f]+$")
 _UNSIGNED_INT_RE = re.compile(r"^[0-9]+$")
@@ -1233,7 +1244,7 @@ class WireMeterProxy:
             thread.join(timeout=5.0)
         # Drain in-flight handler threads before closing the shared httpx.Client
         # so active requests finish streaming and persist their final ledger row.
-        deadline = time.monotonic() + 5.0
+        deadline = time.monotonic() + _STOP_DRAIN_TIMEOUT_S
         with self._inflight_cond:
             while self._inflight_requests > 0:
                 remaining = deadline - time.monotonic()
@@ -1685,41 +1696,105 @@ class WireMeterProxy:
                 if is_sse and 200 <= http_status < 300:
                     handler.close_connection = True
                     sse_headers_started = True
-                    handler.send_response(http_status)
-                    for name, value in downstream_headers:
-                        handler.send_header(name, value)
-                    handler.send_header("Transfer-Encoding", "chunked")
-                    handler.send_header("Connection", "close")
-                    handler.end_headers()
+                    disconnect_deadline: float | None = None
+                    drain_lock = threading.Lock()
+                    drain_finished = False
+                    drain_timed_out = False
+                    drain_timer: threading.Timer | None = None
+                    network_stream = upstream_resp.extensions.get("network_stream")
+                    raw_sock = (
+                        network_stream.get_extra_info("socket")
+                        if network_stream is not None and hasattr(network_stream, "get_extra_info")
+                        else None
+                    )
 
-                    sse_parser = _IncrementalSseParser(accumulator)
-                    for chunk in upstream_resp.iter_bytes():
-                        if not chunk:
-                            continue
-                        # Account for the entire read before any downstream write
-                        # can fail. Mark completion before the client can act on
-                        # it, without holding back terminal or keepalive bytes.
-                        sse_parser.feed(chunk)
-                        if (
-                            self._config.max_usd is not None
-                            and sse_parser.completion_seen
-                            and not settling_sse
-                        ):
-                            with self._lock:
-                                self._settling_sse += 1
-                                settling_sse = True
-                        if downstream_error is None:
-                            try:
-                                _write_sse_chunk(handler, chunk)
-                            except OSError as exc:
-                                if not sse_parser.completion_seen:
-                                    raise
-                                # A client may close as soon as it sees semantic
-                                # completion. Read late usage without writing to it.
-                                downstream_error = exc
-                    sse_parser.finish()
+                    def _abort_stalled_drain() -> None:
+                        nonlocal drain_timed_out
+                        with drain_lock:
+                            if drain_finished:
+                                return
+                            drain_timed_out = True
+                            if raw_sock is not None:
+                                try:
+                                    raw_sock.shutdown(socket.SHUT_RDWR)
+                                except OSError:
+                                    pass
 
-                    if accumulator.stream_error is not None:
+                    def _begin_disconnect_drain(exc: OSError) -> None:
+                        nonlocal downstream_error, disconnect_deadline, drain_timer
+                        if downstream_error is not None:
+                            return
+                        downstream_error = exc
+                        timeout_s = max(0.0, float(_CLIENT_DISCONNECT_DRAIN_TIMEOUT_S))
+                        disconnect_deadline = time.monotonic() + timeout_s
+                        if timeout_s == 0.0:
+                            _abort_stalled_drain()
+                        else:
+                            drain_timer = threading.Timer(timeout_s, _abort_stalled_drain)
+                            drain_timer.daemon = True
+                            drain_timer.start()
+
+                    try:
+                        try:
+                            handler.send_response(http_status)
+                            for name, value in downstream_headers:
+                                handler.send_header(name, value)
+                            handler.send_header("Transfer-Encoding", "chunked")
+                            handler.send_header("Connection", "close")
+                            handler.end_headers()
+                        except OSError as exc:
+                            _begin_disconnect_drain(exc)
+
+                        sse_parser = _IncrementalSseParser(accumulator)
+                        try:
+                            for chunk in upstream_resp.iter_bytes():
+                                if (
+                                    disconnect_deadline is not None
+                                    and time.monotonic() > disconnect_deadline
+                                ):
+                                    with drain_lock:
+                                        drain_timed_out = True
+                                    break
+                                if not chunk:
+                                    continue
+                                # Account for the entire read before any downstream write
+                                # can fail. Mark completion before the client can act on
+                                # it, without holding back terminal or keepalive bytes.
+                                sse_parser.feed(chunk)
+                                if (
+                                    self._config.max_usd is not None
+                                    and sse_parser.completion_seen
+                                    and not settling_sse
+                                ):
+                                    with self._lock:
+                                        self._settling_sse += 1
+                                        settling_sse = True
+                                if downstream_error is None:
+                                    try:
+                                        _write_sse_chunk(handler, chunk)
+                                    except OSError as exc:
+                                        # Never abort consuming upstream while HTTP 200 SSE
+                                        # is still streaming: draining to terminal event
+                                        # (bounded by _CLIENT_DISCONNECT_DRAIN_TIMEOUT_S)
+                                        # captures exact wire_served_model, usage, and cost.
+                                        _begin_disconnect_drain(exc)
+                        except (httpx.HTTPError, OSError, RuntimeError):
+                            with drain_lock:
+                                timed_out = drain_timed_out
+                            if not timed_out:
+                                raise
+                        sse_parser.finish()
+                    finally:
+                        with drain_lock:
+                            drain_finished = True
+                        if drain_timer is not None:
+                            drain_timer.cancel()
+
+                    with drain_lock:
+                        timed_out = drain_timed_out
+                    if timed_out and downstream_error is not None:
+                        error_text = f"client_disconnect_drain_timeout: {downstream_error}"
+                    elif accumulator.stream_error is not None:
                         error_text = accumulator.stream_error
                     elif not accumulator.saw_terminal_event:
                         expected = (
