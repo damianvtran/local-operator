@@ -210,6 +210,7 @@ class TuiSessionHandle(SessionHandle):
 
         self._fold = ProjectionFold(self._projection, queued_engine=queued_ask_engine_live(session))
         self._on_projection: Callable[[], None] | None = None
+        self._dispose_projection_subscription: Callable[[], None] | None = None
         self._unsubscribe: Callable[[], None] | None = None
         # v4 raw-event relay subscription, separate from the projection fold:
         # the registrant serializes/fans events to full-TUI followers while
@@ -218,7 +219,6 @@ class TuiSessionHandle(SessionHandle):
         self._on_event: Callable[[dict[str, Any]], None] | None = None
         self._inline_ui_sidecars = False
         self._unsubscribe_events: Callable[[], None] | None = None
-        self._unsubscribe_detail_changes: Callable[[], None] | None = None
         # Mutated only on Textual's loop, making admission atomic even though
         # several registrant coroutines may cross from its socket thread.
         self._command_reservations = CommandReservations(session)
@@ -310,21 +310,13 @@ class TuiSessionHandle(SessionHandle):
         or /reload: re-subscribe the fold and reset the projection so no row
         of the old conversation leaks into the new one's phone view."""
         session = self._session()
-        if self._unsubscribe is not None:
-            try:
-                self._unsubscribe()
-            except Exception:  # noqa: BLE001
-                logger.debug("mobile unsubscribe failed", exc_info=True)
-            self._unsubscribe = None
+        self._detach_projection()
         if self._unsubscribe_events is not None:
             try:
                 self._unsubscribe_events()
             except Exception:  # noqa: BLE001
                 logger.debug("mobile event unsubscribe failed", exc_info=True)
             self._unsubscribe_events = None
-        if self._unsubscribe_detail_changes is not None:
-            self._unsubscribe_detail_changes()
-            self._unsubscribe_detail_changes = None
         self._projection.session_id = session.session_id
         # The whole identity follows the swap, not just the id. ``_refresh_state``
         # skips an EMPTY title (``or None``), so a ``/new`` after a named
@@ -354,8 +346,8 @@ class TuiSessionHandle(SessionHandle):
         self._command_reservations.clear()
         self._command_reservations = CommandReservations(session)
         self._unsubscribe_admitted_commands = self._command_reservations.subscribe_durable()
-        if self._on_projection is not None:
-            self.subscribe(self._on_projection)
+        if (on_projection := self._on_projection) is not None:
+            self._attach_projection(on_projection)
         if self._on_event is not None:
             self.subscribe_events(self._on_event, inline_ui_sidecars=self._inline_ui_sidecars)
         # The registrant outlives the session object, so two pieces of
@@ -435,7 +427,31 @@ class TuiSessionHandle(SessionHandle):
         self._fold.redate_from_phase()
 
     def subscribe(self, on_projection: Callable[[], None]) -> Callable[[], None]:
+        if self._dispose_projection_subscription is not None:
+            self._dispose_projection_subscription()
+
+        def dispose() -> None:
+            # RuntimeServer keeps this disposer for its entire lifetime. A
+            # session swap changes the physical observers, not the subscription.
+            if self._dispose_projection_subscription is dispose:
+                self._dispose_projection_subscription = None
+                self._on_projection = None
+                self._detach_projection()
+
+        self._dispose_projection_subscription = dispose
         self._on_projection = on_projection
+        self._attach_projection(on_projection)
+        return dispose
+
+    def _detach_projection(self) -> None:
+        unsubscribe, self._unsubscribe = self._unsubscribe, None
+        if unsubscribe is not None:
+            try:
+                unsubscribe()
+            except Exception:  # noqa: BLE001 — the TUI can still rebind or close
+                logger.debug("mobile unsubscribe failed", exc_info=True)
+
+    def _attach_projection(self, on_projection: Callable[[], None]) -> None:
         session = self._session()
         # The queue's own change path publishes through the session, and the
         # phone projection is this host's to repaint -- so the sink is installed
@@ -470,17 +486,21 @@ class TuiSessionHandle(SessionHandle):
         unsubscribe_identity = bind_owner_identity(self._fold, session, on_projection)
         unsubscribe_events = session.subscribe(handler)
 
+        unsubscribe_details: Callable[[], None] | None = None
+
         def unsubscribe() -> None:
             unsubscribe_peer_source()
             unsubscribe_identity()
             unsubscribe_events()
+            if unsubscribe_details is not None:
+                unsubscribe_details()
 
         comms = getattr(session, "_subagent_comms", None)
         subscribe_details = getattr(comms, "subscribe_detail_changes", None)
         if callable(subscribe_details):
-            unsubscribe_details = subscribe_details(self._invalidate_subagent_detail)
-            if callable(unsubscribe_details):
-                self._unsubscribe_detail_changes = cast(Callable[[], None], unsubscribe_details)
+            release_details = subscribe_details(self._invalidate_subagent_detail)
+            if callable(release_details):
+                unsubscribe_details = cast(Callable[[], None], release_details)
         try:
             self._fold.fold_history(session.history())
         except Exception:  # noqa: BLE001
@@ -501,7 +521,10 @@ class TuiSessionHandle(SessionHandle):
         self._refresh_state()
         self._warm_subagent_details()
         self._unsubscribe = unsubscribe
-        return unsubscribe
+        # The registrant can close from another thread while this binding is
+        # being installed. Don't leave a new observer behind in that case.
+        if self._on_projection is None:
+            self._detach_projection()
 
     async def refresh_attention(self) -> dict[str, Any]:
         state = await self._on_app(lambda: self._session().refresh_attention())

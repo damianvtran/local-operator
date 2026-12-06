@@ -8541,21 +8541,35 @@ def build_app(daemon: MobileDaemon):
 
         temporary_memo: list[Any] = [None, -1.0]
 
-        def stamp_temporary(frame: dict[str, Any]) -> dict[str, Any]:
-            """The frame plus this chat's ``temporary`` object (``null`` if none).
-
-            A COPY, since a broadcast frame is shared by every subscriber. The
-            read (one ``stat`` for an ordinary chat) is memoised for a few
-            seconds: frames are rate-capped, but a countdown needs no fresher.
-            """
+        def local_client_frame(frame: dict[str, Any]) -> dict[str, Any]:
+            """Prepare a local frame without mutating the cache or broadcast."""
             from local_operator.paths import config_dir
             from local_operator.session.temporary import RowProjector
 
+            # Frames are rate-capped, but a temporary countdown needs no
+            # fresher read (one stat for an ordinary chat).
             now = time.monotonic()
             if now - temporary_memo[1] > 5.0:
                 temporary_memo[0] = RowProjector(config_dir()).info(session_id)
                 temporary_memo[1] = now
-            return {**frame, "temporary": temporary_memo[0]}
+            frame = {**frame, "temporary": temporary_memo[0]}
+            if "effective_identity" in frame:
+                # The epoch fence can retain an old live payload for history.
+                # A TUI rebind also keeps its PID, so a cached or queued frame
+                # needs the current owner's paint for this conversation, not
+                # merely a process with the same PID. Check after the awaits
+                # and before hashing so reconnects see the omission too.
+                live = _entry_for_session(daemon, session_id)
+                paint = live.projection if live is not None else None
+                if (
+                    paint is None
+                    or paint.session_id != session_id
+                    or frame.get("session_id") != session_id
+                    or frame.get("pid") != paint.pid
+                    or frame["effective_identity"] != paint.effective_identity
+                ):
+                    frame.pop("effective_identity")
+            return client_frame(frame)
 
         async def stream():
             subscribers = daemon.table.session_subscribers.setdefault(session_id, set())
@@ -8625,7 +8639,7 @@ def build_app(daemon: MobileDaemon):
                                     row for row in projection.transcript if row.id in visible
                                 )
                             )
-                    yield _projection_seed_event(client_frame(stamp_temporary(frame)), have)
+                    yield _projection_seed_event(local_client_frame(frame), have)
                     sent_at = loop.time()
                 while True:
                     try:
@@ -8650,7 +8664,7 @@ def build_app(daemon: MobileDaemon):
                         owner = daemon.table.entries.get(pid) if isinstance(pid, int) else None
                         if owner is not None and owner.record.session_id == session_id:
                             frame = _inline_ui_frame(frame, owner)
-                    yield _projection_live_event(client_frame(stamp_temporary(frame)), have)
+                    yield _projection_live_event(local_client_frame(frame), have)
                     sent_at = loop.time()
             finally:
                 await _cleanup_stream(release)

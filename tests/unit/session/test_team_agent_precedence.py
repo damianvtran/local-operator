@@ -24,11 +24,14 @@ one) against real registries — none of them assert on a double's bookkeeping.
 from __future__ import annotations
 
 import asyncio
+import json
+from contextlib import aclosing
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
+import httpx
 import pytest
 import pytest_asyncio
 
@@ -43,6 +46,10 @@ from local_operator.session.transcript import Transcript
 from local_operator.teams import Team, TeamMember, TeamRegistry
 
 from .test_session import MODEL, ScriptedStream
+
+if TYPE_CHECKING:
+    from local_operator.session.protocol import SessionProtocol
+    from local_operator.tui.app import OperatorApp
 
 MANAGER = "manager"
 
@@ -76,6 +83,8 @@ def _session(
     tmp_path: Path,
     registries: tuple[AgentRegistry, TeamRegistry],
     session_cls: type[Session] = Session,
+    *,
+    session_id: str = "sess",
 ) -> Session:
     """A session over ``tmp_path/sess``; making a second one RESUMES it.
 
@@ -89,7 +98,7 @@ def _session(
         model=MODEL,
         stream_fn=ScriptedStream([[]]),
         tools=[],
-        transcript=Transcript(tmp_path / "sess"),
+        transcript=Transcript(tmp_path / session_id),
         system_blocks_provider=lambda: [],
         agent_registry=agents,
         team_registry=teams,
@@ -433,28 +442,54 @@ async def routed_without_a_team_seam(tmp_path: Path, registries: Any) -> Any:
         await session.dispose()
 
 
+def _tui_owner(session: Session) -> SessionProtocol:
+    # The headless owner exercises the real idle dispatch and bridge, not the
+    # viewer-only methods (such as takeover) in the full frontend protocol.
+    return cast("SessionProtocol", session)
+
+
+def _headless_tui(session: Session, teams: TeamRegistry) -> OperatorApp:
+    from local_operator.tui.app import OperatorApp
+
+    # No Textual screen is mounted: only the two band paints are stubbed.
+    # Routed dispatch and the owner session remain the production code.
+    class HeadlessTui(OperatorApp):
+        def _sync_team_band(self) -> None:
+            pass
+
+        def _sync_agent_band(self) -> None:
+            pass
+
+        def _team_registry(self) -> TeamRegistry:
+            return teams
+
+    owner = _tui_owner(session)
+
+    async def factory() -> SessionProtocol:
+        return owner
+
+    app = HeadlessTui(factory, warm_session_imports=False)
+    app._session = owner
+    app._loop = asyncio.get_running_loop()
+    return app
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("host", ["serving", "tui"])
 async def test_phone_projection_tracks_idle_team_commands(host, routed, registries) -> None:
     from local_operator.mobile.daemon import _slash_receipt
     from local_operator.mobile.tui_handle import TuiSessionHandle
-    from local_operator.mobile.types import SessionProjection, SessionRecord, _projection_from_json
-    from local_operator.session.frontend_state import SlashResult
-    from local_operator.tui.app import OperatorApp
+    from local_operator.mobile.types import (
+        SessionProjection,
+        SessionRecord,
+        _projection_from_json,
+    )
 
     serving, session = routed
     _, teams = registries
     # A reserved verb must be reachable as a literal without running promotion.
     teams.save_team(_team("promote"))
-    app = SimpleNamespace(
-        _session=session,
-        _loop=asyncio.get_running_loop(),
-        _sync_team_band=lambda: None,
-        _sync_agent_band=lambda: None,
-        _team_display_form=OperatorApp._team_display_form,
-        _team_talk_name=OperatorApp._team_talk_name,
-    )
-    app._team_detach_receipt = lambda: OperatorApp._team_detach_receipt(app)
+    app = _headless_tui(session, teams)
     handle = serving if host == "serving" else TuiSessionHandle(app)
     frames = []
 
@@ -465,8 +500,7 @@ async def test_phone_projection_tracks_idle_team_commands(host, routed, registri
         if host == "serving":
             outcome = await serving.run_slash_authoritative("team", args, [])
         else:
-            outcome = OperatorApp._team_attach_slash_result(app, args, teams, SlashResult)
-            outcome = outcome.model_dump(mode="json")
+            outcome = await app.run_slash_authoritative("team", args, [])
         return _slash_receipt(outcome, "team")
 
     unbound = {"speaker": "", "team": "", "role_of_speaker": ""}
@@ -494,6 +528,159 @@ async def test_phone_projection_tracks_idle_team_commands(host, routed, registri
         assert "effective_identity" not in _projection_from_json(older, record).to_json()
     finally:
         unsubscribe()
+
+
+@pytest.mark.asyncio
+async def test_phone_rebind_keeps_history_but_not_the_former_owners_identity(registries) -> None:
+    from local_operator.harness.types import Message
+    from local_operator.mobile.auth import COOKIE_NAME, sign_cookie
+    from local_operator.mobile.daemon import MobileDaemon, build_app
+    from local_operator.mobile.tui_handle import TuiSessionHandle
+    from local_operator.paths import config_dir
+    from local_operator.session.runtime.server import RuntimeServer
+
+    from ..mobile.test_phone_startup import session_stream_response
+
+    _, teams = registries
+    teams.save_team(_team("promote"))
+    root = config_dir() / "sessions"
+    old = _session(root, registries, session_id="previous")
+    new = _session(root, registries, session_id="replacement")
+    old_row = Message.user("Previous conversation", id="previous-user")
+    await old._transcript.append_message(old_row)
+    await new._transcript.append_message(Message.user("Replacement conversation", id="new-user"))
+    app = _headless_tui(old, teams)
+    handle = TuiSessionHandle(app)
+    runtime = RuntimeServer(handle, kind="tui")
+    handle._registrant = runtime
+    daemon = MobileDaemon(port=0, password="pw")
+    relay = build_app(daemon)
+
+    async def seed(session: Session) -> dict[str, Any]:
+        response = await session_stream_response(relay, session.session_id)
+        assert response.status_code == 200
+        async with aclosing(response.body_iterator) as stream:
+            event = await anext(stream)
+        data = next(line[6:] for line in event.splitlines() if line.startswith("data: "))
+        return json.loads(data)
+
+    async def command(client: httpx.AsyncClient, session: Session, args: str) -> httpx.Response:
+        return await client.post(
+            f"/api/sessions/{session.session_id}/command",
+            json={"op": "slash_result", "command": "team", "args": args, "images": []},
+        )
+
+    await runtime.start_in_process()
+    try:
+        async with (
+            asyncio.timeout(10),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=relay),
+                base_url="http://fixture",
+                cookies={COOKIE_NAME: sign_cookie("pw")},
+            ) as client,
+        ):
+            await daemon._scan_once()
+            entry = daemon.table.entries[runtime.record.pid]
+            await entry.ready.wait()
+            # Idle attachment changes bump the live epoch without adding rows,
+            # so the former route will hit the retained payload after rebind.
+            for args in ("=promote", "clear", "=lopdev"):
+                receipt = await command(client, old, args)
+                assert receipt.status_code == 200, receipt.text
+                assert (receipt.json()["tone"], receipt.json()["refused"]) == ("success", False)
+            # The snapshot ack follows the repaint on the same control socket.
+            await daemon.request(entry.record.pid, "snapshot")
+            live = await seed(old)
+            assert live["session_id"] == old.session_id
+            assert live["effective_identity"]["team"] == "lopdev"
+            assert live["transcript"][0]["id"] == old_row.id
+            assert "effective_identity" not in await seed(new)
+
+            app._session = _tui_owner(new)
+            handle.rebind()
+            await daemon.request(entry.record.pid, "snapshot")
+            await daemon._scan_once()
+            assert entry.record.session_id == new.session_id
+            assert entry.record.pid == live["pid"]
+            receipt = await command(client, new, "=promote")
+            assert receipt.status_code == 200, receipt.text
+            assert (receipt.json()["tone"], receipt.json()["refused"]) == ("success", False)
+            await daemon.request(entry.record.pid, "snapshot")
+            replacement = await seed(new)
+            assert replacement["session_id"] == new.session_id
+            assert replacement["effective_identity"] == {
+                "speaker": MANAGER,
+                "team": "promote",
+                "role_of_speaker": "manager",
+            }
+
+            cached = daemon.session_projections[old.session_id]
+            former = await seed(old)
+            assert former["session_id"] == old.session_id
+            assert "effective_identity" not in former
+            assert former["version"] == cached.version >= live["version"]
+            assert former["transcript"] == cached.to_json()["transcript"]
+            assert cached.effective_identity == live["effective_identity"]
+            assert daemon.session_projections[old.session_id] is cached
+            history = await client.get(f"/api/sessions/{old.session_id}/history")
+            assert history.status_code == 200, history.text
+            assert [row["id"] for row in history.json()["entries"]] == [old_row.id]
+            refused = await command(client, old, "clear")
+            assert refused.status_code == 409, refused.text
+            assert new.effective_identity == replacement["effective_identity"]
+    finally:
+        await daemon.close_phone_views()
+        for task in daemon._dial_tasks.values():
+            task.cancel()
+        await asyncio.gather(*daemon._dial_tasks.values(), return_exceptions=True)
+        await runtime.aclose()
+        await new.dispose()
+        await old.dispose()
+
+
+@pytest.mark.asyncio
+async def test_runtime_close_disposes_the_rebound_identity_observer(tmp_path, registries) -> None:
+    from local_operator.mobile.tui_handle import TuiSessionHandle
+    from local_operator.session.runtime.server import RuntimeServer
+
+    _, teams = registries
+    teams.save_team(_team("promote"))
+    old = _session(tmp_path, registries, session_id="previous")
+    new = _session(tmp_path, registries, session_id="replacement")
+    app = _headless_tui(old, teams)
+    handle = TuiSessionHandle(app)
+    runtime = RuntimeServer(handle, kind="tui")
+    old_observers = old._frontend_state_store._internal_subscribers
+    new_observers = new._frontend_state_store._internal_subscribers
+    old_baseline, new_baseline = set(old_observers), set(new_observers)
+    try:
+        await runtime.start_in_process()
+        assert old_observers > old_baseline
+        app._session = _tui_owner(new)
+        handle.rebind()
+        assert old_observers == old_baseline
+        assert new_observers > new_baseline
+        await app.run_slash_authoritative("team", "=promote", [])
+        projection = handle.session_projection_seed
+        assert projection.effective_identity == {
+            "speaker": MANAGER,
+            "team": "promote",
+            "role_of_speaker": "manager",
+        }
+        version, identity = projection.version, projection.effective_identity
+        await runtime.aclose_remote()
+        await app.run_slash_authoritative("team", "=lopdev", [])
+        assert new.effective_identity["team"] == "lopdev"
+        assert (new_observers, projection.version, projection.effective_identity) == (
+            new_baseline,
+            version,
+            identity,
+        )
+    finally:
+        await runtime.aclose()
+        await new.dispose()
+        await old.dispose()
 
 
 class TestTheRoutedCommands:
