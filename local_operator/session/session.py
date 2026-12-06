@@ -35719,6 +35719,41 @@ class Session:
                     use_reason = due is _default_stale_flush_due
                 except Exception:  # noqa: BLE001 - optional pruning hook
                     use_reason = False
+            measured_conv_tokens: int | None = None
+            if not frontier and cache_ratio is not None:
+                last_usage = getattr(self, "_last_usage", None)
+                last_ctx = getattr(last_usage, "context_tokens", None)
+                transcript = getattr(self, "_transcript", None) or getattr(self, "transcript", None)
+                usages_fn = getattr(transcript, "all_usage_rows", None) or getattr(
+                    transcript, "usages_since_compaction", None
+                )
+                if (
+                    isinstance(last_ctx, int)
+                    and not isinstance(last_ctx, bool)
+                    and last_ctx > 0
+                    and callable(usages_fn)
+                ):
+                    usages: Any = ()
+                    try:
+                        usages = usages_fn()
+                    except Exception:  # noqa: BLE001 - optional transcript hook
+                        usages = ()
+                    first_ctx = 0
+                    for entry in usages or ():
+                        ctx_val = (
+                            entry.get("context_tokens")
+                            if isinstance(entry, Mapping)
+                            else getattr(entry, "context_tokens", None)
+                        )
+                        if (
+                            isinstance(ctx_val, int)
+                            and not isinstance(ctx_val, bool)
+                            and ctx_val > 0
+                        ):
+                            first_ctx = ctx_val
+                            break
+                    if first_ctx > 0 and last_ctx > first_ctx:
+                        measured_conv_tokens = last_ctx - first_ctx
             if use_reason:
                 reason_extra = {
                     key: value for key, value in due_extra.items() if _accepts_kwarg(reason_fn, key)
@@ -35729,6 +35764,10 @@ class Session:
                     reason_fn, "cache_read_to_write_ratio"
                 ):
                     reason_extra["cache_read_to_write_ratio"] = cache_ratio
+                if measured_conv_tokens is not None and _accepts_kwarg(
+                    reason_fn, "measured_conversation_tokens"
+                ):
+                    reason_extra["measured_conversation_tokens"] = measured_conv_tokens
                 reason: Any = reason_fn(
                     swept,
                     context_window=context_window,
@@ -35744,6 +35783,10 @@ class Session:
                     due_kwargs["model"] = model
                 if cache_ratio is not None and _accepts_kwarg(due, "cache_read_to_write_ratio"):
                     due_kwargs["cache_read_to_write_ratio"] = cache_ratio
+                if measured_conv_tokens is not None and _accepts_kwarg(
+                    due, "measured_conversation_tokens"
+                ):
+                    due_kwargs["measured_conversation_tokens"] = measured_conv_tokens
                 flush = bool(
                     due(
                         swept,

@@ -1924,27 +1924,40 @@ async def test_economic_stale_image_flush_fires_on_thin_high_discount_visual_loo
     tmp_path,
 ) -> None:
     """On a verified >=10x large-window route (max_frames=180), a thin visual
-    loop with minimal surviving post-victim text flushes economically at ~20
-    stale frames rather than carrying 180 dead frames in cache reads."""
+    loop with minimal surviving uncached history flushes economically at ~64
+    stale frames rather than carrying 180 dead frames in cache reads, while an
+    identical loop carrying a massive uncached user prompt (``BRIEF``) defers."""
     from local_operator.compaction.pruning import (
         SESSION_KEEP_RECENT_FRAMES,
         STALE_FLUSH_ECONOMIC_MIN_FRAMES,
     )
 
-    paths = [f"/scratch/econ-{i}.png" for i in range(45)]
+    paths = [f"/scratch/econ-{i}.png" for i in range(135)]
     _PIXELS.update({path: base64.b64encode(f"png:{path}".encode() * 8).decode() for path in paths})
     stream = RecordingStream(paths)
     session = _session(tmp_path / "econ-1m", stream, model=MODEL)
     try:
-        await session.prompt(BRIEF)
+        await session.prompt("Audit these screens.")
     finally:
         await session.dispose()
+
+    broken = _divergences(stream.sent)
+    assert len(broken) >= 2, f"expected periodic economic flushes across 135 frames, got {broken}"
+    assert max(stream.frames_sent) <= STALE_FLUSH_ECONOMIC_MIN_FRAMES + SESSION_KEEP_RECENT_FRAMES
+
+    # Same loop with heavy uncached user prompt (BRIEF ~120k tokens) must defer
+    # because rewriting messages[0:] exceeds STALE_FLUSH_ECONOMIC_MAX_BREAKEVEN_TURNS.
+    heavy_paths = paths[:70]
+    heavy_stream = RecordingStream(heavy_paths)
+    heavy_session = _session(tmp_path / "econ-1m-heavy", heavy_stream, model=MODEL)
+    try:
+        await heavy_session.prompt(BRIEF)
+    finally:
+        await heavy_session.dispose()
         for path in paths:
             _PIXELS.pop(path, None)
 
-    broken = _divergences(stream.sent)
-    assert len(broken) >= 2, f"expected periodic economic flushes across 45 frames, got {broken}"
-    assert max(stream.frames_sent) <= STALE_FLUSH_ECONOMIC_MIN_FRAMES + SESSION_KEEP_RECENT_FRAMES
+    assert _divergences(heavy_stream.sent) == []
 
 
 @pytest.mark.asyncio
@@ -1978,7 +1991,7 @@ async def test_session_reclaims_excess_read_images_without_browser_or_captured_f
             ],
             provider_payload={"details": {"path": f"/tmp/page-{i}.png", "mime_type": "image/png"}},
         )
-        for i in range(24)  # 24 >= 16 -> 20 reclaimable (hits economic min 20), 4 kept
+        for i in range(72)  # 72 >= 48 -> 64 reclaimable (hits economic min 64), 8 kept
     ]
     history: list[Message] = [user_msg]
     for i, msg in enumerate(read_msgs):
@@ -2048,5 +2061,78 @@ async def test_session_reclaims_excess_read_images_without_browser_or_captured_f
             only_if_due=True,
         )
         assert flushed_again is False
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_session_economic_flush_defers_on_high_measured_wire_growth(tmp_path) -> None:
+    """When wire prompt growth far exceeds visible text tokens (e.g. hidden
+    server-retained thinking under Anthropic clear_thinking_20251015), Session
+    feeds ``measured_conversation_tokens`` so economic flush defers instead of
+    triggering repeated full-history cache rewrites."""
+    from local_operator.compaction import api as compaction_api
+    from local_operator.harness.types import Message
+
+    read_msgs = [
+        Message(
+            id=f"think-img-{i}",
+            role="tool",
+            tool_call_id=f"call-think-img-{i}",
+            tool_name="read",
+            content=[
+                TextContent(text=f"Image /tmp/slice-{i}.png (1280x720 png)"),
+                ImageContent(data=f"slice-{i}", mime_type="image/png"),
+            ],
+            provider_payload={"details": {"path": f"/tmp/slice-{i}.png", "mime_type": "image/png"}},
+        )
+        for i in range(72)
+    ]
+    history: list[Message] = [Message.user("Inspect slices")]
+    for i, msg in enumerate(read_msgs):
+        history.append(Message.assistant(f"s{i}"))
+        history.append(msg)
+
+    sonnet_1m = ModelSpec(
+        provider="anthropic",
+        model_id="claude-sonnet-5-5",
+        context_window=1_000_000,
+        supports_images=True,
+    )
+    transcript = Transcript(tmp_path / "wire-growth-defer")
+    await transcript.append_message(
+        Message(role="assistant", content=[], usage=Usage(input_tokens=10, context_tokens=10_800))
+    )
+    session = Session(
+        model=sonnet_1m,
+        stream_fn=RecordingStream([]),
+        tools=[],
+        transcript=transcript,
+        system_blocks_provider=lambda: ["stable"],
+        compaction_settings=CompactionSettings(),
+    )
+    try:
+        # 174,800 - 10,800 = 164,000 wire growth vs 76,800 freed -> 87,200 surviving
+        # (breakeven ~28.4 turns at ratio=0.04 > 10.0) -> MUST defer.
+        session._last_usage = Usage(input_tokens=10, context_tokens=174_800)
+        session._last_provider_request_ms = int(__import__("time").time() * 1000)
+        flushed = await session._sweep_stale_outputs(
+            compaction_api,
+            CompactionSettings(),
+            history,
+            only_if_due=True,
+        )
+        assert flushed is False
+
+        # Control: with low wire growth (100,800 - 10,800 = 90,000 -> 13,200 surviving,
+        # breakeven ~4.3 turns <= 10.0), the exact same history flushes cleanly!
+        session._last_usage = Usage(input_tokens=10, context_tokens=100_800)
+        flushed_control = await session._sweep_stale_outputs(
+            compaction_api,
+            CompactionSettings(),
+            history,
+            only_if_due=True,
+        )
+        assert flushed_control is True
     finally:
         await session.dispose()
