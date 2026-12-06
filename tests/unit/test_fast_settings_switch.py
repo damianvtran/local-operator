@@ -74,11 +74,14 @@ async def test_cold_local_switch_persists_to_disk_without_spawning_runtime(
     assert driver.is_warm(SID_COLD, "model") is True
     assert driver.is_warm(SID_COLD, "cwd") is False
 
-    # Pre-warm lazy modules imported inside ``_try_apply_cold_local`` so slow
-    # CI workers measure steady-state switch latency (~8-10 ms) rather than
-    # one-time Python module import overhead (Wave 2 minor w2-m1).
+    # Pre-warm lazy modules imported inside ``_try_apply_cold_local`` and nested
+    # ``cached_model_info_stale_ok`` / ``offered_model_ids`` calls so slow CI
+    # workers measure steady-state switch latency (~8-10 ms) rather than
+    # one-time Python module import overhead (w2-m1 / r3-m1).
     import local_operator.guard.session_scope  # noqa: F401
     import local_operator.model.discovery  # noqa: F401
+    import local_operator.model.registry  # noqa: F401
+    import local_operator.providers.local  # noqa: F401
     import local_operator.providers.registry  # noqa: F401
     import local_operator.resume  # noqa: F401
     import local_operator.server.utils.desktop_sessions  # noqa: F401
@@ -86,6 +89,9 @@ async def test_cold_local_switch_persists_to_disk_without_spawning_runtime(
     import local_operator.session.compression  # noqa: F401
     import local_operator.session.model_admission  # noqa: F401
     import local_operator.session_lease  # noqa: F401
+
+    configure.cached_model_info_stale_ok("openai", "gpt-6.2-sol", base=tmp_path)
+    local_operator.model.discovery.offered_model_ids("openai", root=tmp_path)
 
     t0 = time.perf_counter()
     out_model = await driver.apply(
