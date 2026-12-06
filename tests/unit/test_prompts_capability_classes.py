@@ -564,3 +564,96 @@ def test_no_ask_renders_autonomous_authorization_and_zero_mid_turn_prose_only_wi
         rendered = " ".join(_blocks(absent_set)[0].split())
         assert "Run bounded `bash` commands synchronously" not in rendered
         assert _seam_faults(_blocks(absent_set)[0].split("## Session state updates")[0]) == []
+
+
+def test_include_resources_catalog_false_keeps_spill_and_scratchpad() -> None:
+    """``include_resources_catalog=False`` drops interactive ``guide://`` /
+    ``skill://`` directives and ``<guides>`` / ``<skills>`` /
+    ``<resource_recommendations>`` catalogs while preserving ``spill://``,
+    ``scratchpad://``, ``tool://``, and deferred ``<mcps>`` discovery."""
+    guides_and_recs = (
+        "<guides>\n- app-files: Hand-writing app files.\n</guides>\n\n"
+        "<skills>\n- debugging: Debug systematically.\n</skills>\n\n"
+        "<resource_recommendations>\n- guide://agents\n</resource_recommendations>"
+    )
+    head, _inv, _env, tail = _blocks(
+        ["read", "write", "edit", "bash"],
+        skills_block=guides_and_recs,
+        include_resources_catalog=False,
+    )
+    for dropped in (
+        "guide://app-files",
+        "guide://credentials",
+        "guide://guardrails",
+        "guide://scratchpad",
+        "guide://agents",
+        "guide://mcp",
+        "### Resources",
+        "<guides>",
+        "<skills>",
+        "skill://<name>",
+        "<mcps>",
+    ):
+        assert dropped not in head, dropped
+    for kept in (
+        "`spill://` handle",
+        "`read scratchpad://` lists it.",
+        "`tool://<name>`",
+    ):
+        assert kept in head, kept
+    for dropped_tail in ("<guides>", "<skills>", "<resource_recommendations>", "guide://"):
+        assert dropped_tail not in tail, dropped_tail
+    assert tail == "<skills/>"
+    assert _seam_faults(head.split("## Session state updates")[0]) == []
+
+    # With deferred <mcps> present: <mcps> discovery survives in both block 0
+    # and the tail, while <guides>/<skills>/guide:// stay suppressed.
+    with_mcps = (
+        f"{guides_and_recs}\n\n"
+        "<mcps>Find MCP tools: `mcp://?search=terms`; list: `mcp://`.</mcps>"
+    )
+    head_mcp, _inv_m, _env_m, tail_mcp = _blocks(
+        ["read", "write", "bash"],
+        skills_block=with_mcps,
+        include_resources_catalog=False,
+    )
+    assert "### Resources" in head_mcp
+    assert "`<mcps>` names MCP servers" in head_mcp
+    assert "guide://mcp" not in head_mcp
+    assert "<guides>" not in head_mcp
+    assert "<skills>" not in head_mcp
+    assert tail_mcp == "<mcps>Find MCP tools: `mcp://?search=terms`; list: `mcp://`.</mcps>"
+    assert _seam_faults(head_mcp.split("## Session state updates")[0]) == []
+
+    # Interactive default (include_resources_catalog=True) is unchanged.
+    head_on, _inv_on, _env_on, tail_on = _blocks(
+        ["read", "write", "edit", "bash"],
+        skills_block=with_mcps,
+        include_resources_catalog=True,
+    )
+    assert "guide://app-files" in head_on
+    assert "guide://credentials" in head_on
+    assert "guide://guardrails" in head_on
+    assert "guide://scratchpad" in head_on
+    assert "### Resources" in head_on
+    assert "<guides>" in tail_on
+    assert "<resource_recommendations>" in tail_on
+
+
+def test_resources_catalog_and_deferred_mcp_flag_combinations_have_no_seam_faults() -> None:
+    """Every combination of resource-catalog flags with surrounding gated
+    sections renders with clean spacing and zero seam faults."""
+    keys = (
+        "has_resources",
+        "has_resources_catalog",
+        "has_deferred_mcps",
+        "has_files",
+        "has_shell",
+        "has_subagents",
+        "has_sessions",
+        "has_bridge",
+    )
+    for combo in itertools.product([False, True], repeat=len(keys)):
+        flags = dict(zip(keys, combo, strict=True))
+        text = render_template("system.md", {**_HOST, **flags})
+        assert _seam_faults(text) == [], flags

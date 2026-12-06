@@ -1375,6 +1375,12 @@ class ChildSurface:
     # Empty by default so ordinary delegated turns retain their existing path.
     initial_images: tuple[ImageContent, ...] = ()
     require_images: bool = False
+    #: Opt into a compact, self-contained system prompt carrying only the role's
+    #: own instructions, compact tool list, and minimal env block (no interactive
+    #: ``system.md`` boilerplate, no ``<guides>``/``<skills>``, no operator
+    #: ``user_instructions``/``repo_guidance``). Used by harness-launched
+    #: internal checks such as ``Session.verify_completion``.
+    minimal_system_prompt: bool = False
 
     @property
     def host_tool_names(self) -> frozenset[str]:
@@ -2347,7 +2353,15 @@ def run_subagent(
         # resume re-enters the team path (BEN-7-D2).
         agent = f"{TEAM_LAUNCH_PREFIX}{target.team.name}"
     if profile_override is not None:
-        effective_prompt, profile = profile_override.preamble + prompt, profile_override
+        if surface is not None and surface.minimal_system_prompt:
+            # Role instructions ride system block 0 under minimal_system_prompt
+            # so they are cached cleanly across turns instead of duplicated in
+            # the user prompt. Keep the compact `[role: <name>]` tag on the
+            # user row for transcript/diagnostic identification.
+            effective_prompt = f"[role: {profile_override.name}]\n\n{prompt}"
+        else:
+            effective_prompt = profile_override.preamble + prompt
+        profile = profile_override
     else:
         effective_prompt, profile = _effective_prompt(prompt, agent, parent_session, target)
     queued = jobs_manager.at_capacity()
@@ -5085,6 +5099,7 @@ async def _construct_child_session(
         CHANNEL_HUB,
         STABLE_HEAD_BLOCK_COUNT,
         build_system_blocks,
+        render_tool_inventory_block,
     )
     from local_operator.session.session import Session
     from local_operator.session.transcript import Transcript
@@ -5137,18 +5152,26 @@ async def _construct_child_session(
     # Birth metadata must be durable before publication, without its fsync
     # blocking the parent or other children sharing this event loop.
     transcript = await asyncio.to_thread(Transcript, session_dir)
+    minimal_system = bool(surface is not None and surface.minimal_system_prompt)
+    effective_include_resources_catalog = (
+        False
+        if minimal_system
+        else bool(getattr(parent_session, "_include_resources_catalog", True))
+    )
     # The operator's standing instructions are machine-wide, so a delegated
     # slice inherits them for the same reason it inherits the goal: the parent
     # authoring a task prompt is not a reliable channel for a preference the
     # operator meant to apply everywhere. Re-read here rather than plumbed off
     # the parent — children are built outside the factory, and this keeps the
-    # one source of truth in one function.
-    user_instructions = load_user_instructions()
+    # one source of truth in one function. Harness-launched minimal checks
+    # (e.g. completion verification) intentionally skip personal-assistant
+    # instructions and interactive language lines.
+    user_instructions = "" if minimal_system else load_user_instructions()
     # Same read-once discipline as the instructions above, and for the same
     # reason: the language line rides the child's STABLE head block, so it is
     # resolved at spawn, never per turn. The operator's preference is
     # machine-wide, so a child inherits it by resolving the same chain.
-    language_line = preferred_language_line()
+    language_line = "" if minimal_system else preferred_language_line()
     cwd = parent_session._cwd
     request_approval = parent_session._request_approval
     # A child of a Team-Bridge-latched parent is latched for life: the task
@@ -5423,29 +5446,38 @@ async def _construct_child_session(
         ]
 
     parent_provider = getattr(parent_session, "_system_blocks_provider", None)
-    repo_guidance = getattr(parent_provider, "repo_guidance", "")
-    injected_guidance = getattr(parent_provider, "injected_guidance", ())
-    parent_hooks = getattr(parent_provider, "knowledge_hooks", None)
-    # A bounded directory of already-selected knowledge costs far less than
-    # rediscovering the same guides in every child. These are names/links and
-    # descriptions, not the parent's conversation or full skill documents.
-    knowledge = getattr(parent_hooks, "frozen_block", "") or ""
-    if not knowledge:
-        # A skill-tree change invalidates the parent's frozen block and parks the
-        # previous render in ``superseded_block``; the NEXT parent message re-renders
-        # it. This closure is synchronous — it cannot wait for that render — so a child
-        # spawned inside that window inherits yesterday's directory, which is strictly
-        # better than an empty one. Same bound as before, applied to the block we
-        # actually ship.
-        knowledge = getattr(parent_hooks, "superseded_block", "") or ""
-    # Slim BEFORE the size bound below, so the bound's budget is spent on names
-    # rather than on furniture already removed. The gate exists for the accuracy
-    # case: an operator can hand children the parent's block verbatim when a
-    # task genuinely needs the full descriptions (``subagents.slim_child_knowledge``).
-    if read_slim_child_knowledge():
-        knowledge = _slim_child_knowledge(knowledge, drop_catalogue=mcp is not None)
-    if len(knowledge) > _CHILD_KNOWLEDGE_MAX_CHARS:
-        knowledge = knowledge[:_CHILD_KNOWLEDGE_MAX_CHARS].rsplit("\n", 1)[0]
+    if minimal_system:
+        repo_guidance = ""
+        injected_guidance: Any = ()
+        parent_hooks = None
+        knowledge = ""
+    else:
+        repo_guidance = getattr(parent_provider, "repo_guidance", "")
+        injected_guidance = getattr(parent_provider, "injected_guidance", ())
+        parent_hooks = getattr(parent_provider, "knowledge_hooks", None)
+        if not effective_include_resources_catalog:
+            knowledge = ""
+        else:
+            # A bounded directory of already-selected knowledge costs far less than
+            # rediscovering the same guides in every child. These are names/links and
+            # descriptions, not the parent's conversation or full skill documents.
+            knowledge = getattr(parent_hooks, "frozen_block", "") or ""
+            if not knowledge:
+                # A skill-tree change invalidates the parent's frozen block and parks the
+                # previous render in ``superseded_block``; the NEXT parent message re-renders
+                # it. This closure is synchronous — it cannot wait for that render — so a child
+                # spawned inside that window inherits yesterday's directory, which is strictly
+                # better than an empty one. Same bound as before, applied to the block we
+                # actually ship.
+                knowledge = getattr(parent_hooks, "superseded_block", "") or ""
+            # Slim BEFORE the size bound below, so the bound's budget is spent on names
+            # rather than on furniture already removed. The gate exists for the accuracy
+            # case: an operator can hand children the parent's block verbatim when a
+            # task genuinely needs the full descriptions (``subagents.slim_child_knowledge``).
+            if read_slim_child_knowledge():
+                knowledge = _slim_child_knowledge(knowledge, drop_catalogue=mcp is not None)
+            if len(knowledge) > _CHILD_KNOWLEDGE_MAX_CHARS:
+                knowledge = knowledge[:_CHILD_KNOWLEDGE_MAX_CHARS].rsplit("\n", 1)[0]
 
     # Same construction-time freeze as the session provider's: this child's block 0
     # also starts a persisted prefix epoch when it changes, and this host probe
@@ -5462,103 +5494,147 @@ async def _construct_child_session(
     #: reading answers until then.
     child_holder: list[Any] = []
 
-    def system_blocks_provider(model_label: str = "") -> list[str]:
-        # ``model_label`` is passed by the child Session each turn (its own
-        # ``model_label``), which for a subagent is the resolved effort-tier
-        # override or the parent's model. Surfacing it lets a delegated
-        # reviewer/designer name the model it actually ran on in its byline
-        # instead of guessing.
-        #
-        # Standard block layout. The lazy-knowledge tail carries the MCP
-        # catalogue and nothing else: re-running semantic skill selection per
-        # one-shot child would add cost without giving the parent a new durable
-        # capability, but the catalogue is a bounded list of server names the
-        # parent has ALREADY discovered, and without it the child has no way to
-        # learn that ``read mcp://<server>`` is a thing to try.
-        #
-        # The goal rides the same tail. ``/goal`` is a standing constraint the
-        # operator set on the whole session ("don't touch prod"), and a
-        # delegated slice of that session is exactly where an unstated
-        # constraint gets violated — the parent authoring the task prompt is
-        # not a reliable channel for a rule the operator meant to apply to
-        # everything. Read once per call off the parent's live holder, so a
-        # ``/goal`` edit reaches children spawned after it.
-        store = getattr(parent_session, "_variables", None)
-        names = (
-            store.credential_names()
-            if store is not None and hasattr(store, "credential_names")
-            else []
+    if minimal_system:
+        role_instructions = (
+            profile.instructions.strip()
+            if profile is not None and profile.instructions.strip()
+            else "You are a focused read-only verification agent. Follow the user prompt directly."
         )
-        # The CHILD's live tool set once its Session installed the probe (see
-        # ``session_tool_membership`` below), else the construction list. The
-        # closure's ``tools`` is a construction snapshot: anything the child
-        # Session rebinds afterwards (``refresh_tools``, an ask hook, a host
-        # narrowing) never reaches it, so block zero's tool-gated prose
-        # (``TOOL_GATED_PROSE_FLAGS``) described tools the child did not hold.
-        # Same probe the top-level factory provider got in #4318 (review R2).
-        live_probe = getattr(system_blocks_provider, "live_tools", None)
-        current_tools: list[AgentTool] = (
-            list(cast("Iterable[AgentTool]", live_probe())) if callable(live_probe) else tools
-        )
-        return build_system_blocks(
-            current_tools,
-            "\n\n".join(
-                filter(None, (knowledge, mcp.catalogue(prompt) if mcp is not None else ""))
-            ),
-            # The CHILD's own id, the same field the ToolContext above carries
-            # (``transcript.directory.name``), so a child can recognise its own
-            # row in ``sessions(op='list')`` too. A child is ~93% of sessions —
-            # the figure ``.github/workflows/ci.yml`` records as the reason the
-            # subagent context budget has its own ratchet — and it holds
-            # ``sessions`` itself; leaving this call id-less would make the
-            # commonest session shape the one that cannot tell itself apart from
-            # a peer, and the listing marker would be the only half of the fix it
-            # ever saw.
-            # Gated on the child's live membership like the parent's head
-            # (``_env_details``): a child without ``sessions``/``send``/``tags``
-            # has no use for its id, nor one without file/shell tools for cwd.
-            _env_details(cwd, transcript.directory.name, [tool.name for tool in current_tools]),
-            datetime.now().strftime("%Y-%m-%d"),
-            goal=parent_session.goal,
-            # ...and its LIFECYCLE STATE, so a goal the parent has already
-            # settled is not handed to the child as standing work. Read off the
-            # live holder for the same reason the text is.
-            goal_status=getattr(parent_session, "goal_status", ""),
-            user_instructions=user_instructions,
-            repo_guidance=repo_guidance,
-            language_line=language_line,
-            credentials=names,
-            model_label=model_label,
-            # THE PARENT'S ANSWER, read live off the parent's holder for the same
-            # reason ``goal=`` above is: a child cannot answer this itself (no
-            # control socket, no registrant), and whether an interface is attached
-            # is a fact about the PARENT's session — the surface the operator is
-            # attached to. ``interactivity()`` rather than ``is_interactive()``:
-            # a parent with no runtime probe answers "unmeasured", and a child of
-            # one must render nothing rather than inherit the fail-open default.
+
+        def system_blocks_provider(model_label: str = "") -> list[str]:
+            # Compact 3-block prefix for harness-launched checks (e.g.
+            # ``Session.verify_completion``):
+            # - Block 0: role instructions alone (no interactive ``system.md``)
+            # - Block 1: compact tool inventory (no browser/console absence notes)
+            # - Block 2: minimal env block (date, workspace lines only if local
+            #   file/shell tools are held, and model label)
+            # Keeping 3 blocks preserves ``STABLE_HEAD_BLOCK_COUNT`` (blocks 0..1)
+            # and ``append_only_state`` caching across turns 2..N while omitting
+            # the 4th tail block (``<guides>``/``<skills>``/memory/interactivity).
+            live_probe = getattr(system_blocks_provider, "live_tools", None)
+            current_tools: list[AgentTool] = (
+                list(cast("Iterable[AgentTool]", live_probe())) if callable(live_probe) else tools
+            )
+            inventory = render_tool_inventory_block(current_tools, include_absence_notes=False)
+            env_parts = [f"Today is {datetime.now().strftime('%Y-%m-%d')}."]
+            env_details = _env_details(cwd, "", [tool.name for tool in current_tools])
+            if env_details:
+                env_parts.append(env_details)
+            if model_label.strip():
+                env_parts.append(f"Model: {model_label.strip()}")
+            return [role_instructions, inventory, "\n\n".join(env_parts)]
+
+        setattr(system_blocks_provider, "include_absence_notes", False)
+    else:
+
+        def system_blocks_provider(model_label: str = "") -> list[str]:
+            # ``model_label`` is passed by the child Session each turn (its own
+            # ``model_label``), which for a subagent is the resolved effort-tier
+            # override or the parent's model. Surfacing it lets a delegated
+            # reviewer/designer name the model it actually ran on in its byline
+            # instead of guessing.
             #
-            # ``CHANNEL_HUB`` is stated HERE rather than derived, because only this
-            # call site knows it is a child: a top-level session also holds ``hub``
-            # (it is how ITS children reach it), so inventory membership cannot tell
-            # the two apart, and the child's hub is the one that reaches the
-            # operator — one hop out, through the parent. The alternative the
-            # builder would infer (``ask``) is a tool no child has
-            # (``build_ask_tool`` refuses without a hook), which is exactly what the
-            # round-1 reviews found this child being told to use (BLOCKER).
+            # Standard block layout. The lazy-knowledge tail carries the MCP
+            # catalogue and nothing else: re-running semantic skill selection per
+            # one-shot child would add cost without giving the parent a new durable
+            # capability, but the catalogue is a bounded list of server names the
+            # parent has ALREADY discovered, and without it the child has no way to
+            # learn that ``read mcp://<server>`` is a thing to try.
             #
-            # Read through the CHILD's own holder once it exists: that holder
-            # carries the parent's probe OBJECT (installed below) and latches it
-            # at the child's own turn boundary (``GoalState.latch_interactivity``),
-            # so a transient detach inside a child turn publishes nothing. Reading
-            # ``parent_session.interactivity()`` instead would serve the PARENT's
-            # snapshot, frozen at the parent's turn start for the whole child run.
-            interactive=(
-                child_holder[0].interactivity() if child_holder else parent_session.interactivity()
-            ),
-            channel=CHANNEL_HUB,
-            host_has_browser=host_has_browser,
-            host_has_console=host_has_console,
-        )
+            # The goal rides the same tail. ``/goal`` is a standing constraint the
+            # operator set on the whole session ("don't touch prod"), and a
+            # delegated slice of that session is exactly where an unstated
+            # constraint gets violated — the parent authoring the task prompt is
+            # not a reliable channel for a rule the operator meant to apply to
+            # everything. Read once per call off the parent's live holder, so a
+            # ``/goal`` edit reaches children spawned after it.
+            store = getattr(parent_session, "_variables", None)
+            names = (
+                store.credential_names()
+                if store is not None and hasattr(store, "credential_names")
+                else []
+            )
+            # The CHILD's live tool set once its Session installed the probe (see
+            # ``session_tool_membership`` below), else the construction list. The
+            # closure's ``tools`` is a construction snapshot: anything the child
+            # Session rebinds afterwards (``refresh_tools``, an ask hook, a host
+            # narrowing) never reaches it, so block zero's tool-gated prose
+            # (``TOOL_GATED_PROSE_FLAGS``) described tools the child did not hold.
+            # Same probe the top-level factory provider got in #4318 (review R2).
+            live_probe = getattr(system_blocks_provider, "live_tools", None)
+            current_tools: list[AgentTool] = (
+                list(cast("Iterable[AgentTool]", live_probe())) if callable(live_probe) else tools
+            )
+            mcp_cat = mcp.catalogue(prompt) if mcp is not None else ""
+            if not effective_include_resources_catalog and not (
+                parent_hooks is not None and getattr(parent_hooks, "deferred_mcp_server_names", ())
+            ):
+                mcp_cat = ""
+            resource_catalog_kwargs: dict[str, Any] = (
+                {"include_resources_catalog": False}
+                if not effective_include_resources_catalog
+                else {}
+            )
+            return build_system_blocks(
+                current_tools,
+                "\n\n".join(filter(None, (knowledge, mcp_cat))),
+                # The CHILD's own id, the same field the ToolContext above carries
+                # (``transcript.directory.name``), so a child can recognise its own
+                # row in ``sessions(op='list')`` too. A child is ~93% of sessions —
+                # the figure ``.github/workflows/ci.yml`` records as the reason the
+                # subagent context budget has its own ratchet — and it holds
+                # ``sessions`` itself; leaving this call id-less would make the
+                # commonest session shape the one that cannot tell itself apart from
+                # a peer, and the listing marker would be the only half of the fix it
+                # ever saw.
+                # Gated on the child's live membership like the parent's head
+                # (``_env_details``): a child without ``sessions``/``send``/``tags``
+                # has no use for its id, nor one without file/shell tools for cwd.
+                _env_details(cwd, transcript.directory.name, [tool.name for tool in current_tools]),
+                datetime.now().strftime("%Y-%m-%d"),
+                goal=parent_session.goal,
+                # ...and its LIFECYCLE STATE, so a goal the parent has already
+                # settled is not handed to the child as standing work. Read off the
+                # live holder for the same reason the text is.
+                goal_status=getattr(parent_session, "goal_status", ""),
+                user_instructions=user_instructions,
+                repo_guidance=repo_guidance,
+                language_line=language_line,
+                credentials=names,
+                model_label=model_label,
+                # THE PARENT'S ANSWER, read live off the parent's holder for the same
+                # reason ``goal=`` above is: a child cannot answer this itself (no
+                # control socket, no registrant), and whether an interface is attached
+                # is a fact about the PARENT's session — the surface the operator is
+                # attached to. ``interactivity()`` rather than ``is_interactive()``:
+                # a parent with no runtime probe answers "unmeasured", and a child of
+                # one must render nothing rather than inherit the fail-open default.
+                #
+                # ``CHANNEL_HUB`` is stated HERE rather than derived, because only this
+                # call site knows it is a child: a top-level session also holds ``hub``
+                # (it is how ITS children reach it), so inventory membership cannot tell
+                # the two apart, and the child's hub is the one that reaches the
+                # operator — one hop out, through the parent. The alternative the
+                # builder would infer (``ask``) is a tool no child has
+                # (``build_ask_tool`` refuses without a hook), which is exactly what the
+                # round-1 reviews found this child being told to use (BLOCKER).
+                #
+                # Read through the CHILD's own holder once it exists: that holder
+                # carries the parent's probe OBJECT (installed below) and latches it
+                # at the child's own turn boundary (``GoalState.latch_interactivity``),
+                # so a transient detach inside a child turn publishes nothing. Reading
+                # ``parent_session.interactivity()`` instead would serve the PARENT's
+                # snapshot, frozen at the parent's turn start for the whole child run.
+                interactive=(
+                    child_holder[0].interactivity()
+                    if child_holder
+                    else parent_session.interactivity()
+                ),
+                channel=CHANNEL_HUB,
+                host_has_browser=host_has_browser,
+                host_has_console=host_has_console,
+                **resource_catalog_kwargs,
+            )
 
     setattr(system_blocks_provider, "append_only_state", True)
     # Same ``build_system_blocks`` composition as a main session, so a child
@@ -5699,6 +5775,7 @@ async def _construct_child_session(
         request_approval=request_approval,
         inherited_bridge_taint=inherited_bridge_taint,
         include_tool_intent=effective_include_intent,
+        include_resources_catalog=effective_include_resources_catalog,
         # Which job the child's approvals belong to, so a host can scope a
         # denial to the work that provoked it. Reaches the executor through
         # ``Session._build_tool_context``; the construction-time context above

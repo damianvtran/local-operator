@@ -5063,6 +5063,20 @@ async def execute_bash(
         return _validation_error(tool_call_id, "bash", exc)
     if not params.command.strip():
         return _error(tool_call_id, "bash", "command must be a non-empty string")
+    # Background jobs require the ``jobs`` tool in the session's active surface
+    # so detached work stays observable and cancellable. Standalone/direct
+    # contexts default to True; ``Session._build_tool_context`` sets False when
+    # ``jobs`` is absent.
+    allow_bg = True if context is None else bool(getattr(context, "allow_background_jobs", True))
+    if params.background and not allow_bg:
+        return _error(
+            tool_call_id,
+            "bash",
+            "background=true is unavailable because this session has no `jobs` tool; "
+            "re-run synchronously without `background` "
+            "(set `timeout` if the command needs longer).",
+            details={FAULT_KEY: FAULT_INVALID_ARGUMENTS},
+        )
 
     # Unbounded-search interception: a recursive grep/find from the repository
     # root walks vendored and generated trees that cannot hold the answer.
@@ -6267,7 +6281,7 @@ async def execute_bash(
             "its result auto-delivers when it finishes.",
         )
 
-    auto_bg_s = _auto_background_seconds()
+    auto_bg_s = _auto_background_seconds() if allow_bg else 0.0
     started = query_started
     try:
         while True:
@@ -6316,7 +6330,8 @@ async def execute_bash(
                 break
             jobs = getattr(context, "jobs", None)
             if (
-                jobs is not None
+                allow_bg
+                and jobs is not None
                 and not getattr(context, "monitor_check", False)
                 and auto_bg_s > 0
                 and params.timeout > auto_bg_s
@@ -6372,8 +6387,8 @@ async def execute_bash(
             _kill()
             raise
         jobs = context.jobs if context is not None else None
-        if jobs is None:
-            # No job manager to own a detached child: kill rather than leak.
+        if jobs is None or not allow_bg:
+            # No job manager or no ``jobs`` tool to observe a detached child: kill rather than leak.
             _kill()
             raise
         if pad_exceeded:
@@ -6807,18 +6822,53 @@ _WRITE_CONFINED_BASH_NOTE = (
 )
 
 
+def without_bash_background_schema(parameters: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of ``bash``'s JSON schema with ``background`` removed.
+
+    Sessions without the ``jobs`` tool cannot observe or cancel detached
+    background jobs, so advertising ``background`` invites models to spawn
+    unreachable jobs.
+    """
+    props = parameters.get("properties")
+    if not isinstance(props, dict) or "background" not in props:
+        return parameters
+    updated = dict(parameters)
+    updated["properties"] = {key: value for key, value in props.items() if key != "background"}
+    required = parameters.get("required")
+    if isinstance(required, list) and "background" in required:
+        updated["required"] = [name for name in required if name != "background"]
+    return updated
+
+
+def sync_bash_tool_background_schema(tool: AgentTool, *, allow_background: bool) -> AgentTool:
+    """Return ``tool`` with ``bash``'s ``background`` parameter omitted when disallowed."""
+    if tool.name != "bash" or allow_background:
+        return tool
+    stripped = without_bash_background_schema(tool.parameters)
+    if stripped is tool.parameters:
+        return tool
+    return tool.model_copy(update={"parameters": stripped})
+
+
 def build_bash_tool(context: ToolContext | None = None) -> AgentTool:
     """The ``bash`` tool; write-confined when ``context`` carries a root.
 
     ``context`` is the construction-time context (``TOOL_BUILDERS``). Only
-    ``shell_write_root`` is read, and only to describe the sandbox and lower
-    the approval tier: enforcement is ``execute_bash``'s, which reads the
-    per-turn context and wraps or refuses on its own. The two cannot disagree
-    in the dangerous direction -- a ``read``-tier schema with an unwrapped
-    executor -- because the scout child's construction and per-turn contexts
-    carry the same root (``harness.subagent``).
+    ``shell_write_root`` and ``allow_background_jobs`` are read to shape the
+    schema/description and approval tier: enforcement is ``execute_bash``'s,
+    which reads the per-turn context and wraps, refuses, or keeps commands
+    synchronous on its own. The two cannot disagree in the dangerous direction
+    -- a ``read``-tier schema with an unwrapped executor -- because the scout
+    child's construction and per-turn contexts carry the same root
+    (``harness.subagent``).
     """
     write_confined = shell_write_confinement_of(context) is not None
+    allow_background = (
+        True if context is None else bool(getattr(context, "allow_background_jobs", True))
+    )
+    parameters = BashParams.model_json_schema()
+    if not allow_background:
+        parameters = without_bash_background_schema(parameters)
     return AgentTool(
         name="bash",
         label="Shell",
@@ -6847,7 +6897,7 @@ def build_bash_tool(context: ToolContext | None = None) -> AgentTool:
             "For multi-step Python, prefer `eval`."
             + (_WRITE_CONFINED_BASH_NOTE if write_confined else "")
         ),
-        parameters=BashParams.model_json_schema(),
+        parameters=parameters,
         # ``read`` ONLY when write-confined: such a call can run inside the
         # write/network-denying sandbox or be refused, never run on the host
         # (``execute_bash``'s ``elif shell_write`` branch). It changes nothing

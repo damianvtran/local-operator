@@ -295,6 +295,11 @@ def test_spec_field_surface_is_pinned() -> None:
         # TUI/CLI narration identical; False strips injected ``i`` from native
         # and MCP schemas and omits ``has_intent`` prose from ``system.md``).
         "include_tool_intent",
+        # Headless/SDK interactive resources catalog toggle (default True keeps
+        # interactive <guides>/<skills> catalogs identical; False suppresses
+        # automatic interactive catalogs and guide:// / skill:// prose while
+        # keeping spill://, scratchpad://, tool://, and deferred <mcps>).
+        "include_resources_catalog",
     }
 
 
@@ -463,3 +468,12 @@ def test_include_tool_intent_defaults_true_and_stays_off_exec_namespace() -> Non
     assert off.include_tool_intent is False
     assert off.with_resume("abc123def456").include_tool_intent is False
     assert "include_tool_intent" not in vars(off.to_namespace())
+
+
+def test_include_resources_catalog_defaults_true_and_stays_off_exec_namespace() -> None:
+    assert SessionSpec().include_resources_catalog is True
+    off = SessionSpec(include_resources_catalog=False)
+    assert off.include_resources_catalog is False
+    assert off.with_resume("abc123def456").include_resources_catalog is False
+    assert "include_resources_catalog" not in vars(off.to_namespace())
+    assert "include_resources_catalog" not in vars(off.to_runner_args())

@@ -365,7 +365,8 @@ async def test_verifier_prompt_is_exactly_role_plus_request_claim_observation(tm
         observation="Slide 1 selected",
     )
     [first] = [r for r in stream.requests if is_verifier(r)][:1]
-    expected = verifier_profile().preamble + build_verifier_prompt(
+    assert first.system_blocks[0] == VERIFIER_INSTRUCTIONS.strip()
+    expected = f"[role: {VERIFIER_ROLE}]\n\n" + build_verifier_prompt(
         request="Make the background transparent.",
         claim="Set opacity to 50%.",
         observation="Slide 1 selected",
@@ -1420,11 +1421,14 @@ async def test_usage_line_is_never_registered_as_typed_evidence() -> None:
 
 def test_role_text_instructs_command_batching_and_early_stop() -> None:
     flat = " ".join(VERIFIER_INSTRUCTIONS.split())
-    assert "Batch independent read-only checks into 1-2 commands" in flat
+    assert "Combine all independent read-only checks into ONE compound script/command" in flat
+    assert "at most 2-3 commands total" in flat
     assert (
-        "stop inspecting as soon as every requirement is evidenced or a decisive "
-        "unmet requirement is proven."
+        "stop immediately once every requirement is verified or any decisive unmet "
+        "requirement is proven."
     ) in flat
+    assert "Keep your final answer under 120 words" in flat
+    assert "do NOT list or narrate MET requirements." in flat
     from local_operator.harness.verifier import build_verdict_challenge
 
     challenge = build_verdict_challenge("FAIL", "UNMET: B2 holds 42")
@@ -1728,3 +1732,75 @@ async def test_verify_completion_runs_child_without_tool_intent_and_honors_inher
         assert INTENT_FIELD not in (tool.parameters or {}).get("properties", {}), tool.name
     assert "Most tools take `i`" not in req_local.system_blocks[0]
     await parent.dispose()
+
+
+@pytest.mark.asyncio
+async def test_verify_completion_uses_minimal_system_prompt_with_stable_caching_and_verdicts(
+    tmp_path, config_dir
+) -> None:
+    """``Session.verify_completion`` launches with ``minimal_system_prompt=True``:
+    - compact 3-block system prompt under 3,500 chars with ZERO ``system.md``
+      personal-assistant boilerplate, ZERO ``<guides>``/``<skills>``, and ZERO
+      duplication of ``VERIFIER_INSTRUCTIONS`` in the user turn;
+    - preserves ``STABLE_HEAD_BLOCK_COUNT`` (2) and ``append_only_state`` prefix
+      caching (byte-identical ``system_blocks`` across turns 1..2);
+    - omits ``background`` from local ``bash`` schema (no ``jobs`` tool);
+    - preserves PASS, FAIL, and INCONCLUSIVE verdict semantics."""
+    calls: list[dict[str, Any]] = []
+
+    def multi_turn_fail(request: ChatRequest) -> list[Any]:
+        has_tool_result = any(m.role in ("tool", "toolResult") for m in request.messages)
+        if not has_tool_result:
+            return tool_turn("inspect_command", {"command": "cat out.txt"})
+        return text_turn("UNMET: B2 holds 42 -- saw 41\nVERDICT: FAIL")
+
+    stream_fail = TreeStream(multi_turn_fail)
+    parent = make_parent(tmp_path / "host", stream_fail)
+    verdict_fail = await parent.verify_completion(
+        request="Put 42 in B2.",
+        claim="Done.",
+        host_tools=[inspect_tool(calls, output="B2 = 41")],
+    )
+    assert verdict_fail.status == "FAIL" and verdict_fail.ended_by == "verdict"
+    assert verdict_fail.job_id is not None
+    reqs = stream_fail.by_job[verdict_fail.job_id]
+    assert len(reqs) == 2
+    assert reqs[0].system_blocks == reqs[1].system_blocks  # 100% cache hit on turn 2
+    assert len(reqs[0].system_blocks) == 3
+    assert reqs[0].system_stable_head_blocks == 2
+    assert reqs[0].system_blocks_frozen is True
+    joined_sys = "\n".join(reqs[0].system_blocks)
+    assert len(joined_sys) < 3500
+    assert reqs[0].system_blocks[0] == VERIFIER_INSTRUCTIONS.strip()
+    assert reqs[0].system_blocks[1] == "## Available tools\n\n- inspect_command"
+    assert "Today is " in reqs[0].system_blocks[2]
+    for bloat in (
+        "You are Local Operator",
+        "## Narration",
+        "## Safety rules",
+        "### Resources",
+        "<guides>",
+        "<skills>",
+        "guide://",
+        "skill://",
+    ):
+        assert bloat not in joined_sys, bloat
+    # Role instructions live in system block 0 and are not duplicated in user turn 0.
+    assert "You are an INDEPENDENT completion verifier." not in first_user_text(reqs[0])
+    await parent.dispose()
+
+    # Local-tool verifier (no host_tools): also minimal (<3,500 chars), omits
+    # browser/console absence notes, and omits `background` from `bash` schema.
+    stream_local = TreeStream(lambda _req: text_turn("VERDICT: INCONCLUSIVE"))
+    parent_local = make_parent(tmp_path / "local", stream_local)
+    verdict_inc = await parent_local.verify_completion(request="Check local.", claim="Done.")
+    assert verdict_inc.status == "INCONCLUSIVE" and verdict_inc.job_id is not None
+    req_l = stream_local.by_job[verdict_inc.job_id][0]
+    assert len(req_l.system_blocks) == 3
+    assert sum(len(b) for b in req_l.system_blocks) < 3500
+    assert "This session has NO browser tool" not in req_l.system_blocks[1]
+    assert "This session has no `console` tool" not in req_l.system_blocks[1]
+    bash_tool = next((t for t in req_l.tools if t.name == "bash"), None)
+    if bash_tool is not None:
+        assert "background" not in (bash_tool.parameters or {}).get("properties", {})
+    await parent_local.dispose()

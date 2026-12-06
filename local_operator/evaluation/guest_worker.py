@@ -11,10 +11,9 @@ Key properties:
   hints, or evaluator dependencies.
 * **Native + GUI hybrid surface.** Pins ``SessionSpec.tools`` to the native
   local execution surface (``read``, ``write``, ``edit``, ``glob``, ``grep``,
-  ``bash``, ``eval``, ``todo``, ``task``, ``jobs``, ``wait``) plus the
-  declared ``desktop`` MCP tools from
+  ``bash``, ``eval``, ``todo``) plus the declared ``desktop`` MCP tools from
   :mod:`local_operator.evaluation.desktop_mcp`, excluding host-only,
-  multi-agent-catalog, and interactive-only tools.
+  delegation/polling, multi-agent-catalog, and interactive-only tools.
 * **Spend & wall-time guardrails.** Enforces ``wall_s`` via ``session.abort``
   and optional ``max_usd`` via :class:`CappedAllowance` + ``RequestAdmission``.
 * **Native completion verification.** Runs up to ``verifier_rounds`` (0..2)
@@ -133,11 +132,14 @@ from local_operator.tools.shell_env import (
 )
 
 #: Native local-operator tools granted to the target-resident desktop worker.
-#: Deliberately excludes host-only, persistent-catalog/multi-agent-room, and
-#: interactive-only tools such as ``agent``, ``hub``, ``team``,
+#: Deliberately excludes host-only, delegation/background-polling,
+#: persistent-catalog/multi-agent-room, and interactive-only tools such as
+#: ``task``, ``jobs``, ``wait``, ``agent``, ``hub``, ``team``,
 #: ``web_search``, ``web_read``, ``web_fetch``, ``browser``, ``bridge``,
 #: ``network``, ``sessions``, ``send``, ``wake``, ``monitor``, ``notify``,
-#: ``ask``, and ``ask_withdraw``.
+#: ``ask``, and ``ask_withdraw``. Persistent daemons use
+#: ``mcp__desktop_start_service`` and long commands run synchronously via
+#: ``bash(timeout=...)``.
 GUEST_WORKER_NATIVE_TOOLS: tuple[str, ...] = (
     "read",
     "write",
@@ -147,9 +149,6 @@ GUEST_WORKER_NATIVE_TOOLS: tuple[str, ...] = (
     "bash",
     "eval",
     "todo",
-    "task",
-    "jobs",
-    "wait",
 )
 
 #: Per-server MCP client request timeout (milliseconds). Sized above the 300 s
@@ -354,10 +353,10 @@ class GuestWorkerConfig(BaseModel):
     max_usd: float | None = Field(default=None, gt=0.0)
     verifier_rounds: int = Field(default=1, ge=0, le=2)
     verifier_challenge_on_inconclusive: bool = False
-    verifier_max_commands: int = Field(default=6, ge=1)
+    verifier_max_commands: int = Field(default=3, ge=1)
     verifier_wall_s: float = Field(default=300.0, gt=0.0)
     verifier_reasoning_effort: str | None = Field(default=None)
-    verifier_repair_max_requests: int | None = Field(default=16, ge=1)
+    verifier_repair_max_requests: int | None = Field(default=8, ge=1)
     subagent_max_requests: int | None = Field(default=20, ge=1)
     compaction_threshold_tokens: int | None = Field(default=None, gt=0)
     screenshot_url: str | None = None
@@ -737,8 +736,7 @@ def build_kickoff_prompt(config: GuestWorkerConfig) -> str:
         "You are operating directly inside the target desktop machine.",
         (
             "You have your native local tools (read, write, edit, glob, grep, bash, eval, "
-            "todo, task, jobs, wait) for direct file, shell, Python, and "
-            "subagent work alongside desktop GUI MCP tools:"
+            "todo) for direct file, shell, and Python work alongside desktop GUI MCP tools:"
         ),
         (
             f"- `{actions_tool}`: drive mouse/keyboard actions in model_visible coordinates "
@@ -1699,9 +1697,10 @@ async def run_guest_worker(
             respect_tool_deferral=True,
             approvals=ApprovalPolicy.auto(),
             mcp_ready_timeout_s=config.mcp_ready_timeout_s,
-            # Headless target-resident SDK worker has no TUI working line;
-            # omit the TUI-only ``i`` narration property from all tool schemas.
+            # Headless target-resident SDK worker has no TUI working line and
+            # does not use interactive lop <guides>/<skills> catalogs.
             include_tool_intent=False,
+            include_resources_catalog=False,
         )
         roots = SessionRoots(
             config_dir=config_dir,
