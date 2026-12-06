@@ -570,41 +570,57 @@ async def test_subagent_inherits_respect_deferral_from_parent_subset_inventory(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A child spawned from a parent whose declared inventory used
-    ``respect_deferral=True`` must NOT un-defer ``team`` on its Turn 1 wire."""
+    ``respect_deferral=True`` must keep child-constructed ``DEFERRED_TOOLS``
+    (such as ``lsp``) off its Turn 1 wire, whereas ``respect_deferral=False``
+    pins ``lsp`` onto the child's Turn 1 wire."""
     import asyncio
 
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "cfg"))
-    executed: list[str] = []
-    stream = ScriptedStream([_text("child done")])
-    parent = _session(
-        tmp_path / "parent",
-        stream,
-        [_tool("read", executed), _tool("team", executed), _tool("bash", executed)],
-    )
-    parent.set_tool_inventory(["read", "team", "bash"], respect_deferral=True)
-    assert "team" in parent.deferred_tool_names()
 
-    job_id = parent._launch_subagent(label="subset-child", prompt="inspect")
-    try:
-        for _ in range(400):
+    async def _spawn_child_wire_names(case: str, *, respect_deferral: bool) -> set[str]:
+        executed: list[str] = []
+        stream = ScriptedStream([_text("child done")])
+        case_dir = tmp_path / case
+        case_dir.mkdir()
+        parent = _session(
+            case_dir / "parent",
+            stream,
+            [_tool("read", executed), _tool("lsp", executed), _tool("bash", executed)],
+            cwd=str(case_dir),
+        )
+        parent.set_tool_inventory(["read", "lsp", "bash"], respect_deferral=respect_deferral)
+        assert ("lsp" in parent.deferred_tool_names()) is respect_deferral
+
+        job_id = parent._launch_subagent(label=f"subset-child-{case}", prompt="inspect")
+        try:
+            for _ in range(400):
+                job = parent.jobs.get(job_id)
+                if job is not None and job.status in ("completed", "failed"):
+                    break
+                await asyncio.sleep(0.01)
             job = parent.jobs.get(job_id)
-            if job is not None and job.status in ("completed", "failed"):
-                break
-            await asyncio.sleep(0.01)
-        job = parent.jobs.get(job_id)
-        assert job is not None and job.status == "completed", job
-        # The shared ScriptedStream also records the idle parent's asynchronous
-        # `_on_job_completed` wake turn if it dispatches before this check; keep
-        # only the child's own turns (matching `test_operator_resume_launch._child_calls`).
-        child_requests = [
-            req for req in stream.requests if tuple(req.system_blocks) != _PARENT_SYSTEM_BLOCKS
-        ]
-        assert len(child_requests) == 1, [r.system_blocks for r in stream.requests]
-        wire_names = {tool.name for tool in child_requests[0].tools}
-        assert "read" in wire_names
-        assert "team" not in wire_names
-    finally:
-        await parent.dispose()
+            assert job is not None and job.status == "completed", job
+            # The shared ScriptedStream also records the idle parent's asynchronous
+            # `_on_job_completed` wake turn if it dispatches before this check; keep
+            # only the child's own turns (matching `test_operator_resume_launch._child_calls`).
+            child_requests = [
+                req for req in stream.requests if tuple(req.system_blocks) != _PARENT_SYSTEM_BLOCKS
+            ]
+            assert len(child_requests) == 1, [r.system_blocks for r in stream.requests]
+            return {tool.name for tool in child_requests[0].tools}
+        finally:
+            await parent.dispose()
+
+    # Positive guard: inherited `respect_deferral=True` keeps `lsp` off the Turn 1 wire.
+    deferred_wire = await _spawn_child_wire_names("deferred", respect_deferral=True)
+    assert {"read", "bash"} <= deferred_wire
+    assert "lsp" not in deferred_wire
+
+    # Negative control: without `respect_deferral`, the child actually builds and
+    # publishes `lsp` on Turn 1 (prevents a tautological pass if the tool were
+    # absent from the child's registry, as `team` is without a `team_registry`).
+    pinned_wire = await _spawn_child_wire_names("pinned", respect_deferral=False)
+    assert {"read", "bash", "lsp"} <= pinned_wire
 
 
 # -- plan item 7: the inventory block does not move on activation ----------
