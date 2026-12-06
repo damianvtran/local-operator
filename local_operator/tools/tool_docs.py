@@ -665,7 +665,9 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             "exactly one; 'resume' fans one message out to every target you "
             "name, so a batch of failed subagents can be resumed in a single call.\n"
             "- ``peek`` is usually the last few steps when neither `range` nor "
-            "`steps` is given."
+            "`steps` is given; `range` step numbers are 1-based and stable across "
+            "peeks (`steps` overrides `range`). `message` is required for "
+            "send/ask/steer/resume and recorded as the stop reason for pause/cancel."
         ),
     ),
     # -- network ------------------------------------------------------------

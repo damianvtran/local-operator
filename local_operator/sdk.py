@@ -830,7 +830,14 @@ async def _build_session(
                 )
             )
     if inventory is not None:
-        session.set_tool_inventory(inventory, unattended=spec.approvals.stands_as_approval)
+        if spec.respect_tool_deferral:
+            session.set_tool_inventory(
+                inventory,
+                unattended=spec.approvals.stands_as_approval,
+                respect_deferral=True,
+            )
+        else:
+            session.set_tool_inventory(inventory, unattended=spec.approvals.stands_as_approval)
     if spec.goal is not None:
         session.set_goal(spec.goal)
     if spec.name is not None:
@@ -1190,6 +1197,8 @@ def _refuse_attach_extras(spec: SessionSpec, *, warm_tool_prefix: bool = False) 
     # who spells it out is indistinguishable from one who does not — and every
     # other preset (auto/declared/callback) is refused, each enum value covered
     # by the parametrized attach test.
+    if spec.respect_tool_deferral:
+        set_fields.append("respect_tool_deferral")  # i18n: ignore spec field identifier
     if spec.approvals != ApprovalPolicy.refuse():
         set_fields.append("approvals")
     if spec.yolo or spec.train or spec.workstream or set_fields:
@@ -1226,6 +1235,7 @@ def _refuse_spawn_extras(spec: SessionSpec) -> None:
             ("team", spec.team),
             ("profile", spec.profile),
             ("tools", spec.tools),
+            ("respect_tool_deferral", spec.respect_tool_deferral),
             ("name", spec.name),
             ("goal", spec.goal),
             ("world_root", spec.world_root),

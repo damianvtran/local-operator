@@ -486,6 +486,13 @@ class SessionSpec:
     #: declaration for the session's life. ``None`` leaves the session
     #: unrestricted. An empty sequence is refused at preflight, like exec.
     tools: tuple[str, ...] | None = None
+    #: When True, declaring ``tools`` narrows reach without pinning every listed
+    #: name into ``_deferral_pins``: built-in ``DEFERRED_TOOLS`` (such as
+    #: ``team``) stay on-demand (callable by name or via ``tool://<name>``)
+    #: instead of shipping their full JSON schemas on every turn. False
+    #: (default) preserves ``lop exec --tools console,bash`` semantics where an
+    #: explicit short tool list pins its members onto the wire.
+    respect_tool_deferral: bool = False
     approvals: ApprovalPolicy = field(default_factory=ApprovalPolicy.refuse)
     name: str | None = None
     goal: str | None = None

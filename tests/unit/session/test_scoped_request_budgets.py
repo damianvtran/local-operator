@@ -201,6 +201,8 @@ async def test_session_set_subagent_max_requests_defaults_clearing_and_validatio
 def test_delegation_guidance_system_md_and_task_tool_description() -> None:
     rendered = " ".join(render_template("system.md", {"has_subagents": True}).split())
     assert "Fresh `task` children pay context cost" in rendered
+    assert "keep sequential or single-target work in warm context" in rendered
+    assert "2+ independent concurrent workstreams" in rendered
     assert "per team policy" in rendered
     assert "one owner per mutable state" in rendered
     assert "batch calls" not in rendered

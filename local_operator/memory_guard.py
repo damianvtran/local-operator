@@ -39,6 +39,7 @@ consume several such ceilings. This is a stopgap between "a slow command" and
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 import re
 import subprocess
@@ -107,6 +108,16 @@ BASH_MEMORY_ENABLED_PATH: tuple[str, ...] = ("bash", "memory", "enabled")
 BASH_MEMORY_MODE_PATH: tuple[str, ...] = ("bash", "memory", "mode")
 BASH_MEMORY_LIMIT_MB_PATH: tuple[str, ...] = ("bash", "memory", "limit_mb")
 BASH_MEMORY_SOFT_FRACTION_PATH: tuple[str, ...] = ("bash", "memory", "soft_fraction")
+#: Optional physical-RAM fraction override for dedicated single-task VMs/hosts
+#: that have no peer sessions competing for RAM (e.g. ``guest_worker`` seeds
+#: ``0.75`` so a 31 GB idle VM does not falsely kill an 8 GB render at 25%,
+#: while ``0.75 x available``, ``reserve_mb`` and the swap floor still protect
+#: against OOM). Unset defaults to ``0.25`` (strict shared-host protection).
+BASH_MEMORY_PHYSICAL_CAP_FRACTION_PATH: tuple[str, ...] = (
+    "bash",
+    "memory",
+    "physical_cap_fraction",
+)
 
 #: Registry defaults. The default is ENABLED: a config that says nothing gets the
 #: protection, because the failure this exists for (a dead desktop) is far worse
@@ -117,6 +128,7 @@ BASH_MEMORY_MODE_DEFAULT = "auto"
 #: ``0`` in manual mode means "fall back to the auto ceiling" rather than "zero".
 BASH_MEMORY_LIMIT_MB_DEFAULT = 0
 BASH_MEMORY_SOFT_FRACTION_DEFAULT = 0.8
+BASH_MEMORY_PHYSICAL_CAP_FRACTION_DEFAULT = _MEMORY_PHYSICAL_CAP_FRACTION
 
 #: Nonsecret, resolved Toolbash budget inherited by cooperative detached runners.
 #: Set AFTER shell-environment filtering so user extras/excludes cannot silently
@@ -368,6 +380,7 @@ def compute_budget(
     override_mb: float | None = None,
     enabled: bool = BASH_MEMORY_ENABLED_DEFAULT,
     floor_mb: int = _MIN_CEILING_MB,
+    physical_cap_fraction: float = BASH_MEMORY_PHYSICAL_CAP_FRACTION_DEFAULT,
     runner: Runner | None = None,
 ) -> Budget:
     """Resolve the per-command ceiling from config + host memory.
@@ -493,12 +506,25 @@ def compute_budget(
         effective_available = min(available_mb, free_swap_mb + _SWAP_FLOOR_MB)
         floor_reason = f"; swap-pressure floor (free swap {free_swap_mb} MB)"
 
+    # Clamp physical_cap_fraction into (0, 1]; non-finite, bool, or non-positive
+    # values fall back to the shared-host 0.25 default so misconfiguration never
+    # weakens or zeroes the ceiling arithmetic.
+    if (
+        isinstance(physical_cap_fraction, bool)
+        or not isinstance(physical_cap_fraction, (int, float))
+        or not math.isfinite(physical_cap_fraction)
+        or physical_cap_fraction <= 0.0
+    ):
+        cap_fraction = _MEMORY_PHYSICAL_CAP_FRACTION
+    else:
+        cap_fraction = min(1.0, float(physical_cap_fraction))
+
     reserve_mb = min(_MEMORY_RESERVE_CAP_MB, total_mb // _MEMORY_RESERVE_FRACTION)
     # Bound one group by all three independent constraints: a responsive share of
     # memory available at launch, headroom left for the OS/other work, and a
     # physical-RAM fraction for very idle hosts. This is not an aggregate governor;
     # concurrent command groups each calculate their own ceiling.
-    physical_cap_mb = total_mb * _MEMORY_PHYSICAL_CAP_FRACTION
+    physical_cap_mb = total_mb * cap_fraction
     budget_mb = max(
         0,
         min(
@@ -521,7 +547,7 @@ def compute_budget(
     reason = (
         f"auto ceiling: min({_MEMORY_SHARE:g} x {effective_available} MB available, "
         f"{effective_available} MB available minus {reserve_mb} MB reserve, "
-        f"{_MEMORY_PHYSICAL_CAP_FRACTION:g} x {total_mb} MB physical cap)"
+        f"{cap_fraction:g} x {total_mb} MB physical cap)"
         f"{floor_reason}"
     )
     if floored:

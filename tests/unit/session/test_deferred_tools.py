@@ -531,6 +531,73 @@ async def test_a_declared_inventory_pins_its_own_names(tmp_path) -> None:
     await session.dispose()
 
 
+@pytest.mark.asyncio
+async def test_a_declared_inventory_with_respect_deferral_keeps_deferred_schemas_off_wire(
+    tmp_path,
+) -> None:
+    """Subset security allowlists (e.g. guest_worker excluding host-only tools)
+    pass ``respect_deferral=True`` so built-in ``DEFERRED_TOOLS`` like ``team``
+    stay schema-on-demand instead of shipping on Turn 1, while remaining
+    callable and still blocking excluded tools."""
+    executed: list[str] = []
+    stream = ScriptedStream(
+        [_call("team", call_id="c1"), _call("lsp", call_id="c2"), _text("done")]
+    )
+    session = _session(
+        tmp_path,
+        stream,
+        [_tool("read", executed), _tool("team", executed), _tool("lsp", executed)],
+    )
+    session.set_tool_inventory(["read", "team"], respect_deferral=True)
+    await session.prompt("go")
+
+    # Only non-deferred allowed tools publish on Turn 1; ``team`` stays deferred.
+    assert stream.names(0) == ["read"]
+    assert "team" in session.deferred_tool_names()
+    # ``team`` is still directly callable; excluded ``lsp`` is unreachable.
+    assert executed == ["team"]
+    results = _results(session)
+    assert results["c1"] == "team ran"
+    assert results["c2"] == "Tool not found: lsp"
+    await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_subagent_inherits_respect_deferral_from_parent_subset_inventory(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A child spawned from a parent whose declared inventory used
+    ``respect_deferral=True`` must NOT un-defer ``team`` on its Turn 1 wire."""
+    import asyncio
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "cfg"))
+    executed: list[str] = []
+    stream = ScriptedStream([_text("child done")])
+    parent = _session(
+        tmp_path / "parent",
+        stream,
+        [_tool("read", executed), _tool("team", executed), _tool("bash", executed)],
+    )
+    parent.set_tool_inventory(["read", "team", "bash"], respect_deferral=True)
+    assert "team" in parent.deferred_tool_names()
+
+    job_id = parent._launch_subagent(label="subset-child", prompt="inspect")
+    try:
+        for _ in range(400):
+            job = parent.jobs.get(job_id)
+            if job is not None and job.status in ("completed", "failed"):
+                break
+            await asyncio.sleep(0.01)
+        job = parent.jobs.get(job_id)
+        assert job is not None and job.status == "completed", job
+        assert len(stream.requests) == 1
+        wire_names = {tool.name for tool in stream.requests[0].tools}
+        assert "read" in wire_names
+        assert "team" not in wire_names
+    finally:
+        await parent.dispose()
+
+
 # -- plan item 7: the inventory block does not move on activation ----------
 
 

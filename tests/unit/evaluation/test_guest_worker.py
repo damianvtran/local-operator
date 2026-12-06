@@ -250,7 +250,7 @@ class TestConfigAndSurface:
         assert loaded.verifier_challenge_on_inconclusive is False
         assert loaded.verifier_reasoning_effort == "medium"
         assert loaded.verifier_repair_max_requests == 24
-        assert loaded.subagent_max_requests == 40
+        assert loaded.subagent_max_requests == 20
         assert loaded.compaction_threshold_tokens is None
         assert MAX_RECOVERABLE_ERROR_RETRIES == 4
 
@@ -2885,7 +2885,7 @@ class TestMatchedEvaluationHooks:
         assert cfg.verifier_challenge_on_inconclusive is False
         assert cfg.verifier_reasoning_effort == "medium"
         assert cfg.verifier_repair_max_requests == 24
-        assert cfg.subagent_max_requests == 40
+        assert cfg.subagent_max_requests == 20
 
         outcome = await run_guest_worker(
             cfg,
@@ -2894,8 +2894,9 @@ class TestMatchedEvaluationHooks:
         )
         assert outcome["status"] == "completed"
         assert len(seen_specs) == 1
-        assert fake.subagent_max_requests_calls == [40]
-        assert fake._subagent_max_requests == 40
+        assert seen_specs[0].respect_tool_deferral is True
+        assert fake.subagent_max_requests_calls == [20]
+        assert fake._subagent_max_requests == 20
         assert len(fake.verify_calls) == 1
         call = fake.verify_calls[0]
         assert call["limits"].max_commands == 8
@@ -3072,7 +3073,7 @@ class TestMatchedEvaluationHooks:
         )
         # 1 initial turn + 2 bounded repair requests = 3 total provider calls!
         assert len(stream.requests) == 3
-        assert real_session._subagent_max_requests == 40
+        assert real_session._subagent_max_requests == 20
         # Root spend admission remained active and ran FIRST on all 4 attempts
         # (3 dispatched + 1 declined by scoped budget before dispatch, with root
         # cleanup executed).
@@ -3259,3 +3260,24 @@ class TestMatchedEvaluationHooks:
         assert fake_unbounded.subagent_max_requests_calls == []
         assert fake_unbounded._subagent_max_requests is None
         assert seen_in_prompt == [None]
+
+    def test_seed_config_dir_sets_dedicated_vm_memory_physical_cap_without_clobbering(
+        self, tmp_path: Path
+    ) -> None:
+        cfg_fresh = _base_config(tmp_path / "fresh")
+        fresh_dir = Path(cfg_fresh.config_dir)
+        _seed_config_dir(cfg_fresh, fresh_dir)
+        raw_fresh = yaml.safe_load((fresh_dir / "config.yml").read_text(encoding="utf-8"))
+        assert raw_fresh["values"]["bash"]["memory"]["physical_cap_fraction"] == 0.75
+
+        # Pre-existing explicit caller value is preserved verbatim.
+        cfg_existing = _base_config(tmp_path / "existing")
+        existing_dir = Path(cfg_existing.config_dir)
+        existing_dir.mkdir(parents=True, exist_ok=True)
+        (existing_dir / "config.yml").write_text(
+            yaml.safe_dump({"values": {"bash": {"memory": {"physical_cap_fraction": 0.5}}}}),
+            encoding="utf-8",
+        )
+        _seed_config_dir(cfg_existing, existing_dir)
+        raw_existing = yaml.safe_load((existing_dir / "config.yml").read_text(encoding="utf-8"))
+        assert raw_existing["values"]["bash"]["memory"]["physical_cap_fraction"] == 0.5
