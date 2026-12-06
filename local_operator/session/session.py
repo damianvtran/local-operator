@@ -25107,17 +25107,27 @@ class Session:
         self._deliberate_stop_noted = False
         from local_operator.session.attention import conversation_identity
 
-        # Defer ``attention_started`` into ``_run_turn`` so it batches with the
-        # first user message in ONE ``Transcript.append_batch`` fsync (preserving
-        # exact ``attention_started``-before-``user_message`` ordering and
-        # avoiding orphaned ``attention_started`` rows on validation failure).
-        pending_attention_started: tuple[str, dict[str, Any]] = (
+        # Defer ``attention_started`` into ``_run_turn`` when there is at least
+        # one opening message so it batches with that first message in ONE
+        # ``Transcript.append_batch`` fsync (preserving exact
+        # ``attention_started``-before-``user_message`` ordering and avoiding
+        # orphaned rows on validation failure). Empty-initial turns (such as
+        # ``_ensure_steering_wake`` with ``drain_steering_on_open=True``) have
+        # no opening message to batch with, so commit ``attention_started``
+        # before entering ``_run_turn`` (same single fsync) to preserve the
+        # pre-streaming yield before ``_is_streaming = True``.
+        pending_attention_started: tuple[str, dict[str, Any]] | None = (
             "attention_started",
             {
                 "conversation_id": conversation_identity(self._transcript.directory),
                 "token": self._attention_run_token,
             },
         )
+        if not initial:
+            await self._transcript.append_custom(
+                pending_attention_started[0], pending_attention_started[1]
+            )
+            pending_attention_started = None
         self._turn_task = asyncio.current_task()
         approval_origin = _APPROVAL_RUN.set((self, self._attention_run_token))
         logically_settled = False

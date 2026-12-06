@@ -5471,8 +5471,8 @@ async def prompt(session_id: str, body: Prompt, request: Request):
                         # anything else is the defect. Local sessions are untouched.
                         raw_images = [image.model_dump() for image in body.images]
                         if (
-                            bridge.remote_row is not None
-                            and raw_images
+                            raw_images
+                            and getattr(bridge, "remote_row", None) is not None
                             and any(
                                 img.get("digest") and not img.get("data_b64") for img in raw_images
                             )

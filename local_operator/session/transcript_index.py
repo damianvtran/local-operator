@@ -6242,12 +6242,7 @@ def arm_refresh(config_dir: str | Path, session_id: str) -> "asyncio.Task[Any] |
     return task
 
 
-def start_refresh(
-    config_dir: str | Path,
-    session_id: str,
-    *,
-    previous_index: TranscriptIndex | None = None,
-) -> "tuple[asyncio.Task[Any], bool]":
+def start_refresh(config_dir: str | Path, session_id: str) -> "tuple[asyncio.Task[Any], bool]":
     """Start (or join) the background refresh for one session.
 
     Single-flight per session, with the strong reference asyncio tasks need —
@@ -6294,6 +6289,7 @@ def start_refresh(
                 proxy.add_done_callback(_forget)
                 return proxy, False
 
+    previous_index = _PREVIOUS_INDEX.get()
     hold = _defer_for_paint(config_dir, session_id)
     if hold is not None:
         _DEFERRED.add(key)
@@ -6547,7 +6543,14 @@ async def checkpoints_view(
     failed_at = _FAILURES.get(key)
     if failed_at is not None and (time.monotonic() - failed_at) < _FAILURE_COOLDOWN_S:
         return _manifest_state(session_id, "error", probe.index, probe.built_at)
-    task, started = start_refresh(config_dir, session_id, previous_index=probe.index)
+    # Pass ``probe.index`` through the ``_PREVIOUS_INDEX`` ContextVar so
+    # ``start_refresh`` stays strictly two-argument (many callers and tests
+    # substitute ``start_refresh(config_dir, session_id)``).
+    prev_token = _PREVIOUS_INDEX.set(probe.index)
+    try:
+        task, started = start_refresh(config_dir, session_id)
+    finally:
+        _PREVIOUS_INDEX.reset(prev_token)
     if started:
         # Retrieve a failed build's exception on every path that does not await
         # the task to completion. Both `building` answers do exactly that (the
