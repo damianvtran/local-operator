@@ -5915,6 +5915,8 @@ def test_ci_type_check_scopes_pull_requests_via_pyright_scope(tmp_path: Path) ->
     step_env = pyright_step.get("env") or {}
     threads = int(step_env.get("PYRIGHT_THREADS", "0"))
     assert threads == 2
+    batch_size = int(step_env.get("PYRIGHT_BATCH_SIZE", "0"))
+    assert 500 <= batch_size <= 1500, batch_size
     match = re.search(r"--max-old-space-size=(\d+)", str(step_env.get("NODE_OPTIONS", "")))
     assert match is not None
     per_worker_mb = int(match.group(1))
@@ -5922,7 +5924,7 @@ def test_ci_type_check_scopes_pull_requests_via_pyright_scope(tmp_path: Path) ->
     # stay bounded on the 16 GB ubuntu-latest runner (<= 12288 MB).
     assert threads * per_worker_mb <= 12288, (threads, per_worker_mb)
     pyright_run = str(pyright_step.get("run", ""))
-    assert '["pyright", "--threads", threads, *targets]' in pyright_run
+    assert '["pyright", "--threads", threads, *batch]' in pyright_run
     assert '["pyright", "--threads", threads]' in pyright_run
     assert "aggregate peak RSS" in pyright_run
     # Pyright rejects a bare `--` end-of-options separator; valid `--threads` flags are allowed.
@@ -5930,24 +5932,32 @@ def test_ci_type_check_scopes_pull_requests_via_pyright_scope(tmp_path: Path) ->
     assert re.search(r"pyright\b[^\n]*\s--(?:\s|$)", pyright_run) is None
 
     # Live execution of the single unified `Run pyright` shell body with a stub `pyright`
-    # verifying: (a) `changed` & `full` argv forwarding, (b) non-zero exit propagation in
-    # BOTH modes, (c) empty target list fail-closed, and (d) aggregate multi-child RSS
+    # verifying: (a) single-batch & multi-batch `changed` and `full` argv forwarding,
+    # (b) non-zero exit propagation without short-circuiting later batches,
+    # (c) empty target list fail-closed, (d) `[tool.pyright].exclude` parity in batched
+    # `full` mode + fail-safe monolithic fallback, and (e) aggregate multi-child RSS
     # sampling + >warn-threshold warning emission.
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    argv_log = tmp_path / "argv.txt"
+    argv_log = tmp_path / "argv.jsonl"
     stub = bin_dir / "pyright"
     stub.write_text(
         f"#!{sys.executable}\n"
-        "import os, pathlib, subprocess, sys\n"
-        'pathlib.Path(os.environ["ARGV_LOG"]).write_text(\n'
-        '    "\\n".join(sys.argv[1:]), encoding="utf-8"\n'
-        ")\n"
+        "import json, os, pathlib, subprocess, sys\n"
+        'log = pathlib.Path(os.environ["ARGV_LOG"])\n'
+        'calls = [json.loads(ln) for ln in log.read_text(encoding="utf-8").splitlines() if ln] '
+        "if log.exists() else []\n"
+        "call_idx = len(calls) + 1\n"
+        'with log.open("a", encoding="utf-8") as fh:\n'
+        '    fh.write(json.dumps(sys.argv[1:]) + "\\n")\n'
         'if os.environ.get("SPAWN_CHILDREN") == "1":\n'
         '    kid_code = "import time; b = bytearray(8 * 1024 * 1024); time.sleep(0.5)"\n'
         "    kids = [subprocess.Popen([sys.executable, '-c', kid_code]) for _ in range(2)]\n"
         "    for k in kids:\n"
         "        k.wait()\n"
+        'fail_on = os.environ.get("FAIL_ON_CALL", "")\n'
+        "if fail_on and str(call_idx) == fail_on:\n"
+        "    sys.exit(1)\n"
         'sys.exit(int(os.environ.get("STUB_RC", "0")))\n',
         encoding="utf-8",
     )
@@ -5956,32 +5966,39 @@ def test_ci_type_check_scopes_pull_requests_via_pyright_scope(tmp_path: Path) ->
     rtemp.mkdir()
     (rtemp / "pyright_files.txt").write_bytes(b"local_operator/a.py\0tests/unit/test_a.py\0")
     summary = rtemp / "summary.md"
+    empty_cwd = tmp_path / "empty_cwd"
+    empty_cwd.mkdir()
     base_env = {
         "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
         "RUNNER_TEMP": str(rtemp),
         "GITHUB_STEP_SUMMARY": str(summary),
         "PYRIGHT_THREADS": "2",
+        "PYRIGHT_BATCH_SIZE": "1100",
         "PYRIGHT_AGG_WARN_MB": "12288",
         "ARGV_LOG": str(argv_log),
     }
 
+    def _read_calls() -> list[list[str]]:
+        return [
+            json.loads(line) for line in argv_log.read_text(encoding="utf-8").splitlines() if line
+        ]
+
+    argv_log.unlink(missing_ok=True)
     proc_changed = subprocess.run(
         ["bash", "-c", pyright_run],
+        cwd=empty_cwd,
         env={**base_env, "PYRIGHT_MODE": "changed"},
         capture_output=True,
         text=True,
         check=False,
     )
     assert proc_changed.returncode == 0, proc_changed.stderr
-    assert argv_log.read_text(encoding="utf-8").splitlines() == [
-        "--threads",
-        "2",
-        "local_operator/a.py",
-        "tests/unit/test_a.py",
-    ]
+    assert _read_calls() == [["--threads", "2", "local_operator/a.py", "tests/unit/test_a.py"]]
 
+    argv_log.unlink(missing_ok=True)
     proc_changed_fail = subprocess.run(
         ["bash", "-c", pyright_run],
+        cwd=empty_cwd,
         env={**base_env, "PYRIGHT_MODE": "changed", "STUB_RC": "1"},
         capture_output=True,
         text=True,
@@ -5989,8 +6006,38 @@ def test_ci_type_check_scopes_pull_requests_via_pyright_scope(tmp_path: Path) ->
     )
     assert proc_changed_fail.returncode == 1
 
+    # Multi-batch `changed` mode: 5 files with batch_size=2 -> 3 balanced batches [2, 2, 1];
+    # failure on batch 2 still executes batch 3 and exits non-zero.
+    multi_rtemp = tmp_path / "multi_rtemp"
+    multi_rtemp.mkdir()
+    five_files = [f"local_operator/m{i}.py" for i in range(5)]
+    (multi_rtemp / "pyright_files.txt").write_bytes("\0".join(five_files).encode("utf-8") + b"\0")
+    argv_log.unlink(missing_ok=True)
+    proc_changed_batched = subprocess.run(
+        ["bash", "-c", pyright_run],
+        cwd=empty_cwd,
+        env={
+            **base_env,
+            "RUNNER_TEMP": str(multi_rtemp),
+            "PYRIGHT_MODE": "changed",
+            "PYRIGHT_BATCH_SIZE": "2",
+            "FAIL_ON_CALL": "2",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_changed_batched.returncode == 1
+    changed_calls = _read_calls()
+    assert [len(c) - 2 for c in changed_calls] == [2, 2, 1]
+    assert [f for c in changed_calls for f in c[2:]] == five_files
+
+    # Small/empty workspace `full` mode falls back to monolithic `["--threads", "2"]` and
+    # samples aggregate multi-child RSS + emits warning past threshold.
+    argv_log.unlink(missing_ok=True)
     proc_full_multi = subprocess.run(
         ["bash", "-c", pyright_run],
+        cwd=empty_cwd,
         env={
             **base_env,
             "PYRIGHT_MODE": "full",
@@ -6002,7 +6049,7 @@ def test_ci_type_check_scopes_pull_requests_via_pyright_scope(tmp_path: Path) ->
         check=False,
     )
     assert proc_full_multi.returncode == 0, proc_full_multi.stderr
-    assert argv_log.read_text(encoding="utf-8").splitlines() == ["--threads", "2"]
+    assert _read_calls() == [["--threads", "2"]]
     rss_match = re.search(
         r"aggregate peak RSS (\d+) MB \(max single proc (\d+) MB, max procs (\d+),",
         proc_full_multi.stdout,
@@ -6014,8 +6061,52 @@ def test_ci_type_check_scopes_pull_requests_via_pyright_scope(tmp_path: Path) ->
     assert "::warning::" in proc_full_multi.stdout
     assert "lower PYRIGHT_THREADS or per-worker --max-old-space-size" in proc_full_multi.stdout
 
+    # Batched `full` mode over a mini-repo with `[tool.pyright].exclude`: checks all 5
+    # non-excluded files across 3 balanced batches [2, 2, 1] and skips excluded subtrees.
+    mini_repo = tmp_path / "mini_repo"
+    mini_repo.mkdir()
+    (mini_repo / "pyproject.toml").write_text(
+        "[tool.pyright]\n"
+        'exclude = ["**/.*", "docs", "benchmarks/osworld_v2_adapter/**/evaluation_examples"]\n',
+        encoding="utf-8",
+    )
+    expected_full = [
+        "local_operator/a.py",
+        "local_operator/b.py",
+        "local_operator/c.py",
+        "tests/t1.py",
+        "tests/t2.py",
+    ]
+    for rel in expected_full + [
+        "docs/skip.py",
+        ".hidden/skip.py",
+        "benchmarks/osworld_v2_adapter/src/evaluation_examples/skip.py",
+    ]:
+        fp = mini_repo / rel
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        fp.write_text("X = 1\n", encoding="utf-8")
+    argv_log.unlink(missing_ok=True)
+    proc_full_batched = subprocess.run(
+        ["bash", "-c", pyright_run],
+        cwd=mini_repo,
+        env={
+            **base_env,
+            "PYRIGHT_MODE": "full",
+            "PYRIGHT_BATCH_SIZE": "2",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_full_batched.returncode == 0, proc_full_batched.stderr
+    full_calls = _read_calls()
+    assert [len(c) - 2 for c in full_calls] == [2, 2, 1]
+    assert [f for c in full_calls for f in c[2:]] == expected_full
+
+    argv_log.unlink(missing_ok=True)
     proc_full_fail = subprocess.run(
         ["bash", "-c", pyright_run],
+        cwd=empty_cwd,
         env={**base_env, "PYRIGHT_MODE": "full", "STUB_RC": "1"},
         capture_output=True,
         text=True,
@@ -6028,6 +6119,7 @@ def test_ci_type_check_scopes_pull_requests_via_pyright_scope(tmp_path: Path) ->
     (empty_rtemp / "pyright_files.txt").write_bytes(b"")
     proc_empty = subprocess.run(
         ["bash", "-c", pyright_run],
+        cwd=empty_cwd,
         env={**base_env, "RUNNER_TEMP": str(empty_rtemp), "PYRIGHT_MODE": "changed"},
         capture_output=True,
         text=True,
