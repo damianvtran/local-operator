@@ -550,3 +550,17 @@ def test_no_ask_renders_autonomous_authorization_and_zero_mid_turn_prose_only_wi
 
     mcp_only = " ".join(_blocks(_MCP_ONLY)[0].split())
     assert "Run bounded `bash` commands synchronously" not in mcp_only
+
+    # Synchronous-bash vs jobs/wait guidance requires BOTH `bash` and (`jobs` or `wait`).
+    for present_set in (["bash", "jobs"], ["bash", "wait"]):
+        rendered = " ".join(_blocks(present_set)[0].split())
+        assert "Run bounded `bash` commands synchronously" in rendered
+    for absent_set in (
+        ["eval"],
+        ["eval", "jobs"],
+        ["read", "glob", "grep", "bash"],
+        ["jobs", "wait"],
+    ):
+        rendered = " ".join(_blocks(absent_set)[0].split())
+        assert "Run bounded `bash` commands synchronously" not in rendered
+        assert _seam_faults(_blocks(absent_set)[0].split("## Session state updates")[0]) == []

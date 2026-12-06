@@ -629,9 +629,52 @@ async def test_open_session_include_tool_intent_toggle_covers_native_mcp_and_sub
         finally:
             await child_inherited.dispose()
 
+        # Reverse override (parent=False -> child=True): inherited MCP tools,
+        # mcp:// detail/search inline schemas, and deferred fallback align to
+        # include_tool_intent=True while preserving tool-owned `i` and never
+        # mutating the parent's cached MCP tool schemas.
+        child_reverse = await _build_child_session(
+            label="override-on",
+            prompt="check",
+            parent_session=s_off,
+            model_spec=None,
+            job_id="job-override-on",
+            include_tool_intent=True,
+        )
+        try:
+            assert child_reverse._include_tool_intent is True
+            rev_map = {t.name: t for t in child_reverse._tools}
+            assert intent_is_injected(rev_map["read"].parameters) is True
+            assert intent_is_injected(rev_map["mcp__demo_ping"].parameters) is True
+            assert intent_is_injected(rev_map["mcp__demo_index"].parameters) is False
+            assert rev_map["mcp__demo_index"].parameters["properties"][INTENT_FIELD] == {
+                "type": "integer",
+                "description": "Row index",
+            }
+            assert child_reverse._skill_resolver is not None
+            ping_doc = child_reverse._skill_resolver("mcp://demo/ping")
+            assert ping_doc is not None and "Input schema: " in ping_doc
+            ping_schema = json.loads(ping_doc.split("Input schema: ", 1)[1].splitlines()[0])
+            assert intent_is_injected(ping_schema) is True
+            search_doc = child_reverse._skill_resolver("mcp://?search=ping")
+            assert search_doc is not None and "Input schema: " in search_doc
+            search_schema = json.loads(search_doc.split("Input schema: ", 1)[1].splitlines()[0])
+            assert intent_is_injected(search_schema) is True
+            assert child_reverse._fallback_tool_resolver is not None
+            deferred_ping = child_reverse._fallback_tool_resolver("mcp__demo_ping")
+            assert deferred_ping is not None
+            assert intent_is_injected(deferred_ping.parameters) is True
+            # Parent's shared MCP tools stay unmutated (still zero-intent).
+            assert intent_is_injected(tool_map["mcp__demo_ping"].parameters) is False
+            for parent_tool in s_off.mcp_manager.get_server_tools("demo"):
+                assert intent_is_injected(parent_tool.parameters) is False
+        finally:
+            await child_reverse.dispose()
+
     # 2) Default include_tool_intent=True: native + MCP tools carry injected `i`,
     # system.md carries `has_intent` rules, and explicit child override
-    # `include_tool_intent=False` strips `i` on the child without mutating parent.
+    # `include_tool_intent=False` strips `i` on the child (including mcp://
+    # detail/search inline schemas and deferred lookups) without mutating parent.
     async with sdk.open_session(
         _mock_spec(
             tools=("read", "bash", "mcp__demo_ping", "mcp__demo_index"),
@@ -659,8 +702,54 @@ async def test_open_session_include_tool_intent_toggle_covers_native_mcp_and_sub
             assert child_override._include_tool_intent is False
             for tool in child_override._tools:
                 assert intent_is_injected(tool.parameters) is False, tool.name
-            # Parent's shared MCP tool remains untouched.
+            # Child mcp:// reads and searches must not leak parent's injected `i`,
+            # while still preserving genuine server-declared `i` parameters.
+            assert child_override._skill_resolver is not None
+            ping_doc = child_override._skill_resolver("mcp://demo/ping")
+            assert ping_doc is not None and "Input schema: " in ping_doc
+            ping_schema = json.loads(ping_doc.split("Input schema: ", 1)[1].splitlines()[0])
+            assert intent_is_injected(ping_schema) is False
+            assert INTENT_FIELD not in ping_schema["properties"]
+
+            index_doc = child_override._skill_resolver("mcp://demo/index")
+            assert index_doc is not None and "Input schema: " in index_doc
+            index_schema = json.loads(index_doc.split("Input schema: ", 1)[1].splitlines()[0])
+            assert intent_is_injected(index_schema) is False
+            assert index_schema["properties"][INTENT_FIELD] == {
+                "type": "integer",
+                "description": "Row index",
+            }
+
+            search_ping = child_override._skill_resolver("mcp://?search=ping")
+            assert search_ping is not None and "Input schema: " in search_ping
+            search_ping_schema = json.loads(
+                search_ping.split("Input schema: ", 1)[1].splitlines()[0]
+            )
+            assert intent_is_injected(search_ping_schema) is False
+            assert INTENT_FIELD not in search_ping_schema["properties"]
+
+            search_index = child_override._skill_resolver("mcp://?search=index")
+            assert search_index is not None and "Input schema: " in search_index
+            search_index_schema = json.loads(
+                search_index.split("Input schema: ", 1)[1].splitlines()[0]
+            )
+            assert search_index_schema["properties"][INTENT_FIELD] == {
+                "type": "integer",
+                "description": "Row index",
+            }
+
+            assert child_override._fallback_tool_resolver is not None
+            deferred_ping = child_override._fallback_tool_resolver("mcp__demo_ping")
+            assert deferred_ping is not None
+            assert intent_is_injected(deferred_ping.parameters) is False
+            assert INTENT_FIELD not in deferred_ping.parameters["properties"]
+
+            # Parent's shared MCP tools remain untouched.
             assert intent_is_injected(tool_map_on["mcp__demo_ping"].parameters) is True
+            parent_ping = next(
+                t for t in s_on.mcp_manager.get_server_tools("demo") if t.name == "mcp__demo_ping"
+            )
+            assert intent_is_injected(parent_ping.parameters) is True
         finally:
             await child_override.dispose()
 

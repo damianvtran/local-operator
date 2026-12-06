@@ -4487,18 +4487,74 @@ _OWN_TURN_ONLY_DENIED = (
 )
 
 
-def _without_injected_intent(tool: AgentTool) -> AgentTool:
-    """Return a copy of ``tool`` with our injected ``i`` property stripped.
+def _with_intent_mode(tool: AgentTool, *, include_intent: bool) -> AgentTool:
+    """Align ``tool.parameters`` with ``include_intent`` without mutating ``tool``.
 
-    Non-destructive: shared parent/manager ``AgentTool`` instances are never
-    mutated, and any tool that declares its own ``i`` parameter is returned
-    untouched (see :func:`local_operator.harness.intent.strip_injected_intent`).
+    * ``include_intent=False`` strips our injected ``i`` property (preserving
+      any tool-owned ``i`` parameter via :func:`strip_injected_intent`).
+    * ``include_intent=True`` applies our injected ``i`` property when absent
+      (preserving any tool-owned ``i`` parameter via :func:`apply_intent_schema`).
+
+    Non-destructive: returns ``tool`` unchanged when its schema already matches
+    the target mode, and builds a shallow ``model_copy`` otherwise so shared
+    parent/manager ``AgentTool`` objects are never mutated.
     """
-    from local_operator.harness.intent import intent_is_injected, strip_injected_intent
+    from local_operator.harness.intent import (
+        INTENT_FIELD,
+        apply_intent_schema,
+        intent_is_injected,
+        strip_injected_intent,
+    )
 
-    if not intent_is_injected(tool.parameters):
+    if not include_intent:
+        if not intent_is_injected(tool.parameters):
+            return tool
+        return tool.model_copy(update={"parameters": strip_injected_intent(tool.parameters)})
+
+    if intent_is_injected(tool.parameters):
         return tool
-    return tool.model_copy(update={"parameters": strip_injected_intent(tool.parameters)})
+    props = (tool.parameters or {}).get("properties")
+    if isinstance(props, Mapping) and INTENT_FIELD in props:
+        return tool
+    return tool.model_copy(
+        update={"parameters": apply_intent_schema(tool.parameters, include_intent=True)}
+    )
+
+
+class _ChildMcpResourceView:
+    """Read-only ``McpResourceManager`` proxy aligning tool schemas for a child.
+
+    A child may override its parent's ``include_tool_intent`` mode (for example
+    a zero-intent child under an interactive parent, or an intent-enabled child
+    under a headless parent). Wrapping the borrowed parent manager here keeps
+    ``mcp://<server>/<tool>`` and ``mcp://?search=...`` inline schemas aligned
+    with the child's own policy without mutating the parent's cached tool
+    objects.
+    """
+
+    __slots__ = ("_manager", "_include_tool_intent")
+
+    def __init__(self, manager: Any, *, include_tool_intent: bool) -> None:
+        self._manager = manager
+        self._include_tool_intent = bool(include_tool_intent)
+
+    def get_all_server_names(self) -> list[str]:
+        return list(self._manager.get_all_server_names())
+
+    def get_connection_status(self, name: str) -> str:
+        return str(self._manager.get_connection_status(name))
+
+    def get_server_config(self, name: str) -> object | None:
+        return self._manager.get_server_config(name)
+
+    def get_server_tools(self, name: str) -> list[AgentTool]:
+        return [
+            _with_intent_mode(tool, include_intent=self._include_tool_intent)
+            for tool in self._manager.get_server_tools(name)
+        ]
+
+    def get_tool_meta(self, tool_name: str) -> Mapping[str, object] | None:
+        return self._manager.get_tool_meta(tool_name)
 
 
 def _child_mcp_wiring(
@@ -4612,9 +4668,11 @@ def _child_mcp_wiring(
             # neither inherits their tools nor can activate them back in.
             return not server_own_turn_only(manager.get_server_config(found[0]))
 
-        if include_tool_intent:
-            return [tool for tool in source if included(tool)]
-        return [_without_injected_intent(tool) for tool in source if included(tool)]
+        return [
+            _with_intent_mode(tool, include_intent=include_tool_intent)
+            for tool in source
+            if included(tool)
+        ]
 
     def base() -> list[AgentTool]:
         # Derived from the LIVE inventory on every activation rather than
@@ -4670,7 +4728,7 @@ def _child_mcp_wiring(
                 # activates on this side).
                 if server_own_turn_only(manager.get_server_config(found[0])):
                     continue
-                return tool if include_tool_intent else _without_injected_intent(tool)
+                return _with_intent_mode(tool, include_intent=include_tool_intent)
             return prior(name) if prior is not None else None
 
         setattr(session, "_mcp_deferred_origins", deferred)
@@ -4683,11 +4741,12 @@ def _child_mcp_wiring(
             return _OWN_TURN_ONLY_DENIED
         return None
 
+    resource_view = _ChildMcpResourceView(manager, include_tool_intent=include_tool_intent)
     return _ChildMcp(
         tools=selected(manager.get_tools()),
-        catalogue=lambda query: render_mcp_catalogue(manager, query),
+        catalogue=lambda query: render_mcp_catalogue(resource_view, query),
         resolve=make_mcp_resolver(
-            manager,
+            resource_view,
             activate,
             deny_activation_reason=_MCP_ACTIVATION_DENIED if restricted else None,
             deny_server_reason=own_turn_only_reason,
@@ -5349,7 +5408,7 @@ async def _construct_child_session(
         # below names them so no later inventory write drops them.
         present_names = {tool.name for tool in tools}
         host_tools = [
-            t if effective_include_intent else _without_injected_intent(t)
+            t if effective_include_intent else _with_intent_mode(t, include_intent=False)
             for t in surface.host_tools
             if t.name not in present_names
         ]

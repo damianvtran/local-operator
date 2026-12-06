@@ -114,7 +114,7 @@ message, wake, monitor or job result needing no reply or action: call
 `no_reply` and write nothing. Reply only if you acted; a peer turn notifies
 nobody{{#if has_ask}} — use `ask` when the user must decide{{/if}}.{{/if}}{{#if has_notify}}{{#if notify_joins}} {{/if}}Before ending a turn, `notify` FYI results the operator might miss in chat on return; never progress{{#if has_ask}} or what you `ask` (ask notifies){{/if}}. Its title must say what happened; nothing to report means `no_reply`.{{/if}}{{#if has_tools_lead}}
 
-{{/if}}{{#if has_shell}}Run bounded `bash` commands synchronously; background with `jobs`/`wait` only for concurrent work.{{/if}}{{#if has_eval}}{{#if has_shell}} {{/if}}`eval` persists Python state: one call per multi-step job; print compact
+{{/if}}{{#if has_bash_jobs}}Run bounded `bash` commands synchronously; background with `jobs`/`wait` only for concurrent work.{{/if}}{{#if has_eval}}{{#if has_bash_jobs}} {{/if}}`eval` persists Python state: one call per multi-step job; print compact
 digests.{{/if}}{{#if has_resources}}{{#if spill_joins}} {{/if}}`read` elided output at its `spill://` handle (`?q=<regex>` searches).{{/if}}{{#if has_spill_line}}
 
 {{/if}}{{#if has_files}}Text scratch of your own belongs in `scratchpad://`, not the working directory
