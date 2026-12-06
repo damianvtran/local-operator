@@ -35514,10 +35514,10 @@ class Session:
                     due, "max_request_images"
                 ):
                     due_extra["max_request_images"] = max_request_images
-                wire_settings_default = (
+                uses_default_wire_budget = (
                     bool(default_wire_check(settings)) if callable(default_wire_check) else False
                 )
-                if wire_settings_default and callable(share_resolver):
+                if uses_default_wire_budget and callable(share_resolver):
                     resolved_share_raw: Any = share_resolver(
                         model=model,
                         context_window=context_window,
