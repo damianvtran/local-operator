@@ -686,6 +686,7 @@ def _plan_tier3a_hub(
     fallback: float,
     *,
     why_prefix: str,
+    precomputed_importers: dict[str, set[str]] | None = None,
 ) -> GatePlan:
     selected: set[str] = set(_existing(root, CORE_SMOKE_PACK))
     non_hub_modules: set[str] = set()
@@ -694,6 +695,10 @@ def _plan_tier3a_hub(
         if _is_unit_test_file(rel):
             if (root / rel).is_file():
                 selected.add(rel)
+            else:
+                mod = _module_of(rel)
+                if mod:
+                    non_hub_modules.add(mod)
             continue
         if rel.startswith("tests/unit/") and rel.endswith(".py"):
             # Mirror Tier 2: subdir conftest.py or helper pulls in all unit tests
@@ -703,6 +708,19 @@ def _plan_tier3a_hub(
             mod = _module_of(rel)
             if mod:
                 non_hub_modules.add(mod)
+            continue
+        if rel.startswith("tests/unit/"):
+            subdir = rel.rsplit("/", 1)[0] + "/"
+            if subdir != "tests/unit/":
+                selected.update(t for t in unit_tests if t.startswith(subdir))
+            continue
+        cat = ci_scope.category_of(rel)
+        if cat in {ci_scope.CAT_DOCS, ci_scope.CAT_WEB, ci_scope.CAT_EXTENSION}:
+            continue
+        if cat == ci_scope.CAT_I18N:
+            selected.update(t for t in unit_tests if t.startswith("tests/unit/i18n/"))
+            continue
+        if rel.startswith("tests/e2e/"):
             continue
         if rel in ("local_operator/tui/app.py", "local_operator/tui/local_operator.tcss"):
             # `tests/unit/tui/**` holds >300 files (~306 test-min). Select fast
@@ -753,16 +771,32 @@ def _plan_tier3a_hub(
                 else:
                     selected.update(subsys_tests)
             if rel not in HUB_FILES:
+                if rel.endswith(".py"):
+                    selected.update(_mirror_unit_tests(root, unit_tests, rel))
                 mod = _module_of(rel)
                 if mod:
                     non_hub_modules.add(mod)
-        elif rel.startswith("scripts/") and rel.endswith(".py"):
+        elif rel.endswith(".py"):
             selected.update(_mirror_unit_tests(root, unit_tests, rel))
             mod = _module_of(rel)
             if mod:
                 non_hub_modules.add(mod)
 
-    selected.update(_find_direct_importers(root, unit_tests, non_hub_modules))
+    if non_hub_modules:
+        if precomputed_importers is not None:
+            missing = non_hub_modules - set(precomputed_importers)
+            for mod in non_hub_modules & set(precomputed_importers):
+                selected.update(precomputed_importers[mod])
+            if missing:
+                selected.update(_find_direct_importers(root, unit_tests, missing))
+        else:
+            selected.update(_find_direct_importers(root, unit_tests, non_hub_modules))
+
+    if any(p.startswith("tests/unit/") for p in changed):
+        for node in _existing(root, GLOBAL_TEST_READERS):
+            if node.split("::", 1)[0] not in selected:
+                selected.add(node)
+
     buckets, total_sec = _balance_targets(sorted(selected), weights, fallback, 2)
     e2e_mode, run_e2e, e2e_shards, e2e_targets = _plan_e2e_for_tiered(
         root, changed, include_core_smoke=True
@@ -854,27 +888,27 @@ def plan(
         if all(ci_scope.category_of(p) in tier1_cats for p in changed):
             return _plan_tier1_tests_only(root, changed, unit_tests, weights, fallback)
 
-        # Tier 3A: high-churn hub files.
+        # Resolve placement for all non-hub paths BEFORE deciding Tier 3A vs Tier 2.
+        # This enforces strict tier monotonicity: touching a HUB_FILE (Tier 3A) must
+        # never downgrade an unplaced product, script, aux, or fixture file (e.g.
+        # `local_operator/prompts_md/system.md`) that fails safe to Tier 3B (full).
         hub_hits = [p for p in changed if p in HUB_FILES]
-        if hub_hits:
-            return _plan_tier3a_hub(
-                root,
-                changed,
-                unit_tests,
-                weights,
-                fallback,
-                why_prefix=f"hub file(s) ({', '.join(hub_hits[:3])})",
-            )
+        hub_set = set(hub_hits)
 
-        # Tier 2: standard non-hub product PR.
         selected: set[str] = set()
         prod_modules_by_rel: dict[str, str] = {}
         needs_placement: list[str] = []
 
         for rel in changed:
+            if rel in hub_set:
+                continue
             if _is_unit_test_file(rel):
                 if (root / rel).is_file():
                     selected.add(rel)
+                else:
+                    mod = _module_of(rel)
+                    if mod:
+                        prod_modules_by_rel[rel] = mod
                 continue
             if rel.startswith("tests/unit/") and rel.endswith(".py"):
                 subdir = rel.rsplit("/", 1)[0] + "/"
@@ -882,6 +916,18 @@ def plan(
                 mod = _module_of(rel)
                 if mod:
                     prod_modules_by_rel[rel] = mod
+                continue
+            if rel.startswith("tests/unit/"):
+                subdir = rel.rsplit("/", 1)[0] + "/"
+                subdir_tests = (
+                    []
+                    if subdir == "tests/unit/"
+                    else [t for t in unit_tests if t.startswith(subdir)]
+                )
+                if subdir_tests:
+                    selected.update(subdir_tests)
+                else:
+                    needs_placement.append(rel)
                 continue
             cat = ci_scope.category_of(rel)
             if cat in {
@@ -891,7 +937,11 @@ def plan(
             }:
                 continue
             if cat == ci_scope.CAT_I18N:
-                selected.update(t for t in unit_tests if t.startswith("tests/unit/i18n/"))
+                i18n_tests = [t for t in unit_tests if t.startswith("tests/unit/i18n/")]
+                if i18n_tests:
+                    selected.update(i18n_tests)
+                else:
+                    needs_placement.append(rel)
                 continue
             if rel.startswith("tests/e2e/"):
                 continue
@@ -907,7 +957,7 @@ def plan(
             elif rel not in E2E_IMPORTED_SCRIPTS:
                 needs_placement.append(rel)
 
-        # Single-pass direct-importer scan for all changed prod/script/aux modules.
+        # Single-pass direct-importer scan for all changed non-hub prod/script/aux/helper modules.
         importers_by_mod = (
             _find_direct_importers_by_module(root, unit_tests, set(prod_modules_by_rel.values()))
             if prod_modules_by_rel
@@ -928,7 +978,7 @@ def plan(
                 else:
                     unplaced_prod.append(rel)
             else:
-                # Unmapped executable scripts/aux files fail safe to Tier 3B.
+                # Unmapped executable scripts/aux/test-data/i18n files fail safe to Tier 3B.
                 unplaced_prod.append(rel)
 
         if unplaced_prod:
@@ -936,6 +986,18 @@ def plan(
                 "3b",
                 f"Tier 3B: unplaced product/script file(s) with no matching unit tests: "
                 f"{', '.join(unplaced_prod[:3])}",
+            )
+
+        # Tier 3A: high-churn hub files (only after all non-hub files are verified placed).
+        if hub_hits:
+            return _plan_tier3a_hub(
+                root,
+                changed,
+                unit_tests,
+                weights,
+                fallback,
+                why_prefix=f"hub file(s) ({', '.join(hub_hits[:3])})",
+                precomputed_importers=importers_by_mod,
             )
 
         total_suite_weight = sum(weights.get(t, fallback) for t in unit_tests) or 1.0
@@ -956,10 +1018,16 @@ def plan(
                     f"high fan-out ({len(selected)} files, "
                     f"{100 * selected_weight / total_suite_weight:.0f}% weight)"
                 ),
+                precomputed_importers=importers_by_mod,
             )
 
         if not selected:
             return _full_plan("3b", "Tier 3B: zero unit tests selected for non-inert product diff")
+
+        if any(p.startswith("tests/unit/") for p in changed):
+            for node in _existing(root, GLOBAL_TEST_READERS):
+                if node.split("::", 1)[0] not in selected:
+                    selected.add(node)
 
         n_shards = 1 if selected_weight <= ONE_SHARD_MAX_SECONDS else 2
         buckets, total_sec = _balance_targets(sorted(selected), weights, fallback, n_shards)

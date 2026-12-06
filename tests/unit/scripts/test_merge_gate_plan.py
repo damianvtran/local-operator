@@ -414,6 +414,114 @@ def test_tier3a_pulls_in_subdir_tests_when_conftest_edited_alongside_hub(tmp_pat
     assert "tests/unit/asks/test_queue.py" in all_selected
 
 
+def test_hub_file_never_downgrades_unplaced_files_from_tier3b_to_tier3a(tmp_path: Path) -> None:
+    """Adding a HUB_FILE must never weaken a Tier 3B unplaced-file escalation to Tier 3A."""
+    repo = _make_repo(tmp_path)
+    _write(repo, "local_operator/prompts_md/system.md", "# prompt\n")
+    _write(repo, "scripts/ci_install_ripgrep.sh", "#!/usr/bin/env bash\necho ok\n")
+    _write(repo, "benchmarks/harness_cost/publication.py", "X = 1\n")
+    _write(repo, "tests/unit/fixtures/data.json", "{}\n")
+
+    for unplaced in (
+        "local_operator/prompts_md/system.md",
+        "local_operator/orphan_mod.py",
+        "scripts/ci_install_ripgrep.sh",
+        "benchmarks/harness_cost/publication.py",
+        "tests/unit/fixtures/data.json",
+    ):
+        alone = merge_gate_plan.plan(
+            repo, event="pull_request", base="HEAD^", changed_paths=[unplaced]
+        )
+        with_hub = merge_gate_plan.plan(
+            repo,
+            event="pull_request",
+            base="HEAD^",
+            changed_paths=["local_operator/session_factory.py", unplaced],
+        )
+        assert alone.tier == "3b" and alone.lane == "full", (unplaced, alone)
+        assert with_hub.tier == "3b" and with_hub.lane == "full", (unplaced, with_hub)
+        assert with_hub.shards == (0, 1, 2, 3, 4, 5)
+        assert with_hub.e2e_mode == "full"
+
+    # Real-repo regression pin for PR #4880 (system.md + session_factory.py).
+    real_plan = merge_gate_plan.plan(
+        REPO,
+        event="pull_request",
+        base="HEAD^",
+        changed_paths=[
+            "local_operator/prompts_md/system.md",
+            "local_operator/prompts_api.py",
+            "local_operator/session_factory.py",
+        ],
+    )
+    assert real_plan.tier == "3b" and real_plan.lane == "full"
+    assert "local_operator/prompts_md/system.md" in real_plan.reason
+
+
+def test_tier3a_retains_i18n_aux_mirror_subdir_fixtures_and_global_readers(
+    tmp_path: Path,
+) -> None:
+    """When all non-hub files ARE placed, Tier 3A retains their test coverage."""
+    repo = _make_repo(tmp_path)
+    _write(repo, "i18n/en.json", '{"hello": "hi"}\n')
+    _write(repo, "tests/unit/i18n/test_catalog.py", "def test_i18n():\n    assert True\n")
+    _write(repo, "tests/unit/asks/fixture.json", '{"ok": true}\n')
+    _write(repo, "local_operator/dynamic_mod.py", "VAL = 1\n")
+    _write(
+        repo,
+        "tests/unit/test_dynamic_mod.py",
+        "import importlib\n\ndef test_dyn():\n    assert importlib.import_module('math')\n",
+    )
+    _write(repo, "benchmarks/checked.py", "SCORE = 1\n")
+    _write(
+        repo,
+        "tests/unit/test_checked_bench.py",
+        "from benchmarks.checked import SCORE\n\ndef test_b():\n    assert SCORE == 1\n",
+    )
+
+    p = merge_gate_plan.plan(
+        repo,
+        event="pull_request",
+        base="HEAD^",
+        changed_paths=[
+            "local_operator/session/session.py",
+            "i18n/en.json",
+            "tests/unit/asks/fixture.json",
+            "local_operator/dynamic_mod.py",
+            "benchmarks/checked.py",
+        ],
+    )
+    assert p.tier == "3a" and p.lane == "tiered"
+    all_selected = {t for s in p.unit_shards for t in s}
+    assert "tests/unit/i18n/test_catalog.py" in all_selected
+    assert "tests/unit/asks/test_queue.py" in all_selected
+    assert "tests/unit/test_dynamic_mod.py" in all_selected
+    assert "tests/unit/test_checked_bench.py" in all_selected
+
+    # Real-repo checks: hub + i18n keeps i18n unit suite; hub + unit test keeps global readers.
+    real_i18n = merge_gate_plan.plan(
+        REPO,
+        event="pull_request",
+        base="HEAD^",
+        changed_paths=["local_operator/session_factory.py", "i18n/en.json"],
+    )
+    assert real_i18n.tier == "3a"
+    real_i18n_sel = {t for s in real_i18n.unit_shards for t in s}
+    assert any(t.startswith("tests/unit/i18n/") for t in real_i18n_sel)
+
+    real_unit = merge_gate_plan.plan(
+        REPO,
+        event="pull_request",
+        base="HEAD^",
+        changed_paths=["local_operator/session_factory.py", "tests/unit/asks/test_queue.py"],
+    )
+    assert real_unit.tier == "3a"
+    real_unit_sel = {t for s in real_unit.unit_shards for t in s}
+    for reader in merge_gate_plan.GLOBAL_TEST_READERS:
+        file_part = reader.split("::", 1)[0]
+        assert reader in real_unit_sel or file_part in real_unit_sel
+
+
 def test_cli_writes_outputs_and_plan_json(tmp_path: Path) -> None:
     repo = _make_repo(tmp_path)
     gh_out = tmp_path / "gh_out.txt"
