@@ -123,6 +123,9 @@ GUARD_TESTS: tuple[str, ...] = (
     "tests/unit/i18n/test_language_manifest.py",
     "tests/unit/i18n/test_non_translatable_sinks.py",
     "tests/unit/i18n/test_ledger_shards.py",
+    # Tree-wide deferred-namespace reference & render-wrapper census
+    # (escape: #4864 added wire_settings_default in session/session.py).
+    "tests/unit/i18n/test_deferred_references.py",
     # Inventory NODES inside large behavioural files — the whole files are
     # Textual-pilot heavy, so only the registry/field-count pins ride along.
     # Slash registry + argument-mode inventory (escape: /sound).
