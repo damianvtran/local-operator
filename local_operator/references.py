@@ -1991,22 +1991,27 @@ async def _approved(
     resolvable: bool,
     request_approval: ApprovalGate | None,
     job_id: str | None,
+    allow_sensitive_without_gate: bool,
 ) -> bool:
     """Whether this reference may be read.
 
-    ``request_approval=None`` means auto-approved. That is the documented
-    contract CLI ``--yolo`` and headless tests rely on (``_check_approval``,
-    ``builtin.py:1352-1367``), and routing through ``ask_approval`` is what
-    keeps this ask identical in shape to a tool's — a second approval
-    convention would reach a host scoping its answers with half the picture.
+    Send the classification with the approval, not only in its display text.
+    A missing gate is not consent for a sensitive reference unless the caller
+    is acting on an explicit run pin such as ``--yolo``.
     """
     sensitive = _is_sensitive(path)
     if inside and not sensitive:
         return True
     if request_approval is None:
+        if sensitive and not allow_sensitive_without_gate:
+            raise ApprovalUnavailableError("read", "no approval surface is attached")
         return True
     return await ask_approval(
-        request_approval, "read", _describe(path, inside, resolvable, sensitive), job_id
+        request_approval,
+        "read",
+        _describe(path, inside, resolvable, sensitive),
+        job_id,
+        sensitive_reference=sensitive,
     )
 
 
@@ -2016,6 +2021,7 @@ async def expand_references(
     *,
     request_approval: ApprovalGate | None = None,
     job_id: str | None = None,
+    allow_sensitive_without_gate: bool = False,
 ) -> ExpansionResult:
     """Resolve ``@path`` tokens in ``text`` and append their content.
 
@@ -2043,13 +2049,14 @@ async def expand_references(
     loop.
 
     When ``expanded`` is False the returned ``sent`` IS ``text``, by identity.
+    Only an explicit run pin may allow sensitive references without a gate.
     """
     try:
         if not at_references_enabled():
             # `text` itself, not a copy: the identity guarantee is the whole
             # point of the kill switch — off means untouched.
             return ExpansionResult(text, False, [])
-        return await _expand(text, cwd, request_approval, job_id)
+        return await _expand(text, cwd, request_approval, job_id, allow_sensitive_without_gate)
     except Exception as exc:  # noqa: BLE001 — a submit path must never raise
         return ExpansionResult(text, False, [f"references could not be expanded: {exc}"])
 
@@ -2146,6 +2153,7 @@ async def _expand(
     cwd: str,
     request_approval: ApprovalGate | None,
     job_id: str | None,
+    allow_sensitive_without_gate: bool,
 ) -> ExpansionResult:
     """The body :func:`expand_references` wraps. May raise; the caller degrades."""
     tokens, suppressed = _reference_tokens(text)
@@ -2273,7 +2281,12 @@ async def _expand(
         seen.add(path)
         try:
             approved = await _approved(
-                path, entry.inside, entry.resolvable, request_approval, job_id
+                path,
+                entry.inside,
+                entry.resolvable,
+                request_approval,
+                job_id,
+                allow_sensitive_without_gate,
             )
         except ApprovalUnavailableError as exc:
             # A gate that could not ask anyone declines THIS token and nothing

@@ -10,11 +10,10 @@ Key properties:
 * **Benchmark-agnostic by construction.** Zero benchmark-specific prompts,
   hints, or evaluator dependencies.
 * **Native + GUI hybrid surface.** Pins ``SessionSpec.tools`` to the native
-  local working set (``read``, ``write``, ``edit``, ``glob``, ``grep``,
-  ``bash``, ``eval``, ``todo``, ``task``, ``hub``, ``jobs``, ``wait``,
-  ``agent``, ``team``) plus the declared ``desktop`` MCP tools from
-  :mod:`local_operator.evaluation.desktop_mcp`, excluding host-only and
-  interactive-only tools.
+  local execution surface (``read``, ``write``, ``edit``, ``glob``, ``grep``,
+  ``bash``, ``eval``, ``todo``) plus the declared ``desktop`` MCP tools from
+  :mod:`local_operator.evaluation.desktop_mcp`, excluding host-only,
+  delegation/polling, multi-agent-catalog, and interactive-only tools.
 * **Spend & wall-time guardrails.** Enforces ``wall_s`` via ``session.abort``
   and optional ``max_usd`` via :class:`CappedAllowance` + ``RequestAdmission``.
 * **Native completion verification.** Runs up to ``verifier_rounds`` (0..2)
@@ -133,10 +132,14 @@ from local_operator.tools.shell_env import (
 )
 
 #: Native local-operator tools granted to the target-resident desktop worker.
-#: Deliberately excludes host-only and interactive-only tools such as
+#: Deliberately excludes host-only, delegation/background-polling,
+#: persistent-catalog/multi-agent-room, and interactive-only tools such as
+#: ``task``, ``jobs``, ``wait``, ``agent``, ``hub``, ``team``,
 #: ``web_search``, ``web_read``, ``web_fetch``, ``browser``, ``bridge``,
 #: ``network``, ``sessions``, ``send``, ``wake``, ``monitor``, ``notify``,
-#: ``ask``, and ``ask_withdraw``.
+#: ``ask``, and ``ask_withdraw``. Persistent daemons use
+#: ``mcp__desktop_start_service`` and long commands run synchronously via
+#: ``bash(timeout=...)``.
 GUEST_WORKER_NATIVE_TOOLS: tuple[str, ...] = (
     "read",
     "write",
@@ -146,12 +149,6 @@ GUEST_WORKER_NATIVE_TOOLS: tuple[str, ...] = (
     "bash",
     "eval",
     "todo",
-    "task",
-    "hub",
-    "jobs",
-    "wait",
-    "agent",
-    "team",
 )
 
 #: Per-server MCP client request timeout (milliseconds). Sized above the 300 s
@@ -165,6 +162,14 @@ MIN_VERIFIER_REMAINING_WALL_S = 120.0
 #: Safety headroom reserved when sizing a verifier round's ``wall_s`` inside the
 #: remaining episode wall budget.
 VERIFIER_WALL_HEADROOM_S = 30.0
+
+#: Physical-RAM auto cap fraction seeded for dedicated single-task guest VMs.
+#: Shared multi-session hosts keep ``memory_guard``'s strict 0.25 cap; an
+#: isolated desktop VM has no peer sessions competing for RAM, so raising the
+#: physical cap to 0.75 avoids false-positive kills on legitimate renders (e.g.
+#: an 8 GB video render on a 31 GB VM with >24 GB available) while preserving
+#: pressure-sensitive ``0.75 x available``, OS reserve, and swap-floor guards.
+_DEDICATED_VM_MEMORY_PHYSICAL_CAP_FRACTION = 0.75
 
 #: Bounded shutdown timeout when draining owned child/subagent work at exit.
 DEFAULT_SHUTDOWN_TIMEOUT_S = 30.0
@@ -348,11 +353,11 @@ class GuestWorkerConfig(BaseModel):
     max_usd: float | None = Field(default=None, gt=0.0)
     verifier_rounds: int = Field(default=1, ge=0, le=2)
     verifier_challenge_on_inconclusive: bool = False
-    verifier_max_commands: int = Field(default=8, ge=1)
+    verifier_max_commands: int = Field(default=3, ge=1)
     verifier_wall_s: float = Field(default=300.0, gt=0.0)
-    verifier_reasoning_effort: str | None = Field(default="medium")
-    verifier_repair_max_requests: int | None = Field(default=24, ge=1)
-    subagent_max_requests: int | None = Field(default=40, ge=1)
+    verifier_reasoning_effort: str | None = Field(default=None)
+    verifier_repair_max_requests: int | None = Field(default=8, ge=1)
+    subagent_max_requests: int | None = Field(default=20, ge=1)
     compaction_threshold_tokens: int | None = Field(default=None, gt=0)
     screenshot_url: str | None = None
     a11y_url: str | None = None
@@ -453,7 +458,9 @@ class GuestWorkerConfig(BaseModel):
         if value is None:
             return None
         stripped = value.strip()
-        return stripped or None
+        if not stripped or stripped.lower() == "inherit":
+            return None
+        return stripped
 
     @field_validator(
         "compaction_threshold_tokens",
@@ -635,6 +642,11 @@ def _seed_config_dir(config: GuestWorkerConfig, config_dir: Path) -> DesktopMcpD
             "model_name": config.model,
             "auto_save_conversation": False,
             "shell_environment": shell_env_block,
+            "bash": {
+                "memory": {
+                    "physical_cap_fraction": _DEDICATED_VM_MEMORY_PHYSICAL_CAP_FRACTION,
+                }
+            },
         }
         if config.compaction_threshold_tokens is not None:
             values["compaction"] = {
@@ -660,6 +672,19 @@ def _seed_config_dir(config: GuestWorkerConfig, config_dir: Path) -> DesktopMcpD
                 changed = True
             if "shell_environment" not in values:
                 values["shell_environment"] = shell_env_block
+                changed = True
+            bash_block = values.get("bash")
+            if not isinstance(bash_block, dict):
+                bash_block = {}
+                values["bash"] = bash_block
+                changed = True
+            memory_block = bash_block.get("memory")
+            if not isinstance(memory_block, dict):
+                memory_block = {}
+                bash_block["memory"] = memory_block
+                changed = True
+            if "physical_cap_fraction" not in memory_block:
+                memory_block["physical_cap_fraction"] = _DEDICATED_VM_MEMORY_PHYSICAL_CAP_FRACTION
                 changed = True
             if config.compaction_threshold_tokens is not None:
                 compaction_block = values.get("compaction")
@@ -710,9 +735,8 @@ def build_kickoff_prompt(config: GuestWorkerConfig) -> str:
     lines = [
         "You are operating directly inside the target desktop machine.",
         (
-            "You have your full native tools (read, write, edit, glob, grep, bash, eval, "
-            "todo, task, hub, jobs, wait, agent, team) for direct file, shell, Python, and "
-            "subagent work alongside desktop GUI MCP tools:"
+            "You have your native local tools (read, write, edit, glob, grep, bash, eval, "
+            "todo) for direct file, shell, and Python work alongside desktop GUI MCP tools:"
         ),
         (
             f"- `{actions_tool}`: drive mouse/keyboard actions in model_visible coordinates "
@@ -1670,8 +1694,13 @@ async def run_guest_worker(
             model=config.model,
             birth_effort=config.reasoning_effort,
             tools=tool_surface,
+            respect_tool_deferral=True,
             approvals=ApprovalPolicy.auto(),
             mcp_ready_timeout_s=config.mcp_ready_timeout_s,
+            # Headless target-resident SDK worker has no TUI working line and
+            # does not use interactive lop <guides>/<skills> catalogs.
+            include_tool_intent=False,
+            include_resources_catalog=False,
         )
         roots = SessionRoots(
             config_dir=config_dir,

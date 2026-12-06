@@ -260,12 +260,22 @@ class WebSocketPeerSocket:
     ("not set") rather than a lie that it was.
     """
 
-    def __init__(self, connection: Any) -> None:
+    def __init__(
+        self,
+        connection: Any,
+        *,
+        peer_address: tuple[str, int] | None = None,
+        local_address: tuple[str, int] | None = None,
+    ) -> None:
         self._conn = connection
         #: Captured at construction: ``close_socket`` may drop the underlying
-        #: socket, and both addresses are wanted later for audit rows.
-        self._peer = _address_tuple(getattr(connection, "remote_address", None))
-        self._local = _address_tuple(getattr(connection, "local_address", None))
+        #: socket, and both addresses are wanted later for audit rows. A fast
+        #: peer can finish sending and close TCP before this constructor runs,
+        #: causing ``connection.remote_address`` / ``local_address`` (which call
+        #: ``getpeername`` / ``getsockname``) to raise ``OSError(ENOTCONN)`` on
+        #: Linux even while buffered WebSocket frames remain unread.
+        self._peer = _connection_address(connection, "remote_address", fallback=peer_address)
+        self._local = _connection_address(connection, "local_address", fallback=local_address)
         #: Bytes of a message that a smaller ``recv`` could not take yet.
         self._pending = b""
         self._buffer_lock = threading.Lock()
@@ -430,6 +440,32 @@ def _address_tuple(value: Any) -> tuple[str, int]:
     return "", 0
 
 
+def _socket_address(getter: Callable[[], Any]) -> tuple[str, int] | None:
+    """Best-effort ``getpeername`` / ``getsockname`` snapshot before upgrade."""
+    try:
+        addr = _address_tuple(getter())
+    except OSError:
+        return None
+    return addr if addr != ("", 0) else None
+
+
+def _connection_address(
+    connection: Any,
+    attr: str,
+    *,
+    fallback: tuple[str, int] | None = None,
+) -> tuple[str, int]:
+    """Read ``connection.<attr>`` without failing if the peer already closed."""
+    try:
+        raw = getattr(connection, attr, None)
+    except OSError:
+        raw = None
+    addr = _address_tuple(raw)
+    if addr != ("", 0) or fallback is None:
+        return addr
+    return _address_tuple(fallback)
+
+
 def tune_tcp(sock: Any) -> None:
     """Disable Nagle on a raw carrier; a WebSocket carrier already has.
 
@@ -532,6 +568,15 @@ def dial_ws(address: str, *, timeout: float) -> WebSocketPeerSocket:
     except WebSocketDialError:
         sock.close()
         raise
+    except OSError as exc:
+        sock.close()
+        raise WebSocketDialError(f"{address} could not be dialled: {exc}") from exc
+    # Snapshot peer/local addresses while the TCP socket is known connected: if
+    # the server writes a short burst and closes immediately after upgrade,
+    # ``connection.remote_address`` can raise ``OSError(ENOTCONN)`` before
+    # ``WebSocketPeerSocket.__init__`` reads it while frames remain buffered.
+    fallback_peer = _socket_address(sock.getpeername)
+    fallback_local = _socket_address(sock.getsockname)
     # The TCP leg spent part of the budget above; the upgrade gets what is left,
     # so ``timeout`` still bounds the WHOLE open rather than each leg of it.
     remaining = deadline - time.monotonic()
@@ -566,7 +611,11 @@ def dial_ws(address: str, *, timeout: float) -> WebSocketPeerSocket:
         # socket it was handed; it is a dial that did not happen, not a bug here.
         sock.close()
         raise WebSocketDialError(f"{address} could not be dialled: {exc}") from exc
-    return WebSocketPeerSocket(connection)
+    return WebSocketPeerSocket(
+        connection,
+        peer_address=fallback_peer,
+        local_address=fallback_local,
+    )
 
 
 # ---------------------------------------------------------------------------

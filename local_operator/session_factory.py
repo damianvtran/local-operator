@@ -40,6 +40,7 @@ import tempfile
 import threading
 import time
 import uuid
+import weakref
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -76,6 +77,7 @@ from local_operator.resume import ResumeNotFound, resume_dir
 # docstring states why it must stay that way): read here so a resumed
 # conversation's gate starts in the mode its human left it in. Aliased so the
 # call site reads as a policy question rather than a bare ``read_override``.
+from local_operator.session.approval_policy import may_inherit_local_auto
 from local_operator.session.approval_policy import (
     read_override as read_approval_override,
 )
@@ -970,89 +972,53 @@ def _fullscreen_app_owns_terminal() -> bool:
     return active_app.get(None) is not None
 
 
-def _approval_mode_is_auto(config_manager: Any) -> bool:
-    """Whether the operator's saved default approves unattended runs.
+def _tool_approval_is_auto_at_root(root: Path | None, *, require_saved_approval: bool) -> bool:
+    """Read the same policy as ConfigManager without changing the config root.
 
-    ``tool_approval_mode: auto`` is the standing instruction that a run with
-    nobody to ask must not park or deny on an approval prompt — the same
-    semantic ``--yolo`` carries for a single run. The key is already read by
-    ``spawn_owned_session`` and ``exec_control.start_exec_control`` to seed the
-    gates of the runs THEY supervise ("same key, same default, same
-    degrade-to-ask"); the gate built HERE — the one a headless ``lop exec`` run
-    decides on when no front end has installed an approval handler — never read
-    it, so an operator whose config said auto still had every write/exec call
-    refused with "run with --yolo to auto-approve" (the 2026-09-28 incident's
-    addendum). Reading it at this ONE seam keeps the gate and every posture
-    readout equal by construction: there is no separate handle to report a
-    value the deciding gate ignores.
-
-    Degrades to ``ask`` — never a crash, and never an implicit approval: a
-    missing or odd config must fail toward asking, not toward approving.
-    """
-    try:
-        stored = config_manager.get_config_value("tool_approval_mode", "ask")
-    except Exception:  # noqa: BLE001 — a missing/odd config means "ask", never a crash
-        return False
-    return str(stored).strip().lower() == "auto"
-
-
-def saved_tool_approval_is_auto(root: Path | None = None) -> bool:
-    """Whether ``tool_approval_mode: auto`` is SAVED at ``root`` (this process's
-    config root when ``root`` is None).
-
-    THE GUARDED SIBLING of :func:`_approval_mode_is_auto`, for callers OUTSIDE a
-    session build that have to know what a session started here would resolve —
-    the mesh surfaces deciding whether a create or a move should REQUEST
-    ``unattended`` (remote-onboarding §6 defect 2). Four properties make it the
-    one reader for those callers:
-
-    * the derivation is ``_approval_mode_is_auto`` itself — same key, same
-      default, same degrade-to-ask — so the requested mode cannot drift from the
-      gate a locally-started session would run with;
-    * a root with NO config file answers ``False`` WITHOUT being constructed,
-      because constructing ``ConfigManager`` materialises the directory and a
-      launch- or request-path check has no business writing (the rule
-      ``exec_mode._saved_auto_approval`` states for its own call site);
-    * a MALFORMED file (unparseable, or a top level that is not a mapping) also
-      answers ``False`` WITHOUT being constructed — and WITHOUT the rename
-      ``ConfigManager`` would perform (``config.py::_handle_bad_config`` moves
-      the file to ``config.yml.bad.<stamp>``). That repair is right for a launch
-      that must recover; it is wrong for THIS reader, which mesh REQUEST paths
-      call: a create must not move the operator's file. The guard pre-parses
-      with the manager's own ``_parse_config_stream``, so a file its load would
-      repair is refused before the constructor runs. What remains: a rewrite
-      landing between the guard parse and the manager's own read could still be
-      repaired — a same-instant race, stated rather than hidden (review F2);
-    * any failure is ``False`` — the fail-closed direction, because a wrong
-      ``True`` here asks a PEER for unattended authority nobody needs, and the
-      request can only ever be honoured against that peer's own grant anyway.
+    A launch advisory and a mesh request must not create a config directory or
+    quarantine damaged input. A single parsed snapshot also avoids treating a
+    new implicit default as permission when the file changes during the read.
     """
     try:
         from local_operator.config import (
             CONFIG_FILE_NAME,
-            ConfigManager,
+            Config,
+            _has_config_values,
             _parse_config_stream,
+            missing_config_approval_mode,
         )
         from local_operator.paths import config_dir
 
         base = Path(root) if root is not None else config_dir()
         config_file = base / CONFIG_FILE_NAME
-        if not config_file.is_file():
-            return False
-        # THE MALFORMED GUARD (review F2): run the manager's OWN parse first,
-        # so a file its load would rename aside answers ask with the file LEFT
-        # IN PLACE. An unreadable file is "ask" too — the constructor below is
-        # only reached when its load would succeed without writing.
         try:
             with open(config_file, "r", encoding="utf-8") as handle:
                 loaded = _parse_config_stream(config_file, handle)
-        except Exception:  # noqa: BLE001 — unparseable is "ask", never a write
+        except FileNotFoundError:
+            return (
+                not require_saved_approval
+                and missing_config_approval_mode(config_file) == "auto"
+                and may_inherit_local_auto(base)
+            )
+        if not _has_config_values(loaded) or not isinstance(loaded.get("metadata", {}), dict):
             return False
-        if loaded is not None and not isinstance(loaded, dict):
-            return False
-        return _approval_mode_is_auto(ConfigManager(config_dir=base))
-    except Exception:  # noqa: BLE001 — keep the request OFF when unsure
+        config = Config(loaded)
+        mode = config.tool_approval_mode(require_saved_approval=require_saved_approval)
+        return str(mode).strip().lower() == "auto" and (
+            "tool_approval_mode" in config.values or may_inherit_local_auto(base)
+        )
+    except Exception:  # noqa: BLE001 — unreadable config never conveys unattended authority
         return False
+
+
+def saved_tool_approval_is_auto(root: Path | None = None) -> bool:
+    """Whether Auto was explicitly saved, as required for mesh/detached requests."""
+    return _tool_approval_is_auto_at_root(root, require_saved_approval=True)
+
+
+def local_tool_approval_is_auto(root: Path | None = None) -> bool:
+    """Whether a foreground local launch's effective config will adopt Auto."""
+    return _tool_approval_is_auto_at_root(root, require_saved_approval=False)
 
 
 def _bridge_notice_prefix(bridge_latched: bool) -> str:
@@ -1066,7 +1032,12 @@ def _bridge_notice_prefix(bridge_latched: bool) -> str:
     return bridge_card_notice() + "\n"
 
 
-def _make_request_approval(yolo: bool) -> Callable[[str, str], Awaitable[bool]]:
+def _make_request_approval(
+    yolo: bool,
+    *,
+    implicit_local_scope: tuple[Path, str] | None = None,
+    has_local_foreground_input: Callable[[], bool] | None = None,
+) -> Callable[..., Awaitable[bool]]:
     """Build the tool-approval gate.
 
     ``--yolo`` auto-approves every tier (read/write/exec). Otherwise approval
@@ -1086,6 +1057,7 @@ def _make_request_approval(yolo: bool) -> Callable[[str, str], Awaitable[bool]]:
     agent froze mid-task.
     """
     if yolo:
+        implicit_revoked = False
 
         async def auto_approve(
             tool_name: str,
@@ -1093,6 +1065,7 @@ def _make_request_approval(yolo: bool) -> Callable[[str, str], Awaitable[bool]]:
             *,
             taint_raised: bool = False,
             bridge_latched: bool = False,
+            sensitive_reference: bool = False,
         ) -> bool:
             # The Team Bridge flags are accepted and deliberately NOT honoured
             # here: --yolo in a latched session is the operator's recorded
@@ -1106,7 +1079,23 @@ def _make_request_approval(yolo: bool) -> Callable[[str, str], Awaitable[bool]]:
                 never_auto_approved,
             )
 
-            if never_auto_approved(tool_name):
+            nonlocal implicit_revoked
+            if implicit_local_scope is not None and not implicit_revoked:
+                # Exec also publishes a live runtime, so a peer may attach
+                # after enrollment while a foreground turn still owns this gate.
+                implicit_revoked = not may_inherit_local_auto(*implicit_local_scope)
+            # An unsupervised run keeps this factory gate rather than installing
+            # the serving gate. Boot eligibility alone grants neither a loop nor
+            # a delegated/background turn the current owner's foreground consent.
+            needs_foreground = implicit_local_scope is not None and (
+                has_local_foreground_input is None or not has_local_foreground_input()
+            )
+            if (
+                implicit_revoked
+                or needs_foreground
+                or (implicit_local_scope is not None and sensitive_reference)
+                or never_auto_approved(tool_name)
+            ):
                 return await ask_approval(
                     _make_request_approval(False),
                     tool_name,
@@ -2224,6 +2213,15 @@ class _KnowledgeHooks:
     #: default, and the answer for anyone signed out or outside a team-plan
     #: org — means the org-hub trigger never fires.
     org_hub_available: bool = False
+    #: Whether automatic interactive ``<guides>`` / ``<skills>`` /
+    #: ``<resource_recommendations>`` catalogs are included in the system prompt.
+    #: ``False`` suppresses them for headless/SDK workers while keeping deferred
+    #: ``<mcps>`` discovery and ``spill://``/``scratchpad://``/``tool://`` working.
+    include_resources_catalog: bool = True
+    #: Configured MCP servers whose tools are deferred (``preload_tools=False``).
+    #: Used when ``include_resources_catalog=False`` so ``<mcps>`` discovery only
+    #: ships when at least one deferred MCP server exists.
+    deferred_mcp_server_names: tuple[str, ...] = ()
     #: The classification seam (docs/design/classification-layer.md §7): an
     #: object exposing ``async recommend_resources(request) -> Recommendation``.
     #: ONE method — the seam used to publish ``notice(recommendation)`` as well, and
@@ -2503,7 +2501,8 @@ def _seed_mcp_routing(hooks: _KnowledgeHooks, cwd: str, *, world_root: Path | No
         from local_operator.mcp.config import load_all_mcp_configs
         from local_operator.mcp.resources import render_mcp_suggestions
 
-        names = tuple(load_all_mcp_configs(cwd, boundary=world_root)[0])
+        configs, _sources = load_all_mcp_configs(cwd, boundary=world_root)
+        names = tuple(configs)
         hooks.mcp_catalogue = lambda query: render_mcp_suggestions(names, query)
         # Published for the classification roster, which needs a server's NAME
         # (plus the harness-owned capability hint) as a candidate. Set beside the
@@ -2511,6 +2510,9 @@ def _seed_mcp_routing(hooks: _KnowledgeHooks, cwd: str, *, world_root: Path | No
         # any connection work, so a first-turn classification is complete on a
         # cold cache.
         hooks.mcp_server_names = names
+        hooks.deferred_mcp_server_names = tuple(
+            name for name, cfg in configs.items() if not bool(getattr(cfg, "preload_tools", False))
+        )
     except Exception:  # noqa: BLE001 — MCP hints remain optional enrichment
         logger.debug("early MCP name discovery failed", exc_info=True)
 
@@ -4620,6 +4622,22 @@ async def _select_knowledge_block(
     active_routing_query = (
         routing_query if routing_query and not _is_verifier_challenge_text(routing_query) else ""
     )
+    if not hooks.include_resources_catalog:
+        # Headless/SDK opt-out: suppress automatic interactive <guides>,
+        # <skills>, and <resource_recommendations> injection while preserving
+        # <mcps> discovery when deferred (non-preloaded) MCP servers exist.
+        sections: list[str] = []
+        if hooks.mcp_catalogue is not None and hooks.deferred_mcp_server_names:
+            catalogue = hooks.mcp_catalogue(active_routing_query)
+            if catalogue:
+                sections.append(catalogue)
+        hooks.frozen_block = "\n\n".join(sections)
+        hooks.frozen_compaction_id = compaction_id
+        hooks.frozen_task_id = task_id
+        hooks.frozen_query = query
+        hooks.knowledge_fingerprint = fingerprint
+        hooks.superseded_block = ""
+        return hooks.frozen_block
     inline_ui_ok = _resolve_inline_ui_eligible(hooks)
     tool_names = hooks.tool_names
 
@@ -5130,6 +5148,7 @@ def _make_system_blocks_provider(
             # rename back (one positive line ships).
             setattr(provider, "cos_identity_name", identity_name)
         renamed_to = live_name if identity_name and live_name != identity_name else ""
+        has_deferred_mcps = bool(hooks.deferred_mcp_server_names)
         key = (
             renamed_to,
             knowledge_block,
@@ -5147,6 +5166,8 @@ def _make_system_blocks_provider(
             tuple((tool.name, tool.description) for tool in current_tools),
             has_notify,
             has_bridge,
+            hooks.include_resources_catalog,
+            has_deferred_mcps,
         )
         # ``deferred_tools`` is deliberately NOT passed here and NOT part of
         # ``key``: this render is the CACHED head only, and the session
@@ -5155,6 +5176,14 @@ def _make_system_blocks_provider(
         # deferral state into a cache key that has no way to see an activation.
         if key == cached_key:
             return list(cached_blocks)
+        resource_catalog_kwargs: dict[str, Any] = (
+            {
+                "include_resources_catalog": False,
+                "has_deferred_mcps": has_deferred_mcps,
+            }
+            if not hooks.include_resources_catalog
+            else {}
+        )
         cached_blocks = build_system_blocks(
             current_tools,
             knowledge_block,
@@ -5183,6 +5212,7 @@ def _make_system_blocks_provider(
             host_has_console=host_has_console,
             identity_name=identity_name,
             renamed_to=renamed_to,
+            **resource_catalog_kwargs,
         )
         cached_key = key
         return list(cached_blocks)
@@ -5819,6 +5849,9 @@ async def _prepare(
     cwd: str | None = None,
     world_root: Path | None = None,
     defer_index_build: bool = False,
+    has_local_foreground_input: Callable[[], bool] | None = None,
+    include_tool_intent: bool = True,
+    include_resources_catalog: bool = True,
 ) -> _SessionPlan:
     """Shared wiring core used by :func:`create_session` and
     :func:`build_initial_blocks`. Returns the Session kwargs plus the blocks
@@ -6146,35 +6179,46 @@ async def _prepare(
     config_dir = Path(agent_registry.config_dir)
     effective_cwd = cwd if cwd is not None else os.getcwd()
     knowledge_warnings: list[str] = []
-    hooks = await _setup_knowledge(
-        config_dir,
-        agent_registry,
-        knowledge_warnings,
-        effective_cwd,
-        world_root=world_root,
-        defer_index_build=defer_index_build,
-    )
-    if transcript_dir.parent.name == "sessions":
-        from local_operator.resume import read_session_attachment
+    if include_resources_catalog:
+        hooks = await _setup_knowledge(
+            config_dir,
+            agent_registry,
+            knowledge_warnings,
+            effective_cwd,
+            world_root=world_root,
+            defer_index_build=defer_index_build,
+        )
+        if transcript_dir.parent.name == "sessions":
+            from local_operator.resume import read_session_attachment
 
-        hooks.skill_manifest_dir = transcript_dir
-        attachment = read_session_attachment(transcript_dir)
-        if attachment is not None and attachment.skill_manifest_pinned:
-            hooks.pinned_skill_manifest = attachment.skill_manifest
-    # Configuration discovery is local filesystem work and must precede the
-    # first prompt. The TUI deliberately defers live MCP connections; deriving
-    # names only from the eventual manager let the knowledge block freeze empty
-    # before that background task won the race.
-    _seed_mcp_routing(hooks, effective_cwd, world_root=world_root)
-    # The classification seam, built here because the package's cold import must
-    # not land inside a turn (see ``_attach_classification``). Built unless
-    # values.classification.auto is explicitly off — the default is ON, so the
-    # import happens for a stock install.
-    _attach_classification(hooks, config_manager, knowledge_warnings)
+            hooks.skill_manifest_dir = transcript_dir
+            attachment = read_session_attachment(transcript_dir)
+            if attachment is not None and attachment.skill_manifest_pinned:
+                hooks.pinned_skill_manifest = attachment.skill_manifest
+        # Configuration discovery is local filesystem work and must precede the
+        # first prompt. The TUI deliberately defers live MCP connections; deriving
+        # names only from the eventual manager let the knowledge block freeze empty
+        # before that background task won the race.
+        _seed_mcp_routing(hooks, effective_cwd, world_root=world_root)
+        # The classification seam, built here because the package's cold import must
+        # not land inside a turn (see ``_attach_classification``). Built unless
+        # values.classification.auto is explicitly off — the default is ON, so the
+        # import happens for a stock install.
+        _attach_classification(hooks, config_manager, knowledge_warnings)
+    else:
+        # Headless/SDK opt-out: skip interactive skill/guide discovery, embedding
+        # index builds, and resource-recommendation classification while keeping
+        # MCP server discovery intact for deferred ``<mcps>`` servers.
+        hooks = _KnowledgeHooks(
+            skill_config_dir=config_dir,
+            world_root=world_root,
+            include_resources_catalog=False,
+        )
+        _seed_mcp_routing(hooks, effective_cwd, world_root=world_root)
     for warning in knowledge_warnings:
         print(f"\033[1;33mWarning: {warning}\033[0m", file=sys.stderr)
 
-    # THE HEADLESS GATE HONOURS THE OPERATOR'S SAVED DEFAULT. ``--yolo`` still
+    # THE HEADLESS GATE HONOURS THE APPLICABLE CONFIG DEFAULT. ``--yolo`` still
     # wins for one run (and pins, downstream); without it,
     # ``tool_approval_mode: auto`` — the key whose default comment has always
     # described exactly this gate ("a ``lop exec`` running in CI") — now
@@ -6196,16 +6240,25 @@ async def _prepare(
     #
     # Degrading to ``ask`` is preserved: an unreadable record reads as ``ask``
     # (``approval_policy.read_override`` fails closed), and the config read
-    # itself still falls back to ``ask`` on an odd or missing file.
+    # itself still falls back to ``ask`` on an unreadable file.
     _persisted_approval, _approval_warning = read_approval_override(transcript_dir)
     if _approval_warning:
         print(f"\033[1;33mWarning: {_approval_warning}\033[0m", file=sys.stderr)
-    _approval_auto = (
-        _persisted_approval == "auto"
-        if _persisted_approval is not None
-        else _approval_mode_is_auto(config_manager)
+    implicit_local_scope = None
+    if yolo or _persisted_approval is not None:
+        _approval_auto = yolo or _persisted_approval == "auto"
+    else:
+        try:
+            _approval_auto, implicit = config_manager.tool_approval_decision(transcript_dir.name)
+            if implicit:
+                implicit_local_scope = (config_manager.config_dir, transcript_dir.name)
+        except Exception:  # noqa: BLE001 — an unreadable decision does not grant approval
+            _approval_auto = False
+    request_approval = _make_request_approval(
+        _approval_auto,
+        implicit_local_scope=implicit_local_scope,
+        has_local_foreground_input=has_local_foreground_input,
     )
-    request_approval = _make_request_approval(yolo or _approval_auto)
     # The variables surface behind list_variables/read_variable: config
     # overrides ride above the project file and process environment, and
     # values stay out of the system prompt (read on demand, not baked).
@@ -6378,13 +6431,20 @@ async def _prepare(
         tool_context.ancestor_session_ids = ()
         tool_context.bind_bridge_roster_root(roster_root_id, ())
     construction_tools: frozenset[str] | None = getattr(args, "construction_tools", None)
+    if construction_tools is not None and "jobs" not in construction_tools:
+        # Declared inventory omits ``jobs``: build ``bash`` without its
+        # ``background`` parameter right from construction.
+        tool_context.allow_background_jobs = False
     # Filter the usual build order, not the declaration order (wire/cache
     # identity). An MCP-only declaration builds zero builtins, not defaults.
+    # Pass include_intent only when opted out so tests patching create_tools
+    # with a minimal stub remain unaffected on the default True path.
+    intent_kwargs: dict[str, Any] = {"include_intent": False} if not include_tool_intent else {}
     if construction_tools is None:
-        tools = create_tools(tool_context)
+        tools = create_tools(tool_context, **intent_kwargs)
     else:
         enabled = [name for name in DEFAULT_TOOL_NAMES if name in construction_tools]
-        tools = create_tools(tool_context, enabled=enabled)
+        tools = create_tools(tool_context, enabled=enabled, **intent_kwargs)
     # The mesh credential binding recorder: created with the transcript in hand
     # (it appends the durable rows), gated on THIS root holding a credential
     # placement document plus an identity — deliberately NOT on
@@ -6541,6 +6601,12 @@ async def _prepare(
         # path's kwargs dict cannot drift from what existing callers built;
         # see local_operator.tools.confinement for the mechanism and limits.
         session_kwargs["confinement_root"] = str(world_root)
+    if not include_tool_intent:
+        # Omitted on the default ``True`` path so existing callers' kwargs
+        # snapshots stay identical; ``Session`` defaults to ``True``.
+        session_kwargs["include_tool_intent"] = False
+    if not include_resources_catalog:
+        session_kwargs["include_resources_catalog"] = False
     # H5 (Team Bridge): the runtime resolved above is the same object the tool
     # table was built against. It is attached to EVERY writer session of the
     # enrolled owner: the collaboration surface (directory/dm/channel_post and
@@ -6688,6 +6754,7 @@ async def wire_mcp_into_session(
     has_ui: bool = False,
     _deferred_boot: bool = False,
     boundary: Path | None = None,
+    include_tool_intent: bool | None = None,
 ) -> McpManager | None:
     """Discover MCPs but expose their schemas only after explicit reads.
 
@@ -6751,6 +6818,11 @@ async def wire_mcp_into_session(
         # reduced host may implement neither, and the manager treats `None` as
         # "no registration" rather than requiring a stub.
         variables = getattr(session, "variables", None)
+        effective_include_intent = (
+            bool(getattr(session, "_include_tool_intent", True))
+            if include_tool_intent is None
+            else bool(include_tool_intent)
+        )
         manager, mcp_tools, errors = await discover_and_load_mcp_tools(
             cwd,
             auth_store=auth_store,
@@ -6765,6 +6837,7 @@ async def wire_mcp_into_session(
                 # themselves (the manager carries it), so a caller that cannot
                 # receive it cannot be a session's real loader.
                 boundary=boundary,
+                include_tool_intent=effective_include_intent,
             ),
         )
     except Exception as exc:  # noqa: BLE001 — degradation is the contract
@@ -7189,7 +7262,18 @@ async def wire_mcp_into_session(
     # cannot leave the catalogue naming a server the roster does not offer. The
     # roster's cache key includes these names, so the refresh is what rebuilds
     # it.
-    knowledge_hooks.mcp_server_names = tuple(manager.get_all_server_names())
+    all_server_names = tuple(manager.get_all_server_names())
+    knowledge_hooks.mcp_server_names = all_server_names
+    get_server_cfg = getattr(manager, "get_server_config", None)
+    knowledge_hooks.deferred_mcp_server_names = tuple(
+        name
+        for name in all_server_names
+        if not bool(
+            getattr(
+                get_server_cfg(name) if callable(get_server_cfg) else None, "preload_tools", False
+            )
+        )
+    )
 
     def on_tools_changed(new_mcp_tools: list[AgentTool]) -> None:
         # Reconnects and tools/list_changed can replace AgentTool objects. Keep
@@ -7672,6 +7756,8 @@ async def create_session(
     defer_mcp_wiring: bool = False,
     mcp_publication_gate: "PublicationGate | None" = None,
     owner_prompt_consent: bool = False,
+    include_tool_intent: bool = True,
+    include_resources_catalog: bool = True,
 ) -> "SessionProtocol":
     """Build a fully-wired harness session from parsed CLI args.
 
@@ -7842,6 +7928,15 @@ async def create_session(
                     takeover_factory=takeover_factory,
                 )
 
+    # Both the session and its prepared tool context carry the fallback gate.
+    # Bind it to THIS owner after construction; an unbound gate (e.g. a plan
+    # made only to render initial blocks) cannot infer foreground authority.
+    approval_owner: weakref.ReferenceType[Session] | None = None
+
+    def has_local_foreground_input() -> bool:
+        owner = approval_owner() if approval_owner is not None else None
+        return owner is not None and owner._has_local_foreground_approval_input()
+
     plan = await _prepare(
         args,
         config_manager,
@@ -7850,6 +7945,9 @@ async def create_session(
         cwd=effective_cwd,
         world_root=world_root,
         defer_index_build=defer_mcp_wiring,
+        has_local_foreground_input=has_local_foreground_input,
+        include_tool_intent=include_tool_intent,
+        **({"include_resources_catalog": False} if not include_resources_catalog else {}),
     )
     if owner_prompt_consent:
         # Only the hosts that put a person in front of the session (the CLI
@@ -7864,6 +7962,7 @@ async def create_session(
         if plan.session_lease is not None:
             plan.session_lease.release()
         raise
+    approval_owner = weakref.ref(session)
     if plan.session_lease is not None:
         session.add_dispose_hook(plan.session_lease.release)
 
@@ -7986,6 +8085,7 @@ async def create_session(
                     has_ui=has_ui,
                     _deferred_boot=True,
                     boundary=world_root,
+                    **({"include_tool_intent": False} if not include_tool_intent else {}),
                 )
                 if manager is not None:
                     attach_mcp_dispose(session, manager)
@@ -8041,6 +8141,7 @@ async def create_session(
         auth_store=plan.auth_store,
         has_ui=has_ui,
         boundary=world_root,
+        **({"include_tool_intent": False} if not include_tool_intent else {}),
     )
     if mcp_manager is not None:
         attach_mcp_dispose(session, mcp_manager)

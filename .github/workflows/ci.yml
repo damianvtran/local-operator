@@ -195,7 +195,9 @@ jobs:
        needs.changes.outputs.i18n != 'false' ||
        needs.changes.outputs.budget != 'false')
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # Full-tree lint (flake8 + black + isort on 5,200+ files) runs ~7.5-8.5m;
+    # keep headroom above 10m so legitimate config-change full sweeps never flake.
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
         with:
@@ -232,13 +234,65 @@ jobs:
           import tomllib
 
           FULL_FALLBACK_PATHS = {
-              "pyproject.toml",
               ".flake8",
               "setup.cfg",
               "tox.ini",
               ".isort.cfg",
               ".github/workflows/ci.yml",
           }
+          PYPROJECT_PATH = "pyproject.toml"
+          PYPROJECT_LINT_TOOL_KEYS = (
+              "black",
+              "isort",
+              "flake8",
+          )
+          PYPROJECT_LINT_PROJECT_KEYS = (
+              "requires-python",
+          )
+          _MISSING = object()
+
+          def pyproject_lint_config_changed() -> tuple[bool, str]:
+              """True when pyproject.toml changed any lint-tool setting (fail-open)."""
+              def _slice(text: str) -> dict[str, object]:
+                  doc = tomllib.loads(text)
+                  tool_raw = doc.get("tool")
+                  if tool_raw is not None and not isinstance(tool_raw, dict):
+                      raise ValueError("non-table [tool] section")
+                  project_raw = doc.get("project")
+                  if project_raw is not None and not isinstance(project_raw, dict):
+                      raise ValueError("non-table [project] section")
+                  tool = tool_raw or {}
+                  project = project_raw or {}
+                  out: dict[str, object] = {}
+                  for key in PYPROJECT_LINT_TOOL_KEYS:
+                      out[f"tool.{key}"] = tool.get(key, _MISSING)
+                  for key in PYPROJECT_LINT_PROJECT_KEYS:
+                      out[f"project.{key}"] = project.get(key, _MISSING)
+                  return out
+
+              old_proc = subprocess.run(
+                  ["git", "show", f"HEAD^1:{PYPROJECT_PATH}"],
+                  capture_output=True,
+              )
+              if old_proc.returncode != 0:
+                  print(
+                      "::warning title=Lint target scoping unavailable::"
+                      "HEAD^1:pyproject.toml could not be read; falling back to whole-tree lint."
+                  )
+                  return True, f"{PYPROJECT_PATH} unreadable at HEAD^1 (fail-open)"
+              try:
+                  old_slice = _slice(old_proc.stdout.decode("utf-8"))
+                  new_slice = _slice(pathlib.Path(PYPROJECT_PATH).read_text(encoding="utf-8"))
+              except (OSError, tomllib.TOMLDecodeError, ValueError) as exc:
+                  print(
+                      "::warning title=Lint target scoping unavailable::"
+                      f"pyproject.toml parse failed ({type(exc).__name__}); falling back to whole-tree lint."
+                  )
+                  return True, f"{PYPROJECT_PATH} parse failed ({type(exc).__name__}; fail-open)"
+              if old_slice != new_slice:
+                  changed_keys = sorted(k for k in old_slice if old_slice[k] != new_slice[k])
+                  return True, f"{PYPROJECT_PATH} lint config changed: {', '.join(changed_keys)}"
+              return False, ""
 
           event = os.environ.get("GITHUB_EVENT_NAME", "")
           out_path = pathlib.Path(os.environ["GITHUB_OUTPUT"])
@@ -264,7 +318,7 @@ jobs:
               raise SystemExit(0)
 
           all_proc = subprocess.run(
-              ["git", "diff", "-z", "--name-only", "HEAD^1", "HEAD"],
+              ["git", "diff", "-z", "--no-renames", "--name-only", "HEAD^1", "HEAD"],
               capture_output=True,
               text=True,
           )
@@ -283,6 +337,12 @@ jobs:
           if config_hits:
               emit("full", f"config/workflow touched: {', '.join(config_hits)}")
               raise SystemExit(0)
+
+          if PYPROJECT_PATH in all_changed:
+              pyproject_changed, pyproject_reason = pyproject_lint_config_changed()
+              if pyproject_changed:
+                  emit("full", pyproject_reason)
+                  raise SystemExit(0)
 
           py_proc = subprocess.run(
               ["git", "diff", "-z", "--name-only", "--diff-filter=ACMR", "HEAD^1", "HEAD", "--", "*.py"],
@@ -408,7 +468,30 @@ jobs:
           if [ "$LINT_MODE" = "changed" ]; then
             xargs -0 isort --check --diff -- < "$RUNNER_TEMP/lint_isort_files.txt"
           else
-            isort --check --diff .
+            err_log="$RUNNER_TEMP/lint_isort_stderr.txt"
+            failed_list="$RUNNER_TEMP/lint_isort_failed.txt"
+            rc=0
+            isort --check --diff -j -1 . 2>"$err_log" || rc=$?
+            cat "$err_log" >&2
+            if [ "$rc" -ne 0 ]; then
+              # isort==5.13.2 omits show_diff in its -j multiprocessing branch;
+              # replay --check --diff serially on only the failing files so CI logs
+              # still print the unified diff.
+              python - "$err_log" <<'PY' > "$failed_list"
+          import pathlib, re, sys
+          pat = re.compile(r"^ERROR:\s+(.+?)\s+Imports are incorrectly sorted and/or formatted\.\s*$")
+          paths = [
+              m.group(1)
+              for line in pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace").splitlines()
+              if (m := pat.match(line))
+          ]
+          sys.stdout.buffer.write(b"".join(f"{p}\0".encode("utf-8") for p in paths))
+          PY
+              if [ -s "$failed_list" ]; then
+                xargs -0 isort --check --diff -- < "$failed_list" || true
+              fi
+              exit "$rc"
+            fi
           fi
 
       - name: Generated i18n artifacts are current
@@ -696,30 +779,112 @@ jobs:
         env:
           # Pyright 1.1.414 CLI `--threads N` spawns N separate child_process
           # Node workers, each inheriting NODE_OPTIONS independently (no shared
-          # heap cap across CLI workers). 2 workers x 6144 MB caps combined V8
-          # old-space at 12288 MB on the 16 GB 4-vCPU ubuntu-latest runner
-          # (per-worker cache eviction fires at ~90% of 6144 MB), replacing the
-          # single-threaded 8255 MB / 707s cliff (run 46705125955) while keeping
-          # comfortable OS headroom and satisfying ci_heap >= local NODE_HEAP_MB.
+          # heap cap across CLI workers). Monolithic whole-tree runs over ~5,166
+          # files drove both workers against the 6144 MB V8 heap wall (~11.9 GB
+          # agg RSS, 6-10 min of GC thrashing). Chunking large invocations into
+          # balanced ~1,100-file batches resets V8 heap between batches, keeping
+          # peak RSS well under half the 16 GB runner and cutting full-tree wall
+          # time nearly in half with identical diagnostics.
           NODE_OPTIONS: "--max-old-space-size=6144"
           PYRIGHT_MODE: ${{ steps.pyright_targets.outputs.mode }}
           PYRIGHT_THREADS: "2"
+          PYRIGHT_BATCH_SIZE: "1100"
           PYRIGHT_AGG_WARN_MB: "12288"
         run: |
           heap_mb=6144
           HEAP_MB="$heap_mb" python3 - <<'PY'
           import os
           import pathlib
+          import re
           import subprocess
           import sys
           import time
+          import tomllib
 
           mode = os.environ.get("PYRIGHT_MODE", "full")
           threads = os.environ.get("PYRIGHT_THREADS", "2")
+          batch_size = int(os.environ.get("PYRIGHT_BATCH_SIZE", "1100"))
           heap_mb = int(os.environ.get("HEAP_MB", "6144"))
           agg_warn_mb = int(os.environ.get("PYRIGHT_AGG_WARN_MB", "12288"))
           runner_temp = pathlib.Path(os.environ["RUNNER_TEMP"])
           summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "")
+          default_excludes = ("**/node_modules", "**/__pycache__", "**/.*", "**/__editable__.*")
+
+          def _compile_exclude(pat: str) -> re.Pattern[str]:
+              norm = pat.replace("\\", "/").strip().strip("/").removeprefix("./")
+              out = ["^"]
+              i = 0
+              n = len(norm)
+              while i < n:
+                  if norm[i : i + 3] == "**/":
+                      out.append("(?:.*/)?")
+                      i += 3
+                  elif norm[i : i + 2] == "**":
+                      out.append(".*")
+                      i += 2
+                  elif norm[i] == "*":
+                      out.append("[^/]*")
+                      i += 1
+                  elif norm[i] == "?":
+                      out.append("[^/]")
+                      i += 1
+                  else:
+                      out.append(re.escape(norm[i]))
+                      i += 1
+              out.append("(?:/.*)?$")
+              return re.compile("".join(out))
+
+          def _discover_full_targets(root: pathlib.Path) -> list[str] | None:
+              if (root / "pyrightconfig.json").is_file():
+                  return None
+              excludes = list(default_excludes)
+              pyproject = root / "pyproject.toml"
+              if pyproject.is_file():
+                  try:
+                      data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+                  except (OSError, tomllib.TOMLDecodeError):
+                      return None
+                  pyright_cfg = data.get("tool", {}).get("pyright", {})
+                  if pyright_cfg.get("include"):
+                      return None
+                  if "exclude" in pyright_cfg:
+                      excludes = [
+                          str(x).strip().strip("/").removeprefix("./")
+                          for x in pyright_cfg.get("exclude", [])
+                          if str(x).strip()
+                      ]
+              compiled = [_compile_exclude(p) for p in excludes]
+
+              def _excluded(rel: str) -> bool:
+                  return any(rx.match(rel) for rx in compiled)
+
+              discovered: list[str] = []
+              for dirpath, dirnames, filenames in os.walk(root):
+                  rel_dir = os.path.relpath(dirpath, root)
+                  rel_dir = "" if rel_dir == "." else rel_dir.replace(os.sep, "/")
+                  dirnames[:] = sorted(
+                      d for d in dirnames if not _excluded(f"{rel_dir}/{d}" if rel_dir else d)
+                  )
+                  for name in sorted(filenames):
+                      if name.endswith((".py", ".pyi")):
+                          rel = f"{rel_dir}/{name}" if rel_dir else name
+                          if not _excluded(rel):
+                              discovered.append("./" + rel if rel.startswith("-") else rel)
+              discovered.sort()
+              return discovered
+
+          def _chunk_balanced(items: list[str], max_batch: int) -> list[list[str]]:
+              if max_batch <= 0 or len(items) <= max_batch:
+                  return [items]
+              n_batches = (len(items) + max_batch - 1) // max_batch
+              base, rem = divmod(len(items), n_batches)
+              chunks: list[list[str]] = []
+              start = 0
+              for idx in range(n_batches):
+                  size = base + (1 if idx < rem else 0)
+                  chunks.append(items[start : start + size])
+                  start += size
+              return chunks
 
           def _snapshot_tree_rss_kb(root_pid: int) -> tuple[int, int, int]:
               """Return (aggregate_rss_kb, max_single_rss_kb, proc_count) for root_pid + descendants."""
@@ -795,39 +960,70 @@ jobs:
               targets = [p.decode("utf-8") for p in raw_paths.split(b"\0") if p]
               if not targets:
                   sys.exit("pyright (changed): empty target list")
-              argv = ["pyright", "--threads", threads, *targets]
+              batches = _chunk_balanced(targets, batch_size)
           else:
-              argv = ["pyright", "--threads", threads]
+              discovered = _discover_full_targets(pathlib.Path.cwd())
+              if discovered and batch_size > 0 and len(discovered) > batch_size:
+                  batches = _chunk_balanced(discovered, batch_size)
+              else:
+                  batches = [[]]
 
           t0 = time.monotonic()
-          proc = subprocess.Popen(argv)
           peak_agg_kb = 0
           peak_single_kb = 0
           max_procs = 0
-          sample_idx = 0
-          while True:
-              agg_kb, single_kb, n_procs = _snapshot_tree_rss_kb(proc.pid)
-              if agg_kb > peak_agg_kb:
-                  peak_agg_kb = agg_kb
-              if single_kb > peak_single_kb:
-                  peak_single_kb = single_kb
-              if n_procs > max_procs:
-                  max_procs = n_procs
-              if proc.poll() is not None:
-                  break
-              time.sleep(0.05 if sample_idx < 10 else 0.25)
-              sample_idx += 1
-          rc = proc.wait()
+          overall_rc = 0
+          total_files = sum(len(b) for b in batches)
+          for batch_idx, batch in enumerate(batches, 1):
+              argv = (
+                  ["pyright", "--threads", threads, *batch]
+                  if batch
+                  else ["pyright", "--threads", threads]
+              )
+              bt0 = time.monotonic()
+              proc = subprocess.Popen(argv)
+              b_agg_kb = 0
+              b_single_kb = 0
+              sample_idx = 0
+              while True:
+                  agg_kb, single_kb, n_procs = _snapshot_tree_rss_kb(proc.pid)
+                  if agg_kb > b_agg_kb:
+                      b_agg_kb = agg_kb
+                  if single_kb > b_single_kb:
+                      b_single_kb = single_kb
+                  if n_procs > max_procs:
+                      max_procs = n_procs
+                  if proc.poll() is not None:
+                      break
+                  time.sleep(0.05 if sample_idx < 10 else 0.25)
+                  sample_idx += 1
+              rc = proc.wait()
+              if b_agg_kb > peak_agg_kb:
+                  peak_agg_kb = b_agg_kb
+              if b_single_kb > peak_single_kb:
+                  peak_single_kb = b_single_kb
+              if rc != 0 and overall_rc == 0:
+                  overall_rc = rc
+              if len(batches) > 1:
+                  b_wall = int(round(time.monotonic() - bt0))
+                  print(
+                      f"pyright ({mode}) batch {batch_idx}/{len(batches)} "
+                      f"({len(batch)} files): agg peak RSS {b_agg_kb // 1024} MB "
+                      f"(single {b_single_kb // 1024} MB), wall {b_wall}s, exit {rc}",
+                      flush=True,
+                  )
           wall = int(round(time.monotonic() - t0))
 
           peak_agg_mb = peak_agg_kb // 1024
           peak_single_mb = peak_single_kb // 1024
           combined_cap_mb = heap_mb * max(int(threads), 1)
+          files_note = f", files={total_files}" if total_files else ""
           msg = (
-              f"pyright ({mode}, threads={threads}) aggregate peak RSS {peak_agg_mb} MB "
+              f"pyright ({mode}, threads={threads}, batches={len(batches)}{files_note}) "
+              f"aggregate peak RSS {peak_agg_mb} MB "
               f"(max single proc {peak_single_mb} MB, max procs {max_procs}, "
               f"per-worker cap {heap_mb} MB x {threads} = {combined_cap_mb} MB, "
-              f"runner warn {agg_warn_mb} MB), wall {wall}s, exit {rc}"
+              f"runner warn {agg_warn_mb} MB), wall {wall}s, exit {overall_rc}"
           )
           if peak_agg_mb > agg_warn_mb:
               print(
@@ -840,7 +1036,7 @@ jobs:
           if summary_path:
               with open(summary_path, "a", encoding="utf-8") as fh:
                   fh.write(f"### pyright resource use\n{msg}\n")
-          sys.exit(rc)
+          sys.exit(overall_rc)
           PY
 
       - name: Verify benchmark analysis and offline guards

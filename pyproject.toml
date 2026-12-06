@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "local-operator"
-version = "0.118.5"
+version = "0.118.13"
 description = "A team of proactive AI assistants that can work together behind the scenes to help you get mundane tasks done so you can focus on the fun stuff."
 readme = "README.md"
 authors = [{ name = "Radient Inc.", email = "contact@radienthq.com" }]
@@ -117,16 +117,14 @@ dependencies = [
     # declare this directly rather than relying on the MCP transitive copy.
     "pyjwt[crypto]>=2.10,<3",
     # The encrypted secret store (`lop secret`) uses AES-256-GCM, HKDF and
-    # scrypt from here. It arrives anyway as a required transitive of
-    # pyjwt[crypto] above, but a direct import belongs in a direct dependency:
-    # if that extra were ever narrowed or replaced, the transitive copy would
-    # vanish and `lop secret` would fail at import time with no declaration
-    # pointing at the cause. The APIs used here (AESGCM, HKDF, scrypt,
-    # InvalidTag) have been stable for many majors, so the floor is not an API
-    # boundary: 42 (Jan 2024) is simply a recent, universally-available
-    # baseline that carries the OpenSSL 3.x security fixes and is far below
-    # what pyjwt[crypto] already resolves, so it constrains nobody's install.
-    "cryptography>=42",
+    # scrypt from here, and Vault Agent Delegate v2.1 (`vault_agent`) uses
+    # RFC 9180 HPKE (`cryptography.hazmat.primitives.hpke.Suite`, introduced in
+    # 47.0.0) plus P-256 and Ed25519 primitives. It arrives anyway as a required
+    # transitive of pyjwt[crypto] above, but a direct import belongs in a direct
+    # dependency: if that extra were ever narrowed or replaced, the transitive
+    # copy would vanish and `lop secret`/`lop vault` would fail at import time
+    # with no declaration pointing at the cause.
+    "cryptography>=47.0.0",
     "websockets>=15.0.1",
     "apscheduler",
     "dill",
@@ -695,7 +693,10 @@ extraPaths = [
 # This is discovery exclusion, not ignored diagnostics: ordinary scripts, tests
 # and shipped source retain the same checks. test_pyright_scope.py exercises
 # both sides with real analyzer errors so a broader exclusion cannot hide them.
-exclude = ["**/node_modules", "**/__pycache__", "**/.*", "**/__editable__.*", "docs", "scripts/repro", "benchmarks/osworld_v2_adapter/**/evaluation_examples", "build", "i18n/audits/evidence"]
+# The OSWorld 2.1 replay is checksummed publication evidence moved from docs/.
+# Keep its prior discovery exclusion for this one file, not the benchmark tree;
+# the replay runs separately with its documented NumPy/matplotlib environment.
+exclude = ["**/node_modules", "**/__pycache__", "**/.*", "**/__editable__.*", "docs", "scripts/repro", "benchmarks/osworld_v2_adapter/**/evaluation_examples", "build", "i18n/audits/evidence", "benchmarks/osworld_2_1/v2.1/matched-offline20/replay.py"]
 # NOTE: venvPath/venv are deliberately NOT set here, even though a bare local
 # `pyright` run resolves whatever interpreter it finds and reports spurious
 # "import could not be resolved" errors that bury the real ones.

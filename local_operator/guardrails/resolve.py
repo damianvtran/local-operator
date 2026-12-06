@@ -1175,6 +1175,7 @@ class Target:
     #: ``find ROOT <selecting predicate> -delete``: removes a SUBSET of ROOT's
     #: descendants, so ROOT is ranked only against CRITICAL ancestry (R6).
     selected: bool = False
+    recursive_delete: bool = False
     #: The opaque part is a fresh ``$(mktemp …)`` entry (R6).
     temp: bool = False
     #: A ``..`` follows an unknowable component: the real target is somewhere
@@ -1230,6 +1231,8 @@ class Target:
     #: checkout unless forced, so the classifier may rank a CLEAN linked
     #: worktree LOW (see ``provenance.clean_linked_worktree``).
     worktree_remove: bool = False
+    #: Effective Git cwd (including ``-C``) for exact registration checks.
+    worktree_cwd: str | None = None
     #: ``--force``/``-f`` on that removal: git deletes uncommitted work, so the
     #: clean-worktree exemption no longer holds and the ordinary ranking applies.
     forced: bool = False
@@ -1799,6 +1802,8 @@ class Resolution:
     #: the raw text; see ``_RECURSIVE_GLOB_RE``). Only then does ``**`` match
     #: any depth (bash's default treats it as ``*``; review round 8, MAJOR-1).
     globstar: bool = False
+    #: Literal shutil.rmtree operands; audit candidates, not executable code.
+    python_removals: list[str] = field(default_factory=list)
 
 
 #: Interpreters whose first positional word is a script FILE they run.
@@ -5492,6 +5497,11 @@ class _Walker:
             for w in operands:
                 before = len(self.result.targets)
                 self._add(w, "delete", name)
+                if name in ("rm", "grm") and (
+                    _has_short(_flags, "r") or _has_short(_flags, "R") or "--recursive" in _flags
+                ):
+                    for target in self.result.targets[before:]:
+                        target.recursive_delete = True
                 if record_case_targets and w.text:
                     for target in self.result.targets[before:]:
                         # Recording can mark a literal spelling opaque (e.g. a
@@ -6881,6 +6891,21 @@ class _Walker:
         # argv, so without the slice a wrapper (``env python3 -c …``) hides
         # the ``-c`` and the write earns lineage credit (review m1).
         unproven_code = not read_only_code and _python_inline_code(name, args[prefix:])
+        if unproven_code:
+            from local_operator.guardrails.removals import CANDIDATES, python_removals
+
+            if CANDIDATES.get() is not None:
+                rest = args[prefix + 1 :]
+                while rest and not rest[0].opaque and rest[0].text in _PY_SAFE_FLAGS:
+                    rest = rest[1:]
+                if (
+                    len(rest) >= 2
+                    and rest[0].text == "-c"
+                    and not (
+                        rest[0].opaque or rest[1].opaque or rest[1].pattern or rest[1].substitutions
+                    )
+                ):
+                    self.result.python_removals.extend(python_removals(rest[1].text, st.cwd))
         self.programs_run += 1
         outputs = _output_word_ids(args)
         words = [w for w in args if id(w) not in exempt]
@@ -7083,6 +7108,7 @@ class _Walker:
                     self._add(w, "delete", "git worktree remove")
                     for target in self.result.targets[before:]:
                         target.worktree_remove = True
+                        target.worktree_cwd = base
                         target.forced = forced
                         target.force_count = sum(
                             1 if _is_force_abbrev(f) else f[1:].count("f")
@@ -9432,6 +9458,7 @@ _EVIDENCE_NAMES = (
     "asks.jsonl",
     "subagent-roster*",
     "created.sqlite",
+    "removed.sqlite",
     "lineage.jsonl",
 )
 
@@ -9623,6 +9650,7 @@ def _union_ranked(into: Resolution, extra: Resolution, *, rank_creations: bool =
     for mine_s, theirs_s in (
         (into.blind, extra.blind),
         (into.opaque_reasons, extra.opaque_reasons),
+        (into.python_removals, extra.python_removals),
     ):
         for reason in theirs_s:
             if reason not in mine_s:

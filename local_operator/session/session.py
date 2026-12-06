@@ -54,6 +54,7 @@ import uuid
 import weakref
 from collections import deque
 from collections.abc import (
+    AsyncGenerator,
     AsyncIterator,
     Awaitable,
     Callable,
@@ -64,12 +65,13 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
+from contextvars import ContextVar
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, TypedDict, cast
+from typing import TYPE_CHECKING, AbstractSet, Any, Literal, TypedDict, cast
 
 from local_operator.asks.surfaces import PROFILE_CONSENT_SURFACES
 from local_operator.compaction.carry import (
@@ -210,6 +212,7 @@ from local_operator.harness.types import (
     PeerMessageDeliveredEvent,
     ReasoningDeltaEvent,
     RetryEndEvent,
+    RetryStartEvent,
     SteeringDeliveredEvent,
     StreamEndEvent,
     StreamEvent,
@@ -428,6 +431,7 @@ if TYPE_CHECKING:
     from local_operator.output_contract import OutputContract
     from local_operator.research_evidence import AuxiliaryUsageReceipt
     from local_operator.resume import SessionAttachment
+    from local_operator.session.warm_tool_prefix import _WarmToolPrefix
 
     # Type-only: ``session_factory`` builds sessions, so a runtime import
     # here would be the wrong direction. Held so the ``tool`` kind's roster
@@ -454,6 +458,14 @@ BRIDGE_CARD_FALLBACK_ATTEMPTS = 3
 #: owner typing at this machine, so it never authorizes a card-free account
 #: profile save (operator: "a peer ... request never authorizes an edit").
 REMOTE_PROMPT_KEY = "lop_remote_prompt"
+
+#: Bind the deciding callback to the run that actually called it. A shared
+#: Session can serve a monitor while its foreground pipeline is active; a
+#: session-wide busy flag or the last driver alone would lend it that grant.
+#: A None token denotes just the local prompt's pre-turn reference expansion.
+_APPROVAL_RUN: ContextVar[tuple[Session, str | None] | None] = ContextVar(
+    "session_approval_run", default=None
+)
 
 
 #: The remedy a refused team restore names in ``attachment_restore_notice``.
@@ -3455,6 +3467,23 @@ def _history_captured_browser_views(messages: Sequence[Message]) -> bool:
     return _history_has_browser_screenshots(messages) or _history_has_captured_frames(messages)
 
 
+class _UnsetType:
+    """Sentinel type distinguishing an omitted optional argument from ``None``."""
+
+
+_UNSET = _UnsetType()
+
+
+#: Wire-projection notice replacing a newly arrived captured image whose
+#: pre-compression ``source_sha256`` matches the immediately preceding
+#: pixel-bearing frame on the same ``(producer_scope, stream_id)`` still present
+#: in the current wire epoch. Canonical pixels stay intact in durable history.
+DUPLICATE_CAPTURE_NOTICE_TEMPLATE = (
+    "[Unchanged capture on stream '{stream_id}' — "
+    "identical pixels to previous frame already in context]"
+)
+
+
 def _fit_frames_to_budget(
     messages: list[Message], *, budget: int
 ) -> tuple[list[Message], int, int, int | None]:
@@ -3756,6 +3785,9 @@ def _should_compact(
     settings: Any,
     advisory_ok: bool,
     wire_bytes: int = 0,
+    *,
+    model: Any | None = None,
+    cache_read_to_write_ratio: float | None = None,
 ) -> bool:
     """``should_compact``, calling the pre-advisor signature when it can.
 
@@ -3788,6 +3820,11 @@ def _should_compact(
         kwargs["advisory_ok"] = True
     if wire_bytes > 0:
         kwargs["wire_bytes"] = wire_bytes
+        if cache_read_to_write_ratio is not None and _accepts_kwarg(
+            compaction_api.should_compact, "cache_read_to_write_ratio"
+        ):
+            kwargs["model"] = model
+            kwargs["cache_read_to_write_ratio"] = cache_read_to_write_ratio
     if not kwargs:
         return bool(compaction_api.should_compact(context_tokens, window_tokens, settings))
     try:
@@ -4542,7 +4579,18 @@ class Session:
         # latched and writes its own latch row, so a resumed child stays
         # latched (team-bridge-egress.md: "Propagation between sessions"). Tighten-only.
         inherited_bridge_taint: bool = False,
+        #: Inject the TUI working-line ``i`` narration field into tool schemas
+        #: built or rebuilt by this session (capability merges, read-only shell
+        #: rebuild, effort-tier refresh, web-tool reconcile, and inherited by
+        #: subagent children). ``False`` for headless/SDK and verifier sessions.
+        include_tool_intent: bool = True,
+        #: Include automatic interactive ``<guides>`` / ``<skills>`` /
+        #: ``<resource_recommendations>`` catalogs in the system prompt (and
+        #: inherit to subagent children). ``False`` for headless/SDK workers.
+        include_resources_catalog: bool = True,
     ) -> None:
+        self._include_tool_intent: bool = bool(include_tool_intent)
+        self._include_resources_catalog: bool = bool(include_resources_catalog)
         self._model = model
         # Tri-state conversation choice: None follows the global setting/agent
         # pin; True/False are explicit overrides journaled for resume.
@@ -5361,6 +5409,9 @@ class Session:
         #: callable, and the prompt's inventory block reports it through the
         #: usual ``[session-state]`` delta.
         self._published_tools: list[AgentTool] | None = None
+        # Only SDK experimental owners install a native request witness. It
+        # never participates in this session's discovery or publication latch.
+        self._sdk_warm_prefix: _WarmToolPrefix | None = None
         #: DEFERRED SCHEMAS (``tools/deferral.py``). ``_deferral_pins`` are names
         #: a role's ``tools:`` list, a team manager's or a host declaration asked
         #: for, which stay published. ``_activated_tools`` is STICKY for the
@@ -5604,6 +5655,10 @@ class Session:
         #: :meth:`set_tool_inventory` for why an interactive host that narrows a
         #: role still wants its human asked per call.
         self._declared_tools_unattended = False
+        #: Whether the declared tool subset honors ``DEFERRED_TOOLS`` instead of
+        #: pinning every listed name onto the wire (e.g. an allowlist excluding
+        #: host-only tools while keeping ``team`` schema-on-demand).
+        self._declared_tools_respect_deferral = False
         #: The ``tools:`` allow-list of the role CURRENTLY attached to this
         #: session, recorded when the role was attached rather than re-resolved
         #: later. Re-resolution would have to go back through a DISPLAY name,
@@ -5832,6 +5887,10 @@ class Session:
         # ``Transcript.usages_since_compaction`` and
         # ``usage_seed.last_reported_usage``).
         self._last_usage: Usage | None = seed_reported_usage(transcript.usages_since_compaction())
+        #: Exact ``Usage`` instance seeded from the persisted transcript on init,
+        #: if any. Used to distinguish cold-resumed unstamped legacy receipts
+        #: from live in-process responses before ``_idle_cache_route`` is set.
+        self._resumed_last_usage: Usage | None = self._last_usage
         # Web-search spend the transcript already recorded, in the ``web_search``
         # tool rows' own ``search_cost`` details. Read here for the same reason
         # ``_last_usage`` is: a resumed conversation's searches were paid for
@@ -6174,13 +6233,26 @@ class Session:
         # task, not one of the host's, and a relaunched runtime otherwise
         # idle-exits 3 s after the pump and cancels the ping mid-request.
         self._keepalive_fire_task: asyncio.Task[Any] | None = None
-        # Bounded in-turn prompt-cache keep-alive for Gemini 4+ sessions blocked
-        # inside long tool calls (``wait()``, builds, test runs). Tracks active
-        # tool calls in the current batch so pings start only while tools are
-        # running and are aborted/joined before the next model turn dispatches.
+        # Bounded in-turn prompt-cache keep-alive for Gemini 4+ and Anthropic 5m
+        # sessions blocked inside long tool calls (``wait()``, builds, renders).
+        # Tracks active tool calls in the current batch so pings start only
+        # while tools are running and are aborted/joined before the next model
+        # turn dispatches.
         self._in_turn_active_tools: set[str] = set()
         self._in_turn_keepalive_task: asyncio.Task[None] | None = None
         self._in_turn_keepalive_signal: AbortSignal | None = None
+        #: Memoized verified serving-route ``cache_read / cache_write`` ratio
+        #: keyed on route/provenance inputs so sync wire-byte resolvers share
+        #: the exact ratio computed by :meth:`_stale_flush_cache_ratio` without
+        #: blocking the event loop or leaking across route switches.
+        self._route_cache_ratio_cache: tuple[Any, float | None] | None = None
+        #: Wire-epoch elisions of newly arrived consecutive byte-identical
+        #: captured frames: ``(message_id, content_index) -> (producer_scope,
+        #: stream_id, anchor_message_id)``. Frozen across subsequent turns of
+        #: the current wire epoch so the already-sent prefix stays byte-identical
+        #: (zero cache breaks), and cleared on compaction commit so canonical
+        #: images in durable history rematerialize when an anchor is compacted.
+        self._duplicate_frame_wire_elisions: dict[tuple[str, int], tuple[str, str, str]] = {}
         # Kill switch. An advisor-triggered pass that fails to clear the
         # recovery band proved the advice was not merely early but wrong about
         # there being headroom to reclaim, and repeating it is a compaction
@@ -6884,6 +6956,12 @@ class Session:
         # authority change: unchanged authority must preserve refresh_tools exactly.
         self._notify_authority_available = self._notify_tool_callable() is not None
         self._merge_capability_tools()
+        # Ensure ``bash`` background schema parity even when ``construction_tools``
+        # excluded all capability tools so ``_merge_capability_tools`` exited early.
+        synced = self._filter_declared(self._tools)
+        if synced != self._tools:
+            self._tools = synced
+            self._context.tools = self._tools
         # AFTER the merge: ``task``/``wake`` arrive there, and the declaration
         # below must see the whole inventory it narrows.
         self._declare_librarian_inventory()
@@ -6903,7 +6981,11 @@ class Session:
         )
 
     def _render_history(
-        self, messages: list[AgentMessage], *, keep_images: bool = False
+        self,
+        messages: list[AgentMessage],
+        *,
+        keep_images: bool = False,
+        read_only: bool = False,
     ) -> list[Message]:
         """The configured transcript→LLM conversion, minus anything the active
         model cannot be sent.
@@ -7048,6 +7130,13 @@ class Session:
             # reports on.
             self._announce_text_only_omission_once(rendered)
             return _without_images(rendered, model_incapable=True)
+        if not keep_images and not required_media:
+            # Elide newly arrived consecutive byte-identical captures on the
+            # same ``(producer_scope, stream_id)`` BEFORE rebounding or wire-
+            # budget fitting so duplicate frames skip Pillow decodes and do not
+            # inflate wire pressure, while leaving canonical durable history
+            # (and every already-sent prefix) untouched.
+            rendered = self._elide_duplicate_captured_frames(rendered, read_only=read_only)
         rendered = _rebound_history_images(rendered)
         if required_images:
             from local_operator.harness.verifier_evidence import validate_required_image
@@ -7114,7 +7203,164 @@ class Session:
             self._render_history(messages), world_root=self._confinement_root
         )
 
-    def _wire_bytes_budget(self) -> int:
+    def _elide_duplicate_captured_frames(
+        self, messages: list[Message], *, read_only: bool = False
+    ) -> list[Message]:
+        """Replace newly arrived consecutive byte-identical captures in wire projection.
+
+        Only considers non-error ``role == "tool"`` image blocks carrying both
+        harness-stamped ``captured_frame`` provenance and pre-compression
+        ``source_sha256`` in the not-yet-sent tail (at or after the newest
+        assistant message — never mutating an already-sent prefix). When a
+        newly arrived frame has the exact same ``source_sha256`` as the most
+        recent still-present (unpruned) pixel-bearing frame on the same
+        ``(producer_scope, stream_id)`` in the current wire epoch, ONLY its
+        wire projection becomes a concise text notice; canonical pixels stay
+        intact in ``_context.messages`` and the durable transcript so
+        compaction/resume can rematerialize them if the prior frame leaves.
+
+        Once an outbound render elides a block, that decision is frozen in
+        ``_duplicate_frame_wire_elisions`` for the rest of the current wire
+        epoch so subsequent turns (once the block moves behind the newest
+        assistant message) keep the sent prefix byte-identical instead of
+        flipping back to pixels and breaking the prompt cache.
+        """
+        has_candidate = any(
+            isinstance(block, ImageContent)
+            and block.captured_frame is not None
+            and block.source_sha256 is not None
+            for message in messages
+            if message.role == "tool" and not message.is_error
+            for block in message.content
+        )
+        if not has_candidate:
+            return messages
+
+        recorded: dict[tuple[str, int], tuple[str, str, str]] | None = getattr(
+            self, "_duplicate_frame_wire_elisions", None
+        )
+        active_elisions: dict[tuple[str, int], tuple[str, str, str]] = (
+            {} if recorded is None else (dict(recorded) if read_only else recorded)
+        )
+
+        # Structural sent-prefix boundary matching ``compaction.pruning._sent_prefix_end``:
+        # index of the newest assistant message (0 when none exists yet). Every
+        # message strictly before it was already sent to the provider.
+        sent_end = 0
+        for idx in range(len(messages) - 1, -1, -1):
+            if messages[idx].role == "assistant":
+                sent_end = idx
+                break
+
+        # Which ``(producer_scope, stream_id)`` streams currently carry at least
+        # one unpruned, non-elided pixel-bearing frame in this wire epoch.
+        live_pixel_streams: set[tuple[str, str]] = set()
+        if active_elisions:
+            for msg in messages:
+                for pos, blk in enumerate(msg.content):
+                    if (
+                        isinstance(blk, ImageContent)
+                        and blk.captured_frame is not None
+                        and (msg.id, pos) not in active_elisions
+                    ):
+                        live_pixel_streams.add(
+                            (blk.captured_frame.producer_scope, blk.captured_frame.stream_id)
+                        )
+
+        seen_pixel_msg_ids: set[str] = set()
+        latest_pixel_frame: dict[tuple[str, str], tuple[str, str]] = {}
+        out: list[Message] = []
+        any_changed = False
+        invalidate: Any = None
+
+        for index, message in enumerate(messages):
+            new_content: list[Content] | None = None
+            for pos, block in enumerate(message.content):
+                if not isinstance(block, ImageContent):
+                    if new_content is not None:
+                        new_content.append(block)
+                    continue
+                frame = block.captured_frame
+                if frame is None:
+                    if new_content is not None:
+                        new_content.append(block)
+                    continue
+                stream_key = (frame.producer_scope, frame.stream_id)
+                sha = block.source_sha256
+                key = (message.id, pos)
+
+                frozen = active_elisions.get(key) if message.id else None
+                if frozen is not None:
+                    _f_scope, _f_stream, anchor_id = frozen
+                    if anchor_id in seen_pixel_msg_ids or stream_key in live_pixel_streams:
+                        if new_content is None:
+                            new_content = list(message.content[:pos])
+                        new_content.append(
+                            TextContent(
+                                text=DUPLICATE_CAPTURE_NOTICE_TEMPLATE.format(
+                                    stream_id=frame.stream_id
+                                )
+                            )
+                        )
+                        continue
+                    # Anchor disappeared and no other pixel-bearing frame on
+                    # this stream survives in the epoch: drop the stale elision
+                    # and rematerialize canonical pixels.
+                    active_elisions.pop(key, None)
+
+                prior = latest_pixel_frame.get(stream_key)
+                if (
+                    index >= sent_end
+                    and message.role == "tool"
+                    and not message.is_error
+                    and sha is not None
+                    and prior is not None
+                    and prior[0] == sha
+                ):
+                    if new_content is None:
+                        new_content = list(message.content[:pos])
+                    new_content.append(
+                        TextContent(
+                            text=DUPLICATE_CAPTURE_NOTICE_TEMPLATE.format(stream_id=frame.stream_id)
+                        )
+                    )
+                    if message.id:
+                        active_elisions[key] = (
+                            frame.producer_scope,
+                            frame.stream_id,
+                            prior[1],
+                        )
+                    continue
+
+                if new_content is not None:
+                    new_content.append(block)
+                if message.id:
+                    seen_pixel_msg_ids.add(message.id)
+                if sha is not None:
+                    latest_pixel_frame[stream_key] = (sha, message.id)
+                else:
+                    # An unhashed pixel-bearing capture on the same stream
+                    # supersedes any earlier hash so a later frame cannot match
+                    # across unknown intermediate pixels.
+                    latest_pixel_frame.pop(stream_key, None)
+
+            if new_content is not None:
+                copied = message.model_copy(update={"content": new_content})
+                if invalidate is None:
+                    from local_operator.compaction.tokens import (
+                        invalidate_message_cache,
+                    )
+
+                    invalidate = invalidate_message_cache
+                invalidate(copied)
+                out.append(copied)
+                any_changed = True
+            else:
+                out.append(message)
+
+        return out if any_changed else messages
+
+    def _wire_bytes_budget(self, *, cache_ratio: float | None | _UnsetType = _UNSET) -> int:
         """The resolved hard byte ceiling, or 0 when there is none.
 
         Read through the resolver rather than off the settings model, so the
@@ -7132,7 +7378,20 @@ class Session:
             return 0
         settings = self._compaction_settings or CompactionSettings()
         try:
-            budget = int(resolve_wire_bytes_budget(settings))
+            kwargs: dict[str, Any] = {}
+            if _accepts_kwarg(resolve_wire_bytes_budget, "cache_read_to_write_ratio"):
+                model = getattr(self, "effective_model", None)
+                ratio = (
+                    self._wire_route_cache_ratio()
+                    if isinstance(cache_ratio, _UnsetType)
+                    else cache_ratio
+                )
+                kwargs = {
+                    "model": model,
+                    "context_window": getattr(model, "context_window", None),
+                    "cache_read_to_write_ratio": ratio,
+                }
+            budget = int(resolve_wire_bytes_budget(settings, **kwargs))
         except Exception:  # noqa: BLE001 — a duck-typed settings double must not break rendering
             return 0
         if budget > 0 and self._wire_budget_override is not None:
@@ -7547,6 +7806,7 @@ class Session:
                 if not _is_ephemeral_for_compaction(message)
             ],
             keep_images=keep_images,
+            read_only=True,
         )
 
     def _restore_custom_sources(self, kept: list[Message]) -> list[AgentMessage]:
@@ -7693,7 +7953,7 @@ class Session:
             # re-enabling it behind their back. Nothing to ratchet.
             return False
 
-        rendered = self._render_history(list(self._context.messages))
+        rendered = self._render_history(list(self._context.messages), read_only=True)
         frames_left = sum(
             1
             for message in rendered
@@ -8070,7 +8330,10 @@ class Session:
                 names = [name for name in names if name in self._construction_tools]
             if not names:
                 return
-            capability = create_tools(self._build_tool_context(), enabled=names)
+            intent_kwargs: dict[str, Any] = (
+                {"include_intent": False} if not self._include_tool_intent else {}
+            )
+            capability = create_tools(self._build_tool_context(), enabled=names, **intent_kwargs)
         except Exception:  # tooling must never break session construction
             return
         if not capability:
@@ -8349,6 +8612,9 @@ class Session:
             host_has_browser=getattr(self._system_blocks_provider, "host_has_browser", None),
             host_has_console=getattr(self._system_blocks_provider, "host_has_console", None),
             deferred=self.deferred_tool_names(),
+            include_absence_notes=bool(
+                getattr(self._system_blocks_provider, "include_absence_notes", True)
+            ),
         )
         for index, block in enumerate(blocks):
             if block.startswith(TOOL_INVENTORY_HEADING):
@@ -8926,10 +9192,13 @@ class Session:
             self, "_bridge_history_transform"
         ):
             combined = self._bridge_history_transform(combined, read_only=True)
+        render_kwargs: dict[str, Any] = (
+            {"read_only": True} if _accepts_kwarg(self._render_history, "read_only") else {}
+        )
         return blocks, normalise_replay_tool_names(
             bound_replay_payloads(
                 with_attachment_hints(
-                    self._render_history(combined),
+                    self._render_history(combined, **render_kwargs),
                     world_root=self._confinement_root,
                 )
             ),
@@ -9131,7 +9400,7 @@ class Session:
                 for tool in self._side_channel_tools()
             ),
             "messages": estimate_messages_tokens(
-                self._render_history(list(self._context.messages))
+                self._render_history(list(self._context.messages), read_only=True)
             ),
             # The EFFECTIVE model's window: the breakdown predicts whether the
             # NEXT request fits, and while a fallback serves that request goes
@@ -11113,7 +11382,13 @@ class Session:
                 # (``build_bash_tool``). The executor reads the full per-turn
                 # context, which carries the same root.
                 context = ToolContext(shell_write_root=self._shell_write_root)
-                rebuilt = {tool.name: tool for tool in create_tools(context, enabled=["bash"])}
+                intent_kwargs: dict[str, Any] = (
+                    {"include_intent": False} if not self._include_tool_intent else {}
+                )
+                rebuilt = {
+                    tool.name: tool
+                    for tool in create_tools(context, enabled=["bash"], **intent_kwargs)
+                }
                 tools = [rebuilt.get(tool.name, tool) for tool in tools]
             except Exception:  # noqa: BLE001 — fail closed: drop the shell, never keep it open
                 logger.warning("could not rebuild the scout's sandboxed bash", exc_info=True)
@@ -12191,11 +12466,20 @@ class Session:
             # forwards the manager's own prompt into `child.prompt`, and a manager
             # that quoted an already-expanded block out of its context would have
             # it doubled here.
-            expansion = await expand_references(
-                text,
-                self._cwd,
-                request_approval=None if self._yolo else self._request_approval,
+            approval_origin = _APPROVAL_RUN.set(
+                (self, None)
+                if owner_typed and not harness_injected and mesh_origin is None
+                else None
             )
+            try:
+                expansion = await expand_references(
+                    text,
+                    self._cwd,
+                    request_approval=None if self._yolo else self._request_approval,
+                    allow_sensitive_without_gate=self._yolo,
+                )
+            finally:
+                _APPROVAL_RUN.reset(approval_origin)
             # Notices are discarded deliberately: `prompt` has no channel back to a
             # UI, and no surface pre-expands a composer draft, so an unresolved
             # token on a submit exit is sent verbatim and silently — the accepted
@@ -17909,7 +18193,7 @@ class Session:
 
     # -- deferred tool schemas -------------------------------------------------
 
-    def _deferred_now(self) -> frozenset[str]:
+    def _deferred_now(self, *, activated: AbstractSet[str] | None = None) -> frozenset[str]:
         """Names whose schema is withheld from the array RIGHT NOW.
 
         The deferral set minus role pins and minus what the session has
@@ -17923,9 +18207,13 @@ class Session:
         """
         if not self._tool_deferral:
             return frozenset()
-        return deferred_tool_names(self._deferral_pins) - self._activated_tools
+        return deferred_tool_names(self._deferral_pins) - (
+            self._activated_tools if activated is None else activated
+        )
 
-    def _publishable(self, tools: Sequence[AgentTool]) -> list[AgentTool]:
+    def _publishable(
+        self, tools: Sequence[AgentTool], *, activated: AbstractSet[str] | None = None
+    ) -> list[AgentTool]:
         """``tools`` minus the deferred schemas — the array a provider is sent.
 
         THE one filter, applied by every reader of "what is advertised": the
@@ -17937,7 +18225,9 @@ class Session:
         an activated tool lands where it always sat rather than at the end
         (appending saves nothing under tools-first caching).
         """
-        deferred = self._deferred_now()
+        # A warm SDK owner can preview a proposed activation through this
+        # same selector without first mutating the live activation set.
+        deferred = self._deferred_now(activated=activated)
         if not deferred:
             return list(tools)
         return [tool for tool in tools if tool.name not in deferred]
@@ -18056,11 +18346,22 @@ class Session:
             # passes through this method and must not hand ``bash`` back.
             tools = [tool for tool in tools if getattr(tool, "name", None) != "bash"]
         if self._declared_tools is None:
-            return list(tools)
-        allowed = self._declared_tools
-        return self._scope_declared_ops(
-            [tool for tool in tools if getattr(tool, "name", None) in allowed]
-        )
+            result = list(tools)
+        else:
+            allowed = self._declared_tools
+            result = self._scope_declared_ops(
+                [tool for tool in tools if getattr(tool, "name", None) in allowed]
+            )
+        # Keep ``bash``'s exposed schema consistent with whether ``jobs`` is in
+        # the active tool surface: without ``jobs``, detached background jobs are
+        # unreachable, so omit ``background`` from ``bash.parameters``.
+        if not any(getattr(tool, "name", None) == "jobs" for tool in result):
+            from local_operator.tools.builtin import sync_bash_tool_background_schema
+
+            result = [
+                sync_bash_tool_background_schema(tool, allow_background=False) for tool in result
+            ]
+        return result
 
     def _scope_declared_ops(self, tools: Sequence[AgentTool]) -> list[AgentTool]:
         """Narrow declared tools to the OPS this session's declaration admits.
@@ -18147,6 +18448,7 @@ class Session:
         *,
         unattended: bool = False,
         ops: Mapping[str, Sequence[str]] | None = None,
+        respect_deferral: bool = False,
     ) -> None:
         """Declare — and ENFORCE — the set of tools THIS session may reach.
 
@@ -18278,7 +18580,11 @@ class Session:
                     f"session: refusing to widen {widened_ops}"
                 )
         self._declared_tools = incoming
-        if incoming:
+        if in_force is None:
+            self._declared_tools_respect_deferral = bool(respect_deferral)
+        elif not respect_deferral:
+            self._declared_tools_respect_deferral = False
+        if incoming and not respect_deferral:
             # A DECLARATION PINS TOO, exactly as a role's ``tools:`` list does
             # (``set_tool_deferral``). A host that named this run's tools —
             # ``lop exec --tools console,bash``, ``AGENTS_CONFIG_TOOLS``, a
@@ -18289,6 +18595,11 @@ class Session:
             # inventory's line); this is about not spending the model's first
             # calls guessing the shape of a tool the host already chose
             # (review round 1, MINOR-2).
+            #
+            # Callers using ``tools`` as a broad security allowlist (e.g.,
+            # ``guest_worker`` excluding host-only tools while still carrying
+            # ``team``) pass ``respect_deferral=True`` so built-in
+            # ``DEFERRED_TOOLS`` stay on-demand instead of bloating Turn 1.
             self.set_tool_deferral(pins=incoming)
         if incoming_ops is not None:
             self._declared_tool_ops = incoming_ops
@@ -20680,7 +20991,7 @@ class Session:
         # mutable session state to a worker thread is how a snapshot tears. The
         # render is a list walk over messages already in memory; the tokenizing
         # of its text is the part that scales, and that still crosses.
-        rendered = self._render_history(list(self._context.messages))
+        rendered = self._render_history(list(self._context.messages), read_only=True)
 
         def count() -> int:
             total = sum(approx_text_tokens(text) for text in resolved)
@@ -21635,6 +21946,26 @@ class Session:
                         # Draining an older row cannot advance the watermark to
                         # a newer instruction still queued, dropped or recalled.
                         self._run_owner_turn_admission = None
+
+    def _has_local_foreground_approval_input(self) -> bool:
+        """Whether this decision belongs to a live, locally driven run."""
+        origin = _APPROVAL_RUN.get()
+        if origin is None or origin[0] is not self:
+            return False
+        if origin[1] is None:
+            return True  # local input expansion, before a run has been admitted
+        # The pipeline resets these facts per run and updates them as inputs
+        # are consumed. The persisted surface/last driver intentionally survives
+        # across wakes; it cannot establish that THIS work is foreground.
+        return (
+            self._turn_task is not None
+            and origin[1] == self._attention_run_token
+            and bool(self._run_owner_texts or self._run_owner_consent)
+            and not self._run_untrusted_input
+            and self._run_triggers.isdisjoint(
+                (WAKE_PROMPT_MESSAGE_TYPE, MONITOR_PROMPT_MESSAGE_TYPE)
+            )
+        )
 
     def _turn_is_user_directed(self) -> bool:
         """Whether a person's own message drives this run (body-exclusion gate).
@@ -24660,6 +24991,7 @@ class Session:
             },
         )
         self._turn_task = asyncio.current_task()
+        approval_origin = _APPROVAL_RUN.set((self, self._attention_run_token))
         logically_settled = False
         try:
             await self._run_turn(
@@ -24684,6 +25016,7 @@ class Session:
             self._note_import_failure(exc, "local_operator.session.session")
             raise
         finally:
+            _APPROVAL_RUN.reset(approval_origin)
             self._turn_task = None
             await self._flush_held_end()
             await self._publish_attention_outcome()
@@ -25621,11 +25954,17 @@ class Session:
             signal.abort("interrupted")
         _guard_ctx_token: Any = None
         _guard_team_token: Any = None
+        _guard_turn_entered = False
         _guard_team_id = ""
         _guard_team_label = ""
         _guard_turn_tool_calls = 0
         _guard_turn_errors = 0
         _guard_turn_retries = 0
+        _guard_turn_error_breakdown: dict[str, int] = {}
+        _guard_turn_retry_breakdown: dict[str, int] = {}
+        _guard_last_retry_error = ""
+        _guard_turn_cache_break_breakdown: dict[str, int] = {}
+        _guard_turn_cache_missed_tokens = 0
         _guard_provider_error = False
         _guard_user_aborted = False
         _guard_compaction_before = self._system_state_compaction_id
@@ -25943,7 +26282,7 @@ class Session:
                     else set()
                 )
 
-                async def witness() -> AsyncIterator[StreamEvent]:
+                async def witness() -> AsyncGenerator[StreamEvent, None]:
                     # Lazy provider generators may start only after another
                     # await. Keep authority validation ahead of dispatch.
                     if frame is not None and not frame.binding_intact():
@@ -25999,7 +26338,13 @@ class Session:
                             await self._defer_failed_held_job_request(carried_job_ids)
                         raise
 
-                return witness()
+                stream = witness()
+                hint = self._sdk_warm_prefix
+                return (
+                    hint.stream(stream)
+                    if hint is not None and request.purpose == "turn"
+                    else stream
+                )
 
             if opened_body is None:
                 if not self._turn_is_user_directed():
@@ -26187,6 +26532,7 @@ class Session:
 
             # Install process-boundary C4 work-session sinks (O(1) no-op for
             # non-Team/unshared sessions) and bind this turn's ContextVar + trace.
+            from local_operator.guard import diagnostics as _guard_diag
             from local_operator.guard import work_runtime as _guard_rt
 
             _guard_active_team = getattr(self, "active_team", None)
@@ -26207,6 +26553,11 @@ class Session:
             _guard_turn_tool_calls = 0
             _guard_turn_errors = 0
             _guard_turn_retries = 0
+            _guard_turn_error_breakdown: dict[str, int] = {}
+            _guard_turn_retry_breakdown: dict[str, int] = {}
+            _guard_last_retry_error = ""
+            _guard_turn_cache_break_breakdown: dict[str, int] = {}
+            _guard_turn_cache_missed_tokens = 0
             _guard_provider_error = False
             _guard_user_aborted = False
             _guard_compaction_before = self._system_state_compaction_id
@@ -26214,6 +26565,7 @@ class Session:
 
             _guard_rt.ensure_work_runtime_sinks()
             _guard_rt.enter_work_turn(self._config_dir, self._session_id)
+            _guard_turn_entered = True
             _guard_rt.set_session_team(self._config_dir, self._session_id, _guard_team_id or None)
             _guard_ctx_token = _guard_rt._ACTIVE_SESSION.set((self._config_dir, self._session_id))
             _guard_team_token = _guard_rt._ACTIVE_TEAM.set(_guard_team_id or None)
@@ -26223,16 +26575,54 @@ class Session:
                 ),
                 team_id=_guard_team_id or None,
             )
+            try:
+                _guard_eff_model = getattr(self, "effective_model", None) or getattr(
+                    self, "_model", None
+                )
+                _guard_rt.set_turn_context(
+                    self._config_dir,
+                    self._session_id,
+                    model_id=(
+                        getattr(_guard_eff_model, "model_id", None)
+                        if _guard_eff_model is not None
+                        else None
+                    ),
+                    team_label=_guard_team_label or None,
+                )
+            except Exception:  # noqa: BLE001 -- Guard telemetry never fails turn setup
+                pass
             new_messages = []
             async for event in self._loop.run(
                 initial, self._context, config, signal, generation=self._generation
             ):
-                if isinstance(event, RetryEndEvent):
+                if isinstance(event, RetryStartEvent):
+                    _guard_last_retry_error = str(getattr(event, "error", "") or "")
+                elif isinstance(event, RetryEndEvent):
                     _guard_turn_retries += 1
-                elif isinstance(event, ModelChangeEvent) and bool(
-                    getattr(event, "is_fallback", False)
-                ):
-                    _guard_turn_retries += 1
+                    _rcat = _guard_diag.classify_guard_retry(error=_guard_last_retry_error)
+                    _guard_turn_retry_breakdown[_rcat] = (
+                        _guard_turn_retry_breakdown.get(_rcat, 0) + 1
+                    )
+                    _guard_last_retry_error = ""
+                elif isinstance(event, ModelChangeEvent):
+                    if bool(getattr(event, "is_fallback", False)):
+                        _guard_turn_retries += 1
+                        _rcat = _guard_diag.classify_guard_retry(
+                            reason=getattr(event, "reason", "")
+                        )
+                        _guard_turn_retry_breakdown[_rcat] = (
+                            _guard_turn_retry_breakdown.get(_rcat, 0) + 1
+                        )
+                    _mc_model = getattr(event, "model_id", None)
+                    if isinstance(_mc_model, str) and _mc_model.strip():
+                        try:
+                            _guard_rt.set_turn_context(
+                                self._config_dir, self._session_id, model_id=_mc_model.strip()
+                            )
+                        except (
+                            Exception
+                        ):  # noqa: BLE001 -- Guard telemetry never fails model events
+                            pass
                 if isinstance(event, AgentStartEvent):
                     if self._logical_generation is None:
                         # First run of the pipeline: this start opens the run
@@ -26294,6 +26684,13 @@ class Session:
                         if event.error is not None:
                             _guard_turn_errors += 1
                             _guard_provider_error = True
+                            _ecat = _guard_diag.classify_guard_error(
+                                error=event.error,
+                                cut_off_cause=getattr(event, "cut_off_cause", None),
+                            )
+                            _guard_turn_error_breakdown[_ecat] = (
+                                _guard_turn_error_breakdown.get(_ecat, 0) + 1
+                            )
                         if event.aborted:
                             _guard_user_aborted = True
                         if event.error is not None:
@@ -26373,6 +26770,14 @@ class Session:
                         # excluding them here avoids double-counting blocks as provider/tool
                         # failures and inflating high_error_or_retry_rate advisories.
                         _guard_turn_errors += 1
+                        _ecat = _guard_diag.classify_guard_error(
+                            tool_name=event.tool_name,
+                            fault=details.get(FAULT_KEY),
+                            error=details.get("error") or details.get("code"),
+                        )
+                        _guard_turn_error_breakdown[_ecat] = (
+                            _guard_turn_error_breakdown.get(_ecat, 0) + 1
+                        )
                     if details.get(FAULT_KEY) == FAULT_DENIED:
                         # The terminal producer must not ask the model to find a
                         # different route around a gate that refused this work.
@@ -26496,67 +26901,112 @@ class Session:
             self._arm_cache_keepalive()
             _guard_turn_settled_normally = True
         finally:
-            await self._stop_in_turn_keepalive(clear_tools=True)
+            # The join comes FIRST (stop the in-turn pings before the turn's own
+            # teardown) but must not be a way past it. ``gather(...,
+            # return_exceptions=True)`` absorbs the PING's cancellation, yet it still
+            # raises when THIS task is cancelled (or times out) while parked on it, and a
+            # bare ``await`` ahead of the Guard block then skipped settlement, the
+            # ContextVar/team reset and ``exit_work_turn``: a process-local running
+            # count nothing decrements, so Finish refuses "mid-turn" after the turn has
+            # ended. The inner ``finally`` runs that teardown exactly once whether the
+            # join returns, raises or is cancelled, and a pending ``CancelledError``
+            # still propagates to the caller afterwards (it is never swallowed here).
             try:
-                from local_operator.guard import diagnostics as _guard_diag
-                from local_operator.guard import work_runtime as _guard_rt
+                await self._stop_in_turn_keepalive(clear_tools=True)
+            finally:
+                try:
+                    from local_operator.guard import diagnostics as _guard_diag
+                    from local_operator.guard import work_runtime as _guard_rt
 
-                if _guard_ctx_token is not None:
-                    _live_team = getattr(self, "active_team", None)
-                    _live_team_id = (
-                        str(getattr(_live_team, "id", "") or "") if _live_team is not None else ""
-                    )
-                    _team_changed_mid_turn = _live_team_id != _guard_team_id
-                    # Distinguish provider errors from user-initiated aborts (m-5):
-                    # provider-errored turns record error_count and outcome="dropped"
-                    # into Q3 diagnostics, while user aborts and mid-turn team
-                    # switches/detaches (B-1) discard cleanly.
-                    _user_aborted = _guard_user_aborted or (
-                        self._abort_requested and not _guard_provider_error
-                    )
-                    if _user_aborted:
-                        _outcome = _guard_rt._act.TERMINAL_CANCELLED
-                    elif _guard_provider_error:
-                        _outcome = _guard_rt._act.TERMINAL_DROPPED
-                    else:
-                        _outcome = _guard_rt._act.TERMINAL_DONE
-                    if _team_changed_mid_turn:
-                        _guard_rt.settle_auto_work_turn(
-                            self._config_dir,
-                            self._session_id,
-                            team_id=None,
-                            outcome=_outcome,
-                            enrichment=None,
-                            settled_normally=False,
-                        )
-                    else:
-                        _guard_compactions = int(
-                            self._system_state_compaction_id != _guard_compaction_before
-                        )
-                        _turn_enrichment = _guard_diag.extract_turn_telemetry(
-                            session=self,
-                            new_messages=new_messages,
-                            tool_call_count=_guard_turn_tool_calls,
-                            error_count=_guard_turn_errors,
-                            retry_count=_guard_turn_retries,
-                            compaction_count=_guard_compactions,
-                            team_label=_guard_team_label or None,
-                        )
-                        _guard_rt.settle_auto_work_turn(
-                            self._config_dir,
-                            self._session_id,
-                            team_id=_live_team_id or None,
-                            outcome=_outcome,
-                            enrichment=_turn_enrichment,
-                            settled_normally=_guard_turn_settled_normally and not _user_aborted,
-                        )
-                    if _guard_team_token is not None:
-                        _guard_rt._ACTIVE_TEAM.reset(_guard_team_token)
-                    _guard_rt._ACTIVE_SESSION.reset(_guard_ctx_token)
-                    _guard_rt.clear_session_team(self._config_dir, self._session_id)
-                    _guard_rt.exit_work_turn(self._config_dir, self._session_id)
-            except Exception:  # noqa: BLE001 -- Guard telemetry never fails turn teardown
-                pass
+                    try:
+                        if _guard_ctx_token is not None:
+                            _live_team = getattr(self, "active_team", None)
+                            _live_team_id = (
+                                str(getattr(_live_team, "id", "") or "")
+                                if _live_team is not None
+                                else ""
+                            )
+                            _team_changed_mid_turn = _live_team_id != _guard_team_id
+                            # Distinguish provider errors from user-initiated aborts (m-5):
+                            # provider-errored turns record error_count and outcome="dropped"
+                            # into Q3 diagnostics, while user aborts and mid-turn team
+                            # switches/detaches (B-1) discard cleanly.
+                            _user_aborted = _guard_user_aborted or (
+                                self._abort_requested and not _guard_provider_error
+                            )
+                            if _user_aborted:
+                                _outcome = _guard_rt._act.TERMINAL_CANCELLED
+                            elif _guard_provider_error:
+                                _outcome = _guard_rt._act.TERMINAL_DROPPED
+                            else:
+                                _outcome = _guard_rt._act.TERMINAL_DONE
+                            if _team_changed_mid_turn:
+                                _guard_rt.settle_auto_work_turn(
+                                    self._config_dir,
+                                    self._session_id,
+                                    team_id=None,
+                                    outcome=_outcome,
+                                    enrichment=None,
+                                    settled_normally=False,
+                                )
+                            else:
+                                _guard_compactions = int(
+                                    self._system_state_compaction_id != _guard_compaction_before
+                                )
+                                if _guard_compactions > 0:
+                                    _guard_turn_cache_break_breakdown["compaction"] = (
+                                        _guard_turn_cache_break_breakdown.get("compaction", 0)
+                                        + _guard_compactions
+                                    )
+                                _turn_enrichment = _guard_diag.extract_turn_telemetry(
+                                    session=self,
+                                    new_messages=new_messages,
+                                    tool_call_count=_guard_turn_tool_calls,
+                                    error_count=_guard_turn_errors,
+                                    retry_count=_guard_turn_retries,
+                                    compaction_count=_guard_compactions,
+                                    error_breakdown=_guard_turn_error_breakdown or None,
+                                    retry_breakdown=_guard_turn_retry_breakdown or None,
+                                    cache_break_breakdown=_guard_turn_cache_break_breakdown or None,
+                                    cache_missed_tokens=_guard_turn_cache_missed_tokens or None,
+                                    team_label=_guard_team_label or None,
+                                )
+                                _guard_rt.settle_auto_work_turn(
+                                    self._config_dir,
+                                    self._session_id,
+                                    team_id=_live_team_id or None,
+                                    outcome=_outcome,
+                                    enrichment=_turn_enrichment,
+                                    settled_normally=(
+                                        _guard_turn_settled_normally and not _user_aborted
+                                    ),
+                                )
+                    except Exception:  # noqa: BLE001 -- Guard telemetry never blocks cleanup
+                        pass
+                    finally:
+                        # ContextVar and turn-tracking cleanup MUST run independently of
+                        # enrichment/settlement so a failure above can never leak state.
+                        if _guard_team_token is not None:
+                            try:
+                                _guard_rt._ACTIVE_TEAM.reset(_guard_team_token)
+                            except Exception:  # noqa: BLE001
+                                pass
+                        if _guard_ctx_token is not None:
+                            try:
+                                _guard_rt._ACTIVE_SESSION.reset(_guard_ctx_token)
+                            except Exception:  # noqa: BLE001
+                                pass
+                        if _guard_turn_entered or _guard_ctx_token is not None:
+                            try:
+                                _guard_rt.clear_session_team(self._config_dir, self._session_id)
+                            except Exception:  # noqa: BLE001
+                                pass
+                            try:
+                                _guard_rt.exit_work_turn(self._config_dir, self._session_id)
+                            except Exception:  # noqa: BLE001
+                                pass
+                except Exception:  # noqa: BLE001 -- Guard telemetry never fails turn teardown
+                    pass
             runtime = getattr(self, "bridge_runtime", None)
             if runtime is not None:
                 # Clear before awaited cleanup, including error/cancellation:
@@ -27812,6 +28262,10 @@ class Session:
             may_delegate=any(tool.name == "task" for tool in self._tools),
             # Same derivation, for the spill footer (see the field's comment).
             spill_readable=any(tool.name == "read" for tool in self._tools),
+            # Same derivation, for ``bash`` backgrounding: sessions without
+            # ``jobs`` cannot observe or cancel detached jobs, so ``bash`` stays
+            # strictly synchronous up to ``timeout`` (auto-background disabled).
+            allow_background_jobs=any(tool.name == "jobs" for tool in self._tools),
             jobs=self.jobs,
             peer_arrival=self._peer_arrival,
             subagent_comms=self.subagent_comms,
@@ -28033,7 +28487,7 @@ class Session:
         if reasoning_effort is None:
             return None
         wanted = str(reasoning_effort).strip().lower()
-        if not wanted:
+        if not wanted or wanted == "inherit":
             return None
         from local_operator.model.effort import (
             EFFORT_ORDER,
@@ -28309,6 +28763,7 @@ class Session:
             initial_images=typed_evidence.images if typed_evidence is not None else (),
             require_images=typed_evidence is not None,
             readonly_shell=True,
+            minimal_system_prompt=True,
             on_assistant_message=on_message,
             # The child's own tools (read/grep/bash) get the same cue on the
             # cap's request as the host tools, so a child is never cancelled
@@ -28354,6 +28809,9 @@ class Session:
                     profile_override=verifier_profile(),
                     surface=surface,
                     announce=False,
+                    # Internal verifier child has no TUI working line; omit the
+                    # ``i`` narration property from its tool schemas and prompt.
+                    include_tool_intent=False,
                 )
             except Exception as error:  # noqa: BLE001 -- a refused launch is a skip
                 logger.warning("completion verifier could not launch", exc_info=True)
@@ -32415,7 +32873,7 @@ class Session:
             # measured 2 sweeps in 142 boundaries and requests of 112 images.
             # Before the render below, so the bound reads the flushed history.
             await self._flush_stale_if_due(compaction_api, settings)
-            rendered = self._render_history(messages)
+            rendered = self._render_history(messages, read_only=True)
             # RADIENT SAVER (contract §7, agent review R-8): the contract says the
             # trigger "reads provider usage (now reduced), so compaction fires
             # later". It does not, here, ON PURPOSE: the gate takes
@@ -32428,13 +32886,22 @@ class Session:
             # behind it. Recorded under "Where the contract did not fit" in the
             # PR; firing later is an LO2 decision once the badge can show it.
             current_bound = compaction_api.messages_tokens_upper_bound(rendered)
+            wire_bytes = self._wire_bytes_of(compaction_api, rendered)
+            route_ratio = self._wire_route_cache_ratio()
+            default_wire_trigger = int(
+                getattr(compaction_api, "DEFAULT_WIRE_BYTES_TRIGGER", 16_000_000)
+            )
+            if wire_bytes > default_wire_trigger and route_ratio is None:
+                route_ratio = await self._stale_flush_cache_ratio()
             if not _should_compact(
                 compaction_api,
                 max(provider_reported, current_bound),
                 self.effective_model.context_window,
                 settings,
                 self._has_pending_advisory(settings),
-                self._wire_bytes_of(compaction_api, rendered),
+                wire_bytes,
+                model=self.effective_model,
+                cache_read_to_write_ratio=route_ratio,
             ):
                 # A background pass that just landed still has to reach the
                 # loop, or the run accumulator keeps the history the pass
@@ -32676,8 +33143,22 @@ class Session:
         if not callable(cleared):
             return True
         try:
-            rendered = self._render_history(list(self._context.messages))
-            return bool(cleared(self._wire_bytes_of(compaction_api, rendered), plan.settings))
+            rendered = self._render_history(list(self._context.messages), read_only=True)
+            cleared_kwargs: dict[str, Any] = {}
+            if _accepts_kwarg(cleared, "cache_read_to_write_ratio"):
+                model = getattr(self, "effective_model", None)
+                cleared_kwargs = {
+                    "model": model,
+                    "context_window": getattr(model, "context_window", None),
+                    "cache_read_to_write_ratio": self._wire_route_cache_ratio(),
+                }
+            return bool(
+                cleared(
+                    self._wire_bytes_of(compaction_api, rendered),
+                    plan.settings,
+                    **cleared_kwargs,
+                )
+            )
         except Exception:  # noqa: BLE001 — never let the band break turn bookkeeping
             logger.debug(
                 "wire recovery band check failed; allowing the continuation", exc_info=True
@@ -32715,13 +33196,32 @@ class Session:
             return self._wire_landing_bytes(compaction_api, plan.settings)
         return self._wire_band_bytes(compaction_api, plan.settings)
 
-    def _wire_trigger_bytes(self, compaction_api: Any, settings: Any) -> int | None:
+    def _wire_trigger_bytes(
+        self,
+        compaction_api: Any,
+        settings: Any,
+        *,
+        cache_ratio: float | None | _UnsetType = _UNSET,
+    ) -> int | None:
         """The resolved soft byte trigger, or ``None`` (disabled / unresolvable)."""
         resolve: Any = getattr(compaction_api, "resolve_wire_bytes_trigger", None)
         if not callable(resolve):
             return None
         try:
-            trigger = resolve(settings)
+            kwargs: dict[str, Any] = {}
+            if _accepts_kwarg(resolve, "cache_read_to_write_ratio"):
+                model = getattr(self, "effective_model", None)
+                ratio = (
+                    self._wire_route_cache_ratio()
+                    if isinstance(cache_ratio, _UnsetType)
+                    else cache_ratio
+                )
+                kwargs = {
+                    "model": model,
+                    "context_window": getattr(model, "context_window", None),
+                    "cache_read_to_write_ratio": ratio,
+                }
+            trigger = resolve(settings, **kwargs)
         except Exception:  # noqa: BLE001 — a ruler failure must not fail the pass
             logger.debug("wire trigger resolution failed; wire band skipped", exc_info=True)
             return None
@@ -32777,7 +33277,15 @@ class Session:
         if self._wire_trigger_bytes(compaction_api, settings) is None:
             return None
         try:
-            target: Any = landing(settings)
+            landing_kwargs: dict[str, Any] = {}
+            if _accepts_kwarg(landing, "cache_read_to_write_ratio"):
+                model = getattr(self, "effective_model", None)
+                landing_kwargs = {
+                    "model": model,
+                    "context_window": getattr(model, "context_window", None),
+                    "cache_read_to_write_ratio": self._wire_route_cache_ratio(),
+                }
+            target: Any = landing(settings, **landing_kwargs)
         except Exception:  # noqa: BLE001 — a ruler failure must not fail the pass
             logger.debug("wire landing resolution failed; wire band skipped", exc_info=True)
             return None
@@ -33020,6 +33528,208 @@ class Session:
             logger.debug("economic compaction: pricing failed", exc_info=True)
             return None
 
+    def _prepare_stale_flush_ratio_inputs(
+        self,
+    ) -> (
+        tuple[
+            Any,
+            str,
+            str,
+            int,
+            dict[str, Any],
+            dict[str, Any],
+            dict[str, Any],
+            bool,
+        ]
+        | None
+    ):
+        """Validate serving-route provenance and build ratio lookup inputs.
+
+        Shared by :meth:`_stale_flush_cache_ratio` (async full discovery) and
+        :meth:`_wire_route_cache_ratio` (sync memo/paint-registry lookup) so
+        the two can never disagree on fail-closed provenance rules.
+        """
+        model = getattr(self, "effective_model", None)
+        if model is None:
+            return None
+        idle_route = getattr(self, "_idle_cache_route", None)
+        provider, model_id = idle_route or (model.provider, model.model_id)
+        provider_id = str(provider or "")
+        model_name = str(model_id or "")
+        count = int(self._idle_gate_tokens() or 0)
+        if not provider_id or not model_name or count <= 0:
+            return None
+        from local_operator.compaction.idle import CACHE_TTL_1H_S
+        from local_operator.model.configure import (
+            _OPENAI_FAST_DOUBLE_MODELS,
+            _cache_tokens_are_inside_input,
+        )
+        from local_operator.providers.registry import credential_provider_id
+
+        is_openai = credential_provider_id(provider_id) == "openai"
+        provenance = self._economic_price_provenance(provider_id)
+        usage = getattr(self, "_last_usage", None)
+        if provenance is None:
+            if not is_openai:
+                return None
+            current_route = (str(model.provider), str(model.model_id))
+            if idle_route is not None and (str(idle_route[0]), str(idle_route[1])) != current_route:
+                return None
+            if (
+                usage is None
+                or usage.openai_service_tier is not None
+                or int(getattr(usage, "cache_read_tokens", 0) or 0) <= 0
+                or not _OPENAI_FAST_DOUBLE_MODELS.fullmatch(model_name)
+            ):
+                return None
+            # Verify ``_last_usage`` actually belongs to ``current_route``.
+            # ``set_model()``, failover route switches, and cold transcript
+            # resume all leave ``_idle_cache_route`` as ``None`` while keeping
+            # the departed route's ``_last_usage``; without checking the
+            # receipt's own stamp and ``_idle_cache_generation``, a cached
+            # foreign/non-double receipt (which also carries
+            # ``openai_service_tier=None``) would unlock large ceilings before
+            # the current OpenAI route has ever proved caching.
+            usage_provider = str(getattr(usage, "provider", None) or "")
+            usage_model_id = str(getattr(usage, "model_id", None) or "")
+            if (usage_provider and usage_provider != current_route[0]) or (
+                usage_model_id and usage_model_id != current_route[1]
+            ):
+                return None
+            if idle_route is None and not (usage_provider and usage_model_id):
+                # Unstamped (or partially stamped) usage cannot prove it came
+                # from ``current_route`` after an in-process route switch
+                # (which increments ``_idle_cache_generation``) or when seeded
+                # cold from a legacy transcript before any live turn has run.
+                if (
+                    getattr(self, "_idle_cache_generation", 0) > 0
+                    or getattr(self, "_resumed_last_usage", None) is usage
+                ):
+                    return None
+            provenance = {
+                "openai_service_tier": None,
+                "openai_long_context": bool(getattr(usage, "openai_long_context", False)),
+            }
+
+        inclusive = _cache_tokens_are_inside_input(provider_id)
+        ttl = float(getattr(self, "_idle_cache_ttl_s", None) or 0.0)
+        write_fields: dict[str, Any] = {"cache_write_tokens": count}
+        write_fields[
+            "cache_write_1h_tokens" if ttl >= CACHE_TTL_1H_S else "cache_write_5m_tokens"
+        ] = count
+        if inclusive:
+            write_fields["input_tokens"] = count
+        read_fields: dict[str, Any] = {"cache_read_tokens": count}
+        if inclusive:
+            read_fields["input_tokens"] = count
+
+        cache_key = (
+            provider_id,
+            model_name,
+            int(getattr(model, "context_window", 0) or 0),
+            int(getattr(self, "_idle_cache_generation", 0) or 0),
+            idle_route,
+            ttl >= CACHE_TTL_1H_S,
+            provenance.get("openai_service_tier"),
+            bool(provenance.get("openai_long_context", False)),
+            count,
+        )
+        return (
+            cache_key,
+            provider_id,
+            model_name,
+            count,
+            read_fields,
+            write_fields,
+            provenance,
+            is_openai,
+        )
+
+    @staticmethod
+    def _compute_stale_flush_cache_ratio_from_info(
+        provider_id: str,
+        info: Any,
+        count: int,
+        read_fields: dict[str, Any],
+        write_fields: dict[str, Any],
+        provenance: dict[str, Any],
+        is_openai: bool,
+    ) -> float | None:
+        from local_operator.model.configure import cost_for_usage
+
+        if not (info.input_price or info.output_price):
+            return None
+        read_usd = cost_for_usage(provider_id, info, Usage(**read_fields, **provenance))
+        input_usd = cost_for_usage(provider_id, info, Usage(input_tokens=count, **provenance))
+        if is_openai and provenance.get("openai_service_tier") is None:
+            # Unstamped OpenAI proxy receipts lack write-TTL provenance
+            # just like verified direct receipts; use the same conservative
+            # ``p_read / p_input`` upper bound rather than catalog 12h
+            # ``cache_writes_price``.
+            write_usd = input_usd
+        else:
+            try:
+                write_usd = cost_for_usage(provider_id, info, Usage(**write_fields, **provenance))
+            except ValueError:
+                if not is_openai:
+                    return None
+                write_usd = input_usd
+        write_ref = max(write_usd, input_usd)
+        if (
+            math.isfinite(read_usd)
+            and math.isfinite(write_ref)
+            and read_usd > 0.0
+            and write_ref > 0.0
+        ):
+            return read_usd / write_ref
+        return None
+
+    def _wire_route_cache_ratio(self) -> float | None:
+        """Non-blocking verified ``cache_read / cache_write`` ratio for wire sizing.
+
+        Reuses the memo populated by :meth:`_stale_flush_cache_ratio` when its
+        route/provenance key matches, and falls back to the zero-I/O in-memory
+        :func:`resolve_model_info_paint` lookup so sync render/trigger callers
+        never block on disk or network discovery. Unpriced or unverified routes
+        fail closed to ``None``.
+        """
+        try:
+            prepared = self._prepare_stale_flush_ratio_inputs()
+            if prepared is None:
+                return None
+            (
+                cache_key,
+                provider_id,
+                model_name,
+                count,
+                read_fields,
+                write_fields,
+                provenance,
+                is_openai,
+            ) = prepared
+            cached = getattr(self, "_route_cache_ratio_cache", None)
+            if cached is not None and cached[0] == cache_key:
+                return cached[1]
+            from local_operator.model.configure import resolve_model_info_paint
+            from local_operator.providers.registry import credential_provider_id
+
+            info, hit = resolve_model_info_paint(provider_id, model_name)
+            if not hit and not (info.input_price or info.output_price):
+                # Login-flavor aliases (``openai-device``, ``openai-api-key``,
+                # ``anthropic-key``) miss the unnormalized static registry
+                # fallback when ``_paint_memo`` is cold; retry under the
+                # canonical credential provider ID (still zero-I/O and still
+                # bounded by the verified ``provenance``).
+                canonical = credential_provider_id(provider_id)
+                if canonical != provider_id:
+                    info, _ = resolve_model_info_paint(canonical, model_name)
+            return self._compute_stale_flush_cache_ratio_from_info(
+                provider_id, info, count, read_fields, write_fields, provenance, is_openai
+            )
+        except Exception:  # noqa: BLE001 - a pricing failure must fail closed, never break render
+            logger.debug("wire route cache ratio lookup failed", exc_info=True)
+            return None
+
     async def _stale_flush_cache_ratio(self) -> float | None:
         """Serving-route ``cache_read / cache_write`` rate ratio, or ``None``.
 
@@ -33040,65 +33750,46 @@ class Session:
         tier is verified (``default``/``fast``), falls back to ``cost_read /
         cost_input``, a conservative upper bound on ``p_read / p_write`` since
         cache writes are never cheaper than uncached input.
-        """
-        provider, model_id = self._idle_cache_route or (
-            self.effective_model.provider,
-            self.effective_model.model_id,
-        )
-        provider_id = str(provider or "")
-        model_name = str(model_id or "")
-        count = int(self._idle_gate_tokens() or 0)
-        provenance = self._economic_price_provenance(provider_id)
-        if not provider_id or not model_name or count <= 0 or provenance is None:
-            return None
-        from local_operator.compaction.idle import CACHE_TTL_1H_S
-        from local_operator.model.configure import (
-            _cache_tokens_are_inside_input,
-            cost_for_usage,
-            resolve_model_info,
-        )
-        from local_operator.providers.registry import credential_provider_id
 
-        inclusive = _cache_tokens_are_inside_input(provider_id)
-        ttl = float(self._idle_cache_ttl_s or 0.0)
-        write_fields: dict[str, Any] = {"cache_write_tokens": count}
-        write_fields[
-            "cache_write_1h_tokens" if ttl >= CACHE_TTL_1H_S else "cache_write_5m_tokens"
-        ] = count
-        if inclusive:
-            write_fields["input_tokens"] = count
-        read_fields: dict[str, Any] = {"cache_read_tokens": count}
-        if inclusive:
-            read_fields["input_tokens"] = count
-        is_openai = credential_provider_id(provider_id) == "openai"
+        Behind a custom OpenAI ``base_url`` (corporate gateway, LiteLLM,
+        metering proxy), ``_openai_service_tier_receipt`` leaves
+        ``openai_service_tier`` as ``None`` so dollar-pricing provenance fails
+        closed. Because this helper only consumes the dimensionless
+        ``cache_read / input`` ratio — which is identical across Standard, Fast
+        (2x/2x), and Long-Context (2x/2x) tariffs for
+        ``_OPENAI_FAST_DOUBLE_MODELS`` — it allows an unstamped (never
+        ``"unknown"``) OpenAI receipt when the route matches, the model is in
+        ``_OPENAI_FAST_DOUBLE_MODELS``, and live wire usage proves
+        ``cache_read_tokens > 0`` (the serving proxy actually caches prompts).
+        """
+        prepared = self._prepare_stale_flush_ratio_inputs()
+        if prepared is None:
+            return None
+        (
+            cache_key,
+            provider_id,
+            model_name,
+            count,
+            read_fields,
+            write_fields,
+            provenance,
+            is_openai,
+        ) = prepared
+        from local_operator.model.configure import resolve_model_info
 
         def lookup() -> float | None:
             info = resolve_model_info(provider_id, model_name)
-            if not (info.input_price or info.output_price):
-                return None
-            read_usd = cost_for_usage(provider_id, info, Usage(**read_fields, **provenance))
-            input_usd = cost_for_usage(provider_id, info, Usage(input_tokens=count, **provenance))
-            try:
-                write_usd = cost_for_usage(provider_id, info, Usage(**write_fields, **provenance))
-            except ValueError:
-                if not is_openai:
-                    return None
-                write_usd = input_usd
-            write_ref = max(write_usd, input_usd)
-            if (
-                math.isfinite(read_usd)
-                and math.isfinite(write_ref)
-                and read_usd > 0.0
-                and write_ref > 0.0
-            ):
-                return read_usd / write_ref
-            return None
+            return self._compute_stale_flush_cache_ratio_from_info(
+                provider_id, info, count, read_fields, write_fields, provenance, is_openai
+            )
 
         try:
-            return await asyncio.to_thread(lookup)
+            ratio = await asyncio.to_thread(lookup)
         except Exception:  # noqa: BLE001 - an optimization never breaks a sweep
             logger.debug("stale flush: cache-ratio pricing failed", exc_info=True)
             return None
+        self._route_cache_ratio_cache = (cache_key, ratio)
+        return ratio
 
     def _economic_price_provenance(self, provider: str) -> dict[str, Any] | None:
         """Only carry a tariff stamp from the route that actually served it."""
@@ -33653,6 +34344,7 @@ class Session:
         self._idle_cache_route = None
         self._idle_cache_ttl_s = None
         self._idle_cache_anchor_ms = 0
+        self._route_cache_ratio_cache = None
 
     def _invalidate_idle_cache_route(self, model: ModelSpec) -> None:
         if self._idle_cache_route != (model.provider, model.model_id):
@@ -34244,10 +34936,22 @@ class Session:
         return usage
 
     def _in_turn_keepalive_interval_s(self) -> float:
-        """Interval between Gemini 4+ in-turn keep-alive pings (test seam)."""
+        """Interval between in-turn keep-alive pings for the active model family (test seam)."""
         from local_operator.compaction import keepalive
 
+        schedule = keepalive.in_turn_keepalive_schedule(self._model.model_id)
+        if schedule is not None:
+            return schedule[0]
         return keepalive.GEMINI_IN_TURN_KEEPALIVE_INTERVAL_S
+
+    def _in_turn_keepalive_max_pings(self) -> int:
+        """Maximum in-turn keep-alive pings per tool batch for the active model family."""
+        from local_operator.compaction import keepalive
+
+        schedule = keepalive.in_turn_keepalive_schedule(self._model.model_id)
+        if schedule is not None:
+            return schedule[1]
+        return keepalive.GEMINI_IN_TURN_KEEPALIVE_MAX_PINGS
 
     @staticmethod
     def _in_turn_keepalive_env_disabled() -> bool:
@@ -34319,6 +35023,9 @@ class Session:
             or 0
         )
         cached_tokens = int(usage.cache_read_tokens or 0) if usage is not None else 0
+        cache_ttl_s = _idle_cache_ttl_from_usage(usage) if usage is not None else None
+        if cache_ttl_s is None:
+            cache_ttl_s = self._idle_cache_ttl_s
         decision = keepalive.in_turn_keepalive_decision(
             model_id=self._model.model_id,
             context_tokens=context_tokens,
@@ -34326,6 +35033,7 @@ class Session:
             saver_active=self._keepalive_saver_active(),
             env_disabled=self._in_turn_keepalive_env_disabled(),
             mode=mode,
+            cache_ttl_s=cache_ttl_s,
         )
         if not decision.ok:
             logger.debug("in-turn cache keep-alive skipped: %s", decision.reason)
@@ -34368,19 +35076,20 @@ class Session:
             await asyncio.gather(task, return_exceptions=True)
 
     async def _in_turn_keepalive_loop(self, expected_route: tuple[str, str, str | None]) -> None:
-        """Periodically ping Gemini 4+'s prompt cache while a tool batch runs.
+        """Periodically ping the prompt cache while a tool batch runs.
 
-        Bounded to ``GEMINI_IN_TURN_KEEPALIVE_MAX_PINGS`` pings spaced by
-        ``GEMINI_IN_TURN_KEEPALIVE_INTERVAL_S`` (4 min), with a 50 % cache-read
-        circuit-breaker so a cold cache never triggers a second cold write.
-        Total: any provider error or timeout ends the loop silently without
-        ever failing or delaying the live tool turn.
+        Bounded to the model family's max pings (4 for Gemini 4+ at 240 s and
+        Anthropic 5m caches at 230 s), with a 50 % cache-read circuit-breaker
+        so a cold cache never triggers a second cold write. Total: any provider
+        error or timeout ends the loop silently without ever failing or
+        delaying the live tool turn.
         """
         from local_operator.compaction import api as compaction_api
         from local_operator.compaction import keepalive
 
         try:
-            for ping_idx in range(keepalive.GEMINI_IN_TURN_KEEPALIVE_MAX_PINGS):
+            max_pings = self._in_turn_keepalive_max_pings()
+            for ping_idx in range(max_pings):
                 await asyncio.sleep(self._in_turn_keepalive_interval_s())
                 if (
                     self._disposed
@@ -34466,14 +35175,38 @@ class Session:
                 finally:
                     if self._in_turn_keepalive_signal is sig:
                         self._in_turn_keepalive_signal = None
-                if usage is None or usage.input_tokens <= 0:
+                if usage is None:
                     logger.info(
                         "in-turn cache keep-alive ping %d: no usage reported; stopping",
                         ping_idx + 1,
                     )
                     break
                 read = int(usage.cache_read_tokens or 0)
-                inp = int(usage.input_tokens)
+                raw_inp = int(usage.input_tokens or 0)
+                write = int(usage.cache_write_tokens or 0)
+                # Normalize across inclusive-input providers (Gemini:
+                # ``input_tokens`` already includes ``cache_read_tokens``) and
+                # exclusive-input providers (Anthropic/Bedrock: ``input_tokens``
+                # counts only uncached tail tokens while ``context_tokens`` is
+                # ``input + cache_read + cache_write``).
+                if usage.context_tokens:
+                    inp = int(usage.context_tokens)
+                else:
+                    from local_operator.model.configure import (
+                        _cache_tokens_are_inside_input,
+                    )
+
+                    provider = getattr(getattr(self, "effective_model", None), "provider", "") or ""
+                    if _cache_tokens_are_inside_input(str(provider)):
+                        inp = max(raw_inp, read + write)
+                    else:
+                        inp = raw_inp + read + write
+                if inp <= 0:
+                    logger.info(
+                        "in-turn cache keep-alive ping %d: no usage reported; stopping",
+                        ping_idx + 1,
+                    )
+                    break
                 logger.info(
                     "in-turn cache keep-alive ping %d: cache_read=%d input=%d",
                     ping_idx + 1,
@@ -34877,15 +35610,25 @@ class Session:
             default_max_request_images = int(
                 getattr(compaction_api, "STALE_FLUSH_MAX_REQUEST_IMAGES", 50)
             )
+            default_wire_trigger_share = float(
+                getattr(compaction_api, "STALE_FLUSH_WIRE_TRIGGER_SHARE", 0.65)
+            )
             context_window = getattr(model, "context_window", None)
-            wire_trigger = self._wire_trigger_bytes(compaction_api, settings) or 0
             route_resolver: Any = getattr(compaction_api, "stale_flush_ceilings_for_route", None)
             ceilings_resolver: Any = getattr(compaction_api, "stale_flush_ceilings_for_model", None)
+            share_resolver: Any = getattr(
+                compaction_api, "stale_flush_wire_trigger_share_for_route", None
+            )
+            default_wire_check: Any = getattr(
+                compaction_api, "wire_bytes_settings_are_default", None
+            )
             due_extra: dict[str, Any] = {}
             cache_ratio: float | None = None
             if callable(route_resolver):
-                # Skip price lookup on text-only boundaries (zero stale images):
-                # cache-economics extension only raises image-frame ceilings.
+                # Skip price lookup on small text-only boundaries (zero stale
+                # images and stale text still under the model's base ceiling):
+                # cache-economics extension only raises image ceilings and, on
+                # large-window routes, the stale-text byte ceiling.
                 stale_reads: Any = getattr(stale, "reads", ())
                 has_stale_images = bool(getattr(stale, "frames", ())) or any(
                     isinstance(block, ImageContent)
@@ -34893,7 +35636,24 @@ class Session:
                     if isinstance(idx, int) and 0 <= idx < len(swept)
                     for block in swept[idx].content
                 )
-                if has_stale_images:
+                base_text_ceiling = default_max_text_bytes
+                if callable(ceilings_resolver):
+                    resolved_base: Any = ceilings_resolver(model)
+                    _, resolved_base_text = resolved_base
+                    base_text_ceiling = int(resolved_base_text)
+                exceeds_base_text = (
+                    not has_stale_images
+                    and bool(stale_reads)
+                    and sum(
+                        len(block.text.encode("utf-8"))
+                        for idx in dict.fromkeys(stale_reads)
+                        if isinstance(idx, int) and 0 <= idx < len(swept)
+                        for block in swept[idx].content
+                        if isinstance(block, TextContent)
+                    )
+                    >= base_text_ceiling
+                )
+                if has_stale_images or exceeds_base_text:
                     ratio_lookup: Any = getattr(self, "_stale_flush_cache_ratio", None)
                     if callable(ratio_lookup):
                         ratio_awaitable: Any = ratio_lookup()
@@ -34914,6 +35674,20 @@ class Session:
                     due, "max_request_images"
                 ):
                     due_extra["max_request_images"] = max_request_images
+                uses_default_wire_budget = (
+                    bool(default_wire_check(settings)) if callable(default_wire_check) else False
+                )
+                if uses_default_wire_budget and callable(share_resolver):
+                    resolved_share_raw: Any = share_resolver(
+                        model=model,
+                        context_window=context_window,
+                        cache_read_to_write_ratio=cache_ratio,
+                    )
+                    resolved_share = float(resolved_share_raw)
+                    if resolved_share != default_wire_trigger_share and _accepts_kwarg(
+                        due, "wire_trigger_share"
+                    ):
+                        due_extra["wire_trigger_share"] = resolved_share
             elif callable(ceilings_resolver):
                 resolved_ceilings: Any = ceilings_resolver(model)
                 max_frames, max_text_bytes = resolved_ceilings
@@ -34922,6 +35696,13 @@ class Session:
                         due_extra["max_frames"] = max_frames
                     if _accepts_kwarg(due, "max_text_bytes"):
                         due_extra["max_text_bytes"] = max_text_bytes
+            wire_trigger_fn: Any = self._wire_trigger_bytes
+            if _accepts_kwarg(wire_trigger_fn, "cache_ratio"):
+                wire_trigger = (
+                    wire_trigger_fn(compaction_api, settings, cache_ratio=cache_ratio) or 0
+                )
+            else:
+                wire_trigger = wire_trigger_fn(compaction_api, settings) or 0
             reason_fn: Any = getattr(compaction_api, "stale_flush_reason", None)
             use_reason = False
             if callable(reason_fn):
@@ -34942,9 +35723,11 @@ class Session:
                 reason_extra = {
                     key: value for key, value in due_extra.items() if _accepts_kwarg(reason_fn, key)
                 }
+                if model is not None and _accepts_kwarg(reason_fn, "model"):
+                    reason_extra["model"] = model
                 reason: Any = reason_fn(
                     swept,
-                    context_window=self.effective_model.context_window,
+                    context_window=context_window,
                     wire_bytes_trigger=wire_trigger,
                     stale=stale,
                     **reason_extra,
@@ -34952,13 +35735,16 @@ class Session:
                 flush = reason is not None
             else:
                 reason = None
+                due_kwargs = dict(due_extra)
+                if model is not None and _accepts_kwarg(due, "model"):
+                    due_kwargs["model"] = model
                 flush = bool(
                     due(
                         swept,
-                        context_window=self.effective_model.context_window,
+                        context_window=context_window,
                         wire_bytes_trigger=wire_trigger,
                         stale=stale,
-                        **due_extra,
+                        **due_kwargs,
                     )
                 )
             if flush and logger.isEnabledFor(logging.DEBUG):
@@ -34971,6 +35757,17 @@ class Session:
         if only_if_due and not flush:
             return False
         pruned_before = _pruned_ids(llm_history)
+        anchors_before: set[tuple[str, str, str]] = (
+            {
+                (msg.id, block.captured_frame.producer_scope, block.captured_frame.stream_id)
+                for msg in swept
+                if msg.id
+                for block in msg.content
+                if isinstance(block, ImageContent) and block.captured_frame is not None
+            }
+            if getattr(self, "_duplicate_frame_wire_elisions", None)
+            else set()
+        )
         # ``flush``, ``idle_flush_ms`` and ``victims`` are passed only when they
         # differ from the default AND the concrete callable accepts them, so
         # duck-typed or monkeypatched legacy hooks keep their old signature.
@@ -35009,8 +35806,123 @@ class Session:
                     prune_frames(swept, now_ms=now_ms, last_activity_ms=last_ms, **frame_extra)
                 except (ImportError, AttributeError):
                     pass  # optional frame sweep absent; degrade to no sweep
+        if anchors_before:
+            anchors_after = {
+                (msg.id, block.captured_frame.producer_scope, block.captured_frame.stream_id)
+                for msg in swept
+                if msg.id
+                for block in msg.content
+                if isinstance(block, ImageContent) and block.captured_frame is not None
+            }
+            pruned_anchors = anchors_before - anchors_after
+            if pruned_anchors:
+                self._prune_elided_duplicates_for_anchors(swept, pruned_anchors, compaction_api)
         await self._journal_prunes(llm_history, pruned_before)
         return flush
+
+    def _prune_elided_duplicates_for_anchors(
+        self,
+        swept: Sequence[Message],
+        pruned_anchors: set[tuple[str, str, str]],
+        compaction_api: Any,
+    ) -> None:
+        """Prune canonical duplicate frames whose anchor was just pruned.
+
+        :meth:`_render_for_compaction` hands :meth:`_sweep_stale_outputs`
+        wire-projected copies where frozen duplicate messages already hold
+        ``TextContent`` notices, so ``prune_stale_frames_in_place`` sees only
+        the pixel-bearing anchor. Once that anchor is actually pruned (because a
+        newer distinct view superseded it on the stream), prune the matching
+        canonical duplicates in ``self._context.messages`` and mirror the prune
+        onto ``swept`` so :meth:`_journal_prunes` persists them — preventing
+        superseded screenshots from resurrecting on session resume. While an
+        anchor stays unpruned, its duplicates stay intact in canonical history.
+        """
+        elisions = getattr(self, "_duplicate_frame_wire_elisions", None)
+        if not elisions or not pruned_anchors:
+            return
+        swept_by_id = {m.id: m for m in swept if m.id}
+        positions_by_msg: dict[str, set[int]] = {}
+        matched_keys: list[tuple[str, int]] = []
+        for (msg_id, pos), (scope, stream_id, anchor_id) in list(elisions.items()):
+            if (anchor_id, scope, stream_id) not in pruned_anchors:
+                continue
+            # Never mutate messages behind Radient Saver's frozen frontier.
+            if msg_id not in swept_by_id:
+                continue
+            positions_by_msg.setdefault(msg_id, set()).add(pos)
+            matched_keys.append((msg_id, pos))
+        if not positions_by_msg:
+            return
+
+        notice = str(
+            getattr(
+                compaction_api,
+                "STALE_FRAME_NOTICE",
+                "[Earlier screenshot omitted — the view has moved on.]",
+            )
+        )
+        try:
+            from local_operator.compaction.pruning import STALE_FRAME_NOTICE
+
+            notice = STALE_FRAME_NOTICE
+        except Exception:  # noqa: BLE001 - optional pruning hook
+            pass
+        from local_operator.compaction.tokens import invalidate_message_cache
+
+        canonical_by_id: dict[str, Message] = {
+            m.id: m for m in self._context.messages if isinstance(m, Message) and m.id
+        }
+        for msg_id, positions in positions_by_msg.items():
+            canonical = canonical_by_id.get(msg_id)
+            swept_msg = swept_by_id.get(msg_id)
+            target = canonical if canonical is not None else swept_msg
+            if target is None or (target.provider_payload or {}).get("pruned"):
+                continue
+            dropped = 0
+            protected_images = 0
+            for pos, block in enumerate(target.content):
+                if isinstance(block, ImageContent):
+                    if pos in positions:
+                        dropped += 1
+                    else:
+                        protected_images += 1
+            if dropped == 0:
+                continue
+            if protected_images == 0:
+                text = "".join(
+                    block.text for block in target.content if isinstance(block, TextContent)
+                ).strip()
+                folded = f"{text}\n{notice}" if text else notice
+                new_content: list[Content] = [TextContent(text=folded)]
+                new_payload = {**(target.provider_payload or {}), "pruned": True}
+                target.content = new_content
+                target.provider_payload = new_payload
+                invalidate_message_cache(target)
+                if swept_msg is not None and swept_msg is not target:
+                    swept_msg.content = list(new_content)
+                    swept_msg.provider_payload = dict(new_payload)
+                    invalidate_message_cache(swept_msg)
+            else:
+                new_blocks: list[Content] = [
+                    (
+                        TextContent(text=notice)
+                        if isinstance(block, ImageContent) and pos in positions
+                        else block
+                    )
+                    for pos, block in enumerate(target.content)
+                ]
+                target.content = new_blocks
+                invalidate_message_cache(target)
+                if swept_msg is not None and swept_msg is not target:
+                    swept_msg.content = [
+                        TextContent(text=notice) if pos in positions else block
+                        for pos, block in enumerate(swept_msg.content)
+                    ]
+                    invalidate_message_cache(swept_msg)
+
+        for key in matched_keys:
+            elisions.pop(key, None)
 
     def _saver_frontier(self, llm_history: Sequence[Message]) -> int:
         """Where pruning may start while Radient Saver is on (contract §7), or 0.
@@ -35232,6 +36144,7 @@ class Session:
         advisor_hint = self._take_advisor_hint(settings) if respect_threshold else None
         advisory_ok = advisor_hint is not None
 
+        route_ratio: float | None = None
         if respect_threshold:
             # Cheap proof first. ``should_compact`` is strictly monotonic in
             # context_tokens and ``compaction_context_tokens`` is monotonic in
@@ -35259,6 +36172,12 @@ class Session:
             # avoid. ``should_compact`` stays monotonic in this argument, so
             # the upper-bound proof on the token side is unaffected.
             wire_bytes = self._wire_bytes_of(compaction_api, llm_history)
+            route_ratio = self._wire_route_cache_ratio()
+            default_wire_trigger = int(
+                getattr(compaction_api, "DEFAULT_WIRE_BYTES_TRIGGER", 16_000_000)
+            )
+            if wire_bytes > default_wire_trigger and route_ratio is None:
+                route_ratio = await self._stale_flush_cache_ratio()
             if not _should_compact(
                 compaction_api,
                 compaction_api.compaction_context_tokens(provider_reported, bound),
@@ -35266,6 +36185,8 @@ class Session:
                 settings,
                 advisory_ok,
                 wire_bytes,
+                model=self.effective_model,
+                cache_read_to_write_ratio=route_ratio,
             ):
                 return CompactionOutcome(ran=False, reason="below_threshold")
 
@@ -35289,6 +36210,8 @@ class Session:
             settings,
             advisory_ok,
             self._wire_bytes_of(compaction_api, llm_history),
+            model=self.effective_model,
+            cache_read_to_write_ratio=route_ratio,
         ):
             return CompactionOutcome(ran=False, reason="below_threshold")
 
@@ -36402,6 +37325,12 @@ class Session:
             excerpt_memo = getattr(self, "_bridge_excerpt_memo", None)
             if excerpt_memo is not None:
                 excerpt_memo.clear()
+            # Compaction starts a new wire epoch: drop frozen duplicate-frame
+            # wire elisions so any canonical image that survived in ``kept``
+            # after its prior anchor was compacted away rematerializes cleanly.
+            dup_elisions = getattr(self, "_duplicate_frame_wire_elisions", None)
+            if dup_elisions is not None:
+                dup_elisions.clear()
             # The advisory-guidance memo (``BridgeRuntime.advised_guidance``)
             # records "this session's context already shows that note". The
             # summary just replaced the tool results that carried it, so the
@@ -36706,7 +37635,8 @@ class Session:
             trigger_bytes = self._wire_trigger_bytes(compaction_api, plan.settings) or 0
             before = self._wire_bytes_of(compaction_api, plan.llm_history)
             after = self._wire_bytes_of(
-                compaction_api, self._render_history(list(self._context.messages))
+                compaction_api,
+                self._render_history(list(self._context.messages), read_only=True),
             )
             over_bytes = trigger_bytes > 0 and before > trigger_bytes
             # The token term by itself, without advice: the resolved threshold,
@@ -36774,6 +37704,8 @@ class Session:
             settings,
             False,
             wire_bytes,
+            model=self.effective_model,
+            cache_read_to_write_ratio=self._wire_route_cache_ratio(),
         )
 
     def _pass_may_run_off_the_turn(self, plan: _CompactionPlan) -> bool:
@@ -43112,9 +44044,16 @@ class Session:
         try:
             from local_operator.tools.registry import create_tools
 
+            intent_kwargs: dict[str, Any] = (
+                {"include_intent": False} if not self._include_tool_intent else {}
+            )
             rebuilt = {
                 tool.name: tool
-                for tool in create_tools(self._build_tool_context(), enabled=sorted(present))
+                for tool in create_tools(
+                    self._build_tool_context(),
+                    enabled=sorted(present),
+                    **intent_kwargs,
+                )
             }
         except Exception:  # noqa: BLE001 — a schema refresh must never break a live session
             logger.warning("could not rebuild effort-tier tool schemas", exc_info=True)
@@ -43328,7 +44267,10 @@ class Session:
                 context.web_fetch_settings = (
                     dict(fetch_raw) if isinstance(fetch_raw, Mapping) else None
                 )
-                fresh = create_tools(context, enabled=to_add)
+                intent_kwargs: dict[str, Any] = (
+                    {"include_intent": False} if not self._include_tool_intent else {}
+                )
+                fresh = create_tools(context, enabled=to_add, **intent_kwargs)
                 if fresh:
                     self.refresh_tools(_splice_in_registry_order(self._tools, fresh))
             self._web_tools_dirty = False

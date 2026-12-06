@@ -2320,7 +2320,7 @@ async def test_a_retracted_receipt_belongs_to_the_reply_that_failed(
     slot holding "the last receipt" lets an undelivered post delete a DELIVERED
     row belonging to an unrelated gate. The session now reports the gate identity
     with the drop and the host matches it, which is what this case pins: an
-    allow-all approval whose post fails must leave the earlier, delivered
+    cardless approval whose post fails must leave the earlier, delivered
     ``✓ allowed`` on the transcript untouched.
     """
     rig = await _rig(tmp_path / "config", monkeypatch, "alpha", operator_cap=operator_cap)
@@ -2375,19 +2375,28 @@ async def test_a_retracted_receipt_belongs_to_the_reply_that_failed(
                     first.cancel()
                     await asyncio.gather(first, return_exceptions=True)
 
-                # Step 2: a second approval answered with NO card (the latch) whose
-                # post fails. Its own reply wrote no receipt of its own, so nothing
-                # may be taken off the transcript for it.
-                app._set_approve_all(True)
-                second = asyncio.create_task(
-                    rig.handles["alpha"]._approval_gate("write", "Save another record")
-                )
+                # Supply the cardless answer at the viewer handler seam, not via
+                # its displayed mode. The real bridge must post it and report the
+                # failed delivery with the second gate's identity.
+                slot = app._last_gate_receipt
+                assert slot is not None and slot[1] in delivered_blocks
+                posted: list[tuple[str, bool]] = []
+
+                async def reply_without_receipt(tool_name: str, description: str) -> bool:
+                    assert (tool_name, description) == ("write", "Save another record")
+                    return True
+
+                async def dead_socket(request_id: str, approved: bool) -> None:
+                    posted.append((request_id, approved))
+                    assert app._approval is None, "a card, not the background branch, answered"
+                    assert receipts() == delivered_blocks, "cardless reply wrote a receipt"
+                    raise ConnectionError("the owner's socket is gone")
+
+                monkeypatch.setattr(client, "approval_answer", dead_socket)
+                alpha.set_approval_handler(reply_without_receipt)
+                handle = rig.handles["alpha"]
+                second = asyncio.create_task(handle._approval_gate("write", "Save another record"))
                 try:
-
-                    async def dead_socket(*_args: Any, **_kwargs: Any) -> Any:
-                        raise ConnectionError("the owner's socket is gone")
-
-                    monkeypatch.setattr(client, "approval_answer", dead_socket)
                     assert await _pump_until(
                         pilot,
                         lambda: "Answer not delivered" in " ".join(notices()),
@@ -2409,7 +2418,10 @@ async def test_a_retracted_receipt_belongs_to_the_reply_that_failed(
                     )
                     _dump(diagnosis)
 
-                    assert len(remaining) == len(delivered_blocks), (
+                    pending = handle._fold.projection.pending
+                    assert pending is not None and not second.done(), diagnosis
+                    assert posted == [(pending.request_id, True)], diagnosis
+                    assert remaining == delivered_blocks, (
                         "an undelivered approval that wrote NO receipt of its own removed "
                         "the DELIVERED row belonging to the previous gate: the retraction "
                         "is not tied to the reply that failed" + diagnosis

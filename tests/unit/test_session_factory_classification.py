@@ -2238,6 +2238,15 @@ async def test_first_chat_dispatch_does_not_wait_for_vertex(tmp_path, monkeypatc
         release_native_probe = asyncio.Event()
         advisory_task = None
         normal_wait = hooks.classification_wait_s
+        if route == "native" or takeover:
+            # Native/takeover routes assert WHAT is delivered on Turn 1 (and
+            # which vendor answered), not the 50 ms wall-clock wait budget.
+            # Under loaded xdist CI workers, `provider_available()`
+            # (`asyncio.to_thread`) + mock HTTP can exceed 50 ms and defer the
+            # advice to the next render (full-suite witness: job 146005142611),
+            # matching the generous wait on line 2103. Non-blocking / budget
+            # routes keep `normal_wait` (or `0.0` for `early`).
+            hooks.classification_wait_s = 5.0
         if route == "early":
             provider_available = classifier.provider_available
             recommend_resources = classifier.recommend_resources

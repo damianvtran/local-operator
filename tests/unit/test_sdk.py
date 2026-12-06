@@ -501,6 +501,259 @@ async def test_declared_policy_and_spec_tools_must_agree(scratch: SessionRoots) 
             pass
 
 
+@pytest.mark.asyncio
+async def test_open_session_respect_tool_deferral_keeps_deferred_schemas_off_wire(
+    scratch: SessionRoots,
+) -> None:
+    """``SessionSpec(tools=..., respect_tool_deferral=True)`` narrows reach
+    without un-deferring built-in ``DEFERRED_TOOLS`` like ``team``; default
+    ``respect_tool_deferral=False`` preserves pinning."""
+    # Default False: explicitly declaring ``team`` pins its schema onto the wire.
+    async with sdk.open_session(
+        _mock_spec(tools=("read", "team"), approvals=ApprovalPolicy.auto()),
+        roots=scratch,
+    ) as pinned_session:
+        s_pinned = cast(Any, pinned_session)
+        assert "team" in set(s_pinned.tool_inventory)
+        assert "team" not in s_pinned.deferred_tool_names()
+        assert "team" in {t.name for t in s_pinned._wire_tools()}
+
+    # Opt-in True: subset allowlist keeps ``team`` callable in inventory while
+    # withholding its schema from the Turn-1 wire array.
+    async with sdk.open_session(
+        _mock_spec(
+            tools=("read", "team"),
+            respect_tool_deferral=True,
+            approvals=ApprovalPolicy.auto(),
+        ),
+        roots=scratch,
+    ) as deferred_session:
+        s_def = cast(Any, deferred_session)
+        assert "team" in set(s_def.tool_inventory)
+        assert "team" in s_def.deferred_tool_names()
+        wire_names = {t.name for t in s_def._wire_tools()}
+        assert "read" in wire_names
+        assert "team" not in wire_names
+
+
+@pytest.mark.asyncio
+async def test_open_session_include_tool_intent_toggle_covers_native_mcp_and_subagents(
+    scratch: SessionRoots, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``SessionSpec(include_tool_intent=False)`` strips injected ``i`` from
+    native tools (including capability-merged ``task``/``jobs``/``wait``), MCP
+    bridged tools, rendered ``system.md`` (``has_intent=False``), and delegated
+    children — while preserving real tool parameters named ``i`` and leaving
+    the default ``include_tool_intent=True`` untouched."""
+    from local_operator.harness.intent import INTENT_FIELD, intent_is_injected
+    from local_operator.harness.subagent import _build_child_session
+    from local_operator.mcp.manager import McpLoadResult, McpManager
+
+    def _fake_discover_and_connect(self: McpManager) -> McpLoadResult:
+        self._configs = {"demo": cast(Any, type("Cfg", (), {"preload_tools": True})())}
+        self._build_tool(
+            "demo",
+            {
+                "name": "ping",
+                "description": "Ping demo",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"host": {"type": "string"}},
+                    "required": ["host"],
+                },
+            },
+            deferred=False,
+        )
+        self._build_tool(
+            "demo",
+            {
+                "name": "index",
+                "description": "Pick row i",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {INTENT_FIELD: {"type": "integer", "description": "Row index"}},
+                    "required": [INTENT_FIELD],
+                },
+            },
+            deferred=False,
+        )
+        self._rebuild_agent_names()
+        self._tools_by_server["demo"] = list(self._tool_by_origin.values())
+        tools = self.get_tools()
+        return McpLoadResult(tools=tools, errors={})
+
+    async def _async_discover(self: McpManager) -> McpLoadResult:
+        return _fake_discover_and_connect(self)
+
+    monkeypatch.setattr(McpManager, "discover_and_connect", _async_discover)
+
+    # 1) include_tool_intent=False: zero injected `i` across native + MCP + child,
+    # real MCP `i` param preserved, and `has_intent` prose dropped from system.md.
+    async with sdk.open_session(
+        _mock_spec(
+            tools=("read", "bash", "task", "jobs", "wait", "mcp__demo_ping", "mcp__demo_index"),
+            approvals=ApprovalPolicy.auto(),
+            include_tool_intent=False,
+        ),
+        roots=scratch,
+    ) as session_off:
+        s_off = cast(Any, session_off)
+        tool_map = {t.name: t for t in s_off._tools}
+        assert {"read", "bash", "task", "jobs", "wait", "mcp__demo_ping", "mcp__demo_index"} <= set(
+            tool_map
+        )
+        for tool in s_off._tools:
+            assert intent_is_injected(tool.parameters) is False, tool.name
+        assert INTENT_FIELD not in tool_map["read"].parameters["properties"]
+        assert INTENT_FIELD not in tool_map["task"].parameters["properties"]
+        assert INTENT_FIELD not in tool_map["mcp__demo_ping"].parameters["properties"]
+        assert tool_map["mcp__demo_index"].parameters["properties"][INTENT_FIELD] == {
+            "type": "integer",
+            "description": "Row index",
+        }
+        blocks_off = await s_off._prepare_system_blocks()
+        assert "Most tools take `i`" not in blocks_off[0]
+        assert "`i` intent" not in blocks_off[0]
+
+        child_inherited = await _build_child_session(
+            label="inherited-off",
+            prompt="check",
+            parent_session=s_off,
+            model_spec=None,
+            job_id="job-off",
+        )
+        try:
+            assert child_inherited._include_tool_intent is False
+            for tool in child_inherited._tools:
+                assert intent_is_injected(tool.parameters) is False, tool.name
+        finally:
+            await child_inherited.dispose()
+
+        # Reverse override (parent=False -> child=True): inherited MCP tools,
+        # mcp:// detail/search inline schemas, and deferred fallback align to
+        # include_tool_intent=True while preserving tool-owned `i` and never
+        # mutating the parent's cached MCP tool schemas.
+        child_reverse = await _build_child_session(
+            label="override-on",
+            prompt="check",
+            parent_session=s_off,
+            model_spec=None,
+            job_id="job-override-on",
+            include_tool_intent=True,
+        )
+        try:
+            assert child_reverse._include_tool_intent is True
+            rev_map = {t.name: t for t in child_reverse._tools}
+            assert intent_is_injected(rev_map["read"].parameters) is True
+            assert intent_is_injected(rev_map["mcp__demo_ping"].parameters) is True
+            assert intent_is_injected(rev_map["mcp__demo_index"].parameters) is False
+            assert rev_map["mcp__demo_index"].parameters["properties"][INTENT_FIELD] == {
+                "type": "integer",
+                "description": "Row index",
+            }
+            assert child_reverse._skill_resolver is not None
+            ping_doc = child_reverse._skill_resolver("mcp://demo/ping")
+            assert ping_doc is not None and "Input schema: " in ping_doc
+            ping_schema = json.loads(ping_doc.split("Input schema: ", 1)[1].splitlines()[0])
+            assert intent_is_injected(ping_schema) is True
+            search_doc = child_reverse._skill_resolver("mcp://?search=ping")
+            assert search_doc is not None and "Input schema: " in search_doc
+            search_schema = json.loads(search_doc.split("Input schema: ", 1)[1].splitlines()[0])
+            assert intent_is_injected(search_schema) is True
+            assert child_reverse._fallback_tool_resolver is not None
+            deferred_ping = child_reverse._fallback_tool_resolver("mcp__demo_ping")
+            assert deferred_ping is not None
+            assert intent_is_injected(deferred_ping.parameters) is True
+            # Parent's shared MCP tools stay unmutated (still zero-intent).
+            assert intent_is_injected(tool_map["mcp__demo_ping"].parameters) is False
+            for parent_tool in s_off.mcp_manager.get_server_tools("demo"):
+                assert intent_is_injected(parent_tool.parameters) is False
+        finally:
+            await child_reverse.dispose()
+
+    # 2) Default include_tool_intent=True: native + MCP tools carry injected `i`,
+    # system.md carries `has_intent` rules, and explicit child override
+    # `include_tool_intent=False` strips `i` on the child (including mcp://
+    # detail/search inline schemas and deferred lookups) without mutating parent.
+    async with sdk.open_session(
+        _mock_spec(
+            tools=("read", "bash", "mcp__demo_ping", "mcp__demo_index"),
+            approvals=ApprovalPolicy.auto(),
+        ),
+        roots=scratch,
+    ) as session_on:
+        s_on = cast(Any, session_on)
+        tool_map_on = {t.name: t for t in s_on._tools}
+        assert intent_is_injected(tool_map_on["read"].parameters) is True
+        assert intent_is_injected(tool_map_on["mcp__demo_ping"].parameters) is True
+        assert intent_is_injected(tool_map_on["mcp__demo_index"].parameters) is False
+        blocks_on = await s_on._prepare_system_blocks()
+        assert "Most tools take `i`" in blocks_on[0]
+
+        child_override = await _build_child_session(
+            label="override-off",
+            prompt="check",
+            parent_session=s_on,
+            model_spec=None,
+            job_id="job-override-off",
+            include_tool_intent=False,
+        )
+        try:
+            assert child_override._include_tool_intent is False
+            for tool in child_override._tools:
+                assert intent_is_injected(tool.parameters) is False, tool.name
+            # Child mcp:// reads and searches must not leak parent's injected `i`,
+            # while still preserving genuine server-declared `i` parameters.
+            assert child_override._skill_resolver is not None
+            ping_doc = child_override._skill_resolver("mcp://demo/ping")
+            assert ping_doc is not None and "Input schema: " in ping_doc
+            ping_schema = json.loads(ping_doc.split("Input schema: ", 1)[1].splitlines()[0])
+            assert intent_is_injected(ping_schema) is False
+            assert INTENT_FIELD not in ping_schema["properties"]
+
+            index_doc = child_override._skill_resolver("mcp://demo/index")
+            assert index_doc is not None and "Input schema: " in index_doc
+            index_schema = json.loads(index_doc.split("Input schema: ", 1)[1].splitlines()[0])
+            assert intent_is_injected(index_schema) is False
+            assert index_schema["properties"][INTENT_FIELD] == {
+                "type": "integer",
+                "description": "Row index",
+            }
+
+            search_ping = child_override._skill_resolver("mcp://?search=ping")
+            assert search_ping is not None and "Input schema: " in search_ping
+            search_ping_schema = json.loads(
+                search_ping.split("Input schema: ", 1)[1].splitlines()[0]
+            )
+            assert intent_is_injected(search_ping_schema) is False
+            assert INTENT_FIELD not in search_ping_schema["properties"]
+
+            search_index = child_override._skill_resolver("mcp://?search=index")
+            assert search_index is not None and "Input schema: " in search_index
+            search_index_schema = json.loads(
+                search_index.split("Input schema: ", 1)[1].splitlines()[0]
+            )
+            assert search_index_schema["properties"][INTENT_FIELD] == {
+                "type": "integer",
+                "description": "Row index",
+            }
+
+            assert child_override._fallback_tool_resolver is not None
+            deferred_ping = child_override._fallback_tool_resolver("mcp__demo_ping")
+            assert deferred_ping is not None
+            assert intent_is_injected(deferred_ping.parameters) is False
+            assert INTENT_FIELD not in deferred_ping.parameters["properties"]
+
+            # Parent's shared MCP tools remain untouched.
+            assert intent_is_injected(tool_map_on["mcp__demo_ping"].parameters) is True
+            parent_ping = next(
+                t for t in s_on.mcp_manager.get_server_tools("demo") if t.name == "mcp__demo_ping"
+            )
+            assert intent_is_injected(parent_ping.parameters) is True
+        finally:
+            await child_override.dispose()
+
+
 # --- isolation tripwires ----------------------------------------------------------
 
 
@@ -753,6 +1006,9 @@ async def test_spawn_resume_skips_the_warm_step(
         {"tools": ("read",)},
         {"name": "nightly"},
         {"goal": "finish"},
+        {"respect_tool_deferral": True},
+        {"include_tool_intent": False},
+        {"include_resources_catalog": False},
         {"approvals": ApprovalPolicy.auto()},
         {"yolo": True, "approvals": ApprovalPolicy.auto()},
         {"mcp_ready_timeout_s": None},
@@ -1070,6 +1326,193 @@ async def test_attach_returns_the_viewer_and_cold_ids_get_a_remedy(
         ):
             pass
 
+    with pytest.raises(SessionSpecError, match="respect_tool_deferral"):
+        async with sdk.open_session(
+            SessionSpec(respect_tool_deferral=True).with_resume("abc"),
+            roots=scratch,
+            mode="attach",
+        ):
+            pass
+
+    with pytest.raises(SessionSpecError, match="include_tool_intent"):
+        async with sdk.open_session(
+            SessionSpec(include_tool_intent=False).with_resume("abc"),
+            roots=scratch,
+            mode="attach",
+        ):
+            pass
+
+    with pytest.raises(SessionSpecError, match="include_resources_catalog"):
+        async with sdk.open_session(
+            SessionSpec(include_resources_catalog=False).with_resume("abc"),
+            roots=scratch,
+            mode="attach",
+        ):
+            pass
+
+
+@pytest.mark.asyncio
+async def test_open_session_include_resources_catalog_and_sync_bash_without_jobs(
+    scratch: SessionRoots, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``SessionSpec(include_resources_catalog=False)`` suppresses interactive
+    ``<guides>``/``<skills>``/``<resource_recommendations>`` catalogs and
+    ``guide://``/``skill://`` directives while keeping ``read('spill://...')``,
+    ``read('scratchpad://...')``, and deferred ``<mcps>`` discovery functional.
+    Separately, omitting ``jobs`` from the tool surface strips ``background``
+    from ``bash``'s schema and sets ``allow_background_jobs=False``."""
+    from local_operator.harness.subagent import _build_child_session
+    from local_operator.harness.types import Message, TextContent
+    from local_operator.mcp.manager import McpLoadResult, McpManager
+    from local_operator.tools.spill import get_store
+
+    # 1) Preloaded-only MCP + include_resources_catalog=False + no `jobs`:
+    # zero guides/skills/recs/<mcps>, bash omits `background`, spill:// &
+    # scratchpad:// reads still work end-to-end.
+    async def _preload_only_discover(self: McpManager) -> McpLoadResult:
+        self._configs = {"desktop": cast(Any, type("Cfg", (), {"preload_tools": True})())}
+        self._build_tool(
+            "desktop",
+            {
+                "name": "ping",
+                "description": "Ping desktop",
+                "inputSchema": {"type": "object", "properties": {}},
+            },
+            deferred=False,
+        )
+        self._rebuild_agent_names()
+        self._tools_by_server["desktop"] = list(self._tool_by_origin.values())
+        return McpLoadResult(tools=self.get_tools(), errors={})
+
+    monkeypatch.setattr(McpManager, "discover_and_connect", _preload_only_discover)
+    # Prevent ambient host MCP files (~/.claude.json) from injecting extra servers.
+    monkeypatch.setattr(
+        "local_operator.mcp.config.load_all_mcp_configs",
+        lambda cwd, boundary=None: (
+            {"desktop": cast(Any, type("Cfg", (), {"preload_tools": True})())},
+            {},
+        ),
+    )
+
+    async with sdk.open_session(
+        _mock_spec(
+            tools=("read", "write", "bash", "mcp__desktop_ping"),
+            approvals=ApprovalPolicy.auto(),
+            include_tool_intent=False,
+            include_resources_catalog=False,
+        ),
+        roots=scratch,
+    ) as sess_off:
+        s_off = cast(Any, sess_off)
+        await s_off._transcript.append_message(
+            Message(role="user", content=[TextContent(text="Create a PDF report and debug it.")])
+        )
+        blocks_off = await s_off._prepare_system_blocks(commit_state=False)
+        for forbidden in (
+            "<guides>",
+            "<skills>",
+            "<resource_recommendations>",
+            "<mcps>",
+            "guide://",
+            "skill://",
+            "### Resources",
+        ):
+            assert forbidden not in blocks_off[0], forbidden
+            assert forbidden not in blocks_off[3], forbidden
+        assert "`spill://` handle" in blocks_off[0]
+        assert "`read scratchpad://` lists it." in blocks_off[0]
+
+        # `bash` omits `background` and sets allow_background_jobs=False when `jobs` is absent.
+        bash_off = next(t for t in s_off._tools if t.name == "bash")
+        assert "background" not in bash_off.parameters.get("properties", {})
+        tool_ctx = s_off._build_tool_context()
+        assert tool_ctx.allow_background_jobs is False
+
+        # Real `read` on scratchpad:// and spill:// still works end-to-end.
+        read_tool = next(t for t in s_off._tools if t.name == "read")
+        write_tool = next(t for t in s_off._tools if t.name == "write")
+        w_res = await write_tool.execute(
+            "w1", {"path": "scratchpad://notes.txt", "content": "hello pad"}, None, None, tool_ctx
+        )
+        assert not w_res.is_error
+        r_pad = await read_tool.execute(
+            "r1", {"path": "scratchpad://notes.txt"}, None, None, tool_ctx
+        )
+        assert not r_pad.is_error and "hello pad" in r_pad.text
+
+        meta = get_store().write("line-alpha\n" * 600, tool_name="bash")
+        assert meta is not None
+        r_spill = await read_tool.execute(
+            "r2", {"path": f"spill://{meta.digest}?q=line-alpha"}, None, None, tool_ctx
+        )
+        assert not r_spill.is_error and "line-alpha" in r_spill.text
+
+        # Delegated child inherits include_resources_catalog=False.
+        child = await _build_child_session(
+            label="child-no-catalog",
+            prompt="check",
+            parent_session=s_off,
+            model_spec=None,
+            job_id="job-no-catalog",
+        )
+        try:
+            assert child._include_resources_catalog is False
+            child_blocks = await child._prepare_system_blocks(commit_state=False)
+            assert "<guides>" not in child_blocks[3]
+            assert "guide://" not in child_blocks[0]
+        finally:
+            await child.dispose()
+
+    # 2) Deferred MCP server (preload_tools=False) + include_resources_catalog=False:
+    # <mcps> discovery is preserved while <guides>/<skills> stay suppressed.
+    monkeypatch.setattr(
+        "local_operator.mcp.config.load_all_mcp_configs",
+        lambda cwd, boundary=None: (
+            {"lazy_svc": cast(Any, type("Cfg", (), {"preload_tools": False})())},
+            {},
+        ),
+    )
+
+    async def _deferred_discover(self: McpManager) -> McpLoadResult:
+        self._configs = {"lazy_svc": cast(Any, type("Cfg", (), {"preload_tools": False})())}
+        self._rebuild_agent_names()
+        return McpLoadResult(tools=[], errors={})
+
+    monkeypatch.setattr(McpManager, "discover_and_connect", _deferred_discover)
+
+    async with sdk.open_session(
+        _mock_spec(
+            tools=("read", "bash", "jobs"),
+            approvals=ApprovalPolicy.auto(),
+            include_resources_catalog=False,
+        ),
+        roots=scratch,
+    ) as sess_deferred:
+        s_def = cast(Any, sess_deferred)
+        await s_def._transcript.append_message(
+            Message(role="user", content=[TextContent(text="Inspect services")])
+        )
+        blocks_def = await s_def._prepare_system_blocks(commit_state=False)
+        assert "<mcps>" in blocks_def[3]
+        assert "`<mcps>` names MCP servers" in blocks_def[0]
+        assert "<guides>" not in blocks_def[3]
+        assert "guide://" not in blocks_def[0]
+        # With `jobs` present, `bash` keeps `background` and allow_background_jobs=True.
+        bash_on = next(t for t in s_def._tools if t.name == "bash")
+        assert "background" in bash_on.parameters.get("properties", {})
+        assert s_def._build_tool_context().allow_background_jobs is True
+
+    # 3) Interactive default (include_resources_catalog=True) preserves guides/skills.
+    async with sdk.open_session(
+        _mock_spec(tools=("read", "bash", "jobs"), approvals=ApprovalPolicy.auto()),
+        roots=scratch,
+    ) as sess_default:
+        s_on = cast(Any, sess_default)
+        blocks_on = await s_on._prepare_system_blocks(commit_state=False)
+        assert "guide://app-files" in blocks_on[0]
+        assert "### Resources" in blocks_on[0]
+        assert "<guides>" in blocks_on[0]
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
@@ -1256,7 +1699,9 @@ def test_public_surface_is_pinned() -> None:
 
     P = "POSITIONAL_OR_KEYWORD"
     K = "KEYWORD_ONLY"
-    assert params(sdk.open_session) == [
+    # The private evaluation flag has a separate owner/transport test; it
+    # isn't a compatibility commitment on the stable SDK signature.
+    assert [p for p in params(sdk.open_session) if p[0] != "warm_tool_prefix"] == [
         ("spec", P),
         ("roots", K),
         ("mode", K),

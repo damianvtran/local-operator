@@ -133,7 +133,7 @@ def test_empty_diff_fails_open_to_full(tmp_path: Path) -> None:
 def test_exceeding_max_scoped_files_falls_back_to_full(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    assert pyright_scope.MAX_SCOPED_FILES == 1000
+    assert pyright_scope.MAX_SCOPED_FILES == 2000
     repo = _make_repo(tmp_path)
     monkeypatch.setattr(pyright_scope, "MAX_SCOPED_FILES", 2)
     res = pyright_scope.select(
@@ -146,12 +146,12 @@ def test_exceeding_max_scoped_files_falls_back_to_full(
 
 
 def test_wide_importer_fanout_stays_scoped_up_to_max_scoped_files(tmp_path: Path) -> None:
-    """Edits with 400 depth-1 importers stay on the fast scoped path under MAX_SCOPED_FILES=1000."""
+    """Edits with 1,500 depth-1 importers stay on the scoped path under MAX_SCOPED_FILES=2000."""
     repo = _make_repo(tmp_path)
-    for idx in range(400):
+    for idx in range(1500):
         _write(
             repo,
-            f"tests/unit/test_fanout_{idx:03d}.py",
+            f"tests/unit/test_fanout_{idx:04d}.py",
             "from local_operator.alpha import f\n",
         )
     res = pyright_scope.select(
@@ -161,7 +161,58 @@ def test_wide_importer_fanout_stays_scoped_up_to_max_scoped_files(tmp_path: Path
         existing_py_changed=["local_operator/alpha.py"],
     )
     assert res.mode == "changed", res.reason
-    assert len(res.files) == 403  # alpha + beta + test_alpha + 400 fanout files
+    assert len(res.files) == 1503  # alpha + beta + test_alpha + 1500 fanout files
+
+
+def test_is_excluded_and_discover_project_files_match_pyright_glob_semantics(
+    tmp_path: Path,
+) -> None:
+    """Directory globs with `**/` exclude descendants without false-excluding siblings."""
+    repo = _make_repo(tmp_path)
+    _write(
+        repo,
+        "pyproject.toml",
+        (
+            "[tool.pyright]\n"
+            "exclude = [\n"
+            '  "**/node_modules",\n'
+            '  "**/__pycache__",\n'
+            '  "**/.*",\n'
+            '  "**/__editable__.*",\n'
+            '  "docs",\n'
+            '  "benchmarks/osworld_v2_adapter/**/evaluation_examples",\n'
+            '  "benchmarks/replay.py",\n'
+            "]\n"
+        ),
+    )
+    _write(repo, "docs/tool.py", "X = 1\n")
+    _write(repo, "docs_extra/keep.py", "X = 1\n")
+    _write(repo, "local_operator/buildwatch.py", "X = 1\n")
+    _write(repo, "benchmarks/osworld_v2_adapter/src/evaluation_examples/__init__.py", "")
+    _write(repo, "benchmarks/osworld_v2_adapter/evaluation_examples/zero_seg.py", "X = 1\n")
+    _write(repo, "benchmarks/osworld_v2_adapter/src/keep.py", "X = 1\n")
+    _write(repo, "benchmarks/replay.py", "X = 1\n")
+    _write(repo, "local_operator/stub.pyi", "X: int\n")
+    _write(repo, ".hidden/skip.py", "X = 1\n")
+
+    discovered = pyright_scope.discover_project_files(repo)
+    assert discovered is not None
+    assert "docs/tool.py" not in discovered
+    assert "benchmarks/osworld_v2_adapter/src/evaluation_examples/__init__.py" not in discovered
+    assert "benchmarks/osworld_v2_adapter/evaluation_examples/zero_seg.py" not in discovered
+    assert "benchmarks/replay.py" not in discovered
+    assert ".hidden/skip.py" not in discovered
+    assert "docs_extra/keep.py" in discovered
+    assert "local_operator/buildwatch.py" in discovered
+    assert "benchmarks/osworld_v2_adapter/src/keep.py" in discovered
+    assert "local_operator/stub.pyi" in discovered
+
+    # Explicit `[tool.pyright].include` or `pyrightconfig.json` fails safe to None.
+    _write(repo, "pyrightconfig.json", "{}\n")
+    assert pyright_scope.discover_project_files(repo) is None
+    (repo / "pyrightconfig.json").unlink()
+    _write(repo, "pyproject.toml", '[tool.pyright]\ninclude = ["local_operator"]\n')
+    assert pyright_scope.discover_project_files(repo) is None
 
 
 def test_real_git_diff_places_revisions_before_pathspec(tmp_path: Path) -> None:

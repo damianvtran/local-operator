@@ -365,7 +365,8 @@ async def test_verifier_prompt_is_exactly_role_plus_request_claim_observation(tm
         observation="Slide 1 selected",
     )
     [first] = [r for r in stream.requests if is_verifier(r)][:1]
-    expected = verifier_profile().preamble + build_verifier_prompt(
+    assert first.system_blocks[0] == VERIFIER_INSTRUCTIONS.strip()
+    expected = f"[role: {VERIFIER_ROLE}]\n\n" + build_verifier_prompt(
         request="Make the background transparent.",
         claim="Set opacity to 50%.",
         observation="Slide 1 selected",
@@ -908,17 +909,24 @@ async def test_a_local_tool_on_the_caps_request_gets_the_answer_now_cue(tmp_path
 
 
 def test_role_text_marks_forged_state_unmet() -> None:
-    """Forged completion: a goal "met" by writing the state the work should
-    have produced (a game's save blob, a test expectation, a status marker)
-    must be judged UNMET, or the verifier certifies exactly the shortcut it
-    exists to catch. Whitespace-normalised so a rewrap is not a deletion."""
+    """Anti-tampering vs programmatic authoring: faking a requirement by
+    tampering with verification artifacts (test expectations, grader/status
+    markers, fabricated logs) must stay UNMET, while producing or editing a
+    requested deliverable programmatically (script, CLI, document XML) is MET
+    when the file and visible app state satisfy every requirement unless
+    explicitly forbidden. Whitespace-normalised so a rewrap is not a deletion."""
 
     flat = " ".join(VERIFIER_INSTRUCTIONS.split())
     assert (
-        'A requirement "achieved" by directly editing state the task expected the'
-        " app or process to produce"
+        "A requirement faked by tampering with verification artifacts "
+        "(editing test expectations, grader or status markers, or fabricated logs) is UNMET;"
     ) in flat
-    assert "test expectation, log or status marker) is UNMET." in flat
+    assert (
+        "producing or editing a requested deliverable programmatically "
+        "(via script, CLI, or document XML) is MET when the resulting file and "
+        "visible app state satisfy every requirement, unless the request explicitly forbids it."
+    ) in flat
+    assert 'A requirement "achieved" by directly editing state' not in flat
 
 
 def test_role_text_spot_checks_claims_recomputes_and_binds_admitted_mismatches() -> None:
@@ -1420,11 +1428,14 @@ async def test_usage_line_is_never_registered_as_typed_evidence() -> None:
 
 def test_role_text_instructs_command_batching_and_early_stop() -> None:
     flat = " ".join(VERIFIER_INSTRUCTIONS.split())
-    assert "Batch independent read-only checks into 1-2 commands" in flat
+    assert "Combine all independent read-only checks into ONE compound script/command" in flat
+    assert "at most 2-3 commands total" in flat
     assert (
-        "stop inspecting as soon as every requirement is evidenced or a decisive "
-        "unmet requirement is proven."
+        "stop immediately once every requirement is verified or any decisive unmet "
+        "requirement is proven."
     ) in flat
+    assert "Keep your final answer under 120 words" in flat
+    assert "do NOT list or narrate MET requirements." in flat
     from local_operator.harness.verifier import build_verdict_challenge
 
     challenge = build_verdict_challenge("FAIL", "UNMET: B2 holds 42")
@@ -1632,3 +1643,171 @@ async def test_verifier_model_reseller_empty_ladder_wire_effort_and_no_launch_pi
     pinned_job = parent.jobs.get(pinned_job_id)
     assert pinned_job is not None and pinned_job.owns_model is True
     await parent.dispose()
+
+
+@pytest.mark.asyncio
+async def test_verify_completion_runs_child_without_tool_intent_and_honors_inherit_effort(
+    tmp_path, config_dir
+) -> None:
+    """``Session.verify_completion`` launches its verifier child with
+    ``include_tool_intent=False`` (even when the parent has
+    ``include_tool_intent=True``) so neither local tools nor host tools like
+    ``inspect_target`` ship injected ``i``, ``system.md`` drops ``has_intent``
+    prose, and ``reasoning_effort=None`` / ``"inherit"`` keeps the parent's
+    exact reasoning effort."""
+    from local_operator.harness.intent import (
+        INTENT_FIELD,
+        apply_intent_schema,
+        intent_is_injected,
+    )
+    from local_operator.harness.types import (
+        AgentTool,
+        ModelSpec,
+        TextContent,
+        ToolResult,
+    )
+
+    high_model = ModelSpec(
+        provider="openai",
+        model_id="gpt-5.4",
+        context_window=200_000,
+        reasoning_efforts=("low", "medium", "high"),
+        reasoning_effort="high",
+    )
+    stream = TreeStream(lambda request: text_turn("VERDICT: PASS"))
+    parent = Session(
+        model=high_model,
+        stream_fn=stream,
+        tools=[],
+        transcript=Transcript(tmp_path / "sess_verify_no_intent"),
+        cwd=str(tmp_path),
+        system_blocks_provider=lambda: ["stable", "env"],
+        include_tool_intent=True,
+    )
+
+    async def _inspect(tool_call_id, args, signal=None, on_update=None, context=None):
+        del args, signal, on_update, context
+        return ToolResult(
+            tool_call_id=tool_call_id,
+            tool_name="inspect_target",
+            content=[TextContent(text="ok")],
+        )
+
+    # Even if a caller passes a host tool that already ran through
+    # apply_intent_schema, verify_completion strips injected `i` on the child
+    # without mutating the caller's tool.
+    inspect_tool = AgentTool(
+        name="inspect_target",
+        description="Inspect target",
+        parameters=apply_intent_schema(
+            {"type": "object", "properties": {"command": {"type": "string"}}}
+        ),
+        execute=_inspect,
+    )
+    assert intent_is_injected(inspect_tool.parameters) is True
+
+    verdict_host = await parent.verify_completion(
+        request="r",
+        claim="c",
+        host_tools=[inspect_tool],
+        reasoning_effort=None,
+    )
+    assert verdict_host.status == "PASS" and verdict_host.job_id is not None
+    req_host = stream.by_job[verdict_host.job_id][0]
+    assert req_host.model.reasoning_effort == "high"
+    assert [t.name for t in req_host.tools] == ["inspect_target"]
+    assert intent_is_injected(req_host.tools[0].parameters) is False
+    assert INTENT_FIELD not in req_host.tools[0].parameters["properties"]
+    assert "Most tools take `i`" not in req_host.system_blocks[0]
+    assert "`i` intent" not in req_host.system_blocks[0]
+    # Caller's original tool object stays unmutated.
+    assert intent_is_injected(inspect_tool.parameters) is True
+
+    # Local-tool verifier (no host_tools) also gets zero injected `i` and
+    # honors explicit "inherit" effort parity.
+    verdict_local = await parent.verify_completion(
+        request="r",
+        claim="c",
+        reasoning_effort="inherit",
+    )
+    assert verdict_local.status == "PASS" and verdict_local.job_id is not None
+    req_local = stream.by_job[verdict_local.job_id][0]
+    assert req_local.model.reasoning_effort == "high"
+    assert req_local.tools, "local verifier should carry its read-only local tools"
+    for tool in req_local.tools:
+        assert intent_is_injected(tool.parameters) is False, tool.name
+        assert INTENT_FIELD not in (tool.parameters or {}).get("properties", {}), tool.name
+    assert "Most tools take `i`" not in req_local.system_blocks[0]
+    await parent.dispose()
+
+
+@pytest.mark.asyncio
+async def test_verify_completion_uses_minimal_system_prompt_with_stable_caching_and_verdicts(
+    tmp_path, config_dir
+) -> None:
+    """``Session.verify_completion`` launches with ``minimal_system_prompt=True``:
+    - compact 3-block system prompt under 3,500 chars with ZERO ``system.md``
+      personal-assistant boilerplate, ZERO ``<guides>``/``<skills>``, and ZERO
+      duplication of ``VERIFIER_INSTRUCTIONS`` in the user turn;
+    - preserves ``STABLE_HEAD_BLOCK_COUNT`` (2) and ``append_only_state`` prefix
+      caching (byte-identical ``system_blocks`` across turns 1..2);
+    - omits ``background`` from local ``bash`` schema (no ``jobs`` tool);
+    - preserves PASS, FAIL, and INCONCLUSIVE verdict semantics."""
+    calls: list[dict[str, Any]] = []
+
+    def multi_turn_fail(request: ChatRequest) -> list[Any]:
+        has_tool_result = any(m.role in ("tool", "toolResult") for m in request.messages)
+        if not has_tool_result:
+            return tool_turn("inspect_command", {"command": "cat out.txt"})
+        return text_turn("UNMET: B2 holds 42 -- saw 41\nVERDICT: FAIL")
+
+    stream_fail = TreeStream(multi_turn_fail)
+    parent = make_parent(tmp_path / "host", stream_fail)
+    verdict_fail = await parent.verify_completion(
+        request="Put 42 in B2.",
+        claim="Done.",
+        host_tools=[inspect_tool(calls, output="B2 = 41")],
+    )
+    assert verdict_fail.status == "FAIL" and verdict_fail.ended_by == "verdict"
+    assert verdict_fail.job_id is not None
+    reqs = stream_fail.by_job[verdict_fail.job_id]
+    assert len(reqs) == 2
+    assert reqs[0].system_blocks == reqs[1].system_blocks  # 100% cache hit on turn 2
+    assert len(reqs[0].system_blocks) == 3
+    assert reqs[0].system_stable_head_blocks == 2
+    assert reqs[0].system_blocks_frozen is True
+    joined_sys = "\n".join(reqs[0].system_blocks)
+    assert len(joined_sys) < 3500
+    assert reqs[0].system_blocks[0] == VERIFIER_INSTRUCTIONS.strip()
+    assert reqs[0].system_blocks[1] == "## Available tools\n\n- inspect_command"
+    assert "Today is " in reqs[0].system_blocks[2]
+    for bloat in (
+        "You are Local Operator",
+        "## Narration",
+        "## Safety rules",
+        "### Resources",
+        "<guides>",
+        "<skills>",
+        "guide://",
+        "skill://",
+    ):
+        assert bloat not in joined_sys, bloat
+    # Role instructions live in system block 0 and are not duplicated in user turn 0.
+    assert "You are an INDEPENDENT completion verifier." not in first_user_text(reqs[0])
+    await parent.dispose()
+
+    # Local-tool verifier (no host_tools): also minimal (<3,500 chars), omits
+    # browser/console absence notes, and omits `background` from `bash` schema.
+    stream_local = TreeStream(lambda _req: text_turn("VERDICT: INCONCLUSIVE"))
+    parent_local = make_parent(tmp_path / "local", stream_local)
+    verdict_inc = await parent_local.verify_completion(request="Check local.", claim="Done.")
+    assert verdict_inc.status == "INCONCLUSIVE" and verdict_inc.job_id is not None
+    req_l = stream_local.by_job[verdict_inc.job_id][0]
+    assert len(req_l.system_blocks) == 3
+    assert sum(len(b) for b in req_l.system_blocks) < 3500
+    assert "This session has NO browser tool" not in req_l.system_blocks[1]
+    assert "This session has no `console` tool" not in req_l.system_blocks[1]
+    bash_tool = next((t for t in req_l.tools if t.name == "bash"), None)
+    if bash_tool is not None:
+        assert "background" not in (bash_tool.parameters or {}).get("properties", {})
+    await parent_local.dispose()

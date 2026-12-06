@@ -486,6 +486,13 @@ class SessionSpec:
     #: declaration for the session's life. ``None`` leaves the session
     #: unrestricted. An empty sequence is refused at preflight, like exec.
     tools: tuple[str, ...] | None = None
+    #: When True, declaring ``tools`` narrows reach without pinning every listed
+    #: name into ``_deferral_pins``: built-in ``DEFERRED_TOOLS`` (such as
+    #: ``team``) stay on-demand (callable by name or via ``tool://<name>``)
+    #: instead of shipping their full JSON schemas on every turn. False
+    #: (default) preserves ``lop exec --tools console,bash`` semantics where an
+    #: explicit short tool list pins its members onto the wire.
+    respect_tool_deferral: bool = False
     approvals: ApprovalPolicy = field(default_factory=ApprovalPolicy.refuse)
     name: str | None = None
     goal: str | None = None
@@ -549,6 +556,21 @@ class SessionSpec:
     # None preserves the ordinary SDK/exec path. Only the in-process owner
     # can authorize companion egress; never checkpoint or inherit this policy.
     public_research: PublicResearchPolicy | None = None
+    #: Inject the TUI working-line narration ``i`` property into native and MCP
+    #: tool schemas (see :mod:`local_operator.harness.intent`). ``True``
+    #: (default) preserves interactive TUI/CLI behavior; ``False`` omits ``i``
+    #: for headless/SDK runs where nothing renders a working line, saving schema
+    #: prefix tokens, wasted output tokens, and dropping ``system.md``'s
+    #: ``has_intent`` prose automatically.
+    include_tool_intent: bool = True
+    #: Include automatic interactive ``<guides>`` / ``<skills>`` /
+    #: ``<resource_recommendations>`` catalogs and ``guide://`` / ``skill://``
+    #: prompt directives in the system prompt. ``True`` (default) preserves
+    #: interactive TUI/CLI behavior; ``False`` suppresses interactive catalogs
+    #: for headless/SDK workers while keeping ``read('spill://...')``,
+    #: ``read('scratchpad://...')``, ``read('tool://...')``, and deferred
+    #: ``<mcps>`` discovery functional.
+    include_resources_catalog: bool = True
 
     def __post_init__(self) -> None:
         if self.agent_name and self.agent_id:

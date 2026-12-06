@@ -334,10 +334,11 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "so it must not travel with a session.",
     ),
     "local_operator/providers/clients.py": (
-        1,
-        "``_CONTINUATION_PREFIX`` ('continuation_prefix_sha256_v1') is a key in the "
-        "provider's native replay JSON embedded in the transcript, not a separate "
-        "session path. Copying the transcript already carries it.",
+        2,
+        "``_CONTINUATION_PREFIX`` ('continuation_prefix_sha256_v1') and "
+        "``_CONTINUATION_PORTABLE_PREFIX`` ('continuation_portable_prefix_sha256_v1') are "
+        "keys in native replay JSON embedded in the transcript, not session paths. "
+        "Copying the transcript already carries both digests.",
     ),
     "local_operator/session/row_clip.py": (
         1,
@@ -375,13 +376,23 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "entry to copy or exclude.",
     ),
     "local_operator/vault_agent/eligibility.py": (
-        2,
-        "``ELIGIBILITY_NAME`` ('eligibility.json') and ``GRANT_NAME`` "
-        "('agent_access.json') live in the per-MACHINE <config>/vault/ directory, never "
+        4,
+        "``ELIGIBILITY_NAME`` ('eligibility.json'), ``GRANT_NAME`` ('agent_access.json'), "
+        "``ENROLLMENT_NAME`` ('enrollment.json'), and ``LOCAL_STOP_NAME`` "
+        "('local_stop.json') live in the per-MACHINE <config>/vault/ directory, never "
         "inside a session directory -- and must NOT travel with one: the gate record is "
-        "this machine's cached route-1 answer, and the grant is a delegation bound to THIS "
-        "machine's Team Bridge endpoint and its delegation key. A copy on another device "
-        "names an endpoint and key it does not hold, so it could only mislead.",
+        "this machine's cached route-1 answer, the enrollment/grant records bind to THIS "
+        "machine's Authority endpoint id and delegation key, and the local-stop marker "
+        "halts Vault requests on this device only. Copying them to another device could "
+        "only mislead.",
+    ),
+    "local_operator/vault_agent/trust.py": (
+        2,
+        "``HWM_NAME`` ('trust_hwm.json') and ``HWM_LOCK_NAME`` ('.trust_hwm.lock') live "
+        "in the per-MACHINE <config>/vault/ directory, never inside a session directory "
+        "-- and must NOT travel with one: the trust high-water mark records this "
+        "device's monotone KRL epoch, Floor serial, generation, and per-endpoint "
+        "revision pins against rollback, and the lock serializes local updates to it.",
     ),
     "local_operator/tools/secret_tool.py": (
         1,
@@ -457,6 +468,11 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "under <config>/guardrails/, never an entry of a session directory: the "
         "creation ledger pins this device's inodes and the lineage registry is written "
         "by this device's spawn sites, so neither may travel with a session copy.",
+    ),
+    "local_operator/guardrails/removals.py": (
+        1,
+        "FILENAME ('removed.sqlite') is the per-device removal audit beside the creation "
+        "ledger under <config>/guardrails/, not an entry of any copied session directory.",
     ),
     "local_operator/tools/diff_archive.py": (
         1,
@@ -785,7 +801,12 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "records under ``<config>/run/serve`` — machine-local boot state a receiving "
         "device must mint its own, never inherit; not an entry of a session directory",
     ),
-    "local_operator/config.py": (1, "``config.yml``, the store's configuration file"),
+    "local_operator/config.py": (
+        2,
+        "``config.yml``, the store's configuration file, and ``CONFIG_KEY_INVENTORY_NAME`` "
+        "('.config-keys.json'), the machine-local inventory of setting paths beside it; "
+        "neither travels with a session",
+    ),
     "local_operator/clients/radient_cost.py": (
         1,
         "``HEADER_PREFIX`` (``x-radient-cost-``) prefixes an HTTP RESPONSE header "
@@ -806,12 +827,9 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
     ),
     "local_operator/config_watch.py": (1, "the same file, watched"),
     "local_operator/config_migrations.py": (
-        2,
-        "``LEGACY_STAMP_NAME`` ('.migrations') is the marker recording which migrations "
-        "ran, and ``_KEY_INVENTORY_NAME`` ('.config-keys.json') is the per-launch "
-        "inventory of setting paths: both are machine-local config-root machinery "
-        "beside ``config.yml``, written by this device for this device, and neither is "
-        "an entry of a session directory or ever travels with one",
+        1,
+        "``LEGACY_STAMP_NAME`` ('.migrations') is the machine-local marker recording "
+        "which migrations ran beside ``config.yml``; it never travels with a session",
     ),
     "local_operator/logger.py": (1, "the process log at the store root"),
     "local_operator/tools/harness_import_tool.py": (

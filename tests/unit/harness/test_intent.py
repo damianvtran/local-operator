@@ -25,6 +25,7 @@ from local_operator.harness.intent import (
     intent_is_injected,
     sanitize_intent,
     scan_streaming_intent,
+    strip_injected_intent,
     synthesize_wait_intent,
 )
 from local_operator.harness.loop import (
@@ -673,3 +674,73 @@ def test_public_tool_start_event_synthesizes_wait_intent_and_preserves_explicit_
     ev_secret = loop._public_tool_start_event(secret_call, ctx_secret, config)
     assert ev_secret.intent == "Waiting for token=[REDACTED]"
     assert "SECRET_XYZ" not in (ev_secret.intent or "")
+
+
+def test_apply_intent_schema_include_intent_false_strips_titles_and_preserves_own_i() -> None:
+    """``include_intent=False`` skips injecting ``i`` while still running
+    ``_strip_titles`` and keeping any tool-owned ``i`` parameter intact."""
+    schema = {
+        "type": "object",
+        "title": "ReadParams",
+        "properties": {
+            "path": {"type": "string", "title": "Path", "description": "File path."},
+            "title": {"type": "string", "title": "Title", "description": "Real title prop."},
+        },
+        "required": ["path"],
+    }
+    stripped = apply_intent_schema(schema, include_intent=False)
+    assert INTENT_FIELD not in stripped["properties"]
+    assert intent_is_injected(stripped) is False
+    assert "title" not in stripped
+    assert "title" not in stripped["properties"]["path"]
+    assert stripped["properties"]["title"] == {
+        "type": "string",
+        "description": "Real title prop.",
+    }
+
+    own_i = {
+        "type": "object",
+        "title": "IndexParams",
+        "properties": {INTENT_FIELD: {"type": "integer", "title": "Index"}},
+    }
+    kept = apply_intent_schema(own_i, include_intent=False)
+    assert kept["properties"][INTENT_FIELD] == {"type": "integer"}
+    assert intent_is_injected(kept) is False
+
+
+def test_strip_injected_intent_removes_only_our_injected_property() -> None:
+    base = {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}
+    injected = apply_intent_schema(base, include_intent=True)
+    assert intent_is_injected(injected) is True
+
+    cleaned = strip_injected_intent(injected)
+    assert INTENT_FIELD not in cleaned["properties"]
+    assert cleaned["properties"] == {"path": {"type": "string"}}
+    assert cleaned["required"] == ["path"]
+    assert intent_is_injected(cleaned) is False
+    # Non-destructive: the source schema still carries its injected field.
+    assert intent_is_injected(injected) is True
+
+    # A tool's own `i` parameter is preserved untouched.
+    own_i = {"type": "object", "properties": {INTENT_FIELD: {"type": "integer"}}}
+    assert strip_injected_intent(own_i) == own_i
+
+
+@pytest.mark.asyncio
+async def test_loop_handles_no_intent_schema_with_and_without_model_i() -> None:
+    """When ``include_intent=False``, normal calls omit ``i`` cleanly, and a
+    model that still emits ``i`` gets a normal validation error rather than
+    crashing the loop."""
+    seen: list[dict[str, Any]] = []
+    events = await _run(_strict_tool(seen, inject=False), '{"text": "hi"}')
+    start = _starts(events)[0]
+    assert start.intent is None
+    assert seen == [{"text": "hi"}]
+    assert not any(getattr(e, "is_error", False) for e in events)
+
+    seen_extra: list[dict[str, Any]] = []
+    events_extra = await _run(
+        _strict_tool(seen_extra, inject=False), '{"i": "Stray narration", "text": "hi"}'
+    )
+    assert any(getattr(e, "type", None) == "agent_end" for e in events_extra)
+    assert any(getattr(e, "is_error", False) for e in events_extra)

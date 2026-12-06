@@ -212,9 +212,9 @@ TREES: dict[str, Tree] = {
         manifest=REPO / "tests" / "durations.json",
         default_shards=6,
         # The full-suite workflow runs a serial step only on shard 0. Reserve
-        # its entire 420 s wall-time ceiling in the scheduler's test-seconds
+        # its entire 120 s wall-time ceiling in the scheduler's test-seconds
         # (four xdist workers). The CI hygiene guard checks both workflow inputs.
-        shard_zero_fixed_load_seconds=420 * 4,
+        shard_zero_fixed_load_seconds=120 * 4,
     ),
     # `tests/e2e` is globbed with `**` like the unit tree even though it is
     # flat today, so a future subdirectory is collected rather than silently
