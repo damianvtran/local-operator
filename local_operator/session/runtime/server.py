@@ -8406,7 +8406,10 @@ class RuntimeServer:
                     self._schedule_switch_refresh()
                 else:
                     await self._handle.refresh()
-                    await self._push()
+                    # Explicit daemon-initiated RPCs (e.g. phone command or
+                    # test fence) still receive their single response repaint
+                    # while unsolicited background streaming repaints stay gated.
+                    await self._push(force_unwatched=conn.kind == "daemon")
                 return
             else:
                 duplicate = await self._already_admitted(op, frame)
@@ -8478,7 +8481,10 @@ class RuntimeServer:
                         self._schedule_switch_refresh()
                     else:
                         await self._handle.refresh()
-                        await self._push()
+                        # ``snapshot`` already delivered its forced projection
+                        # ahead of the ack; other explicit daemon-initiated RPCs
+                        # (e.g. ``ping`` fence or phone command) get one repaint.
+                        await self._push(force_unwatched=conn.kind == "daemon" and op != "snapshot")
                 return
             await self._send_to(conn, {"op": "ack", "req": req, "detail": detail})
             # Mutations change the projection; push what every front end
@@ -8514,7 +8520,7 @@ class RuntimeServer:
                 "event_unmute",
             ):
                 await self._handle.refresh()
-                await self._push()
+                await self._push(force_unwatched=conn.kind == "daemon")
         except Exception as exc:  # noqa: BLE001 — the error IS the reply
             from local_operator.session.errors import (
                 AsideAdoptRefused,
@@ -9691,7 +9697,10 @@ class RuntimeServer:
         if op == "ping":
             return "pong"
         if op == "snapshot":
-            await self._push()
+            # Explicit snapshot requests always answer with a fresh projection
+            # before the ack (even for watch-gated daemons at phone_watchers=0),
+            # keeping suppression limited to unsolicited background repaints.
+            await self._push(force_unwatched=True)
             return "snapshot sent"
         if op == "prompt":
             images = frame.get("images")
@@ -11697,7 +11706,9 @@ class RuntimeServer:
                 self._push_dirty = False
                 self._push_soon()
 
-    def _projection_recipients(self) -> list[_ClientConn]:
+    def _projection_recipients(
+        self, *, include_unwatched_daemons: bool = False
+    ) -> list[_ClientConn]:
         """Who still wants projection *repaints*.
 
         A client that declared ``events`` AND ``frontend_state`` is a full-TUI
@@ -11717,8 +11728,13 @@ class RuntimeServer:
             conn
             for conn in list(self._clients.values())
             if not (conn.wants_events and conn.wants_frontend)
-            and not (
-                conn.kind == "daemon" and conn.watch_gated_projections and self.phone_watchers == 0
+            and (
+                include_unwatched_daemons
+                or not (
+                    conn.kind == "daemon"
+                    and conn.watch_gated_projections
+                    and self.phone_watchers == 0
+                )
             )
         ]
 
@@ -11809,23 +11825,27 @@ class RuntimeServer:
             # Consume it here rather than leaving an unobserved task exception.
             logger.warning("session runtime: post-switch refresh failed", exc_info=True)
 
-    async def _push(self) -> None:
+    async def _push(self, *, force_unwatched: bool = False) -> None:
         """Broadcast projection repaints, preserving daemon bytes exactly.
 
         Full-TUI attach clients are skipped (see ``_projection_recipients``).
-        Phone daemon frames stay byte-identical.
+        Phone daemon frames stay byte-identical. ``force_unwatched=True`` is
+        reserved for explicit ``op == "snapshot"`` requests so an unwatched
+        watch-gated daemon still receives its requested projection ahead of the
+        snapshot ack.
         """
         # FIRST, ahead of the no-recipients return: a detached owner has nobody
         # to repaint, but `lop sessions` still reads its record.
         self._republish_identity()
-        recipients = self._projection_recipients()
+        recipients = self._projection_recipients(include_unwatched_daemons=force_unwatched)
         if not recipients:
             # Detached owners, full-TUI-only viewers, and unwatched watch-gated
             # daemons have nobody consuming full repaints. Emit a tiny status
             # metadata frame only when turn/gate/title/job badges moved so list
             # views and push counts stay live without cap_projection_frame.
             self._frame_cap_warned = False
-            await self._push_unwatched_status_meta()
+            if not force_unwatched:
+                await self._push_unwatched_status_meta()
             return
         # BUILD AND CAP THE FRAME OFF THE EVENT LOOP. ``_projection_payload``
         # runs ``cap_projection_frame``, which serialises a payload that can sit
@@ -11851,7 +11871,8 @@ class RuntimeServer:
         await asyncio.gather(
             *(self._send_to(conn, self._projection_frame(conn, ordinary)) for conn in recipients)
         )
-        await self._push_unwatched_status_meta()
+        if not force_unwatched:
+            await self._push_unwatched_status_meta()
 
     def _projection_payload(self) -> dict[str, Any]:
         """The broadcast frame, capped to the soft size limit.

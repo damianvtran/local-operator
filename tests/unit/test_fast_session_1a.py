@@ -191,6 +191,16 @@ def test_watch_gated_projections_and_status_meta() -> None:
     assert len(sent) == 2
     assert sent[1]["data"]["conversation_name"] == "Chat B"
 
+    # Explicit op="snapshot" bypasses unwatched suppression and pushes a projection
+    # directly before returning the ack detail while phone_watchers == 0.
+    srv._switch_revision = 0
+    srv._republish_identity = lambda: None  # type: ignore[method-assign]
+    snap_frame: dict[str, Any] = {"op": "projection", "data": {"session_id": "a1da00000001"}}
+    srv._projection_payload = lambda: snap_frame  # type: ignore[method-assign]
+    sent.clear()
+    assert asyncio.run(srv._dispatch("snapshot", {"op": "snapshot"})) == "snapshot sent"
+    assert [f["op"] for f in sent] == ["projection"]
+
     # Transitioning phone_watchers to 1 re-enables full projections.
     srv.phone_watchers = 1
     assert srv._projection_recipients() == [gated]
