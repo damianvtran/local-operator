@@ -995,7 +995,7 @@ class AgentRegistry:
             return AgentData.model_validate(agent_data)
 
         for agent_dir in self.agents_dir.iterdir():
-            if not agent_dir.is_dir() or agent_dir.name.startswith("."):
+            if agent_dir.name.startswith(".") or not agent_dir.is_dir():
                 continue
 
             agent_config_file = agent_dir / "agent.yml"

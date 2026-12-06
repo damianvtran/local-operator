@@ -3013,3 +3013,32 @@ def test_staged_agent_create_cleans_up_on_write_failure_and_ignores_dot_dirs(
 
     assert list(registry.agents_dir.iterdir()) == []
     assert registry.list_agents() == []
+    monkeypatch.undo()
+
+    # Failure while touching staged .jsonl data files cleans up the staging dir.
+    orig_touch = Path.touch
+
+    def fail_schedules_touch(self: Path, *args: object, **kwargs: object) -> None:
+        if self.name == "schedules.jsonl":
+            raise OSError("no inodes")
+        orig_touch(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "touch", fail_schedules_touch)
+    with pytest.raises(Exception, match="Failed to create agent files"):
+        registry.create_agent(_new_agent_fields(name="Touch Fail"))
+
+    assert list(registry.agents_dir.iterdir()) == []
+    assert registry.list_agents() == []
+    monkeypatch.undo()
+
+    # Failure on atomic os.replace cleans up the staging dir and leaves no phantom row.
+    def fail_replace(src: object, dst: object) -> None:
+        del src, dst
+        raise OSError("rename refused")
+
+    monkeypatch.setattr(agents_module.os, "replace", fail_replace)
+    with pytest.raises(Exception, match="Failed to save agent metadata"):
+        registry.create_agent(_new_agent_fields(name="Replace Fail"))
+
+    assert list(registry.agents_dir.iterdir()) == []
+    assert registry.list_agents() == []
