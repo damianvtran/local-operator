@@ -1,0 +1,648 @@
+{
+  "schema_version": "osworld21_matched82_run_identity.v1",
+  "study_classification": "preregistered_k2_obf_full_offline82_matched_evaluation_secondary_native_product",
+  "benchmark_release": "osworld-v2.1",
+  "osworld_v2_git_head": "3d778a3c9a34a079316f70df023b166700445792",
+  "upstream_pins": {
+    "framework_base": "325ab352e2ff7410854bf8e3324c391bc60e7526",
+    "gated_task_revision": "0a1aadad95aa79b00b3783e717d865089ab06e26",
+    "gated_assets_revision": "384b3834faba5700a7b589e6cc181490c9808949",
+    "web_fixture_revision": "60c89fe6a8ed934668619d8d26132848239eb8ee",
+    "guest_server_revision": "a3cc3f0c64e463f020d1a44780307e9b46cbcab1",
+    "offline82_manifest_sha256": "a14975fe0972530993d634d380ba574ecbd19b730d14716a392efe02faa62257",
+    "task_hashes_manifest_sha256": "c54d428329be5ca72742a6becd49ee83cf739df5dea429bba182e1f3f21badfb",
+    "exposed_dev_cohort20_sha256": "383e125d0beb14572e7554a0b473e4f2a0f585d3199661c0e4303e25bc847145"
+  },
+  "cohort_partition": {
+    "n_total_tasks": 82,
+    "n_unexposed_confirmatory": 62,
+    "n_exposed_dev": 20,
+    "offline_82_ids": [
+      "001",
+      "002",
+      "003",
+      "004",
+      "005",
+      "007",
+      "008",
+      "010",
+      "012",
+      "013",
+      "015",
+      "018",
+      "019",
+      "020",
+      "021",
+      "022",
+      "024",
+      "025",
+      "026",
+      "028",
+      "029",
+      "030",
+      "031",
+      "034",
+      "035",
+      "038",
+      "040",
+      "042",
+      "043",
+      "044",
+      "045",
+      "046",
+      "047",
+      "048",
+      "049",
+      "050",
+      "051",
+      "052",
+      "053",
+      "054",
+      "056",
+      "057",
+      "058",
+      "059",
+      "060",
+      "061",
+      "063",
+      "064",
+      "065",
+      "066",
+      "067",
+      "068",
+      "069",
+      "070",
+      "072",
+      "073",
+      "076",
+      "077",
+      "079",
+      "080",
+      "081",
+      "082",
+      "084",
+      "085",
+      "087",
+      "088",
+      "089",
+      "090",
+      "091",
+      "092",
+      "093",
+      "094",
+      "098",
+      "100",
+      "101",
+      "102",
+      "103",
+      "104",
+      "105",
+      "106",
+      "107",
+      "108"
+    ],
+    "exposed_dev_20_ids": [
+      "002",
+      "021",
+      "026",
+      "029",
+      "031",
+      "042",
+      "043",
+      "048",
+      "054",
+      "056",
+      "058",
+      "063",
+      "065",
+      "072",
+      "077",
+      "080",
+      "082",
+      "092",
+      "104",
+      "106"
+    ],
+    "unexposed_62_ids": [
+      "001",
+      "003",
+      "004",
+      "005",
+      "007",
+      "008",
+      "010",
+      "012",
+      "013",
+      "015",
+      "018",
+      "019",
+      "020",
+      "022",
+      "024",
+      "025",
+      "028",
+      "030",
+      "034",
+      "035",
+      "038",
+      "040",
+      "044",
+      "045",
+      "046",
+      "047",
+      "049",
+      "050",
+      "051",
+      "052",
+      "053",
+      "057",
+      "059",
+      "060",
+      "061",
+      "064",
+      "066",
+      "067",
+      "068",
+      "069",
+      "070",
+      "073",
+      "076",
+      "079",
+      "081",
+      "084",
+      "085",
+      "087",
+      "088",
+      "089",
+      "090",
+      "091",
+      "093",
+      "094",
+      "098",
+      "100",
+      "101",
+      "102",
+      "103",
+      "105",
+      "107",
+      "108"
+    ],
+    "online_only_excluded_count": 26,
+    "blinding_statement": "None of the 62 unexposed task prompts, assets, screenshots, or trajectories were inspected during harness development or between Block 1 and Block 2."
+  },
+  "episodes_archive": {
+    "path": "benchmarks/osworld_2_1/v2.1/matched-offline82/episodes.jsonl",
+    "sha256": "ecbc8ac6af139edfe433f75e9071a3e3f425bd68b0b2703979df70b7104c8867",
+    "total_paid_rows": 656,
+    "blocks": 2,
+    "pairs_per_model_per_block": 82,
+    "total_matched_pairs_per_model": 164,
+    "total_matched_pairs_combined": 328,
+    "superseded_rows": 0,
+    "total_http_requests": 34212,
+    "total_ok_requests": 34197,
+    "total_priced_requests": 34198,
+    "unknown_cost_ok_requests": 0,
+    "unknown_cost_http2xx_rejected_sse_requests": 2,
+    "missing_wire_model_priced_requests": 0,
+    "total_provider_reported_usd": 563.71474,
+    "execution_window_utc": {
+      "first_episode_start": "2026-12-06T13:19:51Z",
+      "last_episode_finish": "2026-12-06T22:16:02Z"
+    }
+  },
+  "controller_runner_scripts_sha256": {
+    "run_matched_osworld21.py": "d4b2d576677ebfa7fe5d40ead084e67af78012e4db25125078123153b9f6e839",
+    "run_interleaved_pair_osworld21.py": "78a3ad471b83776707771af9f0cd6402ddd7636f29284a27cd349cc1c98a2a58",
+    "isolation_hardening": "Per-episode task_dir/env_cache symlinked read-only to shared osworld_v2_assets (unlinked and deleted in finally after env.close), cross-wave per-task advisory flock, and dedicated GitLab fixture flock on task_026 (acquired before timing t0 so lock wait is excluded from elapsed_s)."
+  },
+  "harnesses": {
+    "local_operator": {
+      "repo": "damianvtran/local-operator",
+      "version": "0.118.13",
+      "git_commit_sha": "c238861842d3515589d991f774bb1164cc13242c",
+      "wheel_name": "local_operator-0.118.13-py3-none-any.whl",
+      "wheel_sha256": "ecc5a4febfebacb1dfe129ca3f6e193369b8de56e47055bac9461b62dc844ed9",
+      "tool_surface_mode": "stock",
+      "verifier_rounds": 0,
+      "generalizable_prs_since_pilot": [
+        "#4853",
+        "#4859",
+        "#4861",
+        "#4862",
+        "#4864",
+        "#4873",
+        "#4876",
+        "#4880",
+        "#4882",
+        "#4887",
+        "#4892"
+      ],
+      "economic_flush_constants": {
+        "STALE_FLUSH_ECONOMIC_MIN_FRAMES": 64,
+        "STALE_FLUSH_ECONOMIC_MIN_FREED_TOKENS": 70000,
+        "STALE_FLUSH_ECONOMIC_MAX_BREAKEVEN_TURNS": 10.0,
+        "STALE_TOOL_READ_IMAGES_TRIGGER": 48,
+        "STALE_TOOL_READ_IMAGES_KEEP": 8
+      },
+      "runtime": "local_operator.evaluation.guest_worker (shared SDK Session runtime)",
+      "shared_desktop_mcp": "local_operator.evaluation.desktop_mcp (identical pinned stdio server across all arms)"
+    },
+    "claude_code": {
+      "version": "2.1.337",
+      "binary_name": "claude",
+      "binary_sha256": "e102f5752019657477a0f39f9c8eed2bab7bf99e6adbbe4be10f939a8990e282",
+      "model_flag": "claude-sonnet-5-5",
+      "upstream_model": "anthropic/claude-sonnet-5.5",
+      "wire_protocol": "Anthropic Messages API (/api/v1/messages)",
+      "mode": "stock noninteractive CLI (-p --strict-mcp-config --permission-mode bypassPermissions --no-session-persistence)",
+      "shared_desktop_mcp": "local_operator.evaluation.desktop_mcp (identical pinned stdio server)"
+    },
+    "codex_cli": {
+      "version": "0.174.0",
+      "bundle_name": "codex-0.174.0-bundle.tar.gz",
+      "bundle_sha256": "76115c50da4ac1b4d927ff6472b95ea128d05cf6a7316e194ebd1ba9f4b0c4c7",
+      "model_flag": "gpt-6.2-sol",
+      "upstream_model": "openai/gpt-6.2-sol",
+      "wire_protocol": "OpenAI Responses API (/api/v1/responses, force_stateless_responses=true)",
+      "mode": "stock noninteractive CLI (exec --strict-config --dangerously-bypass-approvals-and-sandbox --ephemeral --skip-git-repo-check)",
+      "shared_desktop_mcp": "local_operator.evaluation.desktop_mcp (identical pinned stdio server)"
+    }
+  },
+  "guest_image_and_limits": {
+    "ami_id": "ami-01017272139e01feb",
+    "aws_region": "us-east-1",
+    "instance_type": "m5.2xlarge",
+    "volume_size_gb": 120,
+    "resolution": "1920x1080",
+    "wall_clock_s": 3600.0,
+    "max_usd": 8.0,
+    "spend_cap_enforcement": "identical controller-side HTTP 402 refusal in per-episode loopback wire_meter proxy (real key held only in proxy memory; post-request cumulative cost may overshoot cap by the final in-flight call)",
+    "reasoning_effort": "high",
+    "max_parallel_pairs_per_wave": 12,
+    "interleaving": "Deterministic seeded permutation; even slot = [lop, peer], odd slot = [peer, lop] (41 lop-first / 41 peer-first per 82-task wave; 164 / 164 across K=2)."
+  },
+  "eval_judge_and_user_simulator": {
+    "provider": "openai_compatible (OpenRouter https://openrouter.ai/api/v1)",
+    "eval_judge_model": "anthropic/claude-sonnet-4.6",
+    "user_simulator_model": "anthropic/claude-sonnet-4.6",
+    "selection_rationale": "Matches upstream OSWorld 2.1 official runner default judge (Claude Sonnet 4.6), approved explicitly prior to confirmation.",
+    "judge_invoking_task_count": 17,
+    "user_sim_task_ids": [
+      "007",
+      "024",
+      "026",
+      "034",
+      "098"
+    ],
+    "gitlab_fixture_task_ids": [
+      "026"
+    ],
+    "web_fixture_task_count": 37
+  },
+  "rate_cards_usd_per_1m_tokens": {
+    "source": "Exact OpenRouter metered per-request billing verified across all 34,198/34,198 priced requests in confirm82 + confirm82b2 (0 residuals > $1e-12; max absolute residual < $1e-15; zero rate-card fallback requests).",
+    "currency": "USD",
+    "token_accounting_note": "Anthropic Messages API reports input_tokens excluding cached/cache_write tokens; OpenAI Responses API via OpenRouter reports input_tokens inclusive of cached_input_tokens + cache_write_5m_tokens. episodes.jsonl normalizes fresh_input_tokens to exclude cached/cache_write on both families so total_input_tokens = fresh + cached + cw5m + cw1h.",
+    "claude-sonnet-5-5": {
+      "upstream_model": "anthropic/claude-sonnet-5.5",
+      "fresh_input": 2.0,
+      "cache_read": 0.1,
+      "cache_write_5m": 2.5,
+      "cache_write_1h": 4.0,
+      "output": 10.0
+    },
+    "gpt-6.2-sol": {
+      "upstream_model": "openai/gpt-6.2-sol",
+      "fresh_input": 2.0,
+      "cache_read": 0.1,
+      "cache_write_5m": 2.5,
+      "cache_write_1h": 4.0,
+      "output": 10.0
+    }
+  },
+  "separate_non_agent_costs": {
+    "note": "Reported strictly separately from agent model-token wire spend ($563.7147) per PROTOCOL.md section 3.",
+    "aws_ec2_on_demand_rate_usd_per_hour_m5_2xlarge_us_east_1": 0.384,
+    "worker_episode_elapsed_hours_exact": 132.66,
+    "worker_episode_elapsed_usd_est": 50.94,
+    "worker_with_3min_boot_eval_overhead_hours_est": 165.46,
+    "worker_with_3min_boot_eval_overhead_usd_est": 63.54,
+    "controller_and_gitlab_fixture_hours_est": {
+      "controller_lop_osworld_web_h": 9.0,
+      "gitlab_lop_osworld_gitlab_21_h": 4.7
+    },
+    "controller_and_gitlab_fixture_usd_est": 5.26,
+    "total_ec2_compute_usd_est": 68.8,
+    "ebs_gp3_ephemeral_note": "Excludes minor EBS gp3 volume-hour storage (~120 GB per active worker during lifetime, ~$2 est.) and negligible NAT/egress.",
+    "judge_and_user_sim_billing_note": "Judge (17 tasks x 8 episodes = 136 eval runs) and user-simulator (5 tasks x 8 episodes = 40 runs) calls to anthropic/claude-sonnet-4.6 went directly from the upstream OSWorld-V2 evaluator to OpenRouter outside the per-episode agent wire_meter proxy, so their exact USD is NOT metered in episodes.jsonl (not invoiced per episode; typically ~$3-$8 total across 136 evals + 40 short user-sim turns)."
+  },
+  "preregistration_and_sequential_trigger": {
+    "preregistration_raw_sha256": "22aeb830454c43ce1d00b14926f7a591a039a290f42704190ee0973b1206765c",
+    "block2_trigger_raw_sha256": "5b334afdfcc24b87e14591df7566cfd3956ff9a35a7e397d642c9f57ca1a497d",
+    "note": "Raw controller copies included the ephemeral nip.io fixture IP for task_026; redacted below for repository hygiene.",
+    "preregistration_sanitized": {
+      "schema_version": "osworld21_matched_preregistration.v1",
+      "frozen_at_utc": "2026-12-06T13:19:00Z",
+      "benchmark_release": "osworld-v2.1",
+      "split": "offline-82 (all 82 offline tasks; 26 online-only tasks out of scope)",
+      "manifest_files": {
+        "test_v2_offline_no_internet_json_sha256": "a14975fe0972530993d634d380ba574ecbd19b730d14716a392efe02faa62257",
+        "osworld_v2_1_task_hashes_json_sha256": "c54d428329be5ca72742a6becd49ee83cf739df5dea429bba182e1f3f21badfb",
+        "exposed_dev_cohort20_json_sha256": "383e125d0beb14572e7554a0b473e4f2a0f585d3199661c0e4303e25bc847145",
+        "exposed_dev_cohort20_ids": [
+          "002",
+          "021",
+          "026",
+          "029",
+          "031",
+          "042",
+          "043",
+          "048",
+          "054",
+          "056",
+          "058",
+          "063",
+          "065",
+          "072",
+          "077",
+          "080",
+          "082",
+          "092",
+          "104",
+          "106"
+        ],
+        "n_total": 82,
+        "n_exposed_dev": 20,
+        "n_unexposed_confirmatory": 62
+      },
+      "treatment_identities": {
+        "local_operator": {
+          "repo": "damianvtran/local-operator",
+          "version": "0.118.13",
+          "git_commit_sha": "c238861842d3515589d991f774bb1164cc13242c",
+          "wheel_name": "local_operator-0.118.13-py3-none-any.whl",
+          "wheel_sha256": "ecc5a4febfebacb1dfe129ca3f6e193369b8de56e47055bac9461b62dc844ed9",
+          "merged_harness_prs": [
+            "#4853",
+            "#4859",
+            "#4861",
+            "#4862",
+            "#4864",
+            "#4873",
+            "#4876",
+            "#4880",
+            "#4882",
+            "#4887",
+            "#4892"
+          ],
+          "tool_surface_mode": "stock",
+          "verifier_rounds": 0,
+          "economic_flush_constants": {
+            "STALE_FLUSH_ECONOMIC_MIN_FRAMES": 64,
+            "STALE_FLUSH_ECONOMIC_MIN_FREED_TOKENS": 70000,
+            "STALE_FLUSH_ECONOMIC_MAX_BREAKEVEN_TURNS": 10.0,
+            "STALE_TOOL_READ_IMAGES_TRIGGER": 48,
+            "STALE_TOOL_READ_IMAGES_KEEP": 8
+          }
+        },
+        "comparators": {
+          "claude_code": {
+            "version": "2.1.337",
+            "binary_name": "claude",
+            "binary_sha256": "e102f5752019657477a0f39f9c8eed2bab7bf99e6adbbe4be10f939a8990e282",
+            "model_flag": "claude-sonnet-5-5",
+            "upstream_model": "anthropic/claude-sonnet-5.5",
+            "tool_surface_mode": "stock"
+          },
+          "codex": {
+            "version": "0.174.0",
+            "bundle_name": "codex-0.174.0-bundle.tar.gz",
+            "bundle_sha256": "76115c50da4ac1b4d927ff6472b95ea128d05cf6a7316e194ebd1ba9f4b0c4c7",
+            "model_flag": "gpt-6.2-sol",
+            "upstream_model": "openai/gpt-6.2-sol",
+            "tool_surface_mode": "stock"
+          }
+        }
+      },
+      "matched_environment_and_budgets": {
+        "route": "Metered OpenRouter via per-episode loopback wire_meter proxy (bearer auth, real API key isolated in memory)",
+        "ami_id": "ami-01017272139e01feb",
+        "aws_region": "us-east-1",
+        "instance_type": "m5.2xlarge",
+        "volume_size_gb": 120,
+        "screen_size": "1920x1080",
+        "wall_s": 3600.0,
+        "max_usd": 8.0,
+        "reasoning_effort": "high",
+        "desktop_mcp": "Identical pinned local_operator.evaluation.desktop_mcp binary across all arms",
+        "judge_provider": "openai_compatible",
+        "judge_base_url": "https://openrouter.ai/api/v1",
+        "judge_model": "anthropic/claude-sonnet-4.6",
+        "user_sim_model": "anthropic/claude-sonnet-4.6",
+        "cache_isolation": "Per-episode task_dir/env_cache + cross-wave per-task advisory flock + dedicated GitLab lock on task_026",
+        "gitlab_fixture_instance_id": "i-0f1ac08ef527e7821",
+        "gitlab_url": "https://gitlab.<ephemeral-ip>.nip.io (Let's Encrypt TLS, HTTP 200 verified pre-launch)"
+      },
+      "randomization_and_waves": {
+        "scheduling": "Deterministic seeded task permutation; even slot = [lop, peer], odd slot = [peer, lop] (41 lop-first, 41 peer-first per 82-task block)",
+        "block_1": {
+          "sonnet55": {
+            "pair_wave": "confirm82-sonnet55",
+            "seed": "osworld21-confirm82-sonnet55",
+            "max_parallel_pairs": 12
+          },
+          "sol62": {
+            "pair_wave": "confirm82-sol62",
+            "seed": "osworld21-confirm82-sol62",
+            "max_parallel_pairs": 12
+          }
+        },
+        "optional_block_2_if_triggered_by_stopping_rule": {
+          "sonnet55": {
+            "pair_wave": "confirm82b2-sonnet55",
+            "seed": "osworld21-confirm82b2-sonnet55"
+          },
+          "sol62": {
+            "pair_wave": "confirm82b2-sol62",
+            "seed": "osworld21-confirm82b2-sol62"
+          }
+        }
+      },
+      "statistical_analysis_plan": {
+        "cohorts_reported_separately": [
+          "all-82 (n=82, full offline split)",
+          "unexposed-62 (n=62, strictly held-out confirmatory split excluding offline20-v21-candidate.json)",
+          "exposed-20 (n=20, reported transparently for completeness)"
+        ],
+        "strict_binary_rule": "exact evaluator partial == 1.0 (0.99999 is 0, never rounded up)",
+        "primary_endpoints_per_model": {
+          "cost_ratio_of_sums": "R = sum(lop_usd) / sum(peer_usd); paired Fieller 95% CI + 10,000-draw seeded paired bootstrap 95% CI (seed=20261206) + paired sign-flip permutation p-value on log-ratio / paired Wilcoxon signed-rank test on task USD deltas",
+          "strict_binary_accuracy": "delta = mean(lop_bin - peer_bin); discordant counts (both_pass, lop_only, peer_only, neither); exact McNemar conditional binomial test + 10,000-draw seeded paired bootstrap 95% CI",
+          "partial_score": "delta = mean(lop_partial - peer_partial); paired Wilcoxon signed-rank test + 10,000-draw seeded paired bootstrap 95% CI"
+        },
+        "secondary_endpoints": [
+          "absolute total & per-task USD delta",
+          "cost component decomposition (fresh input, cache read, 5m cache write, 1h cache write, output)",
+          "wall-clock elapsed seconds & request counts",
+          "judge/user-simulator and AWS EC2 machine cost reported separately from model-token wire cost"
+        ],
+        "missing_and_retry_policy": "Preserve ALL paid attempts in archived episodes.jsonl. Retry ONLY symmetric infra_error / failed wire parity (never replace a scored trial or cap/timeout hit to improve claims). If all comparator costs in a bootstrap draw sum to 0, record ratio as +inf / JSON null for unbounded Fieller.",
+        "family_wise_error_control": "Bonferroni / Holm across the 2 primary model families (two-sided family alpha = 0.05; per-family alpha = 0.025). Significance stars labeled explicitly with adjusted/unadjusted p-values (* p < 0.05, ** p < 0.01, *** p < 0.001, ns >= 0.05).",
+        "sequential_stopping_rule": "Fixed max 2 full 82-task blocks using Pocock/O'Brien-Fleming (OBF) alpha spending across K=2 blocks (Block 1 two-sided boundary p_1 = 0.0052 per test / 0.0026 Bonferroni across 2 models; Block 2 final boundary p_2 = 0.0480 / 0.0240 Bonferroni across 2 models; task-cluster paired bootstrap if K=2). No ad-hoc optional stopping beyond Block 2; report exact effects, CIs, and p-values honestly regardless of direction."
+      }
+    },
+    "block2_trigger_sanitized": {
+      "schema_version": "osworld21_obf_block2_trigger.v1",
+      "recorded_at_utc": "2026-12-06T17:39:00Z",
+      "preregistration_sha256": "22aeb830454c43ce1d00b14926f7a591a039a290f42704190ee0973b1206765c",
+      "wheel_sha256": "ecc5a4febfebacb1dfe129ca3f6e193369b8de56e47055bac9461b62dc844ed9",
+      "git_commit_sha": "c238861842d3515589d991f774bb1164cc13242c",
+      "code_changes_between_block1_and_block2": "NONE (identical frozen wheel, identical peers, identical judge/user-sim anthropic/claude-sonnet-4.6, zero unexposed task prompts/trajectories inspected)",
+      "obf_k2_boundaries": {
+        "block_1_per_test_alpha": 0.0052,
+        "block_1_bonferroni_2model_alpha": 0.0026,
+        "block_2_final_per_test_alpha": 0.048,
+        "block_2_final_bonferroni_2model_alpha": 0.024
+      },
+      "block_1_interim_summary_all82_itt": {
+        "sonnet55": {
+          "n_pairs": 82,
+          "ok_requests": 8657,
+          "unknown_cost_ok_requests": 0,
+          "missing_wire_model_ok_requests": 0,
+          "lop_binary": 33,
+          "peer_binary": 28,
+          "mcnemar_p": 0.26685,
+          "lop_partial_mean": 0.7328,
+          "peer_partial_mean": 0.6885,
+          "partial_wilcoxon_p": 0.60265,
+          "lop_usd": 74.579,
+          "peer_usd": 88.6121,
+          "cost_ratio": 0.8416,
+          "cost_wilcoxon_p": 0.0050866,
+          "cost_wilcoxon_bonf_2": 0.010173,
+          "cost_perm_log_ratio_p": 0.029949,
+          "cost_perm_log_ratio_bonf_2": 0.059897,
+          "unexposed62_cost_ratio": 0.8549,
+          "unexposed62_cost_wilcoxon_p": 0.10684,
+          "unexposed62_cost_perm_p": 0.13829,
+          "crossed_block1_obf_bonferroni_all_primary": false
+        },
+        "sol62": {
+          "n_pairs": 82,
+          "ok_requests": 8356,
+          "unknown_cost_ok_requests": 0,
+          "unknown_cost_http2xx_rejected_sse": 1,
+          "missing_wire_model_ok_requests": 0,
+          "lop_binary": 33,
+          "peer_binary": 31,
+          "mcnemar_p": 0.72656,
+          "lop_partial_mean": 0.7114,
+          "peer_partial_mean": 0.7121,
+          "partial_wilcoxon_p": 0.3764,
+          "lop_usd": 51.644,
+          "peer_usd": 60.5428,
+          "cost_ratio": 0.853,
+          "cost_wilcoxon_p": 3.3086e-06,
+          "cost_wilcoxon_bonf_2": 6.6171e-06,
+          "cost_perm_log_ratio_p": 0.020349,
+          "cost_perm_log_ratio_bonf_2": 0.040698,
+          "unexposed62_cost_ratio": 0.775,
+          "unexposed62_cost_wilcoxon_p": 9.2127e-07,
+          "unexposed62_cost_perm_p": 9.9995e-05,
+          "crossed_block1_obf_bonferroni_all_primary": false
+        }
+      },
+      "decision": "CONTINUE_TO_FINAL_BLOCK_2",
+      "rationale": "Block 1 did not cross the pre-registered OBF K=2 Block-1 Bonferroni boundary (p_1 = 0.0026) on Claude Sonnet 5.5 cost (Wilcoxon Bonf 0.0102, Perm Bonf 0.0599), on GPT-6.2 Sol all-82 pooled cost ratio permutation test (Perm Bonf 0.0407; note Wilcoxon Bonf 6.62e-6 and unexposed-62 Perm Bonf 2.00e-4 did cross), or on binary/partial accuracy. Executing the single pre-registered final Block 2 (N=164 matched pairs per model, 656 total episodes) with identical frozen seeds and treatment identities; analysis stops permanently after Block 2 regardless of outcome.",
+      "block_2_waves": {
+        "sonnet55": {
+          "pair_wave": "confirm82b2-sonnet55",
+          "seed": "osworld21-confirm82b2-sonnet55",
+          "max_parallel_pairs": 12,
+          "gitlab_url": "https://gitlab.<ephemeral-ip>.nip.io (Let's Encrypt TLS, HTTP 200 verified pre-launch)"
+        },
+        "sol62": {
+          "pair_wave": "confirm82b2-sol62",
+          "seed": "osworld21-confirm82b2-sol62",
+          "max_parallel_pairs": 12,
+          "gitlab_url": "https://gitlab.<ephemeral-ip>.nip.io (Let's Encrypt TLS, HTTP 200 verified pre-launch)"
+        }
+      },
+      "pooled_k2_inference_plan": "Task-cluster paired analysis (N=82 task clusters for all-82, N=62 for unexposed-62, N=20 for exposed-20): cluster-level paired bootstrap (resampling whole tasks with both replicates intact, 10,000 draws, seed=20261206), task-cluster Fieller 95% CI on pooled ratio R = sum_{i,b} lop / sum_{i,b} peer, task-cluster paired sign-flip permutation test on log(R) (swapping both arms together within each task cluster to respect within-task correlation!), and task-level mean paired Wilcoxon signed-rank test. Episode-level summaries and per-block (Block 1 vs Block 2) reproducibility tables reported side by side."
+    }
+  },
+  "raw_controller_source_sha256": {
+    "confirm82-sonnet55/PAIRS.jsonl": "cf71094013eca2521f92b15dde468461d0fabcb5a48b4465afd29d59b0556973",
+    "confirm82-sonnet55/lop/RESULTS.jsonl": "593e9188e32c0eb7c3f18be7ed4c64705d052dd8030ad98cc9c577ec1a85ae78",
+    "confirm82-sonnet55/claude_code/RESULTS.jsonl": "30b9057d97af5badf35a42ad4e51860aa7fc5bb51a4f4f160cde7427cd2995d8",
+    "confirm82-sol62/PAIRS.jsonl": "8c6e53b8d8cbd41d4db9df6f642fb851d03c8273dfc791adee3c17da5c5e5386",
+    "confirm82-sol62/lop/RESULTS.jsonl": "0dc423cbe20b202a1310e7d9e2da8c960f077b0ddeb3913dd7ce5cbf526c4457",
+    "confirm82-sol62/codex/RESULTS.jsonl": "2d0e8a9f717ff516027c698e76029a71fe620bd835c07fdbe5ad36f99c291f40",
+    "confirm82b2-sonnet55/PAIRS.jsonl": "0f0a18d401e0c9703e16adde25cf153b9497e32d477d046cca4a5ad69d3fb8de",
+    "confirm82b2-sonnet55/lop/RESULTS.jsonl": "1343e963b7a7d778fad19d6b08f7182089840259f460ccb6cc48c71df1dc9cd3",
+    "confirm82b2-sonnet55/claude_code/RESULTS.jsonl": "34cbb2a01b65c11fdc08f366a74f6a7c6688d7b7cc9bccaab6ad9e93cd288f11",
+    "confirm82b2-sol62/PAIRS.jsonl": "4f8b60a9873de4d1c8e1ad35638fb821a1deb1d740b77680da823c96e9a601e8",
+    "confirm82b2-sol62/lop/RESULTS.jsonl": "dfd5fc73ba624b868c91a73a8508f43c72c83dff5308c6bb8358f9b04a8fec52",
+    "confirm82b2-sol62/codex/RESULTS.jsonl": "3e934b2dbf7a5e41b2110756216bdb133ccc5ebbbbf1c4fe7fac2a8375a76d3a"
+  },
+  "protocol_deviations_and_disclosures": [
+    {
+      "id": "openrouter_metered_route",
+      "description": "Both model families routed via metered OpenRouter through the per-episode loopback wire_meter proxy rather than direct Amazon Bedrock (Claude) and direct OpenAI Responses API."
+    },
+    {
+      "id": "secondary_native_product_tier",
+      "description": "Executed in secondary native-product tier (tool_surface_mode='stock' plus identical pinned local_operator.evaluation.desktop_mcp) rather than desktop-only mcp_only mode."
+    },
+    {
+      "id": "non_burstable_instance_and_volume_override",
+      "description": "All arms ran on identical non-burstable m5.2xlarge (8 vCPU / 32 GiB) instances with 120 GB root volume (vs upstream default t3.2xlarge / task-declared volume), matching the prior pilot to avoid burstable CPU-credit exhaustion and snapd disk-full failures."
+    },
+    {
+      "id": "upstream_evaluator_exceptions_8_of_656",
+      "description": "8/656 episodes (1.22%, affecting 5/328 pairs: 3 Sonnet pairs and 2 Sol pairs) completed agent execution with 100% provider-reported wire billing but raised upstream OSWorld-V2 evaluator exceptions inside env.evaluate(): task_025 in Block 1 Sonnet (both arms: Task025EvaluationError) and task_040 (Task040EvaluationError: unsupported formula function INDEX/IF/CHAR on Sonnet lop B1+B2 and Sol both arms B1+B2). All 8 paid wire totals are retained verbatim in episodes.jsonl; primary ITT codes unscored outcomes as 0.0 alongside all-scored, strict-parity, and Manski best/worst-case bounds."
+    },
+    {
+      "id": "two_uncharged_http200_sse_rejections_codex",
+      "description": "2/34,212 HTTP requests (both on Codex CLI) returned HTTP 200 SSE headers then terminated ok=False with 0 reported input/output/cached tokens and cost_basis='unknown': confirm82-sol62 task_081 seq=120 ('Downloaded image content cannot exceed 30MB') and confirm82b2-sol62 task_079 seq=30 ('incomplete_sse_stream'). Both pairs are retained in ITT and all-scored analyses and excluded in strict-parity sensitivity analyses."
+    },
+    {
+      "id": "single_drained_http200_disconnect_billed",
+      "description": "1/34,212 HTTP requests (confirm82-sonnet55 claude_code task_056 seq=128) hit BrokenPipeError at wall_s=3600; wire_meter drained the upstream SSE response (PR #4887) and captured the exact provider-reported charge ($0.0278899), reconciling to $0.000000 residual."
+    },
+    {
+      "id": "single_spend_cap_refusal_656_episodes",
+      "description": "1/656 episodes hit the controller $8.00 max_usd spend cap: confirm82b2-sonnet55 lop task_079 (HTTP 402 refusal on the turn after cumulative spend reached $8.1818; preserved in all analyses at its full scored partial=0.945 and full wire spend)."
+    },
+    {
+      "id": "judge_user_sim_outside_wire_meter",
+      "description": "Upstream OSWorld-V2 evaluator judge and user-simulator API calls (anthropic/claude-sonnet-4.6) ran on the controller outside the per-episode agent wire_meter proxy and are therefore not itemized per episode in episodes.jsonl."
+    },
+    {
+      "id": "sol62_b2_task021_upstream_cache_miss_outlier",
+      "description": "On confirm82b2-sol62 lop task_021 (exposed_dev_20), prompt-cache hit rate was 5.2% (135,557 cached vs 2,492,316 cache_write_5m across 60 turns, $6.4682 total vs $0.533 in Block 1; scored 1.0 vs Codex 0.0 at $0.627). Retained verbatim in all primary ITT, all-scored, and strict-parity totals; reported as a diagnostic note for the pooled-sum ratio right tail."
+    },
+    {
+      "id": "verifier_rounds_zero_and_spend_cap_8",
+      "description": "Compared with the exploratory matched-offline20 pilot (max_usd=$6.00, verifier_rounds=2), confirmation raised max_usd symmetrically to $8.00 on all arms (eliminating premature $6 cap exits) and set local-operator verifier_rounds=0."
+    }
+  ],
+  "teardown_receipt": {
+    "verified_at_utc": "2026-12-06T22:28:33Z",
+    "region": "us-east-1",
+    "running_or_pending_ec2_instances": 0,
+    "controller_instance": {
+      "id": "i-003b53c44b846fb3b",
+      "name": "lop-osworld-web",
+      "state": "stopped"
+    },
+    "gitlab_fixture_instance": {
+      "id": "i-0f1ac08ef527e7821",
+      "name": "lop-osworld-gitlab-21",
+      "state": "stopped"
+    },
+    "notes": "All 656 ephemeral worker EC2 instances terminated immediately post-evaluation; active env_cache dirs = 0; GitLab fixture stopped after task_026 completed in Block 1 (15:49Z) and permanently after Block 2 (19:43Z); controller stopped after byte-for-byte SHA-256 verification of pulled artifacts (22:20Z, confirmed stopped 22:28Z)."
+  }
+}

@@ -1,6 +1,6 @@
 # OSWorld 2.1 offline-82: matched-harness protocol
 
-**Status: exploratory 20-task matched pilot completed ([matched-offline20 results & replay](../matched-offline20/README.md)); full 82-task confirmation remains pending.** This is a protocol, not an apparatus manifest or an official submission. The [2026-12 baseline](../../RESULTS_V21_OFFLINE82_2026_12.md) uses different configurations and external reference populations; it cannot identify harness effects. The [paired Sonnet 5.5 extraction run](../../../automation_pipeline/README.md) is a working precedent for archived scoring and cost replay, not OSWorld evidence.
+**Status: completed pre-registered `K = 2` full-split matched confirmation ([matched-offline82 results, figures & replay](README.md); 656 episodes = 328 counterbalanced pairs, secondary native-product tier); historical exploratory 20-task pilot archived at [matched-offline20](../matched-offline20/README.md).** This is a protocol, not an apparatus manifest or an official submission. The [2026-12 baseline](../../RESULTS_V21_OFFLINE82_2026_12.md) uses different configurations and external reference populations; it cannot identify harness effects. The [paired Sonnet 5.5 extraction run](../../../automation_pipeline/README.md) is a working precedent for archived scoring and cost replay, not OSWorld evidence.
 
 ## Question and treatments
 
