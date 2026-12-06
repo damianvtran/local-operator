@@ -9993,11 +9993,11 @@ class RelayServer:
             if cache is not None:
                 entry = cache.get(False) or cache.get(True)
                 if entry is not None:
-                    ts, cached_stamp, cached_rows = entry
+                    ts, cached_stamp, cached_rows, queued_claim_sids = entry
                     if cached_stamp == stamp_key and (time.monotonic() - ts) < CATALOG_CACHE_S:
                         for row in cached_rows:
                             if row.get("session_id") == session_id:
-                                return dict(row)
+                                return self._copy_cached_catalog_row(row, queued_claim_sids)
         for record, state in registry.scan(self.root):
             if state == "stale":
                 continue
@@ -10421,6 +10421,36 @@ class RelayServer:
             **self._row_avatar(record.session_id),
         }
 
+    def _copy_cached_catalog_row(
+        self, row: dict[str, Any], queued_claim_sids: frozenset[str]
+    ) -> dict[str, Any]:
+        """Return a shallow copy of a cached catalog row, revalidating queued ask claims.
+
+        ``asks.jsonl`` mutations and wall-clock deadline expiry do not move
+        ``sessions/`` or ``run/mobile/`` directory mtimes, so any live session
+        whose registry record claimed ``pending == "ask"`` with
+        ``pending_queued=True`` (whether currently active or recently settled)
+        is re-checked against :meth:`_queued_ask_pending` on cache hit without
+        re-scanning stored session directories or mutating cached entries.
+        """
+        out = dict(row)
+        sid = str(out.get("session_id") or "")
+        if not queued_claim_sids or sid not in queued_claim_sids:
+            return out
+        if self._queued_ask_pending(sid):
+            out["pending"] = "ask"
+            out["pending_queued"] = True
+            if out.get("last_user_at") is None:
+                from local_operator.session.last_user import last_user_at
+
+                out["last_user_at"] = last_user_at(self.root / "sessions" / sid)
+        else:
+            out["pending"] = None
+            out.pop("pending_queued", None)
+            if not out.get("busy") and out.get("state") != "wedged":
+                out["last_user_at"] = None
+        return out
+
     def local_session_rows(self, *, uncapped: bool = False) -> list[dict[str, Any]]:
         """This device's rows: every LIVE session, then every stored one.
 
@@ -10433,9 +10463,9 @@ class RelayServer:
 
         now = time.monotonic()
         dir_stamp = self._catalog_dir_stamp()
-        cache: dict[bool, tuple[float, tuple[int, int, int], list[dict[str, Any]]]] = (
-            self.__dict__.setdefault("_local_catalog_cache", {})
-        )
+        cache: dict[
+            bool, tuple[float, tuple[int, int, int], list[dict[str, Any]], frozenset[str]]
+        ] = self.__dict__.setdefault("_local_catalog_cache", {})
         if CATALOG_CACHE_S > 0:
             cached = cache.get(uncapped)
             if (
@@ -10443,14 +10473,20 @@ class RelayServer:
                 and cached[1] == dir_stamp
                 and (now - cached[0]) < CATALOG_CACHE_S
             ):
-                return [dict(row) for row in cached[2]]
+                queued_claim_sids = cached[3]
+                if not queued_claim_sids:
+                    return [dict(row) for row in cached[2]]
+                return [self._copy_cached_catalog_row(row, queued_claim_sids) for row in cached[2]]
 
         rows: list[dict[str, Any]] = []
         seen: set[str] = set()
+        queued_claims: set[str] = set()
         for record, state in registry.scan(self.root):
             if state == "stale":
                 continue
             seen.add(record.session_id)
+            if state == "live" and record.pending == "ask" and record.pending_queued:
+                queued_claims.add(record.session_id)
             rows.append(self._build_live_session_row(record, state))
         for row in self._stored_rows(uncapped=uncapped):
             session_id = str(row.get("session_id") or "")
@@ -10462,7 +10498,7 @@ class RelayServer:
         for row in self._mesh_hosted_rows(seen):
             rows.append(row)
         if CATALOG_CACHE_S > 0:
-            cache[uncapped] = (now, dir_stamp, rows)
+            cache[uncapped] = (now, dir_stamp, rows, frozenset(queued_claims))
             return [dict(row) for row in rows]
         return rows
 
