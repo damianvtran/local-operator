@@ -6,7 +6,6 @@ import gzip
 import http.server
 import importlib
 import json
-import select
 import socket
 import struct
 import threading
@@ -36,6 +35,7 @@ from local_operator.evaluation.wire_meter import (
     summarize_ledger,
 )
 from local_operator.redaction_shapes import REDACTION_MARKER
+from tests.fd_readiness import is_readable
 
 
 class _MockUpstreamServer:
@@ -764,7 +764,7 @@ class TestBudgetCapAndSecretScrubbing:
                     return original_write(data)
                 write_entered.set()
                 assert reset_sent.wait(timeout=5.0)
-                select.select([handler.connection], [], [], 2.0)
+                is_readable(handler.connection, 2.0)
                 try:
                     return original_write(data)
                 except (BrokenPipeError, ConnectionResetError):
@@ -1903,7 +1903,7 @@ class TestWave1RemediationRegressions:
                 assert reset_sent.wait(timeout=5.0)
                 # Wait deterministically until the kernel delivers the loopback RST
                 # to the server socket so original_write cannot race it.
-                select.select([handler.connection], [], [], 2.0)
+                is_readable(handler.connection, 2.0)
                 try:
                     return original_write(data)
                 except (BrokenPipeError, ConnectionResetError):
@@ -2051,7 +2051,7 @@ class TestWave1RemediationRegressions:
                     return original_write(data)
                 write_entered.set()
                 assert reset_sent.wait(timeout=5.0)
-                select.select([handler.connection], [], [], 2.0)
+                is_readable(handler.connection, 2.0)
                 try:
                     return original_write(data)
                 except (BrokenPipeError, ConnectionResetError):
@@ -2231,7 +2231,7 @@ class TestWave1RemediationRegressions:
                     return original_write(data)
                 write_entered.set()
                 assert reset_sent.wait(timeout=5.0)
-                select.select([handler.connection], [], [], 2.0)
+                is_readable(handler.connection, 2.0)
                 try:
                     return original_write(data)
                 except (BrokenPipeError, ConnectionResetError):
@@ -2325,7 +2325,7 @@ class TestWave1RemediationRegressions:
                     return original_write(data)
                 write_entered.set()
                 assert reset_sent.wait(timeout=5.0)
-                select.select([handler.connection], [], [], 2.0)
+                is_readable(handler.connection, 2.0)
                 try:
                     return original_write(data)
                 except (BrokenPipeError, ConnectionResetError):
@@ -2421,7 +2421,7 @@ class TestWave1RemediationRegressions:
                     return original_write(data)
                 write_entered.set()
                 assert reset_sent.wait(timeout=5.0)
-                select.select([handler.connection], [], [], 2.0)
+                is_readable(handler.connection, 2.0)
                 try:
                     return original_write(data)
                 except (BrokenPipeError, ConnectionResetError):
