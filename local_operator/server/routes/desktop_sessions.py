@@ -5473,7 +5473,9 @@ async def prompt(session_id: str, body: Prompt, request: Request):
                                 img.get("digest") and not img.get("data_b64") for img in raw_images
                             )
                         ):
-                            from local_operator.session.attached import _hydrate_image_refs_inline
+                            from local_operator.session.attached import (
+                                _hydrate_image_refs_inline,
+                            )
 
                             raw_images = await _hydrate_image_refs_inline(raw_images)
                         images = await bridge.prepare_peer_images(raw_images)

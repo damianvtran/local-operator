@@ -5483,9 +5483,8 @@ class Transcript:
 
             if not in_suffix:
                 should_cut = (
-                    (first_kept_id is not None and entry.id == first_kept_id)
-                    or position >= comp_offset
-                )
+                    first_kept_id is not None and entry.id == first_kept_id
+                ) or position >= comp_offset
                 if should_cut:
                     if position == 0:
                         return False

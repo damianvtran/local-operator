@@ -314,8 +314,7 @@ def _block_row(
             True,
         )
     return (
-        f"- ({block.mime_type}, {byte_len} bytes; digest {digest}; no workspace file)"
-        f"{origin}",
+        f"- ({block.mime_type}, {byte_len} bytes; digest {digest}; no workspace file)" f"{origin}",
         False,
     )
 

@@ -11008,6 +11008,18 @@ class AttachedSession:
             result = result.model_dump()
         elif isinstance(result, dict):
             result = dict(result)
+        raw_results = getattr(state, "settings_results", None)
+        per_kind: dict[str, dict[str, Any]] = {}
+        if isinstance(raw_results, dict):
+            for k, v in raw_results.items():
+                if not isinstance(k, str) or v is None:
+                    continue
+                if hasattr(v, "model_dump"):
+                    dumped = v.model_dump()
+                    if isinstance(dumped, dict):
+                        per_kind[k] = dumped
+                elif isinstance(v, dict):
+                    per_kind[k] = dict(v)
         model: str | None = None
         effort: str | None = None
         fast: bool | None = None
@@ -11022,6 +11034,7 @@ class AttachedSession:
             "effort": effort,
             "fast": fast,
             "settings_result": result,
+            "settings_results": per_kind or None,
         }
 
     @property

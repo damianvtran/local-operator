@@ -2836,6 +2836,7 @@ def invalidate_model_info_cache() -> None:
     _degraded_until.clear()
     _degraded_generation.clear()
     _paint_refreshing.clear()
+    _switch_refreshing.clear()
     _paint_memo.clear()
     # The ladder memo is fed by the same resolution, so it degrades for the same
     # fixable reasons: a listing read with no credential yet states nothing, and
@@ -2984,6 +2985,8 @@ def resolve_model_info(
 #: has landed (or definitively failed) is the reason to stop gating: the next
 #: paint miss after an invalidation SHOULD spawn a fresh fetch.
 _paint_refreshing: set[tuple[str, str]] = set()
+_switch_refreshing: set[tuple[str, str, str]] = set()
+_switch_refresh_lock = threading.Lock()
 
 #: What the full resolver last answered, keyed with the same TTL bucket as
 #: ``_resolve_model_info_cached``. The paint path reads this dict and NEVER
@@ -3037,14 +3040,10 @@ def warm_model_info(provider: str, model_id: str) -> ModelInfo | None:
     so the row is the one the build would have resolved. A deep copy, the same
     contract :func:`resolve_model_info` keeps: the memo row is shared.
     """
-    from local_operator.providers.local import LOCAL_PROVIDER_IDS
-
     try:
         bare = _hosting_qualified_bare_id(provider, model_id)
         name = bare if bare is not None else model_id
         canonical = "test" if provider.strip().lower() == "noop" else provider.strip().lower()
-        if canonical in ("openai", "meta-muse") or canonical in LOCAL_PROVIDER_IDS:
-            return None
         bucket = int(time.time() // DEFAULT_TTL_S)
         # ANY degraded marker for this model in this bucket refuses the row,
         # whatever its scope and base (review round 3, R3-1). ``_paint_memo``
@@ -3060,6 +3059,120 @@ def warm_model_info(provider: str, model_id: str) -> ModelInfo | None:
         info = _paint_memo.get((canonical, name, bucket))
         return None if info is None else info.model_copy(deep=True)
     except Exception:  # noqa: BLE001 — "not warm" is always a safe answer
+        return None
+
+
+def cached_model_info_stale_ok(
+    provider: str, model_id: str, *, base: Path | None = None
+) -> ModelInfo | None:
+    """Best local/cached ``ModelInfo`` with ZERO live network IO, or ``None``.
+
+    Supports stale-while-revalidate on live model switches (especially
+    ``openai``, ``meta-muse``, and local providers) so switching to a known
+    model never blocks 5.5-8.0 s on sync WAN relay RPCs or HTTP discovery:
+
+    1. Prior-bucket ``_paint_memo`` hit (when not degraded).
+    2. For mesh-borrowed ``openai`` (``shared_catalogue.source(base)`` active),
+       consults ONLY ``shared_catalogue.cached(base)`` so an unapproved or
+       offline owner with no cached receipt still runs the authoritative RPC.
+    3. Disk-cached discovery listing via ``cached_available_models`` (zero HTTP,
+       uses ``peek_listing`` only; ignored unless ``status == "cached"``).
+    4. Exact shipped static registry row (``get_model_info`` !=
+       ``unknown_model_info``) for non-mesh-borrowed, non-local providers.
+
+    Genuinely unknown model IDs return ``None`` so the caller runs the normal
+    off-loop resolution / refusal path.
+    """
+    from local_operator.providers.local import LOCAL_PROVIDER_IDS
+
+    try:
+        bare = _hosting_qualified_bare_id(provider, model_id)
+        name = bare if bare is not None else model_id
+        canonical = "test" if provider.strip().lower() == "noop" else provider.strip().lower()
+        # Reject unknown / decision-only / speech-only / media-only providers.
+        if canonical in ("", "unknown"):
+            return None
+
+        # 1. Prior-bucket in-memory _paint_memo (stale-while-revalidate).
+        degraded_keys = set(list(_degraded_until))
+        best_bucket = -1
+        best_info: ModelInfo | None = None
+        for (mp, mm, mb), minfo in list(_paint_memo.items()):
+            if mp == canonical and mm == name and mb > best_bucket:
+                if any(dk[:3] == (canonical, name, mb) for dk in degraded_keys):
+                    continue
+                best_bucket = mb
+                best_info = minfo
+        if best_info is not None:
+            return best_info.model_copy(deep=True)
+
+        wanted_norm = _normalised_id(name)
+
+        def _match_row(rows: list[Any]) -> Any | None:
+            hit = next((c for c in rows if c.id == name), None)
+            if hit is not None:
+                return hit
+            return next((c for c in rows if _normalised_id(c.id) == wanted_norm), None)
+
+        # 2. Mesh-borrowed OpenAI must only trust a validated shared receipt.
+        is_mesh_openai = False
+        if canonical == "openai":
+            from local_operator.providers import shared_catalogue
+
+            if shared_catalogue.source(base) is not None:
+                is_mesh_openai = True
+                receipt = shared_catalogue.cached(base)
+                if receipt is None:
+                    return None
+                row = _match_row(shared_catalogue.rows(receipt))
+                if row is None:
+                    return None
+                return info_from_discovered_model(
+                    canonical, name, row, _registry_fallback(canonical, name)
+                )
+
+        # 3. Account- or provider-scoped cached discovery document on disk (zero HTTP).
+        account_id: str | None = None
+        if canonical in ("openai", "meta-muse"):
+            try:
+                secret, _is_oauth, cred_acct = _catalogue_credential(canonical, base=base)
+                account_id = cred_acct or None
+                if canonical == "meta-muse" and not account_id and secret:
+                    import hashlib
+
+                    account_id = "credential:" + hashlib.sha256(secret.encode()).hexdigest()
+            except Exception:  # noqa: BLE001
+                account_id = None
+        try:
+            from local_operator.model.discovery import cached_available_models
+
+            rows, status = cached_available_models(
+                canonical,
+                account_id=account_id,
+                config_dir=base,
+                allow_shared=(canonical == "openai"),
+            )
+            if status == "cached" or (
+                status == "static" and not is_mesh_openai and canonical not in LOCAL_PROVIDER_IDS
+            ):
+                row = _match_row(rows)
+                if row is not None:
+                    return info_from_discovered_model(
+                        canonical, name, row, _registry_fallback(canonical, name)
+                    )
+        except Exception:  # noqa: BLE001
+            pass
+
+        # 4. Exact shipped static registry row (never fabricates unknown IDs).
+        if not is_mesh_openai and canonical not in LOCAL_PROVIDER_IDS:
+            try:
+                static = get_model_info(canonical, name)
+            except (ValueError, KeyError):
+                static = None
+            if static is not None and static is not unknown_model_info:
+                return static.model_copy(deep=True)
+        return None
+    except Exception:  # noqa: BLE001 — falling back to cold resolution is always safe
         return None
 
 
@@ -3335,54 +3448,86 @@ def _remember_listing_sampling_support(provider: str, model_id: str, entry: Base
         logger.debug("could not read %s sampling support for %s: %s", provider, model_id, exc)
 
 
-def refresh_model_info_background(provider: str, model_id: str) -> None:
-    """Resolve one model off-loop so the NEXT paint sees the real price.
+def refresh_model_info_background(
+    provider: str,
+    model_id: str,
+    *,
+    base: Path | None = None,
+    executor: Any = None,
+    refresh_shared_catalogue: bool = False,
+) -> None:
+    """Resolve one model off-loop so the NEXT paint/switch sees fresh metadata.
 
-    Fired by the paint path on a miss (see :func:`resolve_model_info_paint`'s
-    callers): the full resolver runs in a thread and lands in the shared memo,
-    so the following tick prices from the warm cache. Gated per model by
-    :data:`_paint_refreshing` — the 1 Hz poller re-misses until the fetch
-    lands, and without the gate that is one thread per tick per model.
+    Fired by the paint path on a miss or by stale-while-revalidate live model
+    switches. Single-flight gated per ``(provider, model_id)`` (or
+    ``(provider, model_id, str(base))`` when ``base`` is supplied) so bursts do
+    not pile up duplicate discovery fetches.
 
-    Fire-and-forget BY CONTRACT: the caller is a renderer and must never
-    wait on or observe this. A failure inside is logged and otherwise
-    swallowed; the memo keeps the degraded row, the paint path keeps
-    returning it, and the next TTL bucket or an explicit invalidation gets
-    to try again. That is also why the flag is cleared in a ``finally":
-    a refresh that died must not pin the gate shut forever.
+    Fire-and-forget BY CONTRACT: errors are logged and swallowed.
     """
     import asyncio
 
-    key = (provider, model_id)
-    if key in _paint_refreshing:
-        return
-    _paint_refreshing.add(key)
+    if base is None and not refresh_shared_catalogue:
+        key = (provider, model_id)
+        if key in _paint_refreshing:
+            return
+        _paint_refreshing.add(key)
 
-    def _refresh() -> None:
-        try:
-            resolve_model_info(provider, model_id)
-        except Exception:  # noqa: BLE001 — a refresh is never worth surfacing
-            logger.debug("paint-triggered model refresh failed", exc_info=True)
-        finally:
+        def _refresh() -> None:
+            try:
+                resolve_model_info(provider, model_id)
+            except Exception:  # noqa: BLE001 — a refresh is never worth surfacing
+                logger.debug("paint-triggered model refresh failed", exc_info=True)
+            finally:
+                _paint_refreshing.discard(key)
+
+        def _release() -> None:
             _paint_refreshing.discard(key)
+
+    else:
+        skey = (provider.strip().lower(), model_id, str(base) if base is not None else "")
+        with _switch_refresh_lock:
+            if skey in _switch_refreshing:
+                return
+            _switch_refreshing.add(skey)
+
+        def _refresh() -> None:
+            try:
+                if refresh_shared_catalogue and provider.strip().lower() == "openai":
+                    from local_operator.providers import shared_catalogue
+
+                    if shared_catalogue.source(base) is not None:
+                        try:
+                            shared_catalogue.refresh(base, fresh=True)
+                        except Exception:  # noqa: BLE001
+                            logger.debug(
+                                "background shared_catalogue refresh failed", exc_info=True
+                            )
+                resolve_model_info(provider, model_id, base=base)
+            except Exception:  # noqa: BLE001 — a refresh is never worth surfacing
+                logger.debug("background model refresh failed", exc_info=True)
+            finally:
+                with _switch_refresh_lock:
+                    _switch_refreshing.discard(skey)
+
+        def _release() -> None:
+            with _switch_refresh_lock:
+                _switch_refreshing.discard(skey)
 
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
-        # No running loop. Refuse rather than run inline: the full resolver
-        # is the discovery path (measured up to 13 s for an unlisted model),
-        # and a synchronous caller adopting this "paint-safe" API has made
-        # exactly the mistake the API exists to prevent. Better a loud no-op
-        # with a log line than a silent multi-second block that the next
-        # reader blames on the caller's own code.
         logger.warning(
             "refresh_model_info_background called off-loop for %s/%s; skipping",
             provider,
             model_id,
         )
-        _paint_refreshing.discard(key)
+        _release()
         return
-    loop.run_in_executor(None, _refresh)
+    try:
+        loop.run_in_executor(executor, _refresh)
+    except RuntimeError:
+        _release()
 
 
 # ---------------------------------------------------------------------------

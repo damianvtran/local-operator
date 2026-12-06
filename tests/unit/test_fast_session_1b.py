@@ -22,11 +22,9 @@ from pydantic import ValidationError
 from local_operator.harness.types import ImageContent, Message
 from local_operator.server.features import DESKTOP_ONLY_FEATURES, static_feature_flags
 from local_operator.server.models.desktop_sessions import StoredFile
-from local_operator.server.routes.desktop_sessions import (
-    AnswerImage,
-    Image as WireImage,
-    PromptImage,
-)
+from local_operator.server.routes.desktop_sessions import AnswerImage
+from local_operator.server.routes.desktop_sessions import Image as WireImage
+from local_operator.server.routes.desktop_sessions import PromptImage
 from local_operator.session import index_read_model as irm
 from local_operator.session import prefix_cache
 from local_operator.session import transcript_index as ti
@@ -734,6 +732,7 @@ def test_upload_attachment_kind_image_normalizes_and_returns_dimensions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from fastapi import UploadFile
+
     from local_operator.server.routes.desktop_sessions import upload_attachment
 
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
@@ -749,9 +748,7 @@ def test_upload_attachment_kind_image_normalizes_and_returns_dimensions(
         create=True,
     ):
         result = asyncio.run(
-            upload_attachment(
-                fake_request, file=upload, name=None, origin_path=None, kind="image"
-            )
+            upload_attachment(fake_request, file=upload, name=None, origin_path=None, kind="image")
         )
     stored = result.result
     assert stored.width == 64

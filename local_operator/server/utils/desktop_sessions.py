@@ -4046,10 +4046,12 @@ class DesktopSessionBridge:
             )
 
             sr = changes_map.get("settings_result")
+            srs = changes_map.get("settings_results")
             notify_active_appliers(
                 self.root,
                 self.session_id,
                 sr if isinstance(sr, dict) else None,
+                settings_results=srs if isinstance(srs, dict) else None,
             )
 
     async def refresh_attention(self) -> dict[str, Any]:

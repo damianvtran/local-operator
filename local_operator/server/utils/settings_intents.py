@@ -116,10 +116,21 @@ CWD_IDLE_RETRY_S = 5.0
 #: A move refused because another viewer holds the session is retried this long,
 #: then fails as ``move_exclusive`` naming the remedy.
 CWD_EXCLUSIVE_BUDGET_S = 120.0
-#: Machine-wide cap on concurrent attempts. Each attempt holds a bridge; a burst
-#: across many sessions must not walk the pool towards its ``BRIDGE_COUNT``
-#: ceiling (64), where evictions start hurting sessions the user has open.
+#: Machine-wide cap on concurrent slow attempts (cold runtime engagement,
+#: remote mesh peer switches, ``cwd`` moves, and drivers without ``is_warm``).
+#: Each attempt holds a bridge; a burst across many sessions must not walk the
+#: pool towards its ``BRIDGE_COUNT`` ceiling (64), where evictions start hurting
+#: sessions the user has open.
 MAX_IN_FLIGHT = 4
+#: Separate lane for fast local ``model``/``effort``/``fast`` switches (already
+#: attached live local bridge or cold disk-only write) so slow cold boots, mesh
+#: peer RTTs, or ``cwd`` moves never starve interactive local picks.
+MAX_WARM_IN_FLIGHT = 16
+#: Bounded bridge hold when a ``defer_ok=True`` switch returns ``"queued"`` with
+#: no other viewer attached (``bridge.users <= 1``), keeping the control socket
+#: open long enough for a sub-50ms ``settings_result`` (including ``ok=False``
+#: refusals) to push-wake instead of detaching into a 60s poll loop.
+_DETACHED_CONFIRM_HOLD_S = 1.5
 #: An applied slot is kept this long so a renderer that reconnects shortly after
 #: still sees the confirmation, then pruned (a ``null`` frame announces it).
 PRUNE_APPLIED_AFTER_S = 60.0
@@ -346,7 +357,7 @@ class IntentStore:
                 cache.popitem(last=False)
         return payload
 
-    def save(self, session_id: str, document: Mapping[str, Any]) -> None:
+    def save(self, session_id: str, document: Mapping[str, Any], *, durable: bool = True) -> None:
         directory = self.session_dir(session_id)
         target = self.path(session_id)
         has_slots = bool(document.get("slots"))
@@ -361,7 +372,8 @@ class IntentStore:
             with os.fdopen(fd, "wb") as handle:
                 handle.write(data)
                 handle.flush()
-                os.fsync(handle.fileno())
+                if durable:
+                    os.fsync(handle.fileno())
             os.chmod(tmp, 0o600)
             os.replace(tmp, target)
         except BaseException:
@@ -473,9 +485,25 @@ class Current:
     fast: bool | None = None
     cwd: str | None = None
     settings_result: Mapping[str, Any] | None = None
+    settings_results: Mapping[str, Mapping[str, Any]] | None = None
 
     def of(self, kind: str) -> Any:
         return getattr(self, kind, None)
+
+    def result_for(self, kind: str, request_id: str) -> Mapping[str, Any] | None:
+        """Return request-correlated result for ``kind`` without cross-kind clobbering."""
+        per_kind = self.settings_results
+        if isinstance(per_kind, Mapping):
+            direct = per_kind.get(kind)
+            if isinstance(direct, Mapping) and direct.get("request_id") == request_id:
+                return direct
+            for candidate in per_kind.values():
+                if isinstance(candidate, Mapping) and candidate.get("request_id") == request_id:
+                    return candidate
+        single = self.settings_result
+        if isinstance(single, Mapping) and single.get("request_id") == request_id:
+            return single
+        return None
 
 
 class RequestReplaced(Exception):
@@ -582,24 +610,92 @@ class _SessionState:
     #: ``queued_next_step`` immediately instead of sleeping out ``CONFIRM_POLL_S``.
     confirm_pushed: bool = False
     last_settings_result: dict[str, Any] | None = None
+    last_settings_results: dict[str, dict[str, Any]] = field(default_factory=dict)
     loop: asyncio.AbstractEventLoop | None = None
 
 
+@dataclass(eq=False)
+class _ConfirmWaiter:
+    """Identity-hashable waiter entry for detached-viewer push-woken confirms."""
+
+    loop: asyncio.AbstractEventLoop
+    event: asyncio.Event
+    pushed: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+
 _ACTIVE_APPLIERS: "weakref.WeakSet[SettingsApplier]" = weakref.WeakSet()
+_CONFIRM_WAITERS_LOCK = threading.Lock()
+_CONFIRM_WAITERS: dict[tuple[str, str], set[_ConfirmWaiter]] = {}
+
+
+def _merge_pushed_results(
+    bucket: dict[str, dict[str, Any]],
+    settings_result: dict[str, Any] | None,
+    settings_results: Mapping[str, Any] | None,
+) -> None:
+    if isinstance(settings_results, Mapping):
+        for k, v in settings_results.items():
+            if isinstance(v, Mapping):
+                copied = dict(v)
+                if isinstance(k, str) and k:
+                    bucket[k] = copied
+                rid = copied.get("request_id")
+                if isinstance(rid, str) and rid:
+                    bucket[f"req:{rid}"] = copied
+    if isinstance(settings_result, Mapping):
+        copied = dict(settings_result)
+        rkind = copied.get("kind")
+        if isinstance(rkind, str) and rkind:
+            bucket[rkind] = copied
+        rid = copied.get("request_id")
+        if isinstance(rid, str) and rid:
+            bucket[f"req:{rid}"] = copied
+    # Keep per-session pushed cache strictly bounded.
+    while len(bucket) > 32:
+        bucket.pop(next(iter(bucket)))
 
 
 def notify_active_appliers(
     config_dir: Path | str,
     session_id: str,
     settings_result: dict[str, Any] | None = None,
+    *,
+    settings_results: Mapping[str, Any] | None = None,
 ) -> None:
-    """Wake any live :class:`SettingsApplier` watching ``(config_dir, session_id)``."""
-    if not _ACTIVE_APPLIERS:
-        return
+    """Wake any live :class:`SettingsApplier` or detached confirm hold for ``session_id``."""
     target = str(Path(config_dir))
     for applier in list(_ACTIVE_APPLIERS):
         if str(applier.store.config_dir) == target:
-            applier.notify_session(session_id, settings_result)
+            applier.notify_session(
+                session_id,
+                settings_result,
+                settings_results=settings_results,
+            )
+    with _CONFIRM_WAITERS_LOCK:
+        waiters = list(_CONFIRM_WAITERS.get((target, session_id), ()))
+    if not waiters:
+        return
+    try:
+        running = asyncio.get_running_loop()
+    except RuntimeError:
+        running = None
+    for waiter in waiters:
+        if waiter.loop.is_closed():
+            continue
+
+        def _wake(
+            w: _ConfirmWaiter = waiter,
+            sr: dict[str, Any] | None = settings_result,
+            srs: Mapping[str, Any] | None = settings_results,
+        ) -> None:
+            _merge_pushed_results(w.pushed, sr, srs)
+            w.event.set()
+
+        if running is waiter.loop:
+            _wake()
+        else:
+            with contextlib.suppress(RuntimeError):
+                waiter.loop.call_soon_threadsafe(_wake)
 
 
 Publisher = Callable[[str, str, "dict[str, Any] | None"], None]
@@ -628,6 +724,7 @@ class SettingsApplier:
         sleep: Callable[[float], Awaitable[Any]] | None = None,
         budget: float | None = None,
         max_in_flight: int = MAX_IN_FLIGHT,
+        max_warm_in_flight: int = MAX_WARM_IN_FLIGHT,
         update_stopping: Callable[[], bool] | None = None,
     ) -> None:
         self.store = IntentStore(config_dir)
@@ -637,6 +734,7 @@ class SettingsApplier:
         self._sleep = sleep
         self._budget = budget
         self._limit = asyncio.Semaphore(max_in_flight)
+        self._warm_limit = asyncio.Semaphore(max_warm_in_flight)
         self._sessions: dict[str, _SessionState] = {}
         self._closed = False
         self._update_stopping = update_stopping
@@ -646,7 +744,11 @@ class SettingsApplier:
         _ACTIVE_APPLIERS.add(self)
 
     def notify_session(
-        self, session_id: str, settings_result: dict[str, Any] | None = None
+        self,
+        session_id: str,
+        settings_result: dict[str, Any] | None = None,
+        *,
+        settings_results: Mapping[str, Any] | None = None,
     ) -> None:
         """Push-wake a pending confirmation wait for ``session_id``."""
         if self._closed:
@@ -658,6 +760,7 @@ class SettingsApplier:
         def _signal() -> None:
             if settings_result is not None:
                 state.last_settings_result = dict(settings_result)
+            _merge_pushed_results(state.last_settings_results, settings_result, settings_results)
             state.confirm_pushed = True
             state.wake.set()
 
@@ -688,8 +791,10 @@ class SettingsApplier:
     async def _load(self, session_id: str) -> dict[str, Any]:
         return await asyncio.to_thread(self.store.load, session_id)
 
-    async def _save(self, session_id: str, document: Mapping[str, Any]) -> None:
-        await asyncio.to_thread(self.store.save, session_id, dict(document))
+    async def _save(
+        self, session_id: str, document: Mapping[str, Any], *, durable: bool = True
+    ) -> None:
+        await asyncio.to_thread(self.store.save, session_id, dict(document), durable=durable)
 
     async def submit(
         self,
@@ -979,9 +1084,22 @@ class SettingsApplier:
         return 0.0
 
     async def _update(
-        self, session_id: str, kind: str, generation: int, mutate: Callable[[dict[str, Any]], None]
+        self,
+        session_id: str,
+        kind: str,
+        generation: int,
+        mutate: Callable[[dict[str, Any]], None],
+        *,
+        durable: bool | None = None,
     ) -> dict[str, Any] | None:
-        """Apply ``mutate`` to slot ``kind`` iff its generation is still ``generation``."""
+        """Apply ``mutate`` to slot ``kind`` iff its generation is still ``generation``.
+
+        When ``durable`` is ``None``, only terminal state transitions
+        (``applied``, ``failed``, ``superseded``) pay an ``os.fsync()``.
+        Transient intermediate updates (``applying``, ``queued_next_step``,
+        ``waiting_idle``, retry backoff) still write atomically via temp +
+        ``os.replace`` and are already reset to ``pending`` by ``recover()``.
+        """
         state = self._state(session_id)
         async with state.lock:
             document = await self._load(session_id)
@@ -990,7 +1108,12 @@ class SettingsApplier:
                 return None
             mutate(slot)
             slot["updated_at"] = _iso(self.clock())
-            await self._save(session_id, document)
+            is_durable = (
+                slot.get("state") in {"applied", "failed", "superseded"}
+                if durable is None
+                else durable
+            )
+            await self._save(session_id, document, durable=is_durable)
         self._emit(session_id, kind, slot)
         return slot
 
@@ -1052,8 +1175,25 @@ class SettingsApplier:
             if pending_effort is not None:
                 effort = pending_effort[1]
 
-        await self._update(session_id, kind, generation, lambda s: s.update(state="applying"))
-        async with self._limit:
+        is_warm_probe = getattr(self.driver, "is_warm", None)
+        use_warm = False
+        if callable(is_warm_probe):
+            try:
+                use_warm = bool(is_warm_probe(session_id, kind))
+            except Exception:  # noqa: BLE001
+                use_warm = False
+        semaphore = self._warm_limit if use_warm else self._limit
+        async with semaphore:
+            # Transition to "applying" only once a slot is actually acquired so
+            # requests parked behind slow cold/mesh operations do not appear
+            # stalled in "Applying...".
+            await self._update(
+                session_id,
+                kind,
+                generation,
+                lambda s: s.update(state="applying"),
+                durable=False,
+            )
             self.in_flight += 1
             self.peak_in_flight = max(self.peak_in_flight, self.in_flight)
             try:
@@ -1076,12 +1216,8 @@ class SettingsApplier:
             except Exception:  # noqa: BLE001 — poll again, never strand applying
                 after = Current()
             target = {**slot, "effort": effort} if kind == "model" else slot
-            result = after.settings_result
-            confirmed_result = (
-                result
-                and result.get("request_id") == slot["request_id"]
-                and result.get("ok") is True
-            )
+            result = after.result_for(kind, slot["request_id"])
+            confirmed_result = bool(result and result.get("ok") is True)
             if not self._confirmed(kind, target, after) and not confirmed_result:
                 outcome = Outcome("queued")
             elif (
@@ -1271,14 +1407,19 @@ class SettingsApplier:
             current = await self.driver.current(session_id)
         except Exception:  # noqa: BLE001
             current = Current()
-        result = current.settings_result
-        pushed = state.last_settings_result
-        if (
-            (not result or result.get("request_id") != slot["request_id"])
-            and isinstance(pushed, dict)
-            and pushed.get("request_id") == slot["request_id"]
-        ):
-            result = pushed
+        req_id = str(slot["request_id"])
+        result = current.result_for(kind, req_id)
+        if result is None:
+            # Check per-kind and request_id-keyed pushed results so concurrent
+            # model + effort confirmations never clobber each other.
+            pushed_map = state.last_settings_results
+            candidate = pushed_map.get(f"req:{req_id}") or pushed_map.get(kind)
+            if isinstance(candidate, dict) and candidate.get("request_id") == req_id:
+                result = candidate
+            else:
+                pushed = state.last_settings_result
+                if isinstance(pushed, dict) and pushed.get("request_id") == req_id:
+                    result = pushed
         if result and result.get("request_id") == slot["request_id"]:
             if result.get("ok") is False:
                 await self._settle(
@@ -1439,6 +1580,80 @@ class BridgeDriver:
     def __init__(self, pool_of: Callable[[], Any]) -> None:
         self._pool_of = pool_of
 
+    def is_warm(self, session_id: str, kind: str) -> bool:
+        """True when ``(session_id, kind)`` can apply without slow boot/mesh IO.
+
+        Already-attached local live runtimes and cold local sessions eligible
+        for direct disk persistence run on the dedicated ``MAX_WARM_IN_FLIGHT``
+        lane so 4 slow cold boots, mesh peer switches, or ``cwd`` moves cannot
+        starve interactive local model/effort/fast picks.
+        """
+        if kind not in {"model", "effort", "fast"}:
+            return False
+        pool = self._pool_of()
+        bridge = getattr(pool, "bridges", {}).get(session_id)
+        if bridge is not None:
+            if getattr(bridge, "remote_row", None) is not None:
+                return False
+            if getattr(getattr(bridge, "remote", None), "_client", None) is not None:
+                return True
+        root = getattr(pool, "root", None)
+        if root is None:
+            return False
+        root_path = Path(root)
+        if not (root_path / "sessions" / session_id / "transcript.jsonl").is_file():
+            return False
+        from local_operator.resume import live_runtime_pid
+
+        return live_runtime_pid(root_path, session_id, check_zombie=False) is None
+
+    @staticmethod
+    def _live_bridge_reading(bridge: Any) -> dict[str, Any] | None:
+        """Read thin in-memory settings fields from an already-attached bridge."""
+        remote = getattr(bridge, "remote", None)
+        if remote is None:
+            return None
+        try:
+            reader = getattr(remote, "settings_reading", None)
+            if callable(reader):
+                reading = reader()
+                return reading if isinstance(reading, dict) else None
+            state = remote.frontend_state
+        except RuntimeError:
+            return None
+        spec = getattr(state, "selected_model", None) or getattr(state, "effective_model", None)
+        result = getattr(state, "settings_result", None)
+        if result is not None and hasattr(result, "model_dump"):
+            result = result.model_dump()
+        raw_results = getattr(state, "settings_results", None)
+        per_kind: dict[str, dict[str, Any]] = {}
+        if isinstance(raw_results, Mapping):
+            for k, v in raw_results.items():
+                if not isinstance(k, str) or v is None:
+                    continue
+                if hasattr(v, "model_dump"):
+                    dumped = v.model_dump()
+                    if isinstance(dumped, dict):
+                        per_kind[k] = dumped
+                elif isinstance(v, Mapping):
+                    per_kind[k] = dict(v)
+        model: str | None = None
+        effort: str | None = None
+        fast: bool | None = None
+        if spec is not None:
+            model = f"{spec.provider}/{spec.model_id}"
+            raw_effort = getattr(spec, "reasoning_effort", None)
+            effort = str(raw_effort) if raw_effort else None
+            raw_fast = getattr(spec, "fast_mode", None)
+            fast = bool(raw_fast) if raw_fast is not None else None
+        return {
+            "model": model,
+            "effort": effort,
+            "fast": fast,
+            "settings_result": result,
+            "settings_results": per_kind or None,
+        }
+
     async def current(self, session_id: str) -> Current:
         from local_operator.server.utils.desktop_sessions import (
             read_desktop_marker,
@@ -1455,6 +1670,22 @@ class BridgeDriver:
             # default — answering it would validate an effort against the wrong
             # model's ladder and never confirm a pick that landed on the owner.
             return self._peer_current(pool, session_id)
+
+        # Check live attached in-memory state FIRST so confirmation never pays
+        # ``read_model_selection()``'s 700ms+ backward transcript scan when
+        # ``tail-anchor.v1.json`` lags a recent append.
+        bridge = getattr(pool, "bridges", {}).get(session_id)
+        live_reading = self._live_bridge_reading(bridge) if bridge is not None else None
+        if live_reading is not None and live_reading.get("model") is not None:
+            marker = await asyncio.to_thread(read_desktop_marker, directory) or {}
+            return Current(
+                model=live_reading.get("model"),
+                effort=live_reading.get("effort"),
+                fast=live_reading.get("fast"),
+                cwd=marker.get("cwd"),
+                settings_result=live_reading.get("settings_result"),
+                settings_results=live_reading.get("settings_results"),
+            )
 
         def read() -> Current:
             marker = read_desktop_marker(directory) or {}
@@ -1486,29 +1717,21 @@ class BridgeDriver:
             )
 
         current = await asyncio.to_thread(read)
-        bridge = pool.bridges.get(session_id)
-        if bridge is not None and bridge.remote is not None:
-            # Only read an ALREADY ATTACHED bridge, never acquire one for a GET
-            # or confirmation poll. Prefer the thin settings_reading() accessor
-            # so polling avoids cloning the full frontend_state roster.
-            try:
-                reader = getattr(bridge.remote, "settings_reading", None)
-                if callable(reader):
-                    reading = reader()
-                    result = reading.get("settings_result") if isinstance(reading, dict) else None
-                else:
-                    raw = getattr(bridge.remote.frontend_state, "settings_result", None)
-                    result = (
-                        raw.model_dump() if raw is not None and hasattr(raw, "model_dump") else raw
-                    )
-                if result is not None:
-                    current = Current(**{**current.__dict__, "settings_result": result})
-            except RuntimeError:
-                pass  # cold / not yet synchronized; the journal is sufficient
+        if live_reading is not None and (
+            live_reading.get("settings_result") is not None
+            or live_reading.get("settings_results") is not None
+        ):
+            current = Current(
+                **{
+                    **current.__dict__,
+                    "settings_result": live_reading.get("settings_result"),
+                    "settings_results": live_reading.get("settings_results"),
+                }
+            )
         return current
 
-    @staticmethod
-    def _peer_current(pool: Any, session_id: str) -> Current:
+    @classmethod
+    def _peer_current(cls, pool: Any, session_id: str) -> Current:
         """The owner's own selection, as the attached peer bridge last received it.
 
         Only an ALREADY resident bridge is read (the same rule as the local arm's
@@ -1520,36 +1743,15 @@ class BridgeDriver:
         cwd picks are refused for peers at the POST.
         """
         bridge = getattr(pool, "bridges", {}).get(session_id)
-        remote = getattr(bridge, "remote", None)
-        if remote is None:
+        reading = cls._live_bridge_reading(bridge) if bridge is not None else None
+        if reading is None:
             return Current()
-        try:
-            reader = getattr(remote, "settings_reading", None)
-            if callable(reader):
-                reading = reader()
-                if isinstance(reading, dict):
-                    return Current(
-                        model=reading.get("model"),
-                        effort=reading.get("effort"),
-                        fast=reading.get("fast"),
-                        settings_result=reading.get("settings_result"),
-                    )
-            state = remote.frontend_state
-        except RuntimeError:
-            return Current()
-        spec = getattr(state, "selected_model", None) or getattr(state, "effective_model", None)
-        result = getattr(state, "settings_result", None)
-        if result is not None and hasattr(result, "model_dump"):
-            result = result.model_dump()
-        if spec is None:
-            return Current(settings_result=result)
-        effort = getattr(spec, "reasoning_effort", None)
-        fast = getattr(spec, "fast_mode", None)
         return Current(
-            model=f"{spec.provider}/{spec.model_id}",
-            effort=str(effort) if effort else None,
-            fast=bool(fast) if fast is not None else None,
-            settings_result=result,
+            model=reading.get("model"),
+            effort=reading.get("effort"),
+            fast=reading.get("fast"),
+            settings_result=reading.get("settings_result"),
+            settings_results=reading.get("settings_results"),
         )
 
     @staticmethod
@@ -1575,16 +1777,38 @@ class BridgeDriver:
             async with pool.session(session_id) as bridge:
                 if kind == "cwd":
                     return await self._move(bridge, str(value))
+                is_peer = getattr(bridge, "remote_row", None) is not None
                 remote = bridge.remote
+                root = getattr(pool, "root", None)
+                # Cold/parked local session fast path: persist the selection
+                # directly to ``transcript.jsonl`` under ``SessionLease``
+                # without spawning a 30s+ runtime just to flip model/effort/fast.
+                if (
+                    not is_peer
+                    and kind in {"model", "effort", "fast"}
+                    and root is not None
+                    and getattr(remote, "_client", None) is None
+                ):
+                    cold_outcome = await asyncio.to_thread(
+                        _try_apply_cold_local,
+                        Path(root),
+                        session_id,
+                        kind,
+                        value,
+                        effort,
+                    )
+                    if cold_outcome is not None:
+                        return cold_outcome
                 if remote is None:
                     return Outcome("retry", "runtime_unreachable", "")
                 await remote.bind_runtime()
                 client = remote._client
                 if client is None:
                     return Outcome("retry", "runtime_unreachable", "")
-                if getattr(bridge, "remote_row", None) is not None:
+                if is_peer:
                     owner_call = True
                     return await self._apply_on_peer(remote, client, kind, value, effort)
+                outcome: Outcome
                 if kind == "model":
                     # Retain the routed model admission check (older owners may
                     # lack it), but send ONE set_model frame so effort lands
@@ -1596,14 +1820,14 @@ class BridgeDriver:
                         kwargs["effort"] = effort
                     owner_call = True
                     detail = await client.set_model(provider, model_id, **kwargs)
-                    return Outcome("queued" if detail == "queued" else "applied")
-                if kind == "effort":
+                    outcome = Outcome("queued" if detail == "queued" else "applied")
+                elif kind == "effort":
                     owner_call = True
                     detail = await client.set_effort(
                         str(value), **self._deferred(client.set_effort, request_id)
                     )
-                    return Outcome("queued" if detail == "queued" else "applied")
-                if kind == "fast":
+                    outcome = Outcome("queued" if detail == "queued" else "applied")
+                elif kind == "fast":
                     kwargs = self._deferred(client.slash_result, request_id)
                     owner_call = True
                     if kwargs:
@@ -1612,8 +1836,25 @@ class BridgeDriver:
                         )
                     else:
                         payload = await remote.route_shared_slash("fast", "on" if value else "off")
-                    return _slash_outcome("fast", payload, requested=value)
-                return Outcome("terminal", "unknown_kind", kind)
+                    outcome = _slash_outcome("fast", payload, requested=value)
+                else:
+                    return Outcome("terminal", "unknown_kind", kind)
+                if (
+                    outcome.status == "queued"
+                    and root is not None
+                    and isinstance(getattr(bridge, "users", None), int)
+                    and bridge.users <= 1
+                ):
+                    # No other SSE viewer holds this bridge open: keep the
+                    # socket attached briefly so a fast push-woken
+                    # ``settings_result`` (including ``ok=False`` refusals)
+                    # settles immediately instead of falling into a 60s poll.
+                    settled = await self._await_detached_confirm(
+                        Path(root), session_id, kind, request_id, bridge
+                    )
+                    if settled is not None:
+                        return settled
+                return outcome
         except asyncio.CancelledError:
             raise
         except Exception as error:  # noqa: BLE001 — every result is persisted
@@ -1718,6 +1959,225 @@ class BridgeDriver:
                 return Outcome("exclusive", "move_exclusive", text)
             return Outcome("terminal", "move_refused", text)
         return Outcome("applied")
+
+    @classmethod
+    async def _await_detached_confirm(
+        cls,
+        root: Path,
+        session_id: str,
+        kind: str,
+        request_id: str,
+        bridge: Any,
+        *,
+        timeout_s: float = _DETACHED_CONFIRM_HOLD_S,
+    ) -> Outcome | None:
+        """Hold an otherwise-unviewed bridge open briefly for push-woken confirmation."""
+        loop = asyncio.get_running_loop()
+        event = asyncio.Event()
+        key = (str(root), session_id)
+        entry = _ConfirmWaiter(loop=loop, event=event)
+        pushed = entry.pushed
+
+        def _extract() -> Outcome | None:
+            candidate = pushed.get(f"req:{request_id}") or pushed.get(kind)
+            if not (isinstance(candidate, Mapping) and candidate.get("request_id") == request_id):
+                reading = cls._live_bridge_reading(bridge)
+                if reading is not None:
+                    cur = Current(
+                        settings_result=reading.get("settings_result"),
+                        settings_results=reading.get("settings_results"),
+                    )
+                    candidate = cur.result_for(kind, request_id)
+                else:
+                    candidate = None
+            if not (isinstance(candidate, Mapping) and candidate.get("request_id") == request_id):
+                return None
+            if candidate.get("ok") is True:
+                return Outcome("applied", owner_confirmed=True)
+            if candidate.get("ok") is False:
+                return Outcome(
+                    "terminal",
+                    str(candidate.get("code") or "refused"),
+                    str(candidate.get("message") or ""),
+                )
+            return None
+
+        with _CONFIRM_WAITERS_LOCK:
+            _CONFIRM_WAITERS.setdefault(key, set()).add(entry)
+        try:
+            deadline = time.monotonic() + timeout_s
+            while True:
+                found = _extract()
+                if found is not None:
+                    return found
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                event.clear()
+                # Re-check after clearing so a wake racing the clear cannot stall.
+                found = _extract()
+                if found is not None:
+                    return found
+                try:
+                    await asyncio.wait_for(event.wait(), timeout=remaining)
+                except asyncio.TimeoutError:
+                    return _extract()
+        finally:
+            with _CONFIRM_WAITERS_LOCK:
+                waiters = _CONFIRM_WAITERS.get(key)
+                if waiters is not None:
+                    waiters.discard(entry)
+                    if not waiters:
+                        _CONFIRM_WAITERS.pop(key, None)
+
+
+def _try_apply_cold_local(
+    root: Path,
+    session_id: str,
+    kind: str,
+    value: Any,
+    effort: str | None,
+) -> Outcome | None:
+    """Persist ``model``/``effort``/``fast`` directly on a cold local session.
+
+    Returns ``None`` whenever a runtime is live, booting, or holds the session
+    lease (so the caller falls through to the normal live socket switch), or
+    when the session lacks a plain ``transcript.jsonl`` journal. Preserves the
+    exact ``version=2`` ``selected_model`` custom row written by
+    ``Session._persist_selected_model`` and preserves the journal inode via
+    ``O_APPEND`` (zero 660 MB transcript load, zero rewrite).
+    """
+    if kind not in {"model", "effort", "fast"}:
+        return None
+    directory = root / "sessions" / session_id
+    transcript_path = directory / "transcript.jsonl"
+    if not transcript_path.is_file():
+        return None
+    from local_operator.resume import live_runtime_pid
+    from local_operator.session_lease import (
+        SessionLeaseHeldError,
+        acquire_session_lease,
+    )
+
+    if live_runtime_pid(root, session_id) is not None:
+        return None
+    try:
+        lease = acquire_session_lease(directory)
+    except (SessionLeaseHeldError, OSError):
+        return None
+    try:
+        # Re-check after acquiring the lease in case another PID registered a
+        # live runtime concurrently (ignore our own PID written into the lease mirror).
+        owner_pid = live_runtime_pid(root, session_id)
+        if owner_pid is not None and owner_pid != os.getpid():
+            return None
+        from local_operator.server.utils.desktop_sessions import (
+            read_desktop_marker,
+            stored_draft_model,
+        )
+        from local_operator.session.cold_model import configured_model_pair
+        from local_operator.session.model_selection import (
+            SELECTED_MODEL_CUSTOM_TYPE,
+            SELECTION_VERSION,
+            read_model_selection,
+        )
+        from local_operator.session.transcript import ENTRY_CUSTOM, TranscriptEntry
+
+        selection = read_model_selection(directory, read_only=True)
+        if selection is not None:
+            cur_selector = selection.selector
+            cur_effort = selection.effort
+            cur_fast = bool(selection.fast)
+            cur_boot = selection.boot_selector or cur_selector
+        else:
+            marker = read_desktop_marker(directory) or {}
+            birth = stored_draft_model(marker)
+            if birth:
+                cur_selector = f"{birth['provider']}/{birth['model_id']}"
+                cur_effort = birth.get("reasoning_effort")
+                cur_fast = bool(birth.get("fast_mode", False))
+            else:
+                def_provider, def_model = configured_model_pair(root)
+                cur_selector = f"{def_provider}/{def_model}"
+                cur_effort = None
+                cur_fast = False
+            cur_boot = cur_selector
+
+        if kind == "model":
+            target = str(value).strip()
+            provider, sep, model_id = target.partition("/")
+            if not sep or not provider or not model_id:
+                return Outcome("terminal", "model_unknown", target)
+            from local_operator.model.configure import ModelSelectionRefused
+            from local_operator.providers.registry import get_provider_definition
+            from local_operator.session.model_admission import (
+                native_chat_provider_ids,
+                require_owner_provider,
+            )
+
+            cur_provider = cur_selector.partition("/")[0] if "/" in cur_selector else ""
+            established = {cur_provider} if cur_provider else set()
+            try:
+                require_owner_provider(
+                    provider,
+                    established=established,
+                    native=native_chat_provider_ids(),
+                )
+            except ModelSelectionRefused as exc:
+                return Outcome("terminal", "model_unknown", exc.message)
+            defn = get_provider_definition(provider)
+            if defn is not None and (defn.decision_only or defn.speech_only or defn.media_only):
+                return Outcome("terminal", "model_unknown", target)
+            next_selector = target
+            next_effort = effort if effort is not None else cur_effort
+            # Switching models resets fast mode to off unless staying on the same selector.
+            next_fast = cur_fast if cur_selector == next_selector else False
+            next_boot = cur_boot
+        elif kind == "effort":
+            next_selector = cur_selector
+            next_effort = str(value)
+            next_fast = cur_fast
+            next_boot = cur_boot
+        else:
+            next_selector = cur_selector
+            next_effort = cur_effort
+            next_fast = bool(value)
+            next_boot = cur_boot
+
+        payload = {
+            "version": SELECTION_VERSION,
+            "selector": next_selector,
+            "effort": next_effort,
+            "fast": next_fast,
+            "boot": next_boot,
+        }
+        entry = TranscriptEntry(
+            id=uuid.uuid4().hex,
+            ts=time.time(),
+            type=ENTRY_CUSTOM,
+            payload={"custom_type": SELECTED_MODEL_CUSTOM_TYPE, "details": payload},
+        )
+        encoded = (entry.to_json() + "\n").encode("utf-8")
+        flags = os.O_RDWR | os.O_APPEND | getattr(os, "O_BINARY", 0)
+        fd = os.open(transcript_path, flags)
+        try:
+            st = os.fstat(fd)
+            if st.st_size > 0 and os.pread(fd, 1, st.st_size - 1) != b"\n":
+                encoded = b"\n" + encoded
+            view = memoryview(encoded)
+            written = 0
+            while written < len(view):
+                n = os.write(fd, view[written:])
+                if n <= 0:
+                    raise OSError("short write appending cold selected_model row")
+                written += n
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        return Outcome("applied", owner_confirmed=True)
+    finally:
+        with contextlib.suppress(OSError):
+            lease.release()
 
 
 def _still_held(root: Path, session_id: str) -> bool:

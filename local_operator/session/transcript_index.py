@@ -692,9 +692,7 @@ class SourceProjectionViews:
             out._add_fact(fact, cow_lists=None)
         return out
 
-    def _add_fact(
-        self, fact: dict[str, Any], cow_lists: set[tuple[str, str]] | None
-    ) -> None:
+    def _add_fact(self, fact: dict[str, Any], cow_lists: set[tuple[str, str]] | None) -> None:
         id_, seq = fact["id"], fact["seq"]
         if id_ in self.by_id:
             self.duplicates.add(id_)
@@ -6480,13 +6478,10 @@ async def checkpoints_view(
         task, started = start_refresh(config_dir, session_id)
         if started:
             task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
-            payable = (
-                hydration_bytes <= _PROBE_HYDRATION_HOLD_BYTES
-                and scan_payable_in_budget(
-                    journal_st.st_size if journal_st is not None else None,
-                    has_previous=True,
-                    wait_s=wait_s,
-                )
+            payable = hydration_bytes <= _PROBE_HYDRATION_HOLD_BYTES and scan_payable_in_budget(
+                journal_st.st_size if journal_st is not None else None,
+                has_previous=True,
+                wait_s=wait_s,
             )
             if payable and not refresh_paused_for_paint(config_dir, session_id):
                 done, _pending = await asyncio.wait({task}, timeout=wait_s)

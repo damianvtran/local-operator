@@ -870,10 +870,7 @@ def _fresh_build(
         _exec_chunked(
             db,
             "INSERT INTO checkpoints VALUES (?,?,?,?)",
-            (
-                (n, c.id, c.seq, _packed(c.to_payload()))
-                for n, c in enumerate(index.checkpoints)
-            ),
+            ((n, c.id, c.seq, _packed(c.to_payload())) for n, c in enumerate(index.checkpoints)),
             yield_to,
         )
         yield_to()
