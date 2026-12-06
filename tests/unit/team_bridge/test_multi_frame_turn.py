@@ -11,6 +11,7 @@ import asyncio
 import hashlib
 import sqlite3
 import time
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -125,7 +126,7 @@ def _budget(size: int = 200_000) -> BodyBudget:
 
 
 def _state(tmp_path: Path, message_id: str) -> dict[str, Any]:
-    with sqlite3.connect(state_db_path(tmp_path)) as conn:
+    with closing(sqlite3.connect(state_db_path(tmp_path))) as conn, conn:
         conn.row_factory = sqlite3.Row
         row = conn.execute(
             "SELECT * FROM body_reservations WHERE message_id = ?", (message_id,)
@@ -281,7 +282,7 @@ def test_a_partial_claim_loss_drops_only_that_member(tmp_path) -> None:
     batch = _batch(tmp_path)
     assert _open(batch)
     batch.transform([Message.user("wake")])
-    with sqlite3.connect(state_db_path(tmp_path)) as conn:
+    with closing(sqlite3.connect(state_db_path(tmp_path))) as conn, conn:
         conn.execute(
             "UPDATE body_reservations SET claim_token = 'pt:stolen' WHERE message_id = ?",
             (ids[1],),
@@ -333,7 +334,7 @@ def test_a_failing_digest_row_retires_after_two_attempts_never_pending(tmp_path)
         row = _state(tmp_path, ambient)
         assert row["state"] == ("deferred" if attempt == 1 else "retired")
         assert row["state"] != "pending"
-        with sqlite3.connect(state_db_path(tmp_path)) as conn:
+        with closing(sqlite3.connect(state_db_path(tmp_path))) as conn, conn:
             conn.execute(
                 "UPDATE body_reservations SET state = 'retired' WHERE message_id = ?", (_mid(n),)
             )

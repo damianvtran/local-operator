@@ -7,6 +7,7 @@ import hashlib
 import json
 import sqlite3
 import time
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -975,14 +976,14 @@ def test_v2_store_migrates_additively_preserving_owner_and_tuple(tmp_path) -> No
         )
         is None
     )
-    conn = sqlite3.connect(state_db_path(tmp_path))
     # The stamp is CURRENT, never a literal: this test asserts that a v2 store
     # migrates to head, and the head moved to v8 with the BODY reservation
     # table. A hard-coded "7" would pin an older head and fail on every
     # additive schema bump while proving nothing about the migration.
-    assert conn.execute("SELECT value FROM schema_meta WHERE key='schema_version'").fetchone() == (
-        str(SCHEMA_VERSION),
-    )
+    with closing(sqlite3.connect(state_db_path(tmp_path))) as conn:
+        assert conn.execute(
+            "SELECT value FROM schema_meta WHERE key='schema_version'"
+        ).fetchone() == (str(SCHEMA_VERSION),)
 
 
 def test_allow_receipt_with_categories_is_corrupt_not_cached(tmp_path) -> None:
@@ -1571,7 +1572,7 @@ def test_finish_refuses_field_mutation_with_matching_revision(tmp_path) -> None:
         ("logical", "rev-1|f|e", "proof_corrupt"),
         ("approved", ["qa-default", "sneaked-in"], "attempt_mismatch"),
     ):
-        with _sqlite3.connect(db) as conn:
+        with closing(_sqlite3.connect(db)) as conn, conn:
             raw = conn.execute(
                 "SELECT fingerprint FROM screening_attempts WHERE attempt_id = ? "
                 "AND kind = 'logical'",
@@ -1600,7 +1601,7 @@ def test_finish_refuses_field_mutation_with_matching_revision(tmp_path) -> None:
                 "AND kind = 'logical'",
                 (mutated, attempt),
             )
-        with _sqlite3.connect(db) as conn:
+        with closing(_sqlite3.connect(db)) as conn, conn:
             spent_before = conn.execute(
                 "SELECT COUNT(*) FROM screening_attempts WHERE kind IN ('physical', 'http')"
             ).fetchone()[0]
@@ -1617,7 +1618,7 @@ def test_finish_refuses_field_mutation_with_matching_revision(tmp_path) -> None:
             )
         assert err.value.code == expected_code, (field, err.value.code)
         assert "re-derive" in str(err.value), (field, str(err.value))
-        with _sqlite3.connect(db) as conn:
+        with closing(_sqlite3.connect(db)) as conn, conn:
             receipts = conn.execute("SELECT COUNT(*) FROM screening_receipts").fetchone()[0]
             spent_after = conn.execute(
                 "SELECT COUNT(*) FROM screening_attempts WHERE kind IN ('physical', 'http')"
@@ -1625,7 +1626,7 @@ def test_finish_refuses_field_mutation_with_matching_revision(tmp_path) -> None:
         assert receipts == 0
         assert spent_after == spent_before  # spent counts stay exactly as charged
         # restore the exact record for the next arm
-        with _sqlite3.connect(db) as conn:
+        with closing(_sqlite3.connect(db)) as conn, conn:
             conn.execute(
                 "UPDATE screening_attempts SET fingerprint = ? WHERE attempt_id = ? "
                 "AND kind = 'logical'",
@@ -1714,7 +1715,7 @@ def test_first_bind_refuses_zero_digest(tmp_path) -> None:
         store.bind_attempt_fingerprint(owner, attempt_id=attempt, fingerprint="0" * 64, job=job)
     assert err.value.code == "attempt_mismatch"
     db = state_db_path(tmp_path)
-    with _sqlite3.connect(db) as conn:
+    with closing(_sqlite3.connect(db)) as conn, conn:
         raw = conn.execute(
             "SELECT fingerprint FROM screening_attempts WHERE attempt_id = ? "
             "AND kind = 'logical'",
@@ -1807,7 +1808,7 @@ def test_bound_registration_corruption_refused_at_reservation(tmp_path) -> None:
         exact.replace('"revision":"rev-1"', '"revision":"rev-1","extra":"x"'),
     ]
     for raw in tampered:
-        with _sqlite3.connect(db) as conn:
+        with closing(_sqlite3.connect(db)) as conn, conn:
             conn.execute(
                 "UPDATE screening_attempts SET fingerprint = ? WHERE attempt_id = ? "
                 "AND kind = 'logical'",
@@ -1815,7 +1816,7 @@ def test_bound_registration_corruption_refused_at_reservation(tmp_path) -> None:
             )
         with pytest.raises(StoreRefused):
             store.reserve_screening_dispatch(owner, message_id="bmsg_1", job=job, turn=turn)
-        with _sqlite3.connect(db) as conn:
+        with closing(_sqlite3.connect(db)) as conn, conn:
             physical = conn.execute(
                 "SELECT COUNT(*) FROM screening_attempts WHERE attempt_id = ? "
                 "AND kind = 'physical'",
@@ -1938,7 +1939,7 @@ def test_legacy_floor_row_is_read_and_reconciled(tmp_path) -> None:
     store, owner = _setup(tmp_path)
     legacy_key = _store_mod._owner_key(owner)
     db = state_db_path(tmp_path)
-    with _sqlite3.connect(db) as conn:
+    with closing(_sqlite3.connect(db)) as conn, conn:
         conn.execute(
             "INSERT OR REPLACE INTO text_floors "
             "(owner_key, hub, kind, version, sha256, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
@@ -1954,7 +1955,7 @@ def test_legacy_floor_row_is_read_and_reconciled(tmp_path) -> None:
     assert store.text_floor(owner, "guidance") == ("bridge-guidance-v1", "a" * 64)
     store.advance_text_floors(owner, [("guidance", "bridge-guidance-v2", "b" * 64)])
     assert store.text_floor(owner, "guidance") == ("bridge-guidance-v2", "b" * 64)
-    with _sqlite3.connect(db) as conn:
+    with closing(_sqlite3.connect(db)) as conn, conn:
         legacy = conn.execute(
             "SELECT COUNT(*) FROM text_floors WHERE owner_key = ?", (legacy_key,)
         ).fetchone()[0]
@@ -2064,7 +2065,7 @@ def test_live_identity_refuses_logout_and_same_row_switch(tmp_path) -> None:
         canonical_base_url="https://api.radienthq.com/v1",
     )
     _asyncio.run(_scheduler._verify_live_identity(owner, auth, tmp_path))
-    with _sqlite3.connect(tmp_path / "auth.db") as conn:
+    with closing(_sqlite3.connect(tmp_path / "auth.db")) as conn, conn:
         data = _json.loads(
             conn.execute("SELECT data FROM auth_credentials WHERE id = ?", (row.id,)).fetchone()[0]
         )
@@ -2255,7 +2256,7 @@ def test_breaker_open_hold_names_the_failure_that_broke_the_breaker(tmp_path) ->
     out = _run(owner, tmp_path, runner, item=_item(message_id="bmsg_q9"))
 
     assert out.hold_code == "breaker_open" and runner.calls == []
-    with sqlite3.connect(state_db_path(tmp_path)) as db:
+    with closing(sqlite3.connect(state_db_path(tmp_path))) as db, db:
         assert db.execute(
             "SELECT hold_code, failure_class FROM screening_holds WHERE message_id = ?",
             ("bmsg_q9",),

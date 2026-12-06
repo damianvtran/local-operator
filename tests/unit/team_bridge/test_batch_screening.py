@@ -27,6 +27,7 @@ import hashlib
 import itertools
 import sqlite3
 import time
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -1209,7 +1210,7 @@ def test_a_cache_hit_never_mints_a_receipt_for_a_message_screened_otherwise(
     store.persist_hold(owner, "bmsg_3", "provider_error", retry_at=0.0)
     assert _single(owner, tmp_path, runner, _item(body="ack", message_id="bmsg_3")).receipt
     assert store.screening_hold(owner, "bmsg_3") is None, "the hit's receipt clears its hold"
-    with sqlite3.connect(state_db_path(tmp_path)) as conn:
+    with closing(sqlite3.connect(state_db_path(tmp_path))) as conn, conn:
         count = conn.execute(
             "SELECT COUNT(*) FROM screening_receipts WHERE body_sha256 = ?",
             (hashlib.sha256(b"ack").hexdigest(),),
@@ -1335,7 +1336,7 @@ def test_the_verdict_acted_on_is_the_verdict_recorded(tmp_path: Path) -> None:
     store, owner = _setup(tmp_path)
     runner = BatchRunner(lambda p: deliver_everything(p, default_model="")[0])
     _single(owner, tmp_path, runner, _item(body="ack", message_id="bmsg_9"))
-    with sqlite3.connect(state_db_path(tmp_path)) as conn:
+    with closing(sqlite3.connect(state_db_path(tmp_path))) as conn, conn:
         # A second current row with the other verdict, sorting FIRST by key but
         # written LATER: only reachable by a direct write (S-1b's own note).
         conn.execute(
@@ -1361,7 +1362,7 @@ def test_a_corrupt_cached_receipt_holds_as_damaged_proof(tmp_path: Path) -> None
     store, owner = _setup(tmp_path)
     runner = BatchRunner(lambda p: deliver_everything(p, default_model="")[0])
     _single(owner, tmp_path, runner, _item(body="ack", message_id="bmsg_1"))
-    with sqlite3.connect(state_db_path(tmp_path)) as conn:
+    with closing(sqlite3.connect(state_db_path(tmp_path))) as conn, conn:
         conn.execute("UPDATE screening_receipts SET categories = '[\"spam\"]'")
     result = _single(owner, tmp_path, runner, _item(body="ack", message_id="bmsg_2"))
     assert (result.disposition, result.hold_code) == ("hold", "proof_corrupt")
@@ -1383,7 +1384,7 @@ def test_a_damaged_twin_behind_a_current_hit_still_holds_as_damaged_proof(
     store, owner = _setup(tmp_path)
     runner = BatchRunner(lambda p: deliver_everything(p, default_model="")[0])
     _single(owner, tmp_path, runner, _item(body="ack", message_id="bmsg_1"))
-    with sqlite3.connect(state_db_path(tmp_path)) as conn:
+    with closing(sqlite3.connect(state_db_path(tmp_path))) as conn, conn:
         # Written LATER than the current row, so it sorts after it.
         conn.execute(
             "INSERT INTO screening_receipts SELECT owner_key, 'bmsg_9', body_sha256, "

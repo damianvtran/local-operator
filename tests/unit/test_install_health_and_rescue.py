@@ -418,6 +418,16 @@ class TestVerifyInstallRootSubprocess:
         py.write_text("#!/bin/sh\nsleep 30\n", encoding="utf-8")
         py.chmod(0o755)
 
+        # Drain cyclic garbage left by earlier tests in this xdist worker (e.g.
+        # CPython 3.13 ``sqlite3.Connection`` ``ResourceWarning``s from bare
+        # ``with sqlite3.connect(...)`` helpers; witness job 146081461304) so
+        # only warnings raised during ``verify_install_root`` are asserted.
+        # Suppressing during the pre-drain also keeps pytest's warning recorder
+        # from holding ``WarningMessage.source`` references to those objects.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", ResourceWarning)
+            gc.collect()
+
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always", ResourceWarning)
             report = verify_install_root(slow_root, timeout_s=0.1)
