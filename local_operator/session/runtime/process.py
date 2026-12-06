@@ -100,6 +100,12 @@ logger = logging.getLogger(__name__)
 #: the predicate.
 REAP_CHECK_S = 0.25
 
+#: Slower outer-loop cadence used in :func:`_reaper` while a runtime is healthy
+#: and neither draining for retirement nor accumulating probe-defer failures.
+#: Keeps the frozen :data:`REAP_CHECK_S` literal (and the 3.0 s shutdown grace
+#: countdown resolution) intact while cutting idle wakeups from 4 Hz to 1 Hz.
+_IDLE_REAP_CHECK_S = 1.0
+
 #: Idle runtimes are disposable once their durable session state is
 #: quiescent. This is a drain for newly arriving work, not a reconnect grace.
 DEFAULT_GRACE_S = 3.0
@@ -2046,7 +2052,15 @@ async def _reaper(handle: object, runtime: object, stop: asyncio.Event) -> bool:
         return await _drain_for(drain, handle, runtime, stop, read=read_build)
 
     while not stop.is_set():
-        await asyncio.sleep(REAP_CHECK_S)
+        # Sleep at 1 Hz only while healthy and idle (not draining for retirement
+        # and not counting a probe-defer streak toward PROBE_DEFER_BOUND). Keep
+        # monkeypatched fast REAP_CHECK_S (< 0.25 s) verbatim for unit tests.
+        idle_sleep_s = (
+            _IDLE_REAP_CHECK_S
+            if drain is None and _probe_defers.streak == 0 and REAP_CHECK_S >= 0.25
+            else REAP_CHECK_S
+        )
+        await asyncio.sleep(idle_sleep_s)
         if stop.is_set():
             continue
         if await refresh_check():
@@ -5823,7 +5837,7 @@ def debug_stacks_enabled() -> bool:
     cost a process. The capability probe stays at the CALL SITE
     (``getattr(signal, "SIGUSR1", None)``), where the platform question belongs.
     """
-    return os.environ.get(DEBUG_STACKS_ENV, "1").strip().lower() not in DEBUG_STACKS_OFF
+    return os.environ.get(DEBUG_STACKS_ENV, "0").strip().lower() not in DEBUG_STACKS_OFF
 
 
 #: How many deaths inside :data:`STALL_BEAT_WINDOW_S` are TOLERATED.

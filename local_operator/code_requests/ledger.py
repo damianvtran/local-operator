@@ -272,6 +272,41 @@ def _write_json(path: Path, payload: Mapping[str, Any]) -> bool:
         return False
 
 
+_JSON_CACHE_MAX = 64
+_JSON_CACHE: dict[str, tuple[tuple[int, int, int], dict[str, Any]]] = {}
+_JSON_CACHE_LOCK = threading.Lock()
+
+
+def _read_json_cached(path: Path) -> dict[str, Any] | None:
+    """Stat-keyed ``(st_ino, st_size, st_mtime_ns)`` LRU cache for derived JSON files.
+
+    Stdlib-only. Safe across cross-process atomic writes because atomic replace
+    rotates inode/mtime_ns.
+    """
+    try:
+        st = path.stat()
+    except OSError:
+        with _JSON_CACHE_LOCK:
+            _JSON_CACHE.pop(str(path), None)
+        return None
+    stamp = (st.st_ino, st.st_size, st.st_mtime_ns)
+    key = str(path)
+    with _JSON_CACHE_LOCK:
+        hit = _JSON_CACHE.get(key)
+        if hit is not None and hit[0] == stamp:
+            # Refresh insertion order for LRU eviction.
+            _JSON_CACHE[key] = _JSON_CACHE.pop(key)
+            return hit[1]
+    data = _read_json(path)
+    if data is None:
+        return None
+    with _JSON_CACHE_LOCK:
+        if len(_JSON_CACHE) >= _JSON_CACHE_MAX and key not in _JSON_CACHE:
+            _JSON_CACHE.pop(next(iter(_JSON_CACHE)))
+        _JSON_CACHE[key] = (stamp, data)
+    return data
+
+
 def read_index(config_dir: str | Path, session_id: str) -> dict[str, Any] | None:
     """One session's derived index, or ``None`` when absent/unreadable/stale-schema."""
     try:
@@ -281,7 +316,7 @@ def read_index(config_dir: str | Path, session_id: str) -> dict[str, Any] | None
         # callers are readers, and a read has no honest way to fail loudly about someone
         # else's naming.
         return None
-    data = _read_json(path)
+    data = _read_json_cached(path)
     if data is None or data.get("schema") != INDEX_SCHEMA:
         return None
     return data
@@ -381,7 +416,7 @@ def read_cache(config_dir: str | Path, session_id: str) -> dict[str, Any] | None
         path = cache_path(config_dir, session_id)
     except ValueError:
         return None
-    data = _read_json(path)
+    data = _read_json_cached(path)
     if data is None or data.get("schema") != CACHE_SCHEMA:
         return None
     return data

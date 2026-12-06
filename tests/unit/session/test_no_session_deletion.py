@@ -5374,6 +5374,13 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "Atomically publishes this call's sibling .outcome.json.<pid>.<tid>.<rand>.tmp FILE onto "
         "<output_dir>/outcome.json in the episode output root; never sessions/.",
     ),
+    (
+        "local_operator/session/open_trace.py::_maybe_rotate_locked",
+        "os.replace",
+        "Rotates the operator-configured regular JSONL trace FILE (LOP_OPEN_TRACE) to <path>.1 "
+        "once it exceeds 16 MiB, guarded by stat.S_ISREG(st.st_mode); never renames directories "
+        "or touches sessions/.",
+    ),
 )
 
 
@@ -5671,6 +5678,8 @@ _NEAR_DISPLACERS: frozenset[str] = frozenset(
         "local_operator/session/approval_policy.py::write_override",
         # verified staging part (<root>/network/staging/files/) -> attachments/<d>.bin
         "local_operator/session/attachments.py::AttachmentStore.adopt_file",
+        # regular JSONL trace FILE (LOP_OPEN_TRACE) -> <path>.1 once > 16 MiB (S_ISREG-guarded)
+        "local_operator/session/open_trace.py::_maybe_rotate_locked",
     }
 )
 

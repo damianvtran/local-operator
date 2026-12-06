@@ -38,6 +38,7 @@ def output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 def _rows(path: Path) -> list[dict[str, Any]]:
+    open_trace.flush()
     return [json.loads(line) for line in path.read_text().splitlines()]
 
 

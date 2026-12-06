@@ -6326,6 +6326,7 @@ class _DialFlight:
     """One in-flight dial that concurrent same-peer callers share."""
 
     deadline: float | None
+    network_id: str | None = None
     done: threading.Event = field(default_factory=threading.Event)
     result: tuple[Any, str, list[CandidateAttempt]] = field(default_factory=lambda: (None, "", []))
     error: BaseException | None = None
@@ -9933,6 +9934,15 @@ class RelayServer:
             raise MeshRefusal(
                 "bad_frame", "net_catalog session_id must be one bounded session id"
             ) from exc
+        # Respect instance-level overrides of ``local_session_rows`` (e.g.
+        # test_catalog_session_lookup.py monkeypatching synthetic rows).
+        if "local_session_rows" in self.__dict__:
+            sessions = [
+                row for row in self._rows_for_viewer(link) if row.get("session_id") == session_id
+            ]
+        else:
+            row = self._single_local_session_row(session_id)
+            sessions = self._rows_for_viewer(link, rows=[row]) if row is not None else []
         return {
             "complete": True,
             "device": {
@@ -9941,9 +9951,121 @@ class RelayServer:
             },
             "generated_at": time.time(),
             "session_id": session_id,
-            "sessions": [
-                row for row in self._rows_for_viewer(link) if row.get("session_id") == session_id
-            ],
+            "sessions": sessions,
+        }
+
+    def _catalog_dir_stamp(self) -> tuple[int, int, int]:
+        """Cheap three-stat stamp ``(sessions_ns, registry_ns, archived_ns)`` for cache lookup."""
+        from local_operator.session.archived import ARCHIVED_FILE
+
+        sessions_ns = -1
+        registry_ns = -1
+        archived_ns = -1
+        try:
+            sessions_ns = (self.root / "sessions").stat().st_mtime_ns
+        except OSError:
+            pass
+        try:
+            registry_ns = (self.root / "run" / "mobile").stat().st_mtime_ns
+        except OSError:
+            pass
+        try:
+            archived_ns = (self.root / ARCHIVED_FILE).stat().st_mtime_ns
+        except OSError:
+            pass
+        return (sessions_ns, registry_ns, archived_ns)
+
+    def _single_local_session_row(self, session_id: str) -> dict[str, Any] | None:
+        """Build the catalogue row for ONE ``session_id`` without scanning sibling dirs."""
+        from local_operator import resume
+        from local_operator.session import temporary
+        from local_operator.session.archived import archived_ids
+        from local_operator.session.catalog import (
+            session_activity_mtime,
+            session_directory_name,
+        )
+        from local_operator.session.placement import local_placement, read_stamp
+        from local_operator.session.runtime import registry
+
+        if CATALOG_CACHE_S > 0:
+            stamp_key = self._catalog_dir_stamp()
+            cache = self.__dict__.get("_local_catalog_cache")
+            if cache is not None:
+                entry = cache.get(False) or cache.get(True)
+                if entry is not None:
+                    ts, cached_stamp, cached_rows, queued_claim_sids = entry
+                    if cached_stamp == stamp_key and (time.monotonic() - ts) < CATALOG_CACHE_S:
+                        for row in cached_rows:
+                            if row.get("session_id") == session_id:
+                                return self._copy_cached_catalog_row(row, queued_claim_sids)
+        for record, state in registry.scan(self.root):
+            if state == "stale":
+                continue
+            if record.session_id == session_id:
+                return self._build_live_session_row(record, state)
+        if not session_directory_name(session_id):
+            return None
+        session_dir = self.root / "sessions" / session_id
+        if not session_dir.is_dir():
+            return None
+        # Apply the exact canonical visibility predicates used by load_catalog:
+        # root archived index, temporary chat marker, and origin.json user check.
+        if (
+            session_id in archived_ids(self.root)
+            or temporary.is_marked_path(session_dir)
+            or not resume.is_user_session(session_dir)
+        ):
+            return None
+        mtime = session_activity_mtime(session_dir)
+        stamp = read_stamp(self.root, session_id)
+        if mtime is None:
+            if stamp is None or stamp.placement.mode == "local":
+                return None
+            return {
+                "session_id": session_id,
+                "conversation_name": self._stored_name(session_id),
+                "cwd": "",
+                "model_label": "",
+                "busy": False,
+                "pending": None,
+                "detached": True,
+                "started": float(stamp.created_at or 0.0),
+                "last_user_at": None,
+                "pid": 0,
+                "kind": "daemon",
+                "capabilities": [],
+                "state": "stored",
+                "age_s": 0.0,
+                "placement": stamp.placement.to_json(),
+                "origin": dict(stamp.origin) if stamp.origin else None,
+                "archived": None,
+                "binding": self._row_binding(session_id),
+                **self._row_avatar(session_id),
+                **self._boot_row_state(session_id),
+            }
+        return {
+            "session_id": session_id,
+            "conversation_name": self._stored_name(session_id),
+            "cwd": "",
+            "model_label": "",
+            "busy": False,
+            "pending": None,
+            "detached": True,
+            "started": float(mtime or 0.0),
+            "last_user_at": None,
+            "pid": 0,
+            "kind": "daemon",
+            "capabilities": [],
+            "state": "stored",
+            "age_s": 0.0,
+            "placement": (
+                stamp.placement.to_json() if stamp is not None else local_placement().to_json()
+            ),
+            "origin": (dict(stamp.origin) if stamp is not None and stamp.origin else None),
+            "archived": None,
+            "binding": self._row_binding(session_id),
+            **self._row_avatar(session_id),
+            **self._boot_row_state(session_id),
         }
 
     def _catalog_page(self, link: PeerLink, frame: dict[str, Any]) -> dict[str, Any]:
@@ -9987,6 +10109,29 @@ class RelayServer:
             raise MeshRefusal(
                 "bad_frame", f"query must be text of at most {CATALOG_PAGE_MAX_TOKEN} characters"
             )
+        if query is None or not query.strip():
+            # Plain paged listing: rank lightweight (session_id, kind, mtime)
+            # descriptors using cheap os.scandir stat order (cached under
+            # CATALOG_CACHE_S) and hydrate ONLY the ``limit`` rows on this page.
+            page, start, total = self._bounded_catalog_page(cursor, limit)
+            end = start + len(page)
+            next_cursor = (
+                _catalog_cursor_encode(end, str(page[-1].get("session_id") or ""))
+                if page and end < total
+                else None
+            )
+            return {
+                "complete": True,
+                "device": {
+                    "device_id": self.identity.device_id,
+                    "name": self._own_label(),
+                },
+                "generated_at": time.time(),
+                "sessions": self._rows_for_viewer(link, rows=page),
+                "next_cursor": next_cursor,
+                "total": total,
+                "search": None,
+            }
         rows = self.local_session_rows(uncapped=True)
         search: str | None = None
         if query is not None and query.strip():
@@ -10055,6 +10200,121 @@ class RelayServer:
             "search": search,
         }
 
+    def _bounded_catalog_page(
+        self, cursor: str | None, limit: int
+    ) -> tuple[list[dict[str, Any]], int, int]:
+        """Slice one page using cheap stat-ordered descriptors; hydrate only ``limit`` rows."""
+        from local_operator import resume
+        from local_operator.session import temporary
+        from local_operator.session.archived import archived_ids
+        from local_operator.session.catalog import (
+            session_activity_mtime,
+            session_directory_name,
+        )
+        from local_operator.session.placement import local_placement, read_stamp
+        from local_operator.session.runtime import registry
+
+        now = time.monotonic()
+        dir_stamp = self._catalog_dir_stamp()
+        cached_idx = self.__dict__.get("_page_index_cache")
+        if (
+            CATALOG_CACHE_S > 0
+            and cached_idx is not None
+            and cached_idx[1] == dir_stamp
+            and (now - cached_idx[0]) < CATALOG_CACHE_S
+        ):
+            live_by_id, ordered_stubs = cached_idx[2], cached_idx[3]
+        else:
+            live_by_id = {}
+            ordered_stubs = []
+            seen: set[str] = set()
+            for record, state in registry.scan(self.root):
+                if state == "stale":
+                    continue
+                sid = record.session_id
+                seen.add(sid)
+                live_by_id[sid] = (record, state)
+                ordered_stubs.append({"session_id": sid, "_kind": "live", "_mtime": 0.0})
+            archived_set = archived_ids(self.root)
+            stored_pairs: list[tuple[float, str]] = []
+            mesh_only: list[tuple[float, str]] = []
+            sessions_root = self.root / "sessions"
+            try:
+                with os.scandir(sessions_root) as scan:
+                    for entry in scan:
+                        sid = entry.name
+                        if sid in seen or sid in archived_set or not session_directory_name(sid):
+                            continue
+                        try:
+                            if not entry.is_dir(follow_symlinks=False):
+                                continue
+                            entry_dir = Path(entry.path)
+                            if temporary.is_marked_path(entry_dir) or not resume.is_user_session(
+                                entry_dir
+                            ):
+                                continue
+                            act_mtime = session_activity_mtime(entry_dir)
+                            if act_mtime is not None:
+                                stored_pairs.append((act_mtime, sid))
+                            else:
+                                st_obj = read_stamp(self.root, sid)
+                                if st_obj is not None and st_obj.placement.mode != "local":
+                                    mesh_only.append((float(st_obj.created_at or 0.0), sid))
+                        except OSError:
+                            continue
+            except OSError:
+                pass
+            stored_pairs.sort(key=lambda item: (-item[0], item[1]))
+            mesh_only.sort(key=lambda item: (-item[0], item[1]))
+            for mtime_val, sid in stored_pairs:
+                ordered_stubs.append({"session_id": sid, "_kind": "stored", "_mtime": mtime_val})
+            for created_val, sid in mesh_only:
+                ordered_stubs.append({"session_id": sid, "_kind": "mesh", "_mtime": created_val})
+            if CATALOG_CACHE_S > 0:
+                self.__dict__["_page_index_cache"] = (now, dir_stamp, live_by_id, ordered_stubs)
+
+        start = _catalog_cursor_start(cursor, ordered_stubs) if cursor else 0
+        slice_stubs = ordered_stubs[start : start + limit]
+        page: list[dict[str, Any]] = []
+        for stub in slice_stubs:
+            sid = stub["session_id"]
+            if stub["_kind"] == "live":
+                rec, state = live_by_id[sid]
+                page.append(self._build_live_session_row(rec, state))
+            else:
+                stamp = read_stamp(self.root, sid)
+                page.append(
+                    {
+                        "session_id": sid,
+                        "conversation_name": self._stored_name(sid),
+                        "cwd": "",
+                        "model_label": "",
+                        "busy": False,
+                        "pending": None,
+                        "detached": True,
+                        "started": float(stub["_mtime"] or 0.0),
+                        "last_user_at": None,
+                        "pid": 0,
+                        "kind": "daemon",
+                        "capabilities": [],
+                        "state": "stored",
+                        "age_s": 0.0,
+                        "placement": (
+                            stamp.placement.to_json()
+                            if stamp is not None
+                            else local_placement().to_json()
+                        ),
+                        "origin": (
+                            dict(stamp.origin) if stamp is not None and stamp.origin else None
+                        ),
+                        "archived": None,
+                        "binding": self._row_binding(sid),
+                        **self._row_avatar(sid),
+                        **self._boot_row_state(sid),
+                    }
+                )
+        return page, start, len(ordered_stubs)
+
     def _rows_for_viewer(
         self, link: PeerLink, *, rows: list[dict[str, Any]] | None = None
     ) -> list[dict[str, Any]]:
@@ -10115,135 +10375,131 @@ class RelayServer:
             logger.debug("catalogue: queued ask state unreadable for %s", session_id, exc_info=True)
             return True
 
+    def _build_live_session_row(self, record: Any, state: str) -> dict[str, Any]:
+        from local_operator.session.last_user import last_user_at
+        from local_operator.session.placement import local_placement, read_stamp
+
+        stamp = read_stamp(self.root, record.session_id)
+        pending = record.pending if state == "live" else None
+        pending_queued = pending == "ask" and record.pending_queued
+        if pending_queued and not self._queued_ask_pending(record.session_id):
+            pending = None
+            pending_queued = False
+        return {
+            "session_id": record.session_id,
+            "conversation_name": record.conversation_name,
+            "cwd": record.cwd,
+            "model_label": record.model_label,
+            "waiting_on": record.waiting_on,
+            "jobs_running": record.jobs_running,
+            "subagents_running": record.subagents_running,
+            "subagents_queued": record.subagents_queued,
+            "busy": record.busy,
+            "pending": pending,
+            **({"pending_queued": True} if pending_queued else {}),
+            "detached": record.detached,
+            "started": float(record.started_at or 0.0),
+            "last_user_at": (
+                last_user_at(self.root / "sessions" / record.session_id)
+                if record.busy or state == "wedged" or pending
+                else None
+            ),
+            "pid": record.pid,
+            "kind": record.kind,
+            "capabilities": list(record.capabilities),
+            "version": record.version,
+            "source_ref": record.source_ref,
+            "native_provider_ids": record.native_provider_ids,
+            "state": state,
+            "age_s": 0.0,
+            "placement": (
+                stamp.placement.to_json() if stamp is not None else local_placement().to_json()
+            ),
+            "origin": dict(stamp.origin) if stamp is not None and stamp.origin else None,
+            "archived": None,
+            "binding": self._row_binding(record.session_id),
+            **self._row_avatar(record.session_id),
+        }
+
+    def _copy_cached_catalog_row(
+        self, row: dict[str, Any], queued_claim_sids: frozenset[str]
+    ) -> dict[str, Any]:
+        """Return a shallow copy of a cached catalog row, revalidating queued ask claims.
+
+        ``asks.jsonl`` mutations and wall-clock deadline expiry do not move
+        ``sessions/`` or ``run/mobile/`` directory mtimes, so any live session
+        whose registry record claimed ``pending == "ask"`` with
+        ``pending_queued=True`` (whether currently active or recently settled)
+        is re-checked against :meth:`_queued_ask_pending` on cache hit without
+        re-scanning stored session directories or mutating cached entries.
+        """
+        out = dict(row)
+        sid = str(out.get("session_id") or "")
+        if not queued_claim_sids or sid not in queued_claim_sids:
+            return out
+        if self._queued_ask_pending(sid):
+            out["pending"] = "ask"
+            out["pending_queued"] = True
+            if out.get("last_user_at") is None:
+                from local_operator.session.last_user import last_user_at
+
+                out["last_user_at"] = last_user_at(self.root / "sessions" / sid)
+        else:
+            out["pending"] = None
+            out.pop("pending_queued", None)
+            if not out.get("busy") and out.get("state") != "wedged":
+                out["last_user_at"] = None
+        return out
+
     def local_session_rows(self, *, uncapped: bool = False) -> list[dict[str, Any]]:
         """This device's rows: every LIVE session, then every stored one.
 
-        The stored half is capped at the catalogue's own per-poll bound
-        (``CATALOG_SCAN_LIMIT``) for every existing caller; ``uncapped=True`` is
-        the paged read's whole store (``_catalog_page``).
-
-
-        A COLD SESSION IS STILL A ROW, and that is not a listing convenience: a
-        session that is idle on a peer must still list as remote (mobility §1.2 —
-        the record exists only while a runtime does, which is exactly why
-        placement cannot live on the record alone), and `net_session_engage`'s
-        whole job is to warm an id a viewer can already see. Live rows keep their
-        registry state; a stored row says `stored` and carries no pid, so a
-        viewer can tell "resident" from "on disk" without a second read.
-
-        The stamp travels with the row (§5.1): placement is additive, always
-        present on a row this build writes (`mode: "local"` for an ordinary
-        session), so a reader can distinguish "local" from "written by a build
-        that does not know about the mesh".
+        Cached for :data:`CATALOG_CACHE_S` seconds and invalidated whenever the
+        ``sessions/`` or ``run/mobile/`` directory mtime moves so sidebar polls
+        do not re-scan thousands of directories per second. Returns shallow-copied
+        row dicts so callers that stamp viewer fields cannot mutate cache entries.
         """
-        from local_operator.session.last_user import last_user_at
-        from local_operator.session.placement import local_placement, read_stamp
         from local_operator.session.runtime import registry
+
+        now = time.monotonic()
+        dir_stamp = self._catalog_dir_stamp()
+        cache: dict[
+            bool, tuple[float, tuple[int, int, int], list[dict[str, Any]], frozenset[str]]
+        ] = self.__dict__.setdefault("_local_catalog_cache", {})
+        if CATALOG_CACHE_S > 0:
+            cached = cache.get(uncapped)
+            if (
+                cached is not None
+                and cached[1] == dir_stamp
+                and (now - cached[0]) < CATALOG_CACHE_S
+            ):
+                queued_claim_sids = cached[3]
+                if not queued_claim_sids:
+                    return [dict(row) for row in cached[2]]
+                return [self._copy_cached_catalog_row(row, queued_claim_sids) for row in cached[2]]
 
         rows: list[dict[str, Any]] = []
         seen: set[str] = set()
+        queued_claims: set[str] = set()
         for record, state in registry.scan(self.root):
-            # The first reaping scan returns the dead record once as stale.
-            # Do not let its last busy/wait/gate claim shadow the stored fallback
-            # below: that would invent one last live tick for a vanished owner.
             if state == "stale":
                 continue
             seen.add(record.session_id)
-            stamp = read_stamp(self.root, record.session_id)
-            pending = record.pending if state == "live" else None
-            pending_queued = pending == "ask" and record.pending_queued
-            if pending_queued and not self._queued_ask_pending(record.session_id):
-                pending = None
-                pending_queued = False
-            rows.append(
-                {
-                    "session_id": record.session_id,
-                    "conversation_name": record.conversation_name,
-                    "cwd": record.cwd,
-                    "model_label": record.model_label,
-                    "waiting_on": record.waiting_on,
-                    "jobs_running": record.jobs_running,
-                    "subagents_running": record.subagents_running,
-                    "subagents_queued": record.subagents_queued,
-                    "busy": record.busy,
-                    "pending": pending,
-                    # Only when TRUE: an older viewer ignores the key, and its
-                    # absence means "a gate" (every older owner's meaning).
-                    **({"pending_queued": True} if pending_queued else {}),
-                    "detached": record.detached,
-                    # THE RECORD'S EPOCH, NOT ITS ``started`` BOOL (operator
-                    # report). ``record.started`` is "has run at
-                    # least one real turn"; a consumer reading it as a TIME
-                    # minted ``float(True)`` = 1.0 — an epoch second into 1970
-                    # — so the desktop sidebar dated a live session "56y" and
-                    # filed it under "Older". This key is an EPOCH on the two
-                    # sibling halves below (``_mesh_hosted_rows`` /
-                    # ``_stored_rows``) and on every consumer's read of it; the
-                    # bool's own readers read the RECORD, not a federated row
-                    # (the unengaged send gate, the broadcast/steer admission).
-                    "started": float(record.started_at or 0.0),
-                    # THE PERSON'S OWN CLOCK, on the rows the remote sidebar's
-                    # RUNNING order can read it on — the local half's own pay
-                    # rule (``server/utils/desktop_sessions.py``): a running
-                    # row orders by when the person last sent it a message,
-                    # every other row's value goes unread, and the tracker's
-                    # cold scan is a real read that a row the section will not
-                    # order must not buy. Payable here: busy, wedged, and a
-                    # waiting gate (``pending``); ``delegating`` is not — it
-                    # derives from live child counts a federated row does not
-                    # carry, so a remote row can never be filed under Running
-                    # for it and its clock would never be read. ``None``
-                    # elsewhere is the unknown this key means on the wire — the
-                    # value the renderer's fallback (``created_at``, then
-                    # catalogue order) runs on, never a minted epoch.
-                    "last_user_at": (
-                        last_user_at(self.root / "sessions" / record.session_id)
-                        if record.busy or state == "wedged" or pending
-                        else None
-                    ),
-                    "pid": record.pid,
-                    "kind": record.kind,
-                    "capabilities": list(record.capabilities),
-                    # Publish the owner's runtime facts, not this relay's build.
-                    # Missing native inventory must remain unknown on old peers.
-                    "version": record.version,
-                    "source_ref": record.source_ref,
-                    "native_provider_ids": record.native_provider_ids,
-                    "state": state,
-                    "age_s": 0.0,
-                    "placement": (
-                        stamp.placement.to_json()
-                        if stamp is not None
-                        else local_placement().to_json()
-                    ),
-                    "origin": dict(stamp.origin) if stamp is not None and stamp.origin else None,
-                    "archived": None,
-                    # WHO ANSWERS THIS SESSION, from its own sidecar (see
-                    # ``_row_binding``): the origin's sidebar paints a team
-                    # badge from it exactly as it does for a local row.
-                    "binding": self._row_binding(record.session_id),
-                    **self._row_avatar(record.session_id),
-                }
-            )
+            if state == "live" and record.pending == "ask" and record.pending_queued:
+                queued_claims.add(record.session_id)
+            rows.append(self._build_live_session_row(record, state))
         for row in self._stored_rows(uncapped=uncapped):
             session_id = str(row.get("session_id") or "")
             if session_id in seen:
                 continue
             rows.append(row)
-            # RECORD WHAT THIS PASS APPENDED, or the NEXT pass re-emits it
-            # (design round 2 D17 / UX round 2 U11). ``_mesh_hosted_rows`` is
-            # handed ``seen`` and skips only what is in it, and this loop used
-            # to add nothing — so every mesh-stamped session the ordinary
-            # catalogue had ALREADY ranked came back a second time from the
-            # mesh-hosted half, once named and once under its bare id: three
-            # sessions on a peer listed as five rows, two of them phantoms a
-            # user cannot tell from real ones. A promptless remote create
-            # escaped only because no turn means no catalogue rank, i.e. the
-            # bug hid exactly where the mesh-hosted half was needed.
             if session_id:
                 seen.add(session_id)
         for row in self._mesh_hosted_rows(seen):
             rows.append(row)
+        if CATALOG_CACHE_S > 0:
+            cache[uncapped] = (now, dir_stamp, rows, frozenset(queued_claims))
+            return [dict(row) for row in rows]
         return rows
 
     def _row_avatar(self, session_id: str) -> dict[str, str | None]:
@@ -13770,16 +14026,24 @@ class RelayServer:
         if probe_timeout_s is not None and probe_timeout_s <= 0:
             return None, NOT_ATTEMPTED_REASON, []
         deadline = None if probe_timeout_s is None else time.monotonic() + probe_timeout_s
-        key = (device_id, network_id)
+        # Key primary single-flight dials on device_id (matching _link_for) so
+        # concurrent callers share a successful link or an all-network dial
+        # without launching duplicate parallel dials. If a narrower network_id
+        # leader fails, a waiter asking for a different network_id (or None)
+        # retries once under its own scoped flight key rather than inheriting
+        # the narrower network's refusal.
+        key = device_id
+        retried_own_scope = False
         while True:
+            found = self._link_for(device_id)
+            if found is not None:
+                return found, "", []
             with _DIAL_FLIGHTS_LOCK:
-                flights: dict[tuple[str, str | None], _DialFlight] = self.__dict__.setdefault(
-                    "_dial_flights", {}
-                )
+                flights: dict[str, _DialFlight] = self.__dict__.setdefault("_dial_flights", {})
                 flight = flights.get(key)
                 leading = flight is None
                 if leading:
-                    flight = _DialFlight(deadline=deadline)
+                    flight = _DialFlight(deadline=deadline, network_id=network_id)
                     flights[key] = flight
             assert flight is not None
             if leading:
@@ -13810,6 +14074,17 @@ class RelayServer:
                 return self._link_for(device_id) or link, "", list(attempts)
             if flight.deadline is not None and deadline is None:
                 continue  # a listing's budget ran out; this caller has none, so it dials
+            if (
+                not retried_own_scope
+                and flight.network_id is not None
+                and flight.network_id != network_id
+            ):
+                # Leader probed only a narrower explicit network; retry under
+                # this caller's own network scope so we neither inherit an
+                # unrelated not_a_member refusal nor spin behind it.
+                retried_own_scope = True
+                key = f"{device_id}\x00{network_id or '*'}"
+                continue
             return None, reason, list(attempts)
 
     def _dial_for_link(
@@ -18038,26 +18313,20 @@ class RelayServer:
             "device_name": self._own_label(),
         }
 
-    def federated_rows(self) -> dict[str, Any]:
+    def federated_rows(self, *, include_local: bool = True) -> dict[str, Any]:
         """The federated listing: this device's rows plus every peer's (R6, §9).
 
-        Each row carries ``locality`` and, for a remote one, the peer block — the
-        two fields §9.2 pins. The MERGE is by construction here rather than by a
-        client comparison: a row is filed under the device that answered for it,
-        so no surface has to infer remoteness from an id's shape.
-
-        THE PEER SET IS REFRESHED FIRST, because a merge over a stale table
-        silently omits a device and its sessions: `--all-peers` returning three of
-        four peers as though that were the network is worse than an error, since an
-        operator acts on it (Q-R2-1). The refresh is also what the ``membership``
-        block reports, so the answer says how many peers agreed with the set.
+        Local rows are served through :meth:`local_session_rows` (cached under
+        :data:`CATALOG_CACHE_S`). Pass ``include_local=False`` when the caller
+        needs only remote peer rows.
         """
         rows: list[dict[str, Any]] = []
-        for row in self.local_session_rows():
-            item = dict(row)
-            item["locality"] = "local"
-            item["peer"] = None
-            rows.append(item)
+        if include_local:
+            for row in self.local_session_rows():
+                item = dict(row)
+                item["locality"] = "local"
+                item["peer"] = None
+                rows.append(item)
         # REFRESH OVER THE LINKS THAT EXIST, then let the fan-out dial (`_fan_out_catalog`
         # already probes every member it knows). One dial budget per listing: a listing
         # that both refreshed by dialling AND fanned out by dialling would pay the

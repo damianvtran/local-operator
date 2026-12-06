@@ -10947,6 +10947,34 @@ class AttachedSession:
             raise RuntimeError("frontend state has not synchronized")
         return store, store.state_reference()
 
+    def settings_reading(self) -> dict[str, Any]:
+        """Thin read-only view of ``(model, effort, fast, settings_result)`` without deep copy."""
+        store = self._frontend_store
+        if store is None:
+            raise RuntimeError("frontend state has not synchronized")
+        state = store.state_reference()
+        spec = getattr(state, "selected_model", None) or getattr(state, "effective_model", None)
+        result = getattr(state, "settings_result", None)
+        if result is not None and hasattr(result, "model_dump"):
+            result = result.model_dump()
+        elif isinstance(result, dict):
+            result = dict(result)
+        model: str | None = None
+        effort: str | None = None
+        fast: bool | None = None
+        if spec is not None:
+            model = f"{spec.provider}/{spec.model_id}"
+            raw_effort = getattr(spec, "reasoning_effort", None)
+            effort = str(raw_effort) if raw_effort else None
+            raw_fast = getattr(spec, "fast_mode", None)
+            fast = bool(raw_fast) if raw_fast is not None else None
+        return {
+            "model": model,
+            "effort": effort,
+            "fast": fast,
+            "settings_result": result,
+        }
+
     @property
     def pending_gate(self) -> Any:
         """The pending gate without the full-state clone ``frontend_state`` pays.

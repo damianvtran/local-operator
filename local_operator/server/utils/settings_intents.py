@@ -55,14 +55,18 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import inspect
 import json
 import logging
 import os
 import re
 import tempfile
+import threading
 import time
 import uuid
+import weakref
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -268,27 +272,78 @@ class IntentStore:
             raise ValueError(f"invalid session id {session_id!r}")
         (self.peer_root / session_id).mkdir(parents=True, exist_ok=True, mode=0o700)
 
-    def load(self, session_id: str) -> dict[str, Any]:
+    def _doc_cache(
+        self,
+    ) -> tuple[
+        threading.Lock,
+        "OrderedDict[str, tuple[tuple[int, int, int] | None, dict[str, Any]]]",
+    ]:
+        lock = self.__dict__.get("_cache_lock")
+        cache = self.__dict__.get("_cache")
+        if lock is None or cache is None:
+            lock = threading.Lock()
+            cache = OrderedDict()
+            self.__dict__["_cache_lock"] = lock
+            self.__dict__["_cache"] = cache
+        return lock, cache
+
+    @staticmethod
+    def _file_stamp(path: Path) -> tuple[int, int, int] | None:
         try:
-            raw = self.path(session_id).read_text(encoding="utf-8")
-            payload = json.loads(raw)
-        except (OSError, ValueError):
-            return {"schema": SCHEMA, "generation": 0, "slots": {}, "seen": {}}
+            st = path.stat()
+            return (st.st_ino, st.st_size, st.st_mtime_ns)
+        except OSError:
+            return None
+
+    @staticmethod
+    def _normalize_doc(payload: Any) -> dict[str, Any]:
         if not isinstance(payload, dict) or payload.get("schema") != SCHEMA:
             return {"schema": SCHEMA, "generation": 0, "slots": {}, "seen": {}}
         slots = payload.get("slots")
-        payload["slots"] = {
-            kind: slot
-            for kind, slot in (slots.items() if isinstance(slots, dict) else ())
-            if kind in KINDS and isinstance(slot, dict)
-        }
-        payload["generation"] = int(payload.get("generation") or 0)
         seen = payload.get("seen")
-        payload["seen"] = {
-            str(rid): str(kind)
-            for rid, kind in (seen.items() if isinstance(seen, dict) else ())
-            if kind in KINDS
+        return {
+            "schema": SCHEMA,
+            "generation": int(payload.get("generation") or 0),
+            "slots": {
+                kind: slot
+                for kind, slot in (slots.items() if isinstance(slots, dict) else ())
+                if kind in KINDS and isinstance(slot, dict)
+            },
+            "seen": {
+                str(rid): str(kind)
+                for rid, kind in (seen.items() if isinstance(seen, dict) else ())
+                if kind in KINDS
+            },
         }
+
+    def load(self, session_id: str) -> dict[str, Any]:
+        target = self.path(session_id)
+        stamp = self._file_stamp(target)
+        cache_key = str(target)
+        lock, cache = self._doc_cache()
+        with lock:
+            hit = cache.get(cache_key)
+            if hit is not None and hit[0] == stamp:
+                cache.move_to_end(cache_key)
+                return copy.deepcopy(hit[1])
+        if stamp is None:
+            empty = {"schema": SCHEMA, "generation": 0, "slots": {}, "seen": {}}
+            with lock:
+                cache[cache_key] = (None, empty)
+                cache.move_to_end(cache_key)
+                while len(cache) > 256:
+                    cache.popitem(last=False)
+            return copy.deepcopy(empty)
+        try:
+            raw = target.read_text(encoding="utf-8")
+            payload = self._normalize_doc(json.loads(raw))
+        except (OSError, ValueError):
+            return {"schema": SCHEMA, "generation": 0, "slots": {}, "seen": {}}
+        with lock:
+            cache[cache_key] = (stamp, copy.deepcopy(payload))
+            cache.move_to_end(cache_key)
+            while len(cache) > 256:
+                cache.popitem(last=False)
         return payload
 
     def save(self, session_id: str, document: Mapping[str, Any]) -> None:
@@ -313,6 +368,15 @@ class IntentStore:
             with contextlib.suppress(OSError):
                 os.unlink(tmp)
             raise
+        stamp = self._file_stamp(target)
+        lock, cache = self._doc_cache()
+        cache_key = str(target)
+        normalized = self._normalize_doc(copy.deepcopy(dict(document)))
+        with lock:
+            cache[cache_key] = (stamp, normalized)
+            cache.move_to_end(cache_key)
+            while len(cache) > 256:
+                cache.popitem(last=False)
         # Update the flat derived index ONLY after the authoritative per-session
         # file is durably in place.
         self._sync_marker(session_id, has_slots)
@@ -513,6 +577,29 @@ class _SessionState:
     #: Clock time a queued ack was received, per (kind, generation).
     queued_since: dict[tuple[str, int], float] = field(default_factory=dict)
     resent: set[tuple[str, int]] = field(default_factory=set)
+    #: Set by :meth:`SettingsApplier.notify_session` when a live bridge reports
+    #: a model/effort/fast/settings_result change so ``_step`` re-checks
+    #: ``queued_next_step`` immediately instead of sleeping out ``CONFIRM_POLL_S``.
+    confirm_pushed: bool = False
+    last_settings_result: dict[str, Any] | None = None
+    loop: asyncio.AbstractEventLoop | None = None
+
+
+_ACTIVE_APPLIERS: "weakref.WeakSet[SettingsApplier]" = weakref.WeakSet()
+
+
+def notify_active_appliers(
+    config_dir: Path | str,
+    session_id: str,
+    settings_result: dict[str, Any] | None = None,
+) -> None:
+    """Wake any live :class:`SettingsApplier` watching ``(config_dir, session_id)``."""
+    if not _ACTIVE_APPLIERS:
+        return
+    target = str(Path(config_dir))
+    for applier in list(_ACTIVE_APPLIERS):
+        if str(applier.store.config_dir) == target:
+            applier.notify_session(session_id, settings_result)
 
 
 Publisher = Callable[[str, str, "dict[str, Any] | None"], None]
@@ -556,6 +643,35 @@ class SettingsApplier:
         self._active_steps = 0
         self.in_flight = 0
         self.peak_in_flight = 0
+        _ACTIVE_APPLIERS.add(self)
+
+    def notify_session(
+        self, session_id: str, settings_result: dict[str, Any] | None = None
+    ) -> None:
+        """Push-wake a pending confirmation wait for ``session_id``."""
+        if self._closed:
+            return
+        state = self._sessions.get(session_id)
+        if state is None:
+            return
+
+        def _signal() -> None:
+            if settings_result is not None:
+                state.last_settings_result = dict(settings_result)
+            state.confirm_pushed = True
+            state.wake.set()
+
+        loop = state.loop
+        if loop is not None and not loop.is_closed():
+            try:
+                running = asyncio.get_running_loop()
+            except RuntimeError:
+                running = None
+            if running is not loop:
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(_signal)
+                return
+        _signal()
 
     # -- public API (routes) ------------------------------------------------
 
@@ -748,6 +864,7 @@ class SettingsApplier:
 
     async def close(self) -> None:
         self._closed = True
+        _ACTIVE_APPLIERS.discard(self)
         tasks = [s.task for s in self._sessions.values() if s.task is not None]
         for task in tasks:
             task.cancel()
@@ -769,6 +886,7 @@ class SettingsApplier:
         if self._closed:
             return
         state = self._state(session_id)
+        state.loop = asyncio.get_running_loop()
         state.wake.set()
         if state.task is None or state.task.done():
             state.task = asyncio.get_running_loop().create_task(
@@ -847,12 +965,14 @@ class SettingsApplier:
 
         kind, slot = active[0]
         due = _epoch(slot.get("next_attempt_at")) or now
-        if due > now:
+        is_queued = slot.get("state") == "queued_next_step"
+        if due > now and not (is_queued and state.confirm_pushed):
             # A later kind cannot overtake the first (model resets fast and
             # cwd retires the runtime). Waiting on its already-due timestamp
             # instead would spin at zero delay for the entire model backoff.
             return due - now
-        if slot.get("state") == "queued_next_step":
+        if is_queued:
+            state.confirm_pushed = False
             await self._confirm(session_id, kind, slot)
         else:
             await self._attempt(session_id, kind, slot)
@@ -1152,6 +1272,13 @@ class SettingsApplier:
         except Exception:  # noqa: BLE001
             current = Current()
         result = current.settings_result
+        pushed = state.last_settings_result
+        if (
+            (not result or result.get("request_id") != slot["request_id"])
+            and isinstance(pushed, dict)
+            and pushed.get("request_id") == slot["request_id"]
+        ):
+            result = pushed
         if result and result.get("request_id") == slot["request_id"]:
             if result.get("ok") is False:
                 await self._settle(
@@ -1362,18 +1489,20 @@ class BridgeDriver:
         bridge = pool.bridges.get(session_id)
         if bridge is not None and bridge.remote is not None:
             # Only read an ALREADY ATTACHED bridge, never acquire one for a GET
-            # or confirmation poll. PR1's canonical result is request-correlated.
+            # or confirmation poll. Prefer the thin settings_reading() accessor
+            # so polling avoids cloning the full frontend_state roster.
             try:
-                result = getattr(bridge.remote.frontend_state, "settings_result", None)
-                if result is not None:
-                    current = Current(
-                        **{
-                            **current.__dict__,
-                            "settings_result": (
-                                result.model_dump() if hasattr(result, "model_dump") else result
-                            ),
-                        }
+                reader = getattr(bridge.remote, "settings_reading", None)
+                if callable(reader):
+                    reading = reader()
+                    result = reading.get("settings_result") if isinstance(reading, dict) else None
+                else:
+                    raw = getattr(bridge.remote.frontend_state, "settings_result", None)
+                    result = (
+                        raw.model_dump() if raw is not None and hasattr(raw, "model_dump") else raw
                     )
+                if result is not None:
+                    current = Current(**{**current.__dict__, "settings_result": result})
             except RuntimeError:
                 pass  # cold / not yet synchronized; the journal is sufficient
         return current
@@ -1395,6 +1524,16 @@ class BridgeDriver:
         if remote is None:
             return Current()
         try:
+            reader = getattr(remote, "settings_reading", None)
+            if callable(reader):
+                reading = reader()
+                if isinstance(reading, dict):
+                    return Current(
+                        model=reading.get("model"),
+                        effort=reading.get("effort"),
+                        fast=reading.get("fast"),
+                        settings_result=reading.get("settings_result"),
+                    )
             state = remote.frontend_state
         except RuntimeError:
             return Current()

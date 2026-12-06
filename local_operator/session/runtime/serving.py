@@ -4329,6 +4329,26 @@ class ServingSessionHandle(SessionHandle):
     # which mechanism; :meth:`_check_loop_thread` states what happens when a hop
     # is impossible.
 
+    def attention_revision(self) -> tuple[int, int, int] | None:
+        """Read-only, thread-safe change token for ``RuntimeServer._attention_loop``.
+
+        Invoked off-loop via ``asyncio.to_thread`` so an idle runtime avoids
+        hopping to the session loop when ``attention.db`` is unchanged.
+        ``AttentionStore.revision()`` opens and closes a dedicated ``mode=ro``
+        SQLite connection per call (no file creation, mutation, or FD retention)
+        and tracks publishes, receipt acknowledgements, and heal mutations.
+        Returns ``None`` while a session has a deferred republish due so the
+        caller falls through to :meth:`refresh_attention` and wakes the ladder.
+        """
+        session = getattr(self, "_session", None)
+        if getattr(session, "_attention_republish_due", False):
+            return None
+        from local_operator.session.attention import AttentionStore
+
+        cfg = getattr(self, "_config_dir", None)
+        path = Path(cfg) / "attention.db" if cfg is not None else None
+        return AttentionStore(path).revision()
+
     @_on_session_loop
     async def refresh_attention(self) -> dict[str, Any]:
         state = await self._session.refresh_attention()

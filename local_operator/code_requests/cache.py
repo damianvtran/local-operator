@@ -72,8 +72,9 @@ logger = logging.getLogger(__name__)
 #: (treated as absent) rather than misread.
 ENTRY_SCHEMA = 1
 
-#: Per-host memory LRU size (design §D.2).
-MEM_ENTRIES_PER_HOST = 256
+#: Per-host memory LRU size (raised from 256 so heavy 1,000+ ref sessions do
+#: not thrash at 100% miss rate across repeated GETs).
+MEM_ENTRIES_PER_HOST = 4096
 
 #: The entry bound: comments are trimmed to at most this many convention
 #: comments of at most COMMENT_BODY_MAX each, which keeps a normal entry well
@@ -148,6 +149,51 @@ def dirty_path(config_dir: str | Path, session_id: str) -> Path:
 # ---------------------------------------------------------------------------
 
 _MEMORY: dict[str, "OrderedDict[str, dict[str, Any]]"] = {}
+#: Bounded per-host negative cache for missing/unreadable disk entries,
+#: validated by the host cache directory's ``st_mtime_ns`` so any cross-process
+#: write invalidates misses immediately without re-statting every missing file.
+_MISSING: dict[tuple[str, str], "OrderedDict[str, int]"] = {}
+
+
+def _host_dir_mtime_ns(host_dir: Path) -> int:
+    try:
+        return host_dir.stat().st_mtime_ns
+    except OSError:
+        return -1
+
+
+def _missing_get(host_dir: Path, host: str, key: str, dir_mtime_ns: int) -> bool:
+    bucket_key = (str(host_dir), host)
+    with _LOCK:
+        bucket = _MISSING.get(bucket_key)
+        if bucket is None:
+            return False
+        recorded = bucket.get(key)
+        if recorded is None:
+            return False
+        if recorded != dir_mtime_ns:
+            bucket.pop(key, None)
+            return False
+        bucket.move_to_end(key)
+        return True
+
+
+def _missing_put(host_dir: Path, host: str, key: str, dir_mtime_ns: int) -> None:
+    bucket_key = (str(host_dir), host)
+    with _LOCK:
+        bucket = _MISSING.setdefault(bucket_key, OrderedDict())
+        bucket[key] = dir_mtime_ns
+        bucket.move_to_end(key)
+        while len(bucket) > MEM_ENTRIES_PER_HOST:
+            bucket.popitem(last=False)
+
+
+def _missing_drop(host_dir: Path, host: str, key: str) -> None:
+    bucket_key = (str(host_dir), host)
+    with _LOCK:
+        bucket = _MISSING.get(bucket_key)
+        if bucket is not None:
+            bucket.pop(key, None)
 
 
 def _memory_get(host: str, key: str) -> dict[str, Any] | None:
@@ -192,13 +238,20 @@ def _write_json(path: Path, payload: Mapping[str, Any]) -> bool:
 
 
 def read_entry(config_dir: str | Path, ref: Ref) -> dict[str, Any] | None:
-    """One ref's entry: memory first, then disk (which fills memory back)."""
+    """One ref's entry: memory first, then negative cache, then disk."""
     in_memory = _memory_get(ref.host, ref.key)
     if in_memory is not None and in_memory.get("schema") == ENTRY_SCHEMA:
         return in_memory
-    data = _read_json(entry_path(config_dir, host=ref.host, project=ref.project, number=ref.number))
-    if data is None or data.get("schema") != ENTRY_SCHEMA:
+    path = entry_path(config_dir, host=ref.host, project=ref.project, number=ref.number)
+    host_dir = path.parent
+    dir_mtime_ns = _host_dir_mtime_ns(host_dir)
+    if _missing_get(host_dir, ref.host, ref.key, dir_mtime_ns):
         return None
+    data = _read_json(path)
+    if data is None or data.get("schema") != ENTRY_SCHEMA:
+        _missing_put(host_dir, ref.host, ref.key, dir_mtime_ns)
+        return None
+    _missing_drop(host_dir, ref.host, ref.key)
     _memory_put(data, host=ref.host, key=ref.key)
     return data
 
@@ -208,9 +261,9 @@ def write_entry(config_dir: str | Path, entry: Mapping[str, Any], *, ref: Ref) -
     prepared = dict(entry)
     prepared["schema"] = ENTRY_SCHEMA
     prepared = _bound(prepared)
-    ok = _write_json(
-        entry_path(config_dir, host=ref.host, project=ref.project, number=ref.number), prepared
-    )
+    path = entry_path(config_dir, host=ref.host, project=ref.project, number=ref.number)
+    ok = _write_json(path, prepared)
+    _missing_drop(path.parent, ref.host, ref.key)
     _memory_put(prepared, host=ref.host, key=ref.key)
     return ok
 
@@ -540,6 +593,7 @@ def _reset_for_tests() -> None:
     global _SWEPT_AT, _SWEEP_CURSOR
     with _LOCK:
         _MEMORY.clear()
+        _MISSING.clear()
     _COOLING.clear()
     _COOLING_STEP.clear()
     _KEY_BACKOFF.clear()

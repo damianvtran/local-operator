@@ -88,7 +88,7 @@ MAX_QUERY_CHARS: Final = 256
 
 #: How long one GET may spend advancing cold scans before it answers ``building`` with what it
 #: has (the design's ~1.5 s, ``find``'s precedent). The scan CONTINUES in the background.
-DEFAULT_BUDGET_S: Final = 1.5
+DEFAULT_BUDGET_S: Final = 0.15
 
 #: Time a stat-derived sort may spend ``stat``-ing candidate rows. Local APFS does ~100k stats/s,
 #: so this covers the 50k-record cap with room; the budget exists for a network mount, where

@@ -1986,6 +1986,27 @@ def _row_stat_key(session_dir: Path) -> tuple[float, int] | None:
     return (stat.st_mtime, stat.st_size)
 
 
+def session_activity_mtime(session_dir: Path) -> float | None:
+    """Return the mtime of a session's transcript (plain or archive) or legacy log.
+
+    Delegates archive resolution to :func:`compression.transcript_source` so
+    ``.zst``/``.gz`` compressed journals are handled identically to catalog
+    scans, falling back to legacy ``events.jsonl`` when absent. Keeping this
+    read-only probe inside :mod:`local_operator.session.catalog` ensures
+    network modules never name transcript files directly.
+    """
+    from local_operator.session import compression
+
+    try:
+        return compression.transcript_source(session_dir)[0].stat().st_mtime
+    except OSError:
+        pass
+    try:
+        return (session_dir / "events.jsonl").stat().st_mtime
+    except OSError:
+        return None
+
+
 def cached_session_rows(
     directory: Path,
     limit: int = CATALOG_SCAN_LIMIT,

@@ -339,6 +339,7 @@ def test_every_trace_row_carries_the_writing_process_pid(tmp_path, monkeypatch):
     monkeypatch.setattr(open_trace, "_PATH", str(path))
     open_trace.mark("index.refresh_start", session=SID)
     open_trace.mark("b.frame_index", 1.5, session=SID, fresh=False)
+    open_trace.flush()
     rows: list[dict[str, Any]] = [json.loads(line) for line in path.read_text().splitlines()]
     assert [row["pid"] for row in rows] == [os.getpid(), os.getpid()]
     assert rows[1]["stage"] == "b.frame_index" and rows[1]["ms"] == 1.5

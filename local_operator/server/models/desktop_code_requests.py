@@ -29,7 +29,13 @@ from __future__ import annotations
 
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    model_serializer,
+)
 
 
 class CodeRequestMention(BaseModel):
@@ -156,6 +162,30 @@ class CodeRequestListing(BaseModel):
     #: the last scan failed. A client shows a spinner for the middle one only.
     scan_state: str = "ready"
     updated_at: float | None = None
+    #: Optional compact summary fields populated ONLY when ``?summary_only=1``
+    #: is requested; omitted from default full-listing responses so legacy
+    #: callers and strict key-equality tests see the unchanged shape.
+    summary_only: bool | None = None
+    total_count: int | None = None
+    opened_count: int | None = None
+    mentioned_count: int | None = None
+    counts: dict[str, int] | None = None
+    attention_cause: str | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize_listing(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data: dict[str, Any] = handler(self)
+        if self.summary_only is not True:
+            for key in (
+                "summary_only",
+                "total_count",
+                "opened_count",
+                "mentioned_count",
+                "counts",
+                "attention_cause",
+            ):
+                data.pop(key, None)
+        return data
 
 
 class CodeRequestRefreshReceipt(BaseModel):

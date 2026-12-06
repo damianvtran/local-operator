@@ -325,6 +325,15 @@ async def test_get_kicks_a_fetch_pass_when_a_row_has_never_been_fetched(desktop,
     ledger.refresh(root, SESSION, session_dir, context=CWD, force=True)
     response = await client.get(f"/v1/desktop/sessions/{SESSION}/code-requests")
     assert response.status_code == 200
+    # Fetch planning/kick is detached into a single-flight background task so
+    # GET never blocks on planning; await it here to observe the scheduled pass.
+    import asyncio
+
+    from local_operator.server.routes import desktop_code_requests as dcr
+
+    pending_kicks = list(dcr._FETCH_KICKS.values())
+    if pending_kicks:
+        await asyncio.gather(*pending_kicks)
     assert fetch_kicks, "a never-fetched row is eligible"
     assert fetch_kicks[-1]["session_id"] == SESSION
 

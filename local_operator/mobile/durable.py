@@ -1872,6 +1872,13 @@ def _read_roster_sidecar(directory: Path) -> dict[str, Any] | None:
     writer promises is refused rather than passed on, because the daemon reads
     ``jobs``/``records`` off it directly.
     """
+    from local_operator.session.roster_sidecar import (
+        SUBAGENT_ROSTER_VERSION,
+        read_roster_sidecar,
+    )
+
+    if _ROSTER_SIDECAR_VERSION == SUBAGENT_ROSTER_VERSION:
+        return read_roster_sidecar(directory / ROSTER_SIDECAR_FILENAME, require_generation=False)
     try:
         with (directory / ROSTER_SIDECAR_FILENAME).open(encoding="utf-8") as handle:
             payload = json.load(handle)
@@ -1881,9 +1888,6 @@ def _read_roster_sidecar(directory: Path) -> dict[str, Any] | None:
         return None
     if not isinstance(payload.get("jobs"), list) or not isinstance(payload.get("records"), list):
         return None
-    # The projection's own reader (``daemon._durable_projection``) takes what it
-    # needs by key; the whole mapping is kept so the seeded value is the store's
-    # record rather than a projection of it that could drop something.
     return dict(payload)
 
 
