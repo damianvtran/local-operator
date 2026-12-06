@@ -2273,6 +2273,7 @@ def run_subagent(
     announce: bool = True,
     selection_notes: Iterable[str] = (),
     launch_attachments: tuple[Any, ...] = (),
+    include_tool_intent: bool | None = None,
 ) -> str:
     """Register one child-session run as a background job; return the job id.
 
@@ -2370,6 +2371,7 @@ def run_subagent(
             target=target,
             surface=surface,
             launch_attachments=launch_attachments,
+            include_tool_intent=include_tool_intent,
         ),
         queued=queued,
     )
@@ -2850,6 +2852,7 @@ def _make_runner(
     target: LaunchTarget | None = None,
     surface: ChildSurface | None = None,
     launch_attachments: tuple[Any, ...] = (),
+    include_tool_intent: bool | None = None,
 ) -> Callable[[str, Any, Callable[[str], None]], Awaitable[str | None]]:
     """Build the JobRunFn for one child run (closure over its launch args)."""
     # The parent seam is private-attribute access on purpose: this module is
@@ -2910,6 +2913,7 @@ def _make_runner(
                 profile_lineage=profile_lineage,
                 surface=surface,
                 apply_subagent_budget=(surface is None),
+                include_tool_intent=include_tool_intent,
             )
             if surface is not None and surface.require_images:
                 child._required_image_evidence = True
@@ -4483,7 +4487,26 @@ _OWN_TURN_ONLY_DENIED = (
 )
 
 
-def _child_mcp_wiring(parent_session: "Session", *, restricted: bool = False) -> _ChildMcp | None:
+def _without_injected_intent(tool: AgentTool) -> AgentTool:
+    """Return a copy of ``tool`` with our injected ``i`` property stripped.
+
+    Non-destructive: shared parent/manager ``AgentTool`` instances are never
+    mutated, and any tool that declares its own ``i`` parameter is returned
+    untouched (see :func:`local_operator.harness.intent.strip_injected_intent`).
+    """
+    from local_operator.harness.intent import intent_is_injected, strip_injected_intent
+
+    if not intent_is_injected(tool.parameters):
+        return tool
+    return tool.model_copy(update={"parameters": strip_injected_intent(tool.parameters)})
+
+
+def _child_mcp_wiring(
+    parent_session: "Session",
+    *,
+    restricted: bool = False,
+    include_tool_intent: bool = True,
+) -> _ChildMcp | None:
     """Give the child the PARENT's MCP surface, on the parent's live manager.
 
     The reported failure: a delegated task could not call the Linear MCP tools
@@ -4589,7 +4612,9 @@ def _child_mcp_wiring(parent_session: "Session", *, restricted: bool = False) ->
             # neither inherits their tools nor can activate them back in.
             return not server_own_turn_only(manager.get_server_config(found[0]))
 
-        return [tool for tool in source if included(tool)]
+        if include_tool_intent:
+            return [tool for tool in source if included(tool)]
+        return [_without_injected_intent(tool) for tool in source if included(tool)]
 
     def base() -> list[AgentTool]:
         # Derived from the LIVE inventory on every activation rather than
@@ -4645,7 +4670,7 @@ def _child_mcp_wiring(parent_session: "Session", *, restricted: bool = False) ->
                 # activates on this side).
                 if server_own_turn_only(manager.get_server_config(found[0])):
                     continue
-                return tool
+                return tool if include_tool_intent else _without_injected_intent(tool)
             return prior(name) if prior is not None else None
 
         setattr(session, "_mcp_deferred_origins", deferred)
@@ -4724,6 +4749,7 @@ async def _build_child_session(
     surface: ChildSurface | None = None,
     apply_subagent_budget: bool = True,
     pin_model: bool = True,
+    include_tool_intent: bool | None = None,
 ) -> "Session":
     """Transfer child resource ownership only after construction succeeds.
 
@@ -4749,6 +4775,7 @@ async def _build_child_session(
             surface=surface,
             apply_subagent_budget=apply_subagent_budget,
             pin_model=pin_model,
+            include_tool_intent=include_tool_intent,
         )
     except BaseException:
         await _settle_child_cleanup(asyncio.create_task(cleanup.aclose()))
@@ -4975,6 +5002,7 @@ async def _construct_child_session(
     surface: ChildSurface | None = None,
     apply_subagent_budget: bool = True,
     pin_model: bool = True,
+    include_tool_intent: bool | None = None,
 ) -> "Session":
     """Compose the child Session directly (see module docstring for why the
     factory is not reused, and for the full inherit/do-not-inherit list).
@@ -5106,7 +5134,16 @@ async def _construct_child_session(
         or agent == "scout"
         or bool(getattr(parent_session, MCP_DENIED_ATTR, False))
     )
-    mcp = _child_mcp_wiring(parent_session, restricted=restricted)
+    effective_include_intent = (
+        bool(getattr(parent_session, "_include_tool_intent", True))
+        if include_tool_intent is None
+        else bool(include_tool_intent)
+    )
+    mcp = _child_mcp_wiring(
+        parent_session,
+        restricted=restricted,
+        include_tool_intent=effective_include_intent,
+    )
     parent_resolver = parent_session._skill_resolver
 
     def resolve_internal_url(url: str) -> str | None:
@@ -5213,6 +5250,9 @@ async def _construct_child_session(
     #: profile at all (CI round 3). Empty for a freely-inventoried child, which
     #: must pay the deferral like any other session.
     allowlist_names: frozenset[str] = frozenset()
+    intent_kwargs: dict[str, Any] = (
+        {"include_intent": False} if not effective_include_intent else {}
+    )
     if role_limited:
         # The prior full-inventory-then-filter path exposed tools in registry
         # order; select that same order up front so createIf builders run only
@@ -5238,17 +5278,19 @@ async def _construct_child_session(
                 builtin_names.append(name)
         if "hub" not in builtin_names:
             builtin_names.append("hub")
-        tools = create_tools(tool_context, enabled=builtin_names)
+        tools = create_tools(tool_context, enabled=builtin_names, **intent_kwargs)
     elif inherited_names is not None:
         # Rebuilding default tools is not inheritance when the parent actually
         # has a different inventory. Carry only the reach it currently holds.
         tools = create_tools(
-            tool_context, enabled=[n for n in DEFAULT_TOOL_NAMES if n in inherited_names]
+            tool_context,
+            enabled=[n for n in DEFAULT_TOOL_NAMES if n in inherited_names],
+            **intent_kwargs,
         )
     else:
         # Unrestricted/freeform children retain the full default inventory,
         # even when sticky MCP denial is inherited from a restricted ancestor.
-        tools = create_tools(tool_context)
+        tools = create_tools(tool_context, **intent_kwargs)
     # A role's tool allowlist is a capability boundary, not advice: a reviewer
     # that cannot call ``edit`` cannot "helpfully" fix what it was asked to
     # review and thereby end up reviewing its own patch. ``restricted`` itself
@@ -5306,7 +5348,12 @@ async def _construct_child_session(
         # own tools for this one child (see ``ChildSurface``), and the declaration
         # below names them so no later inventory write drops them.
         present_names = {tool.name for tool in tools}
-        tools = list(tools) + [t for t in surface.host_tools if t.name not in present_names]
+        host_tools = [
+            t if effective_include_intent else _without_injected_intent(t)
+            for t in surface.host_tools
+            if t.name not in present_names
+        ]
+        tools = list(tools) + host_tools
     if surface is not None and surface.tool_gate is not None:
         # After every addition above, so no own tool escapes the gate; the
         # host tools are skipped because their wrapper already asks it.
@@ -5592,6 +5639,7 @@ async def _construct_child_session(
         shell_write_root=shell_write_root,
         request_approval=request_approval,
         inherited_bridge_taint=inherited_bridge_taint,
+        include_tool_intent=effective_include_intent,
         # Which job the child's approvals belong to, so a host can scope a
         # denial to the work that provoked it. Reaches the executor through
         # ``Session._build_tool_context``; the construction-time context above

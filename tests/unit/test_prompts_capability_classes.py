@@ -510,3 +510,43 @@ def test_an_mcp_only_env_block_is_the_date_and_model() -> None:
 def test_has_workspace_and_no_workspace_cannot_both_be_true() -> None:
     with pytest.raises(ValueError, match="has_workspace and no_workspace"):
         render_template("system.md", {**_HOST, "has_workspace": True, "no_workspace": True})
+
+
+def test_no_ask_renders_autonomous_authorization_and_zero_mid_turn_prose_only_without_ask() -> None:
+    """Headless/non-interactive sessions (``no_ask=True``) receive concise
+    zero-mid-turn narration and explicit in-scope task authorization, while
+    interactive sessions (``has_ask=True``) keep their exact interactive rules
+    and omit both ``no_ask`` clauses."""
+    headless = " ".join(_blocks(["read", "bash", "jobs", "wait"])[0].split())
+    assert (
+        "Emit no prose between tool calls; invoke tools directly and save prose for the "
+        "final summary."
+    ) in headless
+    assert "Speak only on material change" not in headless
+    assert "user-visible and re-billed" not in headless
+    assert (
+        "In this non-interactive session, the submitted task request is the user's explicit "
+        "authorization to complete requested actions directly"
+    ) in headless
+    assert "submitting requested forms, bookings, or config changes" in headless
+    assert (
+        "while still refusing out-of-scope destructive acts or safety/credential violations."
+        in (headless)
+    )
+    assert (
+        "Run bounded `bash` commands synchronously; background with `jobs`/`wait` only for "
+        "concurrent work."
+    ) in headless
+
+    interactive = " ".join(_blocks(_EVERY_GATED_TOOL)[0].split())
+    assert "Between-call text is user-visible and re-billed each turn." in interactive
+    assert "Speak only on material change" in interactive
+    assert "Emit no prose between tool calls" not in interactive
+    assert "In this non-interactive session, the submitted task request" not in interactive
+    assert (
+        "Run bounded `bash` commands synchronously; background with `jobs`/`wait` only for "
+        "concurrent work."
+    ) in interactive
+
+    mcp_only = " ".join(_blocks(_MCP_ONLY)[0].split())
+    assert "Run bounded `bash` commands synchronously" not in mcp_only

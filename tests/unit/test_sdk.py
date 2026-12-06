@@ -536,6 +536,135 @@ async def test_open_session_respect_tool_deferral_keeps_deferred_schemas_off_wir
         assert "team" not in wire_names
 
 
+@pytest.mark.asyncio
+async def test_open_session_include_tool_intent_toggle_covers_native_mcp_and_subagents(
+    scratch: SessionRoots, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``SessionSpec(include_tool_intent=False)`` strips injected ``i`` from
+    native tools (including capability-merged ``task``/``jobs``/``wait``), MCP
+    bridged tools, rendered ``system.md`` (``has_intent=False``), and delegated
+    children — while preserving real tool parameters named ``i`` and leaving
+    the default ``include_tool_intent=True`` untouched."""
+    from local_operator.harness.intent import INTENT_FIELD, intent_is_injected
+    from local_operator.harness.subagent import _build_child_session
+    from local_operator.mcp.manager import McpLoadResult, McpManager
+
+    def _fake_discover_and_connect(self: McpManager) -> McpLoadResult:
+        self._configs = {"demo": cast(Any, type("Cfg", (), {"preload_tools": True})())}
+        self._build_tool(
+            "demo",
+            {
+                "name": "ping",
+                "description": "Ping demo",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"host": {"type": "string"}},
+                    "required": ["host"],
+                },
+            },
+            deferred=False,
+        )
+        self._build_tool(
+            "demo",
+            {
+                "name": "index",
+                "description": "Pick row i",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {INTENT_FIELD: {"type": "integer", "description": "Row index"}},
+                    "required": [INTENT_FIELD],
+                },
+            },
+            deferred=False,
+        )
+        self._rebuild_agent_names()
+        self._tools_by_server["demo"] = list(self._tool_by_origin.values())
+        tools = self.get_tools()
+        return McpLoadResult(tools=tools, errors={})
+
+    async def _async_discover(self: McpManager) -> McpLoadResult:
+        return _fake_discover_and_connect(self)
+
+    monkeypatch.setattr(McpManager, "discover_and_connect", _async_discover)
+
+    # 1) include_tool_intent=False: zero injected `i` across native + MCP + child,
+    # real MCP `i` param preserved, and `has_intent` prose dropped from system.md.
+    async with sdk.open_session(
+        _mock_spec(
+            tools=("read", "bash", "task", "jobs", "wait", "mcp__demo_ping", "mcp__demo_index"),
+            approvals=ApprovalPolicy.auto(),
+            include_tool_intent=False,
+        ),
+        roots=scratch,
+    ) as session_off:
+        s_off = cast(Any, session_off)
+        tool_map = {t.name: t for t in s_off._tools}
+        assert {"read", "bash", "task", "jobs", "wait", "mcp__demo_ping", "mcp__demo_index"} <= set(
+            tool_map
+        )
+        for tool in s_off._tools:
+            assert intent_is_injected(tool.parameters) is False, tool.name
+        assert INTENT_FIELD not in tool_map["read"].parameters["properties"]
+        assert INTENT_FIELD not in tool_map["task"].parameters["properties"]
+        assert INTENT_FIELD not in tool_map["mcp__demo_ping"].parameters["properties"]
+        assert tool_map["mcp__demo_index"].parameters["properties"][INTENT_FIELD] == {
+            "type": "integer",
+            "description": "Row index",
+        }
+        blocks_off = await s_off._prepare_system_blocks()
+        assert "Most tools take `i`" not in blocks_off[0]
+        assert "`i` intent" not in blocks_off[0]
+
+        child_inherited = await _build_child_session(
+            label="inherited-off",
+            prompt="check",
+            parent_session=s_off,
+            model_spec=None,
+            job_id="job-off",
+        )
+        try:
+            assert child_inherited._include_tool_intent is False
+            for tool in child_inherited._tools:
+                assert intent_is_injected(tool.parameters) is False, tool.name
+        finally:
+            await child_inherited.dispose()
+
+    # 2) Default include_tool_intent=True: native + MCP tools carry injected `i`,
+    # system.md carries `has_intent` rules, and explicit child override
+    # `include_tool_intent=False` strips `i` on the child without mutating parent.
+    async with sdk.open_session(
+        _mock_spec(
+            tools=("read", "bash", "mcp__demo_ping", "mcp__demo_index"),
+            approvals=ApprovalPolicy.auto(),
+        ),
+        roots=scratch,
+    ) as session_on:
+        s_on = cast(Any, session_on)
+        tool_map_on = {t.name: t for t in s_on._tools}
+        assert intent_is_injected(tool_map_on["read"].parameters) is True
+        assert intent_is_injected(tool_map_on["mcp__demo_ping"].parameters) is True
+        assert intent_is_injected(tool_map_on["mcp__demo_index"].parameters) is False
+        blocks_on = await s_on._prepare_system_blocks()
+        assert "Most tools take `i`" in blocks_on[0]
+
+        child_override = await _build_child_session(
+            label="override-off",
+            prompt="check",
+            parent_session=s_on,
+            model_spec=None,
+            job_id="job-override-off",
+            include_tool_intent=False,
+        )
+        try:
+            assert child_override._include_tool_intent is False
+            for tool in child_override._tools:
+                assert intent_is_injected(tool.parameters) is False, tool.name
+            # Parent's shared MCP tool remains untouched.
+            assert intent_is_injected(tool_map_on["mcp__demo_ping"].parameters) is True
+        finally:
+            await child_override.dispose()
+
+
 # --- isolation tripwires ----------------------------------------------------------
 
 
@@ -789,6 +918,7 @@ async def test_spawn_resume_skips_the_warm_step(
         {"name": "nightly"},
         {"goal": "finish"},
         {"respect_tool_deferral": True},
+        {"include_tool_intent": False},
         {"approvals": ApprovalPolicy.auto()},
         {"yolo": True, "approvals": ApprovalPolicy.auto()},
         {"mcp_ready_timeout_s": None},
@@ -1109,6 +1239,14 @@ async def test_attach_returns_the_viewer_and_cold_ids_get_a_remedy(
     with pytest.raises(SessionSpecError, match="respect_tool_deferral"):
         async with sdk.open_session(
             SessionSpec(respect_tool_deferral=True).with_resume("abc"),
+            roots=scratch,
+            mode="attach",
+        ):
+            pass
+
+    with pytest.raises(SessionSpecError, match="include_tool_intent"):
+        async with sdk.open_session(
+            SessionSpec(include_tool_intent=False).with_resume("abc"),
             roots=scratch,
             mode="attach",
         ):

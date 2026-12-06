@@ -556,6 +556,13 @@ class SessionSpec:
     # None preserves the ordinary SDK/exec path. Only the in-process owner
     # can authorize companion egress; never checkpoint or inherit this policy.
     public_research: PublicResearchPolicy | None = None
+    #: Inject the TUI working-line narration ``i`` property into native and MCP
+    #: tool schemas (see :mod:`local_operator.harness.intent`). ``True``
+    #: (default) preserves interactive TUI/CLI behavior; ``False`` omits ``i``
+    #: for headless/SDK runs where nothing renders a working line, saving schema
+    #: prefix tokens, wasted output tokens, and dropping ``system.md``'s
+    #: ``has_intent`` prose automatically.
+    include_tool_intent: bool = True
 
     def __post_init__(self) -> None:
         if self.agent_name and self.agent_id:

@@ -1632,3 +1632,99 @@ async def test_verifier_model_reseller_empty_ladder_wire_effort_and_no_launch_pi
     pinned_job = parent.jobs.get(pinned_job_id)
     assert pinned_job is not None and pinned_job.owns_model is True
     await parent.dispose()
+
+
+@pytest.mark.asyncio
+async def test_verify_completion_runs_child_without_tool_intent_and_honors_inherit_effort(
+    tmp_path, config_dir
+) -> None:
+    """``Session.verify_completion`` launches its verifier child with
+    ``include_tool_intent=False`` (even when the parent has
+    ``include_tool_intent=True``) so neither local tools nor host tools like
+    ``inspect_target`` ship injected ``i``, ``system.md`` drops ``has_intent``
+    prose, and ``reasoning_effort=None`` / ``"inherit"`` keeps the parent's
+    exact reasoning effort."""
+    from local_operator.harness.intent import (
+        INTENT_FIELD,
+        apply_intent_schema,
+        intent_is_injected,
+    )
+    from local_operator.harness.types import (
+        AgentTool,
+        ModelSpec,
+        TextContent,
+        ToolResult,
+    )
+
+    high_model = ModelSpec(
+        provider="openai",
+        model_id="gpt-5.4",
+        context_window=200_000,
+        reasoning_efforts=("low", "medium", "high"),
+        reasoning_effort="high",
+    )
+    stream = TreeStream(lambda request: text_turn("VERDICT: PASS"))
+    parent = Session(
+        model=high_model,
+        stream_fn=stream,
+        tools=[],
+        transcript=Transcript(tmp_path / "sess_verify_no_intent"),
+        cwd=str(tmp_path),
+        system_blocks_provider=lambda: ["stable", "env"],
+        include_tool_intent=True,
+    )
+
+    async def _inspect(tool_call_id, args, signal=None, on_update=None, context=None):
+        del args, signal, on_update, context
+        return ToolResult(
+            tool_call_id=tool_call_id,
+            tool_name="inspect_target",
+            content=[TextContent(text="ok")],
+        )
+
+    # Even if a caller passes a host tool that already ran through
+    # apply_intent_schema, verify_completion strips injected `i` on the child
+    # without mutating the caller's tool.
+    inspect_tool = AgentTool(
+        name="inspect_target",
+        description="Inspect target",
+        parameters=apply_intent_schema(
+            {"type": "object", "properties": {"command": {"type": "string"}}}
+        ),
+        execute=_inspect,
+    )
+    assert intent_is_injected(inspect_tool.parameters) is True
+
+    verdict_host = await parent.verify_completion(
+        request="r",
+        claim="c",
+        host_tools=[inspect_tool],
+        reasoning_effort=None,
+    )
+    assert verdict_host.status == "PASS" and verdict_host.job_id is not None
+    req_host = stream.by_job[verdict_host.job_id][0]
+    assert req_host.model.reasoning_effort == "high"
+    assert [t.name for t in req_host.tools] == ["inspect_target"]
+    assert intent_is_injected(req_host.tools[0].parameters) is False
+    assert INTENT_FIELD not in req_host.tools[0].parameters["properties"]
+    assert "Most tools take `i`" not in req_host.system_blocks[0]
+    assert "`i` intent" not in req_host.system_blocks[0]
+    # Caller's original tool object stays unmutated.
+    assert intent_is_injected(inspect_tool.parameters) is True
+
+    # Local-tool verifier (no host_tools) also gets zero injected `i` and
+    # honors explicit "inherit" effort parity.
+    verdict_local = await parent.verify_completion(
+        request="r",
+        claim="c",
+        reasoning_effort="inherit",
+    )
+    assert verdict_local.status == "PASS" and verdict_local.job_id is not None
+    req_local = stream.by_job[verdict_local.job_id][0]
+    assert req_local.model.reasoning_effort == "high"
+    assert req_local.tools, "local verifier should carry its read-only local tools"
+    for tool in req_local.tools:
+        assert intent_is_injected(tool.parameters) is False, tool.name
+        assert INTENT_FIELD not in (tool.parameters or {}).get("properties", {}), tool.name
+    assert "Most tools take `i`" not in req_local.system_blocks[0]
+    await parent.dispose()

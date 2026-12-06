@@ -405,7 +405,11 @@ def _capability_layout_flags(seed: dict[str, Any]) -> dict[str, Any]:
     seed.setdefault("no_reply_joins", bool(seed["wake_joins"] or seed["has_wake_monitor"]))
     seed.setdefault("notify_joins", bool(seed["no_reply_joins"] or seed["has_no_reply"]))
     seed.setdefault("has_tools_lead", bool(seed["notify_joins"] or seed.get("has_notify")))
-    seed.setdefault("has_spill_line", bool(seed["has_eval"] or seed["has_resources"]))
+    seed.setdefault("spill_joins", bool(seed["has_shell"] or seed["has_eval"]))
+    seed.setdefault(
+        "has_spill_line",
+        bool(seed["has_shell"] or seed["has_eval"] or seed["has_resources"]),
+    )
     seed.setdefault("has_scratch_line", bool(seed["has_files"] or seed["has_resources"]))
     return seed
 

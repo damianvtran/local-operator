@@ -101,6 +101,7 @@ async def discover_and_load_mcp_tools(
     secret_base=None,
     register_secret=None,
     boundary: Path | None = None,
+    include_tool_intent: bool = True,
 ) -> tuple[McpManager, list[AgentTool], list[dict[str, str]]]:
     """Convenience loader that discovers and loads MCP tools in one pass.
 
@@ -142,13 +143,20 @@ async def discover_and_load_mcp_tools(
     """
     from local_operator import mcp as mcp_package
 
+    manager_kwargs: dict[str, Any] = {
+        "auth_store": auth_store,
+        "secret_base": secret_base,
+        "register_secret": register_secret,
+        "boundary": boundary,
+    }
+    if not include_tool_intent:
+        # Forward only when opted out so test doubles that patch McpManager
+        # with a minimal signature remain unaffected on the default path.
+        manager_kwargs["include_tool_intent"] = False
     manager = mcp_package.McpManager(
         cwd,
         tool_cache or McpToolCache(),
-        auth_store=auth_store,
-        secret_base=secret_base,
-        register_secret=register_secret,
-        boundary=boundary,
+        **manager_kwargs,
     )
     try:
         result = await manager.discover_and_connect()
