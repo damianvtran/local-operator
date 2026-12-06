@@ -260,3 +260,475 @@ async def test_a_disabled_byte_trigger_keeps_token_only_behaviour(tmp_path):
     assert capture_elision_frontier(record.payload) is None
 
     await session.dispose()
+
+
+# ---------------------------------------------------------------------------
+# Lossless same-stream consecutive duplicate frame wire elision
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_consecutive_duplicate_captured_frame_elided_on_wire_with_canonical_rematerialization(
+    tmp_path,
+):
+    """End-to-end Session proof for lossless same-stream consecutive duplicate elision:
+
+    1. Turn 2 sends frame A with pixels; Turn 3 receives identical frame A
+       (pre-compression ``source_sha256`` stamped through ``format_mcp_result``
+       even after PNG->JPEG wire compression!) and elides ONLY the newly
+       arrived tool result's wire projection to the unchanged-capture notice,
+       keeping the already-sent prefix byte-identical.
+    2. Turn 4 (after T2 moves behind the newest assistant message!) STILL
+       projects T2 as the unchanged-capture notice (zero prefix cache break!)
+       while sending a changed frame B verbatim.
+    3. Canonical durable history (``_context.messages`` AND transcript JSONL)
+       retains T2's full ``ImageContent``.
+    4. After compaction drops T1 (the anchor) and keeps T2, the new wire epoch
+       rematerializes T2 with its canonical pixels!
+    """
+    import hashlib
+    import io
+    import random
+    import time
+
+    from PIL import Image
+
+    from local_operator.harness.types import AgentTool, StreamToolCallDelta, Usage
+    from local_operator.mcp.tool_bridge import CAPTURE_CLAIM_META_KEY, format_mcp_result
+    from local_operator.session.session import DUPLICATE_CAPTURE_NOTICE_TEMPLATE
+
+    def _png_bytes(seed: int) -> bytes:
+        rng = random.Random(seed)
+        img = Image.new("RGB", (320, 180))
+        pix = img.load()
+        assert pix is not None
+        for y in range(180):
+            for x in range(320):
+                pix[x, y] = (
+                    (x + seed * 17) % 256,
+                    (y + seed * 31) % 256,
+                    rng.randrange(256),
+                )
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        return buf.getvalue()
+
+    png_a = _png_bytes(1)
+    png_b = _png_bytes(2)
+    b64_a = base64.b64encode(png_a).decode("ascii")
+    b64_b = base64.b64encode(png_b).decode("ascii")
+    sha_a = hashlib.sha256(png_a).hexdigest()
+    sha_b = hashlib.sha256(png_b).hexdigest()
+    assert sha_a != sha_b
+
+    # Scripted MCP screenshot tool returning A, A (duplicate), B (changed), A (non-consecutive).
+    frame_queue = [
+        ("r1", b64_a),
+        ("r2", b64_a),
+        ("r3", b64_b),
+        ("r4", b64_a),
+    ]
+
+    async def execute_shot(tool_call_id, args, signal, on_update, context):
+        rev, b64 = frame_queue.pop(0)
+        return format_mcp_result(
+            {
+                "content": [
+                    {"type": "text", "text": f"captured {rev}"},
+                    {
+                        "type": "image",
+                        "data": b64,
+                        "mimeType": "image/png",
+                        "_meta": {
+                            CAPTURE_CLAIM_META_KEY: {"stream_id": "screen", "revision_id": rev}
+                        },
+                    },
+                ],
+                "isError": False,
+            },
+            tool_call_id=tool_call_id,
+            tool_name="mcp__desktop_screenshot",
+            producer_scope="mcp:sess:desktop:screenshot",
+        )
+
+    shot_tool = AgentTool(
+        name="mcp__desktop_screenshot",
+        description="Capture desktop screen",
+        parameters={"type": "object", "properties": {}},
+        execute=execute_shot,
+    )
+
+    class ToolLoopStream:
+        """Calls ``mcp__desktop_screenshot`` 4 times, snapshotting outbound wire messages."""
+
+        def __init__(self) -> None:
+            self.sent_messages: list[list[Message]] = []
+
+        def __call__(self, request, signal):
+            # Snapshot at send time so later in-place sweeps cannot retroactively
+            # alter what an earlier wire request actually carried.
+            self.sent_messages.append([m.model_copy(deep=True) for m in request.messages])
+            idx = len(self.sent_messages)
+
+            async def gen():
+                if idx <= 4:
+                    yield StreamToolCallDelta(
+                        index=0,
+                        id=f"c{idx}",
+                        name="mcp__desktop_screenshot",
+                        argument_delta="{}",
+                    )
+                    yield StreamEndEvent(
+                        stop_reason="toolUse",
+                        usage=Usage(input_tokens=5_000, output_tokens=20, context_tokens=5_000),
+                    )
+                else:
+                    yield StreamTextDelta(delta="all four screenshots inspected")
+                    yield StreamEndEvent(
+                        stop_reason="endTurn",
+                        usage=Usage(input_tokens=6_000, output_tokens=20, context_tokens=6_000),
+                    )
+
+            return gen()
+
+    stream = ToolLoopStream()
+    session = Session(
+        model=VISION_MODEL,
+        stream_fn=stream,
+        tools=[shot_tool],
+        transcript=Transcript(tmp_path / "dup-elide"),
+        system_blocks_provider=lambda: ["stable"],
+        compaction_settings=CompactionSettings(keep_recent_tokens=KEEP_RECENT),
+    )
+    session._last_provider_request_ms = int(time.time() * 1000)
+    expected_notice = DUPLICATE_CAPTURE_NOTICE_TEMPLATE.format(stream_id="screen")
+    try:
+        await session.prompt("inspect screen repeatedly")
+        assert len(stream.sent_messages) == 5
+
+        # Request 2 (after T1=A): T1 carries real pixels.
+        req2_msgs = stream.sent_messages[1]
+        req2_tools = [m for m in req2_msgs if m.role == "tool"]
+        assert len(req2_tools) == 1
+        assert any(isinstance(b, ImageContent) for b in req2_tools[0].content)
+
+        # Request 3 (after T2=A duplicate): T1 stays pixel-bearing (prefix untouched!),
+        # T2 wire projection is replaced by the unchanged-capture notice.
+        req3_msgs = stream.sent_messages[2]
+        req3_tools = [m for m in req3_msgs if m.role == "tool"]
+        assert len(req3_tools) == 2
+        assert [m.model_dump() for m in req3_msgs[: len(req2_msgs)]] == [
+            m.model_dump() for m in req2_msgs
+        ]
+        assert any(isinstance(b, ImageContent) for b in req3_tools[0].content)
+        assert not any(isinstance(b, ImageContent) for b in req3_tools[1].content)
+        assert expected_notice in req3_tools[1].text
+
+        # Request 4 (after T3=B changed): T2 MUST STAY ELIDED in the sent prefix
+        # (byte-identical to Request 3!), while T3 carries pixels for B.
+        req4_msgs = stream.sent_messages[3]
+        req4_tools = [m for m in req4_msgs if m.role == "tool"]
+        assert len(req4_tools) == 3
+        assert [m.model_dump() for m in req4_msgs[: len(req3_msgs)]] == [
+            m.model_dump() for m in req3_msgs
+        ], "sent prefix drifted after T2 entered it!"
+        assert not any(isinstance(b, ImageContent) for b in req4_tools[1].content)
+        assert expected_notice in req4_tools[1].text
+        assert any(isinstance(b, ImageContent) for b in req4_tools[2].content)
+
+        # Request 5 (after T4=A non-consecutive after B): T4 MUST go out verbatim with pixels!
+        req5_msgs = stream.sent_messages[4]
+        req5_tools = [m for m in req5_msgs if m.role == "tool"]
+        assert len(req5_tools) == 4
+        assert [m.model_dump() for m in req5_msgs[: len(req4_msgs)]] == [
+            m.model_dump() for m in req4_msgs
+        ], "warm prefix drifted on turn 5!"
+        assert any(isinstance(b, ImageContent) for b in req5_tools[3].content)
+
+        # Canonical durable history STILL has all 4 real ImageContent blocks (including T2)!
+        canonical_tools = [
+            m for m in session._context.messages if isinstance(m, Message) and m.role == "tool"
+        ]
+        assert len(canonical_tools) == 4
+        assert all(any(isinstance(b, ImageContent) for b in m.content) for m in canonical_tools)
+        assert canonical_tools[1].content[1].source_sha256 == sha_a  # type: ignore[union-attr]
+        replayed = Transcript(session._transcript.directory).build_llm_history()
+        replayed_tools = [m for m in replayed if isinstance(m, Message) and m.role == "tool"]
+        assert len(replayed_tools) == 4
+        assert all(any(isinstance(b, ImageContent) for b in m.content) for m in replayed_tools)
+
+        # Now verify compaction rematerialization: drop T1 (anchor) via compaction commit
+        # while keeping T2 -> cleared wire epoch rematerializes T2 with real pixels!
+        t2_msg = canonical_tools[1]
+        session._context.messages = [Message.user("summary"), t2_msg]
+        session._duplicate_frame_wire_elisions.clear()
+        post_compact = session._render_history(list(session._context.messages), read_only=True)
+        assert any(isinstance(b, ImageContent) for b in post_compact[-1].content)
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_duplicate_frame_elision_guards_pruned_prior_scope_sent_prefix_and_errors(
+    tmp_path,
+):
+    """Negative & boundary controls for duplicate-frame elision:
+
+    - Prior frame pruned -> newly arrived identical frame is sent verbatim.
+    - Different ``stream_id`` or ``producer_scope`` -> sent verbatim.
+    - Already-sent duplicate (before newest assistant) -> NEVER retroactively mutated.
+    - Error tool result (``is_error=True``) -> NEVER elided.
+    """
+    from local_operator.compaction.pruning import STALE_FRAME_NOTICE
+    from local_operator.harness.types import TextContent
+    from local_operator.session.session import DUPLICATE_CAPTURE_NOTICE_TEMPLATE
+
+    sha = "a" * 64
+    b64 = base64.b64encode(b"fake-png-bytes").decode("ascii")
+
+    def _tool_frame(
+        msg_id: str,
+        *,
+        stream_id: str = "screen",
+        scope: str = "mcp:sess:srv:shot",
+        rev: str = "r1",
+        is_error: bool = False,
+    ) -> Message:
+        return Message(
+            id=msg_id,
+            role="tool",
+            tool_call_id=f"call-{msg_id}",
+            tool_name="mcp__srv_shot",
+            is_error=is_error,
+            content=[
+                TextContent(text=f"frame {rev}"),
+                ImageContent(
+                    data=b64,
+                    mime_type="image/png",
+                    captured_frame=CapturedFrame(
+                        stream_id=stream_id, revision_id=rev, producer_scope=scope
+                    ),
+                    source_sha256=sha,
+                ),
+            ],
+        )
+
+    session = make_session(tmp_path, ScriptedStream(["ok"]))
+    try:
+        # 1. Prior frame pruned (no ImageContent left) -> new frame sent verbatim.
+        pruned_prior = Message(
+            id="t-pruned",
+            role="tool",
+            tool_call_id="c-pruned",
+            tool_name="mcp__srv_shot",
+            content=[TextContent(text=STALE_FRAME_NOTICE)],
+            provider_payload={"pruned": True},
+        )
+        fresh = _tool_frame("t-fresh", rev="r2")
+        rendered_pruned = session._render_history(
+            [
+                Message.user("go"),
+                Message.assistant("a1"),
+                pruned_prior,
+                Message.assistant("a2"),
+                fresh,
+            ],
+            read_only=True,
+        )
+        assert any(isinstance(b, ImageContent) for b in rendered_pruned[-1].content)
+
+        # 2. Different stream_id and different producer_scope -> both sent verbatim.
+        anchor = _tool_frame("t-anchor", stream_id="screen", scope="mcp:sess:srvA:shot", rev="r1")
+        other_stream = _tool_frame(
+            "t-other-stream", stream_id="screen:1", scope="mcp:sess:srvA:shot", rev="r2"
+        )
+        other_scope = _tool_frame(
+            "t-other-scope", stream_id="screen", scope="mcp:sess:srvB:shot", rev="r3"
+        )
+        rendered_diff = session._render_history(
+            [
+                Message.user("go"),
+                Message.assistant("a1"),
+                anchor,
+                Message.assistant("a2"),
+                other_stream,
+                other_scope,
+            ],
+            read_only=True,
+        )
+        assert any(isinstance(b, ImageContent) for b in rendered_diff[-2].content)
+        assert any(isinstance(b, ImageContent) for b in rendered_diff[-1].content)
+
+        # 3. Already-sent duplicate (index < sent_end) -> NEVER retroactively elided.
+        sent_dup = _tool_frame("t-sent-dup", scope="mcp:sess:srvA:shot", rev="r2")
+        rendered_sent = session._render_history(
+            [
+                Message.user("go"),
+                Message.assistant("a1"),
+                anchor,
+                Message.assistant("a2"),
+                sent_dup,
+                Message.assistant("a3"),
+            ],
+            read_only=True,
+        )
+        assert any(isinstance(b, ImageContent) for b in rendered_sent[4].content)
+
+        # 4. Error tool result carrying identical pixels -> NEVER elided.
+        err_dup = _tool_frame("t-err-dup", scope="mcp:sess:srvA:shot", rev="r2", is_error=True)
+        rendered_err = session._render_history(
+            [Message.user("go"), Message.assistant("a1"), anchor, Message.assistant("a2"), err_dup],
+            read_only=True,
+        )
+        assert any(isinstance(b, ImageContent) for b in rendered_err[-1].content)
+
+        # 5. Positive control: non-error unsent same-(scope, stream) duplicate IS elided.
+        unsent_dup = _tool_frame("t-unsent-dup", scope="mcp:sess:srvA:shot", rev="r2")
+        rendered_dup = session._render_history(
+            [
+                Message.user("go"),
+                Message.assistant("a1"),
+                anchor,
+                Message.assistant("a2"),
+                unsent_dup,
+            ],
+            read_only=True,
+        )
+        assert not any(isinstance(b, ImageContent) for b in rendered_dup[-1].content)
+        assert DUPLICATE_CAPTURE_NOTICE_TEMPLATE.format(stream_id="screen") in rendered_dup[-1].text
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_stale_flush_prunes_and_journals_elided_duplicates_on_anchor_prune_and_resume(
+    tmp_path,
+):
+    """When ``_sweep_stale_outputs`` prunes a superseded anchor ``t1``, all
+    frozen elided duplicate frames referencing ``t1`` must also be pruned in
+    canonical history and journaled to disk so they never resurrect as full
+    ``ImageContent`` screenshots on session resume. While ``t1`` is NOT pruned,
+    its duplicates remain untouched in canonical history."""
+    from local_operator.compaction import api as compaction_api
+    from local_operator.harness.types import TextContent
+
+    sha_1 = "1" * 64
+    sha_2 = "2" * 64
+    sha_3 = "3" * 64
+    b64_1 = base64.b64encode(b"frame-one-pixels" * 300).decode("ascii")
+    b64_2 = base64.b64encode(b"frame-two-pixels" * 300).decode("ascii")
+    b64_3 = base64.b64encode(b"frame-three-pixels" * 300).decode("ascii")
+    scope = "mcp:sess:desktop:shot"
+
+    def _tool_frame(msg_id: str, rev: str, b64: str, sha: str) -> Message:
+        return Message(
+            id=msg_id,
+            role="tool",
+            tool_call_id=f"call-{msg_id}",
+            tool_name="mcp__desktop_shot",
+            content=[
+                TextContent(text=f"captured {rev}"),
+                ImageContent(
+                    data=b64,
+                    mime_type="image/jpeg",
+                    captured_frame=CapturedFrame(
+                        stream_id="screen", revision_id=rev, producer_scope=scope
+                    ),
+                    source_sha256=sha,
+                ),
+            ],
+        )
+
+    transcript_dir = tmp_path / "resume-dup-prune"
+    session = Session(
+        model=VISION_MODEL,
+        stream_fn=ScriptedStream(["ok"]),
+        tools=[],
+        transcript=Transcript(transcript_dir),
+        system_blocks_provider=lambda: ["stable"],
+        compaction_settings=CompactionSettings(keep_recent_tokens=KEEP_RECENT),
+    )
+    try:
+        # Build history step-by-step like a real tool loop so t2..t6 freeze as
+        # elided duplicates anchored to t1.
+        t1 = _tool_frame("t1", "r1", b64_1, sha_1)
+        history: list[Message] = [Message.user("watch"), Message.assistant("a0"), t1]
+        session._context.messages = list(history)
+        session._render_history(list(history))  # t1 sent with pixels
+
+        dups: list[Message] = []
+        for idx in range(2, 7):
+            a_msg = Message.assistant(f"a{idx - 1}")
+            dup = _tool_frame(f"t{idx}", f"r{idx}", b64_1, sha_1)
+            dups.append(dup)
+            history.extend([a_msg, dup])
+            session._context.messages = list(history)
+            projected = session._render_history(list(history))
+            assert not any(isinstance(b, ImageContent) for b in projected[-1].content)
+
+        # Persist everything accumulated so far into the transcript.
+        for msg in history:
+            await session._transcript.append_message(msg)
+
+        # Control: while t1 is still the sole live view on the stream (NOT
+        # superseded / NOT pruned), even an idle sweep leaves t1 and t2..t6
+        # completely intact in canonical history and on disk.
+        session._last_provider_request_ms = 1  # forces idle clock
+        await session._sweep_stale_outputs(
+            compaction_api,
+            CompactionSettings(),
+            session._render_for_compaction(),
+        )
+        assert not (t1.provider_payload or {}).get("pruned")
+        assert all(any(isinstance(b, ImageContent) for b in d.content) for d in dups)
+        assert len(session._duplicate_frame_wire_elisions) == 5
+
+        # Now t7(H2) and t8(H3) arrive and supersede t1 on stream 'screen'.
+        t7 = _tool_frame("t7", "r7", b64_2, sha_2)
+        t8 = _tool_frame("t8", "r8", b64_3, sha_3)
+        newer = [Message.assistant("a6"), t7, Message.assistant("a7"), t8, Message.assistant("a8")]
+        history.extend(newer)
+        session._context.messages = list(history)
+        for msg in newer:
+            await session._transcript.append_message(msg)
+
+        # Sweep now prunes t1 AND must cascade-prune + journal t2..t6.
+        await session._sweep_stale_outputs(
+            compaction_api,
+            CompactionSettings(),
+            session._render_for_compaction(),
+        )
+        assert (t1.provider_payload or {}).get("pruned") is True
+        for dup in dups:
+            assert (dup.provider_payload or {}).get("pruned") is True
+            assert not any(isinstance(b, ImageContent) for b in dup.content)
+        assert not session._duplicate_frame_wire_elisions
+        assert any(isinstance(b, ImageContent) for b in t7.content)
+        assert any(isinstance(b, ImageContent) for b in t8.content)
+    finally:
+        await session.dispose()
+
+    # Resume into a brand-new Session (empty _duplicate_frame_wire_elisions):
+    # ONLY t7 and t8 may carry ImageContent on disk and on the wire!
+    replayed = [m for m in Transcript(transcript_dir).build_llm_history() if isinstance(m, Message)]
+    resumed_img_ids = [
+        m.id for m in replayed if any(isinstance(b, ImageContent) for b in m.content)
+    ]
+    assert resumed_img_ids == ["t7", "t8"]
+
+    resumed_session = Session(
+        model=VISION_MODEL,
+        stream_fn=ScriptedStream(["ok"]),
+        tools=[],
+        transcript=Transcript(transcript_dir),
+        system_blocks_provider=lambda: ["stable"],
+        compaction_settings=CompactionSettings(keep_recent_tokens=KEEP_RECENT),
+    )
+    try:
+        resumed_wire = resumed_session._render_history(list(replayed))
+        wire_img_ids = [
+            m.id for m in resumed_wire if any(isinstance(b, ImageContent) for b in m.content)
+        ]
+        assert wire_img_ids == ["t7", "t8"]
+    finally:
+        await resumed_session.dispose()

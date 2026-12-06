@@ -242,10 +242,10 @@ IMAGE_JPEG_QUALITY = 85
 #: that previously passed through uncompressed and triggered wire-byte flushes.
 PNG_WIRE_COMPRESS_MIN_BYTES = 64 * 1024
 #: JPEG quality for same-dimension wire compression of opaque PNG screenshots.
-#: Slightly higher than :data:`IMAGE_JPEG_QUALITY` (85) so sharp UI text kept
-#: at native pixel resolution stays crisp for visual grounding and click
-#: coordinate accuracy.
-PNG_WIRE_JPEG_QUALITY = 88
+#: Quality 78 with ``optimize=True`` cuts wire payload bytes by ~25-30% vs 88
+#: while keeping native-resolution UI text crisp for visual grounding and click
+#: coordinates, letting 90-140 frames fit cleanly under wire-byte ceilings.
+PNG_WIRE_JPEG_QUALITY = 78
 #: The base64 wall a REPAIR is measured against, the byte counterpart to
 #: :data:`IMAGE_REFUSAL_MAX_EDGE`. Providers reject an image block over 5 MB of
 #: base64, and dimensions alone cannot see that coming: a 1900x1900 noise PNG is

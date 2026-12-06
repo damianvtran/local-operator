@@ -1597,3 +1597,278 @@ async def test_openai_proxy_fallback_rejects_foreign_and_post_switch_usage(tmp_p
         )
     finally:
         await s_resume_legacy.dispose()
+
+
+@pytest.mark.asyncio
+async def test_provider_aware_wire_byte_headroom_in_session_sweep_and_budget(tmp_path):
+    """End-to-end Session proof for provider-aware wire-byte headroom:
+
+    - Anthropic 1M (``claude-sonnet-5-5``): budget 24 MB, trigger 20 MB, stale
+      wire ceiling 17.0 MB (0.85 * 20 MB) -> 16 MB of stale frames stay resident
+      without flushing; 18 MB flushes cleanly.
+    - OpenAI 872k (``gpt-6.2-sol`` direct & cached proxy): budget 36 MB, trigger
+      28 MB, stale wire ceiling 23.8 MB (0.85 * 28 MB) -> 22 MB of stale frames
+      stay resident; 24 MB flushes cleanly.
+    - Explicit user ``wire_bytes_trigger`` / ``wire_bytes_budget`` stays strictly
+      at the configured figure and legacy 0.65 share.
+    - Route switch to Anthropic 200k immediately invalidates cached ratio and
+      returns to 24 MB / 16 MB / 10.4 MB.
+    """
+    from local_operator.compaction import api as compaction_api
+    from local_operator.harness.types import CapturedFrame, Message
+
+    def _heavy_captured_frames(stale_count: int, b64_per_frame: int = 2_000_000) -> list[Message]:
+        return [
+            Message(
+                id=f"wire-f-{i}",
+                role="tool",
+                tool_call_id=f"wire-c-{i}",
+                tool_name="mcp__screen_capture",
+                content=[
+                    TextContent(text=f"shot {i}"),
+                    ImageContent(
+                        data="A" * b64_per_frame,
+                        mime_type="image/png",
+                        captured_frame=CapturedFrame(
+                            stream_id="screen",
+                            revision_id=f"obs-{i}",
+                            producer_scope="mcp:test:screen",
+                        ),
+                    ),
+                ],
+            )
+            for i in range(stale_count + 2)
+        ]
+
+    # 1. Anthropic 1M (claude-sonnet-5-5): 24 MB budget, 20 MB trigger, 17.0 MB stale ceiling.
+    sonnet_1m = ModelSpec(
+        provider="anthropic",
+        model_id="claude-sonnet-5-5",
+        context_window=1_000_000,
+        supports_images=True,
+    )
+    s_anth = _session(tmp_path / "wire-anth-1m", RecordingStream([]), model=sonnet_1m)
+    try:
+        s_anth._last_usage = Usage(input_tokens=50_000, context_tokens=50_000)
+        assert s_anth._wire_bytes_budget() == 24_000_000
+        assert s_anth._wire_trigger_bytes(compaction_api, CompactionSettings()) == 20_000_000
+        # 8 stale * 2 MB (~16 MB) stays under 17.0 MB (previously wiped at 10.4 MB!).
+        assert (
+            await s_anth._sweep_stale_outputs(
+                compaction_api,
+                CompactionSettings(),
+                _heavy_captured_frames(8),
+                only_if_due=True,
+            )
+            is False
+        )
+        # 9 stale * 2 MB (~18 MB) crosses 17.0 MB and flushes cleanly.
+        assert (
+            await s_anth._sweep_stale_outputs(
+                compaction_api,
+                CompactionSettings(),
+                _heavy_captured_frames(9),
+                only_if_due=True,
+            )
+            is True
+        )
+    finally:
+        await s_anth.dispose()
+
+    # 2. OpenAI gpt-6.2-sol (872k): 36 MB budget, 28 MB trigger, 23.8 MB stale ceiling.
+    sol_872k = ModelSpec(
+        provider="openai",
+        model_id="gpt-6.2-sol",
+        context_window=872_000,
+        supports_images=True,
+    )
+    s_sol = _session(tmp_path / "wire-openai-sol", RecordingStream([]), model=sol_872k)
+    try:
+        s_sol._last_usage = Usage(
+            input_tokens=50_000,
+            context_tokens=50_000,
+            cache_read_tokens=5_000,
+            openai_service_tier="default",
+        )
+        assert s_sol._wire_bytes_budget() == 36_000_000
+        assert s_sol._wire_trigger_bytes(compaction_api, CompactionSettings()) == 28_000_000
+        # 11 stale * 2 MB (~22 MB) stays under 23.8 MB.
+        assert (
+            await s_sol._sweep_stale_outputs(
+                compaction_api,
+                CompactionSettings(),
+                _heavy_captured_frames(11),
+                only_if_due=True,
+            )
+            is False
+        )
+        # 12 stale * 2 MB (~24 MB) crosses 23.8 MB and flushes cleanly.
+        assert (
+            await s_sol._sweep_stale_outputs(
+                compaction_api,
+                CompactionSettings(),
+                _heavy_captured_frames(12),
+                only_if_due=True,
+            )
+            is True
+        )
+        # Explicit user custom trigger (16 MB pinned) keeps legacy 0.65 share (10.4 MB)!
+        pinned = CompactionSettings(wire_bytes_trigger=16_000_000)
+        assert s_sol._wire_trigger_bytes(compaction_api, pinned) == 16_000_000
+        assert (
+            await s_sol._sweep_stale_outputs(
+                compaction_api,
+                pinned,
+                _heavy_captured_frames(6),  # 12 MB >= 10.4 MB
+                only_if_due=True,
+            )
+            is True
+        )
+        # Route switch to Anthropic 200k drops immediately back to 24 MB / 16 MB / 10.4 MB.
+        s_sol.set_model(
+            ModelSpec(
+                provider="anthropic",
+                model_id="claude-sonnet-5-5",
+                context_window=200_000,
+                supports_images=True,
+            )
+        )
+        assert s_sol._wire_bytes_budget() == 24_000_000
+        assert s_sol._wire_trigger_bytes(compaction_api, CompactionSettings()) == 16_000_000
+        assert (
+            await s_sol._sweep_stale_outputs(
+                compaction_api,
+                CompactionSettings(),
+                _heavy_captured_frames(6),
+                only_if_due=True,
+            )
+            is True
+        )
+    finally:
+        await s_sol.dispose()
+
+
+@pytest.mark.asyncio
+async def test_wire_headroom_resolves_login_flavor_provider_aliases_on_cold_paint_memo(
+    tmp_path,
+) -> None:
+    """Sync ``_wire_route_cache_ratio()`` normalizes login-flavor provider IDs
+    (``openai-device``, ``openai-api-key``, ``anthropic-key``) when
+    ``_paint_memo`` is cold so they receive the same wire headroom as canonical
+    ``openai`` / ``anthropic`` routes."""
+    from local_operator.compaction import api as compaction_api
+    from local_operator.compaction.thresholds import CompactionSettings
+    from local_operator.model.configure import _paint_memo
+
+    cases = [
+        ("openai-device", "gpt-6.2-sol", 872_000, 36_000_000, 28_000_000),
+        ("openai-api-key", "gpt-6.2-sol", 872_000, 36_000_000, 28_000_000),
+        ("anthropic-key", "claude-sonnet-5-5", 1_000_000, 24_000_000, 20_000_000),
+    ]
+    for provider, model_id, window, expected_budget, expected_trigger in cases:
+        _paint_memo.clear()
+        spec = ModelSpec(
+            provider=provider,
+            model_id=model_id,
+            context_window=window,
+            supports_images=True,
+        )
+        session = _session(tmp_path / f"alias-{provider}", RecordingStream([]), model=spec)
+        try:
+            session._last_usage = Usage(
+                input_tokens=50_000,
+                context_tokens=50_000,
+                cache_read_tokens=5_000,
+                openai_service_tier="default" if provider.startswith("openai") else None,
+            )
+            assert session._wire_bytes_budget() == expected_budget
+            assert (
+                session._wire_trigger_bytes(compaction_api, CompactionSettings())
+                == expected_trigger
+            )
+        finally:
+            await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_explicit_none_cache_ratio_stays_fail_closed_in_wire_helpers_and_sweep(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Explicit ``cache_ratio=None`` must never fall back to
+    ``_wire_route_cache_ratio()``: both wire helpers and ``_sweep_stale_outputs``
+    must fail closed cleanly to ``24 MB / 16 MB / 10.4 MB`` with zero hybrid
+    ``0.65 x 28 MB = 18.2 MB`` mismatch."""
+    from local_operator.compaction import api as compaction_api
+    from local_operator.compaction.thresholds import CompactionSettings
+    from local_operator.harness.types import CapturedFrame, ImageContent, Message
+
+    payload = "B" * 2_000_000
+
+    def _heavy_captured_frames(stale_count: int) -> list[Message]:
+        msgs: list[Message] = [Message.user("inspect")]
+        for i in range(stale_count + 2):
+            msgs.append(Message.assistant(f"step {i}"))
+            msgs.append(
+                Message(
+                    id=f"fc-{i}",
+                    role="tool",
+                    tool_call_id=f"c-{i}",
+                    tool_name="mcp__srv_shot",
+                    content=[
+                        ImageContent(
+                            data=payload,
+                            mime_type="image/jpeg",
+                            captured_frame=CapturedFrame(
+                                stream_id="screen",
+                                revision_id=f"r{i}",
+                                producer_scope="mcp:sess:srv:shot",
+                            ),
+                        )
+                    ],
+                )
+            )
+        msgs.append(Message.assistant("final"))
+        return msgs
+
+    sol_spec = ModelSpec(
+        provider="openai",
+        model_id="gpt-6.2-sol",
+        context_window=872_000,
+        supports_images=True,
+    )
+    session = _session(tmp_path / "fail-closed-none", RecordingStream([]), model=sol_spec)
+    try:
+        session._last_usage = Usage(
+            input_tokens=50_000,
+            context_tokens=50_000,
+            cache_read_tokens=5_000,
+            openai_service_tier="default",
+        )
+        # Sanity: omitted cache_ratio resolves the OpenAI 872k tier (36 MB / 28 MB).
+        assert session._wire_bytes_budget() == 36_000_000
+        assert session._wire_trigger_bytes(compaction_api, CompactionSettings()) == 28_000_000
+        # Explicit cache_ratio=None MUST fail closed to legacy 24 MB / 16 MB.
+        assert session._wire_bytes_budget(cache_ratio=None) == 24_000_000
+        assert (
+            session._wire_trigger_bytes(compaction_api, CompactionSettings(), cache_ratio=None)
+            == 16_000_000
+        )
+
+        # When _stale_flush_cache_ratio() fails closed to None, 14 MB stale frames
+        # MUST flush at 10.4 MB (0.65 x 16 MB), NOT sit below hybrid 18.2 MB!
+        async def _none_ratio() -> float | None:
+            return None
+
+        monkeypatch.setattr(session, "_stale_flush_cache_ratio", _none_ratio)
+        assert (
+            await session._sweep_stale_outputs(
+                compaction_api,
+                CompactionSettings(),
+                _heavy_captured_frames(7),  # 14 MB > 10.4 MB, < 18.2 MB
+                only_if_due=True,
+            )
+            is True
+        )
+    finally:
+        await session.dispose()

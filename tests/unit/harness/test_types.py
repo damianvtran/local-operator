@@ -509,7 +509,18 @@ def test_captured_frame_is_omitted_until_stamped_and_round_trips_when_present() 
         "revision_id": "rev-7",
         "producer_scope": "episode-actions",
     }
+    assert "source_sha256" not in dumped
     assert ImageContent.model_validate(dumped).captured_frame == frame
+
+    sha = "a" * 64
+    with_sha = ImageContent(
+        data="aGk=", mime_type="image/png", captured_frame=frame, source_sha256=sha
+    )
+    dumped_sha = with_sha.model_dump()
+    assert dumped_sha["source_sha256"] == sha
+    assert ImageContent.model_validate(dumped_sha).source_sha256 == sha
+    with pytest.raises(ValidationError):
+        ImageContent(data="aGk=", mime_type="image/png", source_sha256="short")
 
 
 def test_captured_frame_ids_are_bounded_strict_and_frozen() -> None:

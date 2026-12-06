@@ -110,6 +110,7 @@ __all__ = [
     "STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_FRAMES",
     "STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_REQUEST_IMAGES",
     "STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_TEXT_BYTES",
+    "STALE_FLUSH_HIGH_DISCOUNT_LARGE_WIRE_TRIGGER_SHARE",
     "STALE_FLUSH_HIGH_DISCOUNT_MAX_FRAMES",
     "STALE_FLUSH_HIGH_DISCOUNT_MAX_REQUEST_IMAGES",
     "STALE_FLUSH_HIGH_DISCOUNT_MIN_WINDOW",
@@ -142,6 +143,7 @@ __all__ = [
     "stale_flush_ceilings_for_route",
     "stale_flush_due",
     "stale_flush_reason",
+    "stale_flush_wire_trigger_share_for_route",
     "stale_set",
 ]
 
@@ -260,6 +262,15 @@ PROVIDER_IMAGE_LIMIT_MARGIN = 10
 #: 4 MB share, four ~1 MB screenshots triggered a full-prefix invalidation
 #: before :data:`STALE_FLUSH_MAX_FRAMES` was even reached).
 STALE_FLUSH_WIRE_TRIGGER_SHARE = 0.65
+
+#: Stale-byte share of the wire-byte compaction trigger on verified >=10x
+#: cache-discount large-window routes (``context_window >= 1_000_000``, or
+#: first-party OpenAI ``context_window >= 400_000``). Pairs with the 20 MB
+#: non-OpenAI trigger (17.0 MB stale ceiling, 15 MB under Anthropic's 32 MB
+#: cap) and the 28 MB OpenAI trigger (23.8 MB stale ceiling, 26 MB under
+#: OpenAI's 50 MB cap) so high-discount visual sessions do not wipe their
+#: prompt cache every ~35 frames while ``max_frames = 180`` sits unreachable.
+STALE_FLUSH_HIGH_DISCOUNT_LARGE_WIRE_TRIGGER_SHARE = 0.85
 
 #: Stale TEXT bytes (superseded reads) that force a flush. Text has no image
 #: limit and rarely approaches the wire trigger, so without its own ceiling a
@@ -466,6 +477,40 @@ def stale_flush_ceilings_for_route(
         )
         return (max_frames, base_max_text_bytes, safe_provider_cap)
     return (base_max_frames, base_max_text_bytes, STALE_FLUSH_MAX_REQUEST_IMAGES)
+
+
+def stale_flush_wire_trigger_share_for_route(
+    *,
+    model: Any | None = None,
+    context_window: int | None = None,
+    cache_read_to_write_ratio: float | None = None,
+) -> float:
+    """Return the stale-flush wire-byte share of ``wire_bytes_trigger`` for a route.
+
+    Uses the exact same verified >=10x cache-discount + large-window gate as
+    :func:`stale_flush_ceilings_for_route`:
+
+    - ``0.85`` (:data:`STALE_FLUSH_HIGH_DISCOUNT_LARGE_WIRE_TRIGGER_SHARE`) on
+      verified high-discount large-window routes (``context_window >= 1_000_000``
+      or first-party OpenAI with ``context_window >= 400_000``);
+    - ``0.65`` (:data:`STALE_FLUSH_WIRE_TRIGGER_SHARE`) on every other route
+      (small windows, unverified/unpriced, non-finite, or low-discount routes).
+    """
+    if (
+        context_window is not None
+        and context_window >= STALE_FLUSH_HIGH_DISCOUNT_MIN_WINDOW
+        and cache_read_to_write_ratio is not None
+        and math.isfinite(cache_read_to_write_ratio)
+        and 0.0
+        < cache_read_to_write_ratio
+        <= STALE_FLUSH_HIGH_DISCOUNT_RATIO + _STALE_FLUSH_RATIO_EPSILON
+    ):
+        is_large_window = context_window >= PROVIDER_IMAGE_LIMIT_LARGE_WINDOW_MIN or (
+            context_window >= STALE_FLUSH_OPENAI_LARGE_WINDOW_MIN and _is_openai_provider(model)
+        )
+        if is_large_window:
+            return STALE_FLUSH_HIGH_DISCOUNT_LARGE_WIRE_TRIGGER_SHARE
+    return STALE_FLUSH_WIRE_TRIGGER_SHARE
 
 
 def count_frame_messages(messages: Sequence[Message]) -> int:
@@ -1402,6 +1447,7 @@ def _stale_flush_diagnosis(
     max_frames: int = STALE_FLUSH_MAX_FRAMES,
     max_text_bytes: int = STALE_FLUSH_MAX_TEXT_BYTES,
     max_request_images: int = STALE_FLUSH_MAX_REQUEST_IMAGES,
+    wire_trigger_share: float = STALE_FLUSH_WIRE_TRIGGER_SHARE,
     model: Any | None = None,
 ) -> tuple[str | None, dict[str, int]]:
     """Return ``(reason, metrics)`` for the first crossed batch-flush ceiling."""
@@ -1465,7 +1511,7 @@ def _stale_flush_diagnosis(
                             message.model_copy(update={"content": reclaimable_blocks})
                         )
         wire_bytes = estimate_wire_bytes(wire_victims)
-        if wire_bytes >= STALE_FLUSH_WIRE_TRIGGER_SHARE * wire_bytes_trigger:
+        if wire_bytes >= wire_trigger_share * wire_bytes_trigger:
             return "wire_bytes", {
                 "wire_bytes": wire_bytes,
                 "wire_bytes_trigger": wire_bytes_trigger,
@@ -1495,6 +1541,7 @@ def stale_flush_reason(
     max_frames: int = STALE_FLUSH_MAX_FRAMES,
     max_text_bytes: int = STALE_FLUSH_MAX_TEXT_BYTES,
     max_request_images: int = STALE_FLUSH_MAX_REQUEST_IMAGES,
+    wire_trigger_share: float = STALE_FLUSH_WIRE_TRIGGER_SHARE,
     model: Any | None = None,
 ) -> str | None:
     """Name the first batch-flush ceiling crossed, or ``None`` if below all.
@@ -1511,6 +1558,7 @@ def stale_flush_reason(
         max_frames=max_frames,
         max_text_bytes=max_text_bytes,
         max_request_images=max_request_images,
+        wire_trigger_share=wire_trigger_share,
         model=model,
     )
     return reason
@@ -1526,6 +1574,7 @@ def stale_flush_due(
     max_frames: int = STALE_FLUSH_MAX_FRAMES,
     max_text_bytes: int = STALE_FLUSH_MAX_TEXT_BYTES,
     max_request_images: int = STALE_FLUSH_MAX_REQUEST_IMAGES,
+    wire_trigger_share: float = STALE_FLUSH_WIRE_TRIGGER_SHARE,
     model: Any | None = None,
 ) -> bool:
     """Whether the retained stale set has crossed a batch-flush ceiling.
@@ -1562,6 +1611,7 @@ def stale_flush_due(
         max_frames=max_frames,
         max_text_bytes=max_text_bytes,
         max_request_images=max_request_images,
+        wire_trigger_share=wire_trigger_share,
         model=model,
     )
     if reason is not None:

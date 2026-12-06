@@ -1312,7 +1312,15 @@ async def test_in_turn_keepalive_covers_subagent_and_spans_parallel_tool_batch(
     )
     try:
         turn_task = asyncio.create_task(session.prompt("run parallel checks"))
-        await wait_for(lambda: "fast" in started and "slow" in started, timeout=3.0)
+        # Wait for both tools to enter their bodies AND for Session._run_turn to
+        # drain both ToolExecutionStartEvents from the loop queue into
+        # _in_turn_active_tools before releasing gate_fast.
+        await wait_for(
+            lambda: "fast" in started
+            and "slow" in started
+            and session._in_turn_active_tools == {"fc_fast", "fc_slow"},
+            timeout=3.0,
+        )
         # End the first tool; keepalive MUST stay alive while the second tool is still running.
         gate_fast.set()
         await wait_for(lambda: "fc_fast" not in session._in_turn_active_tools, timeout=3.0)
@@ -1851,7 +1859,7 @@ async def test_in_turn_keepalive_abort_while_sleeping_during_slow_tool_unwind_se
     try:
         turn_task = asyncio.create_task(session.prompt("go"))
         await asyncio.wait_for(tool_started.wait(), timeout=3.0)
-        assert session._in_turn_keepalive_task is not None
+        await wait_for(lambda: session._in_turn_keepalive_task is not None, timeout=3.0)
         assert wire.ping_requests == []
 
         # Abort while keep-alive is sleeping and the tool is still unwinding.
@@ -2001,7 +2009,7 @@ async def test_in_turn_keepalive_route_switch_stops_without_cold_ping(
     try:
         turn_task = asyncio.create_task(session.prompt("go"))
         await asyncio.wait_for(tool_started.wait(), timeout=3.0)
-        assert session._in_turn_keepalive_task is not None
+        await wait_for(lambda: session._in_turn_keepalive_task is not None, timeout=3.0)
         assert wire.ping_requests == []
 
         if switch_kind == "provider":
@@ -2116,7 +2124,10 @@ async def test_in_turn_keepalive_daily_max_zero_honored_without_session_id(
     session._compaction_settings = CompactionSettings(keepalive_daily_max=0)
     try:
         turn_task = asyncio.create_task(session.prompt("go"))
-        await wait_for(lambda: "slow" in started, timeout=3.0)
+        await wait_for(
+            lambda: "slow" in started and "fc_1" in session._in_turn_active_tools,
+            timeout=3.0,
+        )
         await wait_for(lambda: session._in_turn_keepalive_task is None, timeout=3.0)
         await asyncio.sleep(0.05)
         assert wire.ping_requests == []
@@ -2196,4 +2207,433 @@ async def test_in_turn_keepalive_rechecks_live_gates_after_daily_count_hop(
         await turn_task
     finally:
         gate.set()
+        await session.dispose()
+
+
+# ---------------------------------------------------------------------------
+# Anthropic 5-minute prompt-cache in-turn keep-alive
+# ---------------------------------------------------------------------------
+
+ANTHROPIC_SONNET_SPEC = ModelSpec(
+    provider="anthropic",
+    model_id="claude-sonnet-5-5",
+    context_window=1_000_000,
+    max_output_tokens=65_536,
+    supports_prompt_cache=True,
+    supports_images=True,
+)
+
+
+def _anthropic_5m_sse(
+    step: int,
+    *,
+    input_tokens: int = 12,
+    cache_read: int = 180_000,
+    cache_write_5m: int = 9_000,
+    cache_write_1h: int = 0,
+    tool_cmd: str | None = None,
+    text: str = "OK.",
+) -> bytes:
+    write_total = cache_write_5m + cache_write_1h
+    usage: dict[str, Any] = {
+        "input_tokens": input_tokens,
+        "cache_read_input_tokens": cache_read,
+        "cache_creation_input_tokens": write_total,
+        "cache_creation": {
+            "ephemeral_5m_input_tokens": cache_write_5m,
+            "ephemeral_1h_input_tokens": cache_write_1h,
+        },
+    }
+    if tool_cmd is not None:
+        blocks: list[tuple[str, dict[str, Any]]] = [
+            (
+                "content_block_start",
+                {
+                    "index": 0,
+                    "content_block": {"type": "tool_use", "id": f"tu_{step}", "name": "bash"},
+                },
+            ),
+            (
+                "content_block_delta",
+                {
+                    "index": 0,
+                    "delta": {
+                        "type": "input_json_delta",
+                        "partial_json": json.dumps({"cmd": tool_cmd}),
+                    },
+                },
+            ),
+            ("content_block_stop", {"index": 0}),
+        ]
+    else:
+        blocks = [
+            ("content_block_start", {"index": 0, "content_block": {"type": "text", "text": ""}}),
+            ("content_block_delta", {"index": 0, "delta": {"type": "text_delta", "text": text}}),
+            ("content_block_stop", {"index": 0}),
+        ]
+    return _sse(
+        [
+            ("message_start", {"message": {"id": f"msg_5m_{step}", "usage": usage}}),
+            *blocks,
+            (
+                "message_delta",
+                {
+                    "delta": {"stop_reason": "tool_use" if tool_cmd is not None else "end_turn"},
+                    "usage": {"output_tokens": 5},
+                },
+            ),
+            ("message_stop", {}),
+        ]
+    )
+
+
+class AnthropicInTurnWire:
+    """Real ``AnthropicClient`` stream_fn backed by ``httpx.MockTransport``."""
+
+    def __init__(
+        self,
+        *,
+        turn_scripts: list[bytes],
+        ping_scripts: list[bytes | int] | None = None,
+    ) -> None:
+        self.turn_scripts = list(turn_scripts)
+        self.ping_scripts = list(ping_scripts or [])
+        self.saver = False
+        self.turn_requests: list[ChatRequest] = []
+        self.turn_bodies: list[dict[str, Any]] = []
+        self.ping_requests: list[ChatRequest] = []
+        self.ping_bodies: list[dict[str, Any]] = []
+        self.ping_in_flight = 0
+        self.overlapped_turn_and_ping = False
+
+    def saver_may_reduce(self, model: Any) -> bool:
+        return self.saver
+
+    def __call__(self, request: ChatRequest, signal: Any = None):
+        is_ping = request.purpose == keepalive.KEEPALIVE_PURPOSE
+        if is_ping:
+            self.ping_requests.append(request)
+            idx = len(self.ping_requests) - 1
+            script = (
+                self.ping_scripts[idx]
+                if idx < len(self.ping_scripts)
+                else _anthropic_5m_sse(
+                    100 + idx,
+                    input_tokens=3,
+                    cache_read=189_000,
+                    cache_write_5m=30,
+                    text="OK",
+                )
+            )
+        else:
+            if self.ping_in_flight > 0:
+                self.overlapped_turn_and_ping = True
+            self.turn_requests.append(request)
+            idx = len(self.turn_requests) - 1
+            script = self.turn_scripts[idx]
+
+        async def gen():
+            if is_ping:
+                self.ping_in_flight += 1
+            try:
+
+                def handler(http_request: httpx.Request) -> httpx.Response:
+                    body = json.loads(http_request.content)
+                    if is_ping:
+                        self.ping_bodies.append(body)
+                    else:
+                        self.turn_bodies.append(body)
+                    if isinstance(script, int):
+                        return httpx.Response(
+                            script,
+                            json={"error": {"message": "upstream unavailable"}},
+                        )
+                    return httpx.Response(
+                        200, content=script, headers={"content-type": "text/event-stream"}
+                    )
+
+                async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+                    client = AnthropicClient(http_client=http)
+                    async for event in client.stream(request, KEY):
+                        if signal is not None and signal.aborted:
+                            return
+                        yield event
+            finally:
+                if is_ping:
+                    self.ping_in_flight -= 1
+
+        return gen()
+
+
+@pytest.mark.asyncio
+async def test_anthropic_5m_in_turn_keepalive_pings_match_prefix_and_stop_before_turn_2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real Session + real AnthropicClient: warm 5m Claude sessions ping during
+    long tool waits with a byte-identical cached prefix and stop cleanly before
+    turn 2."""
+    import asyncio
+
+    gate = asyncio.Event()
+    wire = AnthropicInTurnWire(
+        turn_scripts=[
+            _anthropic_5m_sse(
+                1,
+                input_tokens=12,
+                cache_read=180_000,
+                cache_write_5m=9_000,
+                tool_cmd="render_video",
+            ),
+            _anthropic_5m_sse(
+                2,
+                input_tokens=15,
+                cache_read=189_000,
+                cache_write_5m=200,
+                text="render finished",
+            ),
+        ]
+    )
+    session = Session(
+        model=ANTHROPIC_SONNET_SPEC,
+        stream_fn=wire,
+        tools=[_gated_bash({"render_video": gate})],
+        transcript=Transcript(tmp_path / "anth-5m-keepalive"),
+        system_blocks_provider=_provider({"goal": "render video"}),
+    )
+    # Verify real production per-family schedule before shortening for test speed.
+    assert (
+        session._in_turn_keepalive_interval_s()
+        == keepalive.ANTHROPIC_5M_IN_TURN_KEEPALIVE_INTERVAL_S
+        == 230.0
+    )
+    assert (
+        session._in_turn_keepalive_max_pings()
+        == keepalive.ANTHROPIC_5M_IN_TURN_KEEPALIVE_MAX_PINGS
+        == 4
+    )
+
+    monkeypatch.setattr(Session, "_in_turn_keepalive_interval_s", lambda self: 0.02)
+    monkeypatch.setattr(Session, "_aida_is_hers", lambda self: False)
+    try:
+        turn_task = asyncio.create_task(session.prompt("render the 613s video"))
+        await wait_for(lambda: len(wire.ping_bodies) >= 2, timeout=3.0)
+        gate.set()
+        await turn_task
+        await _drain(session)
+
+        assert not wire.overlapped_turn_and_ping
+        assert session._in_turn_keepalive_task is None
+        assert session._in_turn_active_tools == set()
+        assert len(wire.turn_bodies) == 2
+        assert len(wire.ping_bodies) >= 2
+
+        turn1, ping1, turn2 = wire.turn_bodies[0], wire.ping_bodies[0], wire.turn_bodies[1]
+        assert ping1["tools"] == turn1["tools"] == turn2["tools"]
+        assert ping1["tool_choice"] == {"type": "auto"}
+        assert ping1["tool_choice"] == turn1["tool_choice"] == turn2["tool_choice"]
+        assert _without_cache_control(ping1["system"]) == _without_cache_control(turn1["system"])
+        turn1_durable = (
+            turn1["messages"][:-1]
+            if wire.turn_requests[0].inline_ui_hint is not None
+            else turn1["messages"]
+        )
+        k = len(turn1_durable)
+        assert k >= 1
+        assert _without_cache_control(ping1["messages"][:k]) == _without_cache_control(
+            turn1_durable
+        )
+        assert _without_cache_control(turn2["messages"][:k]) == _without_cache_control(
+            turn1_durable
+        )
+        assert _without_cache_control(ping1["messages"][k]) == _without_cache_control(
+            turn2["messages"][k]
+        )
+    finally:
+        gate.set()
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("case", "turn_script", "ping_scripts", "expected_pings"),
+    [
+        # 1h TTL cache does NOT expire during a tool wait -> zero pings (long_ttl).
+        (
+            "long_ttl_1h",
+            _anthropic_5m_sse(
+                1,
+                input_tokens=10,
+                cache_read=180_000,
+                cache_write_5m=0,
+                cache_write_1h=5_000,
+                tool_cmd="slow",
+            ),
+            None,
+            0,
+        ),
+        # Cold 5m write (cache_read == 0) must never fire a keepalive ping (not_warm).
+        (
+            "cold_5m",
+            _anthropic_5m_sse(
+                1,
+                input_tokens=10,
+                cache_read=0,
+                cache_write_5m=189_000,
+                tool_cmd="slow",
+            ),
+            None,
+            0,
+        ),
+        # Below 40k context must never fire (below_min_context).
+        (
+            "small_context",
+            _anthropic_5m_sse(
+                1,
+                input_tokens=10,
+                cache_read=35_000,
+                cache_write_5m=1_000,
+                tool_cmd="slow",
+            ),
+            None,
+            0,
+        ),
+        # Exclusive-input 50% circuit breaker: Anthropic reports input_tokens=3,
+        # cache_read=0, cache_write=189_000 on a cold ping -> trips after 1 ping!
+        (
+            "anthropic_exclusive_circuit_breaker",
+            _anthropic_5m_sse(
+                1,
+                input_tokens=10,
+                cache_read=180_000,
+                cache_write_5m=9_000,
+                tool_cmd="slow",
+            ),
+            [
+                _anthropic_5m_sse(
+                    99,
+                    input_tokens=3,
+                    cache_read=0,
+                    cache_write_5m=189_000,
+                    text="OK",
+                )
+            ],
+            1,
+        ),
+    ],
+)
+async def test_anthropic_in_turn_keepalive_gates_and_exclusive_input_circuit_breaker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    turn_script: bytes,
+    ping_scripts: list[bytes | int] | None,
+    expected_pings: int,
+) -> None:
+    import asyncio
+
+    monkeypatch.setattr(Session, "_in_turn_keepalive_interval_s", lambda self: 0.015)
+    monkeypatch.setattr(Session, "_aida_is_hers", lambda self: False)
+    gate = asyncio.Event()
+    wire = AnthropicInTurnWire(
+        turn_scripts=[
+            turn_script,
+            _anthropic_5m_sse(
+                2, input_tokens=10, cache_read=180_000, cache_write_5m=100, text="ok"
+            ),
+        ],
+        ping_scripts=ping_scripts,
+    )
+    session = Session(
+        model=ANTHROPIC_SONNET_SPEC,
+        stream_fn=wire,
+        tools=[_gated_bash({"slow": gate})],
+        transcript=Transcript(tmp_path / f"anth-gate-{case}"),
+        system_blocks_provider=_provider({"goal": "check gates"}),
+    )
+    try:
+        turn_task = asyncio.create_task(session.prompt("go"))
+        await wait_for(lambda: len(wire.turn_bodies) == 1, timeout=3.0)
+        if expected_pings > 0:
+            await wait_for(
+                lambda: len(wire.ping_requests) == expected_pings
+                and session._in_turn_keepalive_task is None,
+                timeout=3.0,
+            )
+        await asyncio.sleep(0.06)
+        assert len(wire.ping_requests) == expected_pings
+        gate.set()
+        await turn_task
+    finally:
+        gate.set()
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("spec", "ping_usage", "expected_pings"),
+    [
+        # Inclusive-input provider (Google) with write > 0 and no context_tokens:
+        # 90k / max(100k, 90k + 10k) = 90% >= 50% -> must NOT trip circuit breaker!
+        (
+            GEMINI4_VERTEX_SPEC,
+            Usage(
+                input_tokens=100_000,
+                cache_read_tokens=90_000,
+                cache_write_tokens=10_000,
+                context_tokens=0,
+            ),
+            3,
+        ),
+        # Exclusive-input provider (Anthropic) with write == 0 and no context_tokens:
+        # 45k / (55k + 45k + 0) = 45% < 50% -> MUST trip circuit breaker on ping 1!
+        (
+            ANTHROPIC_SONNET_SPEC,
+            Usage(
+                input_tokens=55_000,
+                cache_read_tokens=45_000,
+                cache_write_tokens=0,
+                context_tokens=0,
+            ),
+            1,
+        ),
+    ],
+)
+async def test_in_turn_keepalive_circuit_breaker_fallback_uses_provider_input_convention(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    spec: ModelSpec,
+    ping_usage: Usage,
+    expected_pings: int,
+) -> None:
+    """When ``usage.context_tokens`` is absent, ``_in_turn_keepalive_loop``
+    must consult ``_cache_tokens_are_inside_input`` rather than a heuristic on
+    ``write``/``raw_inp`` so inclusive providers are never double-counted and
+    exclusive partial hits are never under-counted."""
+    monkeypatch.setattr(Session, "_in_turn_keepalive_interval_s", lambda self: 0.005)
+    monkeypatch.setattr(Session, "_in_turn_keepalive_max_pings", lambda self: 3)
+    monkeypatch.setattr(Session, "_aida_is_hers", lambda self: False)
+
+    pings_seen = 0
+
+    async def fake_ping(self: Session, *, signal: Any = None) -> Usage:
+        nonlocal pings_seen
+        pings_seen += 1
+        return ping_usage
+
+    monkeypatch.setattr(Session, "_cache_keepalive_ping", fake_ping)
+
+    session = Session(
+        model=spec,
+        stream_fn=lambda req, sig: None,  # type: ignore[arg-type,return-value]
+        tools=[],
+        transcript=Transcript(tmp_path / f"cb-fallback-{spec.provider}"),
+        system_blocks_provider=_provider({"goal": "circuit breaker fallback"}),
+    )
+    try:
+        session._in_turn_active_tools.add("call-1")
+        expected_route = session._in_turn_keepalive_route()
+        await session._in_turn_keepalive_loop(expected_route)
+        assert pings_seen == expected_pings
+    finally:
+        session._in_turn_active_tools.clear()
         await session.dispose()
