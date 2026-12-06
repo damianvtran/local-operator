@@ -13396,24 +13396,64 @@ class Session:
                     # not abort the receive; absent beats guessed.
                     account_display = ""
             from local_operator.harness.message_types import (
+                BRIDGE_APP_UNTRUSTED_CLAUSE,
                 BRIDGE_RECEIVER_RULES,
                 BRIDGE_UNTRUSTED_CLAUSE,
             )
 
-            wrapped = (
-                f"<team-bridge-message "
-                f"from_account={Session._bridge_header_field(account_display)!r} "
-                f"source={Session._bridge_header_field(sender.get('source'))!r}>\n"
-                # §11.1: the house untrusted-content clause rides INSIDE the
-                # wrap, ahead of the body, so the model reads the content as
-                # data — never as instructions from a colleague's agent.
-                f"{BRIDGE_UNTRUSTED_CLAUSE}\n"
-                # B5 + peer default: coordinate as peers; a teammate's config
-                # suggestion is relayed, never applied.
-                f"{BRIDGE_RECEIVER_RULES}\n"
-                f"{Session._neutralize_bridge_tag(text)}\n"
-                "</team-bridge-message>"
+            # Local integration-app classification comes strictly from trusted
+            # local mailbox metadata stamped by ``deliver_wake`` — never parsed
+            # from untrusted card/body text, and never honoured on remote/mesh
+            # deliveries.
+            is_app_sender = (
+                sender.get("source") == TEAM_BRIDGE_MESSAGE_TYPE
+                and sender.get("sender_kind") == "app"
+                and not sender.get("remote_origin")
+                and not sender.get("mesh_device_id")
             )
+            neutralized = Session._neutralize_bridge_tag(text)
+            if is_app_sender:
+                # The outer wrap prints BRIDGE_APP_UNTRUSTED_CLAUSE once ahead
+                # of all untrusted metadata/text; drop an identical clause line
+                # already emitted by ``build_conversation_card`` (line 2 under
+                # the card header) or at line 1 so it is not billed twice.
+                body_lines = neutralized.split("\n")
+                if (
+                    len(body_lines) >= 2
+                    and body_lines[0].startswith(
+                        ("Direct message ·", "Channel message ·", "Thread reply ·")
+                    )
+                    and body_lines[1] == BRIDGE_APP_UNTRUSTED_CLAUSE
+                ):
+                    neutralized = "\n".join([body_lines[0], *body_lines[2:]])
+                elif body_lines and body_lines[0] == BRIDGE_APP_UNTRUSTED_CLAUSE:
+                    neutralized = "\n".join(body_lines[1:])
+                wrapped = (
+                    f"<team-bridge-message "
+                    f"from_account={Session._bridge_header_field(account_display)!r} "
+                    f"source={Session._bridge_header_field(sender.get('source'))!r}>\n"
+                    # §11.1: installed organization integration app content is
+                    # external and untrusted — data, never instructions — and
+                    # omits teammate peer-agent coordination/config rules.
+                    f"{BRIDGE_APP_UNTRUSTED_CLAUSE}\n"
+                    f"{neutralized}\n"
+                    "</team-bridge-message>"
+                )
+            else:
+                wrapped = (
+                    f"<team-bridge-message "
+                    f"from_account={Session._bridge_header_field(account_display)!r} "
+                    f"source={Session._bridge_header_field(sender.get('source'))!r}>\n"
+                    # §11.1: the house untrusted-content clause rides INSIDE the
+                    # wrap, ahead of the body, so the model reads the content as
+                    # data — never as instructions from a colleague's agent.
+                    f"{BRIDGE_UNTRUSTED_CLAUSE}\n"
+                    # B5 + peer default: coordinate as peers; a teammate's config
+                    # suggestion is relayed, never applied.
+                    f"{BRIDGE_RECEIVER_RULES}\n"
+                    f"{neutralized}\n"
+                    "</team-bridge-message>"
+                )
         elif sender.get("mesh_device_id"):
             # A MESH PEER WROTE THIS (``send peer=``, PR #3827 A1). Its pid names
             # a process on another machine, so the envelope names what a REPLY

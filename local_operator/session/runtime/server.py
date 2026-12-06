@@ -2544,6 +2544,9 @@ def _stamp_peer_sender(raw: Any, authority: "_ConnectionAuthority") -> dict[str,
         return sender
     sender.pop("pid", None)
     sender.pop("cwd", None)
+    # Local integration-app framing is trusted only from local bridge delivery,
+    # never from a remote mesh peer frame.
+    sender.pop("sender_kind", None)
     sender["remote_origin"] = True
     device_id = str(authority.peer.get("device_id") or "")
     if device_id:
