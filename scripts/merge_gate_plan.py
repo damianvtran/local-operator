@@ -27,7 +27,7 @@ JSON plan artifact:
   `harness/types.py`, `harness/loop.py`, `tui/app.py`, `tui/local_operator.tcss`,
   `cli.py`, `session_factory.py`) or non-infra PRs with >25% fan-out -> owning
   subsystem unit tests + direct importers + curated Cross-Subsystem Core Smoke
-  Pack on 2 dynamic shards + 1 fast Linux e2e smoke shard.
+  Pack on 2-4 dynamic shards + 1 fast Linux e2e smoke shard.
 * **Tier 3B (`full`)**: hard denylist (`.github/**`, root/shared `conftest.py`,
   shard/watchdog plugins, CI scoping scripts, non-version `pyproject.toml`,
   `uv.lock`, core config/paths/types, unplaced product files, or PR label
@@ -143,11 +143,11 @@ GLOBAL_TEST_READERS: tuple[str, ...] = (
 
 #: Whole-tree static invariant readers covering long-lived Python trees
 #: (``local_operator/**/*.py``, ``tests/unit/**/*.py``, ``tests/fd_readiness.py``).
-#: Prevents tiered PRs from merging raw ``select.select()`` calls past the gate
-#: (regression witness: PR #4887, job 146069920711).
-GLOBAL_LONG_LIVED_PY_READERS: tuple[str, ...] = (
-    "tests/unit/test_no_select_select.py::test_no_select_select_outside_the_allowlist",
-)
+#: Runs the whole file (3 tests: outside-allowlist scan, allowlisted-file
+#: ``_SELECT_FD_LIMIT``/count guard, and spelling check) so edits to both
+#: ordinary files (witness: PR #4887, job 146069920711) and allowlisted files
+#: (including ``tests/fd_readiness.py``) are guarded without duplicating weight.
+GLOBAL_LONG_LIVED_PY_READERS: tuple[str, ...] = ("tests/unit/test_no_select_select.py",)
 
 #: Files owning the six SERIAL_CONTROLS in full-suite.yml.
 SERIAL_CONTROL_FILES: frozenset[str] = frozenset(
@@ -768,6 +768,7 @@ def _plan_tier3a_hub(
             mod = _module_of(rel)
             if mod:
                 non_hub_modules.add(mod)
+                mod_subsys_prefix[mod] = subdir
             continue
         if rel.startswith("tests/unit/"):
             subdir = rel.rsplit("/", 1)[0] + "/"
@@ -858,13 +859,16 @@ def _plan_tier3a_hub(
         for mod in sorted(non_hub_modules):
             imps = importers_map.get(mod, set())
             imps_weight = sum(weights.get(t, fallback) for t in imps)
-            # Only bound modules that individually exceed Tier 2 fan-out ceilings
-            # (e.g. `local_operator.tui`, `local_operator.session.transcript`).
-            # Normal Tier 2 modules keep 100% of their direct importers so adding
-            # a HUB_FILE never drops a unit test, and bounding depends strictly
-            # on `mod` itself (not other files in `changed`) to preserve set
-            # monotonicity `selected(A) <= selected(A | B)`.
-            if (
+            # Only bound `local_operator.` modules that individually exceed Tier 2
+            # fan-out ceilings (e.g. `local_operator.tui`,
+            # `local_operator.session.transcript`). `tests/**` modules stay
+            # unbounded to match `_plan_tier1_tests_only` (avoiding Tier 1 ->
+            # Tier 3A drops on `tests/__init__.py`, `tests/unit/session/__init__.py`,
+            # `tests/unit/tui/__init__.py`, or deleted test helpers). Normal Tier 2
+            # modules keep 100% of their direct importers, and bounding depends
+            # strictly on `mod` itself (not other files in `changed`) to preserve
+            # set monotonicity `selected(A) <= selected(A | B)`.
+            if mod.startswith("local_operator.") and (
                 len(imps) > TIER2_MAX_FILES
                 or (imps_weight / total_suite_weight) > TIER2_MAX_WEIGHT_FRACTION
             ):
