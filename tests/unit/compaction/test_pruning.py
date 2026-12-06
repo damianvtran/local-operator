@@ -1827,11 +1827,11 @@ def test_economic_and_tool_read_constants_exported_across_compaction_surface():
     from local_operator.compaction import pruning as pruning_mod
 
     expected = {
-        "STALE_FLUSH_ECONOMIC_MIN_FRAMES": 20,
-        "STALE_FLUSH_ECONOMIC_MIN_FREED_TOKENS": 20_000,
-        "STALE_FLUSH_ECONOMIC_MAX_BREAKEVEN_TURNS": 18.0,
-        "STALE_TOOL_READ_IMAGES_TRIGGER": 16,
-        "STALE_TOOL_READ_IMAGES_KEEP": 4,
+        "STALE_FLUSH_ECONOMIC_MIN_FRAMES": 64,
+        "STALE_FLUSH_ECONOMIC_MIN_FREED_TOKENS": 70_000,
+        "STALE_FLUSH_ECONOMIC_MAX_BREAKEVEN_TURNS": 10.0,
+        "STALE_TOOL_READ_IMAGES_TRIGGER": 48,
+        "STALE_TOOL_READ_IMAGES_KEEP": 8,
     }
     for name, value in expected.items():
         assert getattr(pruning_mod, name) == value
@@ -2000,8 +2000,13 @@ def test_stale_flush_economic_breakeven_fires_and_respects_boundaries(caplog):
         )
     assert any("reason=stale_frames_economic" in r.getMessage() for r in caplog.records)
 
-    # Heavy text BEFORE earliest_victim is NOT rewritten, so economic flush still fires.
-    with_heavy_prefix = [Message.user("prefix " * 80_000), *_frames(20)]
+    # Heavy text BEFORE earliest_victim IS rewritten (providers without a frozen
+    # marker right before earliest_victim invalidate back to system[-1]), so
+    # economic flush MUST defer when pre-victim history is heavy!
+    with_heavy_prefix = [
+        Message.user("prefix " * 80_000),
+        *_frames(STALE_FLUSH_ECONOMIC_MIN_FRAMES),
+    ]
     assert (
         stale_flush_reason(
             with_heavy_prefix,
@@ -2010,14 +2015,44 @@ def test_stale_flush_economic_breakeven_fires_and_respects_boundaries(caplog):
             max_request_images=200,
             cache_read_to_write_ratio=0.05,
         )
+        is None
+    )
+
+    # Hidden server-retained thinking tokens (captured via
+    # ``measured_conversation_tokens``) floor surviving rewrite tokens so an
+    # expensive thinking-heavy history defers instead of triggering unprofitable
+    # cache rewrites (e.g. 64 stale frames = 76,800 freed vs 164,000 wire growth
+    # -> 87,200 surviving * 25 / 76,800 = 28.4 turns > 10.0).
+    assert (
+        stale_flush_reason(
+            at_min,
+            context_window=1_000_000,
+            max_frames=180,
+            max_request_images=200,
+            cache_read_to_write_ratio=0.04,
+            measured_conversation_tokens=164_000,
+        )
+        is None
+    )
+    # A thin pure-GUI history with matching low wire growth still flushes cleanly
+    # (100,000 wire - 76,800 freed = 23,200 surviving * 25 / 76,800 = 7.55 <= 10.0).
+    assert (
+        stale_flush_reason(
+            at_min,
+            context_window=1_000_000,
+            max_frames=180,
+            max_request_images=200,
+            cache_read_to_write_ratio=0.04,
+            measured_conversation_tokens=100_000,
+        )
         == "stale_frames_economic"
     )
 
-    # Heavy surviving text AFTER earliest_victim pushes breakeven > 18 turns -> defers!
-    # At 20 stale frames (freed=24,000) and ratio=0.05 (write_to_read=20):
-    # 30,000 surviving tokens -> 30,000 * 20 / 24,000 = 25.0 > 18.0.
-    with_heavy_suffix = _frames(20)
-    with_heavy_suffix.insert(1, Message.assistant("context " * 30_000))
+    # Heavy surviving text AFTER earliest_victim pushes breakeven > 10 turns -> defers!
+    # At 64 stale frames (freed=76,800) and ratio=0.05 (write_to_read=20):
+    # 50,000+ surviving tokens -> > 13.0 > 10.0.
+    with_heavy_suffix = _frames(STALE_FLUSH_ECONOMIC_MIN_FRAMES)
+    with_heavy_suffix.insert(1, Message.assistant("context " * 50_000))
     assert (
         stale_flush_reason(
             with_heavy_suffix,
@@ -2029,13 +2064,14 @@ def test_stale_flush_economic_breakeven_fires_and_respects_boundaries(caplog):
         is None
     )
 
-    # If that heavy post-victim text is a SUPERSEDED read (blanked in the same
-    # flush), its tokens do NOT survive the rewrite -> economic flush still fires!
+    # If that heavy text is a SUPERSEDED read (blanked in the same flush), its
+    # tokens do NOT survive the rewrite -> economic flush still fires (even when
+    # measured_conversation_tokens includes that superseded read)!
     old_big_read = Message(
         role="tool",
         tool_call_id="big-old",
         tool_name="read",
-        content=[TextContent(text="context " * 30_000)],
+        content=[TextContent(text="context " * 50_000)],
         provider_payload={"details": {"path": "/repo/huge.log"}},
     )
     new_small_read = Message(
@@ -2045,7 +2081,7 @@ def test_stale_flush_economic_breakeven_fires_and_respects_boundaries(caplog):
         content=[TextContent(text="fresh short")],
         provider_payload={"details": {"path": "/repo/huge.log"}},
     )
-    with_superseded_heavy = _frames(20)
+    with_superseded_heavy = _frames(STALE_FLUSH_ECONOMIC_MIN_FRAMES)
     with_superseded_heavy.insert(1, old_big_read)
     with_superseded_heavy.append(new_small_read)
     assert (
@@ -2054,8 +2090,9 @@ def test_stale_flush_economic_breakeven_fires_and_respects_boundaries(caplog):
             context_window=1_000_000,
             max_frames=180,
             max_request_images=200,
-            max_text_bytes=512_000,
+            max_text_bytes=1_000_000,
             cache_read_to_write_ratio=0.05,
+            measured_conversation_tokens=140_000,
         )
         == "stale_frames_economic"
     )

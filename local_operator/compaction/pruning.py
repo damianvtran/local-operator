@@ -353,31 +353,34 @@ STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_REQUEST_IMAGES = 200
 STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_TEXT_BYTES = 512_000
 
 #: Minimum stale image count before the economic breakeven flush check
-#: evaluates whether blanking stale images repays rewriting the surviving
-#: post-victim suffix. Keeps short visual runs completely prefix-stable.
-STALE_FLUSH_ECONOMIC_MIN_FRAMES = 20
+#: evaluates whether blanking stale images repays rewriting the uncached
+#: conversation history. Set to 64 so normal visual/inspection sessions stay
+#: prefix-stable without visual amnesia or repeated full-history rewrites,
+#: while extreme 70+ frame GUI sessions can still shed dead screenshots once.
+STALE_FLUSH_ECONOMIC_MIN_FRAMES = 64
 
 #: Minimum estimated image tokens freed (``stale_images * IMAGE_TOKEN_ESTIMATE``)
 #: before an economic stale-image flush may fire.
-STALE_FLUSH_ECONOMIC_MIN_FREED_TOKENS = 20_000
+STALE_FLUSH_ECONOMIC_MIN_FREED_TOKENS = 70_000
 
 #: Maximum payback horizon (in turns) for an economic stale-image flush:
 #: ``(surviving_rewrite_tokens / cache_read_to_write_ratio) / freed_image_tokens``.
 #: Blanking stale images deletes their ~1,200-token image payload BEFORE cache
-#: rewrite, leaving only surviving post-victim text and kept recent frames to
-#: rewrite while saving ``freed_image_tokens * cache_read_rate`` on every
-#: subsequent turn.
-STALE_FLUSH_ECONOMIC_MAX_BREAKEVEN_TURNS = 18.0
+#: rewrite, while leaving all surviving uncached messages (and any server-side
+#: retained thinking tokens captured in ``measured_conversation_tokens``) to be
+#: rewritten at the cache-write rate.
+STALE_FLUSH_ECONOMIC_MAX_BREAKEVEN_TURNS = 10.0
 
 #: Number of unpruned, unstamped ``read`` image messages in history at which
-#: excess tool-read image reclamation activates, bounding long visual
+#: excess tool-read image reclamation activates, bounding extreme visual
 #: inspection loops that read many distinct image paths without ``captured_frame``
-#: annotations. User-role images are never reclaimed.
-STALE_TOOL_READ_IMAGES_TRIGGER = 16
+#: annotations while keeping typical multi-image tasks intact. User-role images
+#: are never reclaimed.
+STALE_TOOL_READ_IMAGES_TRIGGER = 48
 
 #: Number of newest unpruned, unstamped ``read`` image messages retained when
 #: :data:`STALE_TOOL_READ_IMAGES_TRIGGER` is reached.
-STALE_TOOL_READ_IMAGES_KEEP = 4
+STALE_TOOL_READ_IMAGES_KEEP = 8
 
 
 def _is_openai_provider(model: Any | None) -> bool:
@@ -1537,6 +1540,7 @@ def _stale_flush_diagnosis(
     wire_trigger_share: float = STALE_FLUSH_WIRE_TRIGGER_SHARE,
     model: Any | None = None,
     cache_read_to_write_ratio: float | None = None,
+    measured_conversation_tokens: int | None = None,
 ) -> tuple[str | None, dict[str, int]]:
     """Return ``(reason, metrics)`` for the first crossed batch-flush ceiling."""
     if stale is None:
@@ -1573,23 +1577,39 @@ def _stale_flush_diagnosis(
         and stale_image_counts
     ):
         # A batch flush lifts the sent-prefix guard for BOTH superseded reads
-        # and stale frames, so the prompt cache invalidates starting at the
-        # earliest mutated message (``victim_indices`` is sorted ascending).
-        # Blanking stale images deletes their tokens BEFORE cache rewrite,
-        # leaving only surviving post-victim text + kept recent frames to
-        # rewrite while saving ``freed_image_tokens * cache_read_rate`` per turn.
+        # and stale frames. Because providers without a frozen cache breakpoint
+        # immediately before ``earliest_victim`` re-write the entire uncached
+        # message list back to the system prefix (measured live on both
+        # Anthropic and OpenAI/OpenRouter routes), charge ALL surviving tokens
+        # in ``messages[0:]`` rather than only ``messages[earliest_victim:]``.
+        # When ``measured_conversation_tokens`` (actual wire prompt growth above
+        # the static turn-1 prefix) is supplied, floor surviving rewrite tokens
+        # with it so hidden server-retained thinking tokens (e.g. Anthropic
+        # ``clear_thinking_20251015`` with ``keep="all"``) are not ignored.
         earliest_victim = victim_indices[0]
         freed_image_tokens = stale_images * IMAGE_TOKEN_ESTIMATE
         if freed_image_tokens >= STALE_FLUSH_ECONOMIC_MIN_FREED_TOKENS:
             surviving_rewrite_tokens = 0
-            for idx in range(earliest_victim, len(messages)):
+            freed_read_text_tokens = 0
+            for idx in range(len(messages)):
+                msg_tokens = estimate_tokens(messages[idx])
+                freed_img_here = stale_image_counts.get(idx, 0) * IMAGE_TOKEN_ESTIMATE
                 if idx in read_indices:
                     # Superseded reads are completely blanked to
                     # ``SUPERSEDED_NOTICE`` (both images and text removed).
+                    freed_read_text_tokens += max(0, msg_tokens - freed_img_here)
                     continue
-                msg_tokens = estimate_tokens(messages[idx])
-                freed_here = stale_image_counts.get(idx, 0) * IMAGE_TOKEN_ESTIMATE
-                surviving_rewrite_tokens += max(0, msg_tokens - freed_here)
+                surviving_rewrite_tokens += max(0, msg_tokens - freed_img_here)
+            if (
+                isinstance(measured_conversation_tokens, int)
+                and not isinstance(measured_conversation_tokens, bool)
+                and measured_conversation_tokens > 0
+            ):
+                wire_surviving_floor = max(
+                    0,
+                    measured_conversation_tokens - freed_image_tokens - freed_read_text_tokens,
+                )
+                surviving_rewrite_tokens = max(surviving_rewrite_tokens, wire_surviving_floor)
             write_to_read = 1.0 / cache_read_to_write_ratio
             breakeven_turns = (surviving_rewrite_tokens * write_to_read) / freed_image_tokens
             if breakeven_turns <= STALE_FLUSH_ECONOMIC_MAX_BREAKEVEN_TURNS:
@@ -1672,6 +1692,7 @@ def stale_flush_reason(
     wire_trigger_share: float = STALE_FLUSH_WIRE_TRIGGER_SHARE,
     model: Any | None = None,
     cache_read_to_write_ratio: float | None = None,
+    measured_conversation_tokens: int | None = None,
 ) -> str | None:
     """Name the first batch-flush ceiling crossed, or ``None`` if below all.
 
@@ -1690,6 +1711,7 @@ def stale_flush_reason(
         wire_trigger_share=wire_trigger_share,
         model=model,
         cache_read_to_write_ratio=cache_read_to_write_ratio,
+        measured_conversation_tokens=measured_conversation_tokens,
     )
     return reason
 
@@ -1707,6 +1729,7 @@ def stale_flush_due(
     wire_trigger_share: float = STALE_FLUSH_WIRE_TRIGGER_SHARE,
     model: Any | None = None,
     cache_read_to_write_ratio: float | None = None,
+    measured_conversation_tokens: int | None = None,
 ) -> bool:
     """Whether the retained stale set has crossed a batch-flush ceiling.
 
@@ -1721,9 +1744,10 @@ def stale_flush_due(
     (b) economic breakeven (reason ``"stale_frames_economic"``): when
         ``cache_read_to_write_ratio`` is in ``(0.0, 1.0]``, stale images >=
         :data:`STALE_FLUSH_ECONOMIC_MIN_FRAMES`, freed image tokens >=
-        :data:`STALE_FLUSH_ECONOMIC_MIN_FREED_TOKENS`, and rewriting surviving
-        post-victim tokens repays within
-        :data:`STALE_FLUSH_ECONOMIC_MAX_BREAKEVEN_TURNS` turns;
+        :data:`STALE_FLUSH_ECONOMIC_MIN_FREED_TOKENS`, and rewriting all
+        surviving uncached conversation tokens (floored by
+        ``measured_conversation_tokens`` minus freed tokens when supplied)
+        repays within :data:`STALE_FLUSH_ECONOMIC_MAX_BREAKEVEN_TURNS` turns;
     (c) images in the request >= min(provider limit - margin,
         ``max_request_images``), where the provider limit is
         :func:`provider_image_limit` of ``(context_window, model)`` and
@@ -1754,6 +1778,7 @@ def stale_flush_due(
         wire_trigger_share=wire_trigger_share,
         model=model,
         cache_read_to_write_ratio=cache_read_to_write_ratio,
+        measured_conversation_tokens=measured_conversation_tokens,
     )
     if reason is not None:
         logger.debug(
