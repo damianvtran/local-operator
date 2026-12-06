@@ -5900,6 +5900,25 @@ async def _queued_work_arrived(handle: object) -> bool:
         return False
 
 
+async def _deliver_held_asks(handle: object) -> None:
+    """One saved-answer pass for the live-inbox tick. Never raises out.
+
+    Probed, not assumed: a reduced session double has no ``deliver_held_asks``,
+    and a failed pass must cost one log line, not the watcher (the next tick
+    tries again, and the hint that asked for it is still there).
+    """
+    deliver = getattr(getattr(handle, "_session", None), "deliver_held_asks", None)
+    if not callable(deliver):
+        return
+    try:
+        # ``callable`` narrows to ``(...) -> object``; the method is a coroutine.
+        await cast(Any, deliver)()
+    except asyncio.CancelledError:
+        raise
+    except Exception:  # noqa: BLE001 — a failed pass must not end the watcher
+        logger.warning("saved-answer delivery pass failed; next tick retries", exc_info=True)
+
+
 async def _watch_live_inbox(handle: object, stop: asyncio.Event) -> None:
     """Deliver rows queued to THIS runtime's inbox while it is running.
 
@@ -5959,6 +5978,13 @@ async def _watch_live_inbox(handle: object, stop: asyncio.Event) -> None:
             pass
         if getattr(handle, "_updating", "") or getattr(handle, "_retiring_cause", ""):
             continue
+        # SAVED ANSWERS, on this same tick and BEFORE the empty-inbox return
+        # (docs/design/ask-answer-hold.md §2.3): the spool is empty on a healthy
+        # session, so anything placed after that return would never run. No
+        # second timer — a missed nudge and an owner that was stalled when the
+        # answer was saved are both picked up the next time this loop runs,
+        # which is exactly when it could have answered the socket anyway.
+        await _deliver_held_asks(handle)
         try:
             info = path.stat()
         except OSError:

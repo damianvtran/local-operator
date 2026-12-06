@@ -3269,12 +3269,23 @@ def _has_open_asks(directory: Path) -> bool:
                 pass
         except OSError:
             return True
-        records = ask_store.fold(ask_store.read_events(directory), ask_store.now_ms())
-        return any(
+        # A SAVED ANSWER NOBODY HAS CONSUMED IS STILL OWED (ask-answer-hold §1):
+        # the operator was told it is saved, so reaping the directory would be
+        # the silent loss the hold exists to prevent. The delivery hint is the
+        # proof term — it is cleared only once every marked answer's response
+        # row is durable — so a delivered answer stops holding the directory
+        # without this probe opening a transcript.
+        hinted = ask_store.session_has_delivery_hint(directory)
+        records = ask_store.fold(
+            ask_store.read_events(directory), ask_store.now_ms(), holds_owed=hinted
+        )
+        if any(
             record.get("status")
             in (ask_store.STATUS_OPEN, ask_store.STATUS_TIMED_OUT, ask_store.STATUS_LATE)
             for record in records
-        )
+        ):
+            return True
+        return hinted and any(ask_store.submission_marker(record) for record in records)
     except Exception:  # noqa: BLE001 — unprovable is "yes"
         return True
 

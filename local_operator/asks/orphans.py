@@ -65,9 +65,9 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
-from local_operator.asks import store
+from local_operator.asks import admission, store
 
 logger = logging.getLogger(__name__)
 
@@ -194,26 +194,36 @@ def withdraw_open_asks(directory: Path, *, by: str) -> list[str]:
     ids returned are exactly the ones whose event landed, so the caller can
     re-check the guard and refuse when something remained open.
     """
-    now = store.now_ms()
-    records = store.fold(store.read_events(directory), now)
     answerable = {store.STATUS_OPEN, store.STATUS_TIMED_OUT, store.STATUS_LATE}
     withdrawn: list[str] = []
-    for record in records:
-        if record.get("status") not in answerable:
-            continue
-        ask_id = str(record.get("ask_id") or "")
-        if not ask_id:
-            continue
-        payload = {
-            "v": store.EVENT_SCHEMA,
-            "kind": store.EVENT_WITHDRAWN,
-            "ask_id": ask_id,
-            "at": now,
-            "by": {"surface": by},
-            "reason": WITHDRAW_REASON_DELETED,
-        }
-        if store.append_event(directory, payload):
-            withdrawn.append(ask_id)
+    if not Path(directory).is_dir():
+        return withdrawn
+    # ONE SETTLEMENT SECTION for the whole cascade (``asks/admission.py``): the
+    # fold is read and every row appended under the lock a saved-first answer
+    # takes, so a withdrawal is never written for an ask whose answer landed in
+    # between. Contention reports nothing withdrawn — the caller re-checks its
+    # deletion guard on exactly the ids returned and refuses when any remain.
+    try:
+        with admission.settlement_lock(directory):
+            now = store.now_ms()
+            for record in store.fold(store.read_events(directory), now):
+                if record.get("status") not in answerable:
+                    continue
+                ask_id = str(record.get("ask_id") or "")
+                if not ask_id:
+                    continue
+                payload = {
+                    "v": store.EVENT_SCHEMA,
+                    "kind": store.EVENT_WITHDRAWN,
+                    "ask_id": ask_id,
+                    "at": now,
+                    "by": {"surface": by},
+                    "reason": WITHDRAW_REASON_DELETED,
+                }
+                if admission.append_settled(directory, payload):
+                    withdrawn.append(ask_id)
+    except (admission.SettlementBusy, admission.SettlementStorageError):
+        logger.warning("ask: could not take the settlement lock in %s", directory, exc_info=True)
     return withdrawn
 
 
@@ -620,7 +630,11 @@ def surface_settle_log() -> None:
 
 
 async def run_forever(
-    config_dir: Path | str, *, interval_s: float = SWEEP_INTERVAL_S, first_delay_s: float = 5.0
+    config_dir: Path | str,
+    *,
+    interval_s: float = SWEEP_INTERVAL_S,
+    first_delay_s: float = 5.0,
+    after_pass: Callable[[], None] | None = None,
 ) -> None:
     """``lop serve``'s sweeper: one pass shortly after startup, then every ``interval_s``.
 
@@ -628,6 +642,11 @@ async def run_forever(
     record, the first sidebar poll) without leaving a just-started daemon's
     badge wrong for long. Never raises out: a failed pass is logged and the next
     one runs on schedule.
+
+    ``after_pass`` rides THIS loop rather than owning a timer: the saved-answer
+    recovery (``asks/delivery.HoldDispatcher.recover``) re-looks at outstanding
+    delivery hints after each pass, so a cold engage that failed is tried again
+    on the maintenance cadence that already exists and on no clock of its own.
     """
     surface_settle_log()
     await asyncio.sleep(first_delay_s)
@@ -638,6 +657,11 @@ async def run_forever(
             raise
         except Exception:  # noqa: BLE001 -- housekeeping never fails the daemon
             logger.warning("orphans: sweep pass failed", exc_info=True)
+        if after_pass is not None:
+            try:
+                after_pass()
+            except Exception:  # noqa: BLE001 -- housekeeping never fails the daemon
+                logger.warning("orphans: post-pass hook failed", exc_info=True)
         await asyncio.sleep(interval_s)
 
 

@@ -442,7 +442,19 @@ _ASK_FOLLOWUP_KINDS = frozenset(
 
 
 def read_complete_events(session_directory: Path | str) -> list[dict[str, Any]] | None:
-    """Evidence for clearing a live queued claim, not the tolerant inbox view.
+    """The events of :func:`read_complete_log`, without the byte count."""
+    log = read_complete_log(session_directory)
+    return None if log is None else log[0]
+
+
+def read_complete_log(session_directory: Path | str) -> tuple[list[dict[str, Any]], int] | None:
+    """Events AND the byte length of the very bytes they were parsed from.
+
+    The length lets a publisher bind an index signature to what it actually
+    folded (append-only: a log of that size IS those bytes), instead of
+    stamping whatever a later ``stat`` happens to see.
+
+    Evidence for clearing a live queued claim, not the tolerant inbox view.
 
     Validate and consume the same bytes from one open of the append-only file.
     Writers append a whole LF-terminated row in one write; a complete prefix is
@@ -464,6 +476,12 @@ def read_complete_events(session_directory: Path | str) -> list[dict[str, Any]] 
     lines = raw.split(b"\n")
     lines.pop()  # The required final LF leaves exactly one empty fragment.
     for line in lines:
+        if not line.strip():
+            # A whitespace-only line holds no data and so hides nothing; it is
+            # what an interrupted saved-first append is repaired into
+            # (``admission._neutralise_partial_append``). Any other bad row
+            # still refuses the whole log below.
+            continue
         try:
             event = parse_stamp_line(line)
         except StampLineRejected:
@@ -504,7 +522,7 @@ def read_complete_events(session_directory: Path | str) -> list[dict[str, Any]] 
         elif kind in {EVENT_ANSWERED, EVENT_REVISED} and not isinstance(event.get("answers"), dict):
             return None
         events.append(event)
-    return events
+    return events, len(raw)
 
 
 # ---------------------------------------------------------------------------
@@ -780,14 +798,47 @@ def _attachment_refs(raw: Any) -> dict[str, list[dict[str, Any]]]:
     return out
 
 
+def submission_marker(event: Mapping[str, Any] | None) -> str:
+    """The ``submission_id`` a saved-first ``answered`` event carries, or ``""``.
+
+    Tolerant like every reader here: a hand-edited non-string marker is not a
+    marker, rather than a fold failure.
+    """
+    value = event.get("submission_id") if isinstance(event, Mapping) else None
+    return value if isinstance(value, str) and value else ""
+
+
+def is_held(row: Mapping[str, Any]) -> bool:
+    """Whether ``row`` is a SAVED answer its owner has not consumed yet.
+
+    The one predicate every retention rule shares (ask-answer-hold §1): a held
+    row is never aged out of the index, hidden by a display horizon or cap, or
+    reaped with its session — "saved" is a promise that outlives a parked
+    owner. Works on a folded record and on a wire/index row alike.
+    """
+    return (
+        bool(submission_marker(row))
+        and row.get("status") in (STATUS_ANSWERED, STATUS_LATE)
+        and not row.get("delivered")
+    )
+
+
 def fold(
     events: Sequence[Mapping[str, Any]],
     now: int,
     *,
     present_ids: Iterable[str] = (),
     session_id: str = "",
+    holds_owed: bool = True,
 ) -> list[dict[str, Any]]:
     """The ask records a log implies, ordered by log seq (design §2.2).
+
+    ``holds_owed`` is for the ONE reader that can disprove a hold without a
+    transcript: a saved late answer stays ``late`` past the window while it is
+    owed, and "owed" is normally read from ``present_ids``. A cold reader has
+    none, so it would see every saved late answer as owed for ever; the
+    cleanup guard instead passes whether the session's delivery hint still
+    exists (the hint is cleared only on proof of delivery).
 
     Total by construction: the precedence table has one answer for every
     ``(events, now)``, so no two readers can disagree about an ask — and the
@@ -833,6 +884,9 @@ def fold(
         )
     records: list[dict[str, Any]] = []
     index = _EventIndex(events)
+    # Materialised once: the held-late rule below asks it per ask, and a caller
+    # may hand in a one-shot iterable.
+    present_ids = frozenset(present_ids)
     for ask_id in _asks_in_order(events):
         queued = index.first(ask_id, EVENT_QUEUED)
         if queued is None:
@@ -886,7 +940,18 @@ def fold(
         elif dismissed is not None:
             status = STATUS_DISMISSED
         elif answered is not None:
-            status = STATUS_LATE if now <= window_end else STATUS_EXPIRED
+            # A HELD LATE ANSWER IS OWED UNTIL CONSUMED (docs/design/
+            # ask-answer-hold.md §1, "No delivery TTL"): the operator was told
+            # it is saved, so it must not fold to ``expired`` — the one status
+            # ``reconcile`` never delivers — merely because its owner stayed
+            # parked past the window. Once the response row is durable the
+            # ordinary horizon resumes. Unmarked rows keep the ladder exactly.
+            owed_hold = bool(
+                holds_owed
+                and submission_marker(answered)
+                and response_row_id(ask_id) not in present_ids
+            )
+            status = STATUS_LATE if now <= window_end or owed_hold else STATUS_EXPIRED
         elif withdrawn is not None:
             # THE ONE CARVE-OUT IS ABOVE, BY CONSTRUCTION (design §12): every
             # user-act branch (answered in-window, declined, dismissed,
@@ -1006,6 +1071,13 @@ def fold(
             if isinstance(by, Mapping):
                 record["answered_by"] = dict(by)
             record["answered_at"] = answered_at
+            marker = submission_marker(answered)
+            if marker:
+                # The saved-first press's id (ask-answer-hold §1). ABSENT for
+                # every other answer, so their records stay byte-identical. The
+                # digest is deliberately NOT projected: it is the server's
+                # replay comparison, not a fact any surface renders.
+                record["submission_id"] = marker
             # IMAGE ANSWERS (design: the Other door's attachments). Refs
             # ``{qid: [{"attachment": digest, "mime_type", "bytes"}]}`` into the
             # session's AttachmentStore -- never bytes, because this log is
@@ -1383,6 +1455,12 @@ def pending_row(
     answered_at = record.get("answered_at")
     if answered_at:
         row["answered_at"] = int(answered_at)
+    marker = submission_marker(record)
+    if marker:
+        # ADDED, never defaulted (the ``attachments`` rule): with ``delivered``
+        # it is what lets a surface say "saved, waiting for delivery" for the
+        # press it made, and what lets a saved id beat a stale open frame.
+        row["submission_id"] = marker
     if str(row["status"]) == STATUS_DISMISSED:
         # SA-D8: WHY a dismissal took the ask, so a settled row can say it. The
         # pair is ADDED, never defaulted, and only on a dismissed row — every
@@ -1430,6 +1508,137 @@ def entry_path(config_dir: Path | str, session_id: str) -> Path:
     return asks_dir(config_dir) / f"{session_id}.json"
 
 
+#: ``asks/.delivery/<sid>``: one EMPTY file per session that may hold a saved
+#: answer its owner has not consumed (ask-answer-hold §2.2). A HINT, never an
+#: authority: it says "inspect this log", carries no answer, and exists so that
+#: recovery after a crash between the log append and the index publication is
+#: a directory listing rather than a scan of every session per press. Dotted,
+#: so the index scan (``skip_dotfiles``) never mistakes it for an entry.
+DELIVERY_DIRNAME = ".delivery"
+
+#: Session ids as every store names them; a hint is only ever created or read
+#: for a name of this shape, so the hint directory cannot be walked out of.
+_HINT_NAME_OK = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")
+
+
+def delivery_hint_path(config_dir: Path | str, session_id: str) -> Path | None:
+    """The hint file for ``session_id``, or ``None`` for a name that is not an id."""
+    if not session_id or len(session_id) > 128 or not set(session_id) <= _HINT_NAME_OK:
+        return None
+    return asks_dir(config_dir) / DELIVERY_DIRNAME / session_id
+
+
+def has_delivery_hint(config_dir: Path | str, session_id: str) -> bool:
+    path = delivery_hint_path(config_dir, session_id)
+    try:
+        return path is not None and path.is_file()
+    except OSError:
+        # Unprovable is "inspect": the hint only ever costs a log read.
+        return True
+
+
+def session_has_delivery_hint(session_directory: Path | str) -> bool:
+    """:func:`has_delivery_hint` for a caller holding only ``sessions/<sid>``."""
+    directory = Path(session_directory)
+    return has_delivery_hint(directory.parent.parent, directory.name)
+
+
+def hinted_sessions(config_dir: Path | str) -> list[str]:
+    """Every session id with a delivery hint (startup and maintenance recovery)."""
+    directory = asks_dir(config_dir) / DELIVERY_DIRNAME
+    try:
+        names = sorted(os.listdir(directory))
+    except FileNotFoundError:
+        return []
+    except OSError:
+        logger.warning("ask holds: cannot list %s", directory, exc_info=True)
+        return []
+    return [name for name in names if set(name) <= _HINT_NAME_OK]
+
+
+def log_signature(session_directory: Path | str) -> list[int] | None:
+    """``[size, mtime_ns]`` of the ask log, or ``None`` when it cannot be read.
+
+    The index entry's provenance (``write_entry(log_signature=...)``): the log
+    is append-only, so an entry computed from a log of another size is a
+    snapshot of an earlier log, whoever wrote it.
+    """
+    try:
+        info = os.stat(asks_log_path(session_directory))
+    except OSError:
+        return None
+    return [int(info.st_size), int(info.st_mtime_ns)]
+
+
+def refold_rows(
+    events: Sequence[Mapping[str, Any]],
+    now: int,
+    prior_rows: Sequence[Mapping[str, Any]] = (),
+) -> list[dict[str, Any]]:
+    """Index rows from a log fold with NO transcript, keeping proven delivery.
+
+    The cold publisher's fold (admission and the dirty-session overlay). It has
+    no transcript, so ``delivered`` starts false for every row; a prior entry's
+    ``delivered: true`` for the same ask is kept, because that flag was written
+    from a durable response row and rows are never deleted (never regress
+    proven delivery). The prior row's card-context pair and draft marker are
+    kept the same way — they are facts only the owner can count.
+    """
+    prior = {str(row.get("ask_id")): row for row in prior_rows}
+    rows: list[dict[str, Any]] = []
+    for record in fold(events, now):
+        row = pending_row(record)
+        before = prior.get(row["ask_id"])
+        if before is not None and row.get("relay"):
+            # A relay's status is DERIVED from its origin's log by the live
+            # queue alone; this fold cannot, so the owner's last row stands.
+            rows.append(dict(before))
+            continue
+        if before is not None:
+            if before.get("delivered") and row["status"] != STATUS_OPEN:
+                row["delivered"] = True
+            for key in ("user_messages_since", "last_user_message_at"):
+                if key in before:
+                    row[key] = before[key]
+        rows.append(row)
+    return rows
+
+
+def overlay_dirty_entry(
+    config_dir: Path | str, session_id: str, entry: Mapping[str, Any] | None
+) -> dict[str, Any] | None:
+    """``entry`` as the LOG says it should read, for a session with a hint.
+
+    The crash-recovery read (ask-answer-hold §2.2): a process killed between
+    the saved ``answered`` append and the index publication leaves an entry
+    still saying ``open`` (or no entry at all). Without this a surface would
+    re-offer a question whose answer is already on disk. Only hinted sessions
+    pay for it, and only when the entry's recorded log signature is not the
+    log's current one. Read-only: the next writer under the settlement lock
+    publishes the repaired entry.
+    """
+    if not has_delivery_hint(config_dir, session_id):
+        return dict(entry) if entry is not None else None
+    directory = session_dir(config_dir, session_id)
+    signature = log_signature(directory)
+    if signature is None:
+        return dict(entry) if entry is not None else None
+    if entry is not None and entry.get("log_signature") == signature:
+        return dict(entry)
+    try:
+        rows = refold_rows(read_events(directory), now_ms(), _entry_asks(entry or {}))
+    except Exception:  # noqa: BLE001 — a repair read must never fail a list
+        logger.warning("ask holds: could not refold %s", session_id, exc_info=True)
+        return dict(entry) if entry is not None else None
+    if not rows:
+        return dict(entry) if entry is not None else None
+    repaired = dict(entry or {"schema": INDEX_SCHEMA, "cwd": ""})
+    repaired["session_id"] = session_id
+    repaired["asks"] = rows
+    repaired["log_signature"] = signature
+    return repaired
+
+
 def _entry_asks(entry: Mapping[str, Any]) -> list[dict[str, Any]]:
     raw = entry.get("asks")
     return [dict(a) for a in raw if isinstance(a, Mapping)] if isinstance(raw, list) else []
@@ -1463,6 +1672,9 @@ def entry_is_stale(entry: Mapping[str, Any], now: int, *, session_exists: bool) 
     horizon = LATE_WINDOW_S * _MILLIS
     for ask in asks:
         if ask.get("status") == STATUS_OPEN:
+            return False
+        if is_held(ask):
+            # No delivery TTL: a saved answer is owed until consumed.
             return False
         expires_at = int(ask.get("expires_at") or 0)
         if expires_at and now - expires_at <= horizon:
@@ -1554,6 +1766,17 @@ def read_index(
         # what the owning session will overwrite.
         entry["session_id"] = session_id
         index[session_id] = entry
+    # DIRTY HINTS ARE ENUMERATED TOO (ask-answer-hold §2.2): a saved answer
+    # whose index publication was lost to a crash — including an entry file
+    # that was never written — must still be listed, and must never be listed
+    # as ``open``. One ``listdir`` of a directory that is empty on a healthy
+    # machine; the refold runs only for a hinted session with a stale entry.
+    for session_id in hinted_sessions(root):
+        if not session_dir(root, session_id).is_dir():
+            continue
+        repaired = overlay_dirty_entry(root, session_id, index.get(session_id))
+        if repaired is not None:
+            index[session_id] = repaired
     return index
 
 
@@ -1626,7 +1849,9 @@ def _shown_rows(
         if status == STATUS_EXPIRED:
             continue
         expires_at = int(ask.get("expires_at") or 0)
-        if expires_at and stamp - expires_at > horizon_ms:
+        # A HELD row outlives the horizon (``is_held``): hiding it would turn
+        # "saved, waiting for delivery" into a silent loss on day eight.
+        if expires_at and stamp - expires_at > horizon_ms and not is_held(ask):
             continue
         # SA-D8: a row dismissed BEFORE its deadline is a settled receipt and
         # rides this list for the answered row's own 7 d; one dismissed at or
@@ -1689,7 +1914,8 @@ def session_asks(
     staleness rule is not re-applied either, because a caller with a durable
     session in hand has the very directory that rule checks for.
     """
-    entry = read_entry(config_dir, session_id)
+    # Overlaid for a hinted session, exactly as the aggregate is (``read_index``).
+    entry = overlay_dirty_entry(config_dir, session_id, read_entry(config_dir, session_id))
     if entry is None:
         return []
     stamp = now if now is not None else now_ms()
@@ -1706,6 +1932,7 @@ def write_entry(
     *,
     cwd: str,
     asks: Sequence[Mapping[str, Any]],
+    log_signature: Sequence[int] | None = None,
 ) -> Path | None:
     """Write (replace) one session's entry. ``None`` when there is nothing to
     show — so "no file" and "no asks" stay the same statement.
@@ -1725,6 +1952,10 @@ def write_entry(
         "updated_at": now_ms(),
         "asks": [dict(a) for a in asks],
     }
+    if log_signature is not None:
+        # WHICH LOG this snapshot was computed from (see :func:`log_signature`).
+        # Added, never defaulted: a reader that predates it ignores the key.
+        entry["log_signature"] = [int(part) for part in log_signature]
     directory = path.parent
     directory.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=directory, prefix=f".{session_id}.", suffix=".tmp")
@@ -1788,28 +2019,38 @@ __all__ = [
     "asks_dir",
     "asks_log_path",
     "delivered_hint",
+    "delivery_hint_path",
     "dismissed_hidden",
     "entry_is_stale",
     "entry_path",
     "expected_row_ids",
     "fold",
+    "has_delivery_hint",
+    "hinted_sessions",
+    "is_held",
     "is_lapsed",
     "is_native_bridge_request",
     "is_outstanding",
     "lapsed_hidden",
+    "log_signature",
     "new_ask_id",
     "now_ms",
     "open_asks",
     "outstanding_asks",
+    "overlay_dirty_entry",
     "pending_row",
     "read_complete_events",
+    "read_complete_log",
     "read_entry",
     "read_events",
     "read_index",
+    "refold_rows",
     "relay_row_id",
     "remove_entry",
     "response_row_id",
     "session_dir",
+    "session_has_delivery_hint",
+    "submission_marker",
     "timeout_row_id",
     "withdrawn_row_id",
     "write_entry",

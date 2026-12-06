@@ -123,5 +123,17 @@
     "tone": "plain, calm, tells the user what they can do instead",
     "width": "one or two sentences; shown inline in the ask card or a toast",
     "note": "409 refusal, code conversation_deleted. Dismiss and Decline still work on the same row (they settle it locally), which is why the sentence names them; keep them recognisable as the two button actions. No placeholders."
+  },
+  "wire.errors.desktop.ask_store_busy": {
+    "role": "API refusal text when the operator's answer to a waiting question could not be written to disk at this moment (another writer was settling the same conversation's questions, or the disk refused the write)",
+    "tone": "plain, calm, tells the user the one thing to do",
+    "width": "one or two short sentences; shown inline in the ask card or a toast",
+    "note": "503 refusal, code ask_store_busy, retryable. Nothing was saved and the question is still waiting, so do NOT imply the answer was sent, lost or rejected, and do NOT mention the session, the agent or reconnecting — the agent is not involved. 'Try again' is the same Send answer button. No placeholders."
+  },
+  "wire.errors.desktop.ask_submission_conflict": {
+    "role": "API refusal text when an answer is re-sent under an internal submission id that was already used to save a DIFFERENT answer to the same question",
+    "tone": "plain, factual",
+    "width": "one sentence; shown inline in the ask card or a toast",
+    "note": "409 refusal, code ask_submission_conflict. 'Submission' is one press of Send answer; the earlier answer stays saved and this one was not recorded. Not the same as 'already answered' (that is a different person or surface winning). No placeholders."
   }
 }

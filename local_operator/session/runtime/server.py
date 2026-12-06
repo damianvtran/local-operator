@@ -127,6 +127,7 @@ from local_operator.session.runtime.registry import RecordPublisher
 from local_operator.session.runtime.types import (
     ASK_ATTACHMENTS_CAPABILITY,
     ASK_ATTACHMENTS_UNSUPPORTED,
+    ASK_SETTLEMENT_CAPABILITY,
     ATTACH_ACTIVITY_CAPABILITY,
     ATTACH_MAX_CLIENTS,
     BUSY_DELIVERY_CAPABILITY,
@@ -3513,6 +3514,17 @@ class RuntimeServer:
                 # spool while it runs. Read at record construction, which is
                 # after ``amain`` set the flag; a TUI host never sets it.
                 + ([LIVE_INBOX_CAPABILITY] if getattr(handle, "live_inbox_drain", False) else [])
+                # SAVED-FIRST ANSWERS (``ASK_SETTLEMENT_CAPABILITY``), gated on
+                # the handle that can be told to look (``ask_reconcile``): this
+                # build's queue takes the settlement lock on every terminal
+                # write, and a surface may save an answer beside it only when
+                # it can see that. A reduced handle without the op predates the
+                # discipline as far as any sender can prove.
+                + (
+                    [ASK_SETTLEMENT_CAPABILITY]
+                    if callable(getattr(handle, "ask_reconcile", None))
+                    else []
+                )
                 # ADVERTISED UNCONDITIONALLY (revision 2, §2.3). The runtime can
                 # always VERIFY an operator or device signature: the anchor is a
                 # file it reads, and the public half is all verification needs.
@@ -9647,6 +9659,20 @@ class RuntimeServer:
             return AckDetail("completion acknowledged", state if isinstance(state, dict) else {})
         if op == "ping":
             return "pong"
+        if op == "ask_reconcile":
+            # THE SAVED-ANSWER NUDGE (docs/design/ask-answer-hold.md §2.3).
+            # PAYLOAD-FREE BY CONSTRUCTION: no field of the frame is read, so a
+            # caller cannot hand this owner an answer, an ask id or a list to
+            # edit — it can only ask the owner to look at its OWN log, which the
+            # owner does anyway on its next tick. That is why it needs no more
+            # authority than the connection already proved.
+            reconcile = getattr(h, "ask_reconcile", None)
+            if not callable(reconcile):
+                raise ValueError("this session's runtime predates saved answers")
+            ran = reconcile()
+            if inspect.isawaitable(ran):
+                ran = await ran
+            return "reconciled" if ran else "nothing held"
         if op == "snapshot":
             await self._push()
             return "snapshot sent"

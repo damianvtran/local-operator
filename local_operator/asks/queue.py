@@ -58,7 +58,7 @@ import time
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
-from local_operator.asks import policy, render, store
+from local_operator.asks import admission, policy, render, store
 from local_operator.asks.surfaces import (
     UNVERIFIED,
     by_record,
@@ -1160,7 +1160,7 @@ class AskQueue:
                 tool_call_id=tool_call_id,
                 attachments=attachments,
             )
-        refusal = render.refusal_copy(record)
+        refusal = admission.held_winner_refusal(record) or render.refusal_copy(record)
         if refusal:
             # F5-1: a bridge carriage's declined/dismissed row is a same-uid
             # RECORD, not proof that a human declined anything, and it carries no
@@ -1172,10 +1172,7 @@ class AskQueue:
             # grant is minted by the authority seam, the door checks it, and the
             # dispatcher consumes it, so an answer without one still never
             # reaches the model.
-            if not (
-                str(record.get("status") or "") in (store.STATUS_DECLINED, store.STATUS_DISMISSED)
-                and self._is_bridge_ask_record(record)
-            ):
+            if not self._bridge_first_answer_override(record):
                 return {"ok": False, "error": refusal}
         cleaned, map_refusal = self._whole_ask_cells(record, answers)
         if map_refusal:
@@ -1189,29 +1186,58 @@ class AskQueue:
             refs, image_refusal = self._store_attachments(attachments)
             if image_refusal:
                 return {"ok": False, "error": image_refusal}
-        payload = {
-            "v": store.EVENT_SCHEMA,
-            "kind": store.EVENT_ANSWERED,
-            "ask_id": ask_id,
-            "at": now,
-            "by": _answer_by(by, mesh_origin),
-            "answers": cleaned,
-        }
-        if refs:
-            # REFS ONLY, never base64: ``asks.jsonl`` is one-line O_APPEND rows and
-            # ``store.fold`` reads the WHOLE log on every refresh, so inline bytes
-            # would make every later read of every ask pay for one screenshot.
-            payload["attachments"] = refs
-        if tool_call_id or record.get("tool_call_id"):
-            # The id of the tool call that QUEUED this ask, carried on the answer
-            # so a card can link the two (review round 1, MINOR 5). The record's
-            # own id is the fallback: the caller that answers a question asked in
-            # an EARLIER turn has no tool call of its own to name.
-            payload["tool_call_id"] = str(tool_call_id or record.get("tool_call_id") or "")
-        if not store.append_event(self.session_dir, payload):
+        # THE FINAL COMPARISON (``asks/admission.py``). Everything above is the
+        # preflight that keeps a refusal cheap and keeps image decode and
+        # storage OUT of the lock; the decision that counts is repeated on a
+        # fresh read inside it, because a saved-first answer from another
+        # process may have landed since ``_find`` — and then this one must lose
+        # in the ask's own words rather than append a second ``answered`` row.
+        # Server time is re-read for the same reason: the deadline may have
+        # passed while the pictures were being stored.
+        now = self._now()
+        try:
+            verdict = admission.admit_first_answer(
+                self.session_dir,
+                ask_id,
+                answers,
+                by=_answer_by(by, mesh_origin),
+                now=now,
+                find=lambda: self._fresh_find(ask_id, now),
+                tool_call_id=tool_call_id,
+                attachment_refs=refs or None,
+                accept_settled=self._bridge_first_answer_override,
+            )
+        except admission.SettlementBusy:
+            return admission.busy_refusal()
+        except admission.SettlementStorageError:
             return {"ok": False, "error": "the answer could not be recorded."}
+        if not verdict.get("ok"):
+            return {"ok": False, "error": str(verdict.get("error") or "")}
         self._settled(ask_id)
         return {"ok": True}
+
+    def _bridge_first_answer_override(self, record: Mapping[str, Any]) -> bool:
+        """F5-1's one exception to the refusal ladder (see :meth:`respond`)."""
+        return str(record.get("status") or "") in (
+            store.STATUS_DECLINED,
+            store.STATUS_DISMISSED,
+        ) and self._is_bridge_ask_record(record)
+
+    def _fresh_find(
+        self, ask_id: str, now_ms: int
+    ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+        """``(folded record, events)`` from a REAL read of the log, for the lock.
+
+        The stat cache is dropped first: its signature is ``(size, mtime_ns)``,
+        and the final comparison must not depend on a filesystem's timestamp
+        granularity to notice a row another process appended a moment ago.
+        """
+        self._events_stat = None
+        self._cached_events = None
+        self._fold_cache = None
+        records, _present = self._fold_state(now_ms)
+        record = next((item for item in records if item["ask_id"] == ask_id), None)
+        return record, list(self._read_local_events())
 
     def revise(
         self,
@@ -1550,18 +1576,7 @@ class AskQueue:
         function for the same reason ``refusal_copy`` is one sentence per state:
         two copies of a contract drift.
         """
-        cleaned = {str(k): [str(v) for v in (vals or [])] for k, vals in answers.items()}
-        ids = [str(q.get("id")) for q in (record.get("questions") or ())]
-        # UNKNOWN KEYS BEFORE MISSING ONES: a typo is both, and the partial
-        # sentence would answer it by telling the model to send an empty list for
-        # a question it just answered under another spelling (field case, #2803).
-        unknown = [key for key in cleaned if key not in ids]
-        if unknown:
-            return None, _unknown_answer_error(unknown, ids)
-        unanswered = [qid for qid in ids if qid not in cleaned]
-        if unanswered:
-            return None, _partial_answer_error(unanswered)
-        return _guard_secret_cells(record, cleaned), ""
+        return whole_ask_cells(record, answers)
 
     def answer_one(
         self,
@@ -1663,18 +1678,27 @@ class AskQueue:
             return {"ok": False, "error": render.refusal_copy(None)}
         if isinstance(record.get("relay"), Mapping):
             return self._relay_decline(record, by=by)
-        refusal = render.refusal_copy(record)
-        if refusal:
-            return {"ok": False, "error": refusal}
-        payload = {
-            "v": store.EVENT_SCHEMA,
-            "kind": store.EVENT_DECLINED,
-            "ask_id": ask_id,
-            "at": now,
-            "by": by_record(by),
-        }
-        if not store.append_event(self.session_dir, payload):
-            return {"ok": False, "error": "the decline could not be recorded."}
+
+        def decide() -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+            # Under the settlement lock, on a fresh read: a saved-first answer
+            # that landed since ``_find`` must win, and this decline must say so.
+            fresh, _events = self._fresh_find(ask_id, now)
+            refusal = admission.held_winner_refusal(fresh) or render.refusal_copy(fresh)
+            if refusal:
+                return None, {"ok": False, "error": refusal}
+            return {
+                "v": store.EVENT_SCHEMA,
+                "kind": store.EVENT_DECLINED,
+                "ask_id": ask_id,
+                "at": now,
+                "by": by_record(by),
+            }, None
+
+        refused = admission.settle_terminal(
+            self.session_dir, decide, not_recorded="the decline could not be recorded."
+        )
+        if refused is not None:
+            return refused
         self._settled(ask_id)
         return {"ok": True}
 
@@ -1718,16 +1742,27 @@ class AskQueue:
         refusal = render.dismiss_refusal(record)
         if refusal:
             return {"ok": False, "error": refusal}
-        payload = {
-            "v": store.EVENT_SCHEMA,
-            "kind": store.EVENT_DISMISSED,
-            "ask_id": ask_id,
-            "at": now,
-            "by": by_record(by),
-            "reason": reason or store.DISMISS_REASON_DEFAULT,
-        }
-        if not store.append_event(self.session_dir, payload):
-            return {"ok": False, "error": "the dismissal could not be recorded."}
+
+        def decide() -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+            # The same rule, re-asked under the settlement lock (see ``decline``).
+            fresh, _events = self._fresh_find(ask_id, now)
+            refusal = render.dismiss_refusal(fresh)
+            if refusal:
+                return None, {"ok": False, "error": refusal}
+            return {
+                "v": store.EVENT_SCHEMA,
+                "kind": store.EVENT_DISMISSED,
+                "ask_id": ask_id,
+                "at": now,
+                "by": by_record(by),
+                "reason": reason or store.DISMISS_REASON_DEFAULT,
+            }, None
+
+        refused = admission.settle_terminal(
+            self.session_dir, decide, not_recorded="the dismissal could not be recorded."
+        )
+        if refused is not None:
+            return refused
         self._settled(ask_id)
         return {"ok": True}
 
@@ -1814,15 +1849,28 @@ class AskQueue:
                 return {"ok": False, "error": render.WITHDRAW_MOOT_TAKES_NO_ANSWERS}
             if settled:
                 return {"ok": False, "error": render.withdraw_refusal(record, reason)}
-            payload = {
-                "v": store.EVENT_SCHEMA,
-                "kind": store.EVENT_WITHDRAWN,
-                "ask_id": ask_id,
-                "at": now,
-                "by": {"surface": by},
-            }
-            if not store.append_event(self.session_dir, payload):
-                return {"ok": False, "error": "the withdrawal could not be recorded."}
+
+            def decide_moot() -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+                # Re-asked under the settlement lock: the asker's retraction
+                # must not report success over an answer saved a moment ago.
+                refusal = self._withdraw_settled_refusal(ask_id, now, reason)
+                if refusal:
+                    return None, {"ok": False, "error": refusal}
+                return {
+                    "v": store.EVENT_SCHEMA,
+                    "kind": store.EVENT_WITHDRAWN,
+                    "ask_id": ask_id,
+                    "at": now,
+                    "by": {"surface": by},
+                }, None
+
+            refused = admission.settle_terminal(
+                self.session_dir,
+                decide_moot,
+                not_recorded="the withdrawal could not be recorded.",
+            )
+            if refused is not None:
+                return refused
             self._settled(ask_id)
             return {
                 "ok": True,
@@ -1869,14 +1917,33 @@ class AskQueue:
             # The same carry as :meth:`respond`: a card can link the answer to
             # the tool call that queued the ask.
             payload["tool_call_id"] = str(record.get("tool_call_id"))
-        if not store.append_event(self.session_dir, payload):
-            return {"ok": False, "error": "the answer could not be recorded."}
+
+        def decide_chat() -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+            refusal = self._withdraw_settled_refusal(ask_id, now, reason)
+            if refusal:
+                return None, {"ok": False, "error": refusal}
+            return payload, None
+
+        refused = admission.settle_terminal(
+            self.session_dir, decide_chat, not_recorded="the answer could not be recorded."
+        )
+        if refused is not None:
+            return refused
         self._settled(ask_id)
         return {
             "ok": True,
             "text": render.withdraw_receipt(ask_id, reason, unanswered=closed_unanswered),
             "details": {"ask_id": ask_id, "reason": reason},
         }
+
+    def _withdraw_settled_refusal(self, ask_id: str, now_ms: int, reason: str) -> str:
+        """:meth:`withdraw`'s settled check, on a fresh read (for the lock)."""
+        fresh, _events = self._fresh_find(ask_id, now_ms)
+        if fresh is None:
+            return render.refusal_copy(None)
+        if str(fresh.get("status") or "") not in (store.STATUS_OPEN, store.STATUS_TIMED_OUT):
+            return render.withdraw_refusal(fresh, reason)
+        return ""
 
     def clock_ms(self) -> int:
         """This queue's clock (epoch ms) — the one ``created_at`` was stamped by."""
@@ -1980,6 +2047,54 @@ class AskQueue:
         self._draft_origins.pop(str(ask_id), None)
         self._refresh()
         self._kick()
+
+    def held_work(self) -> bool:
+        """Whether a SAVED answer is waiting for THIS owner to hand it on.
+
+        The owner's check behind the delivery hint (ask-answer-hold §2.3). A
+        saved-first answer is appended by another process, so none of this
+        queue's own triggers ran for it: nothing called :meth:`_settled`, and an
+        idle owner has no turn start to reconcile at. The caller (the session's
+        ``deliver_held_asks``, on the existing live-inbox tick or the reconcile
+        nudge) reconciles when this answers True.
+
+        COALESCED BY THE EXISTING SETS, with no state of its own: a row already
+        handed to a delivery path (``_handed``) or being appended
+        (``_committing``) is not work — re-planning it is the double hand-off
+        those sets exist to stop — and a FAILED append drops out of ``_handed``
+        (``finish_row_commit``), so the next tick sees it as work again. That
+        is the whole retry, and it needs no counter.
+
+        THE HINT IS CLEARED HERE AND ONLY ON PROOF: when no marked answer lacks
+        its durable ``ask-response-<id>`` row. Handed is not proof.
+        """
+        now = self._now()
+        records, _present = self._fold_state(now)
+        owed = [record for record in records if store.is_held(record)]
+        if not owed:
+            # THE HINT OUTLIVES A FAILED INDEX WRITE. The transcript proves the
+            # delivery, but the index the replay's 200 reads still says
+            # ``delivered: false`` until THIS owner publishes it, and a hint
+            # cleared first would leave nothing to retry that publication.
+            # So the hint is dropped only once a publication has landed;
+            # until then every tick tries again (no counter, no clock).
+            if self._publish_index_checked(now):
+                admission.settle_hint(
+                    self._config_dir, self._session_id, present_ids=self._present_row_ids
+                )
+            return False
+        pending = False
+        for record in owed:
+            ask_id = str(record["ask_id"])
+            row_id = store.response_row_id(ask_id)
+            if row_id in self._handed or row_id in self._committing:
+                continue
+            # The deadline row is this owner's to retire (an outside writer
+            # must not edit a live owner's wake list — it republishes over it).
+            # Once per hand-off, not once per tick: a handed row is skipped above.
+            self.retire_deadline_wake(ask_id)
+            pending = True
+        return pending
 
     def _reclaim_closed_drafts(self, records: Sequence[Mapping[str, Any]]) -> None:
         """Drop in-flight taps for asks the FOLD no longer calls ``open``.
@@ -2733,7 +2848,9 @@ class AskQueue:
             if status == store.STATUS_EXPIRED:
                 continue
             expires_at = int(record.get("expires_at") or 0)
-            if expires_at and stamp - expires_at > horizon_ms:
+            # A HELD answer (``store.is_held``) is owed until consumed, so the
+            # horizon that retires a week-old receipt does not apply to it.
+            if expires_at and stamp - expires_at > horizon_ms and not store.is_held(record):
                 continue
             # SA-D8's rule, from the ONE predicate the index readers call
             # (``store.dismissed_hidden``): a dismissal before the deadline keeps
@@ -2780,10 +2897,17 @@ class AskQueue:
         rows.sort(
             key=lambda row: (
                 row.get("status") != store.STATUS_OPEN,
+                # Holds lead the settled rows: "saved, waiting for delivery" is
+                # the one settled state the operator is still waiting on.
+                not store.is_held(row),
                 -row.get("created_at", 0),
             )
         )
-        return rows[: policy.PROJECTION_CAP]
+        # THE CAP IS PRESENTATION, NEVER DISCOVERY: a held row past it is still
+        # published, because a surface (and the index a cold reader repaints
+        # from) must not lose a saved answer behind forty newer questions.
+        cap = policy.PROJECTION_CAP
+        return rows[:cap] + [row for row in rows[cap:] if store.is_held(row)]
 
     def _card_context(self, record: Mapping[str, Any]) -> tuple[int | None, int | None]:
         """The ask card's context pair, from the session's user-message stamp.
@@ -2816,21 +2940,71 @@ class AskQueue:
         since, last_user_at = pair
         return int(since), int(last_user_at)
 
+    def _publish_index_checked(self, now: int) -> bool:
+        """Try the index write once more and say whether it LANDED."""
+        try:
+            return self._publish_index(now)
+        except Exception:  # noqa: BLE001 — the hint stays; the next tick retries
+            logger.warning(
+                "ask index: could not write entry for %s", self._session_id, exc_info=True
+            )
+            return False
+
     def _refresh(self, now_ms: int | None = None) -> None:
         """Rewrite the derived index. Best-effort by contract, like ``wakes/``."""
         now = now_ms if now_ms is not None else self._now()
         try:
-            store.write_entry(
-                self._config_dir,
-                self._session_id,
-                cwd=self._cwd,
-                asks=self.projection(now),
-            )
+            self._publish_index(now)
         except Exception:  # noqa: BLE001 — the log is the truth; the index heals
             logger.warning(
                 "ask index: could not write entry for %s", self._session_id, exc_info=True
             )
         self._publish_state()
+
+    def _publish_index(self, now: int) -> bool:
+        """Write the entry, unless the snapshot it was computed from is stale.
+
+        THE STALE-SNAPSHOT GUARD (ask-answer-hold §2.1). A saved-first answer
+        publishes its own row from another process; a projection this owner
+        computed a moment EARLIER still says ``open``, and writing it afterwards
+        would re-offer a question whose answer is on disk. The snapshot is
+        therefore tagged with the log signature it was read at and published
+        under the settlement lock only if the log still has that signature;
+        otherwise it is discarded and recomputed. Bounded at two tries with no
+        new clock: a snapshot that is stale twice means another writer is
+        publishing right now, and this queue's next refresh (every reconcile
+        ends in one) carries the result.
+
+        A session with no log has no admission to race, and taking the lock
+        there would create a session directory for a queue that has never asked
+        anything — so it writes directly, exactly as before.
+
+        True when the entry (or its deliberate absence) was written; False when
+        the snapshot stayed stale, so a caller that must not forget a retry
+        keeps it.
+        """
+        for _attempt in range(2):
+            signature = store.log_signature(self.session_dir)
+            rows = self.projection(now)
+            if signature is None:
+                store.write_entry(self._config_dir, self._session_id, cwd=self._cwd, asks=rows)
+                return True
+            try:
+                with admission.settlement_lock(self.session_dir):
+                    if store.log_signature(self.session_dir) != signature:
+                        continue
+                    store.write_entry(
+                        self._config_dir,
+                        self._session_id,
+                        cwd=self._cwd,
+                        asks=rows,
+                        log_signature=signature,
+                    )
+                    return True
+            except admission.SettlementBusy:
+                continue
+        logger.debug("ask index: snapshot for %s stayed stale; next refresh", self._session_id)
+        return False
 
     def _publish_state(self) -> None:
         """Hand the new fold to the host's wire publisher, if it has one.
@@ -3076,6 +3250,28 @@ class AskQueue:
             if candidate not in used:
                 return candidate
         return store.new_ask_id()
+
+
+def whole_ask_cells(
+    record: Mapping[str, Any], answers: Mapping[str, Sequence[str]]
+) -> tuple[dict[str, list[str]] | None, str]:
+    """The whole-ask map contract (see :meth:`AskQueue._whole_ask_cells`).
+
+    A module function so the saved-first admission (``asks/admission.py``),
+    which has no queue, applies the SAME rule rather than a second copy of it.
+    """
+    cleaned = {str(k): [str(v) for v in (vals or [])] for k, vals in answers.items()}
+    ids = [str(q.get("id")) for q in (record.get("questions") or ())]
+    # UNKNOWN KEYS BEFORE MISSING ONES: a typo is both, and the partial
+    # sentence would answer it by telling the model to send an empty list for
+    # a question it just answered under another spelling (field case, #2803).
+    unknown = [key for key in cleaned if key not in ids]
+    if unknown:
+        return None, _unknown_answer_error(unknown, ids)
+    unanswered = [qid for qid in ids if qid not in cleaned]
+    if unanswered:
+        return None, _partial_answer_error(unanswered)
+    return _guard_secret_cells(record, cleaned), ""
 
 
 def _secret_not_provided() -> str:

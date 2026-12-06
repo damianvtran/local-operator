@@ -777,6 +777,8 @@ export type MessageParams = {
   "wire.errors.desktop.aside_request_reused": undefined;
   "wire.errors.desktop.aside_still_running": undefined;
   "wire.errors.desktop.aside_unavailable": undefined;
+  "wire.errors.desktop.ask_store_busy": undefined;
+  "wire.errors.desktop.ask_submission_conflict": undefined;
   "wire.errors.desktop.attachment_fetch_pending": { "device": string };
   "wire.errors.desktop.attachment_owner_refused": { "reason": string; "device": string };
   "wire.errors.desktop.attachment_owner_unreachable": { "device": string };

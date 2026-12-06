@@ -69,6 +69,14 @@ def aside_unavailable() -> Msg:
     return Msg("wire.errors.desktop.aside_unavailable", {})
 
 
+def ask_store_busy() -> Msg:
+    return Msg("wire.errors.desktop.ask_store_busy", {})
+
+
+def ask_submission_conflict() -> Msg:
+    return Msg("wire.errors.desktop.ask_submission_conflict", {})
+
+
 def attachment_fetch_pending(*, device: str) -> Msg:
     return Msg("wire.errors.desktop.attachment_fetch_pending", {"device": device})
 

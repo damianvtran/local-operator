@@ -7,6 +7,8 @@
   "wire.errors.desktop.aida_greet_failed": "अभिवादन निर्धारित नहीं किया जा सका; फिर से कोशिश करें (लॉग देखें)।",
   "wire.errors.desktop.aida_no_provider": "अभी कोई प्रोवाइडर कॉन्फ़िगर नहीं है, इसलिए {name} के पास अभिवादन के लिए कुछ नहीं है। प्रोवाइडर जोड़ें, फिर कोशिश करें।",
   "wire.errors.desktop.answer_epoch_mismatch": "यह जवाब पहले के सत्र स्वामी का है",
+  "wire.errors.desktop.ask_store_busy": "यह जवाब अभी सहेजा नहीं जा सका। दोबारा कोशिश करें।",
+  "wire.errors.desktop.ask_submission_conflict": "यह सबमिशन पहले ही किसी दूसरे जवाब के लिए इस्तेमाल हो चुका है।",
   "wire.errors.desktop.aside_adopt_unconfirmed": "इस नोट को बातचीत में जोड़ने की पुष्टि करें",
   "wire.errors.desktop.aside_limit_reached": "कोई नोट बंद करें या उसके समाप्त होने की प्रतीक्षा करें",
   "wire.errors.desktop.aside_max_turns": "16 आदान-प्रदान के बाद नया नोट शुरू करें",
