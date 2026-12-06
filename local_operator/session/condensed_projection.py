@@ -3531,6 +3531,73 @@ def _project_mode_segments(
     return sorted(visible_seqs), segments_out
 
 
+#: Maximum rows in a single unclosed run before ``project_run`` leaves it
+#: uncollapsed (verbatim ``visible_seqs_by_turn``, ``settled=False``,
+#: ``complete=False``). Ordinary turns hold tens to a few hundred rows; a
+#: markerless or endlessly steered mega-run (e.g. 191k rows with no closing
+#: assistant/terminal marker) otherwise forces ``collapse_plan`` to execute
+#: millions of Python calls twice on every incremental append.
+MAX_CONDENSED_SINGLE_RUN_ROWS = 16_384
+
+
+def extend_uncollapsed_mega_run(
+    previous: CondensedRunSummary,
+    new_rows: Sequence[RawRunRow],
+    *,
+    run_key_override: str | None = None,
+) -> CondensedRunSummary:
+    """O(len(new_rows)) append-only extension of a mega-run summary.
+
+    Produces the exact same :class:`CondensedRunSummary` as calling
+    :func:`project_run` over the full concatenated ``raw_rows`` when
+    ``len(raw_rows) > MAX_CONDENSED_SINGLE_RUN_ROWS``.
+    """
+    if not new_rows:
+        return previous
+    add_vis: list[int] = []
+    add_cross: list[int] = []
+    closing_answer_id = previous.closing_answer_id
+    quiet_close_id = previous.quiet_close_id
+    for raw in new_rows:
+        rec = raw.record
+        if rec is None:
+            continue
+        add_vis.append(raw.seq)
+        if is_cross_session_record(rec):
+            add_cross.append(raw.seq)
+        if rec.kind == "assistant" and not rec.streaming and not rec.calls_tools and rec.text:
+            closing_answer_id = rec.id
+        if is_quiet_turn_close(rec):
+            quiet_close_id = rec.id
+    last_raw = new_rows[-1]
+    return CondensedRunSummary(
+        run_key=run_key_override or last_raw.entry_id,
+        first_seq=previous.first_seq,
+        last_seq=last_raw.seq,
+        first_id=previous.first_id,
+        last_id=last_raw.entry_id,
+        opening_user_id=previous.opening_user_id,
+        closing_answer_id=closing_answer_id,
+        quiet_close_id=quiet_close_id,
+        settled=False,
+        complete=False,
+        has_narration_rows=False,
+        visible_seqs_by_turn=(
+            previous.visible_seqs_by_turn + tuple(add_vis)
+            if add_vis
+            else previous.visible_seqs_by_turn
+        ),
+        narration_seqs=(),
+        cross_session_visible_seqs=(
+            previous.cross_session_visible_seqs + tuple(add_cross)
+            if add_cross
+            else previous.cross_session_visible_seqs
+        ),
+        segments_by_turn=(),
+        segments_by_response=None,
+    )
+
+
 def project_run(
     raw_rows: Sequence[RawRunRow],
     *,
@@ -3549,6 +3616,50 @@ def project_run(
     """
     if not raw_rows:
         return None
+    if len(raw_rows) > MAX_CONDENSED_SINGLE_RUN_ROWS:
+        vis_list: list[int] = []
+        cross_list: list[int] = []
+        opening_uid = ""
+        closing_answer_id: str | None = None
+        quiet_close_id: str | None = None
+        first_rec_seen = False
+        for raw in raw_rows:
+            rec = raw.record
+            if rec is None:
+                continue
+            if not first_rec_seen:
+                first_rec_seen = True
+                if rec.kind == "user":
+                    opening_uid = rec.id
+            vis_list.append(raw.seq)
+            if is_cross_session_record(rec):
+                cross_list.append(raw.seq)
+            if rec.kind == "assistant" and not rec.streaming and not rec.calls_tools and rec.text:
+                closing_answer_id = rec.id
+            if is_quiet_turn_close(rec):
+                quiet_close_id = rec.id
+        if not first_rec_seen:
+            return None
+        first_raw = raw_rows[0]
+        last_raw = raw_rows[-1]
+        return CondensedRunSummary(
+            run_key=run_key_override or last_raw.entry_id,
+            first_seq=first_raw.seq,
+            last_seq=last_raw.seq,
+            first_id=first_raw.entry_id,
+            last_id=last_raw.entry_id,
+            opening_user_id=opening_uid,
+            closing_answer_id=closing_answer_id,
+            quiet_close_id=quiet_close_id,
+            settled=False,
+            complete=False,
+            has_narration_rows=False,
+            visible_seqs_by_turn=tuple(vis_list),
+            narration_seqs=(),
+            cross_session_visible_seqs=tuple(cross_list),
+            segments_by_turn=(),
+            segments_by_response=None,
+        )
     records = [r.record for r in raw_rows if r.record is not None]
     if not records:
         return None

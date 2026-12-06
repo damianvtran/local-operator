@@ -1349,6 +1349,45 @@ class _ColdOpenTraceKwargs(TypedDict, total=False):
     _trace: open_trace.ColdOpenTrace
 
 
+async def _hydrate_image_refs_inline(
+    images: list[dict[str, Any]], *, root: Path | None = None
+) -> list[dict[str, Any]]:
+    """Expand ``{digest, mime_type, ...}`` entries back to inline ``data_b64`` off-loop.
+
+    Used transparently when targeting a peer runtime (another machine's store
+    does not hold local digests) or an older local runtime without
+    ``image-refs-v1``.
+    """
+
+    def _load() -> list[dict[str, Any]]:
+        from local_operator.session.attachments import AttachmentStore
+        from local_operator.session.errors import AttachmentMissing
+
+        store = AttachmentStore(root / "attachments") if root is not None else AttachmentStore()
+        out: list[dict[str, Any]] = []
+        for item in images:
+            if not isinstance(item, dict):
+                continue
+            digest = item.get("digest")
+            if isinstance(digest, str) and digest and not item.get("data_b64"):
+                resolved = store.get(digest)
+                if resolved is None:
+                    raise AttachmentMissing(f"image {digest}")
+                data_b64, stored_mime = resolved
+                hydrated: dict[str, Any] = {
+                    "data_b64": data_b64,
+                    "mime_type": str(item.get("mime_type") or stored_mime),
+                }
+                if item.get("origin_path"):
+                    hydrated["origin_path"] = item["origin_path"]
+                out.append(hydrated)
+            else:
+                out.append(item)
+        return out
+
+    return await asyncio.to_thread(_load)
+
+
 class AttachedSession:
     """A SessionProtocol facade backed by one owner's v5 attach socket.
 
@@ -3996,6 +4035,15 @@ class AttachedSession:
             from local_operator.session.runtime.types import BUSY_DELIVERY_UNSUPPORTED
 
             raise ValueError(BUSY_DELIVERY_UNSUPPORTED)
+        if images and any(
+            isinstance(img, dict) and img.get("digest") and not img.get("data_b64")
+            for img in images
+        ):
+            needs_inline = self.runtime_locality == "another-machine" or not getattr(
+                client, "_image_refs_supported", False
+            )
+            if needs_inline:
+                images = await _hydrate_image_refs_inline(images)
         fields: dict[str, Any] = {"text": text, "images": images, "command_id": command_id}
         if input_mode is not None:
             fields["input_mode"] = input_mode
@@ -4017,14 +4065,15 @@ class AttachedSession:
             fields["inline_ui"] = True
         if steer:
             return await client.request_ack_with_duplicate("steer", **fields)
-        # Non-blocking admission: ask a busy owner to refuse immediately with
-        # ``TurnInFlight`` instead of parking on the turn lock until
-        # ``OwnerAckTimeout`` (15 s). On ``TurnInFlight``, immediately resend as
-        # ``steer`` under the exact same ``command_id`` and metadata/attachments
-        # (matching ``mobile/daemon.py::_deliver_continuation``). Wedged owners
-        # never send ``TurnInFlight`` and still hit ``OwnerAckTimeout`` -> spool.
+        # Non-blocking admission: when the owner advertises ``auto-steer-v1``,
+        # ask it to route straight to ``steer`` when a turn is already in flight
+        # in ONE loopback RTT; otherwise keep the legacy 2-RTT
+        # ``TurnInFlight -> steer`` fallback for older runtimes.
+        prompt_kwargs: dict[str, Any] = {"wait_for_turn": False, **fields}
+        if getattr(client, "_auto_steer_supported", False):
+            prompt_kwargs["auto_steer"] = True
         try:
-            return await client.request_ack_with_duplicate("prompt", wait_for_turn=False, **fields)
+            return await client.request_ack_with_duplicate("prompt", **prompt_kwargs)
         except RuntimeError as exc:
             from local_operator.session.errors import TURN_IN_FLIGHT, TurnInFlight
 

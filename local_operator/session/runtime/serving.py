@@ -1351,6 +1351,9 @@ class ServingSessionHandle(SessionHandle):
     #: Keeping this explicit also lets the capability-surface audit distinguish
     #: an intentional disabled capability from a handle that forgot to answer.
     live_inbox_drain: bool = False
+    #: True when ``prompt``/``steer`` resolve pre-staged ``AttachmentStore`` image
+    #: digest refs via ``stat`` at admission and hydrate bytes post-admission.
+    supports_image_refs: bool = True
 
     def __init__(
         self,
@@ -4767,6 +4770,7 @@ class ServingSessionHandle(SessionHandle):
         wait_complete: bool = False,
         harness_injected: bool = False,
         wait_for_turn: bool = True,
+        auto_steer: bool = False,
         owner_typed: bool = True,
         mesh_origin: Mapping[str, Any] | None = None,
         _goal_context: tuple[str, int] | None = None,
@@ -5098,9 +5102,30 @@ class ServingSessionHandle(SessionHandle):
                 return receipt
             self._refuse_admitted(command_id)
             raise self._retiring_refusal()
-        if not wait_for_turn and (
+        if (not wait_for_turn or auto_steer) and (
             getattr(self._session, "is_streaming", False) or self._prompt_queue
         ):
+            if auto_steer:
+                # 1-RTT busy prompt -> steer handoff (``auto-steer-v1``): release the
+                # ``prompt`` reservation and delegate directly to ``steer`` under the
+                # same ``command_id`` with already-resolved blocks.
+                self._refuse_admitted(command_id)
+                return await self.steer(
+                    text,
+                    images=blocks,
+                    command_id=command_id,
+                    input_mode=input_mode,
+                    input_path=input_path,
+                    audio=audio_blocks_decoded,
+                    files=files,
+                    harness_injected=harness_injected,
+                    owner_typed=owner_typed,
+                    delivery=delivery,
+                    mesh_origin=mesh_origin,
+                    _file_admission=_file_admission,
+                    input_surface=input_surface,
+                    inline_ui=inline_ui,
+                )
             # A CALLER THAT ASKED NOT TO WAIT IS TOLD NOW, not after the turn
             # ahead of it. Queueing here would park this receipt behind every
             # command already in ``_prompt_queue`` -- the drain resolves

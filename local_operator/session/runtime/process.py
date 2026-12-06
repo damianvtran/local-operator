@@ -5676,6 +5676,12 @@ async def _run_owner_prompt(
         from local_operator.session.session import spooled_inline_ui
 
         fields["inline_ui"] = spooled_inline_ui(line)
+    image_refs = list(getattr(line, "image_refs", ()) or ())
+    if image_refs and "images" in parameters:
+        fields["images"] = image_refs
+    file_refs = list(getattr(line, "file_refs", ()) or ())
+    if file_refs and "files" in parameters:
+        fields["files"] = file_refs
     try:
         if live and getattr(line, "mode", "") == "steer":
             # A LIVE-QUEUED STEER: the user's mid-turn message that the busy
@@ -5743,6 +5749,10 @@ async def _run_owner_prompt(
             from local_operator.session.session import spooled_inline_ui
 
             steer_fields["inline_ui"] = spooled_inline_ui(line)
+        if image_refs and "images" in inspect.signature(steer).parameters:
+            steer_fields["images"] = image_refs
+        if file_refs and "files" in inspect.signature(steer).parameters:
+            steer_fields["files"] = file_refs
         logger.info(
             "spooled prompt %s arrived mid-turn; joining the turn in flight",
             command_id or "<no id>",
@@ -6322,6 +6332,49 @@ async def _watch_stall_beats(stop: asyncio.Event) -> None:
             await asyncio.sleep(HEARTBEAT_INTERVAL_S)
 
 
+_IDLE_COMPACT_DELAY_S = 15.0
+_IDLE_COMPACT_RETRY_S = 30.0
+_IDLE_COMPACT_MAX_ATTEMPTS = 6
+
+
+async def _idle_compact_after_boot(
+    handle: Any,
+    transcript: Any,
+    stop: asyncio.Event,
+    *,
+    initial_delay_s: float = _IDLE_COMPACT_DELAY_S,
+    retry_delay_s: float = _IDLE_COMPACT_RETRY_S,
+) -> None:
+    """Fold deferred superseded rows off disk once the runtime sits idle.
+
+    ``Transcript.__init__`` skips synchronous open-time folding when dead bytes
+    fall between ``COMPACT_FILE_MIN_RATIO`` (20%) / ``OPEN_FOLD_EMERGENCY_BYTES``
+    (64 MiB) and the emergency synchronous ratio (50%), marking
+    ``_needs_idle_compact = True``. Running ``compact_file()`` once after boot
+    when no turn is active reclaims disk without stalling the first open frame.
+    """
+    delay = initial_delay_s
+    for _ in range(_IDLE_COMPACT_MAX_ATTEMPTS):
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=delay)
+            return
+        except asyncio.TimeoutError:
+            pass
+        if stop.is_set() or not getattr(transcript, "_needs_idle_compact", False):
+            return
+        if callable(getattr(handle, "is_busy", None)) and handle.is_busy():
+            delay = retry_delay_s
+            continue
+        try:
+            reclaimed = await transcript.compact_file()
+            logger.info("post-boot idle compact finished (reclaimed=%d bytes)", reclaimed)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # pragma: no cover - best-effort maintenance
+            logger.warning("post-boot idle compact failed: %s", exc)
+        return
+
+
 async def amain(operator_cap: bytes | None = None) -> int:
     """Run the owned session to completion.
 
@@ -6854,8 +6907,18 @@ async def amain(operator_cap: bytes | None = None) -> int:
     # :func:`_watch_live_inbox`; its capability string was advertised on the
     # record from the flag set before ``RuntimeServer`` was constructed.
     live_inbox = asyncio.ensure_future(_watch_live_inbox(handle, stop))
+    idle_compact: asyncio.Task[None] | None = None
+    _boot_transcript = getattr(getattr(handle, "_session", None), "transcript", None) or getattr(
+        getattr(handle, "_session", None), "_transcript", None
+    )
+    if getattr(_boot_transcript, "_needs_idle_compact", False):
+        idle_compact = asyncio.ensure_future(
+            _idle_compact_after_boot(handle, _boot_transcript, stop)
+        )
     reaper_ran_clean_exit = False
     await stop.wait()
+    if idle_compact is not None and not idle_compact.done():
+        idle_compact.cancel()
     if routing.draining is not None and not routing.draining.done():
         # The stop came from somewhere else first (the reaper's idle drain, the
         # socket ``stop`` op, or the refresh branch) while a signal-driven drain

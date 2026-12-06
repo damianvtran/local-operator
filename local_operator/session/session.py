@@ -14498,8 +14498,64 @@ class Session:
             return
         self._spawn_background(self._prompt_messages(list(messages)))
 
+    async def _hydrate_deferred_images(self, messages: list[AgentMessage]) -> None:
+        """Load bytes off-loop for ``ImageContent`` blocks admitted as digest refs.
+
+        Runs strictly AFTER ``admitted.set_result(None)`` (and on steering drain
+        after durable commit) so multi-MB 4K image reads never sit on the send
+        admission critical path.
+        """
+        store = getattr(self._transcript, "_attachments", None)
+        if store is None:
+            return
+        pending: list[tuple[int, int, str]] = []
+        for msg_idx, msg in enumerate(messages):
+            content = getattr(msg, "content", None)
+            if not isinstance(content, list):
+                continue
+            for blk_idx, block in enumerate(content):
+                if (
+                    isinstance(block, ImageContent)
+                    and not block.data
+                    and isinstance(block.digest, str)
+                    and block.digest
+                ):
+                    pending.append((msg_idx, blk_idx, block.digest))
+        if not pending:
+            return
+
+        def _fetch_all() -> dict[str, tuple[str, str] | None]:
+            unique = {digest for _m, _b, digest in pending}
+            return {digest: store.get(digest) for digest in unique}
+
+        fetched = await asyncio.to_thread(_fetch_all)
+        by_msg: dict[int, list[tuple[int, str]]] = {}
+        for msg_idx, blk_idx, digest in pending:
+            by_msg.setdefault(msg_idx, []).append((blk_idx, digest))
+        for msg_idx, entries in by_msg.items():
+            msg = messages[msg_idx]
+            content = list(getattr(msg, "content", ()))
+            changed = False
+            for blk_idx, digest in entries:
+                resolved = fetched.get(digest)
+                if resolved is None:
+                    continue
+                data_b64, mime_type = resolved
+                old_block = content[blk_idx]
+                if isinstance(old_block, ImageContent):
+                    content[blk_idx] = old_block.model_copy(
+                        update={"data": data_b64, "mime_type": mime_type or old_block.mime_type}
+                    )
+                    changed = True
+            if changed:
+                messages[msg_idx] = msg.model_copy(update={"content": content})
+
     async def _append_injected_message(
-        self, message: AgentMessage, *, producer_command_id: str | None = None
+        self,
+        message: AgentMessage,
+        *,
+        producer_command_id: str | None = None,
+        leading_custom: tuple[str, dict[str, Any]] | None = None,
     ) -> AgentMessage:
         """Append one delivery-path message; re-resolve ASK rows at the append.
 
@@ -14568,11 +14624,21 @@ class Session:
                 and bool(row_id)
                 and not self._transcript.has_entry(row_id)
             )
-            await self._transcript.append_messages(
-                [message],
-                producer_command_id=producer_command_id,
-                _file_captures=self._file_owner().take([message]),
-            )
+            captures = self._file_owner().take([message])
+            append_batch: Any = getattr(self._transcript, "append_batch", None)
+            if leading_custom is not None and not captures and append_batch is not None:
+                await append_batch(
+                    [leading_custom, message],
+                    producer_command_id=producer_command_id,
+                )
+            else:
+                if leading_custom is not None:
+                    await self._transcript.append_custom(leading_custom[0], leading_custom[1])
+                await self._transcript.append_messages(
+                    [message],
+                    producer_command_id=producer_command_id,
+                    _file_captures=captures,
+                )
             if is_new_bridge_row:
                 try:
                     self._maybe_raise_bridge_ask(message)
@@ -14580,6 +14646,8 @@ class Session:
                     # durable; a degraded store must not abort the whole turn.
                     logger.warning("bridge ask: hook failed on the live append", exc_info=True)
             return message
+        if leading_custom is not None:
+            await self._transcript.append_custom(leading_custom[0], leading_custom[1])
         queue.begin_row_commit(row_id)
         durable = False
         wrote = False
@@ -25021,9 +25089,11 @@ class Session:
         self._deliberate_stop_noted = False
         from local_operator.session.attention import conversation_identity
 
-        # A process dying after result persistence but before outcome publication
-        # must recover an interrupted run, not misclassify it as legacy/read.
-        await self._transcript.append_custom(
+        # Defer ``attention_started`` into ``_run_turn`` so it batches with the
+        # first user message in ONE ``Transcript.append_batch`` fsync (preserving
+        # exact ``attention_started``-before-``user_message`` ordering and
+        # avoiding orphaned ``attention_started`` rows on validation failure).
+        pending_attention_started: tuple[str, dict[str, Any]] = (
             "attention_started",
             {
                 "conversation_id": conversation_identity(self._transcript.directory),
@@ -25042,6 +25112,7 @@ class Session:
                 may_drop=may_drop,
                 drain_steering_on_open=drain_steering_on_open,
                 opened_body=opened_body,
+                pending_attention_started=pending_attention_started,
             )
             await self._settle_quiet_request()
             logically_settled = self._held_end is not None
@@ -25899,6 +25970,7 @@ class Session:
         may_drop: bool = True,
         drain_steering_on_open: bool = False,
         opened_body: Any = None,
+        pending_attention_started: tuple[str, dict[str, Any]] | None = None,
     ) -> None:
         """One loop run + persistence. Caller holds ``_turn_lock``.
 
@@ -25953,6 +26025,10 @@ class Session:
             # must never vanish silently — it either runs or is VISIBLY
             # interrupted — so that caller keeps the pre-armed-signal
             # behaviour below, which emits the ordinary aborted start/end pair.
+            if pending_attention_started is not None:
+                await self._transcript.append_custom(
+                    pending_attention_started[0], pending_attention_started[1]
+                )
             await self._drop_pre_aborted_turn(
                 initial,
                 admitted=admitted,
@@ -26011,10 +26087,6 @@ class Session:
         _guard_turn_settled_normally = False
         new_messages: list[AgentMessage] = []
         try:
-            await self._ensure_selected_model()
-            # Before anything is sent: the one point that can see the user's
-            # wait since the last call (see the method).
-            await self._sweep_before_run()
             # Imported HERE, once per real turn, rather than at module scope:
             # `harness.rows` gathers the chrome prompts from
             # `session.goal_loop`/`session.session` behind a function precisely
@@ -26034,11 +26106,14 @@ class Session:
                 # provider request carrying each result twice. Normal prompts are
                 # unaffected: their message is new by construction.
                 if not self._transcript.has_entry(message.id):
+                    leading = pending_attention_started
+                    pending_attention_started = None
                     message = await self._append_injected_message(
                         message,
                         producer_command_id=(
                             producer_command_id if message.id == admitted_id else None
                         ),
+                        leading_custom=leading,
                     )
                     # The refreshed object REPLACES the preview in ``initial``:
                     # ``self._loop.run(initial, ...)`` below carries this same
@@ -26057,6 +26132,11 @@ class Session:
                     # ``_fork_audio_sidecars`` for why dispose can cancel it
                     # and why no failure of its own can reach this turn.
                     self._fork_audio_sidecars(message)
+                elif pending_attention_started is not None:
+                    await self._transcript.append_custom(
+                        pending_attention_started[0], pending_attention_started[1]
+                    )
+                    pending_attention_started = None
                 if admitted is not None and message.id == admitted_id and not admitted.done():
                     # The append completed under Transcript's fsync boundary;
                     # only now may a producer discard its retained command.
@@ -26154,6 +26234,17 @@ class Session:
             # row's field as "a turn will be driven for this": a sender's
             # ``--wake`` asks for attention, and it gets the attention of the
             # turn already running.
+            if pending_attention_started is not None:
+                await self._transcript.append_custom(
+                    pending_attention_started[0], pending_attention_started[1]
+                )
+                pending_attention_started = None
+            # Run model selection, pre-run sweep (90m+ idle flush), and lazy
+            # digest-ref image hydration AFTER ``admitted.set_result(None)`` so
+            # send admission returns immediately once the transcript fsync lands.
+            await self._ensure_selected_model()
+            await self._sweep_before_run()
+            await self._hydrate_deferred_images(initial)
             try:
                 await self._drain_spooled_peer_inbox()
             except OSError:
@@ -31814,6 +31905,7 @@ class Session:
         # fresh count.
         self._courtesy_wake_count = 0
         if messages:
+            await self._hydrate_deferred_images(messages)
             # After persistence, not before: the receipt says the message is in
             # the conversation, and it is only in the conversation once it is on
             # disk and in the list being handed back to the loop.
@@ -35764,34 +35856,42 @@ class Session:
                 last_usage = getattr(self, "_last_usage", None)
                 last_ctx = getattr(last_usage, "context_tokens", None)
                 transcript = getattr(self, "_transcript", None) or getattr(self, "transcript", None)
+                first_ctx_fn = getattr(transcript, "first_context_tokens", None)
                 usages_fn = getattr(transcript, "all_usage_rows", None) or getattr(
                     transcript, "usages_since_compaction", None
                 )
-                if (
-                    isinstance(last_ctx, int)
-                    and not isinstance(last_ctx, bool)
-                    and last_ctx > 0
-                    and callable(usages_fn)
-                ):
-                    usages: Any = ()
-                    try:
-                        usages = usages_fn()
-                    except Exception:  # noqa: BLE001 - optional transcript hook
-                        usages = ()
+                if isinstance(last_ctx, int) and not isinstance(last_ctx, bool) and last_ctx > 0:
                     first_ctx = 0
-                    for entry in usages or ():
-                        ctx_val = (
-                            entry.get("context_tokens")
-                            if isinstance(entry, Mapping)
-                            else getattr(entry, "context_tokens", None)
-                        )
-                        if (
-                            isinstance(ctx_val, int)
-                            and not isinstance(ctx_val, bool)
-                            and ctx_val > 0
-                        ):
-                            first_ctx = ctx_val
-                            break
+                    if callable(first_ctx_fn):
+                        try:
+                            cached_ctx = first_ctx_fn()
+                            if (
+                                isinstance(cached_ctx, int)
+                                and not isinstance(cached_ctx, bool)
+                                and cached_ctx > 0
+                            ):
+                                first_ctx = cached_ctx
+                        except Exception:  # noqa: BLE001 - optional transcript hook
+                            first_ctx = 0
+                    elif callable(usages_fn):
+                        usages: Any = ()
+                        try:
+                            usages = usages_fn()
+                        except Exception:  # noqa: BLE001 - optional transcript hook
+                            usages = ()
+                        for entry in usages or ():
+                            ctx_val = (
+                                entry.get("context_tokens")
+                                if isinstance(entry, Mapping)
+                                else getattr(entry, "context_tokens", None)
+                            )
+                            if (
+                                isinstance(ctx_val, int)
+                                and not isinstance(ctx_val, bool)
+                                and ctx_val > 0
+                            ):
+                                first_ctx = ctx_val
+                                break
                     if first_ctx > 0 and last_ctx > first_ctx:
                         measured_conv_tokens = last_ctx - first_ctx
             if use_reason:

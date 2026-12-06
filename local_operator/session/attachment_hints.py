@@ -285,20 +285,36 @@ def _block_row(
     when the boundary makes the store file unreachable, which swaps in the
     reduced line (facts kept, path and read/edit promise dropped).
     """
-    if not block.data:
-        return None
-    ref = store.locate(block.data, block.mime_type)
-    if ref is None:
-        return None
-    path = store.path_for(ref.digest)
+    cached_digest = getattr(block, "digest", None)
+    if isinstance(cached_digest, str) and cached_digest:
+        # Fast path: pre-staged or already-resolved image skips base64 decode
+        # and SHA-256 on the event loop; verify presence with a single stat.
+        if not store.has(cached_digest):
+            return None
+        path = store.path_for(cached_digest)
+        byte_len = getattr(block, "byte_len", None)
+        if not isinstance(byte_len, int) or byte_len <= 0:
+            byte_len = store.size_for(cached_digest)
+        if byte_len is None or byte_len <= 0:
+            return None
+        digest = cached_digest
+    else:
+        if not block.data:
+            return None
+        ref = store.locate(block.data, block.mime_type)
+        if ref is None:
+            return None
+        path = store.path_for(ref.digest)
+        byte_len = ref.bytes
+        digest = ref.digest
     origin = _origin_clause(block.path, boundary)
     if boundary is None or _reachable(boundary, path):
         return (
-            f"- {path} ({block.mime_type}, {ref.bytes} bytes; digest {ref.digest}){origin}",
+            f"- {path} ({block.mime_type}, {byte_len} bytes; digest {digest}){origin}",
             True,
         )
     return (
-        f"- ({block.mime_type}, {ref.bytes} bytes; digest {ref.digest}; no workspace file)"
+        f"- ({block.mime_type}, {byte_len} bytes; digest {digest}; no workspace file)"
         f"{origin}",
         False,
     )
