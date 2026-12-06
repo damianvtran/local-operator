@@ -238,6 +238,25 @@
         "#4887",
         "#4892"
       ],
+      "prs_since_pilot_breakdown": {
+        "runtime_harness_optimizations": [
+          "#4861",
+          "#4862",
+          "#4864",
+          "#4873",
+          "#4876",
+          "#4880",
+          "#4882",
+          "#4887",
+          "#4892"
+        ],
+        "eval_billing_parity_gate": [
+          "#4859"
+        ],
+        "benchmark_docs_publication": [
+          "#4853"
+        ]
+      },
       "economic_flush_constants": {
         "STALE_FLUSH_ECONOMIC_MIN_FRAMES": 64,
         "STALE_FLUSH_ECONOMIC_MIN_FREED_TOKENS": 70000,
@@ -325,9 +344,11 @@
     "note": "Reported strictly separately from agent model-token wire spend ($563.7147) per PROTOCOL.md section 3.",
     "aws_ec2_on_demand_rate_usd_per_hour_m5_2xlarge_us_east_1": 0.384,
     "worker_episode_elapsed_hours_exact": 132.66,
+    "worker_episode_elapsed_note": "Sum of (finished_at_utc - started_at_utc) across all 656 episodes; already includes per-episode guest setup and evaluation overhead (mean 107.4 s/ep; agent-phase sum across 644/656 non-null phase rows is 108.29 h).",
     "worker_episode_elapsed_usd_est": 50.94,
     "worker_with_3min_boot_eval_overhead_hours_est": 165.46,
     "worker_with_3min_boot_eval_overhead_usd_est": 63.54,
+    "worker_buffer_note": "Adds a conservative +3 min/episode (+32.80 h, +$12.60) buffer for EC2 launch/termination outside episode timestamps; represents an upper estimate because per-episode setup/eval is already inside 132.66 h.",
     "controller_and_gitlab_fixture_hours_est": {
       "controller_lop_osworld_web_h": 9.0,
       "gitlab_lop_osworld_gitlab_21_h": 4.7
@@ -340,7 +361,7 @@
   "preregistration_and_sequential_trigger": {
     "preregistration_raw_sha256": "22aeb830454c43ce1d00b14926f7a591a039a290f42704190ee0973b1206765c",
     "block2_trigger_raw_sha256": "5b334afdfcc24b87e14591df7566cfd3956ff9a35a7e397d642c9f57ca1a497d",
-    "note": "Raw controller copies included the ephemeral nip.io fixture IP for task_026; redacted below for repository hygiene.",
+    "note": "Raw controller copies included the ephemeral nip.io fixture IP for task_026; redacted below for repository hygiene. Post-hoc audit notes (preserving frozen text below verbatim): (1) Halving bivariate-normal OBF K=2 at alpha=0.05 (0.0052, 0.0480) to (0.0026, 0.0240) differs slightly from exact bivariate-normal OBF at alpha=0.025 (p_1=0.001459, p_2=0.024419; Lan-DeMets 0.001525, 0.024386), giving per-model Type I error 0.025203 (2-model union bound 0.050405, +0.0004); no observed p-value falls in [0.00146, 0.0026] or [0.0240, 0.0244]. (2) Multiplied Bonferroni x2 p-values (p_bonf = min(1, 2*p_raw)) compare against alpha_1=0.0052 / alpha_2=0.0480 (equivalently p_raw < 0.0026 / 0.0240), not p_bonf < 0.0026 / 0.0240.",
     "preregistration_sanitized": {
       "schema_version": "osworld21_matched_preregistration.v1",
       "frozen_at_utc": "2026-12-06T13:19:00Z",
@@ -613,8 +634,16 @@
       "description": "1/34,212 HTTP requests (confirm82-sonnet55 claude_code task_056 seq=128) hit BrokenPipeError at wall_s=3600; wire_meter drained the upstream SSE response (PR #4887) and captured the exact provider-reported charge ($0.0278899), reconciling to $0.000000 residual."
     },
     {
+      "id": "local_proxy_64mib_body_cap_http400_11_requests",
+      "description": "All 11/11 HTTP 400 errors (6 Claude Code: confirm82-sonnet55 task_081 seq 180-185; 5 Codex CLI: confirm82-sol62 task_047 seq 63, task_048 seq 85, confirm82b2-sol62 task_047 seq 60, task_048 seq 65, task_081 seq 159; 0 local-operator across 16,831 calls) failed with 'request body exceeds maximum size (67108864 bytes)' -- rejected locally before upstream dispatch by local_operator/evaluation/wire_meter.py (_MAX_REQUEST_BODY_BYTES = 64 MiB). These 6 affected pairs account for 100% of competitor 'failed' terminations (1/1 Claude Code, 5/5 Codex CLI). Note Codex CLI also ran with force_stateless_responses=true, resending uncompressed screenshot history on every turn, whereas local-operator applies q78 JPEG compression and wire-byte headroom (PR #4864). All 6 pairs stay in primary ITT/all-scored tables; excluding-proxy-400 sensitivity stats are reproduced directly from episodes.jsonl in summary.json."
+    },
+    {
+      "id": "codex_wire_ledger_outgoing_tools_empty",
+      "description": "All 8,587 raw sol62/codex wire_ledger.jsonl entries log outgoing_tools: [] due to Responses API logging shape; harmless for this secondary native-product ('stock') run, noted for any future desktop-only mcp_only qualification."
+    },
+    {
       "id": "single_spend_cap_refusal_656_episodes",
-      "description": "1/656 episodes hit the controller $8.00 max_usd spend cap: confirm82b2-sonnet55 lop task_079 (HTTP 402 refusal on the turn after cumulative spend reached $8.1818; preserved in all analyses at its full scored partial=0.945 and full wire spend)."
+      "description": "1/656 episodes hit the controller $8.00 max_usd spend cap: confirm82b2-sonnet55 lop task_079 (HTTP 402 refusal on the turn after cumulative spend reached $8.1823 [$8.1823236 exact]; preserved in all analyses at its full scored partial=0.945 and full wire spend)."
     },
     {
       "id": "judge_user_sim_outside_wire_meter",
@@ -622,7 +651,7 @@
     },
     {
       "id": "sol62_b2_task021_upstream_cache_miss_outlier",
-      "description": "On confirm82b2-sol62 lop task_021 (exposed_dev_20), prompt-cache hit rate was 5.2% (135,557 cached vs 2,492,316 cache_write_5m across 60 turns, $6.4682 total vs $0.533 in Block 1; scored 1.0 vs Codex 0.0 at $0.627). Retained verbatim in all primary ITT, all-scored, and strict-parity totals; reported as a diagnostic note for the pooled-sum ratio right tail."
+      "description": "On confirm82b2-sol62 lop task_021 (exposed_dev_20), prompt-cache hit rate was 5.2% (135,557 cached vs 2,492,316 cache_write_5m across 60 turns, $6.4682 total vs $0.533 in Block 1; scored 1.0 vs Codex 0.0 at $0.6274 [$0.6274232 exact]). Input tokens grew monotonically (0 compaction drops, 1 tool hash, max inter-turn gap 31.6 s < 300 s), though fresh_input_tokens also shifted from 51 (seq 1-12) to 2 (seq 13-60) when cached_input_tokens dropped to 0, so request-shape vs upstream routing cannot be fully distinguished without stored request bodies. Retained verbatim in all primary ITT, all-scored, and strict-parity totals; reported as a diagnostic note for the pooled-sum ratio right tail."
     },
     {
       "id": "verifier_rounds_zero_and_spend_cap_8",

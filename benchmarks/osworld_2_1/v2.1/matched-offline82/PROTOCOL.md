@@ -40,7 +40,7 @@ Archive sanitized first-attempt `episodes.jsonl` keyed by model, task, arm and a
 
 ### Replay the existing descriptive results now
 
-From the repository root, this command verifies the task join and derives the headline baseline—not a paired comparison. Figures for those baselines are linked in the [historical report](../../RESULTS_V21_OFFLINE82_2026_12.md). Full-split matched confirmation still needs a validated runner, frozen manifest/launch recipes and replay receipts; the protocol does not imply those exist.
+From the repository root, this command verifies the task join and derives the headline baseline—not a paired comparison. Figures for those baselines are linked in the [historical report](../../RESULTS_V21_OFFLINE82_2026_12.md). For the completed pre-registered `K = 2` full-split matched confirmation (`656` episodes, `SHA256SUMS`, frozen manifest/launch pins, and credential-free replay), see [`README.md`](README.md).
 
 ```sh
 python3 - <<'PY'
