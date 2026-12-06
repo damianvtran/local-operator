@@ -273,7 +273,6 @@ jobs:
               old_proc = subprocess.run(
                   ["git", "show", f"HEAD^1:{PYPROJECT_PATH}"],
                   capture_output=True,
-                  text=True,
               )
               if old_proc.returncode != 0:
                   print(
@@ -282,7 +281,7 @@ jobs:
                   )
                   return True, f"{PYPROJECT_PATH} unreadable at HEAD^1 (fail-open)"
               try:
-                  old_slice = _slice(old_proc.stdout)
+                  old_slice = _slice(old_proc.stdout.decode("utf-8"))
                   new_slice = _slice(pathlib.Path(PYPROJECT_PATH).read_text(encoding="utf-8"))
               except (OSError, tomllib.TOMLDecodeError, ValueError) as exc:
                   print(
@@ -319,7 +318,7 @@ jobs:
               raise SystemExit(0)
 
           all_proc = subprocess.run(
-              ["git", "diff", "-z", "--name-only", "HEAD^1", "HEAD"],
+              ["git", "diff", "-z", "--no-renames", "--name-only", "HEAD^1", "HEAD"],
               capture_output=True,
               text=True,
           )
@@ -469,7 +468,30 @@ jobs:
           if [ "$LINT_MODE" = "changed" ]; then
             xargs -0 isort --check --diff -- < "$RUNNER_TEMP/lint_isort_files.txt"
           else
-            isort --check --diff -j -1 .
+            err_log="$RUNNER_TEMP/lint_isort_stderr.txt"
+            failed_list="$RUNNER_TEMP/lint_isort_failed.txt"
+            rc=0
+            isort --check --diff -j -1 . 2>"$err_log" || rc=$?
+            cat "$err_log" >&2
+            if [ "$rc" -ne 0 ]; then
+              # isort==5.13.2 omits show_diff in its -j multiprocessing branch;
+              # replay --check --diff serially on only the failing files so CI logs
+              # still print the unified diff.
+              python - "$err_log" <<'PY' > "$failed_list"
+          import pathlib, re, sys
+          pat = re.compile(r"^ERROR:\s+(.+?)\s+Imports are incorrectly sorted and/or formatted\.\s*$")
+          paths = [
+              m.group(1)
+              for line in pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace").splitlines()
+              if (m := pat.match(line))
+          ]
+          sys.stdout.buffer.write(b"".join(f"{p}\0".encode("utf-8") for p in paths))
+          PY
+              if [ -s "$failed_list" ]; then
+                xargs -0 isort --check --diff -- < "$failed_list" || true
+              fi
+              exit "$rc"
+            fi
           fi
 
       - name: Generated i18n artifacts are current
