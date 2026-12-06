@@ -46,6 +46,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from local_operator.harness.message_types import (
+    BRIDGE_APP_TRIAGE_RULE,
     BRIDGE_APP_UNTRUSTED_CLAUSE,
     BRIDGE_UNTRUSTED_CLAUSE,
 )
@@ -539,10 +540,7 @@ def build_conversation_card(metadata: ConversationCardMetadata) -> str:
             # @-mention a specific responder) and are not peer chatter: tell the
             # agent to check history/thread and triage active, unclaimed alerts
             # under its alert rules instead of defaulting to passive no_reply.
-            lines.append(
-                "expect: integration alert/post — read history/thread; "
-                "triage if active and unclaimed under your alert rules, otherwise no_reply"
-            )
+            lines.append(BRIDGE_APP_TRIAGE_RULE)
         else:
             lines.append("expect: weigh relevance; no_reply if nothing is needed")
     if metadata.attachments:
