@@ -201,6 +201,17 @@ def test_watch_gated_projections_and_status_meta() -> None:
     assert asyncio.run(srv._dispatch("snapshot", {"op": "snapshot"})) == "snapshot sent"
     assert [f["op"] for f in sent] == ["projection"]
 
+    # Default _push() (force_unwatched=False) invokes _projection_recipients with
+    # zero arguments so zero-arg monkeypatches (e.g. ``lambda: [...]``) succeed.
+    sent.clear()
+    orig_recipients = srv._projection_recipients
+    srv._projection_recipients = lambda: [gated]  # type: ignore[method-assign]
+    try:
+        asyncio.run(srv._push())
+    finally:
+        srv._projection_recipients = orig_recipients  # type: ignore[method-assign]
+    assert [f["op"] for f in sent] == ["projection"]
+
     # Transitioning phone_watchers to 1 re-enables full projections.
     srv.phone_watchers = 1
     assert srv._projection_recipients() == [gated]

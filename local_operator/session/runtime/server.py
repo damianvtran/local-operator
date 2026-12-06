@@ -11830,14 +11830,21 @@ class RuntimeServer:
 
         Full-TUI attach clients are skipped (see ``_projection_recipients``).
         Phone daemon frames stay byte-identical. ``force_unwatched=True`` is
-        reserved for explicit ``op == "snapshot"`` requests so an unwatched
-        watch-gated daemon still receives its requested projection ahead of the
-        snapshot ack.
+        reserved for explicit ``op == "snapshot"`` requests and explicit
+        daemon-initiated RPCs so an unwatched watch-gated daemon still receives
+        its requested projection while unsolicited background repaints stay
+        suppressed.
         """
         # FIRST, ahead of the no-recipients return: a detached owner has nobody
         # to repaint, but `lop sessions` still reads its record.
         self._republish_identity()
-        recipients = self._projection_recipients(include_unwatched_daemons=force_unwatched)
+        # Keep the default call zero-arg so callers/tests overriding
+        # ``_projection_recipients`` with ``lambda: [...]`` remain compatible.
+        recipients = (
+            self._projection_recipients(include_unwatched_daemons=True)
+            if force_unwatched
+            else self._projection_recipients()
+        )
         if not recipients:
             # Detached owners, full-TUI-only viewers, and unwatched watch-gated
             # daemons have nobody consuming full repaints. Emit a tiny status
