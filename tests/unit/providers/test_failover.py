@@ -4654,9 +4654,8 @@ class TestEmptyPickNamesThePoolCauseTheSelectorProves:
         """A store with one OAuth row per email, reading a temp usage cache."""
         from local_operator.providers.usage_cache import UsageCacheStore
 
-        store = AuthStore(db_path=tmp_path / "auth.db")
         cache_path = tmp_path / "usage.db"
-        monkeypatch.setattr(store, "_usage_cache_store", lambda: UsageCacheStore(cache_path))
+        store = AuthStore(db_path=tmp_path / "auth.db", usage_cache=UsageCacheStore(cache_path))
         rows = [
             store.upsert_credential(
                 self.PROVIDER,
