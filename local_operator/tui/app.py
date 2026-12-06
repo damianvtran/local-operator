@@ -59025,7 +59025,8 @@ class OperatorApp(App[None]):
             return
 
         if verb == "work_settings":
-            self.push_screen(GuardWorkScreen(root), _done)
+            _work_sid = self._session.session_id if self._session is not None else None
+            self.push_screen(GuardWorkScreen(root, session_id=_work_sid), _done)
             return
 
         if verb == "work_finish":
@@ -59072,7 +59073,8 @@ class OperatorApp(App[None]):
 
         if verb == "work_start":
             if not rest:
-                self.push_screen(GuardWorkScreen(root), _done)
+                _work_sid = self._session.session_id if self._session is not None else None
+                self.push_screen(GuardWorkScreen(root, session_id=_work_sid), _done)
                 return
             if self._session is None:
                 emit("No active session to bind. Open a fresh session first.")
@@ -59223,6 +59225,7 @@ class OperatorApp(App[None]):
                 return
             kind = rest[0]
             can_answer = guard_surface.host_can_answer()
+            report_sid = self._session.session_id if self._session is not None else None
 
             async def _report_worker() -> None:
                 try:
@@ -59248,6 +59251,7 @@ class OperatorApp(App[None]):
                         kind,
                         can_answer=can_answer,
                         surface_name="tui",
+                        session_id=report_sid,
                     )
                     emit(f"Guard report sent ({kind}, receipt {receipt['receipt_id']}).")
                 except _dg.GuardRefusal as exc:

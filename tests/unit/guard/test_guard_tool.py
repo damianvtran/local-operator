@@ -152,6 +152,19 @@ def test_member_schema_has_no_analytics_and_recommends_self_reporting(
         "tenant",
         "from_day",
         "to_day",
+        "workflow_class",
+    }
+    wf = tool.parameters["properties"]["workflow_class"]
+    wf_enum = wf.get("enum") or next(b for b in wf["anyOf"] if "enum" in b)["enum"]
+    assert set(wf_enum) == {
+        "general",
+        "coder",
+        "reviewer",
+        "architect",
+        "manager",
+        "designer",
+        "scout",
+        "other",
     }
     kind = tool.parameters["properties"]["kind"]
     enum = kind.get("enum") or next(b for b in kind["anyOf"] if "enum" in b)["enum"]

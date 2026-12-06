@@ -154,6 +154,7 @@ from local_operator.harness.types import (
     one_turn_container_has_secret,
     one_turn_public_text,
     one_turn_secret_value_is_present,
+    stamp_cache_diagnosis,
 )
 from local_operator.i18n.keys import tui_notices as _nt
 from local_operator.i18n.messages import Msg
@@ -2917,6 +2918,32 @@ def _divergence_turn_index(messages: Sequence[AgentMessage]) -> int:
     return total
 
 
+class _StreamCacheDiag:
+    """Per-request cache-diagnosis accumulator (kept out of _model_turn for pyright CFG bounds)."""
+
+    __slots__ = ("miss_type", "missed_tokens")
+
+    def __init__(self) -> None:
+        self.miss_type: str | None = None
+        self.missed_tokens: int = 0
+
+    def record_start(self, event: StreamStartEvent) -> None:
+        # Capture Anthropic cache diagnosis from the start frame (authoritative over end).
+        if event.cache_miss_type:
+            self.miss_type = event.cache_miss_type
+            self.missed_tokens = max(0, int(event.cache_missed_tokens or 0))
+
+    def record_end(self, event: StreamEndEvent) -> None:
+        # Capture Google cache diagnosis from the end frame without overriding start.
+        if not self.miss_type and event.cache_miss_type:
+            self.miss_type = event.cache_miss_type
+            self.missed_tokens = max(0, int(event.cache_missed_tokens or 0))
+
+    def apply(self, usage: Usage | None) -> None:
+        if usage is not None and self.miss_type is not None:
+            stamp_cache_diagnosis(usage, self.miss_type, self.missed_tokens)
+
+
 class AgentLoop:
     """Runs turns: model streaming, tool execution, steering re-entry.
 
@@ -5298,6 +5325,7 @@ class AgentLoop:
         text_parts: list[str] = []
         tool_states: dict[int, dict[str, Any]] = {}
         usage: Usage | None = None
+        _stream_cache_diag = _StreamCacheDiag()
         provider_payload: dict[str, Any] | None = None
         stop_reason = "stop"
         error: str | None = None
@@ -5503,6 +5531,7 @@ class AgentLoop:
                     # retry with a hint-free body must clear the previous mark.
                     assistant._inline_ui_source_version = event.inline_ui_source_version
                 elif isinstance(event, StreamStartEvent):
+                    _stream_cache_diag.record_start(event)
                     # The provider is generating for THIS request. Republish it
                     # as a harness event so supervisors get a boundary that
                     # means "on the wire" — ``MessageStartEvent`` above is
@@ -5792,6 +5821,7 @@ class AgentLoop:
                     stop_reason = event.stop_reason
                     if event.usage is not None:
                         usage = event.usage
+                    _stream_cache_diag.record_end(event)
                     provider_payload = event.provider_payload
                     error = event.error
                     retryable_interruption = bool(getattr(event, "retryable_interruption", False))
@@ -6051,6 +6081,7 @@ class AgentLoop:
             assembled_calls.append(self._assemble_tool_call(state))
         assistant.tool_calls = assembled_calls
         assistant.stop_reason = stop_reason
+        _stream_cache_diag.apply(usage)
         assistant.usage = usage
         if stop_reason == "refusal" and error:
             # The refusal message otherwise lives only in the run's AgentEndEvent

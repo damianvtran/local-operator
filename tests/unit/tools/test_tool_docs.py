@@ -724,7 +724,11 @@ MEASURED_TOKENS: dict[str, int] = {
     # ``my_insights``, optional closed-enum ``detection_category``/``rule_source``,
     # and admin-only ``security_events``/``usage_adoption``/``diagnostics``/
     # ``traces`` filters (205 -> 408; well within the 8 KiB soft cap).
-    "guard": 408,
+    # Telemetry enrichment & tool parity (2026-12-05): adds closed-enum
+    # ``workflow_class``, admin ``guardrail_id``, ``notification_rules`` action,
+    # and ``security_events`` harness filter (408 -> 449; re-measured via this
+    # test's canonical isolated renderer; no other entry moved).
+    "guard": 449,
     # NEW (LOH-14 agent slice): the ``harness_import`` doc advertises the six
     # actions plus the preview-first/confirm/selection contract. Measured with
     # this test's canonical isolated renderer; no existing entry moved. Round-1

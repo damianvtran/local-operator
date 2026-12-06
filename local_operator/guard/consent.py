@@ -2257,6 +2257,33 @@ def check_point(
         return []
 
 
+def read_observability_enrichment(
+    transport: GuardTransport, tenant_id: str, install_id: str
+) -> bool | None:
+    """Read the wire capability via the same authenticated client as the write.
+
+    A valid status with no flag selects legacy. A failed/malformed read provides
+    no rollback evidence. This is neither an authorization nor an epoch observation.
+    """
+
+    try:
+        answer = transport.guard_status(tenant_id, install_id=install_id)
+    except Exception:  # noqa: BLE001 -- no capability evidence from a failed status read
+        return None
+    if not isinstance(answer, Mapping) or answer.get("status") not in (
+        "sharing",
+        "consent_required",
+        "org_off",
+        "entitlement_lapsed",
+        "membership_ended",
+    ):
+        return None
+    if "observability_enrichment_v1" not in answer:
+        return False
+    # The contract is true-or-absent. False and non-booleans cannot prove rollback.
+    return True if answer["observability_enrichment_v1"] is True else None
+
+
 def default_transport(config_dir: Path | str) -> GuardTransport | None:
     """The signed-in person's ``RadientClient``, or ``None`` when signed out."""
 

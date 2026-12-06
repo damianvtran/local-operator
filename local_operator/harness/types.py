@@ -1433,6 +1433,10 @@ class Usage(BaseModel):
     # Live wire completeness is not a zero token count; keep it off bounded
     # serialized frames, like cache evidence. Legacy/manual usage remains None.
     _token_counts_reported: bool | None = PrivateAttr(default=None)
+    # Per-call cache diagnosis stamped by AgentLoop from StreamStartEvent (Anthropic)
+    # or StreamEndEvent (Google); private so serialized frames and transcripts pay zero bytes.
+    _cache_miss_type: str | None = PrivateAttr(default=None)
+    _cache_missed_tokens: int = PrivateAttr(default=0)
 
     @model_serializer(mode="wrap")
     def _serialize_usage_without_unset_stamp(
@@ -5965,6 +5969,30 @@ def cache_diagnostics_id_of(usage: Any) -> str | None:
     """The diagnosed response id stamped on ``usage``, or ``None``."""
     value = getattr(usage, "_cache_diagnostics_id", None)
     return value if isinstance(value, str) and value else None
+
+
+def stamp_cache_diagnosis(usage: Any, miss_type: str, missed_tokens: int = 0) -> None:
+    """Record per-call cache diagnosis on ``usage`` (private, zero wire/frame bytes).
+
+    Best-effort like :func:`stamp_cache_diagnostics_id`: telemetry must never fail a call.
+    """
+    try:
+        usage._cache_miss_type = miss_type
+        usage._cache_missed_tokens = max(0, int(missed_tokens or 0))
+    except Exception:  # noqa: BLE001 — telemetry must never fail a call
+        pass
+
+
+def cache_diagnosis_of(usage: Any) -> tuple[str | None, int]:
+    """Return ``(cache_miss_type, cache_missed_tokens)`` stamped on ``usage``."""
+    raw_type = getattr(usage, "_cache_miss_type", None)
+    miss_type = raw_type if isinstance(raw_type, str) and raw_type else None
+    raw_tokens = getattr(usage, "_cache_missed_tokens", 0)
+    try:
+        missed = max(0, int(raw_tokens or 0)) if not isinstance(raw_tokens, bool) else 0
+    except (TypeError, ValueError):
+        missed = 0
+    return miss_type, missed
 
 
 def decode_window_of(usage: Any) -> tuple[int, int] | None:

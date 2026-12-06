@@ -1594,6 +1594,205 @@ async def test_in_turn_keepalive_abort_and_dispose_clean_up_in_flight_ping(
         await session.dispose()
 
 
+class _GuardTeardownSpy:
+    """Counts the Guard turn-teardown calls ``Session._run_turn`` makes from its ``finally``.
+
+    ``settle_auto_work_turn`` is replaced rather than wrapped: with no team selected
+    it is a no-op in production, and a pure recorder keeps these tests off every
+    Guard key, consent and queue path. ``exit_work_turn`` and ``clear_session_team``
+    call through so the real running-turn count (what Finish reads) is observable.
+    """
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from local_operator.guard import work_runtime as rt
+
+        self.settled: list[dict[str, Any]] = []
+        self.exited: list[tuple[Path | str, str]] = []
+        self.team_cleared: list[tuple[Path | str, str]] = []
+        real_exit = rt.exit_work_turn
+        real_clear = rt.clear_session_team
+
+        def settle(config_dir: Any, session_id: str, **kwargs: Any) -> int:
+            self.settled.append({"session_id": session_id, **kwargs})
+            return 0
+
+        def exit_turn(config_dir: Any, session_id: str) -> None:
+            self.exited.append((config_dir, session_id))
+            real_exit(config_dir, session_id)
+
+        def clear_team(config_dir: Any, session_id: str) -> None:
+            self.team_cleared.append((config_dir, session_id))
+            real_clear(config_dir, session_id)
+
+        monkeypatch.setattr(rt, "settle_auto_work_turn", settle)
+        monkeypatch.setattr(rt, "exit_work_turn", exit_turn)
+        monkeypatch.setattr(rt, "clear_session_team", clear_team)
+
+    def assert_torn_down_once(self, session: Session) -> None:
+        """Settlement, team-clear and the running-count decrement each ran exactly once."""
+        from local_operator.guard import work_runtime as rt
+
+        assert len(self.settled) == 1, self.settled
+        assert self.exited == [(session._config_dir, session._session_id)]
+        assert self.team_cleared == [(session._config_dir, session._session_id)]
+        # What ``finish_work_session`` consults: a leaked count makes Finish refuse
+        # "mid-turn" for a turn that has already ended.
+        assert not rt.is_work_turn_running(session._config_dir, session._session_id)
+        # The turn's ContextVar binding is reset, not left pointing at this session.
+        assert rt.current_work_session() is None
+
+
+@pytest.mark.asyncio
+async def test_a_turn_cancelled_while_joining_an_unwinding_ping_still_settles_guard_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cancelling the turn at ``_run_turn``'s final keep-alive join must not skip Guard teardown.
+
+    ``asyncio.gather(..., return_exceptions=True)`` absorbs the PING's cancellation but
+    still raises when the awaiting TURN is cancelled. That join sits at the head of the
+    turn's ``finally``; without its own ``finally`` the raise skipped Guard settlement,
+    the ContextVar/team reset and ``exit_work_turn`` -- leaving a process-local running
+    count that made Finish refuse after the turn had ended.
+    """
+    import asyncio
+
+    from local_operator.guard import work_runtime as rt
+
+    monkeypatch.setattr(Session, "_in_turn_keepalive_interval_s", lambda self: 0.01)
+    spy = _GuardTeardownSpy(monkeypatch)
+    tool_gate = asyncio.Event()
+    ping_entered = asyncio.Event()
+    ping_unwinding = asyncio.Event()
+    unwind_gate = asyncio.Event()
+
+    async def ping_that_unwinds_slowly(request: ChatRequest, signal: Any) -> None:
+        ping_entered.set()
+        try:
+            # Parked until the join cancels this task; ``signal`` is aborted first but
+            # this stand-in ignores it so the ping is still mid-unwind at the join.
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            ping_unwinding.set()
+            await unwind_gate.wait()
+            raise
+
+    wire = GoogleWire(
+        turn_scripts=[
+            _google_sse(
+                prompt=200_000,
+                cached=190_000,
+                tool_calls=[("fc_1", "bash", {"cmd": "slow"})],
+            ),
+        ],
+        on_ping=ping_that_unwinds_slowly,
+    )
+    session = _gemini_session(tmp_path, wire, {"slow": tool_gate})
+    try:
+        turn_task = asyncio.create_task(session.prompt("go"))
+        await asyncio.wait_for(ping_entered.wait(), timeout=3.0)
+        assert rt.is_work_turn_running(session._config_dir, session._session_id)
+
+        # First cancel unwinds the turn into ``_run_turn``'s finally, which cancels the
+        # ping and parks on the join while the ping unwinds.
+        turn_task.cancel()
+        await asyncio.wait_for(ping_unwinding.wait(), timeout=3.0)
+        assert not turn_task.done()
+        assert spy.settled == [] and spy.exited == []
+
+        # Second cancel lands ON the join: gather re-raises it once the ping settles.
+        turn_task.cancel()
+        unwind_gate.set()
+        with pytest.raises(asyncio.CancelledError):
+            await turn_task
+
+        assert turn_task.cancelled()
+        spy.assert_torn_down_once(session)
+    finally:
+        tool_gate.set()
+        unwind_gate.set()
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_a_failing_keepalive_join_still_settles_guard_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A join that RAISES (not only one that is cancelled) must still reach Guard teardown."""
+    import asyncio
+
+    monkeypatch.setattr(Session, "_in_turn_keepalive_interval_s", lambda self: 0.01)
+    spy = _GuardTeardownSpy(monkeypatch)
+    tool_gate = asyncio.Event()
+    wire = GoogleWire(
+        turn_scripts=[
+            _google_sse(
+                prompt=200_000,
+                cached=190_000,
+                tool_calls=[("fc_1", "bash", {"cmd": "slow"})],
+            ),
+        ],
+    )
+    session = _gemini_session(tmp_path, wire, {"slow": tool_gate})
+
+    async def join_that_raises(self: Session, *, clear_tools: bool = False) -> None:
+        raise RuntimeError("keep-alive join failed")
+
+    real_join = Session._stop_in_turn_keepalive
+    monkeypatch.setattr(Session, "_stop_in_turn_keepalive", join_that_raises)
+    try:
+        turn_task = asyncio.create_task(session.prompt("go"))
+        await wait_for(lambda: len(wire.ping_requests) >= 1, timeout=3.0)
+        tool_gate.set()
+        try:
+            await asyncio.wait_for(turn_task, timeout=5.0)
+        except RuntimeError:
+            pass
+        spy.assert_torn_down_once(session)
+    finally:
+        tool_gate.set()
+        # ``dispose`` joins through the same method; give it the real one back.
+        monkeypatch.setattr(Session, "_stop_in_turn_keepalive", real_join)
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ping_outcome", ["ping_ok", "ping_provider_error"])
+async def test_the_keepalive_join_leaves_guard_teardown_running_exactly_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ping_outcome: str
+) -> None:
+    """Normal completion, with a healthy or a failed ping, tears Guard down once -- not twice."""
+    import asyncio
+
+    monkeypatch.setattr(Session, "_in_turn_keepalive_interval_s", lambda self: 0.01)
+    spy = _GuardTeardownSpy(monkeypatch)
+    tool_gate = asyncio.Event()
+    wire = GoogleWire(
+        turn_scripts=[
+            _google_sse(
+                prompt=200_000,
+                cached=190_000,
+                tool_calls=[("fc_1", "bash", {"cmd": "slow"})],
+            ),
+            _google_sse(prompt=201_000, cached=195_000, text="turn survived"),
+        ],
+        ping_scripts=[503] if ping_outcome == "ping_provider_error" else [],
+    )
+    session = _gemini_session(tmp_path, wire, {"slow": tool_gate})
+    try:
+        turn_task = asyncio.create_task(session.prompt("go"))
+        await wait_for(lambda: len(wire.ping_requests) >= 1, timeout=3.0)
+        tool_gate.set()
+        await asyncio.wait_for(turn_task, timeout=5.0)
+        assert any(
+            getattr(m, "role", "") == "assistant" and "turn survived" in getattr(m, "text", "")
+            for m in session._context.messages
+        )
+        spy.assert_torn_down_once(session)
+    finally:
+        tool_gate.set()
+        await session.dispose()
+
+
 def _slow_unwind_bash(
     *,
     tool_started: Any,

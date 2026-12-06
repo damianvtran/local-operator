@@ -59,6 +59,7 @@ import re
 import secrets
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Any, Final, Protocol
 
 from . import activity as _act
@@ -93,6 +94,53 @@ _TRACE_RECORD_REQUIRED_KEYS: Final = frozenset(
 #: Strictly bounded slugs/enums/numbers/booleans — ZERO secrets, ZERO prompts, ZERO paths.
 TRACE_EFFORTS: Final = frozenset({"", "none", "minimal", "low", "medium", "high", "xhigh", "max"})
 TRACE_SURFACES: Final = frozenset({"", "tui", "desktop", "cli", "mobile", "mcp", "other"})
+TRACE_BILLING_MODES: Final = frozenset({"", "billed", "subscription", "mixed", "local", "unknown"})
+TRACE_ERROR_CATEGORIES: Final = frozenset(
+    {
+        "provider_rate_limit",
+        "provider_overloaded",
+        "provider_timeout",
+        "provider_auth",
+        "provider_server_error",
+        "provider_context_overflow",
+        "provider_network",
+        "provider_other",
+        "tool_shell_error",
+        "tool_file_error",
+        "tool_web_error",
+        "tool_browser_error",
+        "tool_mcp_error",
+        "tool_validation_error",
+        "tool_other_error",
+    }
+)
+TRACE_RETRY_CATEGORIES: Final = frozenset(
+    {
+        "rate_limit",
+        "overloaded",
+        "timeout",
+        "server_error",
+        "network",
+        "other",
+    }
+)
+TRACE_CACHE_BREAK_CATEGORIES: Final = frozenset(
+    {
+        "system_changed",
+        "tools_changed",
+        "messages_changed",
+        "model_changed",
+        "thinking_config_changed",
+        "response_format_changed",
+        "tool_config_changed",
+        "previous_message_not_found",
+        "ttl_expired",
+        "compaction",
+        "unavailable",
+        "other",
+    }
+)
+TRACE_MCP_UNHEALTHY_STATUSES: Final = frozenset({"auth-required", "disconnected"})
 
 #: Closed bounded vocabularies for optional report-action diagnostic context.
 REPORT_DETECTION_CATEGORIES: Final = (
@@ -122,12 +170,29 @@ _TRACE_MODEL_ID_RE: Final = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,95}$")
 _TRACE_TEAM_LABEL_RE: Final = re.compile(r"^[a-zA-Z0-9 _.-]{1,64}$")
 _TRACE_CLIENT_VERSION_RE: Final = re.compile(r"^[a-zA-Z0-9.+_-]{1,32}$")
 _TRACE_HARNESS_RE: Final = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
+_TRACE_MCP_NAME_RE: Final = re.compile(r"^[a-z0-9][a-z0-9._-]{0,47}$")
+_TRACE_SKILL_SLUG_RE: Final = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 
 _TRACE_MAX_TOKENS: Final = 1_000_000_000
 _TRACE_MAX_COUNT: Final = 1_000_000
 _TRACE_MAX_SMALL_COUNT: Final = 500
 _TRACE_MAX_USD_COST: Final = 100_000.0
+# Rounding tolerance (10 microdollars = $0.00001) on billed + subscription vs estimated cost,
+# matching agent-server's microdollar cost-split bound byte-for-byte (R1 + S-6).
+_TRACE_COST_SPLIT_TOLERANCE_MICRODOLLARS: Final = 10
+_TRACE_MAX_ERROR_BREAKDOWN_KEYS: Final = 16
+_TRACE_MAX_RETRY_BREAKDOWN_KEYS: Final = 8
+_TRACE_MAX_CACHE_BREAK_KEYS: Final = 16
+_TRACE_MAX_MCP_UNHEALTHY_SERVERS: Final = 32
+_TRACE_MAX_STALE_NAMES: Final = 16
 
+_TRACE_USD_COST_FIELDS: Final = frozenset(
+    {
+        "estimated_usd_cost",
+        "billed_usd_cost",
+        "subscription_usd_cost",
+    }
+)
 _TRACE_TOKEN_FIELDS: Final = frozenset(
     {
         "input_tokens",
@@ -135,6 +200,7 @@ _TRACE_TOKEN_FIELDS: Final = frozenset(
         "cache_read_tokens",
         "cache_write_tokens",
         "reasoning_tokens",
+        "cache_missed_tokens",
     }
 )
 _TRACE_COUNT_FIELDS: Final = frozenset(
@@ -171,19 +237,42 @@ _TRACE_RECORD_OPTIONAL_KEYS: Final = (
             "provider",
             "model_id",
             "effort",
-            "estimated_usd_cost",
+            "billing_mode",
             "team_label",
             "client_version",
             "harness",
             "surface",
+            "error_breakdown",
+            "retry_breakdown",
+            "cache_break_breakdown",
+            "mcp_unhealthy_servers",
+            "stale_team_names",
+            "stale_skill_names",
         }
     )
+    | _TRACE_USD_COST_FIELDS
     | _TRACE_TOKEN_FIELDS
     | _TRACE_COUNT_FIELDS
     | _TRACE_SMALL_COUNT_FIELDS
     | _TRACE_BOOL_FIELDS
 )
 _TRACE_RECORD_KEYS: Final = _TRACE_RECORD_REQUIRED_KEYS | _TRACE_RECORD_OPTIONAL_KEYS
+# Only keys added after agent-server 7c73938d; trace attribution, counters
+# and the estimated total already worked on that server.
+_TRACE_ENRICHMENT_KEYS: Final = frozenset(
+    {
+        "billing_mode",
+        "billed_usd_cost",
+        "subscription_usd_cost",
+        "cache_missed_tokens",
+        "error_breakdown",
+        "retry_breakdown",
+        "cache_break_breakdown",
+        "mcp_unhealthy_servers",
+        "stale_team_names",
+        "stale_skill_names",
+    }
+)
 _TRACE_SPAN_REQUIRED_KEYS: Final = frozenset({"span_id", "kind", "offset_ms", "duration_ms"})
 _TRACE_SPAN_ALLOWED_KEYS: Final = _TRACE_SPAN_REQUIRED_KEYS | {"parent_span_id"}
 
@@ -212,6 +301,27 @@ _SEGMENT_SECRET_PREFIXES: Final = (
 _HEADER_SECRET_PREFIXES: Final = ("bearer ", "basic ")
 _SECRET_PREFIXES: Final = _SEGMENT_SECRET_PREFIXES + _HEADER_SECRET_PREFIXES
 _SECRET_SEGMENT_SPLIT_RE: Final = re.compile(r"[\s/+:,=]+")
+_VERTEX_OBSERVABILITY_ID_RE: Final = re.compile(
+    r"(?:(?:google(?:-vertex)?/)?models/|google(?:-vertex)?/|"
+    r"publishers/(?:google|anthropic)/models/)?"
+    r"((?:gemini|claude)-[A-Za-z0-9.-]+)(?:@(default|[0-9]{3}|[0-9]{8}))?"
+)
+_HEX_TOKEN_RUN_RE: Final = re.compile(r"[0-9a-fA-F]{24,}")
+_OPAQUE_TOKEN_RUN_RE: Final = re.compile(r"[A-Za-z0-9_-]{32,}")
+_URL_FORBIDDEN_SUBSTRINGS: Final = (
+    "://",
+    "http:",
+    "https:",
+    "www.",
+    "file:",
+    "?",
+    "&",
+    "#",
+    "=",
+    "@",
+    "\\",
+    "..",
+)
 _PATH_ROOT_SEGMENTS: Final = frozenset(
     {"users", "home", "etc", "var", "tmp", "private", "root", "windows"}
 )
@@ -227,11 +337,23 @@ FAMILY_TASK_TIME: Final = "task_time"
 FAMILY_REVIEW_CYCLES: Final = "review_cycles"
 FAMILY_POSTURE: Final = "posture"
 
+_DECISION_REQUIRED_KEYS: Final = frozenset(
+    {"record_id", "schema", "day", "outcome", "rule_class", "tool_class"}
+)
+_DECISION_OPTIONAL_KEYS: Final = frozenset(
+    {
+        "harness",
+        "client_version",
+        "team_label",
+        "model_id",
+        "guardrails_enabled",
+        "critical_override",
+    }
+)
+
 #: The exact keys each family record may carry. Anything else is a bug.
 FAMILY_KEYS: Final[Mapping[str, frozenset[str]]] = {
-    FAMILY_DECISIONS: frozenset(
-        {"record_id", "schema", "day", "outcome", "rule_class", "tool_class"}
-    ),
+    FAMILY_DECISIONS: _DECISION_REQUIRED_KEYS | _DECISION_OPTIONAL_KEYS,
     FAMILY_TASK_TIME: frozenset(
         {"record_id", "schema", "day", "workflow_class", "terminal_state", "active_duration_band"}
     ),
@@ -333,48 +455,306 @@ def _valid_span_kind(kind: Any) -> bool:
     return False
 
 
-def _looks_like_secret_or_path(value: str, *, allow_slash: bool = False) -> bool:
-    """True when ``value`` resembles a credential, control sequence, or filesystem path."""
+def _usd_to_microdollars(value: int | float) -> int:
+    """Convert a validated non-negative USD cost into integer microdollars."""
+
+    scaled = float(value) * 1_000_000.0
+    whole = math.floor(scaled)
+    # Go math.Round rounds away from zero. Test the fraction before adding 0.5
+    # so the representable float immediately below 0.5 does not round up.
+    return whole + int(scaled - whole >= 0.5)
+
+
+def _valid_cost_split(record: Mapping[str, Any]) -> bool:
+    est = record.get("estimated_usd_cost", 0.0)
+    billed = record.get("billed_usd_cost", 0.0)
+    sub = record.get("subscription_usd_cost", 0.0)
+    if est == 0.0 and (billed > 0.0 or sub > 0.0):
+        return False
+    est_u = _usd_to_microdollars(est)
+    split_u = _usd_to_microdollars(billed) + _usd_to_microdollars(sub)
+    if est_u == 0:
+        return split_u == 0
+    return split_u <= est_u + _TRACE_COST_SPLIT_TOLERANCE_MICRODOLLARS
+
+
+def _looks_like_secret_token(s: str) -> bool:
+    """True when ``s`` carries a known credential prefix or opaque hex/base64-like token.
+
+    Matches agent-server's S-4 ingest label guard: rejects known credential/auth prefixes
+    (``sk-``, ``ghp_``, ``gho_``, ``ghu_``, ``ghs_``, ``xoxb-``, ``xoxp-``, ``akia``,
+    ``aiza``, ``eyj``, ``glpat-``, ``rad_``, ``bearer ``, etc.) and long uninterrupted
+    token-like strings (>= 24 pure hex chars, or >= 32 alphanumeric/underscore/dash chars
+    without spaces containing both letters and digits).
+    """
+
+    if not s:
+        return False
+    lower = s.lower()
+    if any(lower.startswith(prefix) for prefix in _HEADER_SECRET_PREFIXES) or any(
+        f" {prefix}" in lower for prefix in _HEADER_SECRET_PREFIXES
+    ):
+        return True
+    # Check issuer-prefixed tokens across EVERY segment split on common delimiters
+    # (M-2/S-4: catches e.g. "openai/sk-..." or "team rad_..." as well as bare values).
+    for segment in _SECRET_SEGMENT_SPLIT_RE.split(lower):
+        if segment and any(segment.startswith(prefix) for prefix in _SEGMENT_SECRET_PREFIXES):
+            return True
+    # Match agent-server's run boundaries, including dots, without mistaking
+    # normal long hyphenated slugs with one or two digits for opaque tokens.
+    if _HEX_TOKEN_RUN_RE.search(s):
+        return True
+    for match in _OPAQUE_TOKEN_RUN_RE.finditer(s):
+        seg = match[0]
+        digits = sum(ch.isdigit() for ch in seg)
+        letters = sum(ch.isalpha() for ch in seg)
+        if (letters >= 4 and digits >= 4) or (digits and not seg.islower() and not seg.isupper()):
+            return True
+    return False
+
+
+def _looks_like_secret_or_path(
+    value: str,
+    *,
+    allow_slash: bool = False,
+    allow_colon: bool = False,
+) -> bool:
+    """True when ``value`` resembles a credential, URL, control sequence, or filesystem path."""
 
     if not value:
         return False
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
         return True
     lower = value.lower()
-    if ".." in value or "\\" in value or value.startswith("~") or value.startswith("/"):
+    if value.startswith("~") or value.startswith("/"):
         return True
-    if "file:" in lower or "://" in value:
+    if any(sub in lower for sub in _URL_FORBIDDEN_SUBSTRINGS):
+        return True
+    if not allow_colon and ":" in value:
         return True
     if not allow_slash and "/" in value:
         return True
     if allow_slash and "/" in value:
-        # Reject relative filesystem paths embedded in model_id (M-2):
-        # empty segments ("a//b", "a/"), dot-prefixed segments ("foo/.ssh",
-        # "bar/.env"), and common OS root segments ("users/alice/id_rsa",
-        # "etc/passwd", "home/bob/secrets").
+        # S-4 + M-2: allow at most ONE '/' in model_id (reject multi-segment URL/filesystem
+        # paths), plus reject empty segments ("a/"), dot-prefixed segments ("foo/.env"),
+        # and common OS root segments ("etc/passwd", "users/alice").
+        if value.count("/") > 1:
+            return True
         parts = value.split("/")
         if any(not part or part.startswith(".") for part in parts):
             return True
         if parts[0].lower() in _PATH_ROOT_SEGMENTS:
             return True
-    if any(lower.startswith(prefix) for prefix in _HEADER_SECRET_PREFIXES) or any(
-        f" {prefix}" in lower for prefix in _HEADER_SECRET_PREFIXES
-    ):
+    if _looks_like_secret_token(value):
         return True
-    # Check issuer-prefixed tokens across EVERY segment split on common delimiters
-    # (M-2: catches e.g. "openai/sk-..." or "team rad_..." as well as bare values).
-    for segment in _SECRET_SEGMENT_SPLIT_RE.split(lower):
-        if segment and any(segment.startswith(prefix) for prefix in _SEGMENT_SECRET_PREFIXES):
-            return True
     # Check issuer-shaped credentials via the shared shape scrubber (stdlib-only).
     try:
         from local_operator.redaction_shapes import scrub_secrets
 
         if scrub_secrets(value) != value:
             return True
-    except Exception:  # noqa: BLE001 -- explicit prefix checks still run above
+    except Exception:  # noqa: BLE001 -- explicit prefix/token checks still run above
         pass
     return False
+
+
+def _valid_breakdown_map(value: Any, *, allowed_keys: frozenset[str], max_keys: int) -> bool:
+    """Validate a bounded closed-enum counter map (values ``1.._TRACE_MAX_COUNT``)."""
+
+    if not isinstance(value, Mapping) or len(value) > max_keys:
+        return False
+    for k, v in value.items():
+        if not isinstance(k, str) or k not in allowed_keys:
+            return False
+        if type(v) is not int or not 1 <= v <= _TRACE_MAX_COUNT:
+            return False
+    return True
+
+
+def _valid_mcp_unhealthy_servers(value: Any) -> bool:
+    """Validate bounded, deduplicated unhealthy MCP server entries (slug + status only)."""
+
+    if not isinstance(value, list) or len(value) > _TRACE_MAX_MCP_UNHEALTHY_SERVERS:
+        return False
+    seen: set[str] = set()
+    for item in value:
+        if not isinstance(item, Mapping) or set(item) != {"name", "status"}:
+            return False
+        name = item.get("name")
+        status = item.get("status")
+        if (
+            not isinstance(name, str)
+            or _TRACE_MCP_NAME_RE.fullmatch(name) is None
+            or _looks_like_secret_or_path(name)
+            or name in seen
+        ):
+            return False
+        if not isinstance(status, str) or status not in TRACE_MCP_UNHEALTHY_STATUSES:
+            return False
+        seen.add(name)
+    return True
+
+
+def _valid_stale_team_names(value: Any) -> bool:
+    if not isinstance(value, list) or len(value) > _TRACE_MAX_STALE_NAMES:
+        return False
+    for item in value:
+        if (
+            not isinstance(item, str)
+            or item != item.strip()
+            or _TRACE_TEAM_LABEL_RE.fullmatch(item) is None
+            or _looks_like_secret_or_path(item)
+        ):
+            return False
+    return True
+
+
+def _valid_stale_skill_names(value: Any) -> bool:
+    if not isinstance(value, list) or len(value) > _TRACE_MAX_STALE_NAMES:
+        return False
+    for item in value:
+        if (
+            not isinstance(item, str)
+            or _TRACE_SKILL_SLUG_RE.fullmatch(item) is None
+            or _looks_like_secret_or_path(item)
+        ):
+            return False
+    return True
+
+
+def _valid_decision_optional_field(key: str, value: Any) -> bool:
+    """Validate one optional attribution field on ``guard_decision_v1``."""
+
+    if key in ("harness", "client_version", "team_label", "model_id"):
+        return _valid_trace_optional_field(key, value)
+    if key in ("guardrails_enabled", "critical_override"):
+        return type(value) is bool
+    return False
+
+
+@lru_cache(maxsize=1)
+def _shipped_model_ids() -> frozenset[str]:
+    from local_operator.model.registry import STATIC_MODEL_HOSTINGS, static_models
+
+    return frozenset(
+        model for provider in STATIC_MODEL_HOSTINGS for model in static_models(provider)
+    )
+
+
+def canonical_observability_model(raw: Any) -> str | None:
+    """Only advertise model IDs we can match to the shipped public catalogue."""
+
+    if not isinstance(raw, str) or len(raw) > 192:
+        return None
+    candidate = raw.strip()
+    # Vertex resource/version spellings may resolve to a known bare model. Do
+    # not turn an arbitrary path or opaque deployment suffix into a trusted ID.
+    match = _VERTEX_OBSERVABILITY_ID_RE.fullmatch(candidate)
+    candidates = [candidate]
+    if match is not None:
+        base, version = match.groups()
+        if version is not None and len(version) == 8:
+            candidates.append(f"{base}-{version}")
+        candidates.append(base)
+    for candidate in candidates:
+        if candidate in _shipped_model_ids() and _valid_trace_optional_field("model_id", candidate):
+            return candidate
+    return None
+
+
+def _sanitize_model_id(raw: Any) -> str | None:
+    """Normalize and validate one ``model_id`` slug, rejecting URLs, paths, and tokens."""
+
+    if not isinstance(raw, str):
+        return None
+    norm = raw.strip()
+    if norm and _valid_trace_optional_field("model_id", norm):
+        return norm
+    match = _VERTEX_OBSERVABILITY_ID_RE.fullmatch(norm)
+    if match is not None and match.group(1) != norm:
+        return canonical_observability_model(norm)
+    return None
+
+
+def _sanitize_team_label(raw: Any) -> str | None:
+    """Normalize and validate one ``team_label``, forbidding slashes, colons, URLs, and tokens."""
+
+    if not isinstance(raw, str) or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        return None
+    norm = " ".join(raw.strip().split())
+    if norm and _valid_trace_optional_field("team_label", norm):
+        return norm
+    return None
+
+
+def _sanitize_mcp_server_name(raw: Any) -> str | None:
+    """Normalize and validate one MCP server slug, forbidding slashes, colons, URLs, and tokens."""
+
+    if not isinstance(raw, str):
+        return None
+    norm = raw.strip().lower()
+    if (
+        norm
+        and _TRACE_MCP_NAME_RE.fullmatch(norm) is not None
+        and not _looks_like_secret_or_path(norm)
+    ):
+        return norm
+    return None
+
+
+def _sanitize_stale_name(raw: Any, *, kind: str = "skill") -> str | None:
+    """Normalize and validate one stale team label or skill slug (no slashes/colons/URLs/tokens)."""
+
+    if kind == "team":
+        return _sanitize_team_label(raw)
+    if not isinstance(raw, str):
+        return None
+    norm = raw.strip().lower()
+    if (
+        norm
+        and _TRACE_SKILL_SLUG_RE.fullmatch(norm) is not None
+        and not _looks_like_secret_or_path(norm)
+    ):
+        return norm
+    return None
+
+
+def sanitize_decision_metadata(raw: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Scrub optional ``guard_decision_v1`` / report attribution fields to the closed wire bounds.
+
+    Accepts either ``critical_override`` or trace-shaped ``guardrails_critical_override``
+    (mapping it to ``critical_override``) so callers can pass environment enrichment directly.
+    Drops any secret-shaped, path-shaped, oversized, or wrong-typed value rather than echoing it.
+    """
+
+    if not isinstance(raw, Mapping):
+        return {}
+    clean: dict[str, Any] = {}
+    harness = raw.get("harness")
+    if isinstance(harness, str):
+        norm = harness.strip().lower()
+        if norm and _valid_trace_optional_field("harness", norm):
+            clean["harness"] = norm
+    client_version = raw.get("client_version")
+    if isinstance(client_version, str):
+        norm = client_version.strip()
+        if norm and _valid_trace_optional_field("client_version", norm):
+            clean["client_version"] = norm
+    clean_team = _sanitize_team_label(raw.get("team_label"))
+    if clean_team is not None:
+        clean["team_label"] = clean_team
+    clean_model = _sanitize_model_id(raw.get("model_id"))
+    if clean_model is not None:
+        clean["model_id"] = clean_model
+    enabled = raw.get("guardrails_enabled")
+    if type(enabled) is bool:
+        clean["guardrails_enabled"] = enabled
+    override = raw.get("critical_override")
+    if override is None and "guardrails_critical_override" in raw:
+        override = raw.get("guardrails_critical_override")
+    if type(override) is bool:
+        clean["critical_override"] = override
+    return clean
 
 
 def _valid_trace_optional_field(key: str, value: Any) -> bool:
@@ -390,12 +770,14 @@ def _valid_trace_optional_field(key: str, value: Any) -> bool:
         return (
             isinstance(value, str)
             and _TRACE_MODEL_ID_RE.fullmatch(value) is not None
-            and not _looks_like_secret_or_path(value, allow_slash=True)
+            and not _looks_like_secret_or_path(value, allow_slash=True, allow_colon=True)
         )
     if key == "effort":
         return isinstance(value, str) and value in TRACE_EFFORTS
     if key == "surface":
         return isinstance(value, str) and value in TRACE_SURFACES
+    if key == "billing_mode":
+        return isinstance(value, str) and value in TRACE_BILLING_MODES
     if key == "harness":
         return (
             isinstance(value, str)
@@ -415,13 +797,37 @@ def _valid_trace_optional_field(key: str, value: Any) -> bool:
             and _TRACE_TEAM_LABEL_RE.fullmatch(value) is not None
             and not _looks_like_secret_or_path(value)
         )
-    if key == "estimated_usd_cost":
+    if key in _TRACE_USD_COST_FIELDS:
         return (
             isinstance(value, (int, float))
             and not isinstance(value, bool)
             and math.isfinite(float(value))
             and 0.0 <= float(value) <= _TRACE_MAX_USD_COST
         )
+    if key == "error_breakdown":
+        return _valid_breakdown_map(
+            value,
+            allowed_keys=TRACE_ERROR_CATEGORIES,
+            max_keys=_TRACE_MAX_ERROR_BREAKDOWN_KEYS,
+        )
+    if key == "retry_breakdown":
+        return _valid_breakdown_map(
+            value,
+            allowed_keys=TRACE_RETRY_CATEGORIES,
+            max_keys=_TRACE_MAX_RETRY_BREAKDOWN_KEYS,
+        )
+    if key == "cache_break_breakdown":
+        return _valid_breakdown_map(
+            value,
+            allowed_keys=TRACE_CACHE_BREAK_CATEGORIES,
+            max_keys=_TRACE_MAX_CACHE_BREAK_KEYS,
+        )
+    if key == "mcp_unhealthy_servers":
+        return _valid_mcp_unhealthy_servers(value)
+    if key == "stale_team_names":
+        return _valid_stale_team_names(value)
+    if key == "stale_skill_names":
+        return _valid_stale_skill_names(value)
     if key in _TRACE_TOKEN_FIELDS:
         return type(value) is int and 0 <= value <= _TRACE_MAX_TOKENS
     if key in _TRACE_COUNT_FIELDS:
@@ -431,6 +837,26 @@ def _valid_trace_optional_field(key: str, value: Any) -> bool:
     if key in _TRACE_BOOL_FIELDS:
         return type(value) is bool
     return False
+
+
+def _sanitize_breakdown_map(
+    raw: Any, *, allowed_keys: frozenset[str], max_keys: int
+) -> dict[str, int]:
+    if not isinstance(raw, Mapping):
+        return {}
+    cleaned: dict[str, int] = {}
+    for k, v in raw.items():
+        if not isinstance(k, str):
+            continue
+        norm_k = k.strip().lower()
+        if norm_k not in allowed_keys or type(v) is not int or v <= 0:
+            continue
+        cleaned[norm_k] = min(cleaned.get(norm_k, 0) + v, _TRACE_MAX_COUNT)
+    if len(cleaned) > max_keys:
+        # Keep highest-count causes deterministically when over cap.
+        top = sorted(cleaned.items(), key=lambda kv: (-kv[1], kv[0]))[:max_keys]
+        cleaned = dict(top)
+    return cleaned
 
 
 def sanitize_trace_enrichment(raw: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -454,10 +880,9 @@ def sanitize_trace_enrichment(raw: Mapping[str, Any] | None) -> dict[str, Any]:
                     clean[key] = norm
             continue
         if key == "model_id":
-            if isinstance(value, str):
-                norm = value.strip()
-                if norm and _valid_trace_optional_field(key, norm):
-                    clean[key] = norm
+            clean_model = _sanitize_model_id(value)
+            if clean_model is not None:
+                clean[key] = clean_model
             continue
         if key == "client_version":
             if isinstance(value, str):
@@ -466,10 +891,9 @@ def sanitize_trace_enrichment(raw: Mapping[str, Any] | None) -> dict[str, Any]:
                     clean[key] = norm
             continue
         if key == "team_label":
-            if isinstance(value, str):
-                norm = " ".join(value.strip().split())
-                if norm and _valid_trace_optional_field(key, norm):
-                    clean[key] = norm
+            clean_team = _sanitize_team_label(value)
+            if clean_team is not None:
+                clean[key] = clean_team
             continue
         if key == "effort":
             if isinstance(value, str):
@@ -483,11 +907,87 @@ def sanitize_trace_enrichment(raw: Mapping[str, Any] | None) -> dict[str, Any]:
                 if norm and norm in TRACE_SURFACES:
                     clean[key] = norm
             continue
-        if key == "estimated_usd_cost":
+        if key == "billing_mode":
+            if isinstance(value, str):
+                norm = value.strip().lower()
+                if norm and norm in TRACE_BILLING_MODES:
+                    clean[key] = norm
+            continue
+        if key in _TRACE_USD_COST_FIELDS:
             if isinstance(value, (int, float)) and not isinstance(value, bool):
                 val = float(value)
                 if math.isfinite(val) and val >= 0.0:
-                    clean[key] = round(min(val, _TRACE_MAX_USD_COST), 6)
+                    clean[key] = min(val, _TRACE_MAX_USD_COST)
+            continue
+        if key == "error_breakdown":
+            bmap = _sanitize_breakdown_map(
+                value,
+                allowed_keys=TRACE_ERROR_CATEGORIES,
+                max_keys=_TRACE_MAX_ERROR_BREAKDOWN_KEYS,
+            )
+            if bmap:
+                clean[key] = bmap
+            continue
+        if key == "retry_breakdown":
+            bmap = _sanitize_breakdown_map(
+                value,
+                allowed_keys=TRACE_RETRY_CATEGORIES,
+                max_keys=_TRACE_MAX_RETRY_BREAKDOWN_KEYS,
+            )
+            if bmap:
+                clean[key] = bmap
+            continue
+        if key == "cache_break_breakdown":
+            bmap = _sanitize_breakdown_map(
+                value,
+                allowed_keys=TRACE_CACHE_BREAK_CATEGORIES,
+                max_keys=_TRACE_MAX_CACHE_BREAK_KEYS,
+            )
+            if bmap:
+                clean[key] = bmap
+            continue
+        if key == "mcp_unhealthy_servers":
+            if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+                by_name: dict[str, str] = {}
+                for item in value:
+                    if not isinstance(item, Mapping):
+                        continue
+                    norm_name = _sanitize_mcp_server_name(item.get("name"))
+                    raw_status = item.get("status")
+                    if norm_name is None or not isinstance(raw_status, str):
+                        continue
+                    norm_status = raw_status.strip().lower()
+                    if norm_status not in TRACE_MCP_UNHEALTHY_STATUSES:
+                        continue
+                    # Deterministic dedup: keep auth-required over disconnected if both appear.
+                    prev = by_name.get(norm_name)
+                    if prev is None or (prev != "auth-required" and norm_status == "auth-required"):
+                        by_name[norm_name] = norm_status
+                if by_name:
+                    clean[key] = [
+                        {"name": n, "status": by_name[n]}
+                        for n in sorted(by_name)[:_TRACE_MAX_MCP_UNHEALTHY_SERVERS]
+                    ]
+            continue
+        if key == "stale_team_names":
+            if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+                names: set[str] = set()
+                for item in value:
+                    clean_name = _sanitize_stale_name(item, kind="team")
+                    if clean_name is not None:
+                        names.add(clean_name)
+                if names:
+                    clean[key] = sorted(names)[:_TRACE_MAX_STALE_NAMES]
+            continue
+        if key == "stale_skill_names":
+            if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+                slugs: set[str] = set()
+                for item in value:
+                    clean_slug = _sanitize_stale_name(item, kind="skill")
+                    if clean_slug is not None:
+                        slugs.add(clean_slug)
+                if slugs:
+                    clean[key] = sorted(slugs)[:_TRACE_MAX_STALE_NAMES]
             continue
         if key in _TRACE_TOKEN_FIELDS:
             if type(value) is int and value >= 0:
@@ -505,6 +1005,14 @@ def sanitize_trace_enrichment(raw: Mapping[str, Any] | None) -> dict[str, Any]:
             if type(value) is bool:
                 clean[key] = value
             continue
+    # Check the same raw-zero and microdollar rules as Go *before* rounding
+    # erases evidence of a positive split. Never invent a smaller charge to fit.
+    if not _valid_cost_split(clean):
+        clean.pop("billed_usd_cost", None)
+        clean.pop("subscription_usd_cost", None)
+        clean.pop("billing_mode", None)
+    for key in _TRACE_USD_COST_FIELDS & clean.keys():
+        clean[key] = _usd_to_microdollars(clean[key]) / 1_000_000.0
     return clean
 
 
@@ -586,7 +1094,7 @@ def validate_trace_record(record: Mapping[str, Any]) -> bool:
     for opt_key in keys - _TRACE_RECORD_REQUIRED_KEYS:
         if not _valid_trace_optional_field(opt_key, record[opt_key]):
             return False
-    return True
+    return _valid_cost_split(record)
 
 
 def trace_batch_id_for(tenant: str, traces: Sequence[Mapping[str, Any]]) -> str:
@@ -664,13 +1172,18 @@ def validate_record(family: str, record: Mapping[str, Any]) -> bool:
         if not _is_day(record.get("day")):
             return False
         if family == FAMILY_DECISIONS:
-            return (
-                keys == allowed
+            if not (
+                _DECISION_REQUIRED_KEYS <= keys <= allowed
                 and record["schema"] == _dec.DECISION_SCHEMA
                 and record["outcome"] in _dec.OUTCOMES
                 and record["rule_class"] in _dec.RULE_CLASSES
                 and record["tool_class"] in _dec.TOOL_CLASSES
-            )
+            ):
+                return False
+            for opt_key in keys - _DECISION_REQUIRED_KEYS:
+                if not _valid_decision_optional_field(opt_key, record[opt_key]):
+                    return False
+            return True
         if family == FAMILY_TASK_TIME:
             done = record.get("terminal_state") == _act.TERMINAL_DONE
             return (
@@ -698,6 +1211,12 @@ def validate_record(family: str, record: Mapping[str, Any]) -> bool:
     return False
 
 
+def legacy_event(family: str, record: Mapping[str, Any]) -> dict[str, Any]:
+    if family == FAMILY_DECISIONS:
+        return {k: v for k, v in record.items() if k not in _DECISION_OPTIONAL_KEYS}
+    return dict(record)
+
+
 def build_payload(
     *,
     tenant: str,
@@ -708,6 +1227,7 @@ def build_payload(
     ts: int,
     namespace_epoch: int | None = None,
     nonce: str | None = None,
+    observability_enrichment: bool = False,
 ) -> dict[str, Any]:
     """The signed v2 work-only payload. Refuses posture, unknown families, and bad values."""
 
@@ -735,14 +1255,27 @@ def build_payload(
         for record in records:
             if not set(record) <= allowed:
                 raise ValueError("guard ingest record carries a field outside its family")
-            if not validate_record(family, record):
+            entry = dict(record)
+            if family == FAMILY_DECISIONS:
+                if observability_enrichment is True:
+                    # A selected local team is not evidence its display name is in
+                    # the tenant's Hub. Do not send it without a verified name match.
+                    entry.pop("team_label", None)
+                    entry.pop("model_id", None)
+                    if (model := canonical_observability_model(record.get("model_id"))) is not None:
+                        entry["model_id"] = model
+                else:
+                    entry = legacy_event(family, entry)
+            if not validate_record(family, entry):
                 # Never echo the value: it is exactly what must not travel.
                 raise ValueError("guard ingest record carries a value outside its closed grammar")
-            rows.append(dict(record))
+            rows.append(entry)
         if rows:
             clean[family] = rows
     payload.update(clean)
     payload["batch_id"] = batch_id_for(tenant, clean)
+    if carries_observability_enrichment(payload):
+        payload["batch_id"] = _enriched_batch_id(payload)
     return payload
 
 
@@ -764,6 +1297,37 @@ def sign(key: Any, payload: Mapping[str, Any]) -> dict[str, Any]:
     return _sign_domain(key, BATCH_SIGNING_DOMAIN, payload)
 
 
+def trace_for_upload(trace: Mapping[str, Any]) -> dict[str, Any]:
+    """Repair newly invalid optional fields from old queued rows, without changing IDs."""
+    entry = dict(trace)
+    for key in (_TRACE_ENRICHMENT_KEYS | {"model_id", "team_label"}) & entry.keys():
+        if not _valid_trace_optional_field(key, entry[key]):
+            del entry[key]
+    if all(
+        _valid_trace_optional_field(key, entry[key])
+        for key in _TRACE_USD_COST_FIELDS & entry.keys()
+    ) and not _valid_cost_split(entry):
+        for key in ("billed_usd_cost", "subscription_usd_cost", "billing_mode"):
+            entry.pop(key, None)
+    return entry
+
+
+def legacy_trace(trace: Mapping[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in trace.items() if k not in _TRACE_ENRICHMENT_KEYS}
+
+
+def _enriched_trace(trace: Mapping[str, Any]) -> dict[str, Any]:
+    entry = dict(trace)
+    entry.pop("model_id", None)
+    if (model := canonical_observability_model(trace.get("model_id"))) is not None:
+        entry["model_id"] = model
+    # Local MCP configuration and Hub status labels aren't a trusted name
+    # catalogue. Keep their existing health/freshness counts, not the names.
+    for name_key in ("mcp_unhealthy_servers", "stale_team_names", "stale_skill_names"):
+        entry.pop(name_key, None)
+    return entry
+
+
 def build_trace_payload(
     *,
     tenant: str,
@@ -774,6 +1338,7 @@ def build_trace_payload(
     ts: int,
     namespace_epoch: int | None = None,
     nonce: str | None = None,
+    observability_enrichment: bool = False,
 ) -> dict[str, Any]:
     """Build a signed ``guard_trace_v2`` payload for ``POST /v1/guard/traces``."""
 
@@ -782,9 +1347,15 @@ def build_trace_payload(
             f"guard trace batch must contain between 1 and {MAX_TRACES_PER_BATCH} traces"
         )
     clean: list[dict[str, Any]] = []
-    for trace in traces:
+    projected_differently = False
+    for raw in traces:
+        legacy = legacy_trace(raw)
+        trace = raw if observability_enrichment is True else legacy
         if not validate_trace_record(trace):
             raise ValueError("guard trace record carries a value outside its closed grammar")
+        if observability_enrichment is True:
+            trace = _enriched_trace(trace)
+            projected_differently |= trace != legacy
         entry: dict[str, Any] = {
             "trace_id": trace["trace_id"],
             "day": trace["day"],
@@ -795,7 +1366,16 @@ def build_trace_payload(
         for opt_key in sorted(_TRACE_RECORD_OPTIONAL_KEYS):
             if opt_key in trace:
                 val = trace[opt_key]
-                entry[opt_key] = float(val) if opt_key == "estimated_usd_cost" else val
+                if opt_key in _TRACE_USD_COST_FIELDS:
+                    entry[opt_key] = float(val)
+                elif opt_key in ("error_breakdown", "retry_breakdown", "cache_break_breakdown"):
+                    entry[opt_key] = dict(val)
+                elif opt_key == "mcp_unhealthy_servers":
+                    entry[opt_key] = [dict(item) for item in val]
+                elif opt_key in ("stale_team_names", "stale_skill_names"):
+                    entry[opt_key] = list(val)
+                else:
+                    entry[opt_key] = val
         clean.append(entry)
     payload: dict[str, Any] = {
         "schema": TRACE_SCHEMA,
@@ -811,6 +1391,8 @@ def build_trace_payload(
     epoch = _validate_epoch(namespace_epoch)
     if epoch is not None:
         payload["namespace_epoch"] = epoch
+    if projected_differently:
+        payload["batch_id"] = _enriched_batch_id(payload)
     return payload
 
 
@@ -823,6 +1405,36 @@ def sign_trace(key: Any, payload: Mapping[str, Any]) -> dict[str, Any]:
     return _sign_domain(key, TRACE_SIGNING_DOMAIN, payload)
 
 
+def carries_observability_enrichment(payload: Mapping[str, Any]) -> bool:
+    """Whether the actual signed payload (not the queued copy) used additive keys."""
+
+    if payload.get("schema") == REPORT_ACTION_SCHEMA:
+        return "model_id" in payload or "team_label" in payload
+    return any(
+        _DECISION_OPTIONAL_KEYS.intersection(row) for row in payload.get("decisions", ())
+    ) or any(_TRACE_ENRICHMENT_KEYS.intersection(row) for row in payload.get("traces", ()))
+
+
+def _enriched_batch_id(payload: Mapping[str, Any]) -> str:
+    # Go receipts bind the batch ID to the record bytes (excluding nonce/ts).
+    # A lost response can be retried after a capability change. The two wire
+    # projections need distinct receipts but keep the same per-record identities.
+    stable = {k: v for k, v in payload.items() if k not in ("nonce", "ts", "batch_id")}
+    return hashlib.sha256(
+        b"guard-observability-enrichment-v1\x00" + canonical_json(stable)
+    ).hexdigest()[:32]
+
+
+def is_wire_rejection(status_code: int | None, code: str) -> bool:
+    # Both supported Go parsers return this pair before accepting a malformed write.
+    # Never use a timeout, generic 4xx/5xx, or permission error as a rollback signal.
+    return status_code == 400 and code == "guard_invalid_request"
+
+
+def _matches_batch_receipt(result: Any, envelope: Mapping[str, Any]) -> bool:
+    return isinstance(result, Mapping) and result.get("batch_id") == envelope["payload"]["batch_id"]
+
+
 def send_traces(transport: GuardTraceTransport, envelope: Mapping[str, Any]) -> IngestResult:
     """Send one trace batch; never raises (a failure is a classified result)."""
 
@@ -830,7 +1442,9 @@ def send_traces(transport: GuardTraceTransport, envelope: Mapping[str, Any]) -> 
         result = transport.guard_ingest_traces(envelope)
     except Exception as exc:  # noqa: BLE001 -- classified, never propagated
         code = str(getattr(exc, "code", "") or "guard_trace_ingest_failed")
-        return IngestResult(classify(code), code)
+        return IngestResult(classify(code), code, status_code=getattr(exc, "status_code", None))
+    if not _matches_batch_receipt(result, envelope):
+        return IngestResult("retry", "guard_batch_receipt_missing")
     rejected = 0
     codes: list[tuple[str, str]] = []
     if isinstance(result, Mapping):
@@ -860,8 +1474,11 @@ def build_report_action_payload(
     rule_source: str | None = None,
     harness: str | None = None,
     client_version: str | None = None,
+    team_label: str | None = None,
+    model_id: str | None = None,
     guardrails_enabled: bool | None = None,
     critical_override: bool | None = None,
+    observability_enrichment: bool = False,
 ) -> dict[str, Any]:
     """Build ``guard_report_action_v2`` payload for ``POST /v1/guard/report-actions``."""
 
@@ -898,6 +1515,14 @@ def build_report_action_payload(
         if not _valid_trace_optional_field("client_version", client_version):
             raise ValueError("invalid guard report client_version")
         payload["client_version"] = client_version
+    if observability_enrichment is True and team_label is not None:
+        if not _valid_trace_optional_field("team_label", team_label):
+            raise ValueError("invalid guard report team_label")
+        payload["team_label"] = team_label
+    if observability_enrichment is True and model_id is not None:
+        if not _valid_trace_optional_field("model_id", model_id):
+            raise ValueError("invalid guard report model_id")
+        payload["model_id"] = model_id
     if guardrails_enabled is not None:
         if type(guardrails_enabled) is not bool:
             raise ValueError("invalid guard report guardrails_enabled")
@@ -974,6 +1599,7 @@ class IngestResult:
     #: need the CODE for exactly one decision: a posture ``guard_day_closed`` is
     #: "too late", so that week is dropped rather than recorded as delivered.
     rejected_codes: tuple[tuple[str, str], ...] = field(default_factory=tuple)
+    status_code: int | None = None
 
 
 def classify(code: str) -> str:
@@ -1003,7 +1629,9 @@ def send(transport: GuardIngestTransport, envelope: Mapping[str, Any]) -> Ingest
         result = transport.guard_ingest(envelope)
     except Exception as exc:  # noqa: BLE001 -- classified, never propagated
         code = str(getattr(exc, "code", "") or "guard_ingest_failed")
-        return IngestResult(classify(code), code)
+        return IngestResult(classify(code), code, status_code=getattr(exc, "status_code", None))
+    if not _matches_batch_receipt(result, envelope):
+        return IngestResult("retry", "guard_batch_receipt_missing")
     refused: tuple[str, ...] = ()
     rejected = 0
     codes: list[tuple[str, str]] = []
@@ -1050,7 +1678,12 @@ __all__ = [
     "RESIGN_CODES",
     "REVOKED_CODES",
     "SPLIT_CODES",
+    "TRACE_BILLING_MODES",
+    "TRACE_CACHE_BREAK_CATEGORIES",
     "TRACE_EFFORTS",
+    "TRACE_ERROR_CATEGORIES",
+    "TRACE_MCP_UNHEALTHY_STATUSES",
+    "TRACE_RETRY_CATEGORIES",
     "TRACE_SCHEMA",
     "TRACE_SIGNING_DOMAIN",
     "TRACE_SURFACES",
@@ -1065,6 +1698,7 @@ __all__ = [
     "build_trace_batch",
     "build_trace_payload",
     "classify",
+    "sanitize_decision_metadata",
     "sanitize_trace_enrichment",
     "send",
     "send_traces",
