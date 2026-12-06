@@ -12,17 +12,31 @@ pickup).
 
 THE MODULES, and why they are split this way:
 
-* :mod:`.wire` — the byte encodings (commitment, agent-proof message, key
-  fingerprint). Pure and dependency-light so the authority's cross-repo vectors
-  pin it exactly.
+* :mod:`.wire` — the byte encodings (commitment, agent-proof v1/v2 messages,
+  key fingerprint, HPKE context digests, and binary inner frames). Pure and
+  dependency-light so the authority's cross-repo vectors pin it exactly.
+* :mod:`.crypto` — RFC 9180 HPKE P-256 (``DHKEM(P-256, HKDF-SHA256) /
+  HKDF-SHA256 / AES-256-GCM``) and strict RFC 8032 Ed25519 verification.
+* :mod:`.trust` — release-pinned root trust anchor, purpose cert chain, KRL,
+  Floor GF, signed enrolment beacon, receipt verifiers, and persisted monotone
+  high-water marks.
 * :mod:`.keys` — the delegation seed, kept in the local encrypted store under a
-  reserved namespace the agent-class verbs refuse (``LOP_VAULT_DELEGATION_*``);
-  a refusal of well-behaved callers, not isolation from a same-uid process.
-* :mod:`.client` — routes 1, 15, 27 and 29 with the signed-in PERSON's bearer.
-* :mod:`.eligibility` — the cached, network-free gate that decides whether the
-  ``secret`` tool offers ``vault_resolve`` at all, plus the cached grant.
-* :mod:`.resolve` — the one resolve flow the tool calls (mint, prove, call).
-* :mod:`.cli` — ``lop vault connect|status|disconnect``.
+  reserved namespace the agent-class verbs refuse (``LOP_VAULT_DELEGATION_*``),
+  keyed by Authority ``eid`` (``vep_...``) in Gen 2; a refusal of well-behaved
+  callers, not isolation from a same-uid process.
+* :mod:`.client` — Gen 1 routes and Gen 2 opaque relay endpoints with the
+  signed-in PERSON's bearer.
+* :mod:`.enroll` — ``lop vault enroll`` (RFC 8252 loopback + PKCE S256,
+  ``scope=openid`` only, HPKE-sealed ``enrol_submit``, device-signed
+  ``enrol_status``).
+* :mod:`.eligibility` — the cached, network-free gate, Gen 2 enrolment & local
+  stop state, and cached grants bound to ``{eid, ae}``.
+* :mod:`.resolve` — blind resolve (Gen 2 HPKE + sig-before-open, ``op_status``
+  ambiguity checks, and explicit Gen 1 mode).
+* :mod:`.share` — blind share (Gen 2 HPKE sealing ``name``/``value``/``username``/
+  ``mac_key``, Authority-signed ``share_receipt`` without ``name``, and explicit
+  Gen 1 mode).
+* :mod:`.cli` — ``lop vault enroll|connect|status|stop|pause|disconnect``.
 
 WHAT THIS IS NOT. The local encrypted store stays the default for every secret
 the operator keeps; Vault is for a value a TEAMMATE shared. Agents cannot create

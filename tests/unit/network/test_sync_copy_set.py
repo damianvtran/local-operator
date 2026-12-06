@@ -376,13 +376,23 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "entry to copy or exclude.",
     ),
     "local_operator/vault_agent/eligibility.py": (
-        2,
-        "``ELIGIBILITY_NAME`` ('eligibility.json') and ``GRANT_NAME`` "
-        "('agent_access.json') live in the per-MACHINE <config>/vault/ directory, never "
+        4,
+        "``ELIGIBILITY_NAME`` ('eligibility.json'), ``GRANT_NAME`` ('agent_access.json'), "
+        "``ENROLLMENT_NAME`` ('enrollment.json'), and ``LOCAL_STOP_NAME`` "
+        "('local_stop.json') live in the per-MACHINE <config>/vault/ directory, never "
         "inside a session directory -- and must NOT travel with one: the gate record is "
-        "this machine's cached route-1 answer, and the grant is a delegation bound to THIS "
-        "machine's Team Bridge endpoint and its delegation key. A copy on another device "
-        "names an endpoint and key it does not hold, so it could only mislead.",
+        "this machine's cached route-1 answer, the enrollment/grant records bind to THIS "
+        "machine's Authority endpoint id and delegation key, and the local-stop marker "
+        "halts Vault requests on this device only. Copying them to another device could "
+        "only mislead.",
+    ),
+    "local_operator/vault_agent/trust.py": (
+        2,
+        "``HWM_NAME`` ('trust_hwm.json') and ``HWM_LOCK_NAME`` ('.trust_hwm.lock') live "
+        "in the per-MACHINE <config>/vault/ directory, never inside a session directory "
+        "-- and must NOT travel with one: the trust high-water mark records this "
+        "device's monotone KRL epoch, Floor serial, generation, and per-endpoint "
+        "revision pins against rollback, and the lock serializes local updates to it.",
     ),
     "local_operator/tools/secret_tool.py": (
         1,

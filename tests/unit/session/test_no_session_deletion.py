@@ -4849,13 +4849,28 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
     ),
     # -- Radient Vault agent grant cache --------------------------------------
     # ``vault_agent/eligibility.py`` writes through the hub record's writer above
-    # (no replace of its own). ``clear_grant`` unlinks ONE fixed file,
-    # ``<config>/vault/agent_access.json`` (``vault_dir`` + the ``GRANT_NAME``
-    # constant): no caller-supplied path, so no session directory is reachable.
+    # (no replace of its own). Each unlink helper removes ONE fixed file under
+    # ``<config>/vault/`` (``vault_dir`` + a module constant): no caller-supplied
+    # path, so no session directory is reachable.
     (
         "local_operator/vault_agent/eligibility.py::clear_grant",
         "<path>.unlink",
         "Removes the fixed <config>/vault/agent_access.json grant cache (disconnect, revoke)",
+    ),
+    (
+        "local_operator/vault_agent/eligibility.py::clear_enrollment",
+        "<path>.unlink",
+        "Removes the fixed <config>/vault/enrollment.json record on disconnect/re-enrol",
+    ),
+    (
+        "local_operator/vault_agent/eligibility.py::clear_eligibility",
+        "<path>.unlink",
+        "Removes the fixed <config>/vault/eligibility.json cache after v2.1 enrolment",
+    ),
+    (
+        "local_operator/vault_agent/eligibility.py::set_local_stop",
+        "<path>.unlink",
+        "Removes the fixed <config>/vault/local_stop.json marker when resuming locally",
     ),
     (
         "local_operator/hub_sync/skill_bundle.py::extract_archive",
