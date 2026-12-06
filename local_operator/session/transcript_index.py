@@ -1060,9 +1060,9 @@ class TranscriptIndex:
     source_views: SourceProjectionViews = field(
         default_factory=SourceProjectionViews, init=False, repr=False, compare=False
     )
-    _precomputed_views: tuple[list[dict[str, Any]], SourceProjectionViews] | None = field(
-        default=None, repr=False, compare=False
-    )
+    _precomputed_views: (
+        tuple[list[dict[str, Any]], dict[str, int], SourceProjectionViews] | None
+    ) = field(default=None, repr=False, compare=False)
     _origins_complete_hint: tuple[list[dict[str, Any]], dict[str, int], bool] | None = field(
         default=None, repr=False, compare=False
     )
@@ -1087,8 +1087,12 @@ class TranscriptIndex:
         # always recomputes views and ``origins_complete`` cleanly rather than inheriting stale
         # hints from the pre-replace instance.
         pre = self._precomputed_views
-        if pre is not None and pre[0] is self.source_projection_facts:
-            self.source_views = pre[1]
+        if (
+            pre is not None
+            and pre[0] is self.source_projection_facts
+            and pre[1] is self.journal_rows
+        ):
+            self.source_views = pre[2]
             return
         views = SourceProjectionViews.build(self.source_projection_facts)
         hint = self._origins_complete_hint
@@ -4840,6 +4844,7 @@ def _scan_incremental(
         precomputed_tail = (
             (
                 source_facts,
+                journal_rows,
                 previous.source_views.extend_append_only(
                     source_facts[facts_cut:], origins_complete=True
                 ),
@@ -4847,6 +4852,10 @@ def _scan_incremental(
             if facts_cut == len(previous.source_projection_facts)
             else None
         )
+        # Preserve the prior committed ``last_id`` when a torn trailing append
+        # yields zero complete new rows (``reader.rows == 0``), so ``_extends()``
+        # and incremental companion rebuilds retain the true boundary witness.
+        tail_last_id = reader.last_id if reader.rows > 0 else str(previous.sig.get("last_id") or "")
         return TranscriptIndex(
             checkpoints=checkpoints,
             messages=messages,
@@ -4854,11 +4863,11 @@ def _scan_incremental(
                 "size": reader.last_end,
                 "mtime": reader.st.st_mtime if reader.st else 0.0,
                 "inode": reader.st.st_ino if reader.st else 0,
-                "last_id": reader.last_id,
+                "last_id": tail_last_id,
             },
             coverage={
                 "first_id": previous.coverage.get("first_id", reader.first_id),
-                "last_id": reader.last_id,
+                "last_id": tail_last_id,
                 "complete": not reader.torn,
             },
             journal_generation=previous.journal_generation,
@@ -5011,6 +5020,7 @@ def _scan_incremental(
     precomputed_inc = (
         (
             source_facts,
+            journal_rows,
             previous.source_views.extend_append_only(
                 source_facts[facts_cut:], origins_complete=True
             ),
@@ -5018,6 +5028,7 @@ def _scan_incremental(
         if origins_hint is True and facts_cut == len(prev_facts)
         else None
     )
+    inc_last_id = reader.last_id if reader.rows > 0 else str(previous.sig.get("last_id") or "")
     return TranscriptIndex(
         checkpoints=checkpoints,
         messages=messages,
@@ -5025,11 +5036,11 @@ def _scan_incremental(
             "size": reader.last_end,
             "mtime": reader.st.st_mtime if reader.st else 0.0,
             "inode": reader.st.st_ino if reader.st else 0,
-            "last_id": reader.last_id,
+            "last_id": inc_last_id,
         },
         coverage={
             "first_id": previous.coverage.get("first_id", reader.first_id),
-            "last_id": reader.last_id,
+            "last_id": inc_last_id,
             "complete": not reader.torn,
         },
         journal_generation=previous.journal_generation,
@@ -6486,7 +6497,7 @@ async def checkpoints_view(
             if payable and not refresh_paused_for_paint(config_dir, session_id):
                 done, _pending = await asyncio.wait({task}, timeout=wait_s)
                 if task in done:
-                    if task.exception() is not None:
+                    if task.cancelled() or task.exception() is not None:
                         return {
                             **projected.value,
                             "index": {**projected.value["index"], "state": "error"},

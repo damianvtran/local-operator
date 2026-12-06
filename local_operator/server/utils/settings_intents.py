@@ -1601,18 +1601,27 @@ class BridgeDriver:
         if root is None:
             return False
         root_path = Path(root)
-        if not (root_path / "sessions" / session_id / "transcript.jsonl").is_file():
+        from local_operator.session import compression
+
+        transcript_path, codec = compression.transcript_source(root_path / "sessions" / session_id)
+        if codec is not None or not transcript_path.is_file():
             return False
         from local_operator.resume import live_runtime_pid
 
         return live_runtime_pid(root_path, session_id, check_zombie=False) is None
 
     @staticmethod
-    def _live_bridge_reading(bridge: Any) -> dict[str, Any] | None:
+    def _live_bridge_reading(
+        bridge: Any, *, require_connected: bool = False
+    ) -> dict[str, Any] | None:
         """Read thin in-memory settings fields from an already-attached bridge."""
         remote = getattr(bridge, "remote", None)
         if remote is None:
             return None
+        if require_connected:
+            client = getattr(remote, "_client", None)
+            if client is None or getattr(client, "connected", True) is False:
+                return None
         try:
             reader = getattr(remote, "settings_reading", None)
             if callable(reader):
@@ -1675,7 +1684,11 @@ class BridgeDriver:
         # ``read_model_selection()``'s 700ms+ backward transcript scan when
         # ``tail-anchor.v1.json`` lags a recent append.
         bridge = getattr(pool, "bridges", {}).get(session_id)
-        live_reading = self._live_bridge_reading(bridge) if bridge is not None else None
+        live_reading = (
+            self._live_bridge_reading(bridge, require_connected=True)
+            if bridge is not None
+            else None
+        )
         if live_reading is not None and live_reading.get("model") is not None:
             marker = await asyncio.to_thread(read_desktop_marker, directory) or {}
             return Current(
@@ -2050,15 +2063,31 @@ def _try_apply_cold_local(
     if kind not in {"model", "effort", "fast"}:
         return None
     directory = root / "sessions" / session_id
-    transcript_path = directory / "transcript.jsonl"
-    if not transcript_path.is_file():
+    from local_operator.session import compression
+
+    transcript_path, codec = compression.transcript_source(directory)
+    if codec is not None or not transcript_path.is_file():
         return None
+    from local_operator.guard.session_scope import is_session_sealed
     from local_operator.resume import live_runtime_pid
     from local_operator.session_lease import (
         SessionLeaseHeldError,
         acquire_session_lease,
     )
 
+    def _sealed() -> bool:
+        if root.is_symlink():
+            return True
+        # Resolve parent symlinks above ``root`` (e.g. macOS ``/var -> /private/var``
+        # in temp roots) while preserving ``O_NOFOLLOW`` checks on ``sessions/<sid>``.
+        try:
+            resolved_root = root.resolve()
+        except OSError:
+            return True
+        return is_session_sealed(resolved_root, session_id)
+
+    if _sealed():
+        return Outcome("terminal", "session_guard_sealed", "")
     if live_runtime_pid(root, session_id) is not None:
         return None
     try:
@@ -2067,10 +2096,13 @@ def _try_apply_cold_local(
         return None
     try:
         # Re-check after acquiring the lease in case another PID registered a
-        # live runtime concurrently (ignore our own PID written into the lease mirror).
+        # live runtime or sealed the session concurrently (ignore our own PID
+        # written into the lease mirror).
         owner_pid = live_runtime_pid(root, session_id)
         if owner_pid is not None and owner_pid != os.getpid():
             return None
+        if _sealed():
+            return Outcome("terminal", "session_guard_sealed", "")
         from local_operator.server.utils.desktop_sessions import (
             read_desktop_marker,
             stored_draft_model,
@@ -2103,12 +2135,30 @@ def _try_apply_cold_local(
                 cur_fast = False
             cur_boot = cur_selector
 
+        from local_operator.model.configure import (
+            ModelSelectionRefused,
+            build_model_spec,
+            cached_model_info_stale_ok,
+            model_unknown_refusal,
+        )
+        from local_operator.model.discovery import (
+            cached_available_models,
+            offered_model_ids,
+        )
+
+        def _effort_ladder(prov: str, mid: str, info: Any) -> tuple[str, ...]:
+            rows, _ = cached_available_models(prov, config_dir=root)
+            wanted = mid.lower()
+            row = next((r for r in rows if r.id == mid or r.id.lower() == wanted), None)
+            if row is not None and row.reasoning_efforts is not None:
+                return tuple(row.reasoning_efforts)
+            return tuple(build_model_spec(prov, mid, info=info).reasoning_efforts)
+
         if kind == "model":
             target = str(value).strip()
             provider, sep, model_id = target.partition("/")
             if not sep or not provider or not model_id:
                 return Outcome("terminal", "model_unknown", target)
-            from local_operator.model.configure import ModelSelectionRefused
             from local_operator.providers.registry import get_provider_definition
             from local_operator.session.model_admission import (
                 native_chat_provider_ids,
@@ -2126,22 +2176,55 @@ def _try_apply_cold_local(
             except ModelSelectionRefused as exc:
                 return Outcome("terminal", "model_unknown", exc.message)
             defn = get_provider_definition(provider)
-            if defn is not None and (defn.decision_only or defn.speech_only or defn.media_only):
+            if defn is None or defn.decision_only or defn.speech_only or defn.media_only:
                 return Outcome("terminal", "model_unknown", target)
+            offered = offered_model_ids(provider, root=root)
+            if offered is not None:
+                offered_lower = {o.lower() for o in offered}
+                if model_id not in offered and model_id.lower() not in offered_lower:
+                    refused = model_unknown_refusal(provider, model_id)
+                    return Outcome("terminal", "model_unknown", refused.message)
+            info = cached_model_info_stale_ok(provider, model_id, base=root)
+            if info is None:
+                # Model cannot be verified locally without live discovery / owner RPC;
+                # fall through to runtime authority rather than confirming unvalidated IDs.
+                return None
+            if effort is not None and effort != "":
+                ladder = _effort_ladder(provider, model_id, info)
+                if effort not in ladder:
+                    return Outcome("terminal", "effort_unsupported", "")
             next_selector = target
             next_effort = effort if effort is not None else cur_effort
             # Switching models resets fast mode to off unless staying on the same selector.
             next_fast = cur_fast if cur_selector == next_selector else False
             next_boot = cur_boot
         elif kind == "effort":
-            next_selector = cur_selector
+            cur_provider, cur_sep, cur_model_id = cur_selector.partition("/")
+            if not cur_sep or not cur_provider or not cur_model_id:
+                return None
+            info = cached_model_info_stale_ok(cur_provider, cur_model_id, base=root)
+            if info is None:
+                return None
             next_effort = str(value)
+            ladder = _effort_ladder(cur_provider, cur_model_id, info)
+            if next_effort not in ladder:
+                return Outcome("terminal", "effort_unsupported", "")
+            next_selector = cur_selector
             next_fast = cur_fast
             next_boot = cur_boot
         else:
+            next_fast = bool(value)
+            if next_fast:
+                cur_provider, cur_sep, cur_model_id = cur_selector.partition("/")
+                if not cur_sep or not cur_provider or not cur_model_id:
+                    return None
+                info = cached_model_info_stale_ok(cur_provider, cur_model_id, base=root)
+                if info is None:
+                    return None
+                if not build_model_spec(cur_provider, cur_model_id, info=info).supports_fast_mode:
+                    return Outcome("terminal", "fast_mode_unsupported", "")
             next_selector = cur_selector
             next_effort = cur_effort
-            next_fast = bool(value)
             next_boot = cur_boot
 
         payload = {

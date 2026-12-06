@@ -706,6 +706,10 @@ _AMBIENT_VARS = (
     # cell read the shell's value instead of the one it sets. Scrubbed, like
     # the bearer it describes.
     "LOCAL_OPERATOR_GITHUB_DIAGNOSTIC_SCOPE",
+    # Attachment store layout toggle (``session/attachments.py``): enables 2-hex-prefix
+    # shard directories on write. Inherited from an operator shell it would make flat-layout
+    # default tests write into sharded subdirectories instead.
+    "LOP_SHARD_ATTACHMENTS",
     # The OSC 8 hyperlink capability markers of the REAL terminal the suite is
     # run from (``terminals.py::is_hyperlinked``, the supplement file callouts'
     # paint decision): ``VTE_VERSION`` is exported by every VTE-based terminal

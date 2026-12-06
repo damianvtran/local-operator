@@ -76,7 +76,7 @@ async def test_cold_local_switch_persists_to_disk_without_spawning_runtime(
 
     t0 = time.perf_counter()
     out_model = await driver.apply(
-        SID_COLD, "model", "openai/gpt-5", "high", request_id="req-cold-m"
+        SID_COLD, "model", "openai/gpt-6.2-sol", "high", request_id="req-cold-m"
     )
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     assert out_model.status == "applied" and out_model.owner_confirmed is True
@@ -86,7 +86,7 @@ async def test_cold_local_switch_persists_to_disk_without_spawning_runtime(
 
     sel = read_model_selection(sdir, read_only=True)
     assert sel is not None
-    assert sel.selector == "openai/gpt-5"
+    assert sel.selector == "openai/gpt-6.2-sol"
     assert sel.effort == "high"
     assert sel.fast is False
 
@@ -97,7 +97,7 @@ async def test_cold_local_switch_persists_to_disk_without_spawning_runtime(
 
     sel2 = read_model_selection(sdir, read_only=True)
     assert sel2 is not None
-    assert sel2.selector == "openai/gpt-5"
+    assert sel2.selector == "openai/gpt-6.2-sol"
     assert sel2.effort == "medium"
     assert sel2.fast is True
     assert jpath.stat().st_ino == before_ino
@@ -114,14 +114,48 @@ async def test_cold_local_switch_persists_to_disk_without_spawning_runtime(
 
     # Switching to a different model resets fast mode to False.
     out_model2 = await driver.apply(
-        SID_COLD, "model", "anthropic/claude-sonnet-4-5", None, request_id="req-cold-m2"
+        SID_COLD, "model", "anthropic/claude-opus-4-6", None, request_id="req-cold-m2"
     )
     assert out_model2.status == "applied"
     sel3 = read_model_selection(sdir, read_only=True)
     assert sel3 is not None
-    assert sel3.selector == "anthropic/claude-sonnet-4-5"
+    assert sel3.selector == "anthropic/claude-opus-4-6"
     assert sel3.effort == "medium"
     assert sel3.fast is False
+
+    # Unsupported fast mode on claude-opus-4-6, bogus model, bogus effort, and
+    # sealed Guard sessions are refused cleanly without appending to disk (B4).
+    out_bad_fast = await driver.apply(SID_COLD, "fast", True, None, request_id="req-bad-f")
+    assert (out_bad_fast.status, out_bad_fast.code) == ("terminal", "fast_mode_unsupported")
+    out_bad_model = await driver.apply(
+        SID_COLD, "model", "openai/totally-fake-model-xyz-999", None, request_id="req-bad-m"
+    )
+    assert (out_bad_model.status, out_bad_model.code) == ("terminal", "model_unknown")
+    out_bad_effort = await driver.apply(
+        SID_COLD, "effort", "ultra_turbo_invalid", None, request_id="req-bad-e"
+    )
+    assert (out_bad_effort.status, out_bad_effort.code) == ("terminal", "effort_unsupported")
+    lines_before_seal = len(jpath.read_text(encoding="utf-8").splitlines())
+    with patch("local_operator.guard.session_scope.is_session_sealed", return_value=True):
+        out_sealed = await driver.apply(SID_COLD, "effort", "low", None, request_id="req-sealed")
+    assert (out_sealed.status, out_sealed.code) == ("terminal", "session_guard_sealed")
+    assert len(jpath.read_text(encoding="utf-8").splitlines()) == lines_before_seal
+
+    # Disconnected local bridge (_client=None) is ignored by BridgeDriver.current() (M1).
+    class DisconnectedPool:
+        root = tmp_path
+        bridges = {
+            SID_COLD: SimpleNamespace(
+                remote_row=None,
+                remote=SimpleNamespace(
+                    _client=None,
+                    settings_reading=lambda: {"model": "openai/stale-cached", "effort": "low"},
+                ),
+            )
+        }
+
+    cur_after_cold = await si.BridgeDriver(DisconnectedPool).current(SID_COLD)
+    assert cur_after_cold.model == "anthropic/claude-opus-4-6"
 
     # When a live runtime PID exists, cold fast path declines and calls bind_runtime.
     with patch("local_operator.resume.live_runtime_pid", return_value=os.getpid()):
@@ -227,13 +261,13 @@ async def test_openai_warm_and_stale_info_skips_blocking_discovery(
         assert info is not None
         assert info.id.lower() == "gpt-6.2-sol"
 
-        # Once stored in _paint_memo, warm_model_info("openai", ...) answers inline!
+        # Unscoped warm_model_info("openai", ...) refuses process-global _paint_memo
+        # so cross-root / mesh-borrowed catalogues can never leak (B3).
         bucket = int(time.time() // configure.DEFAULT_TTL_S)
         configure._paint_memo[("openai", "GPT-6.2-Sol", bucket)] = info.model_copy(
             update={"id": "GPT-6.2-Sol", "name": "GPT-6.2-Sol"}
         )
-        warm_sol = configure.warm_model_info("openai", "GPT-6.2-Sol")
-        assert warm_sol is not None and warm_sol.id == "GPT-6.2-Sol"
+        assert configure.warm_model_info("openai", "GPT-6.2-Sol") is None
 
         # prepare_selection returns immediately when local_ready=True without calling sync RPC.
         def forbidden_sync(*_a: Any, **_kw: Any) -> None:
@@ -244,10 +278,17 @@ async def test_openai_warm_and_stale_info_skips_blocking_discovery(
         await shared_catalogue.prepare_selection("openai", tmp_path, local_ready=True)
         assert (time.perf_counter() - t0) * 1000.0 < 50.0
 
-        # Mesh borrower with NO cached receipt still returns None (must hit owner RPC).
+        # Mesh borrower with NO cached receipt returns None even when _paint_memo is populated.
+        configure._paint_memo[("openai", "gpt-6.2-sol", bucket - 1)] = info
         monkeypatch.setattr(shared_catalogue, "source", lambda *_a, **_kw: (object(), 1, 1))
         monkeypatch.setattr(shared_catalogue, "cached", lambda *_a, **_kw: None)
         assert configure.cached_model_info_stale_ok("openai", "gpt-6.2-sol", base=tmp_path) is None
+
+        # Approved-but-latched share (source=None, approved=True) also returns None
+        # (no static fallback).
+        monkeypatch.setattr(shared_catalogue, "source", lambda *_a, **_kw: None)
+        monkeypatch.setattr(shared_catalogue, "approved", lambda *_a, **_kw: True)
+        assert configure.cached_model_info_stale_ok("openai", "gpt-4o", base=tmp_path) is None
     finally:
         configure.invalidate_model_info_cache()
 
@@ -428,6 +469,7 @@ async def test_intent_store_skips_fsync_on_transient_states(tmp_path: Path) -> N
                 base="low",
             )
             deadline = time.monotonic() + 2.0
+            snap: dict[str, Any] = {}
             while time.monotonic() < deadline:
                 snap = (await applier.snapshot(SID_WARM)).get(SID_WARM, {})
                 if snap.get("effort", {}).get("state") == "applied":

@@ -282,13 +282,38 @@ def image_blocks(images: list[dict[str, str]] | None) -> list["ImageContent"]:
         digest = item.get("digest")
         if isinstance(digest, str) and digest and not item.get("data_b64") and not item.get("data"):
             from local_operator.session.attachments import AttachmentStore
+            from local_operator.session.errors import AttachmentMissing
 
+            allowed_image_mimes = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
+            max_image_ref_bytes = 5 * 1024 * 1024
             store = AttachmentStore()
             if not store.has(digest):
-                logger.debug("image ref dropped: missing attachment %s", digest)
-                continue
-            stored_mime = store.mime_type_for(digest) or str(item.get("mime_type") or "image/png")
+                raise AttachmentMissing(filename=digest)
+            stored_mime = (store.mime_type_for(digest) or "").strip().lower()
+            if stored_mime not in allowed_image_mimes:
+                raise ValueError(
+                    f"attachment {digest} is not an allowed image type ({stored_mime or 'unknown'})"
+                )
             byte_len = store.size_for(digest)
+            if byte_len is None or byte_len <= 0 or byte_len > max_image_ref_bytes:
+                raise ValueError(
+                    f"attachment {digest} exceeds the allowed image size limit ({byte_len})"
+                )
+            # Cheap 16-byte magic-header check so a spoofed `.json` sidecar over
+            # non-image bytes is rejected without loading the entire attachment.
+            try:
+                with store.path_for(digest).open("rb") as fh:
+                    head = fh.read(16)
+            except OSError as exc:
+                raise AttachmentMissing(filename=digest) from exc
+            magic_ok = (
+                head.startswith(b"\x89PNG\r\n\x1a\n")
+                or head.startswith(b"\xff\xd8\xff")
+                or head.startswith((b"GIF87a", b"GIF89a"))
+                or (len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP")
+            )
+            if not magic_ok:
+                raise ValueError(f"attachment {digest} does not contain valid image bytes")
             out.append(
                 ImageContent(
                     data="",

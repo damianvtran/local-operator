@@ -3041,9 +3041,16 @@ def warm_model_info(provider: str, model_id: str) -> ModelInfo | None:
     contract :func:`resolve_model_info` keeps: the memo row is shared.
     """
     try:
+        from local_operator.providers.local import LOCAL_PROVIDER_IDS
+
         bare = _hosting_qualified_bare_id(provider, model_id)
         name = bare if bare is not None else model_id
         canonical = "test" if provider.strip().lower() == "noop" else provider.strip().lower()
+        # Account-, mesh-, and endpoint-scoped providers cannot safely read the
+        # unscoped process-global ``_paint_memo`` (no ``base`` or credential key):
+        # callers pass ``base`` into ``cached_model_info_stale_ok`` instead.
+        if canonical in ("openai", "meta-muse") or canonical in LOCAL_PROVIDER_IDS:
+            return None
         bucket = int(time.time() // DEFAULT_TTL_S)
         # ANY degraded marker for this model in this bucket refuses the row,
         # whatever its scope and base (review round 3, R3-1). ``_paint_memo``
@@ -3071,12 +3078,17 @@ def cached_model_info_stale_ok(
     ``openai``, ``meta-muse``, and local providers) so switching to a known
     model never blocks 5.5-8.0 s on sync WAN relay RPCs or HTTP discovery:
 
-    1. Prior-bucket ``_paint_memo`` hit (when not degraded).
-    2. For mesh-borrowed ``openai`` (``shared_catalogue.source(base)`` active),
-       consults ONLY ``shared_catalogue.cached(base)`` so an unapproved or
-       offline owner with no cached receipt still runs the authoritative RPC.
+    1. For ``openai``, checks ``shared_catalogue.source(base, strict=True)`` and
+       ``shared_catalogue.approved(base)`` FIRST (before any memo or static row).
+       If the root is mesh-borrowed or share-latched, ONLY a validated
+       ``shared_catalogue.cached(base)`` receipt may answer — a latched share
+       (``approved(base)`` without active ``source``) or missing receipt returns
+       ``None`` so ``prepare_selection`` runs the authoritative owner RPC.
+    2. Prior-bucket ``_paint_memo`` hit (when not degraded) for non-account,
+       non-local providers only (``_paint_memo`` is unscoped across ``base``).
     3. Disk-cached discovery listing via ``cached_available_models`` (zero HTTP,
-       uses ``peek_listing`` only; ignored unless ``status == "cached"``).
+       uses ``peek_listing`` only; accepts ``status == "cached"``, or
+       ``status == "static"`` for non-mesh, non-local providers).
     4. Exact shipped static registry row (``get_model_info`` !=
        ``unknown_model_info``) for non-mesh-borrowed, non-local providers.
 
@@ -3093,19 +3105,6 @@ def cached_model_info_stale_ok(
         if canonical in ("", "unknown"):
             return None
 
-        # 1. Prior-bucket in-memory _paint_memo (stale-while-revalidate).
-        degraded_keys = set(list(_degraded_until))
-        best_bucket = -1
-        best_info: ModelInfo | None = None
-        for (mp, mm, mb), minfo in list(_paint_memo.items()):
-            if mp == canonical and mm == name and mb > best_bucket:
-                if any(dk[:3] == (canonical, name, mb) for dk in degraded_keys):
-                    continue
-                best_bucket = mb
-                best_info = minfo
-        if best_info is not None:
-            return best_info.model_copy(deep=True)
-
         wanted_norm = _normalised_id(name)
 
         def _match_row(rows: list[Any]) -> Any | None:
@@ -3114,13 +3113,22 @@ def cached_model_info_stale_ok(
                 return hit
             return next((c for c in rows if _normalised_id(c.id) == wanted_norm), None)
 
-        # 2. Mesh-borrowed OpenAI must only trust a validated shared receipt.
+        # 1. Mesh-borrowed or share-latched OpenAI MUST check root-scoped share
+        #    state before any memo or static fallback (prevents cross-root leaks
+        #    and latched-share static catalogue bypass).
         is_mesh_openai = False
         if canonical == "openai":
             from local_operator.providers import shared_catalogue
 
-            if shared_catalogue.source(base) is not None:
+            try:
+                src = shared_catalogue.source(base, strict=True)
+            except TypeError:
+                src = shared_catalogue.source(base)
+            is_approved = bool(shared_catalogue.approved(base))
+            if src is not None or is_approved:
                 is_mesh_openai = True
+                if src is None:
+                    return None
                 receipt = shared_catalogue.cached(base)
                 if receipt is None:
                     return None
@@ -3130,6 +3138,22 @@ def cached_model_info_stale_ok(
                 return info_from_discovered_model(
                     canonical, name, row, _registry_fallback(canonical, name)
                 )
+
+        # 2. Prior-bucket in-memory _paint_memo (stale-while-revalidate) only
+        #    for providers that are not account-, mesh-, or endpoint-scoped.
+        is_scoped_provider = canonical in ("openai", "meta-muse") or canonical in LOCAL_PROVIDER_IDS
+        if not is_scoped_provider:
+            degraded_keys = set(list(_degraded_until))
+            best_bucket = -1
+            best_info: ModelInfo | None = None
+            for (mp, mm, mb), minfo in list(_paint_memo.items()):
+                if mp == canonical and mm == name and mb > best_bucket:
+                    if any(dk[:3] == (canonical, name, mb) for dk in degraded_keys):
+                        continue
+                    best_bucket = mb
+                    best_info = minfo
+            if best_info is not None:
+                return best_info.model_copy(deep=True)
 
         # 3. Account- or provider-scoped cached discovery document on disk (zero HTTP).
         account_id: str | None = None
@@ -3150,7 +3174,7 @@ def cached_model_info_stale_ok(
                 canonical,
                 account_id=account_id,
                 config_dir=base,
-                allow_shared=(canonical == "openai"),
+                allow_shared=False,
             )
             if status == "cached" or (
                 status == "static" and not is_mesh_openai and canonical not in LOCAL_PROVIDER_IDS

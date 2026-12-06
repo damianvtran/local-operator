@@ -14498,12 +14498,17 @@ class Session:
             return
         self._spawn_background(self._prompt_messages(list(messages)))
 
-    async def _hydrate_deferred_images(self, messages: list[AgentMessage]) -> None:
+    async def _hydrate_deferred_images(
+        self, messages: list[AgentMessage], *, strict: bool = False
+    ) -> None:
         """Load bytes off-loop for ``ImageContent`` blocks admitted as digest refs.
 
         Runs strictly AFTER ``admitted.set_result(None)`` (and on steering drain
         after durable commit) so multi-MB 4K image reads never sit on the send
-        admission critical path.
+        admission critical path. When an attachment vanished between admission
+        and hydration, ``strict=True`` raises :class:`AttachmentMissing` (surfaced
+        as a terminal ``AgentEndEvent(error=...)``), while ``strict=False`` drops
+        the empty block with a warning so ``ImageContent(data="")`` is never emitted.
         """
         store = getattr(self._transcript, "_attachments", None)
         if store is None:
@@ -14536,9 +14541,20 @@ class Session:
             msg = messages[msg_idx]
             content = list(getattr(msg, "content", ()))
             changed = False
+            drop_indices: set[int] = set()
             for blk_idx, digest in entries:
                 resolved = fetched.get(digest)
                 if resolved is None:
+                    if strict:
+                        from local_operator.session.errors import AttachmentMissing
+
+                        raise AttachmentMissing(digest)
+                    logger.warning(
+                        "deferred image attachment %s missing at hydration; dropping empty block",
+                        digest,
+                    )
+                    drop_indices.add(blk_idx)
+                    changed = True
                     continue
                 data_b64, mime_type = resolved
                 old_block = content[blk_idx]
@@ -14548,6 +14564,8 @@ class Session:
                     )
                     changed = True
             if changed:
+                if drop_indices:
+                    content = [b for idx, b in enumerate(content) if idx not in drop_indices]
                 messages[msg_idx] = msg.model_copy(update={"content": content})
 
     async def _append_injected_message(
@@ -26141,41 +26159,6 @@ class Session:
                     # The append completed under Transcript's fsync boundary;
                     # only now may a producer discard its retained command.
                     admitted.set_result(None)
-                # Announce USER turns to every subscriber. The loop only emits
-                # MessageStartEvent for ASSISTANT messages, so without this a
-                # user prompt — from any front end — never reaches the other
-                # surfaces: a TUI prompt was invisible on the phone, a phone
-                # prompt invisible in the TUI. Emitting here, at the append
-                # point, is the single source both read. Wake/continuation
-                # internals are CustomMessage, so this stays user-authored only.
-                #
-                # HARNESS CHROME IS EXEMPT, through the ONE shared decision
-                # (`harness.rows.is_harness_chrome`) rather than by comparing
-                # against one prompt: a chrome row is a user-shaped Message that
-                # no person typed, so announcing it asks every front end to paint
-                # the harness's words as the operator's own — which is exactly
-                # what a desktop viewer did with the loop prompt before this.
-                # The row is still PERSISTED (the append above is what makes it
-                # durable, and the transcript must record why the conversation
-                # continued); only the live announcement is withheld. Matching is
-                # on the shared predicate, so a fourth chrome prompt is covered
-                # here in the same commit that teaches the predicate about it,
-                # and a user who typed one of these strings verbatim would lose
-                # their announcement — vanishingly unlikely, and the limit the
-                # TUI's own echo registry documents.
-                if (
-                    isinstance(message, Message)
-                    and message.role == "user"
-                    and not is_harness_chrome(message.text)
-                ):
-                    # THE USER-MESSAGE STAMP (SA-D7) rides the SAME decision: what
-                    # every surface paints as the operator's own words is what the
-                    # ask card counts, so an ask raised in this turn says how much
-                    # the operator has said since it was asked. The helper applies
-                    # the structural harness marker on top of this predicate.
-                    if self._note_admitted_user_message(message):
-                        self._turn_admitted_operator = True
-                    await self._emit(MessageStartEvent(message=message))
 
             # Belt-and-braces for peer delivery: consume any inbox rows spooled
             # for this session, ONCE, at the first real turn. The primary inbox
@@ -26239,12 +26222,41 @@ class Session:
                     pending_attention_started[0], pending_attention_started[1]
                 )
                 pending_attention_started = None
-            # Run model selection, pre-run sweep (90m+ idle flush), and lazy
-            # digest-ref image hydration AFTER ``admitted.set_result(None)`` so
-            # send admission returns immediately once the transcript fsync lands.
-            await self._ensure_selected_model()
-            await self._sweep_before_run()
-            await self._hydrate_deferred_images(initial)
+            # Hydrate deferred digest-ref images, announce USER MessageStartEvent
+            # with hydrated bytes (never ``data=""`` since ``digest`` is excluded
+            # on the wire), ensure selected model, and run the 90m+ idle sweep —
+            # all AFTER ``admitted.set_result(None)`` so send admission returns
+            # immediately once the transcript fsync lands. Any failure here occurs
+            # post-admission, so emit a terminal ``AgentEndEvent(error=...)`` before
+            # propagating so desktop/TUI subscribers never hang indefinitely.
+            try:
+                await self._hydrate_deferred_images(initial, strict=True)
+                for message in initial:
+                    # Announce USER turns to every subscriber (exempting harness
+                    # chrome via ``is_harness_chrome``). Emitting after hydration
+                    # guarantees live viewers receive real image bytes, matching
+                    # ``_drain_steering``.
+                    if (
+                        isinstance(message, Message)
+                        and message.role == "user"
+                        and not is_harness_chrome(message.text)
+                    ):
+                        if self._note_admitted_user_message(message):
+                            self._turn_admitted_operator = True
+                        await self._emit(MessageStartEvent(message=message))
+                await self._ensure_selected_model()
+                await self._sweep_before_run()
+            except Exception as exc:
+                generation = self._logical_generation or 0
+                self._logical_generation = None
+                await self._emit(
+                    AgentEndEvent(
+                        messages=[],
+                        error=str(exc) or type(exc).__name__,
+                        generation=generation,
+                    )
+                )
+                raise
             try:
                 await self._drain_spooled_peer_inbox()
             except OSError:

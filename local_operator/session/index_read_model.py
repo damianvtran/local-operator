@@ -742,7 +742,9 @@ def _clone_file(src: Path, dst: Path, *, allow_copy: bool) -> bool:
                 _fcntl.ioctl(dst_f.fileno(), _FICLONE, src_f.fileno())
             return True
         except OSError:
-            pass
+            # Remove the 0-byte placeholder created by ``dst.open("wb")`` so
+            # ``allow_copy=False`` callers never see a stray empty file.
+            discard_temp(dst)
     if allow_copy:
         try:
             shutil.copyfile(src, dst)
@@ -2636,12 +2638,19 @@ def checkpoint_manifest(root: str | Path, sid: str, *, prefix_ok: bool = False) 
                 )
                 return Result("ready", _manifest(sid, pub, checkpoints, naming))
             if prefix_ok and probe.state == "stale" and live_sig is not None:
-                # Reuse cached prefix checkpoints; check only the tiny appended tail.
+                # Reuse cached prefix checkpoints ONLY when the resolved publication
+                # still matches ``m_token`` and against a fresh journal signature
+                # (prevents returning T1's checkpoints stamped ``ready`` under T2).
                 def _check_tail(
                     db: sqlite3.Connection, current: Publication, meta: dict[str, Any]
-                ) -> str:
+                ) -> str | None:
+                    if current.token_id != m_token:
+                        return None
+                    fresh_sig = _journal_signature(current.root, sid)
+                    if fresh_sig is None:
+                        return None
                     try:
-                        _tail_ordinals(db, current, meta, live_sig, True)
+                        _tail_ordinals(db, current, meta, fresh_sig, True)
                         return "ready"
                     except ValueError:
                         return "building"
@@ -2649,11 +2658,12 @@ def checkpoint_manifest(root: str | Path, sid: str, *, prefix_ok: bool = False) 
                 tail_res = _read(root, sid, _check_tail, with_publication=True, prefix_ok=True)
                 if tail_res.state == "ready":
                     resolved, mstate = tail_res.value
-                    with _MEMO_LOCK:
-                        _MANIFEST_MEMO[key] = memo
-                    return Result(
-                        mstate, _manifest(sid, resolved, checkpoints, naming, state=mstate)
-                    )
+                    if mstate is not None and resolved.token_id == m_token:
+                        with _MEMO_LOCK:
+                            _MANIFEST_MEMO[key] = memo
+                        return Result(
+                            mstate, _manifest(sid, resolved, checkpoints, naming, state=mstate)
+                        )
 
     def _load_naming_for_manifest(current: Publication) -> dict[str, Any]:
         try:

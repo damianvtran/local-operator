@@ -610,7 +610,7 @@ export function openEventStream(
 			});
 			if (!current()) { void response.body?.cancel(); return; }
 			if (response.status === 401) {
-				clearCachedProjections();
+				clearCachedProjections(true);
 				dispose(); handleUnauthorized(); return;
 			}
 			if (!response.ok || !response.body || !response.headers.get("content-type")?.includes("text/event-stream")) {
@@ -900,7 +900,7 @@ export function retainConfigStream(): () => void {
 			const presence = await configEndpointPresence(controller.signal);
 			if (disposed || probe !== controller) return;
 			stopProbe();
-			if (presence === "unauthorized") { handleUnauthorized(); return; }
+			if (presence === "unauthorized") { clearCachedProjections(true); handleUnauthorized(); return; }
 			if (presence === "retry") {
 				const delay = Math.min(BACKOFF_MAX_MS, BACKOFF_MIN_MS * 2 ** attempt++);
 				timer = setTimeout(() => { timer = null; void start(); }, delay);
@@ -1091,8 +1091,20 @@ function touchCachedProjection(sessionId: string, value: { projection: SessionPr
 	}
 }
 
-export function clearCachedProjections(): void {
+export function clearCachedProjections(force = false): void {
 	projectionDigests.clear();
+	if (force) {
+		for (const [key, entry] of Array.from(projectionStreams.entries())) {
+			if (entry.linger !== null) {
+				clearTimeout(entry.linger);
+				entry.linger = null;
+				entry.close();
+				projectionStreams.delete(key);
+			}
+		}
+		projections.clear();
+		return;
+	}
 	for (const key of Array.from(projections.keys())) {
 		if (!projectionStreams.has(key)) {
 			projections.delete(key);

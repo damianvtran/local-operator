@@ -2302,15 +2302,19 @@ async def _queue_or_refuse(
         def _stage_refs() -> tuple[tuple[dict[str, Any], ...], tuple[dict[str, Any], ...]] | None:
             from local_operator.session.attachments import AttachmentStore
 
-            store = AttachmentStore()
+            allowed_image_mimes = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
+            store = AttachmentStore(root / "attachments")
             staged_images: list[dict[str, Any]] = []
             for img in body.images:
                 if img.digest is not None:
                     if not store.has(img.digest):
                         return None
+                    stored_mime = (store.mime_type_for(img.digest) or "").strip().lower()
+                    if stored_mime not in allowed_image_mimes:
+                        return None
                     entry: dict[str, Any] = {
                         "digest": img.digest,
-                        "mime_type": img.mime_type,
+                        "mime_type": stored_mime,
                     }
                     size = img.bytes or store.size_for(img.digest)
                     if size is not None:
@@ -5477,7 +5481,9 @@ async def prompt(session_id: str, body: Prompt, request: Request):
                                 _hydrate_image_refs_inline,
                             )
 
-                            raw_images = await _hydrate_image_refs_inline(raw_images)
+                            raw_images = await _hydrate_image_refs_inline(
+                                raw_images, root=store_root(request)
+                            )
                         images = await bridge.prepare_peer_images(raw_images)
                         detail, duplicate = await bridge.remote.admit_prompt(
                             body.text,

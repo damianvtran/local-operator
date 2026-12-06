@@ -13,7 +13,7 @@ import struct
 import types
 from contextlib import closing
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -111,6 +111,7 @@ def test_schema_5_ascending_seq_pk_and_cow_incremental_publish(tmp_path: Path) -
     assert irm.SCHEMA == 5
     jpath = _make_sample_journal(tmp_path, turns=4)
     idx1 = ti.refresh_index(tmp_path, SID)
+    assert idx1 is not None
     tok1 = irm.publish(tmp_path, SID, idx1)
     assert tok1 is not None
 
@@ -152,6 +153,7 @@ def test_schema_5_ascending_seq_pk_and_cow_incremental_publish(tmp_path: Path) -
         )
 
     idx2 = ti.refresh_index(tmp_path, SID)
+    assert idx2 is not None
     tok2 = irm.publish(tmp_path, SID, idx2)
     assert tok2 is not None and tok2 != tok1
     inc_manifest = irm.checkpoint_manifest(tmp_path, SID)
@@ -177,6 +179,7 @@ def test_single_flight_in_process_and_cross_process_flock(tmp_path: Path) -> Non
     irm.reset_for_tests()
     _make_sample_journal(tmp_path, turns=2)
     idx = ti.refresh_index(tmp_path, SID)
+    assert idx is not None
     key = (str(tmp_path), SID)
 
     # In-process single-flight rejects concurrent publish for same (root, sid).
@@ -207,6 +210,7 @@ def test_prefix_survival_latest_json_and_checkpoint_manifest_prefix_ok(tmp_path:
     irm.reset_for_tests()
     jpath = _make_sample_journal(tmp_path, turns=2)
     idx1 = ti.refresh_index(tmp_path, SID)
+    assert idx1 is not None
 
     # Advance the journal and index head BEFORE publishing idx1 (simulating active append).
     with jpath.open("ab") as fh:
@@ -325,6 +329,7 @@ def test_zlib_compact_snapshot_roundtrip_legacy_compat_and_long_run_watermark(
             )
 
     idx1 = ti.refresh_index(tmp_path, SID)
+    assert idx1 is not None
     head = json.loads(ti.index_path(tmp_path, SID).read_text(encoding="utf-8"))
     assert head["version"] == 13
     assert head["store"]["encoding"] == "zlib"
@@ -348,6 +353,7 @@ def test_zlib_compact_snapshot_roundtrip_legacy_compat_and_long_run_watermark(
                 },
             )
     idx_inc = ti.refresh_index(tmp_path, SID)
+    assert idx_inc is not None
 
     # Reload via legacy plain JSON snapshot to confirm backward compatibility.
     snap_path, _delta_path = ti._store_paths(
@@ -374,6 +380,7 @@ def test_zlib_compact_snapshot_roundtrip_legacy_compat_and_long_run_watermark(
     ti._RESIDENT.clear()
     ti._RESIDENT_STAMP.clear()
     idx_full = ti.refresh_index(tmp_path, SID)
+    assert idx_full is not None
     assert idx_inc.scan.rows == idx_full.scan.rows
     assert idx_inc.journal_rows == idx_full.journal_rows
     assert idx_inc.journal_ranges == idx_full.journal_ranges
@@ -583,6 +590,7 @@ def test_sharded_attachment_store_and_prestaged_image_hints_and_hydration(
     monkeypatch.delenv("LOP_SHARD_ATTACHMENTS", raising=False)
     store = AttachmentStore(tmp_path / "attachments")
     ref = store.put(b64, "image/png")
+    assert ref is not None
     assert (tmp_path / "attachments" / f"{ref.digest}.bin").is_file()
     assert store.has(ref.digest)
     assert store.size_for(ref.digest) == len(png)
@@ -600,6 +608,7 @@ def test_sharded_attachment_store_and_prestaged_image_hints_and_hydration(
     monkeypatch.setenv("LOP_SHARD_ATTACHMENTS", "1")
     png2 = _tiny_png_bytes(16, 16)
     ref2 = store.put(base64.b64encode(png2).decode("ascii"), "image/png")
+    assert ref2 is not None
     assert (tmp_path / "attachments" / ref2.digest[:2] / f"{ref2.digest}.bin").is_file()
 
     # ImageContent non-wire digest skips store.locate() inside _block_row.
@@ -748,9 +757,12 @@ def test_upload_attachment_kind_image_normalizes_and_returns_dimensions(
         create=True,
     ):
         result = asyncio.run(
-            upload_attachment(fake_request, file=upload, name=None, origin_path=None, kind="image")
+            upload_attachment(
+                cast(Any, fake_request), file=upload, name=None, origin_path=None, kind="image"
+            )
         )
     stored = result.result
+    assert stored is not None
     assert stored.width == 64
     assert stored.height == 48
     assert stored.mime_type == "image/png"
@@ -775,8 +787,14 @@ def test_tui_sidebar_presentation_current_allows_streaming_and_gated() -> None:
         session=session,
         attached=None,
     )
-    assert OperatorApp._sidebar_presentation_current(cached, source, None) is True
-    assert OperatorApp._sidebar_presentation_current(cached, source, object()) is True
+    assert (
+        OperatorApp._sidebar_presentation_current(cast(Any, cached), cast(Any, source), None)
+        is True
+    )
+    assert (
+        OperatorApp._sidebar_presentation_current(cast(Any, cached), cast(Any, source), object())
+        is True
+    )
     # Shrunk history or mismatched display_history_revision still forces rebuild.
     source_stale = types.SimpleNamespace(
         token="tok-1",
@@ -787,7 +805,10 @@ def test_tui_sidebar_presentation_current_allows_streaming_and_gated() -> None:
         ),
         attached=None,
     )
-    assert OperatorApp._sidebar_presentation_current(cached, source_stale, None) is False
+    assert (
+        OperatorApp._sidebar_presentation_current(cast(Any, cached), cast(Any, source_stale), None)
+        is False
+    )
     source_shrunk = types.SimpleNamespace(
         token="tok-1",
         session=types.SimpleNamespace(
@@ -797,7 +818,10 @@ def test_tui_sidebar_presentation_current_allows_streaming_and_gated() -> None:
         ),
         attached=None,
     )
-    assert OperatorApp._sidebar_presentation_current(cached, source_shrunk, None) is False
+    assert (
+        OperatorApp._sidebar_presentation_current(cast(Any, cached), cast(Any, source_shrunk), None)
+        is False
+    )
 
 
 def test_idle_compact_after_boot_defers_until_idle() -> None:
@@ -866,3 +890,330 @@ def test_mega_condensed_run_uncollapsed_and_incremental_extension_parity(
     extended = cp.extend_uncollapsed_mega_run(base, raw_rows[5:])
     full = cp.project_run(raw_rows, settled=True, is_tail_run=True)
     assert extended == full
+
+
+# ---------------------------------------------------------------------------
+# Wave 1 review regression tests (B2, M2, M3, M4, M5, M6, M7, m1)
+# ---------------------------------------------------------------------------
+
+
+def test_wave1_adopt_file_colocates_sidecar_and_image_blocks_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+
+    from local_operator.session.errors import AttachmentMissing
+
+    monkeypatch.delenv("LOP_SHARD_ATTACHMENTS", raising=False)
+    store = AttachmentStore(tmp_path / "attachments")
+    png = _tiny_png_bytes(10, 10)
+    sha = hashlib.sha256(png).hexdigest()
+    digest = sha[:32]
+    shard = tmp_path / "attachments" / digest[:2]
+    shard.mkdir(parents=True, exist_ok=True)
+    (shard / f"{digest}.bin").write_bytes(png)
+    staged = tmp_path / "staged.bin"
+    staged.write_bytes(png)
+    store.adopt_file(staged, "image/png", expected_sha256=sha)
+    assert store.has(digest)
+    assert (shard / f"{digest}.json").is_file()
+    assert not (tmp_path / "attachments" / f"{digest}.json").exists()
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    with pytest.raises(AttachmentMissing):
+        image_blocks([{"digest": "deadbeef" * 4, "mime_type": "image/png"}])
+    pdf = store.put_bytes(b"%PDF-1.7 fake body", "application/pdf")
+    assert pdf is not None
+    with pytest.raises(ValueError, match="allowed image type"):
+        image_blocks([{"digest": pdf.digest, "mime_type": "image/png"}])
+
+
+def test_wave1_prefix_cache_crc_before_read_and_malformed_payloads(tmp_path: Path) -> None:
+    import zlib
+
+    sdir = tmp_path / "sessions" / SID
+    sdir.mkdir(parents=True, exist_ok=True)
+    jpath = sdir / "transcript.jsonl"
+    rows = [
+        {
+            "id": "m0",
+            "ts": 1.0,
+            "type": "message",
+            "payload": {"role": "user", "content": [{"type": "text", "text": "a"}]},
+        },
+        {
+            "id": "m1",
+            "ts": 2.0,
+            "type": "message",
+            "payload": {"role": "assistant", "content": [{"type": "text", "text": "b"}]},
+        },
+        {
+            "id": "cmp",
+            "ts": 3.0,
+            "type": "compaction",
+            "payload": {"summary": "s", "first_kept_entry_id": "m1"},
+        },
+        {
+            "id": "m2",
+            "ts": 4.0,
+            "type": "message",
+            "payload": {"role": "user", "content": [{"type": "text", "text": "c"}]},
+        },
+    ]
+    jpath.write_text(
+        "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows), encoding="utf-8"
+    )
+    tx = Transcript(sdir)
+    tx.close()
+    cpath = prefix_cache.cache_path_for_session_dir(sdir)
+    assert cpath is not None and cpath.is_file()
+    orig = cpath.read_bytes()
+    (hlen,) = struct.unpack_from("<I", orig, 8)
+    hdr = json.loads(orig[12 : 12 + hlen])
+    bstart = 12 + hlen
+    i_end = bstart + hdr["offsets_len"] + hdr["lengths_len"] + hdr["ts_len"] + hdr["ids_z_len"]
+    m_end = i_end + hdr["meta_z_len"]
+
+    # Valid-CRC malformed compactions falls back cleanly instead of raising TypeError.
+    bad_meta = json.loads(zlib.decompress(orig[i_end:m_end]))
+    bad_meta["compactions"] = [123]
+    bad_meta_z = zlib.compress(json.dumps(bad_meta).encode("utf-8"), 1)
+    body1 = orig[bstart:i_end] + bad_meta_z + orig[m_end:]
+    hdr1 = {**hdr, "meta_z_len": len(bad_meta_z), "body_crc32": zlib.crc32(body1) & 0xFFFFFFFF}
+    nh1 = json.dumps(hdr1, separators=(",", ":")).encode("utf-8")
+    cpath.write_bytes(b"LOPPFX01" + struct.pack("<I", len(nh1)) + nh1 + body1)
+    tx1 = Transcript(sdir)
+    assert [e.id for e in tx1.entries()] == ["m0", "m1", "cmp", "m2"]
+    tx1.close()
+
+    # Valid-CRC corrupt residue_z falls back cleanly instead of raising zlib.error lazily.
+    body2 = orig[bstart:m_end] + b"not-valid-zlib"
+    hdr2 = {
+        **hdr,
+        "residue_z_len": len(b"not-valid-zlib"),
+        "body_crc32": zlib.crc32(body2) & 0xFFFFFFFF,
+    }
+    nh2 = json.dumps(hdr2, separators=(",", ":")).encode("utf-8")
+    cpath.write_bytes(b"LOPPFX01" + struct.pack("<I", len(nh2)) + nh2 + body2)
+    tx2 = Transcript(sdir)
+    _ = tx2.history_projection()
+    tx2.close()
+
+
+@pytest.mark.asyncio
+async def test_wave1_deferred_prefix_compact_reclaims_dead_bytes(tmp_path: Path) -> None:
+    sdir = tmp_path / "sessions" / SID
+    sdir.mkdir(parents=True, exist_ok=True)
+    jpath = sdir / "transcript.jsonl"
+    rows = [
+        {
+            "id": "d0",
+            "ts": 1.0,
+            "type": "message",
+            "payload": {"role": "user", "content": [{"type": "text", "text": "B" * (800 * 1024)}]},
+        },
+        {
+            "id": "d_dead",
+            "ts": 2.0,
+            "type": "custom",
+            "payload": {"custom_type": "subagent_roster", "details": {"blob": "A" * (300 * 1024)}},
+        },
+        {
+            "id": "d_keep",
+            "ts": 3.0,
+            "type": "custom",
+            "payload": {"custom_type": "subagent_roster", "details": {"blob": "small"}},
+        },
+        {
+            "id": "d1",
+            "ts": 4.0,
+            "type": "message",
+            "payload": {"role": "assistant", "content": [{"type": "text", "text": "anchor"}]},
+        },
+        {
+            "id": "cmp",
+            "ts": 5.0,
+            "type": "compaction",
+            "payload": {"summary": "s", "first_kept_entry_id": "d1"},
+        },
+        {
+            "id": "d2",
+            "ts": 6.0,
+            "type": "message",
+            "payload": {"role": "user", "content": [{"type": "text", "text": "tail"}]},
+        },
+    ]
+    jpath.write_text(
+        "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows), encoding="utf-8"
+    )
+    before = jpath.stat().st_size
+    tx = Transcript(sdir)
+    try:
+        assert tx._needs_idle_compact is True
+        est = tx.reclaimable_bytes()
+        assert est >= 300 * 1024
+        reclaimed = await tx.compact_file()
+        assert reclaimed == est
+        assert jpath.stat().st_size == before - reclaimed
+        assert tx._prefix is not None and tx._prefix.skip_bytes == 0
+    finally:
+        tx.close()
+    # Reopen warm from refreshed prefix sidecar and verify exact entry list.
+    tx_after = Transcript(sdir)
+    try:
+        assert [e.id for e in tx_after.entries()] == ["d0", "d_keep", "d1", "cmp", "d2"]
+        assert tx_after.has_entry("d0") and tx_after.has_entry("d_keep")
+        assert not tx_after.has_entry("d_dead")
+    finally:
+        tx_after.close()
+
+
+def test_wave1_checkpoint_manifest_memo_race_and_watermark_torn_tail(tmp_path: Path) -> None:
+    irm.reset_for_tests()
+    jpath = _make_sample_journal(tmp_path, turns=1)
+    idx1 = ti.refresh_index(tmp_path, SID)
+    assert idx1 is not None
+    assert irm.publish(tmp_path, SID, idx1) is not None
+    # Seed memo on tok1, then append new user turn so header(prefix_ok=True) returns stale.
+    assert irm.checkpoint_manifest(tmp_path, SID, prefix_ok=True).state == "ready"
+    with jpath.open("ab") as fh:
+        _write_row(
+            fh,
+            {
+                "id": "u_race",
+                "ts": 1760000999.0,
+                "type": "message",
+                "payload": {"role": "user", "content": [{"type": "text", "text": "race"}]},
+            },
+        )
+    orig_read = irm._read
+    published_tok2 = False
+
+    def racing_read(*args: Any, **kwargs: Any) -> Any:
+        nonlocal published_tok2
+        if not published_tok2:
+            published_tok2 = True
+            idx2 = ti.refresh_index(tmp_path, SID)
+            assert idx2 is not None
+            irm.publish(tmp_path, SID, idx2)
+        return orig_read(*args, **kwargs)
+
+    with patch.object(irm, "_read", side_effect=racing_read):
+        raced = irm.checkpoint_manifest(tmp_path, SID, prefix_ok=True)
+    assert raced.state == "ready"
+    assert any(c["id"] == "u_race" for c in raced.value["checkpoints"])
+
+    # Watermark torn trailing append preserves previous.sig["last_id"].
+    sid_long = "10a900000001"
+    sdir_long = tmp_path / "sessions" / sid_long
+    sdir_long.mkdir(parents=True, exist_ok=True)
+    lpath = sdir_long / "transcript.jsonl"
+    with lpath.open("wb") as fh:
+        _write_row(
+            fh,
+            {
+                "id": "lu0",
+                "ts": 1.0,
+                "type": "message",
+                "payload": {"role": "user", "content": [{"type": "text", "text": "hi"}]},
+            },
+        )
+        for i in range(280):
+            _write_row(
+                fh,
+                {
+                    "id": f"lc{i}",
+                    "ts": 2.0 + i,
+                    "type": "custom",
+                    "payload": {"custom_type": "session_spend.v1", "details": {"usd": 0.0}},
+                },
+            )
+    l_idx1 = ti.refresh_index(tmp_path, sid_long)
+    assert l_idx1 is not None and l_idx1.scan.watermark_offset is not None
+    assert l_idx1.sig["last_id"] == "lc279"
+    with lpath.open("ab") as fh:
+        fh.write(b'{"id":"torn","ts":999')
+    l_idx2 = ti._scan_incremental(lpath, l_idx1, None)
+    assert l_idx2.sig["last_id"] == "lc279"
+    assert l_idx2.coverage["last_id"] == "lc279"
+
+
+@pytest.mark.asyncio
+async def test_wave1_session_hydrates_before_message_start_and_emits_agent_end_on_fail(
+    tmp_path: Path,
+) -> None:
+    from local_operator.harness.types import AgentEndEvent, MessageStartEvent, ModelSpec
+    from local_operator.session.session import Session
+
+    sdir = tmp_path / "sessions" / SID
+    sdir.mkdir(parents=True, exist_ok=True)
+    (sdir / "transcript.jsonl").write_bytes(b"")
+    tx = Transcript(sdir)
+    assert tx._attachments is not None
+    img_ref = tx._attachments.put_bytes(_tiny_png_bytes(8, 8), "image/png")
+    assert img_ref is not None
+
+    async def noop_stream(*_a: Any, **_kw: Any):
+        if False:
+            yield None
+
+    spec = ModelSpec(
+        provider="test",
+        model_id="noop",
+        display_name="Noop",
+        context_window=8192,
+        max_output_tokens=1024,
+        supports_images=True,
+    )
+    sess = Session(
+        transcript=tx,
+        model=spec,
+        tools=[],
+        stream_fn=noop_stream,
+        system_blocks_provider=lambda: [],
+    )
+    wire_imgs: list[dict[str, Any]] = []
+    sess.subscribe(
+        lambda ev: wire_imgs.extend(
+            b
+            for b in ev.model_dump()["message"]["content"]
+            if isinstance(ev, MessageStartEvent)
+            and getattr(ev.message, "role", None) == "user"
+            and b.get("type") == "image"
+        )
+    )
+    deferred = ImageContent(
+        data="", mime_type="image/png", digest=img_ref.digest, byte_len=img_ref.bytes
+    )
+    admitted: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    with patch.object(sess, "_ensure_selected_model", new=AsyncMock(return_value=None)):
+        try:
+            await sess.prompt("hi", images=[deferred], admitted=admitted)
+        except Exception:
+            pass
+    assert admitted.done()
+    assert wire_imgs and len(wire_imgs[0]["data"]) > 0
+    tx.close()
+
+    # Post-admission failure in _ensure_selected_model emits terminal AgentEndEvent.
+    sdir2 = tmp_path / "sessions" / "fa1100000001"
+    sdir2.mkdir(parents=True, exist_ok=True)
+    (sdir2 / "transcript.jsonl").write_bytes(b"")
+    tx2 = Transcript(sdir2)
+    sess2 = Session(
+        transcript=tx2,
+        model=spec,
+        tools=[],
+        stream_fn=noop_stream,
+        system_blocks_provider=lambda: [],
+    )
+    events: list[Any] = []
+    sess2.subscribe(events.append)
+    adm2: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    with patch.object(sess2, "_ensure_selected_model", side_effect=RuntimeError("boom")):
+        with pytest.raises(RuntimeError, match="boom"):
+            await sess2.prompt("fail", admitted=adm2)
+    tx2.close()
+    assert adm2.done()
+    end_events = [e for e in events if isinstance(e, AgentEndEvent)]
+    assert end_events and end_events[-1].error == "boom"

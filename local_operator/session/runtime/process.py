@@ -5682,6 +5682,8 @@ async def _run_owner_prompt(
     file_refs = list(getattr(line, "file_refs", ()) or ())
     if file_refs and "files" in parameters:
         fields["files"] = file_refs
+    from local_operator.session.errors import AttachmentMissing
+
     try:
         if live and getattr(line, "mode", "") == "steer":
             # A LIVE-QUEUED STEER: the user's mid-turn message that the busy
@@ -5708,6 +5710,19 @@ async def _run_owner_prompt(
             # dropping it is worse than a duplicate it cannot be compared
             # against.
             await run(line.text, **fields)
+        return
+    except (AttachmentMissing, ValueError) as exc:
+        if not image_refs:
+            raise
+        # A vanished or invalid spooled image ref is permanent; consume this row
+        # with an error log so it never wedges subsequent inbox rows in a loop.
+        logger.error(
+            "spooled OWNER message %s dropped: unrecoverable image attachment (%s)",
+            command_id or "<no id>",
+            exc,
+        )
+        if command_id:
+            seen.add(command_id)
         return
     except RuntimeError as error:
         # STRUCTURALLY, with the old sentence as the cross-build fallback: the
@@ -5757,9 +5772,18 @@ async def _run_owner_prompt(
             "spooled prompt %s arrived mid-turn; joining the turn in flight",
             command_id or "<no id>",
         )
-        await cast(Callable[..., Awaitable[Any]], steer)(
-            line.text, command_id=command_id or None, **steer_fields
-        )
+        try:
+            await cast(Callable[..., Awaitable[Any]], steer)(
+                line.text, command_id=command_id or None, **steer_fields
+            )
+        except (AttachmentMissing, ValueError) as exc:
+            if not image_refs:
+                raise
+            logger.error(
+                "spooled OWNER steer %s dropped: unrecoverable image attachment (%s)",
+                command_id or "<no id>",
+                exc,
+            )
         if command_id:
             seen.add(command_id)
 

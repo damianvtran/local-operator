@@ -377,9 +377,11 @@ class AttachmentStore:
         digest = hexdigest[:_DIGEST_CHARS]
         existing = self._content_path(digest)
         content = existing if existing.exists() else self._write_content_path(digest)
-        meta_path = self._meta_path(digest)
-        if not meta_path.exists():
-            meta_path = self._write_meta_path(digest)
+        # Keep the `.json` sidecar co-located with an already-present `.bin` so
+        # flat/sharded mixed layouts stay readable by ``has(digest)``.
+        meta_path = (
+            content.with_suffix(".json") if existing.exists() else self._write_meta_path(digest)
+        )
         try:
             content.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             if content.exists():

@@ -12033,7 +12033,9 @@ class OperatorApp(App[None]):
         self._restate_composer_refusal()
         return True
 
-    def _select_sidebar_session(self, session_id: str) -> asyncio.Task[None] | None:
+    def _select_sidebar_session(
+        self, session_id: str, *, cancel_session_workers: bool = True
+    ) -> asyncio.Task[None] | None:
         """Start a sidebar navigation to ``session_id`` — the ONE way to switch.
 
         Extracted so the notification-click path (:meth:`viewer_resume_session`)
@@ -12081,7 +12083,8 @@ class OperatorApp(App[None]):
                 # starts a preparation, so leaving it set commits to nothing.
                 self._sidebar_navigation.intend(session_id)
                 return None
-        self._sidebar_prior_workers.update(self.workers.cancel_group(self, "session"))
+        if cancel_session_workers:
+            self._sidebar_prior_workers.update(self.workers.cancel_group(self, "session"))
         return self._sidebar_navigation.select(session_id)
 
     def _apply_sidebar_settings(self) -> None:
@@ -19461,7 +19464,9 @@ class OperatorApp(App[None]):
                         getattr(cached_src.session, "frontend_state", None), "pending_gate", None
                     )
                     if self._sidebar_presentation_current(cached_pres, cached_src, gate):
-                        task = self._select_sidebar_session(concrete)
+                        # ``_resolve_and_resume`` already runs inside ``group="session"``;
+                        # skip cancelling our own worker group before awaiting the swap.
+                        task = self._select_sidebar_session(concrete, cancel_session_workers=False)
                         if task is not None:
                             await task
                         return
@@ -48794,13 +48799,19 @@ class OperatorApp(App[None]):
             # Optimistically reflect the chosen model/effort chip on viewers
             # right away; the next ``frontend_update`` / ``settings_result``
             # from the owner reconciles or reverts it authoritatively.
-            if not write_only and _is_viewer(session):
+            if (
+                not write_only
+                and _is_viewer(session)
+                and getattr(session, "_client", None) is not None
+            ):
                 optimistic_spec = self._spec_with_chosen_fast_mode(live_spec)
                 optimistic_label = f"{optimistic_spec.provider}/{optimistic_spec.model_id}"
                 optimistic_effort = getattr(optimistic_spec, "reasoning_effort", None) or ""
                 self._status.update(
                     model_label=optimistic_label,
-                    model_name=optimistic_spec.model_id,
+                    model_name=(
+                        getattr(optimistic_spec, "display_name", None) or optimistic_spec.model_id
+                    ),
                     effort=str(optimistic_effort),
                     fast=_fast_label(session),
                     saver=_saver_label(session),
@@ -49492,7 +49503,7 @@ class OperatorApp(App[None]):
         # which `hasattr(set_model)` alone does not establish.
         landed = getattr(_model_spec(session), "reasoning_effort", None) == level
         if self._status is not None:
-            if not landed and _is_viewer(session):
+            if not landed and _is_viewer(session) and getattr(session, "_client", None) is not None:
                 # Optimistic effort chip pending authoritative ``frontend_update``
                 # / ``settings_result`` from the owner runtime.
                 self._status.update(effort=str(level or ""))

@@ -146,6 +146,18 @@ def _read_tail_sha256(handle: BinaryIO, prefix_end: int) -> tuple[int, str]:
     return tail_len, hashlib.sha256(tail).hexdigest()
 
 
+def _is_wire_entry(item: Any) -> bool:
+    return (
+        isinstance(item, list)
+        and len(item) == 4
+        and isinstance(item[0], str)
+        and isinstance(item[1], (int, float))
+        and not isinstance(item[1], bool)
+        and isinstance(item[2], str)
+        and isinstance(item[3], dict)
+    )
+
+
 def decode_residue_entries(
     residue_zlib: bytes,
     factory: Callable[[str, float, str, dict[str, Any]], Any],
@@ -158,6 +170,8 @@ def decode_residue_entries(
         raise ValueError("corrupt prefix residue payload")
     out: list[Any] = []
     for item in raw_list:
+        if not _is_wire_entry(item):
+            raise ValueError("corrupt prefix residue wire entry")
         out.append(factory(item[0], float(item[1]), item[2], item[3]))
     return out
 
@@ -378,8 +392,13 @@ def load_prefix_cache(
         _note_mismatch(cache_path, "tail_sha256_mismatch")
         return None
 
-    # Fast witness check 3: final prefix row parses to last_prefix_id.
+    # Integrity check of sidecar body BEFORE trusting offsets/lengths to seek
+    # or read from the journal (prevents corrupt huge ``last_len`` reads).
     mv = memoryview(raw)
+    if (zlib.crc32(mv[body_start:]) & 0xFFFFFFFF) != expected_crc:
+        _note_mismatch(cache_path, "body_crc32_mismatch")
+        return None
+
     pos = body_start
     off_view = mv[pos : pos + off_len]
     pos += off_len
@@ -393,9 +412,11 @@ def load_prefix_cache(
     pos += meta_z_len
     res_z_bytes = raw[pos : pos + res_z_len]
 
+    # Fast witness check 3: final prefix row parses to last_prefix_id (bounded read).
+    max_witness_line_bytes = 16 * 1024 * 1024
     (last_off,) = struct.unpack_from("<Q", off_view, off_len - 8)
     (last_len,) = struct.unpack_from("<Q", len_view, len_len - 8)
-    if last_len == 0 or last_off + last_len > prefix_end:
+    if last_len == 0 or last_len > max_witness_line_bytes or last_off + last_len > prefix_end:
         _note_mismatch(cache_path, "last_row_bounds")
         return None
     try:
@@ -410,11 +431,6 @@ def load_prefix_cache(
         return None
     if not isinstance(last_obj, dict) or last_obj.get("id") != last_prefix_id:
         _note_mismatch(cache_path, "last_id_mismatch")
-        return None
-
-    # Integrity check of sidecar body before hydrating arrays/dicts.
-    if (zlib.crc32(mv[body_start:]) & 0xFFFFFFFF) != expected_crc:
-        _note_mismatch(cache_path, "body_crc32_mismatch")
         return None
 
     try:
@@ -440,23 +456,61 @@ def load_prefix_cache(
         if not isinstance(meta, dict):
             _note_mismatch(cache_path, "bad_meta")
             return None
+        compactions_raw = meta["compactions"]
+        residue_index_raw = meta["residue_index"]
+        injection_ids_raw = meta["injection_ids"]
+        admitted_ids_raw = meta["admitted_command_ids"]
+        latest_by_type_raw = meta["latest_by_type"]
+        latest_custom_raw = meta["latest_custom_entries"]
+        latest_user_raw = meta.get("latest_user")
+        if (
+            not isinstance(compactions_raw, list)
+            or not all(_is_wire_entry(c) for c in compactions_raw)
+            or not isinstance(residue_index_raw, list)
+            or not all(isinstance(i, int) and not isinstance(i, bool) for i in residue_index_raw)
+            or not isinstance(injection_ids_raw, list)
+            or not all(isinstance(x, str) for x in injection_ids_raw)
+            or not isinstance(admitted_ids_raw, list)
+            or not all(isinstance(x, str) for x in admitted_ids_raw)
+            or not isinstance(latest_by_type_raw, dict)
+            or not all(
+                isinstance(k, str) and _is_wire_entry(v) for k, v in latest_by_type_raw.items()
+            )
+            or not isinstance(latest_custom_raw, dict)
+            or not all(
+                isinstance(k, str) and _is_wire_entry(v) for k, v in latest_custom_raw.items()
+            )
+            or (latest_user_raw is not None and not _is_wire_entry(latest_user_raw))
+        ):
+            _note_mismatch(cache_path, "bad_meta_shape")
+            return None
+        # Validate zlib framing eagerly on load so a valid-CRC32 sidecar with
+        # corrupt ``residue_z`` falls back to cold scan instead of crashing
+        # lazily during ``history_projection()``.
+        if res_z_bytes:
+            res_raw = zlib.decompress(res_z_bytes)
+            if len(res_raw) <= 4 * 1024 * 1024:
+                res_list = json.loads(res_raw)
+                if not isinstance(res_list, list) or not all(_is_wire_entry(x) for x in res_list):
+                    _note_mismatch(cache_path, "bad_residue_shape")
+                    return None
         return LoadedPrefix(
             offsets=offsets,
             lengths=lengths,
             ts=ts,
             ids=ids,
-            compactions=list(meta["compactions"]),
-            residue_index=list(meta["residue_index"]),
+            compactions=list(compactions_raw),
+            residue_index=list(residue_index_raw),
             residue_zlib=res_z_bytes,
-            injection_ids=set(meta["injection_ids"]),
+            injection_ids=set(injection_ids_raw),
             has_message=bool(meta["has_message"]),
             has_assistant=bool(meta["has_assistant"]),
             has_non_bookkeeping=bool(meta["has_non_bookkeeping"]),
             has_channel_activity=bool(meta["has_channel_activity"]),
-            latest_by_type=dict(meta["latest_by_type"]),
-            latest_custom_entries=dict(meta["latest_custom_entries"]),
-            latest_user=meta.get("latest_user"),
-            admitted_command_ids=set(meta["admitted_command_ids"]),
+            latest_by_type=dict(latest_by_type_raw),
+            latest_custom_entries=dict(latest_custom_raw),
+            latest_user=latest_user_raw,
+            admitted_command_ids=set(admitted_ids_raw),
             prefix_end=prefix_end,
             identity=(ino, dev),
             skip_bytes=int(meta["skip_bytes"]),
@@ -464,6 +518,6 @@ def load_prefix_cache(
             first_context_tokens=int(meta.get("first_context_tokens", 0)),
             last_prefix_id=last_prefix_id,
         )
-    except (KeyError, TypeError, ValueError, UnicodeDecodeError, zlib.error):
+    except (KeyError, TypeError, ValueError, UnicodeDecodeError, struct.error, zlib.error):
         _note_mismatch(cache_path, "decode_error")
         return None

@@ -11379,10 +11379,16 @@ class AttachedSession:
             except (ConnectionError, TimeoutError):
                 pending().pop(request_id, None)
                 logger.debug("attach: model switch to %s not answered", label, exc_info=True)
+                store = self.__dict__.get("_frontend_store")
+                if store is not None and hasattr(store, "replace_and_notify"):
+                    store.replace_and_notify(store.state)
                 return
             except Exception as exc:  # noqa: BLE001 — the refusal IS the notice
                 if pending().pop(request_id, None) is None:
                     return  # the outcome push already reported it
+                store = self.__dict__.get("_frontend_store")
+                if store is not None and hasattr(store, "replace_and_notify"):
+                    store.replace_and_notify(store.state)
                 self._deliver(
                     _settings_notice(
                         _nt.model_switch_refused(model=label, reason=str(exc)), kind="error"

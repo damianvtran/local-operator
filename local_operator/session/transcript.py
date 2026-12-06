@@ -925,7 +925,10 @@ class _PrefixSink:
         sink.residue_bytes = loaded.residue_bytes
         sink.first_context_tokens = loaded.first_context_tokens
         sink.admitted_command_ids = loaded.admitted_command_ids
-        sink._sources = ()
+        from local_operator.community.taint import entry_is_community_source
+        from local_operator.harness.bridge_egress import entry_is_taint_source
+
+        sink._sources = (entry_is_taint_source, entry_is_community_source)
         return sink
 
     def observe(self, entry: TranscriptEntry, offset: int, length: int) -> None:
@@ -5359,7 +5362,11 @@ class Transcript:
         loaded = prefix_cache.load_prefix_cache(cache_path, handle, st)
         if loaded is None:
             return False
-        sink = _PrefixSink.from_loaded(loaded)
+        try:
+            sink = _PrefixSink.from_loaded(loaded)
+        except (KeyError, TypeError, ValueError, IndexError):
+            self._reset_loaded_state()
+            return False
         handle.seek(loaded.prefix_end)
         suffix_entries: list[TranscriptEntry | None] = []
         newest_suffix_collapsible: dict[str, tuple[int, int]] = {}
@@ -5423,7 +5430,7 @@ class Transcript:
             if cmd_id is not None:
                 self._admitted_command_ids.add(cmd_id)
             self._entries.append(item)
-        self._load_collapsed_bytes = suffix_dead_bytes
+        self._load_collapsed_bytes = sink.skip_bytes + suffix_dead_bytes
         if policy == "defer":
             self._needs_idle_compact = True
         if saw_compaction_in_suffix:
@@ -5508,7 +5515,8 @@ class Transcript:
                         _reg, old_slot, old_res, old_len, _old_id = prev
                         dropped_prefix_slots.add(old_slot)
                         prefix_dead_bytes += old_len
-                        sink.residue_bytes = max(0, sink.residue_bytes - old_len)
+                        if old_res >= 0:
+                            sink.residue_bytes = max(0, sink.residue_bytes - old_len)
                         if old_res >= 0 and sink._residue_cache is not None:
                             # Immediately release superseded payload from RAM.
                             sink._residue_cache[old_res] = TranscriptEntry(
@@ -5541,7 +5549,8 @@ class Transcript:
                         if old_reg == 0:
                             dropped_prefix_slots.add(old_slot)
                             prefix_dead_bytes += old_len
-                            sink.residue_bytes = max(0, sink.residue_bytes - old_len)
+                            if old_res >= 0:
+                                sink.residue_bytes = max(0, sink.residue_bytes - old_len)
                             if old_res >= 0 and sink._residue_cache is not None:
                                 sink._residue_cache[old_res] = TranscriptEntry(
                                     id="", ts=0.0, type=ENTRY_CUSTOM, payload={}
@@ -5591,7 +5600,7 @@ class Transcript:
             if cmd_id is not None:
                 self._admitted_command_ids.add(cmd_id)
             self._entries.append(item)
-        self._load_collapsed_bytes = suffix_dead_bytes
+        self._load_collapsed_bytes = prefix_dead_bytes + suffix_dead_bytes
         if policy == "defer":
             self._needs_idle_compact = True
         return True
@@ -6535,10 +6544,17 @@ class Transcript:
             # applied ABOVE, so the worker serializes the marked list.
             payload, reclaimed = await asyncio.to_thread(self._render_folded, folded, before)
             # I2: a lazily dropped prefix is NOT rendered from memory (it is not
-            # there); its bytes are copied through verbatim ahead of ``payload``,
-            # so they still count toward the new file's size.
-            prefix_end = self._prefix.prefix_end if self._prefix is not None else 0
-            reclaimed -= prefix_end
+            # there). When ``skip_bytes == 0``, copy ``[0, prefix_end)`` verbatim;
+            # when superseded collapsible rows sit inside the prefix (deferred
+            # idle compaction), stream only the surviving ``(offset, length)``
+            # spans so dead prefix bytes are actually reclaimed on disk.
+            prefix = self._prefix
+            prefix_end = prefix.prefix_end if prefix is not None else 0
+            filter_prefix = prefix is not None and prefix.skip_bytes > 0
+            kept_prefix_bytes = (
+                sum(prefix.lengths) if (filter_prefix and prefix is not None) else prefix_end
+            )
+            reclaimed -= kept_prefix_bytes
             if reclaimed < min_reclaim_bytes:
                 return 0
             # The replace is a filesystem side effect too. A cancellation
@@ -6549,11 +6565,14 @@ class Transcript:
             # shape (one argument) is unchanged for patched replacements.
             # Two typed calls rather than a ``(str, int)`` / ``(str,)`` tuple
             # splat, which the type checker could only see as ``str | int``.
-            replace = (
-                asyncio.to_thread(self._replace_file, payload, prefix_end)
-                if prefix_end
-                else asyncio.to_thread(self._replace_file, payload)
-            )
+            if filter_prefix:
+                replace = asyncio.to_thread(
+                    self._replace_file, payload, prefix_end, filter_prefix=True
+                )
+            elif prefix_end:
+                replace = asyncio.to_thread(self._replace_file, payload, prefix_end)
+            else:
+                replace = asyncio.to_thread(self._replace_file, payload)
             worker = asyncio.create_task(replace)
             cancelled = False
             while True:
@@ -6626,7 +6645,9 @@ class Transcript:
         payload = "".join(entry.to_json() + "\n" for entry in folded)
         return payload, before - len(payload.encode("utf-8"))
 
-    def _replace_file(self, payload: str, prefix_end: int = 0) -> None:
+    def _replace_file(
+        self, payload: str, prefix_end: int = 0, *, filter_prefix: bool = False
+    ) -> None:
         """Write the compacted transcript beside the old one and move it over.
 
         Worker-thread half of :meth:`compact_file`. Crash safety is the whole
@@ -6634,26 +6655,67 @@ class Transcript:
         interrupted compaction leaves the original transcript readable.
 
         ``prefix_end`` > 0 (a lazily dropped prefix): bytes ``[0, prefix_end)``
-        of the CURRENT journal are copied first, verbatim and in chunks, so the
-        prefix is byte-identical at offset 0 and its row index stays valid (I2).
-        The source is verified to be the file the index describes (I5); after
-        the rename the index adopts the new inode, and the first suffix byte is
-        re-checked to start a row.
+        of the CURRENT journal are copied first — verbatim when
+        ``filter_prefix=False``, or coalesced surviving ``(offset, length)``
+        spans when ``filter_prefix=True`` (reclaiming superseded collapsible
+        custom rows from the prefix without loading rows into RAM). After the
+        rename the index adopts the new inode (and updated offsets/sidecar when
+        filtered), and the first suffix byte is re-checked to start a row.
         """
+        from array import array
+
         tmp = self.path.with_suffix(self.path.suffix + ".compact")
+        new_offsets: Any = None
+        new_prefix_end = prefix_end
         try:
             with tmp.open("wb") as sink:
                 _keep_private(sink.fileno())
                 if prefix_end:
                     with self.path.open("rb") as source:
                         self._verify_prefix_source(source)
-                        remaining = prefix_end
-                        while remaining:
-                            chunk = source.read(min(remaining, 1 << 20))
-                            if not chunk:
-                                raise _StalePrefix(f"{self.path}: journal shorter than its prefix")
-                            sink.write(chunk)
-                            remaining -= len(chunk)
+                        if filter_prefix and self._prefix is not None:
+                            new_offsets = array("Q")
+                            new_prefix_end = 0
+                            span_start = -1
+                            span_len = 0
+
+                            def _flush_span() -> None:
+                                nonlocal span_start, span_len
+                                if span_len <= 0:
+                                    return
+                                source.seek(span_start)
+                                rem = span_len
+                                while rem:
+                                    chunk = source.read(min(rem, 1 << 20))
+                                    if not chunk:
+                                        raise _StalePrefix(
+                                            f"{self.path}: journal shorter than its prefix"
+                                        )
+                                    sink.write(chunk)
+                                    rem -= len(chunk)
+                                span_start = -1
+                                span_len = 0
+
+                            for off, length in zip(self._prefix.offsets, self._prefix.lengths):
+                                new_offsets.append(new_prefix_end)
+                                new_prefix_end += length
+                                if span_len > 0 and off == span_start + span_len:
+                                    span_len += length
+                                else:
+                                    _flush_span()
+                                    span_start = off
+                                    span_len = length
+                            _flush_span()
+                        else:
+                            remaining = prefix_end
+                            while remaining:
+                                chunk = source.read(min(remaining, 1 << 20))
+                                if not chunk:
+                                    raise _StalePrefix(
+                                        f"{self.path}: journal shorter than its prefix"
+                                    )
+                                sink.write(chunk)
+                                remaining -= len(chunk)
                 sink.write(payload.encode("utf-8"))
                 if prefix_end:
                     sink.flush()
@@ -6665,10 +6727,26 @@ class Transcript:
         if prefix_end and self._prefix is not None:
             stat = os.stat(self.path)
             self._prefix.identity = (stat.st_ino, stat.st_dev)
+            if new_offsets is not None:
+                self._prefix.offsets = new_offsets
+                self._prefix.prefix_end = new_prefix_end
+                self._prefix.skip_bytes = 0
             with self.path.open("rb") as check:
-                check.seek(prefix_end)
+                check.seek(new_prefix_end)
                 if payload and not check.read(7) == b'{"id":"':
                     raise _StalePrefix(f"{self.path}: suffix did not land at the prefix end")
+                if new_offsets is not None:
+                    from local_operator.session import prefix_cache
+
+                    cache_path = prefix_cache.cache_path_for_session_dir(self.directory)
+                    if cache_path is not None:
+                        prefix_cache.save_prefix_cache(
+                            cache_path,
+                            check,
+                            self._prefix,
+                            self._admitted_command_ids,
+                            self._first_context_tokens,
+                        )
 
     def flush(self) -> None:
         """Writes are flushed per append; provided for dispose() symmetry."""
