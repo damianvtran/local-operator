@@ -2883,6 +2883,13 @@ class ToolContext(BaseModel):
     # 2026-11-20: 11 such fetches across three arms). ``True`` by default so
     # every host that does not derive it keeps today's footer.
     spill_readable: bool = True
+    #: Whether ``bash`` may detach commands into background jobs (explicit
+    #: ``background=true`` or ``bash.auto_background_seconds``). ``True`` by
+    #: default for standalone/interactive contexts; DERIVED from the live
+    #: inventory in ``Session._build_tool_context`` (``"jobs" in active tools``)
+    #: so sessions without ``jobs`` run ``bash`` synchronously up to ``timeout``
+    #: and never detach commands into unreachable background jobs.
+    allow_background_jobs: bool = True
     # The user's persistent agent registry (``local_operator.agents``), behind
     # the ``agent`` tool and behind role resolution for ``task(agent=...)``.
     # Typed ``Any`` because that module is heavy (dill, yaml, the whole agent

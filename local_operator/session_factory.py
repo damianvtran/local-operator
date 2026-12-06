@@ -2213,6 +2213,15 @@ class _KnowledgeHooks:
     #: default, and the answer for anyone signed out or outside a team-plan
     #: org — means the org-hub trigger never fires.
     org_hub_available: bool = False
+    #: Whether automatic interactive ``<guides>`` / ``<skills>`` /
+    #: ``<resource_recommendations>`` catalogs are included in the system prompt.
+    #: ``False`` suppresses them for headless/SDK workers while keeping deferred
+    #: ``<mcps>`` discovery and ``spill://``/``scratchpad://``/``tool://`` working.
+    include_resources_catalog: bool = True
+    #: Configured MCP servers whose tools are deferred (``preload_tools=False``).
+    #: Used when ``include_resources_catalog=False`` so ``<mcps>`` discovery only
+    #: ships when at least one deferred MCP server exists.
+    deferred_mcp_server_names: tuple[str, ...] = ()
     #: The classification seam (docs/design/classification-layer.md §7): an
     #: object exposing ``async recommend_resources(request) -> Recommendation``.
     #: ONE method — the seam used to publish ``notice(recommendation)`` as well, and
@@ -2492,7 +2501,8 @@ def _seed_mcp_routing(hooks: _KnowledgeHooks, cwd: str, *, world_root: Path | No
         from local_operator.mcp.config import load_all_mcp_configs
         from local_operator.mcp.resources import render_mcp_suggestions
 
-        names = tuple(load_all_mcp_configs(cwd, boundary=world_root)[0])
+        configs, _sources = load_all_mcp_configs(cwd, boundary=world_root)
+        names = tuple(configs)
         hooks.mcp_catalogue = lambda query: render_mcp_suggestions(names, query)
         # Published for the classification roster, which needs a server's NAME
         # (plus the harness-owned capability hint) as a candidate. Set beside the
@@ -2500,6 +2510,9 @@ def _seed_mcp_routing(hooks: _KnowledgeHooks, cwd: str, *, world_root: Path | No
         # any connection work, so a first-turn classification is complete on a
         # cold cache.
         hooks.mcp_server_names = names
+        hooks.deferred_mcp_server_names = tuple(
+            name for name, cfg in configs.items() if not bool(getattr(cfg, "preload_tools", False))
+        )
     except Exception:  # noqa: BLE001 — MCP hints remain optional enrichment
         logger.debug("early MCP name discovery failed", exc_info=True)
 
@@ -4609,6 +4622,22 @@ async def _select_knowledge_block(
     active_routing_query = (
         routing_query if routing_query and not _is_verifier_challenge_text(routing_query) else ""
     )
+    if not hooks.include_resources_catalog:
+        # Headless/SDK opt-out: suppress automatic interactive <guides>,
+        # <skills>, and <resource_recommendations> injection while preserving
+        # <mcps> discovery when deferred (non-preloaded) MCP servers exist.
+        sections: list[str] = []
+        if hooks.mcp_catalogue is not None and hooks.deferred_mcp_server_names:
+            catalogue = hooks.mcp_catalogue(active_routing_query)
+            if catalogue:
+                sections.append(catalogue)
+        hooks.frozen_block = "\n\n".join(sections)
+        hooks.frozen_compaction_id = compaction_id
+        hooks.frozen_task_id = task_id
+        hooks.frozen_query = query
+        hooks.knowledge_fingerprint = fingerprint
+        hooks.superseded_block = ""
+        return hooks.frozen_block
     inline_ui_ok = _resolve_inline_ui_eligible(hooks)
     tool_names = hooks.tool_names
 
@@ -5119,6 +5148,7 @@ def _make_system_blocks_provider(
             # rename back (one positive line ships).
             setattr(provider, "cos_identity_name", identity_name)
         renamed_to = live_name if identity_name and live_name != identity_name else ""
+        has_deferred_mcps = bool(hooks.deferred_mcp_server_names)
         key = (
             renamed_to,
             knowledge_block,
@@ -5136,6 +5166,8 @@ def _make_system_blocks_provider(
             tuple((tool.name, tool.description) for tool in current_tools),
             has_notify,
             has_bridge,
+            hooks.include_resources_catalog,
+            has_deferred_mcps,
         )
         # ``deferred_tools`` is deliberately NOT passed here and NOT part of
         # ``key``: this render is the CACHED head only, and the session
@@ -5144,6 +5176,14 @@ def _make_system_blocks_provider(
         # deferral state into a cache key that has no way to see an activation.
         if key == cached_key:
             return list(cached_blocks)
+        resource_catalog_kwargs: dict[str, Any] = (
+            {
+                "include_resources_catalog": False,
+                "has_deferred_mcps": has_deferred_mcps,
+            }
+            if not hooks.include_resources_catalog
+            else {}
+        )
         cached_blocks = build_system_blocks(
             current_tools,
             knowledge_block,
@@ -5172,6 +5212,7 @@ def _make_system_blocks_provider(
             host_has_console=host_has_console,
             identity_name=identity_name,
             renamed_to=renamed_to,
+            **resource_catalog_kwargs,
         )
         cached_key = key
         return list(cached_blocks)
@@ -5810,6 +5851,7 @@ async def _prepare(
     defer_index_build: bool = False,
     has_local_foreground_input: Callable[[], bool] | None = None,
     include_tool_intent: bool = True,
+    include_resources_catalog: bool = True,
 ) -> _SessionPlan:
     """Shared wiring core used by :func:`create_session` and
     :func:`build_initial_blocks`. Returns the Session kwargs plus the blocks
@@ -6137,31 +6179,42 @@ async def _prepare(
     config_dir = Path(agent_registry.config_dir)
     effective_cwd = cwd if cwd is not None else os.getcwd()
     knowledge_warnings: list[str] = []
-    hooks = await _setup_knowledge(
-        config_dir,
-        agent_registry,
-        knowledge_warnings,
-        effective_cwd,
-        world_root=world_root,
-        defer_index_build=defer_index_build,
-    )
-    if transcript_dir.parent.name == "sessions":
-        from local_operator.resume import read_session_attachment
+    if include_resources_catalog:
+        hooks = await _setup_knowledge(
+            config_dir,
+            agent_registry,
+            knowledge_warnings,
+            effective_cwd,
+            world_root=world_root,
+            defer_index_build=defer_index_build,
+        )
+        if transcript_dir.parent.name == "sessions":
+            from local_operator.resume import read_session_attachment
 
-        hooks.skill_manifest_dir = transcript_dir
-        attachment = read_session_attachment(transcript_dir)
-        if attachment is not None and attachment.skill_manifest_pinned:
-            hooks.pinned_skill_manifest = attachment.skill_manifest
-    # Configuration discovery is local filesystem work and must precede the
-    # first prompt. The TUI deliberately defers live MCP connections; deriving
-    # names only from the eventual manager let the knowledge block freeze empty
-    # before that background task won the race.
-    _seed_mcp_routing(hooks, effective_cwd, world_root=world_root)
-    # The classification seam, built here because the package's cold import must
-    # not land inside a turn (see ``_attach_classification``). Built unless
-    # values.classification.auto is explicitly off — the default is ON, so the
-    # import happens for a stock install.
-    _attach_classification(hooks, config_manager, knowledge_warnings)
+            hooks.skill_manifest_dir = transcript_dir
+            attachment = read_session_attachment(transcript_dir)
+            if attachment is not None and attachment.skill_manifest_pinned:
+                hooks.pinned_skill_manifest = attachment.skill_manifest
+        # Configuration discovery is local filesystem work and must precede the
+        # first prompt. The TUI deliberately defers live MCP connections; deriving
+        # names only from the eventual manager let the knowledge block freeze empty
+        # before that background task won the race.
+        _seed_mcp_routing(hooks, effective_cwd, world_root=world_root)
+        # The classification seam, built here because the package's cold import must
+        # not land inside a turn (see ``_attach_classification``). Built unless
+        # values.classification.auto is explicitly off — the default is ON, so the
+        # import happens for a stock install.
+        _attach_classification(hooks, config_manager, knowledge_warnings)
+    else:
+        # Headless/SDK opt-out: skip interactive skill/guide discovery, embedding
+        # index builds, and resource-recommendation classification while keeping
+        # MCP server discovery intact for deferred ``<mcps>`` servers.
+        hooks = _KnowledgeHooks(
+            skill_config_dir=config_dir,
+            world_root=world_root,
+            include_resources_catalog=False,
+        )
+        _seed_mcp_routing(hooks, effective_cwd, world_root=world_root)
     for warning in knowledge_warnings:
         print(f"\033[1;33mWarning: {warning}\033[0m", file=sys.stderr)
 
@@ -6378,6 +6431,10 @@ async def _prepare(
         tool_context.ancestor_session_ids = ()
         tool_context.bind_bridge_roster_root(roster_root_id, ())
     construction_tools: frozenset[str] | None = getattr(args, "construction_tools", None)
+    if construction_tools is not None and "jobs" not in construction_tools:
+        # Declared inventory omits ``jobs``: build ``bash`` without its
+        # ``background`` parameter right from construction.
+        tool_context.allow_background_jobs = False
     # Filter the usual build order, not the declaration order (wire/cache
     # identity). An MCP-only declaration builds zero builtins, not defaults.
     # Pass include_intent only when opted out so tests patching create_tools
@@ -6548,6 +6605,8 @@ async def _prepare(
         # Omitted on the default ``True`` path so existing callers' kwargs
         # snapshots stay identical; ``Session`` defaults to ``True``.
         session_kwargs["include_tool_intent"] = False
+    if not include_resources_catalog:
+        session_kwargs["include_resources_catalog"] = False
     # H5 (Team Bridge): the runtime resolved above is the same object the tool
     # table was built against. It is attached to EVERY writer session of the
     # enrolled owner: the collaboration surface (directory/dm/channel_post and
@@ -7203,7 +7262,18 @@ async def wire_mcp_into_session(
     # cannot leave the catalogue naming a server the roster does not offer. The
     # roster's cache key includes these names, so the refresh is what rebuilds
     # it.
-    knowledge_hooks.mcp_server_names = tuple(manager.get_all_server_names())
+    all_server_names = tuple(manager.get_all_server_names())
+    knowledge_hooks.mcp_server_names = all_server_names
+    get_server_cfg = getattr(manager, "get_server_config", None)
+    knowledge_hooks.deferred_mcp_server_names = tuple(
+        name
+        for name in all_server_names
+        if not bool(
+            getattr(
+                get_server_cfg(name) if callable(get_server_cfg) else None, "preload_tools", False
+            )
+        )
+    )
 
     def on_tools_changed(new_mcp_tools: list[AgentTool]) -> None:
         # Reconnects and tools/list_changed can replace AgentTool objects. Keep
@@ -7687,6 +7757,7 @@ async def create_session(
     mcp_publication_gate: "PublicationGate | None" = None,
     owner_prompt_consent: bool = False,
     include_tool_intent: bool = True,
+    include_resources_catalog: bool = True,
 ) -> "SessionProtocol":
     """Build a fully-wired harness session from parsed CLI args.
 
@@ -7876,6 +7947,7 @@ async def create_session(
         defer_index_build=defer_mcp_wiring,
         has_local_foreground_input=has_local_foreground_input,
         include_tool_intent=include_tool_intent,
+        **({"include_resources_catalog": False} if not include_resources_catalog else {}),
     )
     if owner_prompt_consent:
         # Only the hosts that put a person in front of the session (the CLI

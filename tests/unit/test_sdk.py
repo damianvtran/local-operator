@@ -1008,6 +1008,7 @@ async def test_spawn_resume_skips_the_warm_step(
         {"goal": "finish"},
         {"respect_tool_deferral": True},
         {"include_tool_intent": False},
+        {"include_resources_catalog": False},
         {"approvals": ApprovalPolicy.auto()},
         {"yolo": True, "approvals": ApprovalPolicy.auto()},
         {"mcp_ready_timeout_s": None},
@@ -1340,6 +1341,177 @@ async def test_attach_returns_the_viewer_and_cold_ids_get_a_remedy(
             mode="attach",
         ):
             pass
+
+    with pytest.raises(SessionSpecError, match="include_resources_catalog"):
+        async with sdk.open_session(
+            SessionSpec(include_resources_catalog=False).with_resume("abc"),
+            roots=scratch,
+            mode="attach",
+        ):
+            pass
+
+
+@pytest.mark.asyncio
+async def test_open_session_include_resources_catalog_and_sync_bash_without_jobs(
+    scratch: SessionRoots, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``SessionSpec(include_resources_catalog=False)`` suppresses interactive
+    ``<guides>``/``<skills>``/``<resource_recommendations>`` catalogs and
+    ``guide://``/``skill://`` directives while keeping ``read('spill://...')``,
+    ``read('scratchpad://...')``, and deferred ``<mcps>`` discovery functional.
+    Separately, omitting ``jobs`` from the tool surface strips ``background``
+    from ``bash``'s schema and sets ``allow_background_jobs=False``."""
+    from local_operator.harness.subagent import _build_child_session
+    from local_operator.harness.types import Message, TextContent
+    from local_operator.mcp.manager import McpLoadResult, McpManager
+    from local_operator.tools.spill import get_store
+
+    # 1) Preloaded-only MCP + include_resources_catalog=False + no `jobs`:
+    # zero guides/skills/recs/<mcps>, bash omits `background`, spill:// &
+    # scratchpad:// reads still work end-to-end.
+    async def _preload_only_discover(self: McpManager) -> McpLoadResult:
+        self._configs = {"desktop": cast(Any, type("Cfg", (), {"preload_tools": True})())}
+        self._build_tool(
+            "desktop",
+            {
+                "name": "ping",
+                "description": "Ping desktop",
+                "inputSchema": {"type": "object", "properties": {}},
+            },
+            deferred=False,
+        )
+        self._rebuild_agent_names()
+        self._tools_by_server["desktop"] = list(self._tool_by_origin.values())
+        return McpLoadResult(tools=self.get_tools(), errors={})
+
+    monkeypatch.setattr(McpManager, "discover_and_connect", _preload_only_discover)
+    # Prevent ambient host MCP files (~/.claude.json) from injecting extra servers.
+    monkeypatch.setattr(
+        "local_operator.mcp.config.load_all_mcp_configs",
+        lambda cwd, boundary=None: (
+            {"desktop": cast(Any, type("Cfg", (), {"preload_tools": True})())},
+            {},
+        ),
+    )
+
+    async with sdk.open_session(
+        _mock_spec(
+            tools=("read", "write", "bash", "mcp__desktop_ping"),
+            approvals=ApprovalPolicy.auto(),
+            include_tool_intent=False,
+            include_resources_catalog=False,
+        ),
+        roots=scratch,
+    ) as sess_off:
+        s_off = cast(Any, sess_off)
+        await s_off._transcript.append_message(
+            Message(role="user", content=[TextContent(text="Create a PDF report and debug it.")])
+        )
+        blocks_off = await s_off._prepare_system_blocks(commit_state=False)
+        for forbidden in (
+            "<guides>",
+            "<skills>",
+            "<resource_recommendations>",
+            "<mcps>",
+            "guide://",
+            "skill://",
+            "### Resources",
+        ):
+            assert forbidden not in blocks_off[0], forbidden
+            assert forbidden not in blocks_off[3], forbidden
+        assert "`spill://` handle" in blocks_off[0]
+        assert "`read scratchpad://` lists it." in blocks_off[0]
+
+        # `bash` omits `background` and sets allow_background_jobs=False when `jobs` is absent.
+        bash_off = next(t for t in s_off._tools if t.name == "bash")
+        assert "background" not in bash_off.parameters.get("properties", {})
+        tool_ctx = s_off._build_tool_context()
+        assert tool_ctx.allow_background_jobs is False
+
+        # Real `read` on scratchpad:// and spill:// still works end-to-end.
+        read_tool = next(t for t in s_off._tools if t.name == "read")
+        write_tool = next(t for t in s_off._tools if t.name == "write")
+        w_res = await write_tool.execute(
+            "w1", {"path": "scratchpad://notes.txt", "content": "hello pad"}, None, None, tool_ctx
+        )
+        assert not w_res.is_error
+        r_pad = await read_tool.execute(
+            "r1", {"path": "scratchpad://notes.txt"}, None, None, tool_ctx
+        )
+        assert not r_pad.is_error and "hello pad" in r_pad.text
+
+        meta = get_store().write("line-alpha\n" * 600, tool_name="bash")
+        assert meta is not None
+        r_spill = await read_tool.execute(
+            "r2", {"path": f"spill://{meta.digest}?q=line-alpha"}, None, None, tool_ctx
+        )
+        assert not r_spill.is_error and "line-alpha" in r_spill.text
+
+        # Delegated child inherits include_resources_catalog=False.
+        child = await _build_child_session(
+            label="child-no-catalog",
+            prompt="check",
+            parent_session=s_off,
+            model_spec=None,
+            job_id="job-no-catalog",
+        )
+        try:
+            assert child._include_resources_catalog is False
+            child_blocks = await child._prepare_system_blocks(commit_state=False)
+            assert "<guides>" not in child_blocks[3]
+            assert "guide://" not in child_blocks[0]
+        finally:
+            await child.dispose()
+
+    # 2) Deferred MCP server (preload_tools=False) + include_resources_catalog=False:
+    # <mcps> discovery is preserved while <guides>/<skills> stay suppressed.
+    monkeypatch.setattr(
+        "local_operator.mcp.config.load_all_mcp_configs",
+        lambda cwd, boundary=None: (
+            {"lazy_svc": cast(Any, type("Cfg", (), {"preload_tools": False})())},
+            {},
+        ),
+    )
+
+    async def _deferred_discover(self: McpManager) -> McpLoadResult:
+        self._configs = {"lazy_svc": cast(Any, type("Cfg", (), {"preload_tools": False})())}
+        self._rebuild_agent_names()
+        return McpLoadResult(tools=[], errors={})
+
+    monkeypatch.setattr(McpManager, "discover_and_connect", _deferred_discover)
+
+    async with sdk.open_session(
+        _mock_spec(
+            tools=("read", "bash", "jobs"),
+            approvals=ApprovalPolicy.auto(),
+            include_resources_catalog=False,
+        ),
+        roots=scratch,
+    ) as sess_deferred:
+        s_def = cast(Any, sess_deferred)
+        await s_def._transcript.append_message(
+            Message(role="user", content=[TextContent(text="Inspect services")])
+        )
+        blocks_def = await s_def._prepare_system_blocks(commit_state=False)
+        assert "<mcps>" in blocks_def[3]
+        assert "`<mcps>` names MCP servers" in blocks_def[0]
+        assert "<guides>" not in blocks_def[3]
+        assert "guide://" not in blocks_def[0]
+        # With `jobs` present, `bash` keeps `background` and allow_background_jobs=True.
+        bash_on = next(t for t in s_def._tools if t.name == "bash")
+        assert "background" in bash_on.parameters.get("properties", {})
+        assert s_def._build_tool_context().allow_background_jobs is True
+
+    # 3) Interactive default (include_resources_catalog=True) preserves guides/skills.
+    async with sdk.open_session(
+        _mock_spec(tools=("read", "bash", "jobs"), approvals=ApprovalPolicy.auto()),
+        roots=scratch,
+    ) as sess_default:
+        s_on = cast(Any, sess_default)
+        blocks_on = await s_on._prepare_system_blocks(commit_state=False)
+        assert "guide://app-files" in blocks_on[0]
+        assert "### Resources" in blocks_on[0]
+        assert "<guides>" in blocks_on[0]
 
 
 @pytest.mark.asyncio

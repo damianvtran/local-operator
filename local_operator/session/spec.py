@@ -563,6 +563,14 @@ class SessionSpec:
     #: prefix tokens, wasted output tokens, and dropping ``system.md``'s
     #: ``has_intent`` prose automatically.
     include_tool_intent: bool = True
+    #: Include automatic interactive ``<guides>`` / ``<skills>`` /
+    #: ``<resource_recommendations>`` catalogs and ``guide://`` / ``skill://``
+    #: prompt directives in the system prompt. ``True`` (default) preserves
+    #: interactive TUI/CLI behavior; ``False`` suppresses interactive catalogs
+    #: for headless/SDK workers while keeping ``read('spill://...')``,
+    #: ``read('scratchpad://...')``, ``read('tool://...')``, and deferred
+    #: ``<mcps>`` discovery functional.
+    include_resources_catalog: bool = True
 
     def __post_init__(self) -> None:
         if self.agent_name and self.agent_id:

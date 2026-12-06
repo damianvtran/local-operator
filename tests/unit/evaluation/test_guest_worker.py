@@ -246,10 +246,10 @@ class TestConfigAndSurface:
         assert loaded.model == "gpt-5.4"
         assert loaded.max_usd == 2.5
         assert loaded.verifier_wall_s == 300.0
-        assert loaded.verifier_max_commands == 6
+        assert loaded.verifier_max_commands == 3
         assert loaded.verifier_challenge_on_inconclusive is False
         assert loaded.verifier_reasoning_effort is None
-        assert loaded.verifier_repair_max_requests == 16
+        assert loaded.verifier_repair_max_requests == 8
         assert loaded.subagent_max_requests == 20
         assert loaded.compaction_threshold_tokens is None
         assert MAX_RECOVERABLE_ERROR_RETRIES == 4
@@ -310,9 +310,6 @@ class TestConfigAndSurface:
             "bash",
             "eval",
             "todo",
-            "task",
-            "jobs",
-            "wait",
         )
         for tool_name in GUEST_WORKER_NATIVE_TOOLS:
             assert tool_name in TOOL_BUILDERS, f"{tool_name!r} missing from TOOL_BUILDERS"
@@ -327,6 +324,9 @@ class TestConfigAndSurface:
         assert "mcp__desktop_ask_user" in surface_with_ask
 
         excluded = {
+            "task",
+            "jobs",
+            "wait",
             "agent",
             "hub",
             "team",
@@ -401,6 +401,7 @@ class TestConfigAndSurface:
         assert "mcp__desktop_ask_user" in prompt
         assert "Current date: 2026-12-02" in prompt
         assert "Sort rows in data.csv" in prompt
+        assert "task, jobs, wait" not in prompt
 
 
 class TestGuestWorkerExecution:
@@ -2897,10 +2898,10 @@ class TestMatchedEvaluationHooks:
             }
         )
         assert cfg.verifier_rounds == 1
-        assert cfg.verifier_max_commands == 6
+        assert cfg.verifier_max_commands == 3
         assert cfg.verifier_challenge_on_inconclusive is False
         assert cfg.verifier_reasoning_effort is None
-        assert cfg.verifier_repair_max_requests == 16
+        assert cfg.verifier_repair_max_requests == 8
         assert cfg.subagent_max_requests == 20
 
         outcome = await run_guest_worker(
@@ -2912,13 +2913,14 @@ class TestMatchedEvaluationHooks:
         assert len(seen_specs) == 1
         assert seen_specs[0].respect_tool_deferral is True
         assert seen_specs[0].include_tool_intent is False
+        assert seen_specs[0].include_resources_catalog is False
         assert fake.subagent_max_requests_calls == [20]
         assert fake._subagent_max_requests == 20
         assert len(fake.verify_calls) == 1
         call = fake.verify_calls[0]
-        assert call["limits"].max_commands == 6
+        assert call["limits"].max_commands == 3
         assert call["limits"].local_tool_allowance == 0
-        assert call["limits"].max_requests == 8
+        assert call["limits"].max_requests == 5
         assert call["reasoning_effort"] is None
         # ONE repair pass ran, NO second verifier inspection, Round-1 FAIL retained honestly.
         assert len(fake.prompts) == 2

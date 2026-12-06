@@ -725,6 +725,8 @@ async def _build_session(
         }
         if not spec.include_tool_intent:
             create_kwargs["include_tool_intent"] = False
+        if not spec.include_resources_catalog:
+            create_kwargs["include_resources_catalog"] = False
         session: Any = await create_session(
             factory_args,
             config_manager,
@@ -1206,6 +1208,8 @@ def _refuse_attach_extras(spec: SessionSpec, *, warm_tool_prefix: bool = False) 
         set_fields.append("respect_tool_deferral")  # i18n: ignore spec field identifier
     if not spec.include_tool_intent:
         set_fields.append("include_tool_intent")  # i18n: ignore spec field identifier
+    if not spec.include_resources_catalog:
+        set_fields.append("include_resources_catalog")  # i18n: ignore spec field identifier
     if spec.approvals != ApprovalPolicy.refuse():
         set_fields.append("approvals")
     if spec.yolo or spec.train or spec.workstream or set_fields:
@@ -1253,6 +1257,8 @@ def _refuse_spawn_extras(spec: SessionSpec) -> None:
     # Post-open state like the rest: no channel carries it to a NEW child.
     if not spec.include_tool_intent:
         blockers.append("include_tool_intent")  # i18n: ignore spec field identifier
+    if not spec.include_resources_catalog:
+        blockers.append("include_resources_catalog")  # i18n: ignore spec field identifier
     if spec.mcp_ready_timeout_s != _DEFAULT_MCP_READY_TIMEOUT_S:
         blockers.append("mcp_ready_timeout_s")  # i18n: ignore spec field identifier
     output_fields = [

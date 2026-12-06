@@ -10330,3 +10330,85 @@ async def test_bash_auto_background_explicit_timeout_reports_caller_timeout(
         jid == job_id and "TIMEOUT after 0.6s (process killed)" in text for jid, text in delivered
     ), delivered
     await manager.dispose()
+
+
+@pytest.mark.asyncio
+async def test_bash_without_background_jobs_omits_schema_disables_auto_background_and_refuses_flag(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When ``allow_background_jobs=False`` (sessions without ``jobs``):
+    1. ``build_bash_tool`` omits ``background`` from its exposed JSON schema;
+    2. ``execute_bash`` disables ``auto_background_seconds`` and runs commands
+       synchronously to completion without registering any job;
+    3. Explicit ``background=True`` returns a clear error without spawning a job;
+    4. Control: ``allow_background_jobs=True`` keeps ``background`` in schema
+       and still auto-backgrounds."""
+    from local_operator.harness.jobs import AsyncJobManager
+
+    default_tool = builtin.build_bash_tool()
+    assert "background" in default_tool.parameters["properties"]
+
+    sync_tool = builtin.build_bash_tool(ToolContext(allow_background_jobs=False))
+    assert "background" not in sync_tool.parameters["properties"]
+    assert "background" in default_tool.parameters["properties"]  # original unmutated
+
+    monkeypatch.setattr(builtin, "BASH_AUTO_BACKGROUND_SECONDS", 0.1)
+    manager = AsyncJobManager()
+    try:
+        sync_ctx = ToolContext(
+            cwd=str(tmp_path),
+            session_id="sync-only",
+            jobs=manager,
+            allow_background_jobs=False,
+        )
+        # Foreground command exceeding auto_background_seconds stays synchronous.
+        res_sync = await sync_tool.execute(  # type: ignore[operator]
+            "c-sync",
+            {"command": "sleep 0.3; echo sync-finished", "timeout": 5},
+            None,
+            None,
+            sync_ctx,
+        )
+        assert res_sync.is_error is False
+        assert not (res_sync.details or {}).get("backgrounded")
+        assert "sync-finished" in res_sync.text
+        assert manager.list() == []
+
+        # Explicit background=True is refused cleanly without registering a job.
+        res_bg_refused = await sync_tool.execute(  # type: ignore[operator]
+            "c-bg-refused",
+            {"command": "echo should-not-run", "background": True},
+            None,
+            None,
+            sync_ctx,
+        )
+        assert res_bg_refused.is_error is True
+        assert "jobs" in res_bg_refused.text
+        assert manager.list() == []
+
+        # Control: allow_background_jobs=True still auto-backgrounds as before.
+        bg_ctx = ToolContext(
+            cwd=str(tmp_path),
+            session_id="bg-allowed",
+            jobs=manager,
+            allow_background_jobs=True,
+        )
+        res_bg = await default_tool.execute(  # type: ignore[operator]
+            "c-bg-ok",
+            {"command": "sleep 0.4; echo bg-finished", "timeout": 5},
+            None,
+            None,
+            bg_ctx,
+        )
+        assert res_bg.is_error is False
+        assert (res_bg.details or {}).get("backgrounded") is True
+        job_id = str((res_bg.details or {})["job_id"])
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 10.0
+        record = manager.get(job_id)
+        while loop.time() < deadline and (record is None or record.status == "running"):
+            await asyncio.sleep(0.05)
+            record = manager.get(job_id)
+        assert record is not None and record.status == "completed"
+    finally:
+        await manager.dispose()

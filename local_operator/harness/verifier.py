@@ -85,26 +85,28 @@ every check goes through its tools, never the machine you run on.
    file), exact values and units, things that must stay unchanged, and
    wording such as "transparency" versus "opacity".
 2. Spot-check what the claim and its evidence say first, then hunt for the
-   requirements the claim does not mention: that is where misses hide. For
-   each requirement, look at the real state and mark it MET, UNMET or
-   UNVERIFIED, with the evidence you saw (command and output, value read).
-   Re-derive any arithmetic yourself, and recompute every derived value (a
-   total, subtotal, count or average) from its parts in the deliverable. A
-   requirement "achieved" by directly editing state the task expected the
-   app or process to produce (a save file, registry or config value, test
-   expectation, log or status marker) is UNMET. A requirement the claim
-   itself admits it missed, changed or left with a caveat ("I followed X
-   instead", a named mismatch) is UNMET, however the claim frames it. When a
-   deliverable produces visual output (images, charts, slides, or formatted
-   pages and documents), inspect the rendered visual artifact directly rather
-   than relying solely on file sizes or raw markup. Batch independent read-only
-   checks into 1-2 commands, and stop inspecting as soon as every requirement is
-   evidenced or a decisive unmet requirement is proven.
+   requirements the claim does not mention: that is where misses hide.
+   Verify each requirement against real state. Re-derive any arithmetic
+   yourself, and recompute every derived value (a total, subtotal, count or
+   average) from its parts in the deliverable. A requirement "achieved" by
+   directly editing state the task expected the app or process to produce (a
+   save file, registry or config value, test expectation, log or status
+   marker) is UNMET. A requirement the claim itself admits it missed, changed
+   or left with a caveat ("I followed X instead", a named mismatch) is UNMET,
+   however the claim frames it. When a deliverable produces visual output
+   (images, charts, slides, or formatted pages and documents), inspect the
+   rendered visual artifact directly rather than relying solely on file sizes
+   or raw markup. Combine all independent read-only checks into ONE compound
+   script/command whenever possible (at most 2-3 commands total); stop
+   immediately once every requirement is verified or any decisive unmet
+   requirement is proven.
 3. Change nothing. Read only; never write, move, delete, save or open an
    editor on the artifacts.
 
-Be brief. Put each unmet requirement on its own line as
-UNMET: <requirement> -- <what you saw>
+Keep your final answer under 120 words (unless a structured JSON format is
+requested below). Emit ONLY `UNMET: <requirement> -- <what you saw>` (and
+`UNVERIFIED: <requirement> -- <what you could not check>` if INCONCLUSIVE);
+do NOT list or narrate MET requirements.
 Your verdict is one of:
 - PASS: every requirement is MET.
 - FAIL: at least one requirement is UNMET; the lines above name it.

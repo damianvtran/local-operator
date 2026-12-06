@@ -4583,8 +4583,13 @@ class Session:
         #: rebuild, effort-tier refresh, web-tool reconcile, and inherited by
         #: subagent children). ``False`` for headless/SDK and verifier sessions.
         include_tool_intent: bool = True,
+        #: Include automatic interactive ``<guides>`` / ``<skills>`` /
+        #: ``<resource_recommendations>`` catalogs in the system prompt (and
+        #: inherit to subagent children). ``False`` for headless/SDK workers.
+        include_resources_catalog: bool = True,
     ) -> None:
         self._include_tool_intent: bool = bool(include_tool_intent)
+        self._include_resources_catalog: bool = bool(include_resources_catalog)
         self._model = model
         # Tri-state conversation choice: None follows the global setting/agent
         # pin; True/False are explicit overrides journaled for resume.
@@ -6950,6 +6955,12 @@ class Session:
         # authority change: unchanged authority must preserve refresh_tools exactly.
         self._notify_authority_available = self._notify_tool_callable() is not None
         self._merge_capability_tools()
+        # Ensure ``bash`` background schema parity even when ``construction_tools``
+        # excluded all capability tools so ``_merge_capability_tools`` exited early.
+        synced = self._filter_declared(self._tools)
+        if synced != self._tools:
+            self._tools = synced
+            self._context.tools = self._tools
         # AFTER the merge: ``task``/``wake`` arrive there, and the declaration
         # below must see the whole inventory it narrows.
         self._declare_librarian_inventory()
@@ -8600,6 +8611,9 @@ class Session:
             host_has_browser=getattr(self._system_blocks_provider, "host_has_browser", None),
             host_has_console=getattr(self._system_blocks_provider, "host_has_console", None),
             deferred=self.deferred_tool_names(),
+            include_absence_notes=bool(
+                getattr(self._system_blocks_provider, "include_absence_notes", True)
+            ),
         )
         for index, block in enumerate(blocks):
             if block.startswith(TOOL_INVENTORY_HEADING):
@@ -18331,11 +18345,22 @@ class Session:
             # passes through this method and must not hand ``bash`` back.
             tools = [tool for tool in tools if getattr(tool, "name", None) != "bash"]
         if self._declared_tools is None:
-            return list(tools)
-        allowed = self._declared_tools
-        return self._scope_declared_ops(
-            [tool for tool in tools if getattr(tool, "name", None) in allowed]
-        )
+            result = list(tools)
+        else:
+            allowed = self._declared_tools
+            result = self._scope_declared_ops(
+                [tool for tool in tools if getattr(tool, "name", None) in allowed]
+            )
+        # Keep ``bash``'s exposed schema consistent with whether ``jobs`` is in
+        # the active tool surface: without ``jobs``, detached background jobs are
+        # unreachable, so omit ``background`` from ``bash.parameters``.
+        if not any(getattr(tool, "name", None) == "jobs" for tool in result):
+            from local_operator.tools.builtin import sync_bash_tool_background_schema
+
+            result = [
+                sync_bash_tool_background_schema(tool, allow_background=False) for tool in result
+            ]
+        return result
 
     def _scope_declared_ops(self, tools: Sequence[AgentTool]) -> list[AgentTool]:
         """Narrow declared tools to the OPS this session's declaration admits.
@@ -28125,6 +28150,10 @@ class Session:
             may_delegate=any(tool.name == "task" for tool in self._tools),
             # Same derivation, for the spill footer (see the field's comment).
             spill_readable=any(tool.name == "read" for tool in self._tools),
+            # Same derivation, for ``bash`` backgrounding: sessions without
+            # ``jobs`` cannot observe or cancel detached jobs, so ``bash`` stays
+            # strictly synchronous up to ``timeout`` (auto-background disabled).
+            allow_background_jobs=any(tool.name == "jobs" for tool in self._tools),
             jobs=self.jobs,
             peer_arrival=self._peer_arrival,
             subagent_comms=self.subagent_comms,
@@ -28622,6 +28651,7 @@ class Session:
             initial_images=typed_evidence.images if typed_evidence is not None else (),
             require_images=typed_evidence is not None,
             readonly_shell=True,
+            minimal_system_prompt=True,
             on_assistant_message=on_message,
             # The child's own tools (read/grep/bash) get the same cue on the
             # cap's request as the host tools, so a child is never cancelled
