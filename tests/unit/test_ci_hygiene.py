@@ -1327,8 +1327,8 @@ def _audit_unit_serial_wiring(steps: list[dict[str, Any]], env: dict[str, Any]) 
     if "scripts/run_bounded.py" not in serial_run:
         problems.append("the serial run is not bounded by run_bounded")
     minutes = serial.get("timeout-minutes")
-    if minutes != 7:
-        problems.append(f"the serial step ceiling must be the declared 7 minutes, is {minutes!r}")
+    if minutes != 2:
+        problems.append(f"the serial step ceiling must be the declared 2 minutes, is {minutes!r}")
     # THE WRAPPER'S OWN BOUND MUST FIRE INSIDE THE STEP'S: SIGTERM at --timeout, SIGKILL
     # --grace later, both before the step's timeout-minutes cancels it from outside (an
     # outside cancel is the path the in-child orphan guard exists for). Parsed from the
@@ -1564,14 +1564,14 @@ _WIRING_MUTATIONS: list[tuple[str, str, Any, Any]] = [
     ),
     (
         "ceiling bumped",
-        "must be the declared 7 minutes",
+        "must be the declared 2 minutes",
         _set_field(SERIAL_STEP_ID, **{"timeout-minutes": 20}),
         None,
     ),
     (
         "wrapper bound overflows the step",
-        "must be shorter than the step's 7 minutes",
-        _in_run(SERIAL_STEP_ID, "--timeout 400", "--timeout 420"),
+        "must be shorter than the step's 2 minutes",
+        _in_run(SERIAL_STEP_ID, "--timeout 100", "--timeout 120"),
         None,
     ),
     (
@@ -1694,7 +1694,7 @@ def test_the_serial_budget_is_accounted_in_full_and_fits_the_unchanged_job_ceili
     job = _ci_jobs()["test"]
     assert job["runs-on"] == "ubuntu-latest", "recheck the worker model if the runner changes"
     serial_seconds = _serial_step_ceiling_seconds()
-    assert serial_seconds == 420
+    assert serial_seconds == 120
     tree, total = _shard_plan("test")
     assert shard_tests.TREES[tree].shard_zero_fixed_load_seconds == serial_seconds * CI_UNIT_WORKERS
     assert shard_tests.TREES["e2e"].shard_zero_fixed_load_seconds == 0
@@ -2728,7 +2728,7 @@ def test_status_only_gates_request_the_command_status_contract() -> None:
     bench = (REPO / "scripts" / "bench_send_admission_ab.sh").read_text()
     assert re.search(r"run_bounded\.py\" " + re.escape(flag), bench), "bench wrapper"
     serial = FULL_SUITE_YML.read_text()  # the serial controls moved with `test`
-    assert "run_bounded.py --timeout 400" in serial, "CI serial wrapper stays strict"
+    assert "run_bounded.py --timeout 100" in serial, "CI serial wrapper stays strict"
 
 
 def test_the_makefile_typed_gate_is_the_same_command_as_the_job() -> None:
