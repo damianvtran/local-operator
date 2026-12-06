@@ -501,6 +501,41 @@ async def test_declared_policy_and_spec_tools_must_agree(scratch: SessionRoots) 
             pass
 
 
+@pytest.mark.asyncio
+async def test_open_session_respect_tool_deferral_keeps_deferred_schemas_off_wire(
+    scratch: SessionRoots,
+) -> None:
+    """``SessionSpec(tools=..., respect_tool_deferral=True)`` narrows reach
+    without un-deferring built-in ``DEFERRED_TOOLS`` like ``team``; default
+    ``respect_tool_deferral=False`` preserves pinning."""
+    # Default False: explicitly declaring ``team`` pins its schema onto the wire.
+    async with sdk.open_session(
+        _mock_spec(tools=("read", "team"), approvals=ApprovalPolicy.auto()),
+        roots=scratch,
+    ) as pinned_session:
+        s_pinned = cast(Any, pinned_session)
+        assert "team" in set(s_pinned.tool_inventory)
+        assert "team" not in s_pinned.deferred_tool_names()
+        assert "team" in {t.name for t in s_pinned._wire_tools()}
+
+    # Opt-in True: subset allowlist keeps ``team`` callable in inventory while
+    # withholding its schema from the Turn-1 wire array.
+    async with sdk.open_session(
+        _mock_spec(
+            tools=("read", "team"),
+            respect_tool_deferral=True,
+            approvals=ApprovalPolicy.auto(),
+        ),
+        roots=scratch,
+    ) as deferred_session:
+        s_def = cast(Any, deferred_session)
+        assert "team" in set(s_def.tool_inventory)
+        assert "team" in s_def.deferred_tool_names()
+        wire_names = {t.name for t in s_def._wire_tools()}
+        assert "read" in wire_names
+        assert "team" not in wire_names
+
+
 # --- isolation tripwires ----------------------------------------------------------
 
 
@@ -753,6 +788,7 @@ async def test_spawn_resume_skips_the_warm_step(
         {"tools": ("read",)},
         {"name": "nightly"},
         {"goal": "finish"},
+        {"respect_tool_deferral": True},
         {"approvals": ApprovalPolicy.auto()},
         {"yolo": True, "approvals": ApprovalPolicy.auto()},
         {"mcp_ready_timeout_s": None},
@@ -1070,6 +1106,14 @@ async def test_attach_returns_the_viewer_and_cold_ids_get_a_remedy(
         ):
             pass
 
+    with pytest.raises(SessionSpecError, match="respect_tool_deferral"):
+        async with sdk.open_session(
+            SessionSpec(respect_tool_deferral=True).with_resume("abc"),
+            roots=scratch,
+            mode="attach",
+        ):
+            pass
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
@@ -1256,7 +1300,9 @@ def test_public_surface_is_pinned() -> None:
 
     P = "POSITIONAL_OR_KEYWORD"
     K = "KEYWORD_ONLY"
-    assert params(sdk.open_session) == [
+    # The private evaluation flag has a separate owner/transport test; it
+    # isn't a compatibility commitment on the stable SDK signature.
+    assert [p for p in params(sdk.open_session) if p[0] != "warm_tool_prefix"] == [
         ("spec", P),
         ("roots", K),
         ("mode", K),

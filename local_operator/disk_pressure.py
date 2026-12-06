@@ -1225,15 +1225,20 @@ def revalidate_worktree(item: Item, *, min_idle_minutes: int) -> Item:
     )
 
 
-def remove_worktree(item: Item) -> str | None:
+def remove_worktree(item: Item, *, config_root: Path | None = None) -> str | None:
     """``git worktree remove <path>`` from the repository; ``None`` on success.
 
     WITHOUT ``--force``, on purpose: dirty, locked, missing or unlisted trees are
     git's to refuse, and its refusal is returned as the failure detail.
     """
+    from local_operator.guardrails.removals import audited_removal
+
     primary_arg = str(item.evidence.get("repo", ""))
     try:
-        done = _run_git(primary_arg, "worktree", "remove", item.path, timeout=HEAVY_TIMEOUT_S)
+        with audited_removal(
+            item.path, source="disk_reclaim", state_root=config_root, worktree=True
+        ):
+            done = _run_git(primary_arg, "worktree", "remove", item.path, timeout=HEAVY_TIMEOUT_S)
     except GitUnavailable as exc:
         return str(exc)
     if done.returncode != 0:
@@ -2861,8 +2866,11 @@ def remove_build_output(
     item.evidence["allocated_bytes_at_removal"] = walk.allocated_bytes
     item.evidence["bytes_truncated_at_removal"] = walk.truncated
     item.evidence["entries_at_removal"] = walk.entries
+    from local_operator.guardrails.removals import audited_removal
+
     try:
-        _remove_tree(item.path)
+        with audited_removal(item.path, source="disk_reclaim", state_root=config_root):
+            _remove_tree(item.path)
     except OSError as exc:
         return f"removal failed part-way ({exc.strerror or exc}); the tree is now partial"
     if os.path.lexists(item.path):
@@ -3180,7 +3188,7 @@ def apply(
                     item.outcome = OUTCOME_SKIPPED
                     item.detail = f"no longer qualifies: [{fresh.code}] {fresh.reason}"
                 else:
-                    error = remove_worktree(item)
+                    error = remove_worktree(item, config_root=config_root)
                     item.outcome = OUTCOME_FAILED if error else OUTCOME_REMOVED
                     item.detail = error or ""
             elif item.category == CATEGORY_GO_CACHE:

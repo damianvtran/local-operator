@@ -196,7 +196,7 @@ import tempfile
 import threading
 import time
 from collections import deque
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Iterator
@@ -332,6 +332,10 @@ class ArchiveCacheUnavailable(ArchiveError):
     """
 
 
+class _ArchiveCachePublicationChanged(ArchiveCacheUnavailable):
+    """The decoded copy or its receipt was displaced, not a reason to restore."""
+
+
 # ---------------------------------------------------------------------------
 # Names, defaults, bounds
 # ---------------------------------------------------------------------------
@@ -446,6 +450,10 @@ TAIL_ANCHOR_NAME = "tail-anchor.v1.json"
 #: materialise would otherwise be a write on a read path; a stale-by-minutes
 #: LRU order is not worth that.
 CACHE_TOUCH_INTERVAL_S = 300.0
+
+#: Old source stamps described the names around a decode, not its physical FD.
+#: Such cache records remain usable by legacy readers, but never as proof.
+_CACHE_SOURCE_PROOF = "held-decoder-fd-v1"
 
 
 # ---------------------------------------------------------------------------
@@ -616,26 +624,29 @@ def observe_transcript_source(
 _ArchiveReader = Any
 
 
-def _open_archive_reader(archive: Path, codec: str | None) -> _ArchiveReader:
-    """Open ``archive`` for streaming decompression.
+def _open_archive_reader(
+    archive: Path, codec: str | None, *, source: BinaryIO | None = None
+) -> _ArchiveReader:
+    """Stream from the caller's held file when supplied, never reopen by name.
 
     Raises :class:`ArchiveUnavailable` when this build has no decoder for the
     codec and :class:`ArchiveCorrupt` when opening or reading fails. Callers
     translate those into a degraded row or an honest error — never into an
     empty transcript.
     """
+    compressed = os.fspath(archive) if source is None else source
     if codec == "zstd":
         if _zstd_decoder is None:
             raise ArchiveUnavailable(
                 "transcript archive uses zstd, which this Python build cannot decode"
             )
         try:
-            return _zstd_decoder.ZstdFile(os.fspath(archive), "rb")
+            return _zstd_decoder.ZstdFile(compressed, "rb")
         except Exception as exc:  # noqa: BLE001 - any decoder failure is corruption
             raise ArchiveCorrupt(f"{archive.name}: {exc}") from exc
     if codec == "gzip":
         try:
-            return gzip.open(os.fspath(archive), "rb")
+            return gzip.open(compressed, "rb")
         except OSError as exc:
             raise ArchiveCorrupt(f"{archive.name}: {exc}") from exc
     raise ArchiveCorrupt(f"{archive.name}: not a known archive form")
@@ -896,7 +907,13 @@ class ArchiveReadProof:
 
 
 def _cached_plain(
-    directory: Path, archive: Path, codec: str, *, proof: list[ArchiveReadProof] | None = None
+    directory: Path,
+    archive: Path,
+    codec: str,
+    *,
+    verify_source: bool = False,
+    proof: list[ArchiveReadProof] | None = None,
+    expected_archive_source: list[int] | None = None,
 ) -> Path | None:
     """The validated cache copy of ``archive``, or ``None`` on a miss."""
     entry = _cache_entry_dir(directory)
@@ -904,8 +921,15 @@ def _cached_plain(
     meta = _read_json(entry / ".meta.json")
     if isinstance(meta, dict):
         try:
-            archive_stamp = journal_file_stamp(archive.stat())
-            cached_stamp = journal_file_stamp(plain.stat())
+            archive_stat = archive.stat()
+            if (
+                expected_archive_source is not None
+                and _cache_source_stamp(archive_stat) != expected_archive_source
+            ):
+                return None
+            cached_stat = plain.stat()
+            archive_stamp = journal_file_stamp(archive_stat)
+            cached_stamp = journal_file_stamp(cached_stat)
             # Names and mtimes alone cannot tell apart two archive generations,
             # nor a cache file and sidecar published by different materializations.
             # Old sidecars safely miss once; do not give their bytes today's stamp.
@@ -915,9 +939,20 @@ def _cached_plain(
                 and meta.get("archive_stamp") == list(archive_stamp)
                 and meta.get("decoded_stamp") == list(cached_stamp)
             ):
+                # Desktop can use the generation pair; mobile journal proof
+                # also requires a witness from the very FD used for decoding.
+                if verify_source and not (
+                    meta.get("source_proof") == _CACHE_SOURCE_PROOF
+                    and meta.get("archive_source") == _cache_source_stamp(archive_stat)
+                    and meta.get("plain_source") == _cache_source_stamp(cached_stat)
+                ):
+                    return None
                 if proof is not None:
                     proof.append(ArchiveReadProof((archive.name, archive_stamp), cached_stamp))
-                _touch_cache_meta(entry / ".meta.json", meta)
+                # A contending reader only validates the new publication. It
+                # must not write the winner's snapshot back over a newer receipt.
+                if expected_archive_source is None:
+                    _touch_cache_meta(entry / ".meta.json", meta)
                 return plain
         except OSError:
             pass
@@ -988,17 +1023,41 @@ def _evict_cache(root: Path) -> None:
         remaining -= 1
 
 
-def _materialise(
-    directory: Path, archive: Path, codec: str, *, proof: list[ArchiveReadProof] | None = None
-) -> Path:
-    """Decompress ``archive`` into the cache and return the copy's path.
+def _cache_source_stamp(st: os.stat_result) -> list[int]:
+    return [*journal_file_stamp(st), st.st_ctime_ns]
 
-    Raises one of TWO TYPED REASONS, because the caller's report differs:
-    :class:`ArchiveCacheUnavailable` when this host could not make the copy (the
-    cache directory, the space, the write) and :class:`ArchiveCorrupt` when the
-    archive itself did not decode. Callers fall back to :func:`restore_for_write`
-    for either, so a full or unwritable cache volume still costs a restore, never a
-    read.
+
+def verify_archive_cache_source(
+    directory: Path, archive: Path, archive_stamp: tuple[int, ...], plain: os.stat_result
+) -> bool:
+    """Recheck that the cache generation actually opened belongs to this archive.
+
+    The cache path can be republished between resolving it and opening it.
+    Comparing both stamps to one publication closes that gap without decoding
+    again, touching the session, or deleting a concurrent reader's copy.
+    """
+    meta = _read_json(_cache_entry_dir(directory) / ".meta.json")
+    return bool(
+        isinstance(meta, dict)
+        and meta.get("source_proof") == _CACHE_SOURCE_PROOF
+        and meta.get("archive") == archive.name
+        and meta.get("archive_source") == list(archive_stamp)
+        and meta.get("plain_source") == _cache_source_stamp(plain)
+    )
+
+
+def _materialise(
+    directory: Path,
+    archive: Path,
+    codec: str,
+    *,
+    verify_source: bool = False,
+    proof: list[ArchiveReadProof] | None = None,
+) -> Path:
+    """Decompress one physical archive generation and publish its cache copy.
+
+    A source mismatch is an unreadable archive, not a host cache failure.
+    Only the legacy writer-compatible resolver may fall back to a restore.
     """
     entry = _cache_entry_dir(directory)
     plain = entry / PLAIN_FILENAME
@@ -1024,56 +1083,137 @@ def _materialise(
             f"{archive.name}: not enough space to make a temporary plain copy "
             f"({free} bytes free, about {needed} needed)"
         )
-    tmp = entry / f".{PLAIN_FILENAME}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+    archive_source = _cache_source_stamp(archive_stat)
     try:
-        _reserve(tmp)
-        source: list[JournalFileStamp] = []
-        digest, size = _decode_to_file(archive, codec, tmp, stable_source=source)
-        (archive_stamp,) = source
-        _fsync_file(tmp)
-        os.utime(tmp, ns=(archive_stamp[3], archive_stamp[3]))
-        # Record the private file, not whichever writer might win the shared
-        # cache path between this publication and the caller opening it.
-        decoded_stamp = journal_file_stamp(tmp.stat())
-        _publish(tmp, plain)
+        source = archive.open("rb")
+    except OSError as exc:
+        raise ArchiveCorrupt(f"{archive.name}: the archive could not be read ({exc})") from exc
+
+    def check_source() -> None:
+        try:
+            descriptor = os.fstat(source.fileno())
+            named = _cache_source_stamp(archive.stat())
+        except OSError as exc:
+            raise ArchiveCorrupt(f"{archive.name}: archive changed while materialising") from exc
+        if (
+            not _stat.S_ISREG(descriptor.st_mode)
+            or _cache_source_stamp(descriptor) != archive_source
+            or named != archive_source
+        ):
+            raise ArchiveCorrupt(f"{archive.name}: archive changed while materialising")
+
+    tmp = entry / f".{PLAIN_FILENAME}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+    reserved = False
+    try:
+        with source:
+            check_source()
+            fd = _reserve_fd(tmp)
+            reserved = True
+            with os.fdopen(fd, "wb") as materialised:
+                digest, size = _decode_to_file(archive, codec, materialised, source=source)
+                check_source()
+                materialised.flush()
+                _fsync_fd(fd)
+                times = (archive_stat.st_mtime_ns, archive_stat.st_mtime_ns)
+                if os.utime in os.supports_fd:
+                    os.utime(fd, ns=times)
+                else:  # Windows accepts only a pathname.
+                    os.utime(tmp, ns=times)
+                written = _cache_source_stamp(os.fstat(fd))
+                if written[2] != size or _cache_source_stamp(tmp.stat()) != written:
+                    raise ArchiveCacheUnavailable(f"{archive.name}: cache copy changed")
+                check_source()
+                _publish(tmp, plain)
+                reserved = False
+                # Rename may change ctime; the held output FD, not a new open,
+                # supplies the published stamp. A competing publisher cannot
+                # lend us its file or inherit our proof.
+                published = os.fstat(fd)
+                plain_source = _cache_source_stamp(published)
+                if plain_source[:4] != written[:4]:
+                    raise ArchiveCacheUnavailable(f"{archive.name}: cache copy changed")
+
+                def check_publication() -> None:
+                    check_source()
+                    try:
+                        current = _cache_source_stamp(plain.stat())
+                    except FileNotFoundError:
+                        current = None  # normal cache eviction can also displace the file
+                    if plain_source != current:
+                        raise _ArchiveCachePublicationChanged(
+                            f"{archive.name}: cache publication changed"
+                        )
+
+                recorded = _write_json_atomic(
+                    entry / ".meta.json",
+                    {
+                        "archive": archive.name,
+                        "codec": codec,
+                        "archive_size": archive_stat.st_size,
+                        "archive_mtime_ns": archive_stat.st_mtime_ns,
+                        "archive_stamp": journal_file_stamp(archive_stat),
+                        "decoded_stamp": journal_file_stamp(published),
+                        "source_proof": _CACHE_SOURCE_PROOF,
+                        "archive_source": archive_source,
+                        "plain_source": plain_source,
+                        "plain_size": size,
+                        "sha256": digest,
+                        "last_used": time.time(),
+                    },
+                    before_publish=check_publication,
+                )
+                check_publication()
+                if verify_source:
+                    if not recorded:
+                        raise ArchiveCacheUnavailable(f"{archive.name}: cache proof unavailable")
+                    if not verify_archive_cache_source(
+                        directory, archive, tuple(archive_source), published
+                    ):
+                        raise _ArchiveCachePublicationChanged(
+                            f"{archive.name}: cache publication changed"
+                        )
+                if proof is not None:
+                    proof.append(
+                        ArchiveReadProof(
+                            (archive.name, journal_file_stamp(archive_stat)),
+                            journal_file_stamp(published),
+                        )
+                    )
+    except _ArchiveCachePublicationChanged:
+        # Recheck once without publishing or decoding again. Only the other
+        # decoder's receipt can vouch for its file, and only for the exact
+        # archive generation we decoded. An incomplete pair stays a cache error.
+        winner = _cached_plain(
+            directory,
+            archive,
+            codec,
+            verify_source=True,
+            proof=proof,
+            expected_archive_source=archive_source,
+        )
+        if winner is None:
+            raise
+        return winner
     except (OSError, ArchiveError) as exc:
         logger.warning("transcript compression: cannot cache %s: %s", directory.name, exc)
-        # Only the private temp belongs to this attempt. An unrelated reader
-        # may already have published the shared file successfully.
-        _unlink_file(tmp)
+        if reserved:
+            _unlink_file(tmp)
         if isinstance(exc, ArchiveError):
-            raise ArchiveCorrupt(
-                f"{archive.name}: could not be decoded into a readable copy ({codec}: {exc})"
-            ) from exc
-        # A HOST failure, not damage: the volume filled between the free-space
-        # precheck and the write, went read-only, or the name collided. Classified
-        # here rather than by errno so every write failure gets the honest answer.
+            raise
+        # A failed publication doesn't own any existing shared cache names.
         raise ArchiveCacheUnavailable(
             f"{archive.name}: the temporary plain copy could not be written ({exc})"
         ) from exc
-    _write_json_atomic(
-        entry / ".meta.json",
-        {
-            "archive": archive.name,
-            "codec": codec,
-            # Keep the existing fields so older runtimes understand the cache.
-            "archive_size": archive_stamp[2],
-            "archive_mtime_ns": archive_stamp[3],
-            "plain_size": size,
-            "archive_stamp": archive_stamp,
-            "decoded_stamp": decoded_stamp,
-            "sha256": digest,
-            "last_used": time.time(),
-        },
-    )
-    if proof is not None:
-        proof.append(ArchiveReadProof((archive.name, archive_stamp), decoded_stamp))
     _evict_cache(_cache_root(directory))
     return plain
 
 
 def transcript_for_read(
-    directory: Path, *, read_only: bool = False, archive_proof: list[ArchiveReadProof] | None = None
+    directory: Path,
+    *,
+    read_only: bool = False,
+    verify_source: bool = False,
+    archive_proof: list[ArchiveReadProof] | None = None,
 ) -> Path | None:
     """A real file path holding this session's transcript, or ``None``.
 
@@ -1089,7 +1229,12 @@ def transcript_for_read(
     wrong for a pure reader: a phone opening one image would re-inflate the
     transcript the pass just compressed, on exactly the low-disk device the
     cache exists for. A read-only caller gets the cache copy or the typed
-    error.
+    error. An unsettled concurrent publication never triggers a restore, even
+    for legacy callers.
+
+    ``verify_source`` also forbids a restore and requires an exact held-FD
+    decode witness to reuse cached bytes. Older metadata is not a witness;
+    only decoding the archive again can build one.
 
     Raises :class:`ArchiveError` when an archive exists but cannot be decoded
     (including the cross-version zstd case), and its :class:`ArchiveCacheUnavailable`
@@ -1114,22 +1259,30 @@ def transcript_for_read(
     codec = _codec_for(archive)
     if codec is None:
         raise ArchiveCorrupt(f"{archive.name}: not a known archive form")
-    # Touch the decoder first: an unavailable or corrupt archive must raise here,
-    # not after this function has spent disk making room for a cache copy.
-    reader = _open_archive_reader(archive, codec)
-    reader.close()
-    cached = _cached_plain(directory, archive, codec, proof=archive_proof)
+    # Legacy callers retain their decoder availability probe. The verified
+    # cold path opens the archive once, in _materialise, for the actual decode.
+    if not verify_source or (codec == "zstd" and _zstd_decoder is None):
+        _open_archive_reader(archive, codec).close()
+    cached = _cached_plain(
+        directory, archive, codec, verify_source=verify_source, proof=archive_proof
+    )
     if cached is not None:
         return cached
     try:
-        return _materialise(directory, archive, codec, proof=archive_proof)
+        return _materialise(
+            directory, archive, codec, verify_source=verify_source, proof=archive_proof
+        )
+    except _ArchiveCachePublicationChanged:
+        # Competing publication or eviction isn't archive damage or lack of disk
+        # space. Never turn an unsettled cache into an in-place restore.
+        raise
     except (ArchiveCorrupt, ArchiveCacheUnavailable) as failure:
         # TWO REASONS, TWO REPORTS, and the read-only caller gets the real one. The
         # cache copy failed either because the archive did not decode or because
         # this host could not write the copy; naming the second as the first (or
         # the first as "not enough space", which is what this did) is what review
         # round 3's m-1 measured on a truncated archive.
-        if read_only:
+        if read_only or verify_source:
             raise
         if restore_for_write(directory):
             return plain
@@ -1147,10 +1300,13 @@ def transcript_for_read(
 # ---------------------------------------------------------------------------
 
 
-def _reserve(path: Path) -> None:
+def _reserve_fd(path: Path) -> int:
     """Create ``path`` exclusively, or raise. Never adopt a pre-existing file."""
-    fd = os.open(os.fspath(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    os.close(fd)
+    return os.open(os.fspath(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+
+
+def _reserve(path: Path) -> None:
+    os.close(_reserve_fd(path))
 
 
 def _unlink_file(path: Path) -> bool:
@@ -1203,11 +1359,16 @@ def _fsync_file(path: Path) -> None:
     except OSError:
         return
     try:
+        _fsync_fd(fd)
+    finally:
+        os.close(fd)
+
+
+def _fsync_fd(fd: int) -> None:
+    try:
         os.fsync(fd)
     except OSError:  # pragma: no cover - some filesystems refuse
         pass
-    finally:
-        os.close(fd)
 
 
 def _fsync_dir(path: Path) -> None:
@@ -1224,17 +1385,23 @@ def _fsync_dir(path: Path) -> None:
         os.close(fd)
 
 
-def _write_json_atomic(path: Path, payload: Any) -> bool:
+def _write_json_atomic(
+    path: Path, payload: Any, *, before_publish: Callable[[], None] | None = None
+) -> bool:
     """tmp + publish, so no reader ever sees a half-written record."""
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     try:
         _reserve(tmp)
         tmp.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
         _fsync_file(tmp)
+        if before_publish is not None:
+            before_publish()
         _publish(tmp, path)
-    except OSError as exc:
-        logger.warning("transcript compression: cannot write %s: %s", path.name, exc)
+    except (OSError, ArchiveError) as exc:
         _unlink_file(tmp)
+        if isinstance(exc, ArchiveError):
+            raise
+        logger.warning("transcript compression: cannot write %s: %s", path.name, exc)
         return False
     return True
 
@@ -1307,9 +1474,9 @@ def _decoded_digest(archive: Path, codec: str) -> tuple[str, int]:
 def _decode_to_file(
     archive: Path,
     codec: str,
-    destination: Path,
+    destination: Path | BinaryIO,
     *,
-    stable_source: list[JournalFileStamp] | None = None,
+    source: BinaryIO | None = None,
 ) -> tuple[str, int]:
     """Decode ``archive`` into ``destination``; return (sha256, byte count).
 
@@ -1320,12 +1487,16 @@ def _decode_to_file(
     """
     digest = hashlib.sha256()
     total = 0
-    reader = _open_archive_reader(archive, codec)
+    reader = _open_archive_reader(archive, codec, source=source)
     try:
-        with reader, destination.open("wb") as writer:
-            source = (
-                journal_file_stamp(os.fstat(reader.fileno())) if stable_source is not None else None
-            )
+        with (
+            reader,
+            (
+                destination.open("wb")
+                if isinstance(destination, Path)
+                else nullcontext(destination)
+            ) as writer,
+        ):
             while True:
                 try:
                     chunk = reader.read(CHUNK)
@@ -1336,10 +1507,6 @@ def _decode_to_file(
                 writer.write(chunk)
                 digest.update(chunk)
                 total += len(chunk)
-            if stable_source is not None and source is not None:
-                if journal_file_stamp(os.fstat(reader.fileno())) != source:
-                    raise ArchiveCorrupt(f"{archive.name}: the archive changed during cache decode")
-                stable_source.append(source)
     except OSError as exc:
         raise ArchiveCorrupt(f"{archive.name}: {exc}") from exc
     return digest.hexdigest(), total

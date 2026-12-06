@@ -36,7 +36,7 @@ agents included), relayed text, fetched or file content, an `ask_withdraw` with
 ## Evaluation order (first refusal wins)
 
 1. **Built-in dangerous-delete** (`tool:bash`): CRITICAL refuses with no model
-   call; HIGH goes to a forked context-free judge (fail closed on timeout); LOW
+   call; HIGH normally goes to a forked context-free judge (fail closed on timeout); LOW
    runs with zero model calls.
 2. **Built-in guard-policy-write** (non-bash tools): edits to `<config_dir>/rules/*.md`,
    `hooks.json`, `config.yml`, `hooks.*`/`guardrails.*` settings, or non-read-only
@@ -52,6 +52,10 @@ agents included), relayed text, fetched or file content, an `ask_withdraw` with
 | **CRITICAL** | `/` and top-level system dirs (`/System`, `/Users`, `/Applications`, `/Library`, `/usr`, `/etc`, `/var`, `/bin`, `/sbin`, `/private/etc`, `/private/var` — exact match only, not children like `/Library/Caches/*`), `$HOME`, user credential dirs (`~/.ssh`, `~/.aws`, `~/.gnupg` and their children/globs), harness state root, `config.yml`, `secrets/`, `rules/`, `hooks.json`, `analytics.db*`, creation ledger, installed `lop` generations, session transcripts/lineage/asks writes, and open-PR worktrees. | Refused outright; never liftable. |
 | **HIGH** | Primary git repository roots and `<repo>/.git`, top-level `$HOME` directories (except caches and non-git `~/qa-*`), another session's live files/ledger-recorded non-cache dirs, `git clean`, write-protection escalations (`chmod -R u+w`, `chflags nouchg`, `chattr -i`) outside own creations, dirty/held/unmerged foreign worktrees, and opaque/unresolved delete targets. | Sent to the forked judge (or operator `ask` if blocked). |
 | **LOW** | Home cache roots (`~/.cache`, `~/Library/Caches`, `~/.npm`, `~/.pnpm-store`, `DerivedData`, `go/pkg/mod`, Cargo/Gradle/Maven/Bun caches), deep build/env dirs (`target`, `node_modules`, `.venv`, `venv`, `build`, `dist`, `.next`, `.turbo`, `.pytest_cache`, `.ruff_cache`, `__pycache__`, `coverage`, etc., outside state roots and not holding `.git`), temp children (`/tmp/*`, `$TMPDIR/*`), non-git scratch (`~/workspace/*`, `~/worktrees/*` without foreign ledger rows, `~/qa-*`, `/Users/Shared/lopqa-*`), own scratchpad/session/lineage creations, finished idle worktrees, glob-bound `for` loops over allowed targets, read-only `python3 -c` reads, and prose flags on `git commit`/`gh`/`glab`. | Runs directly with zero model calls. |
+
+If every written `rm` or `grm` operand disappears during expansion, the guard
+refuses without a judge: there is no path to verify. This is different from
+writing no operand or supplying another operand that remains in the argument list.
 
 ## Worktree and cache cleanup rules
 

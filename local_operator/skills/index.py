@@ -29,7 +29,7 @@ import json
 import logging
 import os
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -590,6 +590,7 @@ class SkillIndex:
         threshold: float | None = None,
         *,
         cwd: Path | None = None,
+        eligible: Callable[[Skill], bool] | None = None,
     ) -> list[Skill]:
         """Return the top-k skills whose descriptions match ``query``.
 
@@ -598,6 +599,8 @@ class SkillIndex:
         gitignore-style glob boosts (see :func:`_hybrid_scores`); the
         threshold applies to that final score. ``cwd`` is the session working
         directory, matched alongside path-like query tokens for globs.
+        ``eligible``, when supplied, filters out ineligible resources BEFORE
+        the ``k`` cutoff so suppressed guides/skills never consume top-k slots.
         Hidden skills never appear — they stay reachable only via direct
         ``skill://`` reads. Results are sorted by the discovery key
         (name.lower, name, path) so two turns selecting the SAME set render
@@ -616,7 +619,9 @@ class SkillIndex:
 
         if not self._backend_failed:
             self._last_backend_timed_out = False
-            picked = await self._select_with_backend(self.backend, query, k, threshold, cwd)
+            picked = await self._select_with_backend(
+                self.backend, query, k, threshold, cwd, eligible=eligible
+            )
             if picked is not None:
                 return picked
 
@@ -654,7 +659,13 @@ class SkillIndex:
             if self._local_fallback is None:
                 self._local_fallback = LocalEmbedder()
             picked = await self._select_with_backend(
-                self._local_fallback, query, k, threshold, cwd, use_fallback_matrix=True
+                self._local_fallback,
+                query,
+                k,
+                threshold,
+                cwd,
+                use_fallback_matrix=True,
+                eligible=eligible,
             )
             if picked is not None:
                 return picked
@@ -663,7 +674,11 @@ class SkillIndex:
         if not getattr(self, "_degraded_warned", False):
             self._degraded_warned = True
             self._warnings.append("Skill selection degraded to static listing")
-        return [skill for skill in self.skills if not skill.hide]
+        return [
+            skill
+            for skill in self.skills
+            if not skill.hide and (eligible is None or eligible(skill))
+        ]
 
     @staticmethod
     def _query_embed_kwargs(backend: EmbeddingBackend) -> dict[str, Any]:
@@ -707,6 +722,7 @@ class SkillIndex:
         cwd: Path | None = None,
         *,
         use_fallback_matrix: bool = False,
+        eligible: Callable[[Skill], bool] | None = None,
     ) -> list[Skill] | None:
         """Score with ``backend``; None on any failure (caller degrades)."""
         if threshold is None:
@@ -741,6 +757,8 @@ class SkillIndex:
                 break  # ranked descending: everything after is below too
             skill = self.skills[i]
             if skill.hide:
+                continue
+            if eligible is not None and not eligible(skill):
                 continue
             picked.append(skill)
             if len(picked) >= k:

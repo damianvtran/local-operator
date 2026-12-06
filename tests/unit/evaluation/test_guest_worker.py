@@ -96,12 +96,19 @@ class FakeSession:
         self._event_handlers: list[Callable[[Any], Any]] = []
         self._request_handlers: list[Callable[[RequestFinalObservation], Any]] = []
         self._admission: Callable[[str], Any] | None = None
+        self._scoped_budgets: list[Any] = []
         self.prompts: list[tuple[str, Sequence[ImageContent] | None]] = []
         self.verify_calls: list[dict[str, Any]] = []
         self.aborted_reason: str | None = None
         self.shutdown_called = False
         self._wire_budget_override: int | None = None
         self._images_rejected: bool = False
+        self._subagent_max_requests: int | None = None
+        self.subagent_max_requests_calls: list[int | None] = []
+
+    def set_subagent_max_requests(self, max_requests: int | None) -> None:
+        self.subagent_max_requests_calls.append(max_requests)
+        self._subagent_max_requests = max_requests
 
     def subscribe(self, handler: Callable[[Any], Any]) -> Callable[[], None]:
         self._event_handlers.append(handler)
@@ -122,6 +129,16 @@ class FakeSession:
 
         def _uninstall() -> None:
             self._admission = None
+
+        return _uninstall
+
+    def install_scoped_request_budget(self, budget: Any) -> Callable[[], None]:
+        self._scoped_budgets.append(budget)
+
+        def _uninstall() -> None:
+            idx = next((i for i, item in enumerate(self._scoped_budgets) if item is budget), None)
+            if idx is not None:
+                self._scoped_budgets.pop(idx)
 
         return _uninstall
 
@@ -229,12 +246,16 @@ class TestConfigAndSurface:
         assert loaded.model == "gpt-5.4"
         assert loaded.max_usd == 2.5
         assert loaded.verifier_wall_s == 300.0
-        assert loaded.verifier_challenge_on_inconclusive is True
+        assert loaded.verifier_max_commands == 8
+        assert loaded.verifier_challenge_on_inconclusive is False
+        assert loaded.verifier_reasoning_effort == "medium"
+        assert loaded.verifier_repair_max_requests == 24
+        assert loaded.subagent_max_requests == 20
         assert loaded.compaction_threshold_tokens is None
         assert MAX_RECOVERABLE_ERROR_RETRIES == 4
 
-        cfg_no_inc = tmp_path / "worker-no-inconclusive.json"
-        cfg_no_inc.write_text(
+        cfg_inc = tmp_path / "worker-with-inconclusive.json"
+        cfg_inc.write_text(
             json.dumps(
                 {
                     "instruction": "Do the task",
@@ -242,12 +263,14 @@ class TestConfigAndSurface:
                     "model": "gpt-5.4",
                     "output_dir": str(tmp_path / "out2"),
                     "config_dir": str(tmp_path / "cfg2"),
-                    "verifier_challenge_on_inconclusive": False,
+                    "verifier_challenge_on_inconclusive": True,
                 }
             ),
             encoding="utf-8",
         )
-        assert load_config(cfg_no_inc).verifier_challenge_on_inconclusive is False
+        loaded_inc = load_config(cfg_inc)
+        assert loaded_inc.verifier_rounds == 1
+        assert loaded_inc.verifier_challenge_on_inconclusive is True
 
         with_threshold = _base_config(tmp_path, compaction_threshold_tokens=150_000)
         assert with_threshold.compaction_threshold_tokens == 150_000
@@ -578,7 +601,7 @@ class TestGuestWorkerExecution:
             sess.emit_event(MessageEndEvent(message=msg))
             sess.emit_event(AgentEndEvent(messages=[msg]))
 
-        # Case 1: Default (verifier_challenge_on_inconclusive=True) challenges on INCONCLUSIVE.
+        # Case 1: Explicit verifier_challenge_on_inconclusive=True challenges on INCONCLUSIVE.
         inc_round = {"n": 0}
 
         def on_verify_inc_then_pass(**kwargs: Any) -> VerifierVerdict:
@@ -598,30 +621,34 @@ class TestGuestWorkerExecution:
                 job_id="v-inc-2",
             )
 
-        fake_default = FakeSession(on_prompt=on_prompt, on_verify=on_verify_inc_then_pass)
+        fake_inc_true = FakeSession(on_prompt=on_prompt, on_verify=on_verify_inc_then_pass)
 
         @asynccontextmanager
-        async def opener_default(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+        async def opener_inc_true(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
             del spec, roots, mode
-            yield fake_default
+            yield fake_inc_true
 
-        cfg_default = _base_config(tmp_path / "default_true", verifier_rounds=2)
-        assert cfg_default.verifier_challenge_on_inconclusive is True
-        outcome_default = await run_guest_worker(
-            cfg_default,
-            session_opener=opener_default,
+        cfg_inc_true = _base_config(
+            tmp_path / "explicit_true",
+            verifier_rounds=2,
+            verifier_challenge_on_inconclusive=True,
+        )
+        assert cfg_inc_true.verifier_challenge_on_inconclusive is True
+        outcome_inc_true = await run_guest_worker(
+            cfg_inc_true,
+            session_opener=opener_inc_true,
             capture_screen_fn=lambda: _png_bytes(640, 480),
         )
-        assert outcome_default["status"] == "completed"
-        assert len(fake_default.prompts) == 2
-        assert len(fake_default.verify_calls) == 2
-        assert [v["status"] for v in outcome_default["verifier_verdicts"]] == [
+        assert outcome_inc_true["status"] == "completed"
+        assert len(fake_inc_true.prompts) == 2
+        assert len(fake_inc_true.verify_calls) == 2
+        assert [v["status"] for v in outcome_inc_true["verifier_verdicts"]] == [
             "INCONCLUSIVE",
             "PASS",
         ]
 
-        # Case 2: verifier_challenge_on_inconclusive=False stops cleanly on INCONCLUSIVE
-        # without issuing a challenge prompt or a redundant second verifier round.
+        # Case 2: Default (verifier_challenge_on_inconclusive=False) stops cleanly on
+        # INCONCLUSIVE without issuing a challenge prompt or a redundant second round.
         fake_no_inc = FakeSession(
             on_prompt=on_prompt,
             on_verify=lambda **_: VerifierVerdict(
@@ -638,10 +665,10 @@ class TestGuestWorkerExecution:
             yield fake_no_inc
 
         cfg_no_inc = _base_config(
-            tmp_path / "disabled_inc",
+            tmp_path / "default_false",
             verifier_rounds=2,
-            verifier_challenge_on_inconclusive=False,
         )
+        assert cfg_no_inc.verifier_challenge_on_inconclusive is False
         outcome_no_inc = await run_guest_worker(
             cfg_no_inc,
             session_opener=opener_no_inc,
@@ -723,6 +750,19 @@ class TestGuestWorkerExecution:
 
         monkeypatch.setattr(gw_mod, "_run_with_sigterm", fake_run)
 
+        cfg_default_path = tmp_path / "cfg_default.json"
+        cfg_default_path.write_text(
+            json.dumps(
+                {
+                    "instruction": "Do the task",
+                    "provider": "openai",
+                    "model": "gpt-5.4",
+                    "output_dir": str(tmp_path / "out_default"),
+                    "config_dir": str(tmp_path / "cfg_default"),
+                }
+            ),
+            encoding="utf-8",
+        )
         cfg_true_path = tmp_path / "cfg_true.json"
         cfg_true_path.write_text(
             json.dumps(
@@ -732,41 +772,30 @@ class TestGuestWorkerExecution:
                     "model": "gpt-5.4",
                     "output_dir": str(tmp_path / "out_true"),
                     "config_dir": str(tmp_path / "cfg_true"),
-                }
-            ),
-            encoding="utf-8",
-        )
-        cfg_false_path = tmp_path / "cfg_false.json"
-        cfg_false_path.write_text(
-            json.dumps(
-                {
-                    "instruction": "Do the task",
-                    "provider": "openai",
-                    "model": "gpt-5.4",
-                    "output_dir": str(tmp_path / "out_false"),
-                    "config_dir": str(tmp_path / "cfg_false"),
-                    "verifier_challenge_on_inconclusive": False,
+                    "verifier_challenge_on_inconclusive": True,
                 }
             ),
             encoding="utf-8",
         )
 
-        # Default JSON (omitted -> True), CLI omitted -> True
+        # Default JSON (omitted -> False), CLI omitted -> False
+        assert main(["--config", str(cfg_default_path)]) == 0
+        # Default JSON (False), CLI --verifier-challenge-on-inconclusive -> overrides to True
+        assert (
+            main(["--config", str(cfg_default_path), "--verifier-challenge-on-inconclusive"]) == 0
+        )
+        # JSON explicit true, CLI omitted -> preserves True
         assert main(["--config", str(cfg_true_path)]) == 0
-        # Default JSON (True), CLI --no-verifier-challenge-on-inconclusive -> False
+        # JSON explicit true, CLI --no-verifier-challenge-on-inconclusive -> overrides to False
         assert (
             main(["--config", str(cfg_true_path), "--no-verifier-challenge-on-inconclusive"]) == 0
         )
-        # JSON explicit false, CLI omitted -> preserves False
-        assert main(["--config", str(cfg_false_path)]) == 0
-        # JSON explicit false, CLI --verifier-challenge-on-inconclusive -> overrides to True
-        assert main(["--config", str(cfg_false_path), "--verifier-challenge-on-inconclusive"]) == 0
 
         assert [c.verifier_challenge_on_inconclusive for c in seen_configs] == [
-            True,
-            False,
             False,
             True,
+            True,
+            False,
         ]
 
     @pytest.mark.asyncio
@@ -2798,3 +2827,457 @@ class TestMatchedEvaluationHooks:
         _seed_config_dir(cfg, cfg_dir)
         doc = yaml.safe_load((cfg_dir / "config.yml").read_text(encoding="utf-8"))
         assert doc["values"]["providers"]["openai"] == {"x": 1, "api": "responses"}
+
+    @pytest.mark.asyncio
+    async def test_verifier_rounds_1_allows_single_bounded_repair_without_reinspection(
+        self, tmp_path: Path
+    ) -> None:
+        """Default verifier_rounds=1 runs ONE inspection, permits ONE bounded repair
+        pass on concrete UNMET FAIL findings, does NOT run a second verifier
+        inspection, and records Round-1 FAIL honestly with repair_attempted=True."""
+        seen_specs: list[SessionSpec] = []
+
+        def on_prompt(sess: FakeSession, text: str, images: Sequence[ImageContent] | None) -> None:
+            del images
+            reply = "Repaired missing footer." if len(sess.prompts) == 2 else "Initial answer."
+            msg = Message(role="assistant", content=[TextContent(text=reply)], stop_reason="stop")
+            sess.emit_request(
+                RequestFinalObservation(
+                    request_id=f"req-{len(sess.prompts)}",
+                    usage=Usage(input_tokens=100, output_tokens=20, usd_cost=0.01),
+                    usage_reported=True,
+                )
+            )
+            sess.emit_event(MessageEndEvent(message=msg))
+            sess.emit_event(AgentEndEvent(messages=[msg]))
+
+        fake = FakeSession(
+            on_prompt=on_prompt,
+            on_verify=lambda **_: VerifierVerdict(
+                status="FAIL",
+                findings="UNMET: Footer line missing from report.txt",
+                ended_by="verdict",
+                job_id="v-r1",
+            ),
+        )
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del roots, mode
+            seen_specs.append(spec)
+            yield fake
+
+        # Omit verifier_* overrides to exercise true GuestWorkerConfig defaults!
+        cfg = GuestWorkerConfig.model_validate(
+            {
+                "instruction": "Create report.txt with required footer",
+                "provider": "anthropic",
+                "model": "claude-sonnet-4-6",
+                "reasoning_effort": "high",
+                "cwd": str(tmp_path),
+                "output_dir": str(tmp_path / "out"),
+                "config_dir": str(tmp_path / "cfg"),
+                "wall_s": 600.0,
+            }
+        )
+        assert cfg.verifier_rounds == 1
+        assert cfg.verifier_max_commands == 8
+        assert cfg.verifier_challenge_on_inconclusive is False
+        assert cfg.verifier_reasoning_effort == "medium"
+        assert cfg.verifier_repair_max_requests == 24
+        assert cfg.subagent_max_requests == 20
+
+        outcome = await run_guest_worker(
+            cfg,
+            session_opener=opener,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+        assert outcome["status"] == "completed"
+        assert len(seen_specs) == 1
+        assert seen_specs[0].respect_tool_deferral is True
+        assert fake.subagent_max_requests_calls == [20]
+        assert fake._subagent_max_requests == 20
+        assert len(fake.verify_calls) == 1
+        call = fake.verify_calls[0]
+        assert call["limits"].max_commands == 8
+        assert call["limits"].local_tool_allowance == 0
+        assert call["limits"].max_requests == 10
+        assert call["reasoning_effort"] == "medium"
+        # ONE repair pass ran, NO second verifier inspection, Round-1 FAIL retained honestly.
+        assert len(fake.prompts) == 2
+        assert "Footer line missing" in fake.prompts[1][0]
+        assert len(outcome["verifier_verdicts"]) == 1
+        v0 = outcome["verifier_verdicts"][0]
+        assert v0["status"] == "FAIL"
+        assert "UNMET: Footer line missing" in v0["findings"]
+        assert v0["repair_attempted"] is True
+        assert v0["repair_requests"] == 1
+        assert v0["repair_budget_hit"] is False
+        assert outcome["final_text"] == "Repaired missing footer."
+
+    @pytest.mark.asyncio
+    async def test_verifier_rounds_0_and_fail_without_unmet_lines_skip_repair(
+        self, tmp_path: Path
+    ) -> None:
+        def on_prompt(sess: FakeSession, text: str, images: Sequence[ImageContent] | None) -> None:
+            del text, images
+            msg = Message(role="assistant", content=[TextContent(text="Done.")], stop_reason="stop")
+            sess.emit_event(MessageEndEvent(message=msg))
+            sess.emit_event(AgentEndEvent(messages=[msg]))
+
+        # Case 1: verifier_rounds=0 -> neither inspection nor repair.
+        fake0 = FakeSession(
+            on_prompt=on_prompt,
+            on_verify=lambda **_: pytest.fail("verifier_rounds=0 must not inspect"),
+        )
+
+        @asynccontextmanager
+        async def opener0(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake0
+
+        cfg0 = _base_config(tmp_path / "r0", verifier_rounds=0)
+        out0 = await run_guest_worker(
+            cfg0, session_opener=opener0, capture_screen_fn=lambda: _png_bytes(640, 480)
+        )
+        assert out0["status"] == "completed"
+        assert len(fake0.prompts) == 1
+        assert len(fake0.verify_calls) == 0
+
+        # Case 2: FAIL verdict lacking concrete UNMET lines does NOT trigger repair.
+        fake_no_unmet = FakeSession(
+            on_prompt=on_prompt,
+            on_verify=lambda **_: VerifierVerdict(
+                status="FAIL",
+                findings="Looks incomplete without concrete unmet items.",
+                ended_by="verdict",
+                job_id="v-no-unmet",
+            ),
+        )
+
+        @asynccontextmanager
+        async def opener_nu(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake_no_unmet
+
+        cfg_nu = _base_config(tmp_path / "nu", verifier_rounds=1)
+        out_nu = await run_guest_worker(
+            cfg_nu, session_opener=opener_nu, capture_screen_fn=lambda: _png_bytes(640, 480)
+        )
+        assert out_nu["status"] == "completed"
+        assert len(fake_no_unmet.prompts) == 1
+        assert len(fake_no_unmet.verify_calls) == 1
+        assert "repair_attempted" not in out_nu["verifier_verdicts"][0]
+
+    @pytest.mark.asyncio
+    async def test_verifier_repair_max_requests_bounds_repair_including_descendants(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Real Session + forkable stream during run_guest_worker: repair budget
+        enforces verifier_repair_max_requests across parent + forked descendant
+        without installing a second root admission policy, stops cleanly without
+        entering error recovery or launching a 2nd verifier round."""
+        from local_operator.harness.types import (
+            AgentTool,
+            ChatRequest,
+            ModelSpec,
+            StreamEndEvent,
+            StreamTextDelta,
+            StreamToolCallDelta,
+            ToolResult,
+        )
+        from local_operator.session.session import Session
+        from local_operator.session.transcript import Transcript
+        from tests.unit.session.test_scoped_request_budgets import ForkableBudgetStream
+
+        monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "live_cfg"))
+
+        async def noop_read(tool_call_id, args, signal=None, on_update=None, context=None):
+            del args, signal, on_update, context
+            return ToolResult(
+                tool_call_id=tool_call_id,
+                tool_name="read",
+                content=[TextContent(text="content")],
+            )
+
+        read_tool = AgentTool(name="read", description="read", execute=noop_read)
+        call_num = {"n": 0}
+
+        def respond(request: ChatRequest) -> list[Any]:
+            call_num["n"] += 1
+            if call_num["n"] == 1:
+                return [
+                    StreamTextDelta(delta="Initial work complete."),
+                    StreamEndEvent(stop_reason="stop"),
+                ]
+            # During repair: keep asking for tools so the hard repair budget fires!
+            return [
+                StreamTextDelta(delta=f"Repair step {call_num['n']}."),
+                StreamToolCallDelta(
+                    index=0,
+                    id=f"rep-{call_num['n']}",
+                    name="read",
+                    argument_delta=json.dumps({"path": str(tmp_path / "f.txt")}),
+                ),
+                StreamEndEvent(stop_reason="toolUse"),
+            ]
+
+        stream = ForkableBudgetStream(respond)
+        model = ModelSpec(
+            provider="anthropic",
+            model_id="claude-sonnet-4-6",
+            context_window=200_000,
+            reasoning_efforts=("low", "medium", "high"),
+            reasoning_effort="high",
+        )
+        real_session = Session(
+            model=model,
+            stream_fn=stream,
+            tools=[read_tool],
+            transcript=Transcript(tmp_path / "real_sess"),
+            cwd=str(tmp_path),
+            system_blocks_provider=lambda: ["stable", "env"],
+        )
+        verify_calls: list[dict[str, Any]] = []
+
+        async def fake_verify(**kwargs: Any) -> VerifierVerdict:
+            verify_calls.append(kwargs)
+            return VerifierVerdict(
+                status="FAIL",
+                findings="UNMET: Header missing.",
+                ended_by="verdict",
+                job_id="v-real-1",
+            )
+
+        monkeypatch.setattr(real_session, "verify_completion", fake_verify)
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            try:
+                yield real_session
+            finally:
+                await real_session.dispose()
+
+        # verifier_rounds=2 + max_usd=5.0 (root admission active!) + repair cap=2.
+        cfg = _base_config(
+            tmp_path / "bounded_repair",
+            max_usd=5.0,
+            verifier_rounds=2,
+            verifier_repair_max_requests=2,
+        )
+        outcome = await run_guest_worker(
+            cfg,
+            session_opener=opener,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+        # 1 initial turn + 2 bounded repair requests = 3 total provider calls!
+        assert len(stream.requests) == 3
+        assert real_session._subagent_max_requests == 20
+        # Root spend admission remained active and ran FIRST on all 4 attempts
+        # (3 dispatched + 1 declined by scoped budget before dispatch, with root
+        # cleanup executed).
+        assert len(stream.root_admission_calls) == 4
+        # Repair hit budget -> stopped cleanly without triggering Round 2 inspection!
+        assert len(verify_calls) == 1
+        assert outcome["status"] == "completed"
+        assert outcome["terminal_reason"] == "repair-request-budget"
+        v0 = outcome["verifier_verdicts"][0]
+        assert v0["status"] == "FAIL"
+        assert v0["repair_attempted"] is True
+        assert v0["repair_requests"] == 2
+        assert v0["repair_budget_hit"] is True
+        # Scoped budget cleaned up after repair exited.
+        assert stream._scoped_request_budgets == []
+
+    def test_new_budget_and_effort_config_validators(self, tmp_path: Path) -> None:
+        for bad in (0, -1, True, False):
+            with pytest.raises(ValidationError):
+                _base_config(tmp_path, verifier_repair_max_requests=bad)
+            with pytest.raises(ValidationError):
+                _base_config(tmp_path, subagent_max_requests=bad)
+        cfg_blank = _base_config(tmp_path, verifier_reasoning_effort="   ")
+        assert cfg_blank.verifier_reasoning_effort is None
+        cfg_none = _base_config(
+            tmp_path, verifier_repair_max_requests=None, subagent_max_requests=None
+        )
+        assert cfg_none.verifier_repair_max_requests is None
+        assert cfg_none.subagent_max_requests is None
+
+    @pytest.mark.asyncio
+    async def test_repair_budget_zero_remaining_skips_backoff_and_continuation_on_transient_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """R1-m2: when the final allowed repair request fails with a transient
+        upstream error (``remaining == 0``, ``exhausted == False``),
+        ``_prompt_with_recovery`` must NOT sleep backoff or append a futile
+        continuation prompt."""
+        import local_operator.evaluation.guest_worker as gw_mod
+
+        sleep_calls: list[float] = []
+        orig_sleep = gw_mod.asyncio.sleep
+
+        async def tracked_sleep(delay: float, *args: Any, **kwargs: Any) -> Any:
+            sleep_calls.append(delay)
+            return await orig_sleep(0.0, *args, **kwargs)
+
+        monkeypatch.setattr(gw_mod.asyncio, "sleep", tracked_sleep)
+
+        def on_prompt(sess: FakeSession, text: str, images: Sequence[ImageContent] | None) -> None:
+            del images
+            if len(sess.prompts) == 1:
+                sess.emit_request(
+                    RequestFinalObservation(
+                        request_id="req-init",
+                        usage=Usage(input_tokens=100, output_tokens=20, usd_cost=0.01),
+                        usage_reported=True,
+                    )
+                )
+                msg = Message(
+                    role="assistant",
+                    content=[TextContent(text="Initial done.")],
+                    stop_reason="stop",
+                )
+                sess.emit_event(MessageEndEvent(message=msg))
+                sess.emit_event(AgentEndEvent(messages=[msg]))
+                return
+            # Repair turn: admit against active repair_budget (uses the single
+            # allowed request so remaining == 0 while exhausted is still False),
+            # then fail with a transient 503 upstream error.
+            assert "Footer missing" in text
+            for budget in list(sess._scoped_budgets):
+                finish, _rollback = budget.admit("req-repair-1")
+                finish()
+            sess.emit_request(
+                RequestFinalObservation(
+                    request_id="req-repair-1",
+                    usage=Usage(input_tokens=100, output_tokens=0, usd_cost=0.01),
+                    usage_reported=True,
+                )
+            )
+            err_msg = Message(
+                role="assistant",
+                content=[],
+                stop_reason="error",
+            )
+            sess.emit_event(MessageEndEvent(message=err_msg))
+            sess.emit_event(AgentEndEvent(messages=[err_msg], error="HTTP 503 Service Unavailable"))
+
+        fake = FakeSession(
+            on_prompt=on_prompt,
+            on_verify=lambda **_: VerifierVerdict(
+                status="FAIL",
+                findings="UNMET: Footer missing.",
+                ended_by="verdict",
+                job_id="v-transient",
+            ),
+        )
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake
+
+        cfg = _base_config(
+            tmp_path / "transient_budget_zero",
+            verifier_rounds=1,
+            verifier_repair_max_requests=1,
+            recoverable_retry_backoff_s=30.0,
+        )
+        outcome = await run_guest_worker(
+            cfg,
+            session_opener=opener,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+
+        assert sleep_calls == [], f"unexpected transient backoff sleep: {sleep_calls}"
+        # Only kickoff + repair challenge (no futile continuation prompt appended).
+        assert len(fake.prompts) == 2
+        assert outcome["status"] == "completed"
+        assert outcome["terminal_reason"] == "repair-request-budget"
+        v0 = outcome["verifier_verdicts"][0]
+        assert v0["repair_attempted"] is True
+        assert v0["repair_requests"] == 1
+        assert v0["repair_budget_hit"] is True
+
+    @pytest.mark.asyncio
+    async def test_guest_worker_configures_subagent_max_requests_on_session_and_skips_when_none(
+        self, tmp_path: Path
+    ) -> None:
+        """``run_guest_worker`` applies ``subagent_max_requests`` via
+        ``session.set_subagent_max_requests`` before the first prompt when
+        non-None, and leaves the session untouched when ``None``."""
+        seen_in_prompt: list[int | None] = []
+
+        def on_prompt(sess: FakeSession, text: str, images: Sequence[ImageContent] | None) -> None:
+            del text, images
+            seen_in_prompt.append(sess._subagent_max_requests)
+            msg = Message(role="assistant", content=[TextContent(text="Done.")], stop_reason="stop")
+            sess.emit_event(MessageEndEvent(message=msg))
+            sess.emit_event(AgentEndEvent(messages=[msg]))
+
+        fake_capped = FakeSession(on_prompt=on_prompt)
+
+        @asynccontextmanager
+        async def opener_capped(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake_capped
+
+        cfg_capped = _base_config(
+            tmp_path / "subagent_capped",
+            verifier_rounds=0,
+            subagent_max_requests=12,
+        )
+        out_capped = await run_guest_worker(
+            cfg_capped,
+            session_opener=opener_capped,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+        assert out_capped["status"] == "completed"
+        assert fake_capped.subagent_max_requests_calls == [12]
+        assert fake_capped._subagent_max_requests == 12
+        assert seen_in_prompt == [12]
+
+        seen_in_prompt.clear()
+        fake_unbounded = FakeSession(on_prompt=on_prompt)
+
+        @asynccontextmanager
+        async def opener_unbounded(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake_unbounded
+
+        cfg_unbounded = _base_config(
+            tmp_path / "subagent_unbounded",
+            verifier_rounds=0,
+            subagent_max_requests=None,
+        )
+        out_unbounded = await run_guest_worker(
+            cfg_unbounded,
+            session_opener=opener_unbounded,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+        assert out_unbounded["status"] == "completed"
+        assert fake_unbounded.subagent_max_requests_calls == []
+        assert fake_unbounded._subagent_max_requests is None
+        assert seen_in_prompt == [None]
+
+    def test_seed_config_dir_sets_dedicated_vm_memory_physical_cap_without_clobbering(
+        self, tmp_path: Path
+    ) -> None:
+        cfg_fresh = _base_config(tmp_path / "fresh")
+        fresh_dir = Path(cfg_fresh.config_dir)
+        _seed_config_dir(cfg_fresh, fresh_dir)
+        raw_fresh = yaml.safe_load((fresh_dir / "config.yml").read_text(encoding="utf-8"))
+        assert raw_fresh["values"]["bash"]["memory"]["physical_cap_fraction"] == 0.75
+
+        # Pre-existing explicit caller value is preserved verbatim.
+        cfg_existing = _base_config(tmp_path / "existing")
+        existing_dir = Path(cfg_existing.config_dir)
+        existing_dir.mkdir(parents=True, exist_ok=True)
+        (existing_dir / "config.yml").write_text(
+            yaml.safe_dump({"values": {"bash": {"memory": {"physical_cap_fraction": 0.5}}}}),
+            encoding="utf-8",
+        )
+        _seed_config_dir(cfg_existing, existing_dir)
+        raw_existing = yaml.safe_load((existing_dir / "config.yml").read_text(encoding="utf-8"))
+        assert raw_existing["values"]["bash"]["memory"]["physical_cap_fraction"] == 0.5

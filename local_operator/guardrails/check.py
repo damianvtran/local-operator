@@ -37,6 +37,7 @@ import fnmatch
 import logging
 import os
 import re
+import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar
@@ -331,6 +332,13 @@ class CallContext:
     #: would cost a broker round trip per classified call. ``None``: the
     #: lookups run on this process's own environment, as before.
     forge_auth: Callable[[], Mapping[str, str]] | None = None
+    # Only concrete foreign dirty eval targets enter the existing delete gate.
+    eval_delete_paths: tuple[str, ...] = ()
+    eval_cwd_unverified: bool = False
+    # Private witness for the real tool executor, never part of a guard
+    # result, judge prompt, preview, or transcript.
+    removal_paths: dict[str, bool] | None = field(default=None, repr=False, compare=False)
+    recursive_removals: set[str] | None = field(default=None, repr=False, compare=False)
 
 
 #: How far a refusal reaches, appended to every refusal text. Model-facing
@@ -562,6 +570,10 @@ def rule_warn_text(rule: Rule) -> str:
 #: tool name through every ``_journal`` call site. A ContextVar, like
 #: ``_OUTPUT_REDACTOR``, keeps concurrent checks from reading each other's.
 _DECISION_TOOL_CLASS: ContextVar[str] = ContextVar("guard_decision_tool_class", default="other")
+#: Raw tool name for deferred ``tool_class_of`` resolution inside
+#: ``_record_decision`` so calls that emit no decision never cold-import
+#: ``local_operator.guard.decisions`` on the event loop.
+_DECISION_TOOL_NAME: ContextVar[str | None] = ContextVar("guard_decision_tool_name", default=None)
 
 
 def _record_decision(rule: str, risk: str, verdict: str) -> None:
@@ -593,7 +605,15 @@ def _record_decision(rule: str, risk: str, verdict: str) -> None:
         else:
             rule_class = gd.RULE_CLASS_CUSTOM
         outcome = gd.OUTCOME_PASS if (risk == "low" and verdict == "allow") else verdict
-        gd.emit_decision(outcome, rule_class, _DECISION_TOOL_CLASS.get())
+        raw_tool = _DECISION_TOOL_NAME.get()
+        if raw_tool is not None:
+            try:
+                tool_class = gd.tool_class_of(raw_tool)
+            except Exception:  # noqa: BLE001 — telemetry lookup degrades to "other"
+                tool_class = gd.TOOL_CLASS_OTHER
+        else:
+            tool_class = _DECISION_TOOL_CLASS.get()
+        gd.emit_decision(outcome, rule_class, tool_class)
     except Exception:  # noqa: BLE001 — telemetry must never decide a call
         return
 
@@ -619,7 +639,7 @@ def _journal(
 
 
 #: What the built-in dangerous-delete layer does with a ranked call BEFORE any
-#: user rule is consulted. Named constants and one predicate, rather than three
+#: user rule is consulted. Named constants and one predicate, rather than
 #: order-sensitive ``if``s inline, because ``guardrails/preview.py`` has to report
 #: the same branch for a call it never runs: a second copy of this order would let
 #: the preview promise a rule protects a call the checkpoint refuses first. Keep
@@ -629,6 +649,7 @@ BUILTIN_JUDGE = "judge"
 BUILTIN_REFUSE_CRITICAL = "refuse-critical"
 BUILTIN_REFUSE_CREDENTIAL = "refuse-credential"
 BUILTIN_HOLD_CLEANUP = "hold-cleanup"
+BUILTIN_REFUSE_VANISHED = "refuse-vanished-delete-operands"
 
 
 def builtin_branch(verdict: Verdict, *, critical_override: bool) -> str:
@@ -637,7 +658,8 @@ def builtin_branch(verdict: Verdict, *, critical_override: bool) -> str:
     Order is the guard's own precedence, not a ranking of severity: CRITICAL
     without an authorised override refuses before the credential check, which
     itself refuses before the judge — so a secret-derived target that also ranks
-    CRITICAL is refused for the reason the checkpoint would give it.
+    CRITICAL is refused for the reason the checkpoint would give it. A vanished
+    operand adds a refusal before review, not a new way to clear any other target.
     """
     if verdict.risk is Risk.LOW:
         return BUILTIN_PASS
@@ -647,7 +669,19 @@ def builtin_branch(verdict: Verdict, *, critical_override: bool) -> str:
         return BUILTIN_REFUSE_CREDENTIAL
     if any(t.cleanup_hold for t in verdict.targets):
         return BUILTIN_HOLD_CLEANUP
+    if verdict.vanished_delete_operands:
+        return BUILTIN_REFUSE_VANISHED
     return BUILTIN_JUDGE
+
+
+def _vanished_delete_text() -> str:
+    """Model-facing, like the other guard refusals; no path or consent to invent."""
+    return (
+        f"{BLOCK_MARKER} {DANGEROUS_DELETE_RULE}: an rm/grm invocation's deletion operands "
+        "expanded away, leaving no path to verify. Nothing was run. If you intended to "
+        "clean up your own scratchpad or worktree, verify and use the literal path; the "
+        "guard will check it afresh."
+    )
 
 
 #: The general cleanup-hold guidance: right for uncommitted, tracked-deletion,
@@ -2199,7 +2233,13 @@ def build_delete_case(verdict: Verdict, ctx: CallContext) -> DeleteCase:
             if t.op in _ASKED_OPS:
                 destroying.add(paths[-1])
     paths = list(dict.fromkeys(paths))
+    # A parent can have a family ledger alias for a child's checkout. A
+    # witnessed foreign dirty Python target may not pass on creation alone.
     operator_only = [p for p in dict.fromkeys(operator_only) if p not in paths]
+    if ctx.eval_delete_paths:
+        foreign = frozenset(ctx.eval_delete_paths)
+        operator_only = list(dict.fromkeys([*operator_only, *ctx.eval_delete_paths]))
+        paths = [p for p in paths if p not in foreign]
     operator = operator_of(ctx)
     if ctx.session_id and paths:
         # One task tree, one owner: an ask the operator answered higher in
@@ -2531,9 +2571,106 @@ async def _dangerous_delete(
     command = args.get("command")
     if not isinstance(command, str) or not command.strip():
         return None
-    verdict = classify_bash(
-        command, cwd=ctx.cwd, env=ctx.env, scratchpad=ctx.scratchpad, session_id=ctx.session_id
+    from local_operator.guardrails.removals import CANDIDATES, RECURSIVE
+
+    resolved_removals: dict[str, bool] | None = {} if ctx.removal_paths is not None else None
+    recursive: set[str] = set()
+    token = CANDIDATES.set(resolved_removals)
+    recursive_token = RECURSIVE.set(recursive if resolved_removals is not None else None)
+    try:
+        verdict = classify_bash(
+            command, cwd=ctx.cwd, env=ctx.env, scratchpad=ctx.scratchpad, session_id=ctx.session_id
+        )
+    finally:
+        RECURSIVE.reset(recursive_token)
+        CANDIDATES.reset(token)
+    if ctx.recursive_removals is not None:
+        ctx.recursive_removals.update(path for path in recursive if _safe_text(path) == path)
+    if ctx.removal_paths is not None and resolved_removals is not None:
+        for path, worktree in resolved_removals.items():
+            # Never use a masked spelling as an identity or persist the raw
+            # value. The shared checkpoint redactor knows the shell secrets.
+            if _safe_text(path) == path:
+                ctx.removal_paths[path] = worktree
+    return await _decide_delete(command, verdict, ctx, settings, judge, rule, forked_judge)
+
+
+def eval_delete_ranking(paths: Sequence[str], session_id: str) -> tuple[str, ...]:
+    """Foreign literal targets needing review, independently of audit availability."""
+    from functools import partial
+
+    from local_operator.guardrails import provenance as prov
+    from local_operator.guardrails.classify import (
+        _REACH_LOOKUP_BUDGET_S,
+        _bounded_lookups,
     )
+    from local_operator.guardrails.removals import change_flags, is_linked_worktree
+
+    reached = prov.linked_worktrees_reached(paths) or ()
+    # Even when the bounded ancestor scan cannot finish, check exact roots.
+    roots = set(reached)
+    for path in paths:
+        if os.path.islink(path):
+            continue
+        real = os.path.realpath(path)
+        if real not in roots and is_linked_worktree(real):
+            roots.add(real)
+    foreign = sorted(
+        root
+        for root in roots
+        if any(c != session_id for c in prov.recorded_creators(root, worktree_generation=True))
+    )
+    looked = _bounded_lookups(
+        {root: partial(change_flags, root) for root in foreign},
+        time.monotonic() + _REACH_LOOKUP_BUDGET_S,
+    )
+    # A failed or budget-expired status read is NOT a clean bill for a known
+    # foreign tree. Unlike the audit snapshot, no count cap admits a path.
+    return tuple(root for root in foreign if looked.get(root) != (False, False))
+
+
+def eval_delete_verdict(paths: Sequence[str]) -> Verdict:
+    from local_operator.guardrails.classify import RankedTarget
+    from local_operator.guardrails.resolve import Target
+
+    return Verdict(
+        risk=Risk.HIGH,
+        targets=[
+            RankedTarget(
+                Target(path=path, op="delete", program="shutil.rmtree"),
+                Risk.HIGH,
+                "foreign worktree with tracked or untracked changes, or unreadable Git status",
+            )
+            for path in paths
+        ],
+    )
+
+
+def eval_cwd_refusal() -> GuardOutcome:
+    return GuardOutcome(
+        blocked=True,
+        rule=DANGEROUS_DELETE_RULE,
+        risk="high",
+        destructive=True,
+        text=review_text(
+            DANGEROUS_DELETE_RULE,
+            "the Python worker's current directory could not be verified; use an absolute path",
+            "shutil.rmtree (relative path)",
+        ),
+    )
+
+
+async def _decide_delete(
+    command: str,
+    verdict: Verdict,
+    ctx: CallContext,
+    settings: GuardSettings,
+    judge: JudgeCall | None,
+    rule: Rule | None,
+    forked_judge: JudgeCall | None,
+    *,
+    tool_name: str = "bash",
+) -> GuardOutcome | None:
     verdict = escalate_asked_targets(verdict, ctx)
     before_consent = verdict
     verdict = apply_cleanup_consent(verdict, ctx)
@@ -2565,7 +2702,9 @@ async def _dangerous_delete(
             # and the log watches non-LOW ratios), but Guard's decision count
             # must include it, or ``pass`` would be missing from the grid.
             _record_decision(DANGEROUS_DELETE_RULE, "low", "allow")
-        return GuardOutcome(blocked=False, destructive=True, warnings=list(verdict.warnings))
+        return GuardOutcome(
+            blocked=False, destructive=True, risk="low", warnings=list(verdict.warnings)
+        )
     targets = _targets_text(verdict)
     risk = verdict.risk
     if branch == BUILTIN_REFUSE_CRITICAL:
@@ -2594,6 +2733,15 @@ async def _dangerous_delete(
         return GuardOutcome(
             blocked=True,
             text=cleanup_hold_text(verdict),
+            rule=DANGEROUS_DELETE_RULE,
+            risk="high",
+            destructive=True,
+        )
+    if branch == BUILTIN_REFUSE_VANISHED:
+        _journal(DANGEROUS_DELETE_RULE, "high", "block", 0.0, targets, "vanished delete operands")
+        return GuardOutcome(
+            blocked=True,
+            text=_vanished_delete_text(),
             rule=DANGEROUS_DELETE_RULE,
             risk="high",
             destructive=True,
@@ -2650,7 +2798,7 @@ async def _dangerous_delete(
     eligible = _scope_eligible(case, verdict, ctx) if forked_judge else {}
     result = await run_judge(
         JudgeBrief(
-            tool="bash",
+            tool=tool_name,
             call_text=command,
             flagged=targets,
             policy=rule.body if rule else "",
@@ -2866,22 +3014,20 @@ async def check_tool_call(
 
         return private_judge
 
-    from local_operator.guardrails import provenance as prov
-
-    # The tool-class lookup is telemetry: its import or lookup failing must
-    # degrade to ``other``, never fail the call before the guard has even run
-    # (L1 review MINOR-1, folded into L2a).
-    try:
-        from local_operator.guard.decisions import tool_class_of
-
-        tool_class = tool_class_of(tool_name)
-    except Exception:  # noqa: BLE001
-        tool_class = "other"
-    tool_token = _DECISION_TOOL_CLASS.set(tool_class)
+    tool_name_token = _DECISION_TOOL_NAME.set(tool_name)
     token = _OUTPUT_REDACTOR.set(redact)
     # Never read into ``values``/facts: the provider's output goes only to the
-    # forge CLI child env (``provenance._forge_cli_env``).
-    forge_token = prov.FORGE_AUTH.set(ctx.forge_auth)
+    # forge CLI child env (``provenance._forge_cli_env``). Avoid cold-importing
+    # ``guardrails.provenance`` on the event loop when no forge auth is carried
+    # and the module has never been loaded (an unloaded module's ``FORGE_AUTH``
+    # cannot hold an outer value to mask).
+    forge_var = None
+    forge_token = None
+    if ctx.forge_auth is not None or "local_operator.guardrails.provenance" in sys.modules:
+        from local_operator.guardrails import provenance as prov
+
+        forge_var = prov.FORGE_AUTH
+        forge_token = forge_var.set(ctx.forge_auth)
     try:
         outcome = await _check_tool_call(
             tool_name,
@@ -2910,9 +3056,10 @@ async def check_tool_call(
             rule=GUARD_ERROR_RULE,
         )
     finally:
-        prov.FORGE_AUTH.reset(forge_token)
+        if forge_var is not None and forge_token is not None:
+            forge_var.reset(forge_token)
         _OUTPUT_REDACTOR.reset(token)
-        _DECISION_TOOL_CLASS.reset(tool_token)
+        _DECISION_TOOL_NAME.reset(tool_name_token)
 
 
 async def _check_tool_call(
@@ -2941,6 +3088,18 @@ async def _check_tool_call(
     outcome: GuardOutcome | None = None
     if tool_name == "bash":
         outcome = await _dangerous_delete(args, ctx, settings, judge, builtin, forked_judge)
+        if outcome is not None and outcome.blocked:
+            return outcome
+    elif tool_name == "eval" and ctx.eval_cwd_unverified:
+        _journal(DANGEROUS_DELETE_RULE, "high", "block", 0.0, "shutil.rmtree (relative path)")
+        return eval_cwd_refusal()
+    elif tool_name == "eval" and ctx.eval_delete_paths:
+        verdict = eval_delete_verdict(ctx.eval_delete_paths)
+        # Judge the exact effect, not the Python source. The established
+        # delete brief still applies its normal evidence and consent rules.
+        outcome = await _decide_delete(
+            "shutil.rmtree", verdict, ctx, settings, judge, builtin, forked_judge, tool_name="eval"
+        )
         if outcome is not None and outcome.blocked:
             return outcome
     elif tool_name in FILE_DESTINATION_TOOLS:

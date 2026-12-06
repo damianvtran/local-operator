@@ -37,7 +37,7 @@ from local_operator.harness.message_types import (
     ASK_RESPONSE_MESSAGE_TYPE,
     PEER_MESSAGE_MESSAGE_TYPE,
 )
-from local_operator.harness.types import CustomMessage
+from local_operator.harness.types import CustomMessage, ToolContext
 from local_operator.session.runtime import registry
 
 ME = "aaaaaaaaaaa1"  # the cleaning session
@@ -255,24 +255,58 @@ def test_unconditioned_cleanup_hold_keeps_general_guidance() -> None:
     assert "ignored files" not in text
 
 
-def test_plain_exact_own_checkout_accepts_shared_link_witness(home: Path, repo: Path) -> None:
-    wt = _branch_tree(home, repo, "plain-shared-link")
+@pytest.mark.parametrize(
+    "nested",
+    [None, "checkout", "bare", "mixed-case-pointer"],
+    ids=["clean", "checkout", "bare", "mixed-case-pointer"],
+)
+def test_plain_exact_own_checkout_accepts_shared_link_witness(
+    home: Path, repo: Path, nested: str | None
+) -> None:
+    wt = _branch_tree(home, repo, "plain-shared-link", creator=ME)
     _git("remote", "remove", "origin", cwd=repo)
     _git("config", "core.excludesFile", str(home / "excludes"), cwd=repo)
     (home / "excludes").write_text("node_modules\n")
-    (repo / "node_modules").mkdir()
+    shared = repo / "node_modules"
+    shared.mkdir()
+    marker = shared / "outside.txt"
+    marker.write_text("shared bytes\n")
     (wt / "node_modules").symlink_to("../../node_modules")
     _record(home, wt, creator=ME)
     command = f"git -C {repo} worktree remove -- {wt}"
     assert _rank(home, command).risk is Risk.LOW
 
-    # A lockfile mismatch breaks the shared-link witness, but this is the
-    # session's OWN tree: its ``node_modules`` is regenerable output it made
-    # (PR #4493), and removing a link deletes no bytes. Sibling and foreign
-    # trees still need the witness (test_family_delete_ownership).
+    # With a stale lockfile, only the creation witness and a repo-free link
+    # target can authorize unlinking the shared dependency path.
     (repo / "pnpm-lock.yaml").write_text("lockfileVersion: '8.0'\n")
+    foreign = _rank(home, command, sid=DONE)
+    assert foreign.risk is Risk.HIGH, foreign.reasons
+    if nested == "mixed-case-pointer":
+        # Walk past the legacy shallow scan; keep the pointed-to metadata
+        # outside the shared target so only the mixed-case name witnesses it.
+        deep = shared / "package" / "a" / "b" / "c" / "d" / "checkout"
+        _git("init", "-q", "--separate-git-dir", str(home / "metadata"), str(deep), cwd=repo)
+        pointer = deep / ".git"
+        metadata = pointer.read_text()
+        pointer.unlink()
+        (deep / ".GiT").write_text(metadata)
+        if pointer.is_file():
+            # On a case-insensitive volume Git must see the checkout itself,
+            # not the repository containing the shared dependency directory.
+            assert Path(_git("rev-parse", "--show-toplevel", cwd=deep).strip()) == deep.resolve()
+    elif nested:
+        flags = ["--bare"] if nested == "bare" else []
+        _git("init", "-q", *flags, str(shared / "package" / "nested"), cwd=repo)
     ranked = _rank(home, command)
-    assert ranked.risk is Risk.LOW, ranked.reasons
+    if nested:
+        assert ranked.risk is Risk.HIGH, ranked.reasons
+        assert "unverified local payload" in ranked.targets[0].reason
+        assert (wt / "node_modules").is_symlink()
+    else:
+        assert ranked.risk is Risk.LOW, ranked.reasons
+        _git("worktree", "remove", "--", str(wt), cwd=repo)
+        assert not wt.exists()
+        assert marker.read_text() == "shared bytes\n"
 
 
 @pytest.mark.parametrize("creator", [ME, DONE], ids=["own", "foreign"])
@@ -359,7 +393,7 @@ async def test_plain_own_checkout_holds_unverified_payload(
         monkeypatch.setattr(
             prov,
             "_git_quiet",
-            lambda args, cwd: None if "--ignored=matching" in args else original(args, cwd),
+            lambda args, cwd, **kw: None if "status" in args else original(args, cwd, **kw),
         )
     command = f"git -C {repo} worktree remove -- {wt.relative_to(repo)}" if relative else canonical
     ranked = _rank(home, command)
@@ -403,9 +437,235 @@ async def test_plain_own_checkout_holds_unverified_payload(
         assert "tracked deletions remain" in text
         assert (home / "preserved-a.txt").read_text() == "a\n"
     else:
-        assert "could not verify ignored files" in text
-        assert "could not verify the worktree's ignored files" in text
-        assert "commit or stash" not in text and "push commits" not in text
+        assert "Git cleanliness could not be verified" in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["closed-unmerged", "local-unrecorded"])
+async def test_plain_registered_worktree_needs_no_ignored_inventory_or_merge_proof(
+    home: Path, repo: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    name = "lokal prøve"
+    wt = repo / ".worktrees" / name
+    branch = "fix/plain-registered"
+    _git("worktree", "add", "-qb", branch, str(wt), "origin/main", cwd=repo)
+    (wt / "a.txt").write_text("a durable local commit\n")
+    _git("commit", "-qam", "keep local work", cwd=wt)
+    head = _git("rev-parse", "HEAD", cwd=wt).strip()
+    assert not _git("branch", "--list", "main", "--contains", head, cwd=repo)
+    assert not prov.recorded_creators(str(wt))
+    _git("config", "core.excludesFile", str(home / "excludes"), cwd=repo)
+    (home / "excludes").write_text("*.cache\n")
+    for i in range(93):
+        (wt / f"build-{i}.cache").touch()
+    assert _git("status", "--porcelain", "--untracked-files=normal", cwd=wt) == ""
+    assert len(_git("status", "--porcelain", "--ignored", cwd=wt).splitlines()) == 93
+    if case == "closed-unmerged":
+        monkeypatch.setattr(
+            prov, "worktree_activity", lambda *_: prov.WorktreeActivity(branch, "none")
+        )
+    else:
+        # No forge and no creation record: a strictly local repository.
+        _git("remote", "remove", "origin", cwd=repo)
+        monkeypatch.setattr(prov, "_github_repo", lambda _: None)
+        monkeypatch.setattr(prov, "_gitlab_repo", lambda _: None)
+        monkeypatch.setattr(prov, "_running_owners", _REAL_RUNNING_OWNERS)
+        registry.run_dir(None).mkdir(parents=True)
+        for output in wt.glob("*.cache"):
+            output.unlink()
+
+    ignored_probes: list[tuple[str, ...]] = []
+    original = prov._git_quiet
+
+    def git_quiet(args: list[str], cwd: str, **kw: Any) -> str | None:
+        if "--ignored=matching" in args:
+            ignored_probes.append(tuple(args))
+            return None  # _git_quiet's real return on subprocess timeout.
+        return original(args, cwd, **kw)
+
+    monkeypatch.setattr(prov, "_git_quiet", git_quiet)
+    from local_operator.guardrails.removals import snapshot
+    from local_operator.tools.builtin import bash_guard_environment, execute_bash
+
+    # This fixture is isolated; don't ask the runtime to prove against a
+    # different config than the shell itself uses.
+    monkeypatch.delenv("GIT_CONFIG_SYSTEM")
+    monkeypatch.delenv("GIT_CONFIG_GLOBAL")
+    tool_context = ToolContext(cwd=str(home), session_id=ME)
+    env, scratchpad = bash_guard_environment(tool_context)
+    operand = wt if case == "closed-unmerged" else wt.relative_to(repo)
+    command = f"git -C {shlex.quote(str(repo))} worktree remove -- {shlex.quote(str(operand))}"
+    context = CallContext(
+        cwd=str(home), env=env, scratchpad=scratchpad, session_id=ME, removal_paths={}
+    )
+    args = {"command": command}
+    report = preview_tool_call("bash", args, context, settings=GuardSettings())
+    judge = _Judge()
+    result = await check_tool_call(
+        "bash", args, context, settings=GuardSettings(), judge=judge, forked_judge=judge
+    )
+    assert report.builtin_effect == BUILTIN_PASS, report.render()
+    assert result is not None and not result.blocked and not judge.prompts, result
+    paths = context.removal_paths
+    assert paths is not None and paths == {str(wt): True}
+    assert len(snapshot(paths)) == 1
+    execution = await execute_bash("worktree-test", args, None, None, tool_context)
+    assert not execution.is_error, execution
+    assert not ignored_probes
+    assert not wt.exists()
+    assert str(wt) not in _git("worktree", "list", "--porcelain", cwd=repo)
+    assert _git("rev-parse", branch, cwd=repo).strip() == head
+
+
+@pytest.mark.parametrize(("change", "risk"), [("closed", Risk.LOW), ("open", Risk.CRITICAL)])
+def test_plain_worktree_uses_branch_name_when_tag_collides(
+    home: Path, repo: Path, monkeypatch: pytest.MonkeyPatch, change: str, risk: Risk
+) -> None:
+    branch = "fix/tag-collision"
+    wt = _branch_tree(home, repo, "tag-collision")
+    _git("tag", branch, "main", cwd=repo)
+    # A raw Git short ref is disambiguated for Git consumers, not for a forge.
+    assert _git("symbolic-ref", "--short", "HEAD", cwd=wt).strip() == f"heads/{branch}"
+    queries: list[str] = []
+
+    def forge(_repo: str, head: str) -> list[prov.ForgeChange]:
+        queries.append(head)
+        return [prov.ForgeChange(93, change, "")] if head == branch else []
+
+    monkeypatch.setattr(prov, "_gh_prs", forge)
+    ranked = _rank(home, f"git -C {repo} worktree remove -- {wt}")
+    assert ranked.risk is risk, ranked.reasons
+    assert queries == [branch]
+
+
+@pytest.mark.parametrize(
+    ("owners", "risk"),
+    [
+        ("empty", Risk.LOW),
+        ("missing-registry", Risk.HIGH),
+        ("incomplete-registry", Risk.HIGH),
+        ("unreadable-ledger", Risk.HIGH),
+        ("dangling-ledger", Risk.HIGH),
+        ("live-owner", Risk.HIGH),
+    ],
+)
+def test_plain_local_worktree_requires_complete_owner_proof(
+    home: Path, repo: Path, monkeypatch: pytest.MonkeyPatch, owners: str, risk: Risk
+) -> None:
+    wt = repo / ".worktrees" / "local-owner-proof"
+    _git("worktree", "add", "-qb", "fix/local-owner-proof", str(wt), "origin/main", cwd=repo)
+    _git("remote", "remove", "origin", cwd=repo)
+    monkeypatch.setattr(prov, "_github_repo", lambda _: None)
+    monkeypatch.setattr(prov, "_gitlab_repo", lambda _: None)
+    monkeypatch.setattr(prov, "_running_owners", _REAL_RUNNING_OWNERS)
+    # Exercise the real read-only registry scan and ledger in the isolated HOME.
+    directory = registry.run_dir(None)
+    if owners != "missing-registry":
+        directory.mkdir(parents=True)
+    if owners == "incomplete-registry":
+        (directory / f"{LIVE}.json").write_text("{torn")
+    elif owners in {"unreadable-ledger", "dangling-ledger"}:
+        ledger = prov.ledger_path()
+        ledger.parent.mkdir(parents=True)
+        if owners == "dangling-ledger":
+            ledger.symlink_to(home / "missing-ledger.sqlite")
+        else:
+            ledger.write_text("not a database")
+    elif owners == "live-owner":
+        record = registry.SessionRecord(
+            pid=os.getpid(),
+            kind="exec",
+            session_id=LIVE,
+            conversation_name="fixture owner",
+            cwd=str(wt),
+            model_label="fixture",
+            control_port=0,
+            control_key="",
+        )
+        registry.record_path(record.pid).write_text(json.dumps(record.to_json()))
+    ranked = _rank(home, f"git -C {repo} worktree remove -- {wt}")
+    assert ranked.risk is risk, ranked.reasons
+    if owners == "live-owner":
+        assert LIVE in ranked.targets[0].reason
+    elif risk is Risk.HIGH:
+        assert "worktree owners could not be verified" in ranked.targets[0].reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("change", "owners", "collision", "risk"),
+    [
+        ("failed", "empty", True, Risk.LOW),
+        ("failed", "torn-registry", True, Risk.HIGH),
+        ("failed", "unreadable-ledger", True, Risk.HIGH),
+        ("failed", "torn-registry", False, Risk.HIGH),
+        ("open", "unreadable-ledger", False, Risk.CRITICAL),
+    ],
+)
+async def test_plain_git_merged_fallback_requires_complete_owner_proof(
+    home: Path,
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+    owners: str,
+    collision: bool,
+    risk: Risk,
+) -> None:
+    branch = "fix/merged-owner-proof"
+    wt = repo / ".worktrees" / "merged-owner-proof"
+    _git("worktree", "add", "-qb", branch, str(wt), "origin/main", cwd=repo)
+    _git("commit", "-qm", "branch tip", "--allow-empty", cwd=wt)
+    if collision:
+        _git("tag", branch, "main", cwd=repo)
+    head = _git("rev-parse", "HEAD", cwd=wt).strip()
+    _git("update-ref", "refs/remotes/origin/main", head, cwd=repo)
+    _git("remote", "set-url", "origin", "https://github.com/example/repo.git", cwd=repo)
+    monkeypatch.setattr(prov, "_git_net", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(prov, "_running_owners", _REAL_RUNNING_OWNERS)
+    queries: list[str] = []
+
+    def forge(_repo: str, head: str) -> list[prov.ForgeChange] | None:
+        queries.append(head)
+        return [prov.ForgeChange(93, "open", "")] if change == "open" else None
+
+    monkeypatch.setattr(prov, "_gh_prs", forge)
+    directory = registry.run_dir(None)
+    directory.mkdir(parents=True)
+    if owners == "torn-registry":
+        (directory / "101.json").write_text("{torn")
+    elif owners == "unreadable-ledger":
+        ledger = prov.ledger_path()
+        ledger.parent.mkdir(parents=True, exist_ok=True)
+        ledger.write_text("not a database")
+
+    command = shlex.join(["git", "-C", str(repo), "worktree", "remove", "--", str(wt)])
+    ranked = _rank(home, command)
+    assert ranked.risk is risk, ranked.targets
+    assert queries == [branch]
+    queries.clear()
+    judge = _Judge()
+    outcome = await _check(home, command, judge)
+    assert queries == [branch] and not judge.prompts
+    if risk is Risk.LOW:
+        from local_operator.tools.builtin import execute_bash
+
+        assert "state from git" in ranked.targets[0].reason
+        assert outcome is not None and not outcome.blocked, outcome
+        ctx = ToolContext(cwd=str(home), session_id=ME)
+        execution = await execute_bash("merge-fallback", {"command": command}, None, None, ctx)
+        assert not execution.is_error, execution
+        assert not wt.exists()
+        assert f"worktree {wt}" not in _git("worktree", "list", "--porcelain", cwd=repo)
+        assert _git("rev-parse", f"refs/heads/{branch}", cwd=repo).strip() == head
+    else:
+        assert outcome.blocked and outcome.risk == risk.name.lower(), outcome
+        assert wt.is_dir()
+        assert f"worktree {wt}" in _git("worktree", "list", "--porcelain", cwd=repo)
+        if risk is Risk.HIGH:
+            assert ranked.targets[0].cleanup_hold
+            assert "worktree owners could not be verified" in outcome.text
+        else:
+            assert "open PR #93" in outcome.text
 
 
 @pytest.mark.asyncio

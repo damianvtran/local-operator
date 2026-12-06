@@ -45,7 +45,7 @@ _VERBS = {"dry-run": "would reclaim", "apply": "will reclaim"}
 def add_parser(
     subparsers: Any, parent_parser: Any = None, *, help_locale: str | None = None
 ) -> None:
-    """Register ``lop disk`` and its ``reclaim`` action (stdlib-only)."""
+    """Register ``lop disk`` actions (stdlib-only)."""
     parents = [parent_parser] if parent_parser is not None else []
     disk = subparsers.add_parser(
         "disk",
@@ -126,11 +126,25 @@ def add_parser(
         ),
     )
     reclaim.add_argument("--json", action="store_true", help="print the receipt as JSON")
+    removals = actions.add_parser("removals", parents=parents)
+    removals.add_argument("path", metavar="PATH")
 
 
 def main(args: argparse.Namespace) -> int:
     """Dispatch ``lop disk <action>``."""
     action = getattr(args, "disk_command", None)
+    if action == "removals":
+        import sqlite3
+
+        from local_operator.guardrails.removals import history
+
+        try:
+            rows = history(args.path)
+        except (OSError, sqlite3.Error):
+            print(json.dumps({"error": "removal_history_unavailable"}), file=sys.stderr)
+            return 1
+        print(json.dumps(rows))
+        return 0
     if action != "reclaim":
         print(  # i18n: ignore operator CLI output, English-only; disk-reclaim section
             "usage: lop disk reclaim [--repo PATH]... [--go-build-cache] [--scratchpads] "

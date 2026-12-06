@@ -527,3 +527,90 @@ def test_snapshot_keeps_raw_digests() -> None:
     )
     assert all(len(d) == 32 and isinstance(d, bytes) for d in snapshot[:5])
     assert [len(d) for d in snapshot.contents_hashes] == [32]
+
+
+def test_prefix_snapshot_strips_continuation_and_inline_ui_suffixes_in_order() -> None:
+    """Stripping inline_ui first and _HARNESS_CONTINUATION second leaves durable contents."""
+    durable = [
+        {"role": "user", "parts": [{"text": "first"}]},
+        {"role": "model", "parts": [{"text": "reply"}]},
+    ]
+    cont = {"role": "user", "parts": [{"text": clients._HARNESS_CONTINUATION}]}
+    hint = {"role": "user", "parts": [{"text": "inline-ui-discovery"}]}
+
+    base = clients._google_prefix_snapshot({"contents": durable})
+    with_cont = clients._google_prefix_snapshot(
+        {"contents": [*durable, cont]},
+        has_continuation_suffix=True,
+    )
+    with_both = clients._google_prefix_snapshot(
+        {"contents": [*durable, cont, hint]},
+        has_inline_ui_suffix=True,
+        has_continuation_suffix=True,
+    )
+    assert with_cont == base
+    assert with_both == base
+
+
+@pytest.mark.parametrize("provider", ["google", "google-vertex"])
+@pytest.mark.parametrize("inline_hint", [None, "inline-ui-discovery"])
+@pytest.mark.asyncio
+async def test_harness_continuation_does_not_report_false_messages_changed(
+    provider: str, inline_hint: str | None
+) -> None:
+    """Appending a user turn after a model-ended turn must not falsely flag messages_changed."""
+    cached = 0
+    bodies: list[dict[str, Any]] = []
+
+    def handler(http_request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(http_request.content))
+        return httpx.Response(200, content=_sse(prompt=30_000, cached=cached))
+
+    durable_turn1 = [Message.user("first"), Message.assistant("reply")]
+    durable_turn2 = [*durable_turn1, Message.user("follow-up")]
+    mutated_turn3 = [Message.user("mutated"), Message.assistant("reply"), Message.user("follow-up")]
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        req1 = _request(provider, messages=durable_turn1, inline_ui_hint=inline_hint)
+        end1 = await _end(http, req1)
+        assert end1.cache_miss_type == "baseline"
+        # Wire body still sends _HARNESS_CONTINUATION (and inline_ui_hint if set)
+        # and _build_body keeps returning a plain dict matching the wire body.
+        built1 = GoogleClient(http_client=http)._build_body(req1)
+        assert isinstance(built1, dict)
+        assert bodies[-1] == built1
+        cont_idx = -2 if inline_hint is not None else -1
+        assert bodies[-1]["contents"][cont_idx] == {
+            "role": "user",
+            "parts": [{"text": clients._HARNESS_CONTINUATION}],
+        }
+
+        # Turn 2 ends in a genuine user message (no synthetic continuation):
+        # cache hit must report unchanged, NOT messages_changed.
+        cached = 30_000
+        req2 = _request(provider, messages=durable_turn2, inline_ui_hint=inline_hint)
+        end2 = await _end(http, req2)
+        assert (end2.cache_miss_type, end2.cache_missed_tokens) == ("unchanged", 0)
+
+        # Repeat transition from a model-ended turn when cache is evicted: must
+        # classify as evicted_or_rerouted, NOT messages_changed.
+        req2b = _request(
+            provider,
+            messages=[*durable_turn2, Message.assistant("reply-2")],
+            inline_ui_hint=inline_hint,
+        )
+        end2b = await _end(http, req2b)
+        assert end2b.cache_miss_type == "unchanged"
+        cached = 0
+        req2c = _request(
+            provider,
+            messages=[*durable_turn2, Message.assistant("reply-2"), Message.user("next")],
+            inline_ui_hint=inline_hint,
+        )
+        end2c = await _end(http, req2c)
+        assert end2c.cache_miss_type == "evicted_or_rerouted"
+
+        # Mutating an earlier durable message still accurately reports messages_changed.
+        req3 = _request(provider, messages=mutated_turn3, inline_ui_hint=inline_hint)
+        end3 = await _end(http, req3)
+        assert end3.cache_miss_type == "messages_changed"

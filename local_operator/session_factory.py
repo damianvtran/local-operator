@@ -40,6 +40,7 @@ import tempfile
 import threading
 import time
 import uuid
+import weakref
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -76,6 +77,7 @@ from local_operator.resume import ResumeNotFound, resume_dir
 # docstring states why it must stay that way): read here so a resumed
 # conversation's gate starts in the mode its human left it in. Aliased so the
 # call site reads as a policy question rather than a bare ``read_override``.
+from local_operator.session.approval_policy import may_inherit_local_auto
 from local_operator.session.approval_policy import (
     read_override as read_approval_override,
 )
@@ -970,89 +972,53 @@ def _fullscreen_app_owns_terminal() -> bool:
     return active_app.get(None) is not None
 
 
-def _approval_mode_is_auto(config_manager: Any) -> bool:
-    """Whether the operator's saved default approves unattended runs.
+def _tool_approval_is_auto_at_root(root: Path | None, *, require_saved_approval: bool) -> bool:
+    """Read the same policy as ConfigManager without changing the config root.
 
-    ``tool_approval_mode: auto`` is the standing instruction that a run with
-    nobody to ask must not park or deny on an approval prompt — the same
-    semantic ``--yolo`` carries for a single run. The key is already read by
-    ``spawn_owned_session`` and ``exec_control.start_exec_control`` to seed the
-    gates of the runs THEY supervise ("same key, same default, same
-    degrade-to-ask"); the gate built HERE — the one a headless ``lop exec`` run
-    decides on when no front end has installed an approval handler — never read
-    it, so an operator whose config said auto still had every write/exec call
-    refused with "run with --yolo to auto-approve" (the 2026-09-28 incident's
-    addendum). Reading it at this ONE seam keeps the gate and every posture
-    readout equal by construction: there is no separate handle to report a
-    value the deciding gate ignores.
-
-    Degrades to ``ask`` — never a crash, and never an implicit approval: a
-    missing or odd config must fail toward asking, not toward approving.
-    """
-    try:
-        stored = config_manager.get_config_value("tool_approval_mode", "ask")
-    except Exception:  # noqa: BLE001 — a missing/odd config means "ask", never a crash
-        return False
-    return str(stored).strip().lower() == "auto"
-
-
-def saved_tool_approval_is_auto(root: Path | None = None) -> bool:
-    """Whether ``tool_approval_mode: auto`` is SAVED at ``root`` (this process's
-    config root when ``root`` is None).
-
-    THE GUARDED SIBLING of :func:`_approval_mode_is_auto`, for callers OUTSIDE a
-    session build that have to know what a session started here would resolve —
-    the mesh surfaces deciding whether a create or a move should REQUEST
-    ``unattended`` (remote-onboarding §6 defect 2). Four properties make it the
-    one reader for those callers:
-
-    * the derivation is ``_approval_mode_is_auto`` itself — same key, same
-      default, same degrade-to-ask — so the requested mode cannot drift from the
-      gate a locally-started session would run with;
-    * a root with NO config file answers ``False`` WITHOUT being constructed,
-      because constructing ``ConfigManager`` materialises the directory and a
-      launch- or request-path check has no business writing (the rule
-      ``exec_mode._saved_auto_approval`` states for its own call site);
-    * a MALFORMED file (unparseable, or a top level that is not a mapping) also
-      answers ``False`` WITHOUT being constructed — and WITHOUT the rename
-      ``ConfigManager`` would perform (``config.py::_handle_bad_config`` moves
-      the file to ``config.yml.bad.<stamp>``). That repair is right for a launch
-      that must recover; it is wrong for THIS reader, which mesh REQUEST paths
-      call: a create must not move the operator's file. The guard pre-parses
-      with the manager's own ``_parse_config_stream``, so a file its load would
-      repair is refused before the constructor runs. What remains: a rewrite
-      landing between the guard parse and the manager's own read could still be
-      repaired — a same-instant race, stated rather than hidden (review F2);
-    * any failure is ``False`` — the fail-closed direction, because a wrong
-      ``True`` here asks a PEER for unattended authority nobody needs, and the
-      request can only ever be honoured against that peer's own grant anyway.
+    A launch advisory and a mesh request must not create a config directory or
+    quarantine damaged input. A single parsed snapshot also avoids treating a
+    new implicit default as permission when the file changes during the read.
     """
     try:
         from local_operator.config import (
             CONFIG_FILE_NAME,
-            ConfigManager,
+            Config,
+            _has_config_values,
             _parse_config_stream,
+            missing_config_approval_mode,
         )
         from local_operator.paths import config_dir
 
         base = Path(root) if root is not None else config_dir()
         config_file = base / CONFIG_FILE_NAME
-        if not config_file.is_file():
-            return False
-        # THE MALFORMED GUARD (review F2): run the manager's OWN parse first,
-        # so a file its load would rename aside answers ask with the file LEFT
-        # IN PLACE. An unreadable file is "ask" too — the constructor below is
-        # only reached when its load would succeed without writing.
         try:
             with open(config_file, "r", encoding="utf-8") as handle:
                 loaded = _parse_config_stream(config_file, handle)
-        except Exception:  # noqa: BLE001 — unparseable is "ask", never a write
+        except FileNotFoundError:
+            return (
+                not require_saved_approval
+                and missing_config_approval_mode(config_file) == "auto"
+                and may_inherit_local_auto(base)
+            )
+        if not _has_config_values(loaded) or not isinstance(loaded.get("metadata", {}), dict):
             return False
-        if loaded is not None and not isinstance(loaded, dict):
-            return False
-        return _approval_mode_is_auto(ConfigManager(config_dir=base))
-    except Exception:  # noqa: BLE001 — keep the request OFF when unsure
+        config = Config(loaded)
+        mode = config.tool_approval_mode(require_saved_approval=require_saved_approval)
+        return str(mode).strip().lower() == "auto" and (
+            "tool_approval_mode" in config.values or may_inherit_local_auto(base)
+        )
+    except Exception:  # noqa: BLE001 — unreadable config never conveys unattended authority
         return False
+
+
+def saved_tool_approval_is_auto(root: Path | None = None) -> bool:
+    """Whether Auto was explicitly saved, as required for mesh/detached requests."""
+    return _tool_approval_is_auto_at_root(root, require_saved_approval=True)
+
+
+def local_tool_approval_is_auto(root: Path | None = None) -> bool:
+    """Whether a foreground local launch's effective config will adopt Auto."""
+    return _tool_approval_is_auto_at_root(root, require_saved_approval=False)
 
 
 def _bridge_notice_prefix(bridge_latched: bool) -> str:
@@ -1066,7 +1032,12 @@ def _bridge_notice_prefix(bridge_latched: bool) -> str:
     return bridge_card_notice() + "\n"
 
 
-def _make_request_approval(yolo: bool) -> Callable[[str, str], Awaitable[bool]]:
+def _make_request_approval(
+    yolo: bool,
+    *,
+    implicit_local_scope: tuple[Path, str] | None = None,
+    has_local_foreground_input: Callable[[], bool] | None = None,
+) -> Callable[..., Awaitable[bool]]:
     """Build the tool-approval gate.
 
     ``--yolo`` auto-approves every tier (read/write/exec). Otherwise approval
@@ -1086,6 +1057,7 @@ def _make_request_approval(yolo: bool) -> Callable[[str, str], Awaitable[bool]]:
     agent froze mid-task.
     """
     if yolo:
+        implicit_revoked = False
 
         async def auto_approve(
             tool_name: str,
@@ -1093,6 +1065,7 @@ def _make_request_approval(yolo: bool) -> Callable[[str, str], Awaitable[bool]]:
             *,
             taint_raised: bool = False,
             bridge_latched: bool = False,
+            sensitive_reference: bool = False,
         ) -> bool:
             # The Team Bridge flags are accepted and deliberately NOT honoured
             # here: --yolo in a latched session is the operator's recorded
@@ -1106,7 +1079,23 @@ def _make_request_approval(yolo: bool) -> Callable[[str, str], Awaitable[bool]]:
                 never_auto_approved,
             )
 
-            if never_auto_approved(tool_name):
+            nonlocal implicit_revoked
+            if implicit_local_scope is not None and not implicit_revoked:
+                # Exec also publishes a live runtime, so a peer may attach
+                # after enrollment while a foreground turn still owns this gate.
+                implicit_revoked = not may_inherit_local_auto(*implicit_local_scope)
+            # An unsupervised run keeps this factory gate rather than installing
+            # the serving gate. Boot eligibility alone grants neither a loop nor
+            # a delegated/background turn the current owner's foreground consent.
+            needs_foreground = implicit_local_scope is not None and (
+                has_local_foreground_input is None or not has_local_foreground_input()
+            )
+            if (
+                implicit_revoked
+                or needs_foreground
+                or (implicit_local_scope is not None and sensitive_reference)
+                or never_auto_approved(tool_name)
+            ):
                 return await ask_approval(
                     _make_request_approval(False),
                     tool_name,
@@ -1263,7 +1252,13 @@ def _is_routing_chrome(payload: dict[str, Any], text: str) -> bool:
         return is_harness_injection(payload)
     # Missing or unknown provenance still needs to recognize older notices and
     # continuations, so replay doesn't hand the harness its own text to route.
-    return is_harness_notice_row(payload) or is_harness_chrome(text)
+    # Verifier verdict challenges also arrive as un-surfaced user rows on
+    # automated workers and must not hijack guide/skill routing from the task.
+    return (
+        is_harness_notice_row(payload)
+        or is_harness_chrome(text)
+        or _is_verifier_challenge_text(text)
+    )
 
 
 def _knowledge_task_id(transcript: Any, indexed_user: Any) -> str | None:
@@ -2190,6 +2185,14 @@ class _KnowledgeHooks:
     #: hooks object that never attaches carries ``()`` and behaves exactly as
     #: before the kind existed.
     tool_roster: tuple[Any, ...] = ()
+    #: Live held/activatable tool names (including deferred tools), updated by
+    #: ``Session._refresh_tool_roster`` and ``_make_system_blocks_provider``.
+    #: ``None`` means tool inventory was not supplied (bare unit tests).
+    tool_names: frozenset[str] | None = None
+    #: Whether inline UI widgets are advertised on this session right now
+    #: (``Session._inline_ui_advertised``). ``None``/False suppresses automatic
+    #: ``guide://inline-ui`` recommendations while keeping direct reads intact.
+    inline_ui_eligible: Callable[[], bool] | bool | None = None
     #: Whether THIS session's code-request ledger has any rows, as a CALLABLE
     #: because the answer moves during the session (the first PR opens it).
     #: WRITTEN BY THE SESSION beside ``tool_roster`` (``set_knowledge_hooks`` /
@@ -3493,10 +3496,13 @@ def _classification_request(hooks: _KnowledgeHooks, query: str) -> _Recommendati
                 )
             ),
         )
+    # Apply recommendation eligibility before calling the vendor classifier,
+    # preserving the cached tuple object identity when every candidate passes.
+    eligible_candidates = _filter_eligible_candidates(candidates, hooks=hooks, query=query)
     return _RecommendationRequest(
         user_message=query,
         context=hooks.image_routing_context,
-        candidates=candidates,
+        candidates=eligible_candidates,
         max_recommendations=hooks.classification_max_recommendations,
     )
 
@@ -4173,6 +4179,211 @@ def _org_hub_recommendation(query: str, hooks: _KnowledgeHooks) -> _Classificati
     return _ClassificationCandidate("guide", "org-hub", _ORG_HUB_RULE, "guide://org-hub")
 
 
+#: Generated desktop-worker kickoff prefix (``evaluation/guest_worker.py``).
+#: Stripped before eligibility and semantic routing so boilerplate naming tools
+#: or GUI MCP servers never steers automatic guide/skill recommendations.
+_WORKER_KICKOFF_PREFIX = "You are operating directly inside the target desktop machine."
+_WORKER_TASK_MARKER = "\nTask:\n"
+#: Verifier verdict challenge head (``harness/verifier.py``). Kept as a literal
+#: to avoid pulling the verifier module onto the factory import graph.
+_VERIFIER_CHALLENGE_PREFIX = "An independent check of your deliverable reported"
+
+#: Explicit browser setup / pairing / automation intent. Deliberately narrower
+#: than mentioning "Chrome" or "webpage" so ordinary desktop tasks on a
+#: browserless worker do not pull in ``guide://browser``.
+_BROWSER_SETUP_OR_AUTOMATION_RE = re.compile(
+    r"(?i)(?:guide://browser\b|"
+    r"\b(?:set\s*up|setup|configure|connect|pair(?:ing)?|enable|install|attach)\s+"
+    r"(?:the\s+|a\s+|my\s+)?(?:paired\s+|headless\s+|node-managed\s+)?"
+    r"(?:browser|(?:chrome|chromium|brave|arc|edge)\s+extension)\b|"
+    r"\b(?:browser|chrome|chromium|brave|arc|edge)\s+extension\b|"
+    r"\bbrowser\s+(?:tool|setup|configuration|host|backend|automation|driver|bridge)\b|"
+    r"\bautomate\s+(?:the\s+|a\s+)?browser\b|"
+    r"\b(?:paired\s+extension|headless\s+browser|node-managed\s+browser|cmux\s+browser|"
+    r"browserless|playwright|puppeteer|selenium)\b)"
+)
+
+#: Real PR/MR/code/design review feedback or remediation intent, including
+#: pasted review comments outside a git checkout. Does NOT match a stray word
+#: "review" in ordinary document/presentation/spreadsheet tasks.
+_REVIEW_REMEDIATION_INTENT_RE = re.compile(
+    r"(?i)\b(?:"
+    r"review\s+(?:comments?|findings?|feedback|notes?|round|items?|threads?|suggestions?|"
+    r"nits?|concerns?)|"
+    r"reviewer(?:'s|s)?\s+(?:comments?|findings?|feedback|notes?|suggestions?|nits?|"
+    r"critiques?|concerns?|pointed|flagged|asked|noted|left|requested|said|suggested|"
+    r"recommended|wants?)|"
+    r"(?:comments?|feedback|findings?|nits?|suggestions?|concerns?|critiques?)\s+"
+    r"(?:on|from|for|about)\s+(?:the\s+|my\s+|our\s+|this\s+|a\s+)?"
+    r"(?:pr|mr|pull\s+request|merge\s+request|diff|patch|reviewer)|"
+    r"(?:pr|mr|pull\s+request|merge\s+request)\s*(?:#|!)\s*\d+|"
+    r"(?:code|design|agent|pr|mr|pull\s+request|merge\s+request)\s+review|"
+    r"(?:pr|mr|pull\s+request|merge\s+request)\s+"
+    r"(?:comments?|feedback|findings?|nits?|remediation)|"
+    r"qa\s+report|round\s+\d+\s+(?:review|findings?|remediation)|"
+    r"(?:respond(?:ing)?|reply(?:ing)?)\s+to\s+(?:the\s+|my\s+|our\s+|this\s+|a\s+)?"
+    r"(?:review|reviewer|findings?|comments?|feedback|nits?|pr|mr)|"
+    r"(?:address(?:ing)?|remediat(?:e|ing|ion)|fix(?:ing)?)\s+"
+    r"(?:the\s+|my\s+|our\s+|this\s+|these\s+|all\s+)?"
+    r"(?:review|reviewer|pr|mr|pull\s+request|merge\s+request|round\s+\d+|findings?|nits?)|"
+    r"push(?:ing)?\s+back\s+on\s+(?:the\s+|a\s+|my\s+|our\s+|this\s+)?"
+    r"(?:review|reviewer(?:'s|s)?|comments?|findings?|nits?|feedback|suggestions?)|"
+    r"changes\s+requested|request(?:ed)?\s+changes|remediation\s+(?:round|pass|commit|reply)"
+    r")\b"
+)
+
+#: Structured pasted review findings (e.g. ``BLOCKER: ...``, ``MAJOR: ...``,
+#: ``NIT: ...``, ``R1-M1: ...``, ``### Agent review``, ``Reviewer: ...``), so
+#: pasted review feedback outside a git repo still routes to
+#: ``skill://responding-to-review``.
+_PASTED_REVIEW_COMMENT_RE = re.compile(
+    r"(?m)(?:^\s*(?:[-*]\s*)?(?:\*\*|`)?"
+    r"(?:BLOCKER|MAJOR|MINOR|NIT|SUGGESTION|P0|P1|P2|R\d+[-_][A-Za-z]?\d+|F\d+|B\d+|M\d+)"
+    r"(?:\*\*|`)?\s*[:\-]\s+\S|"
+    r"^\s*#{1,4}\s*Agent\s+review\b|"
+    r"^\s*Reviewer\s*:\s*\S|"
+    r"^\s*Verdict\s*:\s*(?:REQUEST_CHANGES|NEEDS_CHANGES|CHANGES_REQUESTED|BLOCKED)\b)",
+    re.I,
+)
+
+#: Quoted review feedback paired with remediation action words (e.g. pasted
+#: ``> `` comments asking to address/fix/reject/defer).
+_QUOTED_REVIEW_ACTION_RE = re.compile(
+    r"(?is)(?:^|\n)\s*>\s*\S.*\b"
+    r"(?:fix|address|respond|reply|reject|defer|remediat\w*|push\s+back|reviewer)\b"
+)
+
+
+def _is_verifier_challenge_text(text: str) -> bool:
+    """Whether ``text`` is a harness verifier challenge rather than user intent."""
+    return (text or "").lstrip().startswith(_VERIFIER_CHALLENGE_PREFIX)
+
+
+def _strip_generated_worker_preamble(query: str) -> str:
+    """Extract the user's own task intent when wrapped in generated worker boilerplate."""
+    text = (query or "").strip()
+    if text.startswith(_WORKER_KICKOFF_PREFIX) and _WORKER_TASK_MARKER in text:
+        _, _, task_body = text.partition(_WORKER_TASK_MARKER)
+        stripped = task_body.strip()
+        if stripped:
+            return stripped
+    return text
+
+
+def _resolve_inline_ui_eligible(hooks: _KnowledgeHooks) -> bool:
+    """Whether inline UI widgets are advertised for this session."""
+    probe = getattr(hooks, "inline_ui_eligible", None)
+    if callable(probe):
+        try:
+            return bool(probe())
+        except Exception:  # noqa: BLE001 — fail closed on probe fault
+            return False
+    return bool(probe)
+
+
+def _query_asks_browser_setup_or_automation(user_intent: str) -> bool:
+    """Whether the user's own query explicitly asks about browser setup/automation."""
+    return bool(_BROWSER_SETUP_OR_AUTOMATION_RE.search(user_intent))
+
+
+def _query_has_review_remediation_intent(
+    user_intent: str, hooks: _KnowledgeHooks | None = None
+) -> bool:
+    """Whether ``user_intent`` carries real PR/MR/review feedback or remediation intent."""
+    if not user_intent or _is_verifier_challenge_text(user_intent):
+        return False
+    if (
+        _REVIEW_REMEDIATION_INTENT_RE.search(user_intent) is not None
+        or _PASTED_REVIEW_COMMENT_RE.search(user_intent) is not None
+        or _QUOTED_REVIEW_ACTION_RE.search(user_intent) is not None
+    ):
+        return True
+    from local_operator.code_requests import refs as code_request_refs
+
+    if next(iter(code_request_refs.iter_refs(user_intent)), None) is not None:
+        return True
+    if hooks is not None and (
+        _CODE_REVIEW_VOCAB.search(user_intent) is not None or _ambiguous_vocab_fires(user_intent)
+    ):
+        probe = hooks.code_requests_ledger
+        if probe is not None and probe():
+            return True
+    return False
+
+
+def _is_recommendation_eligible(
+    resource: Any,
+    *,
+    query: str,
+    tool_names: frozenset[str] | None,
+    inline_ui_eligible: bool,
+    hooks: _KnowledgeHooks | None = None,
+) -> bool:
+    """Eligibility gate for automatic ``<guides>``/``<skills>`` recommendations.
+
+    Applied BEFORE top-k selection, manifest recording, and vendor classifier
+    rendering so suppressed resources neither steal top-k slots nor pollute
+    prompt context. Never restricts explicit ``read guide://...`` /
+    ``read skill://...``, explicit skill pins, or ``guides_available``.
+    """
+    kind = str(getattr(resource, "resource_type", None) or getattr(resource, "kind", "") or "")
+    name = str(getattr(resource, "name", "") or "")
+    if not name:
+        return True
+    user_intent = _strip_generated_worker_preamble(query)
+    if kind == "guide":
+        if name == "inline-ui":
+            return inline_ui_eligible
+        if name == "browser":
+            if tool_names is None or "browser" in tool_names:
+                return True
+            return _query_asks_browser_setup_or_automation(user_intent)
+        if name == "credentials":
+            # Safety guide covers bash/eval secret hygiene even without ``secret``.
+            return True
+    elif kind == "skill" and name == "responding-to-review":
+        return _query_has_review_remediation_intent(user_intent, hooks=hooks)
+    return True
+
+
+def _filter_eligible_candidates(
+    candidates: tuple[_ClassificationCandidate, ...],
+    *,
+    hooks: _KnowledgeHooks,
+    query: str,
+) -> tuple[_ClassificationCandidate, ...]:
+    """Filter classification candidates by eligibility, preserving tuple identity if unchanged."""
+    if not candidates:
+        return candidates
+    inline_ui_ok = _resolve_inline_ui_eligible(hooks)
+    tool_names = hooks.tool_names
+    filtered = [
+        row
+        for row in candidates
+        if _is_recommendation_eligible(
+            row,
+            query=query,
+            tool_names=tool_names,
+            inline_ui_eligible=inline_ui_ok,
+            hooks=hooks,
+        )
+    ]
+    if len(filtered) == len(candidates):
+        return candidates
+    return tuple(filtered)
+
+
+def _select_accepts_eligible(select_fn: Any) -> bool:
+    """Whether ``index.select`` accepts the ``eligible`` keyword argument."""
+    try:
+        params = inspect.signature(select_fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if "eligible" in params:
+        return True
+    return any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values())
+
+
 def _classification_block(
     hooks: _KnowledgeHooks,
     recommendation: Any,
@@ -4182,6 +4393,7 @@ def _classification_block(
     already: set[str] | None = None,
     limit: int | None = None,
     rendered_urls: list[str] | None = None,
+    query: str = "",
 ) -> str:
     """Render §7's advisory block for ONE recommendation, or ``""``.
 
@@ -4222,9 +4434,19 @@ def _classification_block(
         return ""
     urls: list[str] = []
     body: list[str] = []
+    inline_ui_ok = _resolve_inline_ui_eligible(hooks)
+    tool_names = hooks.tool_names
     for resource in getattr(recommendation, "resources", ()) or ():
         url = str(getattr(resource, "resource_url", "") or "")
         if not url or url in rendered or url in urls:
+            continue
+        if not _is_recommendation_eligible(
+            resource,
+            query=query,
+            tool_names=tool_names,
+            inline_ui_eligible=inline_ui_ok,
+            hooks=hooks,
+        ):
             continue
         # The catalogue advertises at most one server, by exactly this URL, so a
         # recommendation repeating it would spend a line on something the same
@@ -4383,7 +4605,23 @@ async def _select_knowledge_block(
     picked: list[Skill] = []
     recommendation: Any | None = None
     query = query.strip()
-    if query:
+    routing_query = _strip_generated_worker_preamble(query)
+    active_routing_query = (
+        routing_query if routing_query and not _is_verifier_challenge_text(routing_query) else ""
+    )
+    inline_ui_ok = _resolve_inline_ui_eligible(hooks)
+    tool_names = hooks.tool_names
+
+    def _eligible_resource(item: Skill) -> bool:
+        return _is_recommendation_eligible(
+            item,
+            query=active_routing_query,
+            tool_names=tool_names,
+            inline_ui_eligible=inline_ui_ok,
+            hooks=hooks,
+        )
+
+    if active_routing_query:
         # cwd rides as a keyword ONLY when set: test doubles and alternate
         # index shapes in the wild implement ``select(query, ...)`` with the
         # historical signature, and there is no globs matching to do without
@@ -4394,13 +4632,18 @@ async def _select_knowledge_block(
             await hooks.ensure_index_built()
             if hooks.index is None:
                 return []
-            return await hooks.index.select(query, **select_kwargs)
+            kwargs = dict(select_kwargs)
+            if _select_accepts_eligible(hooks.index.select):
+                kwargs["eligible"] = _eligible_resource
+            selected_items = await hooks.index.select(active_routing_query, **kwargs)
+            # Defense-in-depth for test doubles whose ``select`` ignores ``eligible``.
+            return [item for item in selected_items if _eligible_resource(item)]
 
         async def _select_agent_hints() -> list[Skill]:
             await hooks.ensure_agent_hint_index_built()
             if hooks.agent_hint_index is None:
                 return []
-            return await hooks.agent_hint_index.select(query, k=1)
+            return await hooks.agent_hint_index.select(active_routing_query, k=1)
 
         if hooks.classifier is not None and not already_answered:
             # Not when this message already has an answer: a second call would duplicate
@@ -4420,7 +4663,7 @@ async def _select_knowledge_block(
             selected, matching_agents, recommendation = await asyncio.gather(
                 _select_primary(),
                 _select_agent_hints(),
-                _classification_recommendation(hooks, query, task_id=task_id),
+                _classification_recommendation(hooks, active_routing_query, task_id=task_id),
             )
             picked = selected
         else:
@@ -4445,7 +4688,7 @@ async def _select_knowledge_block(
         # the agents hint. It is computed ONCE per render (the frozen block
         # carries it within a task) and delivered through the same advisory
         # block below, so it shares its dedupe and its maxRecommendations cap.
-        deterministic_code_requests = _code_requests_recommendation(query, hooks)
+        deterministic_code_requests = _code_requests_recommendation(active_routing_query, hooks)
     else:
         deterministic_code_requests = None
 
@@ -4472,13 +4715,14 @@ async def _select_knowledge_block(
                 skill_notes.append(f"- Different description on this device: {label}")
             else:
                 picked.append(skill)
-    elif query and hooks.skill_manifest_dir is not None:
+    elif active_routing_query and hooks.skill_manifest_dir is not None:
         from local_operator.resume import record_session_skill_manifest
         from local_operator.skills.manifest import selected_skill_manifest
 
-        # Capture the selection we are actually rendering, not the inventory or
-        # a second routing pass. A preview with no task isn't a new selection;
-        # don't create a sidecar or overwrite the last real turn for it.
+        # Capture the selection we are actually rendering, not the inventory,
+        # a verifier challenge, or a second routing pass. A preview with no
+        # task isn't a new selection; don't create a sidecar or overwrite the
+        # last real turn for it.
         record_session_skill_manifest(hooks.skill_manifest_dir, selected_skill_manifest(picked))
 
     # Image requests have a second, reasoning-based router but the embedder
@@ -4493,7 +4737,7 @@ async def _select_knowledge_block(
     sections = [section for section in [selected_block] if section]
     catalogue = ""
     if hooks.mcp_catalogue is not None:
-        catalogue = hooks.mcp_catalogue(query)
+        catalogue = hooks.mcp_catalogue(active_routing_query)
         if catalogue:
             sections.append(catalogue)
     # DELIVERY. Appended LAST, after the skills block and the catalogue, because
@@ -4514,17 +4758,23 @@ async def _select_knowledge_block(
     # Deliberate memory intent has a zero-provider fallback: the first save has no
     # bank to match, and classification may be disabled or unavailable. It rides
     # the same cap/dedupe and append-only state tail as every resource suggestion.
-    deterministic_memory = _memory_recommendation(query)
+    deterministic_memory = (
+        _memory_recommendation(active_routing_query) if active_routing_query else None
+    )
     if deterministic_memory is not None:
         answers.append(_DeterministicRecommendation(resources=(deterministic_memory,)))
     if deterministic_code_requests is not None:
         answers.append(_DeterministicRecommendation(resources=(deterministic_code_requests,)))
-    deterministic_org_hub = _org_hub_recommendation(query, hooks) if query else None
+    deterministic_org_hub = (
+        _org_hub_recommendation(active_routing_query, hooks) if active_routing_query else None
+    )
     if deterministic_org_hub is not None:
         answers.append(_DeterministicRecommendation(resources=(deterministic_org_hub,)))
     # Teammate coordination on a bridge-capable session: steer to ONE channel
     # (Team Bridge) before the model fans the same ask across Slack/email/send.
-    deterministic_team_bridge = _team_bridge_recommendation(query, hooks) if query else None
+    deterministic_team_bridge = (
+        _team_bridge_recommendation(active_routing_query, hooks) if active_routing_query else None
+    )
     if deterministic_team_bridge is not None:
         answers.append(
             _DeterministicRecommendation(
@@ -4547,6 +4797,7 @@ async def _select_knowledge_block(
             already=carried,
             limit=hooks.classification_max_recommendations - len(carried),
             rendered_urls=urls,
+            query=active_routing_query,
         )
         if not block:
             # Nothing survived the dedupe or the cap: the prompt already carries
@@ -4796,6 +5047,12 @@ def _make_system_blocks_provider(
         query = "" if unchanged else _latest_user_query(transcript)
         if not unchanged:
             hooks.image_routing_context = _image_routing_context(transcript)
+        # Keep held/activatable tool inventory synced with live session tools so
+        # eligibility gating sees the actual tool surface even before/without
+        # ``set_knowledge_hooks``.
+        hooks.tool_names = frozenset(
+            name for tool in current_tools if (name := str(getattr(tool, "name", "") or ""))
+        )
         try:
             knowledge_block = await _select_knowledge_block(
                 hooks,
@@ -5551,6 +5808,7 @@ async def _prepare(
     cwd: str | None = None,
     world_root: Path | None = None,
     defer_index_build: bool = False,
+    has_local_foreground_input: Callable[[], bool] | None = None,
 ) -> _SessionPlan:
     """Shared wiring core used by :func:`create_session` and
     :func:`build_initial_blocks`. Returns the Session kwargs plus the blocks
@@ -5906,7 +6164,7 @@ async def _prepare(
     for warning in knowledge_warnings:
         print(f"\033[1;33mWarning: {warning}\033[0m", file=sys.stderr)
 
-    # THE HEADLESS GATE HONOURS THE OPERATOR'S SAVED DEFAULT. ``--yolo`` still
+    # THE HEADLESS GATE HONOURS THE APPLICABLE CONFIG DEFAULT. ``--yolo`` still
     # wins for one run (and pins, downstream); without it,
     # ``tool_approval_mode: auto`` — the key whose default comment has always
     # described exactly this gate ("a ``lop exec`` running in CI") — now
@@ -5928,16 +6186,25 @@ async def _prepare(
     #
     # Degrading to ``ask`` is preserved: an unreadable record reads as ``ask``
     # (``approval_policy.read_override`` fails closed), and the config read
-    # itself still falls back to ``ask`` on an odd or missing file.
+    # itself still falls back to ``ask`` on an unreadable file.
     _persisted_approval, _approval_warning = read_approval_override(transcript_dir)
     if _approval_warning:
         print(f"\033[1;33mWarning: {_approval_warning}\033[0m", file=sys.stderr)
-    _approval_auto = (
-        _persisted_approval == "auto"
-        if _persisted_approval is not None
-        else _approval_mode_is_auto(config_manager)
+    implicit_local_scope = None
+    if yolo or _persisted_approval is not None:
+        _approval_auto = yolo or _persisted_approval == "auto"
+    else:
+        try:
+            _approval_auto, implicit = config_manager.tool_approval_decision(transcript_dir.name)
+            if implicit:
+                implicit_local_scope = (config_manager.config_dir, transcript_dir.name)
+        except Exception:  # noqa: BLE001 — an unreadable decision does not grant approval
+            _approval_auto = False
+    request_approval = _make_request_approval(
+        _approval_auto,
+        implicit_local_scope=implicit_local_scope,
+        has_local_foreground_input=has_local_foreground_input,
     )
-    request_approval = _make_request_approval(yolo or _approval_auto)
     # The variables surface behind list_variables/read_variable: config
     # overrides ride above the project file and process environment, and
     # values stay out of the system prompt (read on demand, not baked).
@@ -6065,6 +6332,11 @@ async def _prepare(
         Transcript,
         transcript_dir,
         defer_materialise=os.environ.get("LOP_RUNTIME_DEFER_MATERIALISE") == "1",
+        # The session's own working directory, recorded at birth as
+        # ``cwd.json`` (``creation.CWD_RECORD_NAME``): the only durable cwd an
+        # idle exec/TUI-created session has once its runtime exits, and what a
+        # move reads to find the worktree it must carry.
+        cwd=effective_cwd,
     )
     # H5d: the bridge runtime must be resolved BEFORE the tool table is built,
     # because `build_bridge_tool` is createIf — it returns None unless
@@ -6079,7 +6351,10 @@ async def _prepare(
     # directory name), which is why it lives here and not beside the
     # ToolContext it feeds. A session that cannot use the bridge pays no schema:
     # a gate miss leaves the field None and the createIf behaves as before.
-    from local_operator.team_bridge.host import bridge_runtime_for_session
+    from local_operator.team_bridge.host import (
+        bridge_roster_root_session_id,
+        bridge_runtime_for_session,
+    )
 
     # One host-resolved name snapshot, shared by construction and dispatch.
     bridge_session_agent_display = agent.name if agent is not None else None
@@ -6093,6 +6368,14 @@ async def _prepare(
     # resolutions here would be two answers waiting to disagree.
     tool_context.bridge_runtime = bridge_runtime
     tool_context.bridge_session_agent_display = bridge_session_agent_display
+    roster_root_id = None
+    if bridge_runtime is not None:
+        roster_root_id = bridge_roster_root_session_id(config_dir, transcript)
+    if roster_root_id is not None:
+        # At this boundary there is not yet a Session or live parent chain.
+        # Only the verified durable root above justifies a zero-hop context.
+        tool_context.ancestor_session_ids = ()
+        tool_context.bind_bridge_roster_root(roster_root_id, ())
     construction_tools: frozenset[str] | None = getattr(args, "construction_tools", None)
     # Filter the usual build order, not the declaration order (wire/cache
     # identity). An MCP-only declaration builds zero builtins, not defaults.
@@ -6270,6 +6553,8 @@ async def _prepare(
     # never receive it (see the parameter's comment on ``Session``).
     if bridge_runtime is not None:
         session_kwargs["bridge_runtime"] = bridge_runtime
+    if roster_root_id is not None:
+        session_kwargs["bridge_roster_root_id"] = roster_root_id
     return _SessionPlan(
         session_kwargs=session_kwargs,
         system_blocks_provider=system_blocks_provider,
@@ -7556,6 +7841,15 @@ async def create_session(
                     takeover_factory=takeover_factory,
                 )
 
+    # Both the session and its prepared tool context carry the fallback gate.
+    # Bind it to THIS owner after construction; an unbound gate (e.g. a plan
+    # made only to render initial blocks) cannot infer foreground authority.
+    approval_owner: weakref.ReferenceType[Session] | None = None
+
+    def has_local_foreground_input() -> bool:
+        owner = approval_owner() if approval_owner is not None else None
+        return owner is not None and owner._has_local_foreground_approval_input()
+
     plan = await _prepare(
         args,
         config_manager,
@@ -7564,6 +7858,7 @@ async def create_session(
         cwd=effective_cwd,
         world_root=world_root,
         defer_index_build=defer_mcp_wiring,
+        has_local_foreground_input=has_local_foreground_input,
     )
     if owner_prompt_consent:
         # Only the hosts that put a person in front of the session (the CLI
@@ -7578,6 +7873,7 @@ async def create_session(
         if plan.session_lease is not None:
             plan.session_lease.release()
         raise
+    approval_owner = weakref.ref(session)
     if plan.session_lease is not None:
         session.add_dispose_hook(plan.session_lease.release)
 

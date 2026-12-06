@@ -74,7 +74,7 @@ def _entry_owners() -> dict[str, str]:
     from local_operator.session.approval_policy import OVERRIDE_FILENAME
     from local_operator.session.auto_tag import AUTO_TAG_FILENAME
     from local_operator.session.channel_spend import PENDING_SIDECAR_NAME
-    from local_operator.session.creation import CREATED_AT_NAME
+    from local_operator.session.creation import CREATED_AT_NAME, CWD_RECORD_NAME
     from local_operator.session.cwd_move import MOVE_MARKER_NAME
     from local_operator.session.placement import MESH_STAMP_NAME
     from local_operator.session.retention import (
@@ -111,6 +111,8 @@ def _entry_owners() -> dict[str, str]:
         ORIGIN_NAME: "resume",
         ORIGIN_CACHE_NAME: "resume",
         CREATED_AT_NAME: "session.creation",
+        # The durable cwd record travels (``sync.COPY_SET_NAMES`` has the argument).
+        CWD_RECORD_NAME: "session.creation",
         # A desktop fork's pending auto-tag intent: per-device tag state that
         # must not travel (see sync.EXCLUDED_ENTRIES). Listed here so the
         # round-trip test builds it and proves it does NOT arrive.
@@ -332,10 +334,11 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "so it must not travel with a session.",
     ),
     "local_operator/providers/clients.py": (
-        1,
-        "``_CONTINUATION_PREFIX`` ('continuation_prefix_sha256_v1') is a key in the "
-        "provider's native replay JSON embedded in the transcript, not a separate "
-        "session path. Copying the transcript already carries it.",
+        2,
+        "``_CONTINUATION_PREFIX`` ('continuation_prefix_sha256_v1') and "
+        "``_CONTINUATION_PORTABLE_PREFIX`` ('continuation_portable_prefix_sha256_v1') are "
+        "keys in native replay JSON embedded in the transcript, not session paths. "
+        "Copying the transcript already carries both digests.",
     ),
     "local_operator/session/row_clip.py": (
         1,
@@ -455,6 +458,11 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "under <config>/guardrails/, never an entry of a session directory: the "
         "creation ledger pins this device's inodes and the lineage registry is written "
         "by this device's spawn sites, so neither may travel with a session copy.",
+    ),
+    "local_operator/guardrails/removals.py": (
+        1,
+        "FILENAME ('removed.sqlite') is the per-device removal audit beside the creation "
+        "ledger under <config>/guardrails/, not an entry of any copied session directory.",
     ),
     "local_operator/tools/diff_archive.py": (
         1,
@@ -783,7 +791,12 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "records under ``<config>/run/serve`` — machine-local boot state a receiving "
         "device must mint its own, never inherit; not an entry of a session directory",
     ),
-    "local_operator/config.py": (1, "``config.yml``, the store's configuration file"),
+    "local_operator/config.py": (
+        2,
+        "``config.yml``, the store's configuration file, and ``CONFIG_KEY_INVENTORY_NAME`` "
+        "('.config-keys.json'), the machine-local inventory of setting paths beside it; "
+        "neither travels with a session",
+    ),
     "local_operator/clients/radient_cost.py": (
         1,
         "``HEADER_PREFIX`` (``x-radient-cost-``) prefixes an HTTP RESPONSE header "
@@ -804,12 +817,9 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
     ),
     "local_operator/config_watch.py": (1, "the same file, watched"),
     "local_operator/config_migrations.py": (
-        2,
-        "``LEGACY_STAMP_NAME`` ('.migrations') is the marker recording which migrations "
-        "ran, and ``_KEY_INVENTORY_NAME`` ('.config-keys.json') is the per-launch "
-        "inventory of setting paths: both are machine-local config-root machinery "
-        "beside ``config.yml``, written by this device for this device, and neither is "
-        "an entry of a session directory or ever travels with one",
+        1,
+        "``LEGACY_STAMP_NAME`` ('.migrations') is the machine-local marker recording "
+        "which migrations ran beside ``config.yml``; it never travels with a session",
     ),
     "local_operator/logger.py": (1, "the process log at the store root"),
     "local_operator/tools/harness_import_tool.py": (

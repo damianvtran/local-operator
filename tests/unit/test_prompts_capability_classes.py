@@ -66,7 +66,7 @@ _CLASS_GATED_MARKERS = (
     "- `<guides>`: Read a relevant `guide://<name>`",
     "`<skills>`: before proceeding, read applicable `skill://<name>`",
     "`web_search`/`web_fetch`",
-    "delegate self-contained slices",
+    "Fresh `task` children pay",
     # Wave 5: workspace-, shell- and subagent-specific prose.
     "This harness is Local Operator",
     "Trust code and guides, not memory.",
@@ -162,6 +162,10 @@ def test_a_session_holding_every_class_renders_the_ungated_bytes() -> None:
         "only when observable;"
     ) in flat
     assert "cross-check other sources" not in flat
+    # Verify results warm-context end-of-task check stays gated on workspace.
+    assert "End multi-step tasks with one fast warm-context check" in flat
+    assert "combine dependent shell/file steps into one compound script/`eval` call" in flat
+    assert "keep sequential or single-target work in warm context" in flat
     for marker in _CLASS_GATED_MARKERS:
         assert marker in head, marker
     assert "your web search tools" not in head
@@ -246,6 +250,12 @@ def test_no_shell_omits_browser_setup_and_bang_rule_follows_shell_or_ask(names: 
         assert pointer not in head
     with_ask = _blocks([*names, "ask"], host_has_browser=False)[0]
     assert "(bang-mode)" in with_ask
+    # Headless shell session without ``ask`` also omits the interactive
+    # ``guide://browser`` setup block.
+    headless_shell = _blocks(["bash"], host_has_browser=False)[0]
+    assert "follow `guide://browser` with the user" not in headless_shell
+    interactive_shell = _blocks(["bash", "ask"], host_has_browser=False)[0]
+    assert "follow `guide://browser` with the user" in interactive_shell
 
 
 @pytest.mark.parametrize("names", [["write"], ["grep"], ["bash"]])

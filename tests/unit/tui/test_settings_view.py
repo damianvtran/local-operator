@@ -2470,6 +2470,7 @@ async def test_a_structurally_wrong_config_names_the_file_instead_of_leaking_a_t
         message = view.error_text
         assert "config.yml" in message, message
         assert "repair" in message, message
+        assert "may need repairing" in _painted_frame(app)
         # And the user's bytes are still there to repair.
         assert config_file.read_bytes() == before
         assert not list(tmp_path.glob("config.yml.bad*"))

@@ -13,6 +13,7 @@ import itertools
 import json
 import logging
 import os
+import re
 import threading
 import time
 import uuid
@@ -48,7 +49,11 @@ from pydantic import (
     model_serializer,
     model_validator,
 )
-from pydantic_core import PydanticSerializationError, to_jsonable_python
+from pydantic_core import (
+    PydanticSerializationError,
+    PydanticUndefined,
+    to_jsonable_python,
+)
 
 from local_operator.harness.intent import ACTIVITY_RESPONDING, ACTIVITY_THINKING
 from local_operator.harness.jobs import TRAJECTORY_SEQ_KEY as _TRAJECTORY_SEQ_KEY
@@ -1993,8 +1998,40 @@ class _FrozenMapping(tuple[tuple[str, Any], ...]):
 Mapping.register(_FrozenMapping)  # type: ignore[attr-defined]
 
 
+# Fast-path exact-type sets for recursive freezing/thawing/detaching. Checking
+# `type(v) in ...` avoids expensive `abc.__subclasscheck__` walks on every
+# primitive/dict/list inside busy 200-job / 5,000-row attach frames.
+_ATOMIC_FREEZE_TYPES: Final[frozenset[type[Any]]] = frozenset({str, int, float, bool, bytes})
+_LIVE_ROW_COST_ENCODER = json.JSONEncoder(default=str).encode
+_ASCII_JSON_ESCAPE_RE = re.compile(r'[\x00-\x1f\x7f"\\]')
+
+
 def _freeze_value(value: Any) -> Any:
-    if value is None or isinstance(value, (str, int, float, bool, bytes)):
+    value_type = type(value)
+    if value is None or value_type in _ATOMIC_FREEZE_TYPES:
+        return value
+    if (
+        value_type is _FrozenSequence
+        or value_type is _FrozenMapping
+        or value_type is _FrozenUsage
+        or value_type is _FrozenFrontendUsage
+    ):
+        return value
+    if value_type is dict:
+        if all(type(key) is str for key in value):
+            return tuple.__new__(
+                _FrozenMapping, tuple((key, _freeze_value(item)) for key, item in value.items())
+            )
+        return _FrozenMapping({str(key): _freeze_value(item) for key, item in value.items()})
+    if value_type is list:
+        return tuple.__new__(_FrozenSequence, tuple(_freeze_value(item) for item in value))
+    if value_type is tuple:
+        return tuple(_freeze_value(item) for item in value)
+    if value_type is FrontendUsage:
+        return _freeze_frontend_usage(value)
+    if value_type is Usage:
+        return _freeze_usage(value)
+    if isinstance(value, (str, int, float, bool, bytes)):
         return value
     if isinstance(value, (_FrozenSequence, _FrozenMapping)):
         return value
@@ -2040,6 +2077,71 @@ def _freeze_value(value: Any) -> Any:
     if serialized is value:
         raise TypeError(f"unsupported canonical frontend value: {type(value).__qualname__}")
     return _freeze_value(serialized)
+
+
+def _freeze_detached_value(value: Any) -> Any:
+    """Like :func:`_freeze_value`, but always clones owning Pydantic usage shells.
+
+    Kept separate from :func:`_freeze_value` so the module-global 1-arg
+    ``_freeze_value`` / ``_freeze_usage`` contracts (and their test spies) stay
+    unchanged.
+    """
+    value_type = type(value)
+    if (
+        value is None
+        or value_type in _ATOMIC_FREEZE_TYPES
+        or value_type is _FrozenSequence
+        or value_type is _FrozenMapping
+    ):
+        return value
+    if value_type is _FrozenUsage:
+        return _clone_frozen_usage(value, _FrozenUsage, detach=True, preserve_private=True)
+    if value_type is _FrozenFrontendUsage:
+        return _clone_frozen_usage(value, _FrozenFrontendUsage, detach=True, preserve_private=True)
+    if value_type is dict:
+        if all(type(key) is str for key in value):
+            return tuple.__new__(
+                _FrozenMapping,
+                tuple((key, _freeze_detached_value(item)) for key, item in value.items()),
+            )
+        return _FrozenMapping(
+            {str(key): _freeze_detached_value(item) for key, item in value.items()}
+        )
+    if value_type is list:
+        return tuple.__new__(_FrozenSequence, tuple(_freeze_detached_value(item) for item in value))
+    if value_type is tuple:
+        return tuple(_freeze_detached_value(item) for item in value)
+    if value_type is FrontendUsage:
+        return _freeze_detached_frontend_usage(value)
+    if value_type is Usage:
+        return _freeze_detached_usage(value)
+    if isinstance(value, (str, int, float, bool, bytes)):
+        return value
+    if isinstance(value, (_FrozenSequence, _FrozenMapping)):
+        return value
+    if isinstance(value, FrontendUsage):
+        return _freeze_detached_frontend_usage(value)
+    if isinstance(value, Usage):
+        return _freeze_detached_usage(value)
+    if isinstance(value, BaseModel):
+        return _freeze_detached_value(value.model_dump(mode="python"))
+    if isinstance(value, MutableMapping):
+        return _FrozenMapping(
+            {str(key): _freeze_detached_value(item) for key, item in value.items()}
+        )
+    if isinstance(value, bytearray):
+        return bytes(value)
+    if isinstance(value, memoryview):
+        return bytes(value)
+    if isinstance(value, (MutableSequence, deque)):
+        return _FrozenSequence(_freeze_detached_value(item) for item in value)
+    if isinstance(value, MutableSet):
+        return frozenset(_freeze_detached_value(item) for item in value)
+    if isinstance(value, tuple):
+        return tuple(_freeze_detached_value(item) for item in value)
+    if isinstance(value, frozenset):
+        return frozenset(_freeze_detached_value(item) for item in value)
+    return _freeze_value(value)
 
 
 def _is_frozen_value(value: Any) -> bool:
@@ -2174,6 +2276,15 @@ def _freeze_rows(rows: Iterable[Any]) -> _FrozenSequence:
 
 def _wire_value(value: Any) -> Any:
     """Return ordinary JSON containers at the serialization boundary only."""
+    value_type = type(value)
+    if value is None or value_type in _ATOMIC_FREEZE_TYPES:
+        return value
+    if value_type is _FrozenSequence:
+        return [_wire_value(item) for item in value]
+    if value_type is _FrozenMapping:
+        return {key: _wire_value(item) for key, item in tuple.__iter__(value)}
+    if value_type is tuple:
+        return [_wire_value(item) for item in value]
     if isinstance(value, _FrozenSequence):
         return [_wire_value(item) for item in value]
     if isinstance(value, _FrozenMapping):
@@ -3130,6 +3241,36 @@ def _freeze_job(job: "JobState") -> "JobState":
     return frozen
 
 
+def _freeze_detached_job(job: "JobState") -> "JobState":
+    """Freeze ``job`` into canonical form while guaranteeing brand-new Pydantic shells.
+
+    Used by :func:`freeze_new_store_state` (and ``FrontendStateStore._freeze_for_install``)
+    so installing a caller-owned state — including one derived from ``store.state`` or
+    carrying already-frozen ``JobState`` / ``_FrozenUsage`` shells — never shares an
+    owning Pydantic instance with the caller, while still sharing immutable retained
+    trajectory wrappers.
+    """
+    if _is_frozen_job(job):
+        detached = _public_job(job)
+        _mark_frozen_job(detached)
+        return detached
+    values = {
+        name: _freeze_detached_value(value)
+        for name, value in job.__dict__.items()
+        if name not in {"usage", "descendant_usage"}
+    }
+    values["usage"] = _freeze_detached_usage(job.usage) if job.usage is not None else None
+    values["descendant_usage"] = tuple.__new__(
+        _FrozenSequence,
+        tuple(_freeze_detached_frontend_usage(component) for component in job.descendant_usage),
+    )
+    for name, value in (job.model_extra or {}).items():
+        values[name] = _freeze_detached_value(value)
+    frozen = job.model_copy(update=values)
+    _mark_frozen_job(frozen)
+    return frozen
+
+
 #: Context key for the sync-frame dump, read by
 #: :meth:`JobState._serialize_frozen_values`: its presence serves the retained
 #: trajectory as an empty list instead of thawing it. A serialization context is
@@ -3622,19 +3763,152 @@ class _FrozenFrontendUsage(FrontendUsage):
 
 
 def _thaw_model(value: BaseModel) -> BaseModel:
-    mutable = value.model_copy(
-        update={name: _wire_value(item) for name, item in value.__dict__.items()}
-    )
-    if value.model_extra:
-        mutable.__pydantic_extra__ = {
-            name: _wire_value(item) for name, item in value.model_extra.items()
-        }
+    updates: dict[str, Any] = {}
+    for name, item in value.__dict__.items():
+        wired = _wire_value(item)
+        if wired is not item:
+            updates[name] = wired
+    extra = value.model_extra
+    new_extra: dict[str, Any] | None = None
+    if extra:
+        changed_extra = False
+        candidate_extra: dict[str, Any] = {}
+        for name, item in extra.items():
+            wired = _wire_value(item)
+            if wired is not item:
+                changed_extra = True
+            candidate_extra[name] = wired
+        if changed_extra:
+            new_extra = candidate_extra
+    if not updates and new_extra is None:
+        return value
+    mutable = value.model_copy(update=updates)
+    if new_extra is not None:
+        mutable.__pydantic_extra__ = new_extra
     return mutable
+
+
+_EMPTY_FROZEN_SEQUENCE: Final[_FrozenSequence] = _FrozenSequence(())
+_FROZEN_USAGE_ALL_ATOMIC_PRIVATES: Final[bool] = all(
+    attr.default_factory is None
+    and (attr.default is None or type(attr.default) in _ATOMIC_FREEZE_TYPES)
+    for cls in (_FrozenUsage, _FrozenFrontendUsage)
+    for attr in cls.__private_attributes__.values()
+)
+_FROZEN_USAGE_PRIVATE_DEFAULTS: Final[
+    dict[type[_FrozenUsage] | type[_FrozenFrontendUsage], dict[str, Any]]
+] = (
+    {
+        cls: {name: attr.default for name, attr in cls.__private_attributes__.items()}
+        for cls in (_FrozenUsage, _FrozenFrontendUsage)
+    }
+    if _FROZEN_USAGE_ALL_ATOMIC_PRIVATES
+    else {}
+)
+
+
+def _clone_frozen_usage(
+    value: Usage,
+    target_cls: type[_FrozenUsage] | type[_FrozenFrontendUsage],
+    *,
+    detach: bool = False,
+    preserve_private: bool = False,
+) -> Any:
+    """Fast exact-type constructor for ``_FrozenUsage`` / ``_FrozenFrontendUsage``.
+
+    Avoids Pydantic's ``model_validate`` / ``model_construct`` +
+    ``init_private_attributes`` overhead across tens of thousands of receipt
+    components while freezing every non-atomic field and preserving
+    ``model_fields_set`` and private-attribute defaults identically.
+    """
+    obj = object.__new__(target_cls)
+    src_dict = value.__dict__
+    new_dict = src_dict.copy()
+    freeze_item = _freeze_detached_value if detach else _freeze_value
+    for name, item in src_dict.items():
+        if item is not None and type(item) not in _ATOMIC_FREEZE_TYPES:
+            if name == "cost_components":
+                if not item:
+                    new_dict[name] = _EMPTY_FROZEN_SEQUENCE
+                elif detach:
+                    new_dict[name] = tuple.__new__(
+                        _FrozenSequence,
+                        tuple(_freeze_detached_value(component) for component in item),
+                    )
+                else:
+                    new_dict[name] = _freeze_value(item)
+            else:
+                new_dict[name] = freeze_item(item)
+    object.__setattr__(obj, "__dict__", new_dict)
+    extras = value.__pydantic_extra__
+    object.__setattr__(
+        obj,
+        "__pydantic_extra__",
+        {name: freeze_item(item) for name, item in extras.items()} if extras else {},
+    )
+    object.__setattr__(obj, "__pydantic_fields_set__", set(value.__pydantic_fields_set__))
+    if preserve_private:
+        priv = value.__pydantic_private__
+        object.__setattr__(
+            obj,
+            "__pydantic_private__",
+            {name: _detach_safe(item) for name, item in priv.items()} if priv is not None else None,
+        )
+    elif _FROZEN_USAGE_ALL_ATOMIC_PRIVATES:
+        object.__setattr__(
+            obj, "__pydantic_private__", _FROZEN_USAGE_PRIVATE_DEFAULTS[target_cls].copy()
+        )
+    else:  # pragma: no cover — fallback if a future PrivateAttr uses default_factory/no default
+        priv_defaults: dict[str, Any] = {}
+        for name, attr in target_cls.__private_attributes__.items():
+            if attr.default_factory is not None:
+                priv_defaults[name] = attr.default_factory()  # type: ignore[call-arg]
+            elif attr.default is not PydanticUndefined:
+                priv_defaults[name] = copy.deepcopy(attr.default)
+        object.__setattr__(obj, "__pydantic_private__", priv_defaults)
+    return obj
+
+
+def _clone_frozen_usage_shell(value: _FrozenUsage | _FrozenFrontendUsage) -> Any:
+    """Clone an already-frozen usage shell without sharing owning models or mutable values."""
+    obj = object.__new__(type(value))
+    new_dict: dict[str, Any] = {}
+    for name, item in value.__dict__.items():
+        item_type = type(item)
+        if item is None or item_type in _ATOMIC_FREEZE_TYPES or item_type is _FrozenMapping:
+            new_dict[name] = item
+        elif item_type is _FrozenSequence:
+            if name == "cost_components" and item:
+                new_dict[name] = tuple.__new__(
+                    _FrozenSequence,
+                    tuple(_detach_value(component) for component in item),
+                )
+            else:
+                new_dict[name] = item
+        else:
+            new_dict[name] = _detach_value(item)
+    object.__setattr__(obj, "__dict__", new_dict)
+    extras = value.__pydantic_extra__
+    object.__setattr__(
+        obj,
+        "__pydantic_extra__",
+        {name: _detach_value(item) for name, item in extras.items()} if extras else {},
+    )
+    object.__setattr__(obj, "__pydantic_fields_set__", set(value.__pydantic_fields_set__))
+    priv = value.__pydantic_private__
+    object.__setattr__(
+        obj,
+        "__pydantic_private__",
+        {name: _detach_value(item) for name, item in priv.items()} if priv is not None else None,
+    )
+    return obj
 
 
 def _freeze_usage(value: Usage) -> _FrozenUsage:
     if isinstance(value, _FrozenUsage):
         return value
+    if type(value) is Usage:
+        return _clone_frozen_usage(value, _FrozenUsage)
     frozen = _FrozenUsage.model_validate(value.model_dump(mode="python"))
     updates = {name: _freeze_value(item) for name, item in frozen.__dict__.items()}
     for name, item in (frozen.model_extra or {}).items():
@@ -3642,13 +3916,43 @@ def _freeze_usage(value: Usage) -> _FrozenUsage:
     return frozen.model_copy(update=updates)
 
 
+def _freeze_detached_usage(value: Usage) -> _FrozenUsage:
+    if type(value) is _FrozenUsage:
+        return _clone_frozen_usage(value, _FrozenUsage, detach=True, preserve_private=True)
+    if isinstance(value, _FrozenUsage):
+        return copy.deepcopy(value)
+    if type(value) is Usage:
+        return _clone_frozen_usage(value, _FrozenUsage, detach=True)
+    frozen = _FrozenUsage.model_validate(value.model_dump(mode="python"))
+    updates = {name: _freeze_detached_value(item) for name, item in frozen.__dict__.items()}
+    for name, item in (frozen.model_extra or {}).items():
+        updates[name] = _freeze_detached_value(item)
+    return frozen.model_copy(update=updates)
+
+
 def _freeze_frontend_usage(value: FrontendUsage) -> _FrozenFrontendUsage:
     if isinstance(value, _FrozenFrontendUsage):
         return value
+    if type(value) is FrontendUsage:
+        return _clone_frozen_usage(value, _FrozenFrontendUsage)
     frozen = _FrozenFrontendUsage.model_validate(value.model_dump(mode="python"))
     updates = {name: _freeze_value(item) for name, item in frozen.__dict__.items()}
     for name, item in (frozen.model_extra or {}).items():
         updates[name] = _freeze_value(item)
+    return frozen.model_copy(update=updates)
+
+
+def _freeze_detached_frontend_usage(value: FrontendUsage) -> _FrozenFrontendUsage:
+    if type(value) is _FrozenFrontendUsage:
+        return _clone_frozen_usage(value, _FrozenFrontendUsage, detach=True, preserve_private=True)
+    if isinstance(value, _FrozenFrontendUsage):
+        return copy.deepcopy(value)
+    if type(value) is FrontendUsage:
+        return _clone_frozen_usage(value, _FrozenFrontendUsage, detach=True)
+    frozen = _FrozenFrontendUsage.model_validate(value.model_dump(mode="python"))
+    updates = {name: _freeze_detached_value(item) for name, item in frozen.__dict__.items()}
+    for name, item in (frozen.model_extra or {}).items():
+        updates[name] = _freeze_detached_value(item)
     return frozen.model_copy(update=updates)
 
 
@@ -4239,6 +4543,99 @@ def _freeze_state_jobs(
     return state.model_copy(update={"jobs": _FrozenSequence(jobs)})
 
 
+def _detach_value(value: Any) -> Any:
+    """Fast deep-copy for JSON-like containers and Usage models without memo overhead.
+
+    Preserves exact caller-mutation isolation (identical to ``copy.deepcopy``)
+    while avoiding Python's generic memo/``id()``/``_keep_alive`` bookkeeping
+    across thousands of primitives, catalogue dicts, and ``FrontendUsage`` rows.
+    """
+    value_type = type(value)
+    if (
+        value is None
+        or value_type in _ATOMIC_FREEZE_TYPES
+        or value_type is _FrozenSequence
+        or value_type is _FrozenMapping
+    ):
+        return value
+    if value_type is _FrozenUsage or value_type is _FrozenFrontendUsage:
+        return _clone_frozen_usage_shell(value)
+    if value_type is dict:
+        return {
+            (key if type(key) is str else _detach_value(key)): _detach_value(item)
+            for key, item in value.items()
+        }
+    if value_type is list:
+        return [_detach_value(item) for item in value]
+    if value_type is tuple:
+        return tuple(_detach_value(item) for item in value)
+    if value_type is FrontendUsage or value_type is Usage:
+        copied = object.__new__(value_type)
+        object.__setattr__(
+            copied,
+            "__dict__",
+            {name: _detach_value(item) for name, item in value.__dict__.items()},
+        )
+        extras = value.__pydantic_extra__
+        object.__setattr__(
+            copied,
+            "__pydantic_extra__",
+            _detach_value(extras) if extras is not None else None,
+        )
+        object.__setattr__(copied, "__pydantic_fields_set__", set(value.__pydantic_fields_set__))
+        priv = value.__pydantic_private__
+        object.__setattr__(
+            copied,
+            "__pydantic_private__",
+            _detach_value(priv) if priv is not None else None,
+        )
+        return copied
+    return copy.deepcopy(value)
+
+
+def _detach_safe(value: Any) -> Any:
+    """Detach ``value`` fast, falling back to ``copy.deepcopy`` on cyclic graphs."""
+    try:
+        return _detach_value(value)
+    except RecursionError:
+        return copy.deepcopy(value)
+
+
+def _detach_state_with_jobs(
+    state: FrontendSessionState, *, jobs: _FrozenSequence
+) -> FrontendSessionState:
+    """Deep-copy all non-``jobs`` fields of ``state`` and install ``jobs`` in one pass.
+
+    Preserves ``state.__pydantic_fields_set__`` (plus ``"jobs"``, matching
+    ``state.model_copy(deep=True).model_copy(update={"jobs": jobs})``) so
+    ``model_dump(exclude_unset=True)`` stays identical.
+    """
+    detached_fields: dict[str, Any] = {}
+    for name, item in state.__dict__.items():
+        if name == "jobs":
+            detached_fields["jobs"] = jobs
+        else:
+            detached_fields[name] = _detach_safe(item)
+    copied = object.__new__(type(state))
+    object.__setattr__(copied, "__dict__", detached_fields)
+    extras = state.__pydantic_extra__
+    object.__setattr__(
+        copied,
+        "__pydantic_extra__",
+        _detach_safe(extras) if extras is not None else None,
+    )
+    object.__setattr__(
+        copied, "__pydantic_fields_set__", set(state.__pydantic_fields_set__) | {"jobs"}
+    )
+    priv = state.__pydantic_private__
+    object.__setattr__(
+        copied,
+        "__pydantic_private__",
+        _detach_safe(priv) if priv is not None else None,
+    )
+    return copied
+
+
 def freeze_new_store_state(state: FrontendSessionState) -> FrontendSessionState:
     """The canonical object a NEW :class:`FrontendStateStore` holds for ``state``.
 
@@ -4247,8 +4644,15 @@ def freeze_new_store_state(state: FrontendSessionState) -> FrontendSessionState:
     result to ``FrontendStateStore(state, frozen=...)``, provided nothing else
     holds ``state`` while the worker reads it (the desktop's cold open builds
     ``state`` locally and publishes nothing until the store exists).
+
+    ``jobs`` is frozen and detached in a single pass rather than deep-copied
+    first and re-frozen immediately afterward, and JSON/``Usage`` collections
+    use fast type-dispatched detaching rather than generic ``copy.deepcopy``.
     """
-    return _freeze_state_jobs(state.model_copy(deep=True))
+    return _detach_state_with_jobs(
+        state,
+        jobs=tuple.__new__(_FrozenSequence, tuple(_freeze_detached_job(job) for job in state.jobs)),
+    )
 
 
 def _freeze_retained_rows(rows: Iterable[Any]) -> _FrozenSequence:
@@ -4441,21 +4845,29 @@ class _FollowerTrajectoryWindows:
         self._by_job[job_id] = _FollowerRowWindow(rows, rows[-1])
 
 
+def _clone_public_model(value: Any) -> Any:
+    value_type = type(value)
+    if value_type is _FrozenUsage or value_type is _FrozenFrontendUsage:
+        return _detach_safe(value)
+    if isinstance(value, BaseModel):
+        return copy.deepcopy(value)
+    return value
+
+
 def _public_job(job: JobState) -> JobState:
     """Detach every owning model while sharing immutable retained payloads."""
     values = {
-        name: copy.deepcopy(value) if isinstance(value, BaseModel) else value
+        name: _clone_public_model(value)
         for name, value in job.__dict__.items()
         if name != "descendant_usage"
     }
-    values["descendant_usage"] = _FrozenSequence(
-        copy.deepcopy(component) for component in job.descendant_usage
+    values["descendant_usage"] = tuple.__new__(
+        _FrozenSequence, tuple(_clone_public_model(component) for component in job.descendant_usage)
     )
     detached = job.model_copy(update=values)
     if job.model_extra:
         detached.__pydantic_extra__ = {
-            name: copy.deepcopy(value) if isinstance(value, BaseModel) else value
-            for name, value in job.model_extra.items()
+            name: _clone_public_model(value) for name, value in job.model_extra.items()
         }
     return detached
 
@@ -5503,6 +5915,70 @@ def _bound_live_events_in_place(snapshot: dict[str, Any]) -> None:
         _bound_live_result_in_place(result, share=share)
 
 
+def _lower_bound_serialized_exceeds(value: Any, limit: int) -> bool:
+    """Return True only when ``len(json.dumps(value, default=str)) > limit`` is certain.
+
+    A pure lower bound: JSON serialization can never shorten a ``str`` (quotes
+    plus any escapes add >= 2 chars), a ``dict`` (braces + keys + colons +
+    separators), or a ``list`` (brackets + elements). Returning True short-
+    circuits serializing multi-hundred-KB payloads whose size already exceeds
+    the target budget; returning False always falls through to exact
+    :func:`_live_row_cost`.
+    """
+    if limit < 0:
+        return True
+    total = 0
+    stack: list[Any] = [value]
+    while stack:
+        cur = stack.pop()
+        cur_type = type(cur)
+        if cur_type is str:
+            total += len(cur) + 2
+        elif cur_type is dict:
+            total += 2
+            n_items = len(cur)
+            if n_items > 1:
+                total += (n_items - 1) * 2
+            for key, item in cur.items():
+                if type(key) is str:
+                    total += len(key) + 4
+                else:
+                    total += 4
+                if total > limit:
+                    return True
+                stack.append(item)
+        elif cur_type is list or cur_type is tuple:
+            total += 2
+            n_items = len(cur)
+            if n_items > 1:
+                total += (n_items - 1) * 2
+            if total > limit:
+                return True
+            stack.extend(cur)
+        elif cur is None or cur is True:
+            total += 4
+        elif cur is False:
+            total += 5
+        elif cur_type is int or cur_type is float:
+            total += 1
+        if total > limit:
+            return True
+    return False
+
+
+def _live_row_cost_exact(value: Any) -> int | None:
+    """Return exact ``len(json.dumps(value, default=str))`` or ``None`` on failure."""
+    try:
+        return len(json.dumps(value))
+    except TypeError:
+        try:
+            return len(_LIVE_ROW_COST_ENCODER(value))
+        except Exception:  # noqa: BLE001 - see _live_row_cost contract
+            return None
+    except Exception:  # noqa: BLE001 - see _live_row_cost contract
+        return None
+
+
 def _live_row_cost(value: Any) -> int:
     """Serialized size of one payload, which is the only honest unit here.
 
@@ -5510,24 +5986,42 @@ def _live_row_cost(value: Any) -> int:
     thought to look at, so a payload under a different key was not "small", it
     was UNMEASURED. Serializing is what makes the budget total.
     """
-    try:
-        return len(json.dumps(value, default=str))
-    except Exception:  # noqa: BLE001 — see below; narrowing this reopens the hole
-        # A payload that will not serialize cannot be sized, so it is treated
-        # as too big to keep rather than waved through unmeasured — the exact
-        # mistake this function exists to stop making.
-        #
-        # Deliberately EVERY exception, not the `TypeError`/`ValueError` that
-        # `json.dumps` documents. `default=str` calls `str()` on whatever it
-        # does not recognise, so the failure mode is the payload's own
-        # `__str__`, which may raise anything at all; a narrower clause lets
-        # that propagate out of `sync_wire_payload` and fail the whole attach
-        # over one unmeasurable block. Unreachable today — rows are built from
-        # `event.model_dump(mode="json")` and are JSON-safe by construction —
-        # but this function's entire contract is that nothing passes it
-        # unmeasured, and a contract with a gap for "raised something
-        # unexpected" is not that contract (round-4 MINOR-1).
+    exact = _live_row_cost_exact(value)
+    if exact is not None:
+        return exact
+    # A payload that will not serialize cannot be sized, so it is treated
+    # as too big to keep rather than waved through unmeasured — the exact
+    # mistake this function exists to stop making.
+    #
+    # Deliberately EVERY exception, not the `TypeError`/`ValueError` that
+    # `json.dumps` documents. `default=str` calls `str()` on whatever it
+    # does not recognise, so the failure mode is the payload's own
+    # `__str__`, which may raise anything at all; a narrower clause lets
+    # that propagate out of `sync_wire_payload` and fail the whole attach
+    # over one unmeasurable block. Unreachable today — rows are built from
+    # `event.model_dump(mode="json")` and are JSON-safe by construction —
+    # but this function's entire contract is that nothing passes it
+    # unmeasured, and a contract with a gap for "raised something
+    # unexpected" is not that contract (round-4 MINOR-1).
+    return LIVE_EVENT_TEXT_FRAME_BUDGET_CHARS + 1
+
+
+def _live_block_cost(block: dict[str, Any]) -> int:
+    """Exact ``_live_row_cost(block)``, avoiding JSON-encoding long plain ASCII text."""
+    text = block.get("text")
+    if (
+        type(text) is str
+        and len(text) > 128
+        and text.isascii()
+        and _ASCII_JSON_ESCAPE_RE.search(text) is None
+    ):
+        probe = dict(block)
+        probe["text"] = ""
+        base_cost = _live_row_cost_exact(probe)
+        if base_cost is not None:
+            return base_cost + len(text)
         return LIVE_EVENT_TEXT_FRAME_BUDGET_CHARS + 1
+    return _live_row_cost(block)
 
 
 def _bound_live_result_in_place(
@@ -5560,14 +6054,18 @@ def _bound_live_result_in_place(
     dropping the row would strand the card live and re-open the
     ``⊘ interrupted`` artefact this retention exists to close.
     """
-    if _live_row_cost(result) <= share:
+    if not _lower_bound_serialized_exceeds(result, share) and _live_row_cost(result) <= share:
         return
     # ``details`` is not rendered on the card at all (``on_tool_ended`` reads
     # it only for the write/edit counters), so an oversized one is pure weight
     # on a frame that must fit. The MCP bridge's ``server_result`` dump reached
     # 2.6 MB across 50 calls.
     details = result.get("details")
-    if details is not None and _live_row_cost(details) > share // 4:
+    details_cap = share // 4
+    if details is not None and (
+        _lower_bound_serialized_exceeds(details, details_cap)
+        or _live_row_cost(details) > details_cap
+    ):
         result["details"] = None
     blocks = [block for block in (result.get("content") or []) if isinstance(block, dict)]
     remaining = share
@@ -5588,7 +6086,11 @@ def _bound_live_result_in_place(
     # needs to know to separate itself from it.
     emitted_text = False
     for block in blocks:
-        cost = _live_row_cost(block)
+        text = block.get("text")
+        if not isinstance(text, str) and _lower_bound_serialized_exceeds(block, remaining):
+            cost = remaining + 1
+        else:
+            cost = _live_block_cost(block)
         if cost <= remaining:
             remaining -= cost
             # Tracked on the UNCLIPPED path too: the common shape is a small
@@ -5596,7 +6098,6 @@ def _bound_live_result_in_place(
             # exactly that caption a marker must separate itself from.
             emitted_text = emitted_text or bool(block.get("text"))
             continue
-        text = block.get("text")
         if isinstance(text, str):
             # Clip in CHARACTERS against the remaining budget, less the fixed
             # overhead of the block's own envelope, so a clipped block lands
@@ -5626,7 +6127,7 @@ def _bound_live_result_in_place(
                 LIVE_EVENT_BLOCK_ELIDED_SEPARATOR + placeholder if emitted_text else placeholder
             )
         emitted_text = emitted_text or bool(block.get("text"))
-        remaining = max(0, remaining - _live_row_cost(block))
+        remaining = max(0, remaining - _live_block_cost(block))
 
 
 def _bound_job_text_in_place(job: dict[str, Any], *, share: int) -> None:
@@ -7205,9 +7706,9 @@ class FrontendStateStore:
         Never share an owning Pydantic instance. Clone the small state/job/usage
         shells while immutable retained payload wrappers remain shared.
         """
-        snapshot = state.model_copy(deep=True)
-        return snapshot.model_copy(
-            update={"jobs": _FrozenSequence(_public_job(job) for job in state.jobs)}
+        return _detach_state_with_jobs(
+            state,
+            jobs=tuple.__new__(_FrozenSequence, tuple(_public_job(job) for job in state.jobs)),
         )
 
     def read_field(self, name: str) -> Any:
@@ -7461,7 +7962,7 @@ class FrontendStateStore:
         sequence-only arms) do not come through here: their whole point is to
         share the frozen sub-objects rather than re-clone them per delta.
         """
-        return _freeze_state_jobs(state.model_copy(deep=True))
+        return freeze_new_store_state(state)
 
     def _install(self, state: FrontendSessionState) -> list[Callable[[FrontendUpdate], None]]:
         """Make a FROZEN state canonical and take its audience: the only lock.
@@ -10735,10 +11236,10 @@ def ask_wire(session: Any) -> tuple[list[dict[str, Any]] | None, int | None]:
     a runtime that cannot answer at all is ``(None, None)``; the split is the
     WIRE FIX's capability contract, spelled out below.
 
-    The single derivation every publisher uses (``Session.publish_ask_state``,
-    ``refresh_from_session``, the aggregate routes through the index), so the
-    frontend state, the projection and the list rows cannot disagree about which
-    asks are OUTSTANDING.
+    Both conversation publishers (``Session.publish_ask_state`` and the runtime
+    projection refresh) use the same fold. The durable index is a separate view:
+    native Team Bridge requests stay available to the Requests inbox without
+    becoming conversation cards or contributing to ``asks_open`` here.
 
     THE TALLY IS THE OUTSTANDING SET, which is ``open`` alone: an ask settles
     once the agent is told — by its deadline (``timed_out``, #2388) or by an
@@ -10799,16 +11300,20 @@ def ask_wire(session: Any) -> tuple[list[dict[str, Any]] | None, int | None]:
         # longer shows. Read off the queue, because the queue knows the config
         # directory its log lives under.
         window = getattr(queue, "lapsed_visible_ms", None)
+        options: dict[str, Any] = {"drafts": True}
+        if callable(window):
+            options["lapsed_visible_ms"] = window()
         try:
-            if callable(window):
-                rows = [
-                    dict(row)
-                    for row in cast("Any", folder(drafts=True, lapsed_visible_ms=window()))
-                ]
-            else:
-                rows = [dict(row) for row in cast("Any", folder(drafts=True))]
+            rows = [dict(row) for row in cast("Any", folder(**options, conversation_only=True))]
         except TypeError:
-            rows = [dict(row) for row in cast("Any", folder())]
+            # A pre-flag queue may still support drafts and the lapsed window.
+            # Its fold may already be capped, but never publish its native rows.
+            try:
+                legacy_rows = folder(**options)
+            except TypeError:
+                legacy_rows = folder()
+            rows = [dict(row) for row in cast("Any", legacy_rows)]
+            rows = [row for row in rows if not store.is_native_bridge_request(row)]
     except Exception:  # noqa: BLE001 — the same rule: absence, never a false zero
         logger.debug("ask: could not fold the queue for the wire", exc_info=True)
         return None, None

@@ -162,6 +162,16 @@ tell whose it is.
 **`dm` binds replies** like `channel_post`: after a run has received bridge
 input, a post needs `in_reply_to_message_id` or a deliberate `new_post: true`.
 
+## Read a room roster
+
+In the designated chief-of-staff session, run `bridge(op="channels")`. Copy
+the room's `id` from that page and pass it as `channel_id` to
+`bridge(op="channel_members")`. The roster shows active members and pending
+invitations for an open group or channel where your account is an active human
+member. Use `directory` to look up names for returned account or endpoint IDs
+where available. DMs, built-ins, and rooms not on the latest page are excluded.
+This operation cannot change membership.
+
 ## Finding a room: by name, never by creating one
 
 A task session cannot list rooms — `channels` is the chief of staff's and
@@ -241,8 +251,9 @@ The chief of staff can then read the message and reply over the bridge (its
 thread).
 
 **One limit to tell the user about:** a reply or send is a write-tier tool call.
-Under the default approval mode (`tool_approval_mode: ask`), a headless chief of
-staff parks that call for a human approval. The approval is waiting in the
+In Ask mode, a headless chief of staff parks that call for a human approval.
+The Auto default for fresh local sessions does not opt a detached chief of
+staff into unattended operation. The approval is waiting in the
 session; nobody sees it until they open the session in the desktop app or the
 TUI (`lop --resume <session-id>`), or answer it from the phone. If the user
 wants replies to go out with nobody at the machine, that is their decision

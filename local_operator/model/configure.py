@@ -4362,6 +4362,10 @@ class SessionStreamFn:
         self._observation_root: SessionStreamFn | None = None
         self._request_observers: RequestSubscriberHolder | None = None
         self._request_admission: RequestAdmission | None = None
+        # Opt-in per-scope request ceilings (e.g. repair turn, bounded subagent
+        # subtree) that compose beneath the root admission policy and inherit
+        # across ``fork()`` so descendants charge the same shared counter.
+        self._scoped_request_budgets: list[Any] = []
         self._request_job_id: str | None = None
         self._request_actor_role: str | None = None
         # The identity this session's PROVIDER CACHE is keyed under, which is
@@ -4384,9 +4388,17 @@ class SessionStreamFn:
         # it, so physical reservation lives on a transport proxy UNDER the
         # client (team_bridge.model_boundary._ChargingAsyncTransport).
         self._wrap_client = wrap_client
-        self._transport = _transport or _SessionTransport(
-            http_client or httpx.AsyncClient(timeout=httpx.Timeout(600.0, connect=30.0))
-        )
+        if _transport is not None:
+            self._transport = _transport
+        else:
+            if http_client is None:
+                from local_operator.providers.clients import STREAM_HTTP_LIMITS
+
+                http_client = httpx.AsyncClient(
+                    timeout=httpx.Timeout(600.0, connect=30.0),
+                    limits=STREAM_HTTP_LIMITS,
+                )
+            self._transport = _SessionTransport(http_client)
         self._http = self._transport.http
         self._closed = False
         # Forked child streams share this scalar counter with their root session.
@@ -5137,6 +5149,9 @@ class SessionStreamFn:
         # streams via ``object.__new__`` and never ran ``__init__``; a stream
         # with no carrier reads exactly like a root with no subscribers.
         child._observation_root = getattr(self, "_observation_root", None) or self
+        # Inherit active scoped request budgets so any descendant spawned during
+        # a bounded repair turn or budgeted subagent shares the same atomic cap.
+        child._scoped_request_budgets = list(getattr(self, "_scoped_request_budgets", ()))
         if cache_lineage_id:
             # A TRUE transcript fork replays a byte-identical prefix, so the
             # parent's host is genuinely warm for it — the same reasoning that
@@ -5206,6 +5221,30 @@ class SessionStreamFn:
             if active:
                 root._request_admission = None
                 active = False
+
+        return uninstall
+
+    def install_scoped_request_budget(self, budget: Any) -> Callable[[], None]:
+        """Attach a scoped request budget to THIS stream and future forks.
+
+        Composes *underneath* the single root ``_request_admission`` policy so
+        wall-clock and USD spend limits stay dominant while one turn or child
+        subtree can enforce an atomic request ceiling across its descendants.
+        """
+        budgets = getattr(self, "_scoped_request_budgets", None)
+        if budgets is None:
+            budgets = []
+            self._scoped_request_budgets = budgets
+        budgets.append(budget)
+        active = True
+
+        def uninstall() -> None:
+            nonlocal active
+            if active:
+                active = False
+                idx = next((i for i, item in enumerate(budgets) if item is budget), None)
+                if idx is not None:
+                    budgets.pop(idx)
 
         return uninstall
 
@@ -7706,7 +7745,10 @@ class SessionStreamFn:
     ) -> AsyncIterator[StreamEvent]:
         root = getattr(self, "_observation_root", None) or self
         policy = getattr(root, "_request_admission", None)
+        scoped_budgets: tuple[Any, ...] = tuple(getattr(self, "_scoped_request_budgets", ()))
         admission: tuple[str, AsyncExitStack] | None = None
+        scoped_stack: AsyncExitStack | None = None
+        request_id: str | None = None
         if policy is not None:
             # An evidence companion pre-assigns its id and durably records it
             # before dispatch; admission must reuse it rather than mint a second
@@ -7717,6 +7759,25 @@ class SessionStreamFn:
             if finish is not None:
                 exit_stack.callback(finish)
             admission = request_id, exit_stack
+        if scoped_budgets:
+            # Charge active scoped budgets atomically before dispatch, AFTER root
+            # admission so spend/USD caps stay dominant. If a later scoped budget
+            # refuses, roll back earlier reservations in this call and release root
+            # admission cleanup so no ghost charge leaks.
+            scoped_id = request_id or request._auxiliary_request_id or uuid.uuid4().hex
+            scoped_stack = AsyncExitStack()
+            rollbacks: list[Callable[[], None]] = []
+            try:
+                for budget in scoped_budgets:
+                    scoped_finish, scoped_rollback = budget.admit(scoped_id)
+                    rollbacks.append(scoped_rollback)
+                    scoped_stack.callback(scoped_finish)
+            except BaseException:
+                for rollback in reversed(rollbacks):
+                    rollback()
+                if admission is not None:
+                    await admission[1].aclose()
+                raise
 
         # A quota/preflight pick must stay coherent until THIS request finishes,
         # without granting an unsuccessful pick a durable cache lease. Store-
@@ -7750,6 +7811,8 @@ class SessionStreamFn:
                     if boundary is not None and callable(end):
                         end(self._session_id, boundary)
         finally:
+            if scoped_stack is not None:
+                await scoped_stack.aclose()
             if admission is not None:
                 await admission[1].aclose()
 

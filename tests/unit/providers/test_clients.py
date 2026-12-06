@@ -8791,3 +8791,29 @@ async def test_openai_compat_error_flush_drops_residue_of_a_call_already_seen() 
         async for event in client.stream(request, "sk-test"):
             seen.append(event)
     assert "".join(e.delta for e in seen if isinstance(e, StreamTextDelta)) == "Checking."
+
+
+@pytest.mark.asyncio
+async def test_default_stream_clients_configure_300s_keepalive_without_http2() -> None:
+    """Fallback httpx pools hold keep-alive sockets for 300 s (not httpx's 5 s default)."""
+    from local_operator.providers.clients import STREAM_HTTP_LIMITS
+
+    assert STREAM_HTTP_LIMITS.max_connections == 100
+    assert STREAM_HTTP_LIMITS.max_keepalive_connections == 20
+    assert STREAM_HTTP_LIMITS.keepalive_expiry == 300.0
+
+    clients_to_check = [
+        OpenAICompatClient("https://api.test.example/v1"),
+        AnthropicClient(),
+        GoogleClient(),
+    ]
+    try:
+        for client in clients_to_check:
+            pool = client._http._transport._pool  # type: ignore[attr-defined]
+            assert pool._max_connections == 100
+            assert pool._max_keepalive_connections == 20
+            assert pool._keepalive_expiry == 300.0
+            assert pool._http2 is False
+    finally:
+        for client in clients_to_check:
+            await client.aclose()

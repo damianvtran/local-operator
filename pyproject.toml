@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "local-operator"
-version = "0.118.3"
+version = "0.118.10"
 description = "A team of proactive AI assistants that can work together behind the scenes to help you get mundane tasks done so you can focus on the fun stuff."
 readme = "README.md"
 authors = [{ name = "Radient Inc.", email = "contact@radienthq.com" }]
@@ -695,7 +695,10 @@ extraPaths = [
 # This is discovery exclusion, not ignored diagnostics: ordinary scripts, tests
 # and shipped source retain the same checks. test_pyright_scope.py exercises
 # both sides with real analyzer errors so a broader exclusion cannot hide them.
-exclude = ["**/node_modules", "**/__pycache__", "**/.*", "**/__editable__.*", "docs", "scripts/repro", "benchmarks/osworld_v2_adapter/**/evaluation_examples", "build", "i18n/audits/evidence"]
+# The OSWorld 2.1 replay is checksummed publication evidence moved from docs/.
+# Keep its prior discovery exclusion for this one file, not the benchmark tree;
+# the replay runs separately with its documented NumPy/matplotlib environment.
+exclude = ["**/node_modules", "**/__pycache__", "**/.*", "**/__editable__.*", "docs", "scripts/repro", "benchmarks/osworld_v2_adapter/**/evaluation_examples", "build", "i18n/audits/evidence", "benchmarks/osworld_2_1/v2.1/matched-offline20/replay.py"]
 # NOTE: venvPath/venv are deliberately NOT set here, even though a bare local
 # `pyright` run resolves whatever interpreter it finds and reports spurious
 # "import could not be resolved" errors that bury the real ones.

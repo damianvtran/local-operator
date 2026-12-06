@@ -2621,6 +2621,26 @@ class ToolContext(BaseModel):
     #: guardrail creation ledger writes a child's creations under these ids
     #: too, so a parent may clean up after its subagents.
     ancestor_session_ids: tuple[str, ...] = ()
+    # A default or Pydantic-coerced empty tuple is not a root assertion. Only
+    # the host stamps its independently verified session ID; this marker is
+    # neither constructor data nor serialized tool input.
+    _bridge_roster_root_id: str | None = PrivateAttr(default=None)
+
+    def bind_bridge_roster_root(self, session_id: str, raw_ancestry: object) -> None:
+        """Bind the host's verified root ID to this context's uncoerced lineage."""
+        if type(raw_ancestry) is tuple and not raw_ancestry and session_id == self.session_id:
+            self._bridge_roster_root_id = session_id
+
+    def has_bridge_roster_root(self) -> bool:
+        ancestry = getattr(self, "ancestor_session_ids", None)
+        return bool(
+            self._bridge_roster_root_id
+            and self._bridge_roster_root_id == getattr(self, "session_id", None)
+            and "ancestor_session_ids" in self.model_fields_set
+            and type(ancestry) is tuple
+            and not ancestry
+        )
+
     #: The session's Team Bridge taint latch (``harness/bridge_egress.py``
     #: ``BridgeTaintLatch``), owned by the session and injected per turn. The
     #: loop's tier seam and the web tools' provider filter read it; ``None`` on
@@ -4598,6 +4618,10 @@ class LoopConfig(BaseModel):
     max_follow_up_continuations: int = 64
     # Bound live tool work even when the model emits a very wide batch.
     max_parallel_tools: int = Field(default=DEFAULT_MAX_PARALLEL_TOOLS, ge=1)
+    # Optional synchronous pre-execution gate (e.g. an active ScopedRequestBudget
+    # reserving the final request for a concise handoff). Returning a string
+    # refuses the call with that cue instead of executing the tool.
+    tool_gate: Callable[[], str | None] | None = Field(default=None, exclude=True)
 
 
 # ---------------------------------------------------------------------------

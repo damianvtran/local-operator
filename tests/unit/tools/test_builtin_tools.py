@@ -1465,6 +1465,115 @@ async def test_read_image_reports_that_range_was_ignored(tools, context, tmp_pat
 
 
 @pytest.mark.asyncio
+async def test_read_opaque_png_at_or_above_64kib_compresses_to_jpeg_with_honest_caption(
+    tools, context, tmp_path
+) -> None:
+    """In-bounds and resized opaque PNGs >= 64 KiB compress to quality-88 JPEG
+    on the ``read`` wire path while preserving dimensions and reporting honest
+    wire MIME, byte size, and on-disk source metadata."""
+    from PIL import ImageFilter
+
+    def make_screenshot_png(dest: Path, width: int, height: int) -> bytes:
+        rng = random.Random(42)
+        canvas = Image.new("RGB", (width, height), (245, 246, 248))
+        patch_w, patch_h = min(800, width), min(480, height)
+        small = Image.frombytes(
+            "RGB",
+            (max(1, patch_w // 4), max(1, patch_h // 4)),
+            rng.randbytes(max(1, patch_w // 4) * max(1, patch_h // 4) * 3),
+        )
+        patch = small.resize((patch_w, patch_h), Image.Resampling.BICUBIC).filter(
+            ImageFilter.GaussianBlur(radius=2.0)
+        )
+        canvas.paste(patch, ((width - patch_w) // 2, (height - patch_h) // 2))
+        canvas.save(dest, format="PNG")
+        return dest.read_bytes()
+
+    # Case 1: In-bounds 800x500 opaque PNG (>= 64 KiB, < 1 MiB) -> JPEG at 800x500.
+    in_bounds = tmp_path / "screen.png"
+    raw_in_bounds = make_screenshot_png(in_bounds, 800, 500)
+    assert imaging.PNG_WIRE_COMPRESS_MIN_BYTES <= len(raw_in_bounds) <= imaging.IMAGE_MAX_BYTES
+
+    res = await _call(tools, "read", {"path": "screen.png"}, context)
+    assert res.is_error is False
+    (img_block,) = _image_blocks(res)
+    assert img_block.mime_type == "image/jpeg"
+    assert res.details is not None
+    assert res.details["mime_type"] == "image/jpeg"
+    jpeg_bytes = base64.b64decode(img_block.data)
+    assert len(jpeg_bytes) * 2 <= len(raw_in_bounds)
+    with Image.open(io.BytesIO(jpeg_bytes)) as delivered:
+        assert delivered.format == "JPEG"
+        assert delivered.size == (800, 500)
+    assert f"image/jpeg, 800x500, {len(jpeg_bytes)} bytes; source 800x500 image/png" in res.text
+
+    # Case 2: Oversize 2048x1152 opaque PNG -> resized to 1024x576 AND compressed
+    # to JPEG without duplicating the "; source ..." clause.
+    large = tmp_path / "large.png"
+    make_screenshot_png(large, 2048, 1152)
+    res_large = await _call(tools, "read", {"path": "large.png"}, context)
+    assert res_large.is_error is False
+    (large_block,) = _image_blocks(res_large)
+    assert large_block.mime_type == "image/jpeg"
+    large_jpeg = base64.b64decode(large_block.data)
+    with Image.open(io.BytesIO(large_jpeg)) as delivered:
+        assert delivered.format == "JPEG"
+        assert delivered.size == (1024, 576)
+    assert (
+        f"image/jpeg, 1024x576, {len(large_jpeg)} bytes; source 2048x1152 image/png"
+        in res_large.text
+    )
+    assert res_large.text.count("source ") == 1
+
+
+@pytest.mark.asyncio
+async def test_read_transparent_and_rgb_line_art_pngs_stay_lossless_png(
+    tools, context, tmp_path
+) -> None:
+    """Transparent RGBA PNGs and RGB-expanded low-color line art stay lossless PNG
+    even when >= 64 KiB."""
+    from PIL import ImageDraw, ImageFilter
+
+    # Transparent RGBA >= 64 KiB stays verbatim PNG.
+    rng = random.Random(42)
+    canvas = Image.new("RGB", (640, 360), (245, 246, 248))
+    small = Image.frombytes("RGB", (160, 90), rng.randbytes(160 * 90 * 3))
+    patch = small.resize((640, 360), Image.Resampling.BICUBIC).filter(
+        ImageFilter.GaussianBlur(radius=2.0)
+    )
+    canvas.paste(patch, (0, 0))
+    rgba = canvas.convert("RGBA")
+    rgba.putpixel((0, 0), (10, 20, 30, 128))
+    trans_path = tmp_path / "transparent.png"
+    rgba.save(trans_path, format="PNG")
+    assert trans_path.stat().st_size >= imaging.PNG_WIRE_COMPRESS_MIN_BYTES
+
+    res_trans = await _call(tools, "read", {"path": "transparent.png"}, context)
+    assert res_trans.is_error is False
+    (trans_block,) = _image_blocks(res_trans)
+    assert trans_block.mime_type == "image/png"
+    assert base64.b64decode(trans_block.data) == trans_path.read_bytes()
+
+    # RGB-expanded low-color line art (>= 64 KiB uncompressed PNG) stays lossless PNG.
+    cad = Image.new("RGB", (600, 450), (255, 255, 255))
+    draw = ImageDraw.Draw(cad)
+    for y in range(16, 434, 18):
+        draw.line([(16, y), (584, y)], fill=(220, 225, 230), width=1)
+    for i in range(0, 360, 40):
+        draw.rectangle([24 + i, 24 + i // 2, 120 + i, 80 + i // 2], outline=(0, 0, 0), width=2)
+        draw.line([(24 + i, 24 + i // 2), (120 + i, 80 + i // 2)], fill=(180, 20, 20), width=1)
+    cad_path = tmp_path / "diagram.png"
+    cad.save(cad_path, format="PNG", compress_level=0)
+    assert cad_path.stat().st_size >= imaging.PNG_WIRE_COMPRESS_MIN_BYTES
+
+    res_cad = await _call(tools, "read", {"path": "diagram.png"}, context)
+    assert res_cad.is_error is False
+    (cad_block,) = _image_blocks(res_cad)
+    assert cad_block.mime_type == "image/png"
+    assert base64.b64decode(cad_block.data) == cad_path.read_bytes()
+
+
+@pytest.mark.asyncio
 async def test_read_directory_listing(tools, context, tmp_path) -> None:
     (tmp_path / "sub").mkdir()
     (tmp_path / "file.txt").write_text("x")

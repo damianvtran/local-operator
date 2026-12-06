@@ -265,6 +265,7 @@ def test_spec_field_surface_is_pinned() -> None:
         "team",
         "profile",
         "tools",
+        "respect_tool_deferral",
         "approvals",
         "name",
         "goal",

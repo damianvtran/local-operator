@@ -7,10 +7,12 @@ import http.server
 import importlib
 import json
 import socket
+import struct
 import threading
 import time
 import zlib
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +29,7 @@ from local_operator.evaluation.wire_meter import (
     WireMeterProxy,
     _build_upstream_url,
     _has_zstd_decoder,
+    _WireMeterRequestHandler,
     check_parity,
     main,
     summarize_ledger,
@@ -587,6 +590,326 @@ class TestBudgetCapAndSecretScrubbing:
             assert summary["cap_refusals"] == 2
             assert summary["unknown_cost_requests"] == 0
 
+    @pytest.mark.parametrize(
+        ("mode", "max_usd", "expected_status"),
+        [
+            ("json", 0.25, 402),
+            ("responses_sse", 0.25, 402),
+            ("anthropic_sse", 0.25, 402),
+            ("responses_sse", 0.35, 200),
+        ],
+    )
+    def test_cap_admission_waits_for_completed_response(
+        self,
+        mode: str,
+        max_usd: float,
+        expected_status: int,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        ledger = tmp_path / "terminal.jsonl"
+        admission_waiting = threading.Event()
+        commit_entered = threading.Event()
+        release_commit = threading.Event()
+        early_received = threading.Event()
+        writes: list[bytes] = []
+        model = "openai/gpt-6.2-sol"
+        usage = {"input_tokens": 100, "output_tokens": 50, "cost": 0.30}
+        json_body = {"model": model, "usage": usage}
+        prefix = ": keepalive\r\n\r\n"
+        if mode == "anthropic_sse":
+            endpoint = "/v1/messages"
+            prefix += f'data: {json.dumps({"type": "message_delta", "usage": usage})}\r\n\r\n'
+            terminal = 'event: message_stop\r\ndata: {"type":"message_stop"}\r\n\r\n'
+        else:
+            endpoint = "/v1/responses"
+            # A keepalive needn't include a blank line or any data field.
+            prefix = ": keepalive\r"
+            event = {"type": "response.completed", "response": json_body}
+            terminal = f"event: response.completed\r\ndata: {json.dumps(event)}\r\n\r\n"
+
+        def handle_upstream(handler: _MockUpstreamHandler, body: bytes) -> None:
+            if json.loads(body).get("follow_up"):
+                handler.send_json(200, {"model": model, "usage": {"cost": 0}})
+                return
+            if mode == "json":
+                handler.send_json(200, json_body)
+                return
+            handler.start_sse()
+            # Coalesce the early event with the start of the terminal one, then
+            # split the terminal event and its CRLF across HTTP chunks.
+            handler.write_sse_chunk(prefix + terminal[:7])
+            assert early_received.wait(timeout=10.0), "SSE delta was buffered"
+            handler.write_sse_chunk(terminal[7:-1])
+            handler.write_sse_chunk(terminal[-1:])
+            handler.finish_sse()
+
+        original_setup = _WireMeterRequestHandler.setup
+
+        def observe_proxy_writes(handler: _WireMeterRequestHandler) -> None:
+            original_setup(handler)
+            original_write = handler.wfile.write
+
+            def write(data: bytes) -> int:
+                written = original_write(data)
+                writes.append(data)
+                return written
+
+            monkeypatch.setattr(handler.wfile, "write", write)
+
+        monkeypatch.setattr(_WireMeterRequestHandler, "setup", observe_proxy_writes)
+        with _MockUpstreamServer(handle_upstream) as upstream:
+            config = WireMeterConfig(
+                upstream_base_url=upstream.base_url, ledger_path=ledger, max_usd=max_usd
+            )
+            with WireMeterProxy(config) as proxy:
+                original_record = proxy._record_ledger_row
+                original_wait = proxy._budget_cond.wait
+
+                def gated_record(**row: Any) -> None:
+                    if not commit_entered.is_set():
+                        commit_entered.set()
+                        assert release_commit.wait(
+                            timeout=10.0
+                        ), "test never released ledger commit"
+                    original_record(**row)
+
+                def observe_admission_wait(timeout: float | None = None) -> bool:
+                    admission_waiting.set()
+                    return original_wait(timeout)
+
+                monkeypatch.setattr(proxy, "_record_ledger_row", gated_record)
+                monkeypatch.setattr(proxy._budget_cond, "wait", observe_admission_wait)
+
+                def exercise_client() -> tuple[bytes, int]:
+                    url = proxy.base_url + endpoint
+                    with httpx.Client(timeout=10.0, trust_env=False) as client:
+                        with client.stream("POST", url, json={"model": model}) as response:
+                            assert response.status_code == 200
+                            received = b""
+                            follow_up = None
+                            for chunk in response.iter_raw():
+                                received += chunk
+                                if mode != "json" and received.startswith(prefix.encode()):
+                                    early_received.set()
+                                if terminal.encode() in received and follow_up is None:
+                                    # The semantic event can trigger the next request before EOF.
+                                    follow_up = client.post(
+                                        url, json={"model": model, "follow_up": True}
+                                    )
+                        if follow_up is None:
+                            follow_up = client.post(url, json={"model": model, "follow_up": True})
+                    return received, follow_up.status_code
+
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    future = pool.submit(exercise_client)
+                    try:
+                        assert commit_entered.wait(timeout=10.0), "ledger commit was not reached"
+                        assert not ledger.exists()
+                        # Observe the real socket writes at a synchronized barrier,
+                        # not a timed negative read or a thread scheduling assumption.
+                        if mode == "json":
+                            assert not writes, "JSON response escaped before ledger commit"
+                        else:
+                            sent = b"".join(writes)
+                            assert early_received.is_set()
+                            assert admission_waiting.wait(timeout=5.0), "follow-up did not wait"
+                            assert len(upstream.requests) == 1, "follow-up reached upstream early"
+                            assert not sent.endswith(b"0\r\n\r\n"), "early HTTP chunk terminator"
+                    finally:
+                        release_commit.set()
+                    received, status = future.result(timeout=10.0)
+                    expected = json.dumps(json_body) if mode == "json" else prefix + terminal
+                    assert received == expected.encode()
+                    assert status == expected_status
+
+            assert len(upstream.requests) == (1 if expected_status == 402 else 2)
+            rows = _read_ledger(ledger)
+            assert [row["http_status"] for row in rows] == [200, expected_status]
+            assert [row["effective_usd"] for row in rows] == [0.30, 0.0]
+
+    @pytest.mark.parametrize("with_late_usage", [False, True])
+    def test_sse_client_reset_still_accounts_for_coalesced_terminal_usage(
+        self, with_late_usage: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        ledger = tmp_path / "reset.jsonl"
+        delta = 'data: {"type":"response.output_text.delta","delta":"first"}\n\n'
+        terminal = (
+            'data: {"type":"response.completed","response":{"model":"gpt-6.2-sol",'
+            '"usage":{"input_tokens":100,"output_tokens":50,"cost":0.30}}}\n\n'
+        )
+        write_entered = threading.Event()
+        reset_sent = threading.Event()
+        write_failed = threading.Event()
+        ledger_committed = threading.Event()
+
+        def handle_upstream(handler: _MockUpstreamHandler, _body: bytes) -> None:
+            handler.start_sse()
+            # A single small socket write puts usage in the read containing the delta.
+            handler.write_sse_chunk(delta + terminal)
+            if with_late_usage:
+                assert write_failed.wait(timeout=5.0)
+                handler.write_sse_chunk('data: {"type":"response.usage","usage":{"cost":0.31}}\n\n')
+            handler.finish_sse()
+
+        original_setup = _WireMeterRequestHandler.setup
+
+        def observe_proxy_write(handler: _WireMeterRequestHandler) -> None:
+            original_setup(handler)
+            original_write = handler.wfile.write
+
+            def write(data: bytes) -> int:
+                if delta.encode() not in data:
+                    return original_write(data)
+                write_entered.set()
+                assert reset_sent.wait(timeout=5.0)
+                try:
+                    return original_write(data)
+                except (BrokenPipeError, ConnectionResetError):
+                    write_failed.set()
+                    raise
+
+            monkeypatch.setattr(handler.wfile, "write", write)
+
+        monkeypatch.setattr(_WireMeterRequestHandler, "setup", observe_proxy_write)
+        with _MockUpstreamServer(handle_upstream) as upstream:
+            cfg = WireMeterConfig(
+                upstream_base_url=upstream.base_url, ledger_path=ledger, max_usd=0.25
+            )
+            with WireMeterProxy(cfg) as proxy:
+                original_record = proxy._record_ledger_row
+
+                def observe_commit(**row: Any) -> None:
+                    original_record(**row)
+                    ledger_committed.set()
+
+                monkeypatch.setattr(proxy, "_record_ledger_row", observe_commit)
+                try:
+                    with socket.create_connection(("127.0.0.1", proxy.port), timeout=5.0) as sock:
+                        sock.sendall(
+                            b"POST /v1/responses HTTP/1.1\r\nHost: localhost\r\n"
+                            b"Content-Length: 2\r\n\r\n{}"
+                        )
+                        assert write_entered.wait(timeout=5.0), "proxy did not attempt delta write"
+                        # Abortive close forces a real RST, not an injected write error.
+                        sock.setsockopt(
+                            socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
+                        )
+                finally:
+                    reset_sent.set()
+                assert write_failed.wait(timeout=5.0), "socket reset did not reach proxy"
+                assert ledger_committed.wait(timeout=5.0), "proxy did not account for reset stream"
+                with httpx.Client(timeout=5.0, trust_env=False) as client:
+                    reply = client.post(proxy.base_url + "/v1/responses", json={})
+                    assert reply.status_code == 402
+
+            assert len(upstream.requests) == 1
+            rows = _read_ledger(ledger)
+            assert [row["effective_usd"] for row in rows] == [
+                0.31 if with_late_usage else 0.30,
+                0.0,
+            ]
+            assert rows[0]["wire_served_model"] == "gpt-6.2-sol"
+            assert rows[0]["ok"] is False
+
+    @pytest.mark.parametrize("endpoint", ["/v1/responses", "/v1/messages"])
+    def test_sse_terminal_and_tail_relay_before_upstream_eof(
+        self, endpoint: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        ledger = tmp_path / "late-usage.jsonl"
+        reader_received_tail = threading.Event()
+        if endpoint == "/v1/messages":
+            terminal = 'event: message_stop\r\ndata: {"type":"message_stop"}\r\n\r\n'
+            late_usage = (
+                'data: {"type":"message_delta","usage":'
+                '{"input_tokens":123,"output_tokens":45,"cost":0.30}}\n\n'
+            )
+        else:
+            terminal = (
+                'event: response.completed\r\ndata: {"type":"response.completed",'
+                '"response":{"usage":{"cost":0.10}}}\r\n\r\n'
+            )
+            late_usage = (
+                'data: {"type":"response.usage","usage":'
+                '{"input_tokens":123,"output_tokens":45,"cost":0.30}}\n\n'
+            )
+        tail = ": post-terminal keepalive\n" * 4
+        expected = (terminal + tail).encode()
+
+        def handle_upstream(handler: _MockUpstreamHandler, _body: bytes) -> None:
+            handler.start_sse()
+            handler.write_sse_chunk(terminal[:-1])
+            handler.write_sse_chunk(terminal[-1:] + tail)
+            # A valid response may deliver keepalives and usage after completion.
+            # Neither terminal nor tail may be queued behind the EOF they unblock.
+            assert reader_received_tail.wait(timeout=5.0), "proxy buffered terminal or tail"
+            handler.write_sse_chunk(late_usage)
+            handler.finish_sse()
+
+        with _MockUpstreamServer(handle_upstream) as upstream:
+            cfg = WireMeterConfig(
+                upstream_base_url=upstream.base_url, ledger_path=ledger, max_usd=0.25
+            )
+            with WireMeterProxy(cfg) as proxy:
+                # Exercise expiry with no wall-clock sleep while upstream holds EOF.
+                monkeypatch.setattr(proxy, "_pool_timeout_s", 0.0)
+                with httpx.Client(timeout=2.0, trust_env=False) as client:
+                    url = proxy.base_url + endpoint
+                    with client.stream("POST", url, json={}) as reply:
+                        assert reply.status_code == 200
+                        received = bytearray()
+                        try:
+                            for chunk in reply.iter_raw():
+                                received.extend(chunk)
+                                if received == expected:
+                                    assert not ledger.exists()
+                                    pending = client.post(url, json={})
+                                    assert pending.status_code == 503
+                                    assert pending.json()["error"]["type"] == "budget_pending"
+                                    assert len(upstream.requests) == 1
+                                    reader_received_tail.set()
+                        finally:
+                            reader_received_tail.set()
+                    assert client.post(url, json={}).status_code == 402
+            assert bytes(received) == expected + late_usage.encode()
+            assert len(upstream.requests) == 1
+            pending_row, row, capped_row = _read_ledger(ledger)
+            assert [r["http_status"] for r in (pending_row, row, capped_row)] == [503, 200, 402]
+            assert pending_row["effective_usd"] == capped_row["effective_usd"] == 0.0
+            assert (row["input_tokens"], row["output_tokens"], row["effective_usd"]) == (
+                123,
+                45,
+                0.30,
+            )
+            assert row["ok"] is True
+
+    def test_sse_bom_keepalives_relay_without_waiting_for_blank_line(self, tmp_path: Path) -> None:
+        keepalives = "\ufeff: initial comment\n: another comment\r\n"
+        terminal = 'data: {"type":"response.completed"}\n\n'
+        reader_received_keepalives = threading.Event()
+
+        def handle_upstream(handler: _MockUpstreamHandler, _body: bytes) -> None:
+            handler.start_sse()
+            handler.write_sse_chunk(keepalives)
+            assert reader_received_keepalives.wait(timeout=5.0), "proxy buffered BOM keepalives"
+            handler.write_sse_chunk(terminal)
+            handler.finish_sse()
+
+        with _MockUpstreamServer(handle_upstream) as upstream:
+            cfg = WireMeterConfig(upstream_base_url=upstream.base_url, ledger_path=tmp_path / "bom")
+            with WireMeterProxy(cfg) as proxy:
+                with httpx.Client(timeout=2.0, trust_env=False) as client:
+                    with client.stream("POST", proxy.base_url + "/v1/responses", json={}) as reply:
+                        received = bytearray()
+                        try:
+                            for chunk in reply.iter_raw():
+                                received.extend(chunk)
+                                if received == keepalives.encode():
+                                    reader_received_keepalives.set()
+                        finally:
+                            reader_received_keepalives.set()
+            assert bytes(received) == (keepalives + terminal).encode()
+
     def test_secret_scrubbing_in_error_responses_and_ledger(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1091,15 +1414,11 @@ class TestWave1RemediationRegressions:
             assert rows[-1]["http_status"] == 400
             assert rows[-1]["ok"] is False
 
-    def test_sse_midstream_disconnect_error_events_bom_and_parity_after_retry(
+    def test_sse_parity_distinguishes_interrupted_200s_from_non_2xx_retries(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        # M1 + m5:
-        # Attempt 1: HTTP 200 SSE mid-stream TCP disconnect (0 tokens).
-        # Attempt 2: HTTP 200 SSE Anthropic overloaded_error event.
-        # Attempt 3: HTTP 200 SSE ending cleanly without message_stop (0 tokens).
-        # Attempt 4: HTTP 429 with Content-Type: text/event-stream echoing upstream key.
-        # Attempt 5: Clean retry with leading UTF-8 BOM on first SSE line -> ok!
+        # Arm A gets three interrupted 200s, then a successful retry. Arm B
+        # gets 429/503 rejections before the same successful response.
         upstream_secret = "opaque_sse_err_secret_445566"
         monkeypatch.setenv("SSE_ERR_UPSTREAM_KEY", upstream_secret)
         attempt_counter = {"n": 0}
@@ -1110,8 +1429,7 @@ class TestWave1RemediationRegressions:
             if n == 1:
                 # Truncated chunked stream: upstream drops connection mid-SSE.
                 handler.start_sse(200)
-                handler.wfile.write(b"10\r\n: keepalive")
-                handler.wfile.flush()
+                handler.write_sse_chunk(": keepalive\n\n")
                 return
             if n == 2:
                 handler.start_sse(200)
@@ -1122,12 +1440,15 @@ class TestWave1RemediationRegressions:
                 handler.finish_sse()
                 return
             if n == 3:
-                # Clean EOF without terminal message_stop event.
+                # Partial usage survives clean HTTP EOF without message_stop.
                 handler.start_sse(200)
-                handler.write_sse_chunk('event: ping\ndata: {"type":"ping"}\n\n')
+                handler.write_sse_chunk(
+                    'event: message_delta\ndata: {"type":"message_delta",'
+                    '"usage":{"output_tokens":7}}\n\n'
+                )
                 handler.finish_sse()
                 return
-            if n == 4:
+            if n == 5:
                 handler.start_sse(429)
                 handler.write_sse_chunk(
                     f'event: error\ndata: {{"type":"error","error":{{"message":"rate limit '
@@ -1135,7 +1456,10 @@ class TestWave1RemediationRegressions:
                 )
                 handler.finish_sse()
                 return
-            # Attempt 5: valid SSE stream with leading UTF-8 BOM (\ufeff).
+            if n == 6:
+                handler.send_json(503, {"type": "error", "error": {"message": "unavailable"}})
+                return
+            # Both arms recover with a valid SSE stream with leading UTF-8 BOM (\ufeff).
             handler.start_sse(200)
             msg_start = {
                 "type": "message_start",
@@ -1172,61 +1496,73 @@ class TestWave1RemediationRegressions:
             )
             with WireMeterProxy(cfg) as proxy:
                 with httpx.Client(timeout=10.0, trust_env=False) as client:
-                    # Attempt 1: truncated chunked SSE triggers RemoteProtocolError on client.
-                    with pytest.raises(httpx.HTTPError):
-                        client.post(f"{proxy.base_url}/v1/messages", json=payload)
-                    # Attempt 2: HTTP 200 SSE error frame
-                    r2 = client.post(f"{proxy.base_url}/v1/messages", json=payload)
-                    assert r2.status_code == 200
-                    # Attempt 3: HTTP 200 SSE without message_stop
-                    r3 = client.post(f"{proxy.base_url}/v1/messages", json=payload)
-                    assert r3.status_code == 200
-                    # Attempt 4: HTTP 429 text/event-stream
-                    r4 = client.post(f"{proxy.base_url}/v1/messages", json=payload)
-                    assert r4.status_code == 429
-                    assert upstream_secret not in r4.text
-                    # Attempt 5: Clean retry with BOM
-                    r5 = client.post(f"{proxy.base_url}/v1/messages", json=payload)
-                    assert r5.status_code == 200
+                    url = f"{proxy.base_url}/v1/messages"
+                    with client.stream("POST", url, json=payload) as interrupted:
+                        assert interrupted.status_code == 200
+                        with pytest.raises(httpx.RemoteProtocolError):
+                            interrupted.read()
+                    for _ in range(3):
+                        assert client.post(url, json=payload).status_code == 200
 
-            raw_ledger = ledger_a.read_text(encoding="utf-8")
-            assert upstream_secret not in raw_ledger
+            ledger_b = tmp_path / "sse_retry_b.jsonl"
+            with WireMeterProxy(cfg.model_copy(update={"ledger_path": ledger_b})) as proxy:
+                with httpx.Client(timeout=10.0, trust_env=False) as client:
+                    url = f"{proxy.base_url}/v1/messages"
+                    rejected = client.post(url, json=payload)
+                    assert rejected.status_code == 429
+                    assert upstream_secret not in rejected.text
+                    assert client.post(url, json=payload).status_code == 503
+                    assert client.post(url, json=payload).status_code == 200
+
+            assert upstream_secret not in ledger_b.read_text(encoding="utf-8")
             rows = _read_ledger(ledger_a)
-            assert len(rows) == 5
-            assert [r["ok"] for r in rows] == [False, False, False, False, True]
-            assert rows[0]["error"] is not None
+            retries = _read_ledger(ledger_b)
+            assert [r["http_status"] for r in rows] == [200, 200, 200, 200]
+            assert [r["ok"] for r in rows] == [False, False, False, True]
+            assert rows[0]["error"].startswith("RemoteProtocolError:")
             assert "overloaded_error" in rows[1]["error"]
             assert "incomplete_sse_stream" in rows[2]["error"]
-            assert rows[3]["http_status"] == 429 and rows[3]["error"].startswith("HTTP 429:")
-            assert rows[4]["wire_served_model"] == "anthropic/claude-sonnet-5.5"
-            assert rows[4]["input_tokens"] == 500
-            assert rows[4]["output_tokens"] == 50
+            assert all(r["wire_served_model"] is None for r in rows[:3])
+            assert all(r["cost_basis"] == "unknown" for r in rows[:3])
+            assert [r["input_tokens"] for r in rows] == [0, 0, 0, 500]
+            assert [r["output_tokens"] for r in rows] == [0, 0, 7, 50]
+
+            assert [r["http_status"] for r in retries] == [429, 503, 200]
+            assert [r["ok"] for r in retries] == [False, False, True]
+            for r in retries[:2]:
+                assert r["error"].startswith(f"HTTP {r['http_status']}:")
+                assert r["input_tokens"] == r["output_tokens"] == 0
+                assert r["wire_served_model"] is None
+                assert r["cost_basis"] == "unknown"
+
+            allowed_models = {"anthropic/claude-sonnet-5.5"}
+            summary_b = summarize_ledger(ledger_b)
+            assert summary_b["unknown_cost_requests"] == 0
+            assert summary_b["missing_wire_model_requests"] == 0
+            assert check_parity(summary_b, summary_b, allowed_models=allowed_models)["passed"]
 
             summary_a = summarize_ledger(ledger_a)
-            assert summary_a["requests"] == 5
+            assert summary_a["requests"] == 4
             assert summary_a["ok_requests"] == 1
-            assert summary_a["failed_requests"] == 4
-            assert summary_a["missing_wire_model_requests"] == 0
-            assert summary_a["unknown_cost_requests"] == 0
-
-            # Parity passes when retried cleanly against matching clean arm B.
-            parity = check_parity(
-                summary_a,
-                summary_a,
-                allowed_models={"anthropic/claude-sonnet-5.5"},
-                require_tool_parity=True,
-            )
-            assert parity["passed"] is True
+            assert summary_a["failed_requests"] == 3
+            assert summary_a["missing_wire_model_requests"] == 3
+            assert summary_a["unknown_cost_requests"] == 3
+            parity = check_parity(summary_a, summary_b, allowed_models=allowed_models)
+            assert parity["passed"] is False
+            assert {(f["arm"], f["code"]) for f in parity["failures"]} == {
+                ("a", "missing_wire_model"),
+                ("a", "unknown_cost"),
+            }
 
             # Failed attempt WITH tokens > 0 and missing wire model STILL fails parity!
             billed_fail_ledger = tmp_path / "billed_fail.jsonl"
             billed_fail_ledger.write_text(
-                json.dumps(rows[4])
+                json.dumps(retries[-1])
                 + "\n"
                 + json.dumps(
                     {
-                        **rows[1],
-                        "seq": 6,
+                        **retries[0],
+                        "seq": 4,
                         "input_tokens": 250,
                         "wire_served_model": None,
                         "cost_basis": "unknown",
@@ -1239,27 +1575,32 @@ class TestWave1RemediationRegressions:
             assert billed_fail_summary["missing_wire_model_requests"] == 1
             assert billed_fail_summary["unknown_cost_requests"] == 1
             billed_fail_parity = check_parity(
-                summary_a,
+                summary_b,
                 billed_fail_summary,
-                allowed_models={"anthropic/claude-sonnet-5.5"},
+                allowed_models=allowed_models,
             )
             assert billed_fail_parity["passed"] is False
-            codes = {f["code"] for f in billed_fail_parity["failures"]}
-            assert {"missing_wire_model", "unknown_cost"} <= codes
+            assert {(f["arm"], f["code"]) for f in billed_fail_parity["failures"]} == {
+                ("b", "missing_wire_model"),
+                ("b", "unknown_cost"),
+            }
 
             # Only failed attempts (ok_requests == 0) STILL fails parity!
             only_fail_ledger = tmp_path / "only_fail.jsonl"
-            only_fail_ledger.write_text(json.dumps(rows[1]) + "\n", encoding="utf-8")
+            only_fail_ledger.write_text(json.dumps(retries[0]) + "\n", encoding="utf-8")
             only_fail_parity = check_parity(
-                summary_a,
-                summarize_ledger(only_fail_ledger),
-                allowed_models={"anthropic/claude-sonnet-5.5"},
+                summary_b, summarize_ledger(only_fail_ledger), allowed_models=allowed_models
             )
             assert only_fail_parity["passed"] is False
-            assert any(f["code"] == "no_ok_requests" for f in only_fail_parity["failures"])
+            assert {(f["arm"], f["code"]) for f in only_fail_parity["failures"]} == {
+                ("b", "no_ok_requests")
+            }
 
-    def test_responses_sse_response_failed_marked_not_ok(self, tmp_path: Path) -> None:
-        # M1: OpenAI Responses HTTP 200 SSE emitting response.failed is marked ok=False.
+    @pytest.mark.parametrize("provider_cost", [None, 0.01])
+    def test_responses_sse_response_failed_preserves_billing(
+        self, tmp_path: Path, provider_cost: float | None
+    ) -> None:
+        # A response.failed event isn't successful, but may still report its cost.
         def handle_upstream(handler: _MockUpstreamHandler, _body: bytes) -> None:
             handler.start_sse(200)
             failed = {
@@ -1269,6 +1610,7 @@ class TestWave1RemediationRegressions:
                     "model": "openai/gpt-6.2-sol",
                     "status": "failed",
                     "error": {"code": "server_error", "message": "upstream boom"},
+                    "usage": {"cost": provider_cost} if provider_cost is not None else None,
                 },
             }
             handler.write_sse_chunk(f"event: response.failed\ndata: {json.dumps(failed)}\n\n")
@@ -1287,11 +1629,18 @@ class TestWave1RemediationRegressions:
 
             rows = _read_ledger(ledger)
             assert len(rows) == 1
+            assert rows[0]["http_status"] == 200
             assert rows[0]["ok"] is False
             assert "server_error" in rows[0]["error"]
+            assert rows[0]["cost_basis"] == (
+                "unknown" if provider_cost is None else "provider_reported"
+            )
             summary = summarize_ledger(ledger)
             assert summary["ok_requests"] == 0
             assert summary["failed_requests"] == 1
+            assert summary["missing_wire_model_requests"] == 0
+            assert summary["unknown_cost_requests"] == (1 if provider_cost is None else 0)
+            assert summary["effective_usd"] == (provider_cost or 0.0)
 
     def test_strict_chunked_and_content_length_framing_rejects_negative_values(
         self, tmp_path: Path

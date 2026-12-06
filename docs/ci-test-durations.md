@@ -8,6 +8,33 @@ Python legs on 2026-11-14) projects every shard
 under 38/1.15 = 33.0 minutes of job wall; that projection is the margin claim,
 and the PR gate run of the refresh is its first post-change observation.
 
+## 2026-12-05 regeneration: clear 56 unmeasured files and recalibrate post-optimization weights
+
+Regenerated with the unchanged generator (`scripts/gen_test_durations.py --python 3.13`)
+from the six most recent complete green 6-shard `main` `full-suite.yml` runs
+(five push, one schedule):
+
+| Run | Attempt | Event | Head |
+|---|---:|---|---|
+| 47582443160 | 1 | push | `32beea51161f92cf7d29e7dc44d27e9ee287609d` |
+| 47576883850 | 1 | push | `89798638eea22f98bddf31cbde3707fc34991927` |
+| 47559812870 | 1 | push | `c094796b8da2e5ccc1bbb238ac614eb16a41ae90` |
+| 47533703434 | 1 | push | `6c6a69162e7f455be5ef75099bce21b6846f9fd1` |
+| 47501965551 | 1 | push | `ac0421d0e7989fade92dc5580528a3efbe662638` |
+| 47493564812 | 1 | schedule | `adb3ec277e70ffb6d30b9129479d94f4bc141d77` |
+
+Nothing was hand-edited; a second regeneration was byte-identical (`cmp`).
+Unmeasured files dropped from **56 -> 0** (all 2,774 unit files measured),
+the derived p90 fallback moved `14.854 -> 16.580 s`, and LPT partitions balance
+to `29.9` test-min on shard 0 (plus serial controls) and `57.9–58.0` test-min
+across shards 1–5. Largest weight corrections reflect recent test optimizations
+and growth: `test_secret_sink_scan.py` `339.4 -> 50.7 s`,
+`test_runtime_stall_watchdog.py` `475.9 -> 266.6 s`,
+`test_mentioned_file_read.py` `140.9 -> 48.4 s`,
+`test_mesh_update.py` `103.7 -> 15.2 s`,
+`test_attach_frame_size.py` `220.1 -> 294.4 s`, and
+`test_app_pilot.py` `182.4 -> 245.9 s`.
+
 ## 2026-11-19 regeneration: 165 unmeasured files had eaten the serial budget
 
 `test_the_serial_budget_is_accounted_in_full_and_fits_the_unchanged_job_ceiling`

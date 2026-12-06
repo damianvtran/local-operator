@@ -54,6 +54,7 @@ import uuid
 import weakref
 from collections import deque
 from collections.abc import (
+    AsyncGenerator,
     AsyncIterator,
     Awaitable,
     Callable,
@@ -64,12 +65,13 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
+from contextvars import ContextVar
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, TypedDict, cast
+from typing import TYPE_CHECKING, AbstractSet, Any, Literal, TypedDict, cast
 
 from local_operator.asks.surfaces import PROFILE_CONSENT_SURFACES
 from local_operator.compaction.carry import (
@@ -227,6 +229,7 @@ from local_operator.harness.types import (
     ToolExecutionStartEvent,
     ToolExecutionUpdateEvent,
     ToolResult,
+    TurnEndEvent,
     Usage,
     WakeDeliveredEvent,
 )
@@ -428,6 +431,7 @@ if TYPE_CHECKING:
     from local_operator.output_contract import OutputContract
     from local_operator.research_evidence import AuxiliaryUsageReceipt
     from local_operator.resume import SessionAttachment
+    from local_operator.session.warm_tool_prefix import _WarmToolPrefix
 
     # Type-only: ``session_factory`` builds sessions, so a runtime import
     # here would be the wrong direction. Held so the ``tool`` kind's roster
@@ -454,6 +458,14 @@ BRIDGE_CARD_FALLBACK_ATTEMPTS = 3
 #: owner typing at this machine, so it never authorizes a card-free account
 #: profile save (operator: "a peer ... request never authorizes an edit").
 REMOTE_PROMPT_KEY = "lop_remote_prompt"
+
+#: Bind the deciding callback to the run that actually called it. A shared
+#: Session can serve a monitor while its foreground pipeline is active; a
+#: session-wide busy flag or the last driver alone would lend it that grant.
+#: A None token denotes just the local prompt's pre-turn reference expansion.
+_APPROVAL_RUN: ContextVar[tuple[Session, str | None] | None] = ContextVar(
+    "session_approval_run", default=None
+)
 
 
 #: The remedy a refused team restore names in ``attachment_restore_notice``.
@@ -4497,6 +4509,7 @@ class Session:
         #: bridge surface is the designated session's, and H5d carries no
         #: authority worth fanning out (the decide path is the human's ask).
         bridge_runtime: Any | None = None,
+        bridge_roster_root_id: str | None = None,
         conversation_name: ConversationName | None = None,
         #: Where the BOOT model came from: ``"config"`` (the ``hosting`` /
         #: ``model_name`` keys), ``"agent"`` (a profile), ``"flag"``
@@ -4909,6 +4922,13 @@ class Session:
         self._turn_items: list[TurnItem] = []
         self._turn_text_budget: int = TURN_TEXT_BUDGET
         self._last_run_provenance: RunProvenance | None = None
+        # Opt-in per-subtree request ceiling for delegated children (default None
+        # keeps ordinary interactive/lopdev sessions untouched).
+        self._subagent_max_requests: int | None = None
+        self._subagent_request_budget: Any | None = None
+        # Local mirror of active scoped budgets for reduced test doubles whose
+        # stream_fn does not expose ``_scoped_request_budgets``.
+        self._scoped_request_budgets: list[Any] = []
         #: Bumped in the pipeline ``finally`` AFTER ``on_turn_settled``; the supplement job
         #: waits for it to pass the mark frozen on its provenance, so the answer, the
         #: attention marker and the banner always precede any supplement work. A counter
@@ -5204,6 +5224,14 @@ class Session:
         #: wiring (the tool-context parity guard does exactly that), matching
         #: the three registries above.
         self.bridge_runtime = bridge_runtime
+        # The factory verified the durable root birth. A direct or inherited
+        # Session without that proof cannot promote its default parent fields;
+        # a live parent also vetoes the proof before any ID normalization.
+        self._bridge_roster_root_id = (
+            bridge_roster_root_id
+            if parent_session is None and type(parent_session_id) is str and not parent_session_id
+            else None
+        )
         # The runtime survives profile switches. Track the resolved host
         # identity here, then freeze it in each dispatch context; never derive
         # authorship from a transcript title, endpoint name or mutable client.
@@ -5345,6 +5373,9 @@ class Session:
         #: callable, and the prompt's inventory block reports it through the
         #: usual ``[session-state]`` delta.
         self._published_tools: list[AgentTool] | None = None
+        # Only SDK experimental owners install a native request witness. It
+        # never participates in this session's discovery or publication latch.
+        self._sdk_warm_prefix: _WarmToolPrefix | None = None
         #: DEFERRED SCHEMAS (``tools/deferral.py``). ``_deferral_pins`` are names
         #: a role's ``tools:`` list, a team manager's or a host declaration asked
         #: for, which stay published. ``_activated_tools`` is STICKY for the
@@ -5588,6 +5619,10 @@ class Session:
         #: :meth:`set_tool_inventory` for why an interactive host that narrows a
         #: role still wants its human asked per call.
         self._declared_tools_unattended = False
+        #: Whether the declared tool subset honors ``DEFERRED_TOOLS`` instead of
+        #: pinning every listed name onto the wire (e.g. an allowlist excluding
+        #: host-only tools while keeping ``team`` schema-on-demand).
+        self._declared_tools_respect_deferral = False
         #: The ``tools:`` allow-list of the role CURRENTLY attached to this
         #: session, recorded when the role was attached rather than re-resolved
         #: later. Re-resolution would have to go back through a DISPLAY name,
@@ -5816,6 +5851,10 @@ class Session:
         # ``Transcript.usages_since_compaction`` and
         # ``usage_seed.last_reported_usage``).
         self._last_usage: Usage | None = seed_reported_usage(transcript.usages_since_compaction())
+        #: Exact ``Usage`` instance seeded from the persisted transcript on init,
+        #: if any. Used to distinguish cold-resumed unstamped legacy receipts
+        #: from live in-process responses before ``_idle_cache_route`` is set.
+        self._resumed_last_usage: Usage | None = self._last_usage
         # Web-search spend the transcript already recorded, in the ``web_search``
         # tool rows' own ``search_cost`` details. Read here for the same reason
         # ``_last_usage`` is: a resumed conversation's searches were paid for
@@ -6158,6 +6197,13 @@ class Session:
         # task, not one of the host's, and a relaunched runtime otherwise
         # idle-exits 3 s after the pump and cancels the ping mid-request.
         self._keepalive_fire_task: asyncio.Task[Any] | None = None
+        # Bounded in-turn prompt-cache keep-alive for Gemini 4+ sessions blocked
+        # inside long tool calls (``wait()``, builds, test runs). Tracks active
+        # tool calls in the current batch so pings start only while tools are
+        # running and are aborted/joined before the next model turn dispatches.
+        self._in_turn_active_tools: set[str] = set()
+        self._in_turn_keepalive_task: asyncio.Task[None] | None = None
+        self._in_turn_keepalive_signal: AbortSignal | None = None
         # Kill switch. An advisor-triggered pass that fails to clear the
         # recovery band proved the advice was not merely early but wrong about
         # there being headroom to reclaim, and repeating it is a compaction
@@ -9223,6 +9269,16 @@ class Session:
         previous_choice = self._chosen_effort
         previous = self._model
         self._model = model
+        if (previous.provider, previous.model_id, previous.reasoning_effort) != (
+            model.provider,
+            model.model_id,
+            model.reasoning_effort,
+        ):
+            # Gemini 4+ prompt caches are scoped to (provider, model_id,
+            # reasoning_effort / thinkingLevel). Cancel any active in-turn
+            # keep-alive ping or wait immediately so a mid-tool switch never
+            # dispatches a cold ping against the new route.
+            self._cancel_in_turn_keepalive("model route changed")
         if effort_choice is not EFFORT_CHOICE_UNSET:
             self._chosen_effort = _normalise_effort_choice(effort_choice)
         if previous.supports_images and not model.supports_images:
@@ -12158,11 +12214,20 @@ class Session:
             # forwards the manager's own prompt into `child.prompt`, and a manager
             # that quoted an already-expanded block out of its context would have
             # it doubled here.
-            expansion = await expand_references(
-                text,
-                self._cwd,
-                request_approval=None if self._yolo else self._request_approval,
+            approval_origin = _APPROVAL_RUN.set(
+                (self, None)
+                if owner_typed and not harness_injected and mesh_origin is None
+                else None
             )
+            try:
+                expansion = await expand_references(
+                    text,
+                    self._cwd,
+                    request_approval=None if self._yolo else self._request_approval,
+                    allow_sensitive_without_gate=self._yolo,
+                )
+            finally:
+                _APPROVAL_RUN.reset(approval_origin)
             # Notices are discarded deliberately: `prompt` has no channel back to a
             # UI, and no surface pre-expands a composer draft, so an unresolved
             # token on a submit exit is sent verbatim and silently — the accepted
@@ -17518,6 +17583,7 @@ class Session:
         self.cancel_fork()
         if self._signal is not None:
             self._signal.abort(reason)
+        self._cancel_in_turn_keepalive(reason)
 
     def request_graceful_cancel(self, reason: str = "cancelled") -> None:
         """Stop after the current tool call finishes, not in the middle of it.
@@ -17770,6 +17836,12 @@ class Session:
         from local_operator.session_factory import _tool_roster_rows
 
         hooks.tool_roster = _tool_roster_rows(self._tools)
+        # Live tool membership (including deferred/activatable tools) and
+        # inline-UI advertisement eligibility for recommendation gating.
+        hooks.tool_names = frozenset(
+            name for tool in self._tools if (name := str(getattr(tool, "name", "") or ""))
+        )
+        hooks.inline_ui_eligible = self._inline_ui_advertised
         # The code-requests recommendation's ledger probe rides the same attach
         # point (it is session-owned state the factory's construction-time object
         # cannot read): a CALLABLE because the answer moves — the first open
@@ -17802,6 +17874,10 @@ class Session:
             return str(getattr(runtime, "admission", "") or "") in ("pending", "admitted")
         except Exception:  # noqa: BLE001 - a probe never breaks a prompt build
             return False
+
+    def _inline_ui_advertised(self) -> bool:
+        """Whether inline UI widgets are advertised on this session right now."""
+        return bool(self._live_inline_ui_hint() or self._inline_ui_head_latch)
 
     def _code_requests_ledger_nonempty(self) -> bool:
         """Whether this session's derived code-request index has any rows.
@@ -17865,7 +17941,7 @@ class Session:
 
     # -- deferred tool schemas -------------------------------------------------
 
-    def _deferred_now(self) -> frozenset[str]:
+    def _deferred_now(self, *, activated: AbstractSet[str] | None = None) -> frozenset[str]:
         """Names whose schema is withheld from the array RIGHT NOW.
 
         The deferral set minus role pins and minus what the session has
@@ -17879,9 +17955,13 @@ class Session:
         """
         if not self._tool_deferral:
             return frozenset()
-        return deferred_tool_names(self._deferral_pins) - self._activated_tools
+        return deferred_tool_names(self._deferral_pins) - (
+            self._activated_tools if activated is None else activated
+        )
 
-    def _publishable(self, tools: Sequence[AgentTool]) -> list[AgentTool]:
+    def _publishable(
+        self, tools: Sequence[AgentTool], *, activated: AbstractSet[str] | None = None
+    ) -> list[AgentTool]:
         """``tools`` minus the deferred schemas — the array a provider is sent.
 
         THE one filter, applied by every reader of "what is advertised": the
@@ -17893,7 +17973,9 @@ class Session:
         an activated tool lands where it always sat rather than at the end
         (appending saves nothing under tools-first caching).
         """
-        deferred = self._deferred_now()
+        # A warm SDK owner can preview a proposed activation through this
+        # same selector without first mutating the live activation set.
+        deferred = self._deferred_now(activated=activated)
         if not deferred:
             return list(tools)
         return [tool for tool in tools if tool.name not in deferred]
@@ -18103,6 +18185,7 @@ class Session:
         *,
         unattended: bool = False,
         ops: Mapping[str, Sequence[str]] | None = None,
+        respect_deferral: bool = False,
     ) -> None:
         """Declare — and ENFORCE — the set of tools THIS session may reach.
 
@@ -18234,7 +18317,11 @@ class Session:
                     f"session: refusing to widen {widened_ops}"
                 )
         self._declared_tools = incoming
-        if incoming:
+        if in_force is None:
+            self._declared_tools_respect_deferral = bool(respect_deferral)
+        elif not respect_deferral:
+            self._declared_tools_respect_deferral = False
+        if incoming and not respect_deferral:
             # A DECLARATION PINS TOO, exactly as a role's ``tools:`` list does
             # (``set_tool_deferral``). A host that named this run's tools —
             # ``lop exec --tools console,bash``, ``AGENTS_CONFIG_TOOLS``, a
@@ -18245,6 +18332,11 @@ class Session:
             # inventory's line); this is about not spending the model's first
             # calls guessing the shape of a tool the host already chose
             # (review round 1, MINOR-2).
+            #
+            # Callers using ``tools`` as a broad security allowlist (e.g.,
+            # ``guest_worker`` excluding host-only tools while still carrying
+            # ``team``) pass ``respect_deferral=True`` so built-in
+            # ``DEFERRED_TOOLS`` stay on-demand instead of bloating Turn 1.
             self.set_tool_deferral(pins=incoming)
         if incoming_ops is not None:
             self._declared_tool_ops = incoming_ops
@@ -18437,6 +18529,66 @@ class Session:
             raise ValueError("timeout_s must be a finite number >= 0")
         self._first_turn_mcp_wait = "all"
         self._first_turn_mcp_timeout_s = float(timeout_s)
+
+    def set_subagent_max_requests(self, max_requests: int | None) -> None:
+        """Opt in to a per-subtree model-request ceiling for forked subagents.
+
+        ``None`` (the default) leaves interactive and ``lopdev`` subagents
+        unbounded. Applied to forked child streams inside ``harness/subagent.py``
+        and inherited by descendants without installing a second root admission
+        policy.
+        """
+        if max_requests is None:
+            self._subagent_max_requests = None
+            return
+        if isinstance(max_requests, bool) or not isinstance(max_requests, int) or max_requests < 1:
+            raise ValueError("subagent_max_requests must be a positive integer or None")
+        self._subagent_max_requests = max_requests
+
+    def install_scoped_request_budget(self, budget: Any) -> Callable[[], None]:
+        """Install an opt-in scoped request budget on this session's stream.
+
+        Composes *underneath* the single root ``install_request_admission``
+        policy so wall-clock and USD spend limits remain dominant. Returns an
+        idempotent uninstall callback.
+        """
+        stream_uninstall: Callable[[], None] | None = None
+        installer = getattr(self._stream_fn, "install_scoped_request_budget", None)
+        if callable(installer):
+            stream_uninstall = cast("Callable[[], None]", installer(budget))
+        self._scoped_request_budgets.append(budget)
+        active = True
+
+        def uninstall() -> None:
+            nonlocal active
+            if active:
+                active = False
+                if stream_uninstall is not None:
+                    stream_uninstall()
+                idx = next(
+                    (i for i, item in enumerate(self._scoped_request_budgets) if item is budget),
+                    None,
+                )
+                if idx is not None:
+                    self._scoped_request_budgets.pop(idx)
+
+        return uninstall
+
+    def _active_scoped_tool_gate(self) -> str | None:
+        """Gate tool execution when any active scoped budget reaches its reserve."""
+        stream_budgets = getattr(self._stream_fn, "_scoped_request_budgets", ()) or ()
+        seen: set[int] = set()
+        for budget in (*stream_budgets, *self._scoped_request_budgets):
+            ident = id(budget)
+            if ident in seen:
+                continue
+            seen.add(ident)
+            msg_fn = getattr(budget, "tool_refusal_message", None)
+            if callable(msg_fn):
+                refusal = msg_fn()
+                if refusal is not None:
+                    return str(refusal)
+        return None
 
     def materialize_declared_tools(self) -> tuple[str, ...]:
         """Grant the SCHEMAS of this session's declared tools that are lazy.
@@ -21532,6 +21684,26 @@ class Session:
                         # a newer instruction still queued, dropped or recalled.
                         self._run_owner_turn_admission = None
 
+    def _has_local_foreground_approval_input(self) -> bool:
+        """Whether this decision belongs to a live, locally driven run."""
+        origin = _APPROVAL_RUN.get()
+        if origin is None or origin[0] is not self:
+            return False
+        if origin[1] is None:
+            return True  # local input expansion, before a run has been admitted
+        # The pipeline resets these facts per run and updates them as inputs
+        # are consumed. The persisted surface/last driver intentionally survives
+        # across wakes; it cannot establish that THIS work is foreground.
+        return (
+            self._turn_task is not None
+            and origin[1] == self._attention_run_token
+            and bool(self._run_owner_texts or self._run_owner_consent)
+            and not self._run_untrusted_input
+            and self._run_triggers.isdisjoint(
+                (WAKE_PROMPT_MESSAGE_TYPE, MONITOR_PROMPT_MESSAGE_TYPE)
+            )
+        )
+
     def _turn_is_user_directed(self) -> bool:
         """Whether a person's own message drives this run (body-exclusion gate).
 
@@ -24556,6 +24728,7 @@ class Session:
             },
         )
         self._turn_task = asyncio.current_task()
+        approval_origin = _APPROVAL_RUN.set((self, self._attention_run_token))
         logically_settled = False
         try:
             await self._run_turn(
@@ -24580,6 +24753,7 @@ class Session:
             self._note_import_failure(exc, "local_operator.session.session")
             raise
         finally:
+            _APPROVAL_RUN.reset(approval_origin)
             self._turn_task = None
             await self._flush_held_end()
             await self._publish_attention_outcome()
@@ -25845,7 +26019,7 @@ class Session:
                     else set()
                 )
 
-                async def witness() -> AsyncIterator[StreamEvent]:
+                async def witness() -> AsyncGenerator[StreamEvent, None]:
                     # Lazy provider generators may start only after another
                     # await. Keep authority validation ahead of dispatch.
                     if frame is not None and not frame.binding_intact():
@@ -25901,7 +26075,13 @@ class Session:
                             await self._defer_failed_held_job_request(carried_job_ids)
                         raise
 
-                return witness()
+                stream = witness()
+                hint = self._sdk_warm_prefix
+                return (
+                    hint.stream(stream)
+                    if hint is not None and request.purpose == "turn"
+                    else stream
+                )
 
             if opened_body is None:
                 if not self._turn_is_user_directed():
@@ -26020,6 +26200,7 @@ class Session:
                 # batch's remaining calls; see LoopConfig.has_pending_fork.
                 has_pending_fork=self.has_pending_fork,
                 get_aside_messages=self._drain_asides,
+                tool_gate=self._active_scoped_tool_gate,
                 # ONE follow-up hook for BOTH continuation guardrails (todos and
                 # projects). LoopConfig carries a single follow-up slot and the
                 # loop's charging rule is written against it: a batch holding
@@ -26302,7 +26483,19 @@ class Session:
                         self._turn_tool_calls += 1
                 if isinstance(event, ToolExecutionStartEvent):
                     self._turn_tool_args[event.tool_call_id] = dict(event.args or {})
+                    was_empty = not self._in_turn_active_tools
+                    self._in_turn_active_tools.add(event.tool_call_id)
+                    if was_empty and (
+                        self._in_turn_keepalive_task is None or self._in_turn_keepalive_task.done()
+                    ):
+                        self._maybe_start_in_turn_keepalive()
                 if isinstance(event, ToolExecutionEndEvent):
+                    self._in_turn_active_tools.discard(event.tool_call_id)
+                    if not self._in_turn_active_tools:
+                        # Abort and join any in-turn keep-alive ping BEFORE
+                        # yielding control back to AgentLoop so the next
+                        # main-turn LLM request can never overlap a ping.
+                        await self._stop_in_turn_keepalive()
                     if event.tool_name != "no_reply":
                         _guard_turn_tool_calls += 1
                     tool_args = self._turn_tool_args.pop(event.tool_call_id, {})
@@ -26336,6 +26529,11 @@ class Session:
                         self._todo_terminal_parked = True
                     if not event.is_error:
                         self._record_project_sync_tool_end(event.tool_name, tool_args, details)
+                if isinstance(event, TurnEndEvent):
+                    # Defense-in-depth boundary: an unmatched ToolExecutionStartEvent
+                    # must never leave ``_in_turn_active_tools`` populated or a
+                    # keep-alive task alive across model turns.
+                    await self._stop_in_turn_keepalive(clear_tools=True)
                 is_todo_end = isinstance(event, ToolExecutionEndEvent) and event.tool_name == "todo"
                 if is_todo_end:
                     # The tool has already mutated its store when this event is
@@ -26440,6 +26638,7 @@ class Session:
             self._arm_cache_keepalive()
             _guard_turn_settled_normally = True
         finally:
+            await self._stop_in_turn_keepalive(clear_tools=True)
             try:
                 from local_operator.guard import diagnostics as _guard_diag
                 from local_operator.guard import work_runtime as _guard_rt
@@ -27460,8 +27659,20 @@ class Session:
         self._bridge_taint = latch
         self._bridge_latch_row_task: asyncio.Task[None] | None = None
         subscribe = getattr(transcript, "subscribe_commits", None)
-        if subscribe is not None:
-            subscribe(self._on_bridge_taint_commit)
+        # Kept so ``_dispose_impl`` can drop the subscription. The handler is a
+        # bound method, so while subscribed the Transcript holds a STRONG edge
+        # back to this Session: anything that still references the transcript
+        # after dispose pins the whole session. Measured on the flaky
+        # ``test_settled_row_does_not_retain_disposed_child_session``: a
+        # default-executor worker that has delivered a ``Transcript._commit``
+        # write's result but not yet reached its ``del work_item`` (a thread
+        # descheduled under CI load) kept
+        # _WorkItem -> partial -> write closure -> Transcript ->
+        # _commit_handlers -> bound method -> child Session alive past
+        # ``gc.collect()``.
+        self._unsubscribe_bridge_taint: Callable[[], None] | None = (
+            subscribe(self._on_bridge_taint_commit) if subscribe is not None else None
+        )
 
     @property
     def bridge_taint_latch(self) -> Any:
@@ -27550,8 +27761,9 @@ class Session:
         self._community_taint = CommunityTaint(entries=journal)
         self._community_taint_row_task: asyncio.Task[None] | None = None
         subscribe = getattr(transcript, "subscribe_commits", None)
-        if subscribe is not None:
-            subscribe(self._on_community_taint_commit)
+        self._unsubscribe_community_taint: Callable[[], None] | None = (
+            subscribe(self._on_community_taint_commit) if subscribe is not None else None
+        )
 
     @property
     def community_tainted(self) -> bool:
@@ -27598,7 +27810,8 @@ class Session:
         from local_operator.harness.subagent import _session_lineage
 
         lineage = _session_lineage(self)
-        return ToolContext(
+        ancestry = self._ancestor_session_ids()
+        context = ToolContext(
             note_waiting=self._note_waiting,
             team_id=lineage[-1] if lineage else "",
             memory_config_dir=str(self._config_dir),
@@ -27633,7 +27846,7 @@ class Session:
             # prompt block itself (children inherit the parent's).
             injected_guidance=getattr(self._system_blocks_provider, "injected_guidance", ()),
             session_id=self._session_id,
-            ancestor_session_ids=self._ancestor_session_ids(),
+            ancestor_session_ids=ancestry,
             bridge_taint=self._bridge_taint,
             inherited_bridge_taint=self._bridge_taint.inherited,
             community_taint=self._community_taint,
@@ -27825,6 +28038,9 @@ class Session:
                 tool.name: tool for tool in self._tools if tool.name.startswith("mcp__")
             },
         )
+        if self._bridge_roster_root_id is not None and self._parent_session_ref is None:
+            context.bind_bridge_roster_root(self._bridge_roster_root_id, ancestry)
+        return context
 
     def _subagent_suggestion_selector(self, agent: str) -> str | None:
         """Snapshot the already-authorized candidate before worker validation.
@@ -27975,6 +28191,76 @@ class Session:
             model_selector=model,
         )
 
+    def _resolve_verifier_model(self, reasoning_effort: str | None) -> ModelSpec | None:
+        """Build a child ``ModelSpec`` capped at ``reasoning_effort``, or ``None``.
+
+        WHY A REAL ``ModelSpec`` AND NEVER ``run_subagent(effort=...)``:
+        ``run_subagent``'s ``effort`` argument is display metadata only — the
+        runner never applies it to requests. Returning a fresh ``ModelSpec``
+        copy puts the resolved rung on every verifier provider request without
+        mutating ``self._model``.
+
+        NEVER RAISES AN ALREADY-LOWER PARENT EFFORT. If the parent is already
+        running at or below the requested rung (e.g. parent ``low``, verifier
+        ``medium``), return ``None`` so the verifier inherits the parent's model
+        and effort unchanged.
+        """
+        if reasoning_effort is None:
+            return None
+        wanted = str(reasoning_effort).strip().lower()
+        if not wanted:
+            return None
+        from local_operator.model.effort import (
+            EFFORT_ORDER,
+            effort_support,
+            resolve_effort_in,
+        )
+
+        if wanted not in EFFORT_ORDER:
+            return None
+        parent = self._model
+        levels = tuple(getattr(parent, "reasoning_efforts", ()) or ())
+        default_effort = getattr(parent, "reasoning_default_effort", None)
+        used_fallback_ladder = False
+        if not levels:
+            # Pass ``provider=parent.provider`` so reseller routes with
+            # hosting-restricted effort tables (e.g. github-copilot/gemini-3-pro)
+            # stay unchanged instead of emitting an unsupported effort.
+            support = effort_support(parent.model_id, provider=parent.provider)
+            if support is None:
+                return None
+            levels = support.levels
+            used_fallback_ladder = True
+            if default_effort is None:
+                default_effort = support.default
+        resolved = resolve_effort_in(levels, default_effort, wanted)
+        if resolved is None or resolved not in EFFORT_ORDER:
+            return None
+        parent_current = getattr(parent, "reasoning_effort", None)
+        if not parent_current or parent_current not in EFFORT_ORDER:
+            if default_effort in levels and default_effort in EFFORT_ORDER:
+                parent_current = default_effort
+            else:
+                parent_current = None
+        if parent_current is not None and EFFORT_ORDER.index(parent_current) <= EFFORT_ORDER.index(
+            resolved
+        ):
+            # Parent is already at or below the requested ceiling; keep it.
+            return None
+        update: dict[str, Any] = {"reasoning_effort": resolved}
+        if used_fallback_ladder and levels:
+            # ``providers/clients.py:_reasoning_effort`` re-checks the effort
+            # against ``request.model.reasoning_efforts`` and silently drops it
+            # when the ladder is empty. Carry the validated fallback ladder onto
+            # the child spec so the lowered effort reaches the wire.
+            update["reasoning_efforts"] = levels
+            if (
+                default_effort is not None
+                and getattr(parent, "reasoning_default_effort", None) is None
+            ):
+                update["reasoning_default_effort"] = default_effort
+        return parent.model_copy(update=update)
+
     async def verify_completion(
         self,
         *,
@@ -27987,6 +28273,7 @@ class Session:
         label: str = "Verify completion",
         evidence: str | None = None,
         typed_evidence: "VerifierEvidence | None" = None,
+        reasoning_effort: str | None = None,
     ) -> "VerifierVerdict":
         """Run the harness completion verifier against a claimed-finished task.
 
@@ -28226,6 +28513,7 @@ class Session:
         )
         if typed_evidence is not None:
             prompt += "\n" + typed_evidence.prompt()
+        verifier_model = self._resolve_verifier_model(reasoning_effort)
         try:
             try:
                 job_id = run_subagent(
@@ -28233,6 +28521,10 @@ class Session:
                     prompt,
                     parent_session=self,
                     jobs_manager=self.jobs,
+                    model_spec=verifier_model,
+                    # Verifier only lowers effort on the parent's same model;
+                    # keep inherit-child failover semantics (no launch pin).
+                    pin_model=False,
                     agent=VERIFIER_ROLE,
                     profile_override=verifier_profile(),
                     surface=surface,
@@ -32903,6 +33195,154 @@ class Session:
             logger.debug("economic compaction: pricing failed", exc_info=True)
             return None
 
+    async def _stale_flush_cache_ratio(self) -> float | None:
+        """Serving-route ``cache_read / cache_write`` rate ratio, or ``None``.
+
+        Computes unquantized float USD via :func:`cost_for_usage` (mirroring
+        :meth:`_economic_prices`'s serving route, full prompt size, TTL,
+        inclusive-input convention, and tariff provenance, without
+        :func:`price_call`'s integer micro-USD rounding that can nudge exact
+        ``0.10`` routes above threshold on non-round token counts). Fails
+        closed to ``None`` whenever pricing or provenance is unavailable.
+
+        Uses ``max(cost_write, cost_input)`` as the rewrite denominator because
+        some router rows (e.g. OpenRouter Gemini) record only an explicit-cache
+        storage surcharge in ``cache_writes_price`` while a prefix break
+        actually pays at least the uncached input rate.
+
+        For first-party OpenAI, ``cost_for_usage`` rejects ``cache_write_tokens``
+        when write TTL (30m vs 12h) is absent on ``Usage``; when the service
+        tier is verified (``default``/``fast``), falls back to ``cost_read /
+        cost_input``, a conservative upper bound on ``p_read / p_write`` since
+        cache writes are never cheaper than uncached input.
+
+        Behind a custom OpenAI ``base_url`` (corporate gateway, LiteLLM,
+        metering proxy), ``_openai_service_tier_receipt`` leaves
+        ``openai_service_tier`` as ``None`` so dollar-pricing provenance fails
+        closed. Because this helper only consumes the dimensionless
+        ``cache_read / input`` ratio — which is identical across Standard, Fast
+        (2x/2x), and Long-Context (2x/2x) tariffs for
+        ``_OPENAI_FAST_DOUBLE_MODELS`` — it allows an unstamped (never
+        ``"unknown"``) OpenAI receipt when the route matches, the model is in
+        ``_OPENAI_FAST_DOUBLE_MODELS``, and live wire usage proves
+        ``cache_read_tokens > 0`` (the serving proxy actually caches prompts).
+        """
+        provider, model_id = self._idle_cache_route or (
+            self.effective_model.provider,
+            self.effective_model.model_id,
+        )
+        provider_id = str(provider or "")
+        model_name = str(model_id or "")
+        count = int(self._idle_gate_tokens() or 0)
+        if not provider_id or not model_name or count <= 0:
+            return None
+        from local_operator.compaction.idle import CACHE_TTL_1H_S
+        from local_operator.model.configure import (
+            _OPENAI_FAST_DOUBLE_MODELS,
+            _cache_tokens_are_inside_input,
+            cost_for_usage,
+            resolve_model_info,
+        )
+        from local_operator.providers.registry import credential_provider_id
+
+        is_openai = credential_provider_id(provider_id) == "openai"
+        provenance = self._economic_price_provenance(provider_id)
+        if provenance is None:
+            if not is_openai:
+                return None
+            current_route = (
+                str(self.effective_model.provider),
+                str(self.effective_model.model_id),
+            )
+            route = self._idle_cache_route
+            if route is not None and (str(route[0]), str(route[1])) != current_route:
+                return None
+            usage = self._last_usage
+            if (
+                usage is None
+                or usage.openai_service_tier is not None
+                or int(getattr(usage, "cache_read_tokens", 0) or 0) <= 0
+                or not _OPENAI_FAST_DOUBLE_MODELS.fullmatch(model_name)
+            ):
+                return None
+            # Verify ``_last_usage`` actually belongs to ``current_route``.
+            # ``set_model()``, failover route switches, and cold transcript
+            # resume all leave ``_idle_cache_route`` as ``None`` while keeping
+            # the departed route's ``_last_usage``; without checking the
+            # receipt's own stamp and ``_idle_cache_generation``, a cached
+            # foreign/non-double receipt (which also carries
+            # ``openai_service_tier=None``) would unlock large ceilings before
+            # the current OpenAI route has ever proved caching.
+            usage_provider = str(getattr(usage, "provider", None) or "")
+            usage_model_id = str(getattr(usage, "model_id", None) or "")
+            if (usage_provider and usage_provider != current_route[0]) or (
+                usage_model_id and usage_model_id != current_route[1]
+            ):
+                return None
+            if route is None and not (usage_provider and usage_model_id):
+                # Unstamped (or partially stamped) usage cannot prove it came
+                # from ``current_route`` after an in-process route switch
+                # (which increments ``_idle_cache_generation``) or when seeded
+                # cold from a legacy transcript before any live turn has run.
+                if (
+                    getattr(self, "_idle_cache_generation", 0) > 0
+                    or getattr(self, "_resumed_last_usage", None) is usage
+                ):
+                    return None
+            provenance = {
+                "openai_service_tier": None,
+                "openai_long_context": bool(getattr(usage, "openai_long_context", False)),
+            }
+
+        inclusive = _cache_tokens_are_inside_input(provider_id)
+        ttl = float(self._idle_cache_ttl_s or 0.0)
+        write_fields: dict[str, Any] = {"cache_write_tokens": count}
+        write_fields[
+            "cache_write_1h_tokens" if ttl >= CACHE_TTL_1H_S else "cache_write_5m_tokens"
+        ] = count
+        if inclusive:
+            write_fields["input_tokens"] = count
+        read_fields: dict[str, Any] = {"cache_read_tokens": count}
+        if inclusive:
+            read_fields["input_tokens"] = count
+
+        def lookup() -> float | None:
+            info = resolve_model_info(provider_id, model_name)
+            if not (info.input_price or info.output_price):
+                return None
+            read_usd = cost_for_usage(provider_id, info, Usage(**read_fields, **provenance))
+            input_usd = cost_for_usage(provider_id, info, Usage(input_tokens=count, **provenance))
+            if is_openai and provenance.get("openai_service_tier") is None:
+                # Unstamped OpenAI proxy receipts lack write-TTL provenance
+                # just like verified direct receipts; use the same conservative
+                # ``p_read / p_input`` upper bound rather than catalog 12h
+                # ``cache_writes_price``.
+                write_usd = input_usd
+            else:
+                try:
+                    write_usd = cost_for_usage(
+                        provider_id, info, Usage(**write_fields, **provenance)
+                    )
+                except ValueError:
+                    if not is_openai:
+                        return None
+                    write_usd = input_usd
+            write_ref = max(write_usd, input_usd)
+            if (
+                math.isfinite(read_usd)
+                and math.isfinite(write_ref)
+                and read_usd > 0.0
+                and write_ref > 0.0
+            ):
+                return read_usd / write_ref
+            return None
+
+        try:
+            return await asyncio.to_thread(lookup)
+        except Exception:  # noqa: BLE001 - an optimization never breaks a sweep
+            logger.debug("stale flush: cache-ratio pricing failed", exc_info=True)
+            return None
+
     def _economic_price_provenance(self, provider: str) -> dict[str, Any] | None:
         """Only carry a tariff stamp from the route that actually served it."""
         route = self._idle_cache_route
@@ -32911,8 +33351,10 @@ class Session:
             self.effective_model.model_id,
         ):
             return None
+        from local_operator.providers.registry import credential_provider_id
+
         usage = self._last_usage
-        if provider == "openai" and (
+        if credential_provider_id(str(provider)) == "openai" and (
             usage is None or usage.openai_service_tier not in ("default", "fast")
         ):
             return None
@@ -33995,7 +34437,7 @@ class Session:
             logger.debug("cache keep-alive: ledger read failed", exc_info=True)
             return None
 
-    async def _cache_keepalive_ping(self) -> Usage | None:
+    async def _cache_keepalive_ping(self, *, signal: AbortSignal | None = None) -> Usage | None:
         """ONE read-only request over the current prefix; the usage, or ``None`` on failure.
 
         :meth:`advise_compaction`'s request, for its reasons (append-only on the
@@ -34034,7 +34476,7 @@ class Session:
             context_tokens_hint=hint,
         )
         usage: Usage | None = None
-        async for event in self._stream_fn(request, None):
+        async for event in self._stream_fn(request, signal):
             if isinstance(event, StreamUsageEvent):
                 usage = event.usage
             elif isinstance(event, StreamEndEvent):
@@ -34043,6 +34485,259 @@ class Session:
                 if event.usage is not None:
                     usage = event.usage
         return usage
+
+    def _in_turn_keepalive_interval_s(self) -> float:
+        """Interval between Gemini 4+ in-turn keep-alive pings (test seam)."""
+        from local_operator.compaction import keepalive
+
+        return keepalive.GEMINI_IN_TURN_KEEPALIVE_INTERVAL_S
+
+    @staticmethod
+    def _in_turn_keepalive_env_disabled() -> bool:
+        """Whether ``LOP_IN_TURN_CACHE_KEEPALIVE`` explicitly opts out."""
+        from local_operator.compaction import keepalive
+
+        raw = os.environ.get(keepalive.IN_TURN_KEEPALIVE_ENV_VAR)
+        return raw is not None and raw.strip().lower() in {"0", "false", "no", "off"}
+
+    def _in_turn_keepalive_aborted(self) -> bool:
+        """Whether the active turn is aborting or already aborted."""
+        return bool(self._abort_requested) or (self._signal is not None and self._signal.aborted)
+
+    def _in_turn_keepalive_route(self) -> tuple[str, str, str | None]:
+        """Prefix-cache route tuple ``(provider, model_id, reasoning_effort)``.
+
+        Gemini 4+ caches are scoped to the backend provider (Vertex vs AI
+        Studio), model id, and ``thinkingLevel`` (``reasoning_effort``). A
+        change to any component invalidates the warm prefix, so keep-alive must
+        stop rather than buying a cold write on the new route.
+        """
+        return (self._model.provider, self._model.model_id, self._model.reasoning_effort)
+
+    def _cancel_in_turn_keepalive(self, reason: str) -> None:
+        """Synchronously abort an in-flight ping and cancel the keep-alive task.
+
+        Called from synchronous lifecycle edges (:meth:`abort`,
+        :meth:`set_model`) where awaiting settlement is not possible. Task and
+        signal references remain owned by the loop's ``finally`` (and by
+        :meth:`_stop_in_turn_keepalive`) so async teardown still joins an
+        unwinding ping before the next model request can start.
+        """
+        signal = self._in_turn_keepalive_signal
+        if signal is not None:
+            signal.abort(reason)
+        task = self._in_turn_keepalive_task
+        if task is not None and not task.done():
+            task.cancel()
+
+    def _maybe_start_in_turn_keepalive(self) -> None:
+        """Start the bounded in-turn prompt-cache keep-alive loop if eligible.
+
+        Called when a tool batch transitions from 0 to >0 active tools. Gates
+        on :func:`keepalive.in_turn_keepalive_decision` (Gemini 4+, large
+        context, Saver off, not opted out) and refuses while a fallback route
+        is pinned so a ``same_route_retry`` ping never hits the wrong namespace.
+        """
+        if self._disposed or self._in_turn_keepalive_aborted():
+            return
+        if self._in_turn_keepalive_task is not None and not self._in_turn_keepalive_task.done():
+            return
+        if self._active_fallback is not None:
+            return
+        if self._last_usage is not None and not self._keepalive_route_matches(self._last_usage):
+            return
+        from local_operator.compaction import api as compaction_api
+        from local_operator.compaction import keepalive
+
+        settings = self._compaction_settings or compaction_api.CompactionSettings()
+        mode = str(
+            getattr(settings, "keepalive_mode", keepalive.DEFAULT_KEEPALIVE_MODE)
+            or keepalive.DEFAULT_KEEPALIVE_MODE
+        )
+        usage = self._last_usage
+        context_tokens = int(
+            (usage.context_tokens if usage is not None and usage.context_tokens else None)
+            or (usage.input_tokens if usage is not None and usage.input_tokens else None)
+            or self._context_tokens_hint
+            or 0
+        )
+        cached_tokens = int(usage.cache_read_tokens or 0) if usage is not None else 0
+        decision = keepalive.in_turn_keepalive_decision(
+            model_id=self._model.model_id,
+            context_tokens=context_tokens,
+            cached_tokens=cached_tokens,
+            saver_active=self._keepalive_saver_active(),
+            env_disabled=self._in_turn_keepalive_env_disabled(),
+            mode=mode,
+        )
+        if not decision.ok:
+            logger.debug("in-turn cache keep-alive skipped: %s", decision.reason)
+            return
+        expected_route = self._in_turn_keepalive_route()
+        task = self._spawn_background(self._in_turn_keepalive_loop(expected_route))
+        self._in_turn_keepalive_task = task
+        if task is not None:
+            # Clear the reference from a done callback (not only the coroutine's
+            # ``finally``) so cancelling a still-pending task via ``abort()`` or
+            # ``set_model()`` before its first step never leaves a stale task
+            # handle behind, while still keeping it visible to
+            # ``_stop_in_turn_keepalive`` until cancellation finishes unwinding.
+            def _clear_in_turn_keepalive_task(finished: asyncio.Task[Any]) -> None:
+                if self._in_turn_keepalive_task is finished:
+                    self._in_turn_keepalive_task = None
+
+            task.add_done_callback(_clear_in_turn_keepalive_task)
+
+    async def _stop_in_turn_keepalive(self, *, clear_tools: bool = False) -> None:
+        """Abort and join any running in-turn prompt-cache keep-alive task.
+
+        Awaited on the last ``ToolExecutionEndEvent`` of a batch (BEFORE control
+        returns to ``AgentLoop`` for the next model turn), on ``TurnEndEvent``,
+        in ``_run_turn``'s ``finally`` block, and on session disposal. Aborting
+        the ping's ``AbortSignal`` first tears down any in-flight HTTP stream
+        immediately so the next main-turn LLM request can never overlap a
+        keep-alive ping.
+        """
+        if clear_tools:
+            self._in_turn_active_tools.clear()
+        signal = self._in_turn_keepalive_signal
+        self._in_turn_keepalive_signal = None
+        if signal is not None:
+            signal.abort("in-turn tool batch ended")
+        task = self._in_turn_keepalive_task
+        self._in_turn_keepalive_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def _in_turn_keepalive_loop(self, expected_route: tuple[str, str, str | None]) -> None:
+        """Periodically ping Gemini 4+'s prompt cache while a tool batch runs.
+
+        Bounded to ``GEMINI_IN_TURN_KEEPALIVE_MAX_PINGS`` pings spaced by
+        ``GEMINI_IN_TURN_KEEPALIVE_INTERVAL_S`` (4 min), with a 50 % cache-read
+        circuit-breaker so a cold cache never triggers a second cold write.
+        Total: any provider error or timeout ends the loop silently without
+        ever failing or delaying the live tool turn.
+        """
+        from local_operator.compaction import api as compaction_api
+        from local_operator.compaction import keepalive
+
+        try:
+            for ping_idx in range(keepalive.GEMINI_IN_TURN_KEEPALIVE_MAX_PINGS):
+                await asyncio.sleep(self._in_turn_keepalive_interval_s())
+                if (
+                    self._disposed
+                    or self._in_turn_keepalive_aborted()
+                    or not self._in_turn_active_tools
+                    or self._in_turn_keepalive_route() != expected_route
+                    or self._active_fallback is not None
+                    or self._keepalive_saver_active()
+                ):
+                    return
+                settings = self._compaction_settings or compaction_api.CompactionSettings()
+                mode = str(
+                    getattr(settings, "keepalive_mode", keepalive.DEFAULT_KEEPALIVE_MODE)
+                    or keepalive.DEFAULT_KEEPALIVE_MODE
+                )
+                if mode == "off" or self._in_turn_keepalive_env_disabled():
+                    return
+                raw_daily_max = getattr(settings, "keepalive_daily_max", None)
+                daily_max = (
+                    keepalive.DEFAULT_KEEPALIVE_DAILY_MAX
+                    if raw_daily_max is None
+                    else int(raw_daily_max)
+                )
+                if daily_max <= 0:
+                    logger.info(
+                        "in-turn cache keep-alive stopped: daily_cap (max=%d)",
+                        daily_max,
+                    )
+                    return
+                daily: int | None = None
+                if self._session_id:
+                    daily = await asyncio.to_thread(self._keepalive_daily_count)
+                    if daily is None or daily >= daily_max:
+                        logger.info(
+                            "in-turn cache keep-alive stopped: %s (daily=%s max=%d)",
+                            "ledger_unreadable" if daily is None else "daily_cap",
+                            daily,
+                            daily_max,
+                        )
+                        return
+                # Re-check all live gates after the thread-pool hop in case the
+                # tool batch ended, the turn aborted, the model route changed,
+                # or Saver / keepalive settings / env opt-out toggled while
+                # SQLite ran.
+                post_settings = self._compaction_settings or compaction_api.CompactionSettings()
+                post_mode = str(
+                    getattr(post_settings, "keepalive_mode", keepalive.DEFAULT_KEEPALIVE_MODE)
+                    or keepalive.DEFAULT_KEEPALIVE_MODE
+                )
+                post_raw_daily_max = getattr(post_settings, "keepalive_daily_max", None)
+                post_daily_max = (
+                    keepalive.DEFAULT_KEEPALIVE_DAILY_MAX
+                    if post_raw_daily_max is None
+                    else int(post_raw_daily_max)
+                )
+                if (
+                    self._disposed
+                    or self._in_turn_keepalive_aborted()
+                    or not self._in_turn_active_tools
+                    or self._in_turn_keepalive_route() != expected_route
+                    or self._active_fallback is not None
+                    or self._keepalive_saver_active()
+                    or self._in_turn_keepalive_env_disabled()
+                    or post_mode == "off"
+                    or post_daily_max <= 0
+                    or (daily is not None and daily >= post_daily_max)
+                ):
+                    return
+                sig = AbortSignal()
+                self._in_turn_keepalive_signal = sig
+                try:
+                    usage = await asyncio.wait_for(
+                        self._cache_keepalive_ping(signal=sig),
+                        timeout=keepalive.KEEPALIVE_PING_TIMEOUT_S,
+                    )
+                except TimeoutError:
+                    sig.abort("in-turn keepalive timeout")
+                    logger.info(
+                        "in-turn cache keep-alive ping %d: timed out; stopping",
+                        ping_idx + 1,
+                    )
+                    break
+                finally:
+                    if self._in_turn_keepalive_signal is sig:
+                        self._in_turn_keepalive_signal = None
+                if usage is None or usage.input_tokens <= 0:
+                    logger.info(
+                        "in-turn cache keep-alive ping %d: no usage reported; stopping",
+                        ping_idx + 1,
+                    )
+                    break
+                read = int(usage.cache_read_tokens or 0)
+                inp = int(usage.input_tokens)
+                logger.info(
+                    "in-turn cache keep-alive ping %d: cache_read=%d input=%d",
+                    ping_idx + 1,
+                    read,
+                    inp,
+                )
+                if read < inp * 0.5:
+                    logger.info(
+                        "in-turn cache keep-alive ping %d: low cache read (%d/%d); stopping",
+                        ping_idx + 1,
+                        read,
+                        inp,
+                    )
+                    break
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - must never fail or delay the live tool turn
+            logger.debug("in-turn cache keep-alive ping failed; stopping", exc_info=True)
+        finally:
+            if self._in_turn_keepalive_task is asyncio.current_task():
+                self._in_turn_keepalive_task = None
 
     async def _journal_idle_decline(self, context_tokens: int, why: str) -> None:
         """Durably record "not now" so the advisor waits for ``G`` more growth."""
@@ -34418,13 +35113,70 @@ class Session:
         due: Any = getattr(compaction_api, "stale_flush_due", None)
         if callable(compute) and callable(due):
             stale = compute(swept, frames=frames)
-            default_max_frames = int(getattr(compaction_api, "STALE_FLUSH_MAX_FRAMES", 8))
+            default_max_frames = int(getattr(compaction_api, "STALE_FLUSH_MAX_FRAMES", 24))
             default_max_text_bytes = int(
                 getattr(compaction_api, "STALE_FLUSH_MAX_TEXT_BYTES", 128_000)
             )
+            default_max_request_images = int(
+                getattr(compaction_api, "STALE_FLUSH_MAX_REQUEST_IMAGES", 50)
+            )
+            context_window = getattr(model, "context_window", None)
+            wire_trigger = self._wire_trigger_bytes(compaction_api, settings) or 0
+            route_resolver: Any = getattr(compaction_api, "stale_flush_ceilings_for_route", None)
             ceilings_resolver: Any = getattr(compaction_api, "stale_flush_ceilings_for_model", None)
             due_extra: dict[str, Any] = {}
-            if callable(ceilings_resolver):
+            cache_ratio: float | None = None
+            if callable(route_resolver):
+                # Skip price lookup on small text-only boundaries (zero stale
+                # images and stale text still under the model's base ceiling):
+                # cache-economics extension only raises image ceilings and, on
+                # large-window routes, the stale-text byte ceiling.
+                stale_reads: Any = getattr(stale, "reads", ())
+                has_stale_images = bool(getattr(stale, "frames", ())) or any(
+                    isinstance(block, ImageContent)
+                    for idx in stale_reads
+                    if isinstance(idx, int) and 0 <= idx < len(swept)
+                    for block in swept[idx].content
+                )
+                base_text_ceiling = default_max_text_bytes
+                if callable(ceilings_resolver):
+                    resolved_base: Any = ceilings_resolver(model)
+                    _, resolved_base_text = resolved_base
+                    base_text_ceiling = int(resolved_base_text)
+                exceeds_base_text = (
+                    not has_stale_images
+                    and bool(stale_reads)
+                    and sum(
+                        len(block.text.encode("utf-8"))
+                        for idx in dict.fromkeys(stale_reads)
+                        if isinstance(idx, int) and 0 <= idx < len(swept)
+                        for block in swept[idx].content
+                        if isinstance(block, TextContent)
+                    )
+                    >= base_text_ceiling
+                )
+                if has_stale_images or exceeds_base_text:
+                    ratio_lookup: Any = getattr(self, "_stale_flush_cache_ratio", None)
+                    if callable(ratio_lookup):
+                        ratio_awaitable: Any = ratio_lookup()
+                        cache_ratio = await ratio_awaitable
+                resolved_route: Any = route_resolver(
+                    model=model,
+                    context_window=context_window,
+                    cache_read_to_write_ratio=cache_ratio,
+                )
+                max_frames, max_text_bytes, max_request_images = resolved_route
+                if max_frames != default_max_frames and _accepts_kwarg(due, "max_frames"):
+                    due_extra["max_frames"] = max_frames
+                if max_text_bytes != default_max_text_bytes and _accepts_kwarg(
+                    due, "max_text_bytes"
+                ):
+                    due_extra["max_text_bytes"] = max_text_bytes
+                if max_request_images != default_max_request_images and _accepts_kwarg(
+                    due, "max_request_images"
+                ):
+                    due_extra["max_request_images"] = max_request_images
+            elif callable(ceilings_resolver):
                 resolved_ceilings: Any = ceilings_resolver(model)
                 max_frames, max_text_bytes = resolved_ceilings
                 if (max_frames, max_text_bytes) != (default_max_frames, default_max_text_bytes):
@@ -34432,15 +35184,57 @@ class Session:
                         due_extra["max_frames"] = max_frames
                     if _accepts_kwarg(due, "max_text_bytes"):
                         due_extra["max_text_bytes"] = max_text_bytes
-            flush = bool(
-                due(
+            reason_fn: Any = getattr(compaction_api, "stale_flush_reason", None)
+            use_reason = False
+            if callable(reason_fn):
+                try:
+                    from local_operator.compaction.pruning import (
+                        stale_flush_due as _default_stale_flush_due,
+                    )
+
+                    # Prefer a single ``stale_flush_reason`` pass on the
+                    # unpatched default hook to avoid running
+                    # ``_stale_flush_diagnosis`` and ``estimate_wire_bytes``
+                    # twice (and emitting duplicate DEBUG logs), while still
+                    # honoring monkeypatched ``stale_flush_due`` hooks.
+                    use_reason = due is _default_stale_flush_due
+                except Exception:  # noqa: BLE001 - optional pruning hook
+                    use_reason = False
+            if use_reason:
+                reason_extra = {
+                    key: value for key, value in due_extra.items() if _accepts_kwarg(reason_fn, key)
+                }
+                if model is not None and _accepts_kwarg(reason_fn, "model"):
+                    reason_extra["model"] = model
+                reason: Any = reason_fn(
                     swept,
-                    context_window=self.effective_model.context_window,
-                    wire_bytes_trigger=self._wire_trigger_bytes(compaction_api, settings) or 0,
+                    context_window=context_window,
+                    wire_bytes_trigger=wire_trigger,
                     stale=stale,
-                    **due_extra,
+                    **reason_extra,
                 )
-            )
+                flush = reason is not None
+            else:
+                reason = None
+                due_kwargs = dict(due_extra)
+                if model is not None and _accepts_kwarg(due, "model"):
+                    due_kwargs["model"] = model
+                flush = bool(
+                    due(
+                        swept,
+                        context_window=context_window,
+                        wire_bytes_trigger=wire_trigger,
+                        stale=stale,
+                        **due_kwargs,
+                    )
+                )
+            if flush and logger.isEnabledFor(logging.DEBUG):
+                logger.debug(
+                    "stale batch flush due: reason=%s cache_ratio=%s ceilings=%s",
+                    reason,
+                    f"{cache_ratio:.4f}" if cache_ratio is not None else "unknown",
+                    due_extra or "default",
+                )
         if only_if_due and not flush:
             return False
         pruned_before = _pruned_ids(llm_history)
@@ -43688,6 +44482,7 @@ class Session:
                 if _parked:
                     held: list[AgentMessage] = list(_parked)
                     await self._hold_deliveries_at_admission(held)
+            await self._stop_in_turn_keepalive(clear_tools=True)
             self._bridge_ask_maintenance_rerun = False
             maintenance_task = getattr(self, "_bridge_ask_maintenance_task", None)
             if maintenance_task is not None and not maintenance_task.done():
@@ -43843,3 +44638,16 @@ class Session:
                     # exactly what the receipt must not round up to success.
                     self._disposal_hook_failures.append(_dispose_hook_failure_label(hook, exc))
                     logger.warning("session dispose hook failed", exc_info=True)
+            # Cut both Transcript -> Session edges LAST, so final hooks can
+            # still append rows the taint observers need to see. Otherwise a
+            # lingering reference to the transcript (e.g. an executor work
+            # item) keeps the disposed session alive. ``getattr``: hosts
+            # that borrow ``Session`` methods may never have subscribed.
+            unsubscribe_taint = getattr(self, "_unsubscribe_bridge_taint", None)
+            if unsubscribe_taint is not None:
+                self._unsubscribe_bridge_taint = None
+                unsubscribe_taint()
+            unsubscribe_community = getattr(self, "_unsubscribe_community_taint", None)
+            if unsubscribe_community is not None:
+                self._unsubscribe_community_taint = None
+                unsubscribe_community()

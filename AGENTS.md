@@ -1,29 +1,23 @@
 # Working on local-operator
 
-Notes for agents (and humans) changing this codebase. This file covers the
-things that are easy to get wrong here and expensive to discover later. For
-what the rewrite set out to do see `docs/REWRITE.md`; for the evidence behind
-each round see `docs/VERIFICATION.md`.
-
-For bounded allocation, costly-evidence preflight and review convergence, read
-`guide://delivery` (packaged at `local_operator/guides/delivery/GUIDE.md`).
+This file governs core checkout, isolation, security, required CI, approvals,
+merge/release, install and public notes. For bounded allocation, costly-evidence
+preflight and review convergence, read `guide://delivery` (packaged at
+`local_operator/guides/delivery/GUIDE.md`); it does not relax those controls.
+See `docs/REWRITE.md` for rewrite goals and `docs/VERIFICATION.md` for evidence.
 
 ## Internationalization is mandatory — read this before adding copy
 
-**All user-facing copy is keyed.** Never hardcode user-facing English in
-code. Technical identifiers, commands, flags, paths, developer log lines, and
-model-facing prompts stay English by design — those are the only legitimate
-exceptions. The string ratchet records file-level categories in
-`i18n/allowlist.toml`, and one-off sites carry an inline
-`# i18n: ignore <reason>`; an unreasoned exemption is not an exemption.
+**Key all user-facing copy; never hardcode user-facing English.** Only
+technical identifiers, commands, flags, paths, developer log lines and
+model-facing prompts stay English. Justify file-level exemptions in
+`i18n/allowlist.toml` and one-off sites with `# i18n: ignore <reason>`.
 
-**Every new or changed key must be translated into every language in
-[`i18n/languages.json`](i18n/languages.json)** — the machine-readable manifest
-of supported languages, including languages added later. A feature is not done
-until it is localized; "English first, translate later" is a missing feature,
-not a follow-up. Adding a language means adding it to the manifest, its
-`i18n/style-guides/<locale>.md`, and its audited `i18n/ledger/<locale>.json` rows.
-Removing one is a product decision, never a code cleanup.
+**Translate every new or changed key into every language in
+[`i18n/languages.json`](i18n/languages.json) before the feature is done.** This
+includes languages added later. Add a language to that manifest with its
+`i18n/style-guides/<locale>.md` and audited rows via the append-only workflow
+below. Removing a language is a product decision, not a code cleanup.
 
 **Translations are idiomatic, never literal.** An LLM translator produces them
 from `i18n/glossary.md` and the locale's style guide, then an **independent**
@@ -37,26 +31,24 @@ all stay in full.
 Placeholders, ICU syntax and plural arms are preserved exactly; RTL locales
 follow the direction rules in their style guide.
 
-The coverage gate (`tests/unit/i18n/test_language_manifest.py`) checks the
-exact missing key IDs per `(locale, namespace)` recorded in
-`i18n/coverage-allowance.json`. A newly missing key — including one added to a
-namespace that was already incomplete — fails until it is translated. A listed
-key that is no longer missing fails until its entry is removed, so the
-allowance only shrinks.
+**Fast parity is not coverage.** `scripts/i18n/generate.py --check` and
+`scripts/i18n/check.py` are the fast checks; `check.py` skips absent namespaces.
+The authoritative `tests/unit/i18n/test_language_manifest.py` compares the
+exact missing key IDs per `(locale, namespace)` against
+`i18n/coverage-allowance.json`: unlisted missing keys (even in already
+incomplete namespaces), stale entries and unknown pairs fail. Remove entries
+when the copy is translated; the allowance only shrinks by default.
 
-Adding an allowance entry is a **reviewed decision**, never a way to ship
-untranslated copy. Every entry must name an `owner` (a session/lane or person)
-and a `payoff` (a ticket reference or ISO date by which it must be gone), and
-the PR must say why the copy cannot be translated now. The gate makes new
-untranslated copy fail by default, and `python scripts/i18n/check.py` also
-fails when the allowance grows relative to the pull request base, naming each
-added key. A file edit can still add an entry, but it becomes a red check that
-must be consciously overridden; reviewers must reject allowance growth that is
-not tied to a real plan.
+An allowance addition is a **reviewed decision**, not a way to ship
+untranslated copy. Name an `owner` (session/lane or person) and `payoff` (ticket
+or ISO date), and explain in the PR why translation cannot happen now.
+`python scripts/i18n/check.py` names every added key and fails on growth vs. the
+PR base. Any override of the red check must be conscious; reviewers reject
+growth without a real plan.
 
-HOWTO: [`docs/I18N.md`](docs/I18N.md). Contract:
-[`docs/design/i18n.md`](docs/design/i18n.md). `local_operator/i18n/data/shipped.json`
-is GENERATED from ledger completeness — **never hand-edit it**.
+Procedure: `guide://i18n` (packaged), [`docs/I18N.md`](docs/I18N.md) (HOWTO) and
+[`docs/design/i18n.md`](docs/design/i18n.md) (contract). Never hand-edit
+`local_operator/i18n/data/shipped.json`; it is generated from ledger completeness.
 
 Audit storage: `i18n/audit-history.json` pins immutable historical ledger
 snapshots byte-for-byte; append new receipts only to ordered per-key suffixes
@@ -74,22 +66,19 @@ cd ~/local-operator
 ISO=$(mktemp -d)   # every block in this file makes its own; see the note below
 env -i HOME="$ISO" LOCAL_OPERATOR_CONFIG_DIR="$ISO/.local-operator" \
   PATH="$PATH" TERM=xterm-256color \
-  .venv/bin/python -m pytest tests/unit -q      # 22865 tests collected; a full run is 40-55 min under fleet load
+  .venv/bin/python -m pytest tests/unit/test_delivery_guidance.py -n 0 -q
 ```
 
-**That comment's range is the point: a full local unit run is 40-55 minutes here,
-not "minutes".** The suite is about 108 test-minutes of serial weight — **82.3% of
-it under `tests/unit/tui`** — and it runs beside ~25 concurrent agent sessions on
-this host, so the same command lands anywhere in that range (and it is the reason
-`tests/durations.json` exists as the sharder's input). Do not treat the whole suite
-as a routine inner-loop step: run the targeted command for what you changed (see
-"Scoping the inner loop" below, and note which jobs still narrow). PR CI runs the
-fast `guards` slice, not the unit matrix: select with `make test-affected`
-(`scripts/affected_tests.py`), record `## Targeted test evidence` on the PR, and
-let `.github/workflows/full-suite.yml` be the whole-tree run — it runs **once at
-the merge gate** (a `labeled` pull request, see "Who may merge: two tiers") and
-on `main`'s tip hourly (ordinary merges are batched; release commits run on
-their exact SHA) plus nightly — docs/ci-merge-gate.md.
+Run targeted tests, not the full suite locally. A full local unit run measured
+40–55 min under fleet load (~108 test-minutes serial, 82.3% in `tests/unit/tui`;
+`tests/durations.json` is the sharder's input). Use `make test-affected`
+(`scripts/affected_tests.py`) and post `## Targeted test evidence`; see "Scoping
+the inner loop" for which local commands still narrow. PR push CI runs the fast
+`guards` slice, not the unit matrix. Use the required risk-tiered, labeled-PR
+`Merge gate (full suite)` once rounds are clean and the head is final. For the
+actual tiers, 6-hourly/nightly main cadence and release-commit treatment, see
+[CI and test efficiency standards](#ci-and-test-efficiency-standards) and
+[`docs/ci-merge-gate.md`](docs/ci-merge-gate.md).
 
 **Every pytest invocation in this file is isolated, and that is not decoration.**
 Each block also carries its own `ISO=$(mktemp -d)`, because the variable lives in

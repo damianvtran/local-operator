@@ -7,6 +7,7 @@
   "wire.team_integrations.ask.details.credential_token": "Credencial: un token de app, guardado en el almacén de secretos de este ordenador como {secret_name} (nunca se muestra en el chat).",
   "wire.team_integrations.ask.details.none": "ninguno",
   "wire.team_integrations.ask.details.permissions": "Permisos: {permissions}",
+  "wire.team_integrations.ask.enable_hook.question": "¿Activar la automatización de {source} «{hook_name}» para «{app_name}» en {org_name}?",
   "wire.team_integrations.ask.mint_token.question": "¿Crear un token de app para «{app_name}» en {org_name}?",
   "wire.team_integrations.ask.publish.question": "¿Publicar la app de integración «{app_name}» en {org_name}?",
   "wire.team_integrations.ask.rotate_token.question": "¿Reemplazar el token de app {token_id} de «{app_name}» en {org_name}?",

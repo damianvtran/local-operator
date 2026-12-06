@@ -6498,3 +6498,19 @@ async def test_the_listing_bridge_does_not_wait_forever_in_a_running_loop(
     elapsed = time.monotonic() - started
 
     assert elapsed < 3.0, "the running-loop branch must not wait out the borrow"
+
+
+@pytest.mark.asyncio
+async def test_session_stream_fn_uses_300s_http_keepalive_without_http2(tmp_path) -> None:
+    """SessionStreamFn's shared httpx pool holds idle sockets for 300 s without HTTP/2."""
+    store = AuthStore(tmp_path / "auth.db")
+    stream = create_stream_fn(store, {}, session_id="session-keepalive-pool")
+    try:
+        pool = stream._http._transport._pool  # type: ignore[attr-defined]
+        assert pool._max_connections == 100
+        assert pool._max_keepalive_connections == 20
+        assert pool._keepalive_expiry == 300.0
+        assert pool._http2 is False
+    finally:
+        await stream.close()
+        store.close()
