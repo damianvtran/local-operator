@@ -755,15 +755,11 @@ async def _run_spaced_calls(
     monkeypatch.setattr(configure, "time", clock)
     captured: list[ChatRequest] = []
     requests = request if isinstance(request, list) else [request] * len(gaps)
-    pending_usages: list[Usage | None] = (
-        list(usages) if usages is not None else [None] * len(gaps)
-    )
+    pending_usages: list[Usage | None] = list(usages) if usages is not None else [None] * len(gaps)
     pending_endings: list[str | None] = (
         list(endings) if endings is not None else ["stop"] * len(gaps)
     )
-    pending_durations: list[float] = (
-        list(durations) if durations is not None else [0.0] * len(gaps)
-    )
+    pending_durations: list[float] = list(durations) if durations is not None else [0.0] * len(gaps)
 
     async def fake_failover(req: ChatRequest, *args: Any, **kwargs: Any) -> AsyncIterator[Any]:
         captured.append(req)
@@ -1118,159 +1114,368 @@ async def test_keepalive_anchors_at_request_start_so_later_long_gap_still_trips(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("ping_usage", "provider", "expected_long_gap"),
+    [
+        # Partial cross-session stable_head hit (7.9% read, 92% rewrite):
+        # must NOT mask 5m conversation expiry.
+        (
+            Usage(
+                input_tokens=10,
+                cache_read_tokens=15_000,
+                cache_write_tokens=174_000,
+                output_tokens=4,
+            ),
+            "anthropic",
+            True,
+        ),
+        (
+            Usage(
+                input_tokens=10,
+                cache_read_tokens=15_000,
+                cache_write_tokens=174_000,
+                context_tokens=189_010,
+                output_tokens=4,
+            ),
+            "anthropic",
+            True,
+        ),
+        # Just below the 50% bar (49,999 / 100,000): must NOT advance.
+        (
+            Usage(
+                input_tokens=0,
+                cache_read_tokens=49_999,
+                cache_write_tokens=50_001,
+                output_tokens=4,
+            ),
+            "anthropic",
+            True,
+        ),
+        # Exact 50% boundary (read * 2 == total): DOES advance.
+        (
+            Usage(
+                input_tokens=0,
+                cache_read_tokens=50_000,
+                cache_write_tokens=50_000,
+                output_tokens=4,
+            ),
+            "anthropic",
+            False,
+        ),
+        # Inclusive-input provider (Gemini/OpenAI convention, context_tokens=0):
+        # 15k / 189k (< 50%) rejects; 94.5k / 189k (== 50%) advances.
+        (
+            Usage(input_tokens=189_000, cache_read_tokens=15_000, output_tokens=4),
+            "google-vertex",
+            True,
+        ),
+        (
+            Usage(input_tokens=189_000, cache_read_tokens=94_500, output_tokens=4),
+            "google-vertex",
+            False,
+        ),
+    ],
+)
+async def test_partial_head_keepalive_hit_enforces_50_percent_warm_read_bar(
+    monkeypatch, ping_usage: Usage, provider: str, expected_long_gap: bool
+) -> None:
+    """Keep-alive pings must read >= 50% of prompt context from cache
+    (matching the keep-alive loops' circuit breaker). A partial cross-session
+    ``stable_head`` hit after the conversation's own 5m history expired must
+    not advance ``_last_turn_started``."""
+    stream = _session_stream()
+    stream.mark_automation()
+    ping_spec = ModelSpec(provider=provider, model_id="claude-opus-5", context_window=1_000_000)
+    try:
+        t1, _ping, t2 = await _run_spaced_calls(
+            stream,
+            [
+                _request(),
+                _request(purpose="cache_keepalive", model=ping_spec),
+                _request(context_tokens_hint=160_000),
+            ],
+            [0.0, 230.0, 70.0],
+            monkeypatch,
+            usages=[None, ping_usage, None],
+        )
+    finally:
+        await stream.close()
+    assert not t1.cache_after_long_gap
+    assert t2.cache_after_long_gap is expected_long_gap
+    expected_ttl = {"1h"} if expected_long_gap else {None}
+    assert _wire_ttls(t2, oauth=True) == expected_ttl
+    assert _wire_ttls(t2, oauth=False) == expected_ttl
+
+
+@pytest.mark.asyncio
+async def test_consumer_cut_keepalive_does_not_advance_automation_gap_anchor(
+    monkeypatch,
+) -> None:
+    """A consumer-cut ping (``usage_estimated=True``) never advances
+    ``_last_turn_started``, even if a provisional usage frame carried a warm
+    ``cache_read_tokens`` count."""
+    stream = _session_stream()
+    stream.mark_automation()
+    ping_req = _request(purpose="cache_keepalive")
+    ping_req.arm_consumer_cut().mark(100)
+    warm_hit = Usage(input_tokens=10, cache_read_tokens=86_161, output_tokens=4)
+    try:
+        t1, _ping, t2 = await _run_spaced_calls(
+            stream,
+            [_request(), ping_req, _request(context_tokens_hint=160_000)],
+            [0.0, 230.0, 70.0],
+            monkeypatch,
+            usages=[None, warm_hit, None],
+        )
+    finally:
+        await stream.close()
+    assert not t1.cache_after_long_gap
+    assert t2.cache_after_long_gap
+    assert _wire_ttls(t2, oauth=True) == {"1h"}
+    assert _wire_ttls(t2, oauth=False) == {"1h"}
+
+
+@pytest.mark.asyncio
+async def test_abandoned_keepalive_generator_does_not_advance_automation_gap_anchor(
+    monkeypatch,
+) -> None:
+    """Closing a keep-alive stream right after ``StreamUsageEvent`` (before
+    ``StreamEndEvent``) abandons the stream with ``GeneratorExit``;
+    ``_last_turn_started`` must stay untouched."""
+    import local_operator.providers.failover as failover
+    from local_operator.harness.types import StreamEndEvent, StreamUsageEvent
+    from local_operator.model import configure
+
+    clock = _Clock()
+    monkeypatch.setattr(configure, "time", clock)
+    warm_hit = Usage(input_tokens=10, cache_read_tokens=86_161, output_tokens=4)
+    captured: list[ChatRequest] = []
+
+    async def fake_failover(req: ChatRequest, *args: Any, **kwargs: Any) -> AsyncIterator[Any]:
+        captured.append(req)
+        if req.purpose == "cache_keepalive":
+            yield StreamUsageEvent(usage=warm_hit)
+            yield StreamEndEvent(stop_reason="stop", usage=warm_hit)
+            return
+        yield StreamEndEvent(stop_reason="stop")
+
+    monkeypatch.setattr(failover, "stream_with_failover", fake_failover)
+    stream = _session_stream("s-abandoned")
+    stream.mark_automation()
+    try:
+        # Turn 1 at t=0.
+        async for _ in stream(_request(), None):
+            pass
+        # Keep-alive at t=230: read StreamUsageEvent, then close early.
+        clock.offset += 230.0
+        ping_gen = stream(_request(purpose="cache_keepalive"), None)
+        try:
+            first_event = await anext(ping_gen)
+            assert isinstance(first_event, StreamUsageEvent)
+        finally:
+            await ping_gen.aclose()
+        # Turn 2 at t=300: anchor remained at t=0, so gap >= 240 s trips.
+        clock.offset += 70.0
+        async for _ in stream(_request(context_tokens_hint=160_000), None):
+            pass
+    finally:
+        await stream.close()
+    assert not captured[0].cache_after_long_gap
+    assert captured[2].cache_after_long_gap
+    assert _wire_ttls(captured[2], oauth=True) == {"1h"}
+    assert _wire_ttls(captured[2], oauth=False) == {"1h"}
+
+
+@pytest.mark.asyncio
+async def test_slow_warm_keepalive_in_240_to_300s_window_advances_anchor(
+    monkeypatch,
+) -> None:
+    """A warm keep-alive starting in ``[240s, 300s)`` (e.g., 20 s Turn 1 stream
+    + 230 s tool wait = t=250 s, still inside Anthropic's 300 s 5m TTL) proves
+    the cache survived and advances ``_last_turn_started`` to 250 s so Turn 2
+    at t=310 s and Turn 3 at 160 k stay on 5m."""
+    stream = _session_stream("s-slow-warm")
+    stream.mark_automation()
+    warm_hit = Usage(input_tokens=10, cache_read_tokens=86_161, output_tokens=4)
+    try:
+        t1, _ping, t2, t3 = await _run_spaced_calls(
+            stream,
+            [
+                _request(),
+                _request(purpose="cache_keepalive"),
+                _request(),
+                _request(context_tokens_hint=160_000),
+            ],
+            [0.0, 250.0, 60.0, 5.0],
+            monkeypatch,
+            usages=[None, warm_hit, None, None],
+        )
+    finally:
+        await stream.close()
+    assert not t1.cache_after_long_gap
+    assert not t2.cache_after_long_gap
+    assert not t3.cache_after_long_gap
+    assert _wire_ttls(t2, oauth=True) == {None}
+    assert _wire_ttls(t3, oauth=True) == {None}
+    assert _wire_ttls(t3, oauth=False) == {None}
+
+
+@pytest.mark.asyncio
 async def test_keepalive_end_to_end_through_real_anthropic_client_sse_wire(
     monkeypatch, tmp_path
 ) -> None:
     """Real end-to-end wire path: ``SessionStreamFn`` drives the real
     ``stream_with_failover`` and ``AnthropicClient`` over ``httpx.MockTransport``
-    returning real Anthropic SSE usage frames. Two cache-hitting keep-alive pings
-    at t=230 s and t=460 s keep a 500 s tool wait on 5m, and Turn 3 crossing
-    150 k (160,161 tokens) still goes out on 5m on the actual posted JSON body."""
+    returning real Anthropic SSE usage frames across a growing shared message
+    list (stable ``Message.id``s, so ``ContextTokenTracker.reconcile`` stamps
+    ``context_tokens_hint >= 150_000`` on Turn 3).
+
+    Pairs the keep-alive-protected run against an un-pinged control over the
+    exact same message sequence and SSE usages: the control flips Turn 3 to
+    ``{"1h"}`` on the actual posted JSON body, while the pinged run keeps
+    every request — including Turn 3 past 150 k — on 5m (``{None}``)."""
     from contextlib import closing
 
     from local_operator.model import configure
     from local_operator.model.configure import SessionStreamFn
     from local_operator.providers.auth_store import AuthStore
 
-    clock = _Clock()
-    monkeypatch.setattr(configure, "time", clock)
-
-    posted_bodies: list[dict[str, Any]] = []
-    sse_responses = [
-        # Turn 1 (t=0): initial 86k cache write.
-        _sse(
+    def _turn_sse(
+        msg_id: str,
+        *,
+        inp: int,
+        write: int,
+        read: int,
+        stop: str,
+        out: int,
+    ) -> bytes:
+        return _sse(
             {
                 "type": "message_start",
                 "message": {
-                    "id": "msg_t1",
+                    "id": msg_id,
                     "usage": {
-                        "input_tokens": 100,
-                        "cache_creation_input_tokens": 86_161,
-                        "cache_read_input_tokens": 0,
+                        "input_tokens": inp,
+                        "cache_creation_input_tokens": write,
+                        "cache_read_input_tokens": read,
                     },
                 },
             },
             {
                 "type": "message_delta",
-                "delta": {"stop_reason": "tool_use"},
-                "usage": {"output_tokens": 20},
+                "delta": {"stop_reason": stop},
+                "usage": {"output_tokens": out},
             },
             {"type": "message_stop"},
-        ),
-        # Ping 1 (t=230): 100% warm 5m hit.
-        _sse(
-            {
-                "type": "message_start",
-                "message": {
-                    "id": "msg_p1",
-                    "usage": {
-                        "input_tokens": 10,
-                        "cache_creation_input_tokens": 50,
-                        "cache_read_input_tokens": 86_161,
-                    },
-                },
-            },
-            {
-                "type": "message_delta",
-                "delta": {"stop_reason": "end_turn"},
-                "usage": {"output_tokens": 2},
-            },
-            {"type": "message_stop"},
-        ),
-        # Ping 2 (t=460): 100% warm 5m hit.
-        _sse(
-            {
-                "type": "message_start",
-                "message": {
-                    "id": "msg_p2",
-                    "usage": {
-                        "input_tokens": 10,
-                        "cache_creation_input_tokens": 50,
-                        "cache_read_input_tokens": 86_161,
-                    },
-                },
-            },
-            {
-                "type": "message_delta",
-                "delta": {"stop_reason": "end_turn"},
-                "usage": {"output_tokens": 2},
-            },
-            {"type": "message_stop"},
-        ),
-        # Turn 2 (t=500): warm hit + large tool output pushing context past 150k.
-        _sse(
-            {
-                "type": "message_start",
-                "message": {
-                    "id": "msg_t2",
-                    "usage": {
-                        "input_tokens": 74_000,
-                        "cache_creation_input_tokens": 0,
-                        "cache_read_input_tokens": 86_161,
-                    },
-                },
-            },
-            {
-                "type": "message_delta",
-                "delta": {"stop_reason": "tool_use"},
-                "usage": {"output_tokens": 20},
-            },
-            {"type": "message_stop"},
-        ),
-        # Turn 3 (t=505): context_tokens_hint reconciled >150k, stays 5m.
-        _sse(
-            {
-                "type": "message_start",
-                "message": {
-                    "id": "msg_t3",
-                    "usage": {
-                        "input_tokens": 100,
-                        "cache_creation_input_tokens": 0,
-                        "cache_read_input_tokens": 160_161,
-                    },
-                },
-            },
-            {
-                "type": "message_delta",
-                "delta": {"stop_reason": "end_turn"},
-                "usage": {"output_tokens": 10},
-            },
-            {"type": "message_stop"},
-        ),
-    ]
-
-    def handler(http_req: httpx.Request) -> httpx.Response:
-        posted_bodies.append(json.loads(http_req.content))
-        return httpx.Response(
-            200,
-            headers={"content-type": "text/event-stream"},
-            content=sse_responses.pop(0),
         )
 
-    settings = {"providers": {"anthropic": {"cache_ttl_1h_min_context_tokens": 150_000}}}
-    with closing(AuthStore(tmp_path / "auth.db", config_dir=tmp_path)) as store:
-        store.set_runtime_api_key("anthropic", "sk-ant-test")
-        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-            stream = SessionStreamFn(store, settings, "s-wire-e2e", http_client=http)
-            stream.mark_automation()
-            sequence = [
-                (0.0, _request()),
-                (230.0, _request(purpose="cache_keepalive")),
-                (230.0, _request(purpose="cache_keepalive")),
-                (40.0, _request()),
-                (5.0, _request()),
-            ]
-            try:
-                for gap, req in sequence:
-                    clock.offset += gap
-                    async for _ in stream(req, None):
-                        pass
-                assert not stream._had_long_gap
-                assert stream._context_tracker.provider_tokens == 160_261
-            finally:
-                await stream.close()
+    def _shared_history() -> tuple[list[Message], list[Message], list[Message]]:
+        base = [Message.user("first"), Message.assistant("mid"), Message.user("second")]
+        turn2 = [*base, Message.assistant("tool call"), Message.user("tool result")]
+        turn3 = [*turn2, Message.assistant("next step"), Message.user("continue")]
+        return base, turn2, turn3
 
-    assert len(posted_bodies) == 5
-    # Every request on the wire — including Turn 3 past 150k — stayed on 5m.
-    assert [_ttls(body) for body in posted_bodies] == [{None}] * 5
-    assert all("ttl" not in json.dumps(body) for body in posted_bodies)
+    original_cache_ttl_for = AnthropicClient._cache_ttl_for
+
+    async def _run_wire_scenario(
+        *,
+        session_id: str,
+        with_pings: bool,
+    ) -> tuple[bool, list[dict[str, Any]], list[tuple[str, int | None, bool, str | None]]]:
+        clock = _Clock()
+        monkeypatch.setattr(configure, "time", clock)
+
+        ttl_observations: list[tuple[str, int | None, bool, str | None]] = []
+
+        def spy_cache_ttl_for(
+            self: AnthropicClient,
+            request: ChatRequest,
+            body: dict[str, Any],
+            *,
+            oauth: bool,
+            account: str,
+        ) -> str | None:
+            ttl = original_cache_ttl_for(self, request, body, oauth=oauth, account=account)
+            ttl_observations.append(
+                (request.purpose, request.context_tokens_hint, request.cache_after_long_gap, ttl)
+            )
+            return ttl
+
+        monkeypatch.setattr(AnthropicClient, "_cache_ttl_for", spy_cache_ttl_for)
+
+        m_turn1, m_turn2, m_turn3 = _shared_history()
+        ping_messages = [*m_turn1, Message.user("Reply OK.")]
+        if with_pings:
+            sequence = [
+                (0.0, _request(messages=list(m_turn1))),
+                (230.0, _request(purpose="cache_keepalive", messages=list(ping_messages))),
+                (230.0, _request(purpose="cache_keepalive", messages=list(ping_messages))),
+                (40.0, _request(messages=list(m_turn2))),
+                (5.0, _request(messages=list(m_turn3))),
+            ]
+            sse_responses = [
+                _turn_sse("msg_t1", inp=100, write=86_161, read=0, stop="tool_use", out=20),
+                _turn_sse("msg_p1", inp=10, write=50, read=86_161, stop="end_turn", out=2),
+                _turn_sse("msg_p2", inp=10, write=50, read=86_161, stop="end_turn", out=2),
+                _turn_sse("msg_t2", inp=74_000, write=0, read=86_161, stop="tool_use", out=20),
+                _turn_sse("msg_t3", inp=100, write=0, read=160_161, stop="end_turn", out=10),
+            ]
+        else:
+            sequence = [
+                (0.0, _request(messages=list(m_turn1))),
+                (500.0, _request(messages=list(m_turn2))),
+                (5.0, _request(messages=list(m_turn3))),
+            ]
+            sse_responses = [
+                _turn_sse("msg_c1", inp=100, write=86_161, read=0, stop="tool_use", out=20),
+                _turn_sse("msg_c2", inp=74_000, write=86_161, read=0, stop="tool_use", out=20),
+                _turn_sse("msg_c3", inp=100, write=0, read=160_161, stop="end_turn", out=10),
+            ]
+
+        posted_bodies: list[dict[str, Any]] = []
+
+        def handler(http_req: httpx.Request) -> httpx.Response:
+            posted_bodies.append(json.loads(http_req.content))
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=sse_responses.pop(0),
+            )
+
+        settings = {"providers": {"anthropic": {"cache_ttl_1h_min_context_tokens": 150_000}}}
+        with closing(AuthStore(tmp_path / f"{session_id}.db", config_dir=tmp_path)) as store:
+            store.set_runtime_api_key("anthropic", "sk-ant-test")
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+                stream = SessionStreamFn(store, settings, session_id, http_client=http)
+                stream.mark_automation()
+                try:
+                    for gap, req in sequence:
+                        clock.offset += gap
+                        async for _ in stream(req, None):
+                            pass
+                    return stream._had_long_gap, posted_bodies, ttl_observations
+                finally:
+                    await stream.close()
+
+    # Control (no pings): 500 s gap trips _had_long_gap, and Turn 3 reconciles
+    # >150 k context_tokens_hint and genuinely promotes to 1h on the wire.
+    ctrl_gap, ctrl_bodies, ctrl_obs = await _run_wire_scenario(
+        session_id="s-wire-control", with_pings=False
+    )
+    assert ctrl_gap is True
+    assert len(ctrl_bodies) == 3
+    assert (ctrl_obs[2][1] or 0) >= 150_000
+    assert ctrl_obs[2][2] is True
+    assert [_ttls(body) for body in ctrl_bodies] == [{None}, {None}, {"1h"}]
+
+    # Protected by two warm pings at t=230 s and t=460 s: Turn 3 STILL
+    # reconciles >= 150 k context_tokens_hint, yet stays on 5m on the wire.
+    ping_gap, ping_bodies, ping_obs = await _run_wire_scenario(
+        session_id="s-wire-pinged", with_pings=True
+    )
+    assert ping_gap is False
+    assert len(ping_bodies) == 5
+    assert (ping_obs[4][1] or 0) >= 150_000
+    assert all(not obs[2] for obs in ping_obs)
+    assert [_ttls(body) for body in ping_bodies] == [{None}] * 5
+    assert all("ttl" not in json.dumps(body) for body in ping_bodies)

@@ -4337,12 +4337,12 @@ class SessionStreamFn:
         # inferred here, because this stream cannot tell an exec run from a
         # viewer-less interactive runtime. ``_last_turn_started`` is the
         # monotonic start of the previous turn request (or a completed,
-        # non-isolated ``cache_keepalive`` ping whose ``cache_read_tokens > 0``
-        # proved it refreshed this conversation's prefix), and ``_had_long_gap``
-        # latches once a turn starts far enough after that anchor for a 5m
-        # prefix to have expired in between. Instance state like
-        # ``_had_long_call``: a fork starts clean, and the policy ignores it
-        # for subagents anyway.
+        # non-isolated ``cache_keepalive`` ping that read at least 50% of its
+        # prompt context from cache, proving it refreshed this conversation's
+        # own prefix), and ``_had_long_gap`` latches once a turn starts far
+        # enough after that anchor for a 5m prefix to have expired in between.
+        # Instance state like ``_had_long_call``: a fork starts clean, and the
+        # policy ignores it for subagents anyway.
         self._automation = False
         self._last_turn_started: float | None = None
         self._had_long_gap = False
@@ -5807,12 +5807,14 @@ class SessionStreamFn:
         that ends a long gap is already sent at the main-thread TTL; it pays
         the one rewrite either way, and its fresh write then survives the next
         gap. Turn requests advance the anchor unconditionally at dispatch; a
-        completed, non-isolated ``cache_keepalive`` ping that hits the cache
-        (``cache_read_tokens > 0``) advances ``_last_turn_started`` to its
+        completed, non-isolated ``cache_keepalive`` ping with a warm cache hit
+        (``>= 50%`` of prompt context read from cache, matching the keep-alive
+        loops' circuit breaker) advances ``_last_turn_started`` to its
         ``started_at`` in ``_record_stream`` once the hit is proven (failed,
-        incomplete, aborted, or cold-miss pings leave the anchor untouched so
-        a genuine expiry still trips ``_had_long_gap``). Isolated errands and
-        other auxiliary purposes do not refresh this conversation's prefix.
+        incomplete, aborted, cold-miss, or partial ``stable_head``-only pings
+        leave the anchor untouched so a genuine expiry still trips
+        ``_had_long_gap``). Isolated errands and other auxiliary purposes do
+        not refresh this conversation's prefix.
         """
         if request.purpose != "turn" or request.isolated:
             return self._had_long_gap
@@ -8586,17 +8588,19 @@ class SessionStreamFn:
                 and not request.isolated
                 and not usage_estimated
                 and final_usage is not None
-                and (final_usage.cache_read_tokens or 0) > 0
+                and _is_warm_keepalive_cache_hit(final_usage, request.model.provider)
                 and (self._last_turn_started is None or started_at > self._last_turn_started)
             ):
-                # A completed, non-isolated keep-alive with provider-reported
-                # ``cache_read_tokens > 0`` proves the provider hit and
-                # refreshed this conversation's prompt-cache entry at
+                # A completed, non-isolated keep-alive with a provider-reported
+                # warm cache hit (>= 50% of prompt context read from cache,
+                # matching ``Session._in_turn_keepalive_loop`` and
+                # ``Session._cache_keepalive_fire``) proves the provider
+                # refreshed this conversation's own prompt-cache entry at
                 # ``started_at``. Advance the automation gap anchor so a long
                 # tool call kept warm by keep-alive pings does not falsely trip
                 # ``_had_long_gap`` and trigger a cold 5m -> 1h promotion on
-                # the next turn. Failed, incomplete, aborted, or cold-miss
-                # (``cache_read_tokens == 0``) pings leave
+                # the next turn. Failed, incomplete, aborted, cold-miss, or
+                # partial ``stable_head``-only (< 50% read) pings leave
                 # ``_last_turn_started`` untouched so a genuine expiry still
                 # flips ``_had_long_gap``.
                 self._last_turn_started = started_at
@@ -9194,6 +9198,34 @@ def _cache_tokens_are_inside_input(provider: str) -> bool:
     # Converse and Anthropic InvokeModel report disjoint cache buckets. This
     # accounting predicate is not authority to select a model's request schema.
     return not (definition is not None and is_anthropic_messages_wire(definition.wire))
+
+
+def _is_warm_keepalive_cache_hit(usage: Usage, provider: str) -> bool:
+    """True when a keep-alive ping read at least half of its prompt context from cache.
+
+    Enforces the same ``>= 50%`` warm-read bar as
+    ``Session._in_turn_keepalive_loop`` and ``Session._cache_keepalive_fire``
+    (and ``anthropic_cache_ttl``'s cache-break definition). Cross-session
+    ``stable_head`` breakpoints (~10-20k tokens shared across sibling sessions
+    on the same account) still report ``cache_read_tokens > 0`` even after this
+    conversation's own 5m history expired and had to be rewritten; requiring
+    ``read * 2 >= total`` prevents a ``stable_head``-only partial read from
+    masking a real expiry and suppressing the ``5m -> 1h`` gap promotion.
+    """
+    read = int(usage.cache_read_tokens or 0)
+    if read <= 0:
+        return False
+    if usage.context_tokens and usage.context_tokens > 0:
+        total = int(usage.context_tokens)
+    else:
+        raw_inp = int(usage.input_tokens or 0)
+        write = int(usage.cache_write_tokens or 0)
+        serving_provider = usage.provider or provider
+        if _cache_tokens_are_inside_input(str(serving_provider)):
+            total = max(raw_inp, read + write)
+        else:
+            total = raw_inp + read + write
+    return total > 0 and read * 2 >= total
 
 
 # OpenAI's published >272k tier is model-specific, not a generic property of
