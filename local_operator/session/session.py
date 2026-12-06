@@ -26638,100 +26638,112 @@ class Session:
             self._arm_cache_keepalive()
             _guard_turn_settled_normally = True
         finally:
-            await self._stop_in_turn_keepalive(clear_tools=True)
+            # The join comes FIRST (stop the in-turn pings before the turn's own
+            # teardown) but must not be a way past it. ``gather(...,
+            # return_exceptions=True)`` absorbs the PING's cancellation, yet it still
+            # raises when THIS task is cancelled (or times out) while parked on it, and a
+            # bare ``await`` ahead of the Guard block then skipped settlement, the
+            # ContextVar/team reset and ``exit_work_turn``: a process-local running
+            # count nothing decrements, so Finish refuses "mid-turn" after the turn has
+            # ended. The inner ``finally`` runs that teardown exactly once whether the
+            # join returns, raises or is cancelled, and a pending ``CancelledError``
+            # still propagates to the caller afterwards (it is never swallowed here).
             try:
-                from local_operator.guard import diagnostics as _guard_diag
-                from local_operator.guard import work_runtime as _guard_rt
-
+                await self._stop_in_turn_keepalive(clear_tools=True)
+            finally:
                 try:
-                    if _guard_ctx_token is not None:
-                        _live_team = getattr(self, "active_team", None)
-                        _live_team_id = (
-                            str(getattr(_live_team, "id", "") or "")
-                            if _live_team is not None
-                            else ""
-                        )
-                        _team_changed_mid_turn = _live_team_id != _guard_team_id
-                        # Distinguish provider errors from user-initiated aborts (m-5):
-                        # provider-errored turns record error_count and outcome="dropped"
-                        # into Q3 diagnostics, while user aborts and mid-turn team
-                        # switches/detaches (B-1) discard cleanly.
-                        _user_aborted = _guard_user_aborted or (
-                            self._abort_requested and not _guard_provider_error
-                        )
-                        if _user_aborted:
-                            _outcome = _guard_rt._act.TERMINAL_CANCELLED
-                        elif _guard_provider_error:
-                            _outcome = _guard_rt._act.TERMINAL_DROPPED
-                        else:
-                            _outcome = _guard_rt._act.TERMINAL_DONE
-                        if _team_changed_mid_turn:
-                            _guard_rt.settle_auto_work_turn(
-                                self._config_dir,
-                                self._session_id,
-                                team_id=None,
-                                outcome=_outcome,
-                                enrichment=None,
-                                settled_normally=False,
+                    from local_operator.guard import diagnostics as _guard_diag
+                    from local_operator.guard import work_runtime as _guard_rt
+
+                    try:
+                        if _guard_ctx_token is not None:
+                            _live_team = getattr(self, "active_team", None)
+                            _live_team_id = (
+                                str(getattr(_live_team, "id", "") or "")
+                                if _live_team is not None
+                                else ""
                             )
-                        else:
-                            _guard_compactions = int(
-                                self._system_state_compaction_id != _guard_compaction_before
+                            _team_changed_mid_turn = _live_team_id != _guard_team_id
+                            # Distinguish provider errors from user-initiated aborts (m-5):
+                            # provider-errored turns record error_count and outcome="dropped"
+                            # into Q3 diagnostics, while user aborts and mid-turn team
+                            # switches/detaches (B-1) discard cleanly.
+                            _user_aborted = _guard_user_aborted or (
+                                self._abort_requested and not _guard_provider_error
                             )
-                            if _guard_compactions > 0:
-                                _guard_turn_cache_break_breakdown["compaction"] = (
-                                    _guard_turn_cache_break_breakdown.get("compaction", 0)
-                                    + _guard_compactions
+                            if _user_aborted:
+                                _outcome = _guard_rt._act.TERMINAL_CANCELLED
+                            elif _guard_provider_error:
+                                _outcome = _guard_rt._act.TERMINAL_DROPPED
+                            else:
+                                _outcome = _guard_rt._act.TERMINAL_DONE
+                            if _team_changed_mid_turn:
+                                _guard_rt.settle_auto_work_turn(
+                                    self._config_dir,
+                                    self._session_id,
+                                    team_id=None,
+                                    outcome=_outcome,
+                                    enrichment=None,
+                                    settled_normally=False,
                                 )
-                            _turn_enrichment = _guard_diag.extract_turn_telemetry(
-                                session=self,
-                                new_messages=new_messages,
-                                tool_call_count=_guard_turn_tool_calls,
-                                error_count=_guard_turn_errors,
-                                retry_count=_guard_turn_retries,
-                                compaction_count=_guard_compactions,
-                                error_breakdown=_guard_turn_error_breakdown or None,
-                                retry_breakdown=_guard_turn_retry_breakdown or None,
-                                cache_break_breakdown=_guard_turn_cache_break_breakdown or None,
-                                cache_missed_tokens=_guard_turn_cache_missed_tokens or None,
-                                team_label=_guard_team_label or None,
-                            )
-                            _guard_rt.settle_auto_work_turn(
-                                self._config_dir,
-                                self._session_id,
-                                team_id=_live_team_id or None,
-                                outcome=_outcome,
-                                enrichment=_turn_enrichment,
-                                settled_normally=(
-                                    _guard_turn_settled_normally and not _user_aborted
-                                ),
-                            )
-                except Exception:  # noqa: BLE001 -- Guard telemetry never blocks cleanup
+                            else:
+                                _guard_compactions = int(
+                                    self._system_state_compaction_id != _guard_compaction_before
+                                )
+                                if _guard_compactions > 0:
+                                    _guard_turn_cache_break_breakdown["compaction"] = (
+                                        _guard_turn_cache_break_breakdown.get("compaction", 0)
+                                        + _guard_compactions
+                                    )
+                                _turn_enrichment = _guard_diag.extract_turn_telemetry(
+                                    session=self,
+                                    new_messages=new_messages,
+                                    tool_call_count=_guard_turn_tool_calls,
+                                    error_count=_guard_turn_errors,
+                                    retry_count=_guard_turn_retries,
+                                    compaction_count=_guard_compactions,
+                                    error_breakdown=_guard_turn_error_breakdown or None,
+                                    retry_breakdown=_guard_turn_retry_breakdown or None,
+                                    cache_break_breakdown=_guard_turn_cache_break_breakdown or None,
+                                    cache_missed_tokens=_guard_turn_cache_missed_tokens or None,
+                                    team_label=_guard_team_label or None,
+                                )
+                                _guard_rt.settle_auto_work_turn(
+                                    self._config_dir,
+                                    self._session_id,
+                                    team_id=_live_team_id or None,
+                                    outcome=_outcome,
+                                    enrichment=_turn_enrichment,
+                                    settled_normally=(
+                                        _guard_turn_settled_normally and not _user_aborted
+                                    ),
+                                )
+                    except Exception:  # noqa: BLE001 -- Guard telemetry never blocks cleanup
+                        pass
+                    finally:
+                        # ContextVar and turn-tracking cleanup MUST run independently of
+                        # enrichment/settlement so a failure above can never leak state.
+                        if _guard_team_token is not None:
+                            try:
+                                _guard_rt._ACTIVE_TEAM.reset(_guard_team_token)
+                            except Exception:  # noqa: BLE001
+                                pass
+                        if _guard_ctx_token is not None:
+                            try:
+                                _guard_rt._ACTIVE_SESSION.reset(_guard_ctx_token)
+                            except Exception:  # noqa: BLE001
+                                pass
+                        if _guard_turn_entered or _guard_ctx_token is not None:
+                            try:
+                                _guard_rt.clear_session_team(self._config_dir, self._session_id)
+                            except Exception:  # noqa: BLE001
+                                pass
+                            try:
+                                _guard_rt.exit_work_turn(self._config_dir, self._session_id)
+                            except Exception:  # noqa: BLE001
+                                pass
+                except Exception:  # noqa: BLE001 -- Guard telemetry never fails turn teardown
                     pass
-                finally:
-                    # ContextVar and turn-tracking cleanup MUST run independently of
-                    # enrichment/settlement so a failure above can never leak state.
-                    if _guard_team_token is not None:
-                        try:
-                            _guard_rt._ACTIVE_TEAM.reset(_guard_team_token)
-                        except Exception:  # noqa: BLE001
-                            pass
-                    if _guard_ctx_token is not None:
-                        try:
-                            _guard_rt._ACTIVE_SESSION.reset(_guard_ctx_token)
-                        except Exception:  # noqa: BLE001
-                            pass
-                    if _guard_turn_entered or _guard_ctx_token is not None:
-                        try:
-                            _guard_rt.clear_session_team(self._config_dir, self._session_id)
-                        except Exception:  # noqa: BLE001
-                            pass
-                        try:
-                            _guard_rt.exit_work_turn(self._config_dir, self._session_id)
-                        except Exception:  # noqa: BLE001
-                            pass
-            except Exception:  # noqa: BLE001 -- Guard telemetry never fails turn teardown
-                pass
             runtime = getattr(self, "bridge_runtime", None)
             if runtime is not None:
                 # Clear before awaited cleanup, including error/cancellation:
