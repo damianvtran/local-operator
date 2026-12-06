@@ -107,6 +107,9 @@ def _tool(
     )
 
 
+_PARENT_SYSTEM_BLOCKS: tuple[str, ...] = ("stable", "env")
+
+
 def _session(tmp_path, stream, tools: Sequence[AgentTool], **kwargs: Any) -> Session:
     if isinstance(stream, ScriptedStream):
         stream.under_test = frozenset(tool.name for tool in tools)
@@ -115,7 +118,7 @@ def _session(tmp_path, stream, tools: Sequence[AgentTool], **kwargs: Any) -> Ses
         stream_fn=stream,
         tools=list(tools),
         transcript=Transcript(tmp_path / "sess"),
-        system_blocks_provider=lambda: ["stable", "env"],
+        system_blocks_provider=lambda: list(_PARENT_SYSTEM_BLOCKS),
         **kwargs,
     )
     # Hermetic: the constructor reads ``tools.defer`` from the (isolated) config.
@@ -590,8 +593,14 @@ async def test_subagent_inherits_respect_deferral_from_parent_subset_inventory(
             await asyncio.sleep(0.01)
         job = parent.jobs.get(job_id)
         assert job is not None and job.status == "completed", job
-        assert len(stream.requests) == 1
-        wire_names = {tool.name for tool in stream.requests[0].tools}
+        # The shared ScriptedStream also records the idle parent's asynchronous
+        # `_on_job_completed` wake turn if it dispatches before this check; keep
+        # only the child's own turns (matching `test_operator_resume_launch._child_calls`).
+        child_requests = [
+            req for req in stream.requests if tuple(req.system_blocks) != _PARENT_SYSTEM_BLOCKS
+        ]
+        assert len(child_requests) == 1, [r.system_blocks for r in stream.requests]
+        wire_names = {tool.name for tool in child_requests[0].tools}
         assert "read" in wire_names
         assert "team" not in wire_names
     finally:
