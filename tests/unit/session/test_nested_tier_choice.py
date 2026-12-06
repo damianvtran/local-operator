@@ -77,6 +77,7 @@ def make_root(tmp_path) -> Session:
         stream_fn=OneShotStream(),
         tools=[],
         transcript=Transcript(tmp_path / "root"),
+        cwd=str(tmp_path),
         system_blocks_provider=lambda: ["stable", "env"],
     )
 
