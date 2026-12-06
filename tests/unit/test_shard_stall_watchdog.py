@@ -1385,6 +1385,15 @@ def test_watchdog_ignores_global_time_monotonic_monkeypatch(monkeypatch) -> None
 
     real_now = watchdog._monotonic()
     captured = threading.Event()
+    written = threading.Event()
+
+    class _SignalingStringIO(io.StringIO):
+        def write(self, s: str) -> int:
+            count = super().write(s)
+            if "[worker Python snapshot terminal] " in s:
+                written.set()
+            return count
+
     monkeypatch.setattr(
         watchdog,
         "_python_snapshot",
@@ -1393,24 +1402,36 @@ def test_watchdog_ignores_global_time_monotonic_monkeypatch(monkeypatch) -> None
 
     reporter = watchdog._PythonReporter()
     controller = watchdog._Controller(seconds=240.0, sink=_Sink())
-    handle = io.StringIO()
+    short_sink = _Sink()
+    short_controller = watchdog._Controller(seconds=0.03, sink=short_sink)
+    short_controller._reported_at = real_now - watchdog.REPORT_INTERVAL_S
+    handle = _SignalingStringIO()
     try:
         # Jump stdlib time.monotonic far into the future (as fake-clock fixtures do
         # on fresh CI runners whose uptime is < 1000 s).
-        reporter.arm("tests/unit/fake_clock.py::test_jump_forward", 240.0, handle)
-        controller.started("tests/unit/fake_clock.py::test_jump_forward")
-        monkeypatch.setattr(time, "monotonic", lambda: real_now + 10_000.0)
+        with monkeypatch.context() as forward:
+            reporter.arm("tests/unit/fake_clock.py::test_jump_forward", 240.0, handle)
+            controller.started("tests/unit/fake_clock.py::test_jump_forward")
+            forward.setattr(time, "monotonic", lambda: real_now + 10_000.0)
+            with reporter._condition:
+                reporter._condition.notify()
+            assert not captured.wait(timeout=0.05), "fake forward clock forged a worker stall dump"
+            assert controller.report_if_stalled() is False
+
+        # Arm BEFORE monkeypatching stdlib time.monotonic backward to 0.0 (matching
+        # real xdist logstart ordering): real short deadlines must still fire for
+        # both the worker reporter and the controller.
+        reporter.arm("tests/unit/fake_clock.py::test_real_short_stall", 0.03, handle)
+        short_controller.started("tests/unit/fake_clock.py::test_real_short_stall")
+        monkeypatch.setattr(time, "monotonic", lambda: 0.0)
         with reporter._condition:
             reporter._condition.notify()
-        assert not captured.wait(timeout=0.05), "fake forward clock forged a worker stall dump"
-        assert watchdog.PYTHON_MARKER not in handle.getvalue()
-        assert controller.report_if_stalled() is False
-
-        # Freeze stdlib time.monotonic at 0.0: real short deadline must still fire.
-        monkeypatch.setattr(time, "monotonic", lambda: 0.0)
-        reporter.arm("tests/unit/fake_clock.py::test_real_short_stall", 0.03, handle)
-        assert captured.wait(timeout=1.0), "fake backward clock masked a real worker stall"
+        assert written.wait(timeout=3.0), "fake backward clock masked a real worker stall"
+        reporter.disarm()
+        assert reporter.stop()
         assert watchdog.PYTHON_MARKER in handle.getvalue()
+        assert short_controller.report_if_stalled() is True
+        assert short_sink.texts and "test_real_short_stall" in short_sink.texts[0]
     finally:
         reporter.disarm()
         assert reporter.stop()

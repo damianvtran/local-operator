@@ -181,15 +181,14 @@ import math
 import os
 import sys
 import threading
-import time
 from pathlib import Path
 
-#: Captured at import time (pytest configure, before any unit test runs) so
-#: tests monkeypatching the shared stdlib ``time.monotonic`` (e.g.
-#: ``monkeypatch.setattr(mod.time, "monotonic", ...)``) cannot forge spurious
-#: 240 s stall snapshots or push real deadlines into the future (CI witnesses:
-#: runs 47642605015, 47626102821, 47625205565).
-_monotonic = time.monotonic
+# Captured at import time (conftest load, before pytest_configure or any unit
+# test runs) so tests monkeypatching the shared stdlib ``time.monotonic`` (e.g.
+# ``monkeypatch.setattr(mod.time, "monotonic", ...)``) cannot forge spurious
+# 240 s stall snapshots or push real deadlines into the future (CI witnesses:
+# runs 47642605015, 47626102821, 47625205565).
+from time import monotonic as _monotonic
 
 #: Seconds of NO COMPLETED TEST before the controller reports. Set by the shard
 #: job; absent on a developer machine, where :func:`local_seconds` supplies the
