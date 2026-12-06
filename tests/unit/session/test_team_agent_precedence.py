@@ -552,7 +552,6 @@ async def test_phone_rebind_keeps_history_but_not_the_former_owners_identity(reg
     app = _headless_tui(old, teams)
     handle = TuiSessionHandle(app)
     runtime = RuntimeServer(handle, kind="tui")
-    handle._registrant = runtime
     daemon = MobileDaemon(port=0, password="pw")
     relay = build_app(daemon)
 
