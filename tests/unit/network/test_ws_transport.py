@@ -1237,3 +1237,95 @@ def test_stop_closes_an_open_link_before_the_library_join() -> None:
     finally:
         sock.close()
         server.stop()
+
+
+def test_peer_socket_survives_enotconn_when_fast_peer_closes_before_init() -> None:
+    """A fast peer closing after sending can make getpeername/getsockname raise ENOTCONN.
+
+    ``WebSocketPeerSocket`` must still construct, use any pre-upgrade address fallback,
+    and deliver buffered frames before reporting EOF.
+    """
+    import errno
+
+    from websockets.exceptions import ConnectionClosedOK
+    from websockets.frames import Close
+
+    class _FastClosedConnection:
+        def __init__(self) -> None:
+            self._frames = [b"", b"payload"]
+
+        @property
+        def remote_address(self) -> Any:
+            raise OSError(errno.ENOTCONN, "Transport endpoint is not connected")
+
+        @property
+        def local_address(self) -> Any:
+            raise OSError(errno.ENOTCONN, "Transport endpoint is not connected")
+
+        def recv(self, timeout: float | None = None) -> bytes:
+            del timeout
+            if self._frames:
+                return self._frames.pop(0)
+            raise ConnectionClosedOK(Close(1000, ""), Close(1000, ""), True)
+
+        def close(self) -> None:
+            pass
+
+    no_fallback = ws.WebSocketPeerSocket(_FastClosedConnection())
+    assert no_fallback.getpeername() == ("", 0)
+    assert no_fallback.getsockname() == ("", 0)
+    assert no_fallback.recv(64) == b"payload"
+    assert no_fallback.recv(64) == b""
+
+    with_fallback = ws.WebSocketPeerSocket(
+        _FastClosedConnection(),
+        peer_address=("127.0.0.1", 43210),
+        local_address=("127.0.0.1", 54321),
+    )
+    assert with_fallback.getpeername() == ("127.0.0.1", 43210)
+    assert with_fallback.getsockname() == ("127.0.0.1", 54321)
+    assert with_fallback.recv(64) == b"payload"
+    assert with_fallback.recv(64) == b""
+
+
+def test_dial_ws_falls_back_to_pre_upgrade_addresses_on_enotconn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``dial_ws`` keeps audit addresses and unread frames when remote_address raises ENOTCONN."""
+    import errno
+
+    from websockets.sync.client import ClientConnection
+
+    done = threading.Event()
+
+    def on_accept(sock: Any, _addr: Any) -> None:
+        def serve() -> None:
+            try:
+                sock.sendall(b"")
+                sock.sendall(b"payload")
+            finally:
+                sock.close()
+                done.set()
+
+        threading.Thread(target=serve, daemon=True).start()
+
+    def _raise_enotconn(self: Any) -> Any:
+        raise OSError(errno.ENOTCONN, "Transport endpoint is not connected")
+
+    server = ws.WebSocketAcceptServer(on_accept, max_connections=relay.DEFAULT_MAX_HANDSHAKES)
+    server.start()
+    try:
+        monkeypatch.setattr(ClientConnection, "remote_address", property(_raise_enotconn))
+        monkeypatch.setattr(ClientConnection, "local_address", property(_raise_enotconn))
+        sock = _dial(server)
+        try:
+            assert sock.getpeername() == ("127.0.0.1", server.address[1])
+            assert sock.getsockname()[0] == "127.0.0.1"
+            assert sock.getsockname()[1] > 0
+            sock.settimeout(5.0)
+            assert sock.recv(64) == b"payload"
+        finally:
+            sock.close()
+        assert wait_for(done.is_set), "the peer never finished"
+    finally:
+        server.stop()
