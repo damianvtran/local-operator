@@ -2460,3 +2460,170 @@ class TestWave1RemediationRegressions:
         assert rows[0]["wire_served_model"] == "gpt-6.2-sol"
         assert rows[0]["effective_usd"] == 0.22
         assert "client_disconnect_drain_timeout" not in (rows[0]["error"] or "")
+
+
+class TestSymmetricBodyCapAndServedProvider:
+    def test_max_request_body_bytes_is_256_mib_and_enforced(self, tmp_path: Path) -> None:
+        """``_MAX_REQUEST_BODY_BYTES`` is 256 MiB symmetrically across all arms:
+        declaring >256 MiB returns HTTP 400 locally, while payloads above the
+        old 64 MiB cap pass the request-body ceiling check cleanly."""
+        import email.message
+        import io
+
+        import local_operator.evaluation.wire_meter as wm
+
+        assert wm._MAX_REQUEST_BODY_BYTES == 256 * 1024 * 1024
+
+        # Verify a >64 MiB Content-Length passes the size guard without hitting the old cap.
+        over_old_cap = 70 * 1024 * 1024
+
+        class _ZeroCopyStubReader:
+            def __init__(self, expected: int) -> None:
+                self.expected = expected
+                self.requested: int | None = None
+
+            def read(self, n: int) -> bytes:
+                self.requested = n
+                # Return a dummy buffer of matching length? Instead return short to prove
+                # we got past the size check and hit the read step rather than the size guard!
+                return b""
+
+        handler = object.__new__(_WireMeterRequestHandler)
+        headers = email.message.Message()
+        headers["Content-Length"] = str(over_old_cap)
+        handler.headers = headers
+        stub_reader = _ZeroCopyStubReader(over_old_cap)
+        handler.rfile = stub_reader  # type: ignore[assignment]
+        with pytest.raises(ValueError, match="truncated request body"):
+            handler._read_request_body()
+        assert stub_reader.requested == over_old_cap
+
+        # Verify declaring 256 MiB + 1 is rejected locally with HTTP 400 before upstream I/O.
+        ledger = tmp_path / "cap_256_mib.jsonl"
+        with _MockUpstreamServer(lambda h, _b: h.send_json(200, {})) as upstream:
+            cfg = WireMeterConfig(upstream_base_url=upstream.base_url, ledger_path=ledger)
+            with WireMeterProxy(cfg) as proxy:
+                over_limit = wm._MAX_REQUEST_BODY_BYTES + 1
+                with socket.create_connection(("127.0.0.1", proxy.port), timeout=5.0) as sock:
+                    sock.sendall(
+                        (
+                            "POST /v1/messages HTTP/1.1\r\n"
+                            "Host: localhost\r\n"
+                            f"Content-Length: {over_limit}\r\n\r\n"
+                        ).encode("ascii")
+                    )
+                    resp_buf = io.BytesIO()
+                    while True:
+                        chunk = sock.recv(4096)
+                        if not chunk:
+                            break
+                        resp_buf.write(chunk)
+                raw_resp = resp_buf.getvalue().decode("utf-8", errors="replace")
+                assert "400 Bad Request" in raw_resp
+                assert f"({wm._MAX_REQUEST_BODY_BYTES} bytes)" in raw_resp
+
+        assert upstream.requests == []
+        rows = _read_ledger(ledger)
+        assert len(rows) == 1
+        assert rows[0]["http_status"] == 400
+        assert rows[0]["served_provider"] is None
+
+    def test_served_provider_logged_from_json_sse_and_header_with_none_default(
+        self, tmp_path: Path
+    ) -> None:
+        """``served_provider`` captures OpenRouter JSON/SSE ``provider`` or the
+        ``x-openrouter-provider`` response header, defaults to ``None`` when
+        absent, and stays 100% compatible with ``summarize_ledger``."""
+        turn = {"i": 0}
+
+        def handle_upstream(handler: _MockUpstreamHandler, _body: bytes) -> None:
+            idx = turn["i"]
+            turn["i"] += 1
+            if idx == 0:
+                # 1. OpenRouter Anthropic JSON response with top-level "provider".
+                handler.send_json(
+                    200,
+                    {
+                        "id": "msg_1",
+                        "type": "message",
+                        "model": "anthropic/claude-sonnet-5.5",
+                        "provider": "Anthropic",
+                        "usage": {"input_tokens": 100, "output_tokens": 20},
+                    },
+                )
+            elif idx == 1:
+                # 2. OpenRouter Anthropic SSE with x-openrouter-provider header only.
+                handler.close_connection = True
+                handler.send_response(200)
+                handler.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                handler.send_header("Transfer-Encoding", "chunked")
+                handler.send_header("x-openrouter-provider", "Amazon Bedrock")
+                handler.send_header("Connection", "close")
+                handler.end_headers()
+                handler.write_sse_chunk(
+                    'event: message_start\ndata: {"type":"message_start","message":'
+                    '{"model":"anthropic/claude-sonnet-5.5","usage":{"input_tokens":50}}}\n\n'
+                )
+                handler.write_sse_chunk(
+                    'event: message_delta\ndata: {"type":"message_delta","usage":'
+                    '{"output_tokens":10}}\n\n'
+                )
+                handler.write_sse_chunk('event: message_stop\ndata: {"type":"message_stop"}\n\n')
+                handler.finish_sse()
+            elif idx == 2:
+                # 3. OpenRouter Responses SSE with "provider" inside response.completed.
+                handler.start_sse(200)
+                handler.write_sse_chunk(
+                    'event: response.completed\ndata: {"type":"response.completed","response":'
+                    '{"model":"openai/gpt-6.2-sol","provider":"Google Vertex",'
+                    '"usage":{"input_tokens":80,"output_tokens":15}}}\n\n'
+                )
+                handler.finish_sse()
+            else:
+                # 4. Direct upstream response without provider header or body field.
+                handler.send_json(
+                    200,
+                    {
+                        "id": "msg_4",
+                        "type": "message",
+                        "model": "anthropic/claude-sonnet-5.5",
+                        "usage": {"input_tokens": 40, "output_tokens": 5},
+                    },
+                )
+
+        ledger = tmp_path / "served_provider.jsonl"
+        with _MockUpstreamServer(handle_upstream) as upstream:
+            cfg = WireMeterConfig(upstream_base_url=upstream.base_url, ledger_path=ledger)
+            with WireMeterProxy(cfg) as proxy:
+                with httpx.Client(timeout=10.0) as client:
+                    r0 = client.post(
+                        f"{proxy.base_url}/v1/messages",
+                        json={"model": "anthropic/claude-sonnet-5.5", "messages": []},
+                    )
+                    assert r0.status_code == 200
+                    r1 = client.post(
+                        f"{proxy.base_url}/v1/messages",
+                        json={"model": "anthropic/claude-sonnet-5.5", "stream": True},
+                    )
+                    assert r1.status_code == 200
+                    r2 = client.post(
+                        f"{proxy.base_url}/v1/responses",
+                        json={"model": "openai/gpt-6.2-sol", "stream": True},
+                    )
+                    assert r2.status_code == 200
+                    r3 = client.post(
+                        f"{proxy.base_url}/v1/messages",
+                        json={"model": "anthropic/claude-sonnet-5.5", "messages": []},
+                    )
+                    assert r3.status_code == 200
+
+        rows = _read_ledger(ledger)
+        assert [r["served_provider"] for r in rows] == [
+            "Anthropic",
+            "Amazon Bedrock",
+            "Google Vertex",
+            None,
+        ]
+        summary = summarize_ledger(ledger)
+        assert summary["ok_requests"] == 4
+        assert summary["unknown_cost_requests"] == 0

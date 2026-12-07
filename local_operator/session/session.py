@@ -230,6 +230,7 @@ from local_operator.harness.types import (
     ToolExecutionUpdateEvent,
     ToolResult,
     TurnEndEvent,
+    TurnStartEvent,
     Usage,
     WakeDeliveredEvent,
 )
@@ -248,7 +249,7 @@ from local_operator.harness.wake import (
 from local_operator.i18n.keys import session_attachment as _attach_copy
 from local_operator.i18n.keys import tui_notices as _nt
 from local_operator.i18n.messages import Msg
-from local_operator.imaging import rebound_oversize_image
+from local_operator.imaging import perceptual_screens_similar, rebound_oversize_image
 from local_operator.incidents import (
     DELIBERATE_CUT_OFF_CAUSE,
     format_cut_off_notice,
@@ -3483,6 +3484,25 @@ DUPLICATE_CAPTURE_NOTICE_TEMPLATE = (
     "identical pixels to previous frame already in context]"
 )
 
+#: Wire-projection notice replacing a newly arrived captured image whose bytes
+#: differ from the prior pixel-bearing frame on the same stream (e.g. a ticking
+#: desktop clock or blinking caret) but whose clock-masked perceptual thumbnail
+#: is visually unchanged within threshold. Canonical pixels remain intact.
+PERCEPTUAL_DUPLICATE_CAPTURE_NOTICE_TEMPLATE = (
+    "[Image elided on stream '{stream_id}': screen visually unchanged from prior frame "
+    "(MAD={mad:.2f}); prior frame remains current.]"
+)
+
+
+def _captured_block_raw_bytes(block: ImageContent) -> bytes | None:
+    """Decode an ``ImageContent`` block's base64 payload to raw image bytes."""
+    if not block.data:
+        return None
+    try:
+        return base64.b64decode(block.data, validate=True)
+    except Exception:  # noqa: BLE001 — malformed base64 falls back to sending verbatim
+        return None
+
 
 def _fit_frames_to_budget(
     messages: list[Message], *, budget: int
@@ -6241,18 +6261,28 @@ class Session:
         self._in_turn_active_tools: set[str] = set()
         self._in_turn_keepalive_task: asyncio.Task[None] | None = None
         self._in_turn_keepalive_signal: AbortSignal | None = None
+        # Monotonic timestamp anchoring the active turn's cache-TTL clock
+        # (set on TurnStartEvent, refreshed after each successful in-turn ping,
+        # cleared on TurnEndEvent/teardown) so slow streams and sequential tool
+        # calls that briefly empty ``_in_turn_active_tools`` cannot reset a
+        # fresh full interval and silently cross the 5m cache cliff.
+        self._in_turn_keepalive_anchor_mono: float | None = None
+        self._in_turn_keepalive_pings_sent: int = 0
         #: Memoized verified serving-route ``cache_read / cache_write`` ratio
         #: keyed on route/provenance inputs so sync wire-byte resolvers share
         #: the exact ratio computed by :meth:`_stale_flush_cache_ratio` without
         #: blocking the event loop or leaking across route switches.
         self._route_cache_ratio_cache: tuple[Any, float | None] | None = None
-        #: Wire-epoch elisions of newly arrived consecutive byte-identical
-        #: captured frames: ``(message_id, content_index) -> (producer_scope,
-        #: stream_id, anchor_message_id)``. Frozen across subsequent turns of
-        #: the current wire epoch so the already-sent prefix stays byte-identical
-        #: (zero cache breaks), and cleared on compaction commit so canonical
-        #: images in durable history rematerialize when an anchor is compacted.
-        self._duplicate_frame_wire_elisions: dict[tuple[str, int], tuple[str, str, str]] = {}
+        #: Wire-epoch elisions of newly arrived consecutive duplicate (byte-exact
+        #: or perceptually unchanged) captured frames: ``(message_id, content_index)
+        #: -> (producer_scope, stream_id, anchor_message_id[, notice_text])``.
+        #: Frozen across subsequent turns of the current wire epoch so the
+        #: already-sent prefix stays byte-identical (zero cache breaks), and
+        #: cleared on compaction commit so canonical images in durable history
+        #: rematerialize when an anchor is compacted.
+        self._duplicate_frame_wire_elisions: dict[
+            tuple[str, int], tuple[str, str, str] | tuple[str, str, str, str]
+        ] = {}
         # Kill switch. An advisor-triggered pass that fails to clear the
         # recovery band proved the advice was not merely early but wrong about
         # there being headroom to reclaim, and repeating it is a compaction
@@ -7206,29 +7236,30 @@ class Session:
     def _elide_duplicate_captured_frames(
         self, messages: list[Message], *, read_only: bool = False
     ) -> list[Message]:
-        """Replace newly arrived consecutive byte-identical captures in wire projection.
+        """Replace newly arrived consecutive unchanged captures in wire projection.
 
-        Only considers non-error ``role == "tool"`` image blocks carrying both
-        harness-stamped ``captured_frame`` provenance and pre-compression
-        ``source_sha256`` in the not-yet-sent tail (at or after the newest
-        assistant message — never mutating an already-sent prefix). When a
-        newly arrived frame has the exact same ``source_sha256`` as the most
+        Only considers non-error ``role == "tool"`` image blocks carrying
+        harness-stamped ``captured_frame`` provenance in the not-yet-sent tail
+        (at or after the newest assistant message — never mutating an
+        already-sent prefix). When a newly arrived frame matches the most
         recent still-present (unpruned) pixel-bearing frame on the same
-        ``(producer_scope, stream_id)`` in the current wire epoch, ONLY its
-        wire projection becomes a concise text notice; canonical pixels stay
-        intact in ``_context.messages`` and the durable transcript so
-        compaction/resume can rematerialize them if the prior frame leaves.
+        ``(producer_scope, stream_id)`` in the current wire epoch — either by
+        exact pre-compression ``source_sha256`` OR by clock-masked perceptual
+        similarity (:func:`perceptual_screens_similar`, requiring matching
+        source dimensions) — ONLY its wire
+        projection becomes a concise text notice; canonical pixels stay intact
+        in ``_context.messages`` and the durable transcript so compaction/resume
+        can rematerialize them if the prior frame leaves.
 
-        Once an outbound render elides a block, that decision is frozen in
-        ``_duplicate_frame_wire_elisions`` for the rest of the current wire
-        epoch so subsequent turns (once the block moves behind the newest
-        assistant message) keep the sent prefix byte-identical instead of
-        flipping back to pixels and breaking the prompt cache.
+        Once an outbound render elides a block, that decision (including its
+        exact notice text) is frozen in ``_duplicate_frame_wire_elisions`` for
+        the rest of the current wire epoch so subsequent turns (once the block
+        moves behind the newest assistant message) keep the sent prefix
+        byte-identical instead of flipping back to pixels and breaking the
+        prompt cache.
         """
         has_candidate = any(
-            isinstance(block, ImageContent)
-            and block.captured_frame is not None
-            and block.source_sha256 is not None
+            isinstance(block, ImageContent) and block.captured_frame is not None
             for message in messages
             if message.role == "tool" and not message.is_error
             for block in message.content
@@ -7236,10 +7267,10 @@ class Session:
         if not has_candidate:
             return messages
 
-        recorded: dict[tuple[str, int], tuple[str, str, str]] | None = getattr(
-            self, "_duplicate_frame_wire_elisions", None
+        recorded: dict[tuple[str, int], tuple[str, str, str] | tuple[str, str, str, str]] | None = (
+            getattr(self, "_duplicate_frame_wire_elisions", None)
         )
-        active_elisions: dict[tuple[str, int], tuple[str, str, str]] = (
+        active_elisions: dict[tuple[str, int], tuple[str, str, str] | tuple[str, str, str, str]] = (
             {} if recorded is None else (dict(recorded) if read_only else recorded)
         )
 
@@ -7268,7 +7299,8 @@ class Session:
                         )
 
         seen_pixel_msg_ids: set[str] = set()
-        latest_pixel_frame: dict[tuple[str, str], tuple[str, str]] = {}
+        latest_pixel_frame: dict[tuple[str, str], tuple[str | None, str, ImageContent]] = {}
+        raw_cache: dict[int, bytes | None] = {}
         out: list[Message] = []
         any_changed = False
         invalidate: Any = None
@@ -7291,17 +7323,16 @@ class Session:
 
                 frozen = active_elisions.get(key) if message.id else None
                 if frozen is not None:
-                    _f_scope, _f_stream, anchor_id = frozen
+                    anchor_id = frozen[2]
                     if anchor_id in seen_pixel_msg_ids or stream_key in live_pixel_streams:
                         if new_content is None:
                             new_content = list(message.content[:pos])
-                        new_content.append(
-                            TextContent(
-                                text=DUPLICATE_CAPTURE_NOTICE_TEMPLATE.format(
-                                    stream_id=frame.stream_id
-                                )
-                            )
+                        notice_text = (
+                            frozen[3]
+                            if len(frozen) >= 4
+                            else DUPLICATE_CAPTURE_NOTICE_TEMPLATE.format(stream_id=frame.stream_id)
                         )
+                        new_content.append(TextContent(text=notice_text))
                         continue
                     # Anchor disappeared and no other pixel-bearing frame on
                     # this stream survives in the epoch: drop the stale elision
@@ -7313,36 +7344,51 @@ class Session:
                     index >= sent_end
                     and message.role == "tool"
                     and not message.is_error
-                    and sha is not None
                     and prior is not None
-                    and prior[0] == sha
                 ):
-                    if new_content is None:
-                        new_content = list(message.content[:pos])
-                    new_content.append(
-                        TextContent(
-                            text=DUPLICATE_CAPTURE_NOTICE_TEMPLATE.format(stream_id=frame.stream_id)
+                    prior_sha, prior_msg_id, prior_block = prior
+                    elided_notice: str | None = None
+                    if sha is not None and prior_sha is not None and prior_sha == sha:
+                        elided_notice = DUPLICATE_CAPTURE_NOTICE_TEMPLATE.format(
+                            stream_id=frame.stream_id
                         )
-                    )
-                    if message.id:
-                        active_elisions[key] = (
-                            frame.producer_scope,
-                            frame.stream_id,
-                            prior[1],
-                        )
-                    continue
+                    else:
+                        prior_id = id(prior_block)
+                        if prior_id not in raw_cache:
+                            raw_cache[prior_id] = _captured_block_raw_bytes(prior_block)
+                        prev_raw = raw_cache[prior_id]
+                        if prev_raw is not None:
+                            cur_id = id(block)
+                            if cur_id not in raw_cache:
+                                raw_cache[cur_id] = _captured_block_raw_bytes(block)
+                            cur_raw = raw_cache[cur_id]
+                            if cur_raw is not None:
+                                similar, mad = perceptual_screens_similar(prev_raw, cur_raw)
+                                if similar:
+                                    elided_notice = (
+                                        PERCEPTUAL_DUPLICATE_CAPTURE_NOTICE_TEMPLATE.format(
+                                            stream_id=frame.stream_id,
+                                            mad=mad,
+                                        )
+                                    )
+                    if elided_notice is not None:
+                        if new_content is None:
+                            new_content = list(message.content[:pos])
+                        new_content.append(TextContent(text=elided_notice))
+                        if message.id:
+                            active_elisions[key] = (
+                                frame.producer_scope,
+                                frame.stream_id,
+                                prior_msg_id,
+                                elided_notice,
+                            )
+                        continue
 
                 if new_content is not None:
                     new_content.append(block)
                 if message.id:
                     seen_pixel_msg_ids.add(message.id)
-                if sha is not None:
-                    latest_pixel_frame[stream_key] = (sha, message.id)
-                else:
-                    # An unhashed pixel-bearing capture on the same stream
-                    # supersedes any earlier hash so a later frame cannot match
-                    # across unknown intermediate pixels.
-                    latest_pixel_frame.pop(stream_key, None)
+                latest_pixel_frame[stream_key] = (sha, message.id, block)
 
             if new_content is not None:
                 copied = message.model_copy(update={"content": new_content})
@@ -26894,11 +26940,16 @@ class Session:
                 # operator never asked for, caused by a call that produced
                 # nothing. Excluded here so both halves of the pair leave
                 # together, exactly as they would if the call had never run.
+                if isinstance(event, TurnStartEvent):
+                    self._in_turn_keepalive_anchor_mono = time.monotonic()
+                    self._in_turn_keepalive_pings_sent = 0
                 if isinstance(event, (ToolExecutionStartEvent, ToolExecutionEndEvent)):
                     if event.tool_name != "no_reply":
                         self._turn_tool_calls += 1
                 if isinstance(event, ToolExecutionStartEvent):
                     self._turn_tool_args[event.tool_call_id] = dict(event.args or {})
+                    if self._in_turn_keepalive_anchor_mono is None:
+                        self._in_turn_keepalive_anchor_mono = time.monotonic()
                     was_empty = not self._in_turn_active_tools
                     self._in_turn_active_tools.add(event.tool_call_id)
                     if was_empty and (
@@ -35145,6 +35196,26 @@ class Session:
         if task is not None and not task.done():
             task.cancel()
 
+    def _in_turn_keepalive_next_delay_s(self) -> float:
+        """Remaining delay before the next in-turn keep-alive ping.
+
+        Anchored to the turn's actual start timestamp (or the most recent
+        successful keep-alive ping in this turn) rather than resetting to a
+        fresh full interval on every ``ToolExecutionStartEvent``, so slow
+        assistant streams and sequential tool calls that briefly empty
+        ``_in_turn_active_tools`` cannot silently cross the 240-300 s Anthropic
+        5m cache cliff. Clamped to ``[min(1.0, interval_s), interval_s]`` so
+        overdue turns ping promptly without busy-looping while sub-second unit
+        test intervals keep their exact cadence.
+        """
+        interval_s = self._in_turn_keepalive_interval_s()
+        anchor = getattr(self, "_in_turn_keepalive_anchor_mono", None)
+        if anchor is None:
+            return interval_s
+        elapsed = max(0.0, time.monotonic() - anchor)
+        floor_s = min(1.0, interval_s)
+        return max(floor_s, min(interval_s, interval_s - elapsed))
+
     def _maybe_start_in_turn_keepalive(self) -> None:
         """Start the bounded in-turn prompt-cache keep-alive loop if eligible.
 
@@ -35156,6 +35227,10 @@ class Session:
         if self._disposed or self._in_turn_keepalive_aborted():
             return
         if self._in_turn_keepalive_task is not None and not self._in_turn_keepalive_task.done():
+            return
+        if int(getattr(self, "_in_turn_keepalive_pings_sent", 0)) >= (
+            self._in_turn_keepalive_max_pings()
+        ):
             return
         if self._active_fallback is not None:
             return
@@ -35219,6 +35294,8 @@ class Session:
         """
         if clear_tools:
             self._in_turn_active_tools.clear()
+            self._in_turn_keepalive_anchor_mono = None
+            self._in_turn_keepalive_pings_sent = 0
         signal = self._in_turn_keepalive_signal
         self._in_turn_keepalive_signal = None
         if signal is not None:
@@ -35243,8 +35320,9 @@ class Session:
 
         try:
             max_pings = self._in_turn_keepalive_max_pings()
-            for ping_idx in range(max_pings):
-                await asyncio.sleep(self._in_turn_keepalive_interval_s())
+            start_idx = int(getattr(self, "_in_turn_keepalive_pings_sent", 0))
+            for ping_idx in range(start_idx, max_pings):
+                await asyncio.sleep(self._in_turn_keepalive_next_delay_s())
                 if (
                     self._disposed
                     or self._in_turn_keepalive_aborted()
@@ -35314,6 +35392,8 @@ class Session:
                     return
                 sig = AbortSignal()
                 self._in_turn_keepalive_signal = sig
+                ping_started = time.monotonic()
+                self._in_turn_keepalive_pings_sent = ping_idx + 1
                 try:
                     usage = await asyncio.wait_for(
                         self._cache_keepalive_ping(signal=sig),
@@ -35321,6 +35401,7 @@ class Session:
                     )
                 except TimeoutError:
                     sig.abort("in-turn keepalive timeout")
+                    self._in_turn_keepalive_pings_sent = max_pings
                     logger.info(
                         "in-turn cache keep-alive ping %d: timed out; stopping",
                         ping_idx + 1,
@@ -35330,6 +35411,7 @@ class Session:
                     if self._in_turn_keepalive_signal is sig:
                         self._in_turn_keepalive_signal = None
                 if usage is None:
+                    self._in_turn_keepalive_pings_sent = max_pings
                     logger.info(
                         "in-turn cache keep-alive ping %d: no usage reported; stopping",
                         ping_idx + 1,
@@ -35356,6 +35438,7 @@ class Session:
                     else:
                         inp = raw_inp + read + write
                 if inp <= 0:
+                    self._in_turn_keepalive_pings_sent = max_pings
                     logger.info(
                         "in-turn cache keep-alive ping %d: no usage reported; stopping",
                         ping_idx + 1,
@@ -35368,6 +35451,10 @@ class Session:
                     inp,
                 )
                 if read < inp * 0.5:
+                    # Exhaust the turn's keep-alive budget so a subsequent
+                    # sequential tool in this same turn never restarts the loop
+                    # and fires a second cold-write ping after 1.0 s.
+                    self._in_turn_keepalive_pings_sent = max_pings
                     logger.info(
                         "in-turn cache keep-alive ping %d: low cache read (%d/%d); stopping",
                         ping_idx + 1,
@@ -35375,9 +35462,14 @@ class Session:
                         inp,
                     )
                     break
+                # Anchor the next interval to when this successful ping refreshed
+                # the warm prefix so any later sequential tool call computes its
+                # remaining TTL accurately rather than sleeping a stale offset.
+                self._in_turn_keepalive_anchor_mono = ping_started
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 - must never fail or delay the live tool turn
+            self._in_turn_keepalive_pings_sent = self._in_turn_keepalive_max_pings()
             logger.debug("in-turn cache keep-alive ping failed; stopping", exc_info=True)
         finally:
             if self._in_turn_keepalive_task is asyncio.current_task():
@@ -36061,7 +36153,8 @@ class Session:
         swept_by_id = {m.id: m for m in swept if m.id}
         positions_by_msg: dict[str, set[int]] = {}
         matched_keys: list[tuple[str, int]] = []
-        for (msg_id, pos), (scope, stream_id, anchor_id) in list(elisions.items()):
+        for (msg_id, pos), entry in list(elisions.items()):
+            scope, stream_id, anchor_id = entry[0], entry[1], entry[2]
             if (anchor_id, scope, stream_id) not in pruned_anchors:
                 continue
             # Never mutate messages behind Radient Saver's frozen frontier.

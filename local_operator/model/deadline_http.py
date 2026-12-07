@@ -122,7 +122,7 @@ class _ListingDeadlinePool(httpcore.ConnectionPool):
         super().__init__(ssl_context=self._ssl_context, network_backend=self._backend)
         # Security routing must match the client's actual mount precedence,
         # not an approximate NO_PROXY parser. HTTPX has no public equivalent:
-        # isolate its supported 0.27/0.28 compatibility seam here and test route
+        # isolate its supported 0.27-0.29 compatibility seam here and test route
         # parity before widening the declared version range.
         self._routes = sorted(
             (URLPattern(pattern), proxy) for pattern, proxy in get_environment_proxies().items()
@@ -181,7 +181,7 @@ class _ListingDeadlinePool(httpcore.ConnectionPool):
 class ListingDeadlineTransport(httpx.HTTPTransport):
     """Keep the standard HTTPX transport hook while bounding network work.
 
-    HTTPX 0.27/0.28 delegates its standard handle_request/close/context methods
+    HTTPX 0.27-0.29 delegates its standard handle_request/close/context methods
     to one _pool. Construct that pool ONCE here, rather than modifying a
     borrowed client or bypassing HTTPTransport.handle_request. Embedders and
     offline fixtures patching that established hook must still intercept every
