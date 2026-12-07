@@ -6546,9 +6546,10 @@ class _Walker:
             return pairs
         iterations = self._iterations(link) if loop_refs else None
         if iterations is None or not pointee_refs <= loop_refs:
-            path, _ = _absolute(link.text, self.state.cwd)
-            if path is not None:
-                self.linked.add(os.path.dirname(path.rstrip("/")) or "/")
+            if not link.opaque and OPAQUE_MARK not in link.text:
+                path, _ = _absolute(link.text, self.state.cwd)
+                if path is not None:
+                    self.linked.add(os.path.dirname(path.rstrip("/")) or "/")
             return pairs
         pairs.extend((_fan_out(link, v), _fan_out(pointee, v)) for _roots, v in iterations)
         return pairs
@@ -6562,6 +6563,11 @@ class _Walker:
         flags: list[str],
     ) -> None:
         """One ``ln -s`` link (one loop iteration's, see :meth:`_loop_links`)."""
+        # An opaque destination is already tracked via ``_note_opaque_link``
+        # (``opaque_linked``); never pass symbolic ``OPAQUE_MARK`` text into
+        # filesystem lookups or ``self.linked``/``self.named``.
+        if link.opaque or OPAQUE_MARK in link.text:
+            return
         path, _ = _absolute(link.text, self.state.cwd)
         if path is not None:
             self.linked.add(path.rstrip("/"))
@@ -6768,17 +6774,59 @@ class _Walker:
         operands = _plain_operands(args, _LN_FLAGS)
         dest = _cluster_value(args, "t", "--target-directory")
         if dest:
-            sources, link = operands, dest[0].text
+            sources, link_word = operands, dest[0]
         elif len(operands) >= 2:
-            sources, link = operands[:-1], operands[-1].text
+            sources, link_word = operands[:-1], operands[-1]
         else:
-            sources, link = operands, "."
-        link_abs, _ = _absolute(link, st.cwd)
+            sources, link_word = operands, Expanded(text=".")
+        if link_word.opaque or OPAQUE_MARK in link_word.text:
+            # Never pass symbolic ``OPAQUE_MARK`` text to filesystem lookups or
+            # emit a literal ``Target`` with embedded NUL. Preserve known
+            # absolute pointees, NUL-free lexical cancellations, and an opaque
+            # ``_target`` for remaining symbolic/climbing paths; explicit
+            # force/backup to an opaque destination ranks as an overwrite.
+            _, ln_flags = _operands(args, _LN_FLAGS.values)
+            if any(
+                f in ("--force", "--backup")
+                or f.startswith("--backup=")
+                or _short_has(f, "f", _LN_FLAGS)
+                or _short_has(f, "b", _LN_FLAGS)
+                for f in ln_flags
+            ):
+                self._add(link_word, "overwrite", "ln")
+            link_lex = _joined(link_word.text, st.cwd)
+            for w in sources:
+                if not w.text or w.opaque or OPAQUE_MARK in w.text:
+                    continue
+                if w.text.startswith("/"):
+                    self.result.touched.append(
+                        Target(path=os.path.normpath(w.text), op="touch", program="ln")
+                    )
+                    continue
+                if link_lex is None:
+                    continue
+                base_lex = link_lex if dest else os.path.dirname(link_lex)
+                raw = os.path.join(base_lex, w.text)
+                norm = os.path.normpath(raw)
+                if OPAQUE_MARK not in norm:
+                    self.result.touched.append(Target(path=norm, op="touch", program="ln"))
+                if OPAQUE_MARK in norm or ".." in w.text.split("/"):
+                    sym = raw if OPAQUE_MARK in raw else os.path.join(link_lex, w.text)
+                    opaque_word = Expanded(
+                        text=sym,
+                        opaque=True,
+                        opaque_contained=False,
+                        empty=link_word.empty,
+                        refs=link_word.refs,
+                    )
+                    self.result.touched.append(_target(opaque_word, "touch", "ln", st))
+            return
+        link_abs, _ = _absolute(link_word.text, st.cwd)
         if link_abs is None:
             return
         base = link_abs if (dest or os.path.isdir(link_abs)) else os.path.dirname(link_abs)
         for w in sources:
-            if not w.text or w.opaque:
+            if not w.text or w.opaque or OPAQUE_MARK in w.text:
                 continue
             raw = w.text if w.text.startswith("/") else os.path.join(base, w.text)
             self.result.touched.append(Target(path=os.path.normpath(raw), op="touch", program="ln"))
@@ -7064,7 +7112,9 @@ class _Walker:
         base = self.state.cwd
         if cwd_override is not None:
             base = self._literal_dir(cwd_override)
-            if base is None:
+            if base is None and not (
+                len(args) >= 2 and args[0].text == "worktree" and args[1].text in ("add", "remove")
+            ):
                 return
         if args[0].text == "clone":
             operands, _ = _operands(args[1:], _GIT_CLONE_VALUE_FLAGS)
@@ -7089,9 +7139,20 @@ class _Walker:
             return
         sub = args[1].text
         if sub == "add":
-            operands, _ = _operands(args[2:], _GIT_WORKTREE_ADD_VALUE_FLAGS)
+            operands, flags = _operands(args[2:], _GIT_WORKTREE_ADD_VALUE_FLAGS)
             if operands:
-                self._create("worktree", operands[0], base, cwd_fan=cwd_override is None)
+                if base is not None:
+                    self._create("worktree", operands[0], base, cwd_fan=cwd_override is None)
+                forced = _has_short(flags, "fB") or any(_is_force_abbrev(f) for f in flags)
+                if forced and (base is None or operands[0].opaque):
+                    saved = self.state.cwd
+                    self.state.cwd = base
+                    try:
+                        self._add(operands[0], "overwrite", "git worktree add")
+                        if base is None and cwd_override is not None:
+                            self._add(cwd_override, "overwrite", "git worktree add")
+                    finally:
+                        self.state.cwd = saved
         elif sub == "remove":
             operands, flags = _operands(args[2:])
             # git's parse-options accepts any unique prefix of a long option,
@@ -7405,6 +7466,8 @@ class _Walker:
         words are literal and ``link`` itself becomes the link: not ``-t``, and
         not an existing directory unless ``-n``/``-T`` (otherwise the link is
         made INSIDE it). Anything else stays unknown, which ranks HIGH."""
+        if link.opaque or OPAQUE_MARK in link.text:
+            return
         path, _ = _absolute(link.text, self.state.cwd)
         if path is None:
             return
@@ -8936,9 +8999,11 @@ def _flag_value(args: list[Expanded], short: str, long: str) -> list[Expanded]:
         if (t == long or (short and t == short)) and k + 1 < len(args):
             out.append(args[k + 1])
         elif t.startswith(long + "="):
-            out.append(Expanded(text=t.split("=", 1)[1], empty=w.empty))
+            val = t.split("=", 1)[1]
+            out.append(Expanded(text=val, empty=w.empty, opaque=w.opaque or OPAQUE_MARK in val))
         elif short and t.startswith(short) and len(t) > len(short) and not t.startswith("--"):
-            out.append(Expanded(text=t[len(short) :], empty=w.empty))
+            val = t[len(short) :]
+            out.append(Expanded(text=val, empty=w.empty, opaque=w.opaque or OPAQUE_MARK in val))
     return out
 
 
@@ -9296,7 +9361,7 @@ def _cluster_value(args: list[Expanded], letter: str, long: str) -> list[Expande
             continue
         rest = t[1:].split(letter, 1)[1]
         if rest:
-            out.append(Expanded(text=rest, empty=w.empty))
+            out.append(Expanded(text=rest, empty=w.empty, opaque=w.opaque or OPAQUE_MARK in rest))
         elif k + 1 < len(args):
             out.append(args[k + 1])
     return out
