@@ -158,9 +158,9 @@ _RETRY_ALONE_HOLD_CODES = frozenset(
         "bounce_without_category",
         # B4b: a converted work-scope bounce is the message's own doing too.
         "work_scope_hold",
-        # Message-specific conflict or per-message screener failure: never batch
-        # with innocent neighbours.
-        "write_once_conflict",
+        # Per-message terminal screener failure: never batch with innocent
+        # neighbours. ``write_once_conflict`` is server-state-driven (not
+        # content-poisoning) and intentionally stays batchable when no_batch=0.
         "screening_failed",
     }
 )
