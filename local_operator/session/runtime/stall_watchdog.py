@@ -734,6 +734,7 @@ store were ``kind=daemon`` when this was written.
 from __future__ import annotations
 
 import faulthandler
+import inspect
 import logging
 import os
 import signal
@@ -4881,7 +4882,13 @@ def _scan_both(
     held: dict[int, Path] = {}
 
     if pids is not None:
-        target_pids = [int(p) for p in dict.fromkeys(pids) if isinstance(p, int) and p > 0]
+        # Exclude `bool` before deduplicating (`True == 1` in Python dicts) so
+        # `pids=[True]` never probes PID 1 while `pids=[True, 1]` still keeps PID 1.
+        target_pids = list(
+            dict.fromkeys(
+                int(p) for p in pids if isinstance(p, int) and not isinstance(p, bool) and p > 0
+            )
+        )
         if not target_pids:
             return fired, held
         for base in bases:
@@ -4945,6 +4952,35 @@ def _scan_marked(
 _default_scan_marked = _scan_marked
 
 
+def _call_scan_marked(
+    directory: Path | None,
+    *,
+    held_only: bool,
+    pids: Iterable[int] | None = None,
+) -> dict[int, Path]:
+    """Invoke ``_scan_marked`` while preserving legacy 2-arg monkeypatch seams."""
+    if _scan_marked is _default_scan_marked:
+        return _scan_marked(directory, held_only=held_only, pids=pids)
+    try:
+        sig = inspect.signature(_scan_marked)
+    except (TypeError, ValueError):
+        accepts_pids = False
+    else:
+        pids_param = sig.parameters.get("pids")
+        accepts_pids = (
+            pids_param is not None
+            and pids_param.kind
+            in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        ) or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+    if accepts_pids:
+        return _scan_marked(directory, held_only=held_only, pids=pids)
+    result = _scan_marked(directory, held_only=held_only)
+    if pids is not None:
+        allowed = {int(p) for p in pids if isinstance(p, int) and not isinstance(p, bool) and p > 0}
+        return {pid: path for pid, path in result.items() if pid in allowed}
+    return result
+
+
 def scan_dumps(
     directory: Path | None = None,
     *,
@@ -4958,10 +4994,12 @@ def scan_dumps(
     in one pass reads each live candidate file at most once instead of twice.
     """
     if _scan_marked is not _default_scan_marked:
-        # Preserve test seams that monkeypatch ``_scan_marked`` to redirect stores.
+        # Preserve test seams that monkeypatch ``_scan_marked`` to redirect stores,
+        # including legacy 2-arg stubs that only accept ``(directory, *, held_only)``.
+        pid_filter = tuple(pids) if pids is not None else None
         return (
-            _scan_marked(directory, held_only=False, pids=pids),
-            _scan_marked(directory, held_only=True, pids=pids),
+            _call_scan_marked(directory, held_only=False, pids=pid_filter),
+            _call_scan_marked(directory, held_only=True, pids=pid_filter),
         )
     return _scan_both(directory, pids=pids, check_held=True)
 
@@ -4984,7 +5022,7 @@ def held_dumps(
     publish site needs for the liveness fence: a held dump's mtime is whether it
     belongs to the life in front of the reader at all (QA round 1, Q-2).
     """
-    return _scan_marked(directory, held_only=True, pids=pids)
+    return _call_scan_marked(directory, held_only=True, pids=pids)
 
 
 def held_pids(
@@ -5126,7 +5164,7 @@ def fired_dumps(
     call would re-glob and re-read every store once per session on a surface that
     renders every row.
     """
-    return _scan_marked(directory, held_only=False, pids=pids)
+    return _call_scan_marked(directory, held_only=False, pids=pids)
 
 
 def fired_pids(

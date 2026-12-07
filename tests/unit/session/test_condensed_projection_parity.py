@@ -34,6 +34,8 @@ from local_operator.session.condensed_projection import (
     collapse_plan,
     durable_record_from_entry,
     fold_runs,
+    internal_episode_boundary,
+    internal_episode_pins,
     latch_folded_runs,
     normalize_intent,
     owns_material_artifact,
@@ -2246,3 +2248,106 @@ def test_queued_local_and_relayed_asks_stay_visible_and_split_tool_groups() -> N
         CondenseRecord(kind="peer", id="p-2", ts=float(_TS + 2), body="hey", sender=PeerSender()),
     ]
     assert quiet_groups_of(peer_with_ask) == []
+
+
+def test_internal_episode_boundary_keeps_non_queued_asks_collapsed_and_pins_queued_asks() -> None:
+    """Inside internal episodes, only queued asks are boundaries; withdrawn,
+    remote-resurfaced, and non-error refused ``ask`` calls stay collapsed."""
+
+    def _ask_rec(entry_id: str, call_id: str, details: dict[str, Any], seq: int) -> CondenseRecord:
+        rec = durable_record_from_entry(
+            {
+                "id": entry_id,
+                "ts": 1_700_000_000.0 + seq,
+                "type": "message",
+                "payload": {
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "tool_name": "ask",
+                    "is_error": False,
+                    "content": [{"type": "text", "text": "ok"}],
+                    "provider_payload": {"details": details},
+                },
+            },
+            seq=seq,
+        )
+        assert rec is not None
+        return rec
+
+    withdrawn_ask = _ask_rec("e-wd", "c-wd", {"ask_id": "a-wd1", "status": "withdrawn"}, 2)
+    remote_resurface = _ask_rec(
+        "e-rem",
+        "c-rem",
+        {"status": "resurfaced", "relay": {"session_id": "s", "ask_id": "a", "remote": True}},
+        3,
+    )
+    refused_ask = _ask_rec("e-ref", "c-ref", {"ask_id": "a-ref1", "refused": True}, 4)
+    local_queued = _ask_rec("e-q", "c-q", {"ask_id": "a-q1", "status": "queued"}, 5)
+    relayed_queued = _ask_rec(
+        "e-rq",
+        "c-rq",
+        {"ask_id": "a-rq1", "status": "queued", "relay": {"session_id": "s", "ask_id": "a"}},
+        6,
+    )
+
+    for non_queued in (withdrawn_ask, remote_resurface, refused_ask):
+        assert non_queued.is_queued_ask is False
+        assert internal_episode_boundary(non_queued) is False
+
+        episode = [
+            CondenseRecord(kind="user", id="u-0", ts=float(_TS), text="Watch peers"),
+            CondenseRecord(
+                kind="peer", id="p-0", ts=float(_TS + 1), body="ping", sender=PeerSender()
+            ),
+            non_queued,
+            _fold_tool("t-bash", 10, "bash"),
+            CondenseRecord(
+                kind="assistant",
+                id="a-0",
+                ts=float(_TS + 20),
+                text="Handled.",
+                streaming=False,
+                stop_reason="stop",
+            ),
+        ]
+        assert internal_episode_pins(episode) == set()
+        rows = build_rows(episode)
+        plan = collapse_plan(rows, live=False, mode="by-turn")
+        collapsed_segs = [seg for run in plan.runs for seg in run.segments if seg.collapsed]
+        assert [[r.record.id for r in seg.rows] for seg in collapsed_segs] == [
+            ["p-0", non_queued.id, "t-bash"]
+        ]
+
+    for queued in (local_queued, relayed_queued):
+        assert queued.is_queued_ask is True
+        assert internal_episode_boundary(queued) is True
+
+        episode = [
+            CondenseRecord(kind="user", id="u-0", ts=float(_TS), text="Watch peers"),
+            CondenseRecord(
+                kind="peer", id="p-0", ts=float(_TS + 1), body="ping", sender=PeerSender()
+            ),
+            queued,
+            _fold_tool("t-bash", 10, "bash"),
+            CondenseRecord(
+                kind="assistant",
+                id="a-0",
+                ts=float(_TS + 20),
+                text="Handled.",
+                streaming=False,
+                stop_reason="stop",
+            ),
+        ]
+        assert internal_episode_pins(episode) == {2}
+        rows = build_rows(episode)
+        plan = collapse_plan(rows, live=False, mode="by-turn")
+        hidden = {
+            row.record.id
+            for run in plan.runs
+            for seg in run.segments
+            if seg.collapsed
+            for row in seg.rows
+        }
+        visible = [r.record.id for r in rows if r.record.id not in hidden]
+        assert queued.id in visible
+        assert "t-bash" in hidden

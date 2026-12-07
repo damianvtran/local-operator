@@ -1253,17 +1253,12 @@ def internal_episode_boundary(record: CondenseRecord) -> bool:
     if record.kind == "notice":
         return not is_internal_episode_origin(record)
     if record.kind == "tool":
-        # Individual failed/stopped/never-sent tool calls (including refused or
-        # errored `ask` calls) roll up inside their tool group rather than
-        # popping out and splitting one continuous tool run. Queued local and
-        # relayed asks stay pinned inline via `is_queued_ask`.
-        return record.is_queued_ask or (
-            record.tool_name == "ask"
-            and not record.is_error
-            and not record.stopped
-            and not record.never_sent
-            and record.not_run_reason is None
-        )
+        # Individual failed/stopped/never-sent/non-queued tool calls (including
+        # errored, refused, withdrawn, or remote-resurfaced `ask` calls) roll up
+        # inside their tool group rather than popping out and splitting one
+        # continuous tool run. Queued local and relayed asks stay pinned inline
+        # via `is_queued_ask`.
+        return record.is_queued_ask
     return stays_visible_while_collapsed(record)
 
 
@@ -3415,6 +3410,11 @@ def _project_mode_segments(
                     and raw.record.kind == "assistant"
                     and not paints_something(raw.record)
                     and raw.record.calls_tools
+                    # Skip owners already emitted verbatim in `visible_seqs` (e.g. a
+                    # mixed parallel batch `assistant(tool_calls=[read, ask])` where the
+                    # pinned `ask` keeps the assistant row visible for `argsByCall`) so
+                    # the assistant row never overlaps `entries` and `collapsed_segments`.
+                    and raw.seq not in visible_seqs
                 ):
                     if not seg_call_ids or any(
                         cid in seg_call_ids for cid in raw.declared_call_ids

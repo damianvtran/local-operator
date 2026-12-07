@@ -973,3 +973,35 @@ def test_fires_and_streaming_classifier_match_across_chunk_boundaries(tmp_path: 
         False,
         False,
     )
+
+
+def test_scan_dumps_excludes_bool_pids_and_supports_legacy_two_arg_scan_marked_seam(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``pids`` filtering excludes booleans (``True != PID 1``), and monkeypatching a
+    legacy 2-arg ``_scan_marked(directory, *, held_only)`` seam still works cleanly."""
+    logs = tmp_path / "logs"
+    dump_pid1 = _held_dump(logs, 1, fired_mono=10_000.0, deadline_mono=10_001.0)
+    dump_7001 = _held_dump(logs, 7001, fired_mono=10_000.0, deadline_mono=10_001.0)
+    dump_7002 = _held_dump(logs, 7002, fired_mono=10_000.0, deadline_mono=10_000.0 + 3600.0)
+
+    # Booleans must never be coerced into PID 1, while [True, 1] still preserves PID 1.
+    assert stall_watchdog.scan_dumps(logs, pids=[True, False, 0, -5]) == ({}, {})
+    assert stall_watchdog.scan_dumps(logs, pids=[True, 1]) == ({1: dump_pid1}, {1: dump_pid1})
+
+    # Legacy 2-arg `_scan_marked(directory, *, held_only)` stub without `pids`.
+    calls: list[tuple[Path | None, bool]] = []
+
+    def _legacy_scan_marked(directory: Path | None, *, held_only: bool) -> dict[int, Path]:
+        calls.append((directory, held_only))
+        if held_only:
+            return {7001: dump_7001}
+        return {7001: dump_7001, 7002: dump_7002}
+
+    monkeypatch.setattr(stall_watchdog, "_scan_marked", _legacy_scan_marked)
+    fired, held = stall_watchdog.scan_dumps(logs, pids=(p for p in (7001,)))
+    assert fired == {7001: dump_7001}
+    assert held == {7001: dump_7001}
+    assert calls == [(logs, False), (logs, True)]
+    assert stall_watchdog.fired_dumps(logs, pids=(7002,)) == {7002: dump_7002}
+    assert stall_watchdog.held_dumps(logs, pids=(7002,)) == {}
