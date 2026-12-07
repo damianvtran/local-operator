@@ -25,7 +25,12 @@ from typing import Any
 
 import pytest
 
-from local_operator.guardrails.check import CallContext
+from local_operator.guardrails.check import (
+    BUILTIN_JUDGE,
+    BUILTIN_REFUSE_CREDENTIAL,
+    BUILTIN_REFUSE_CRITICAL,
+    CallContext,
+)
 from local_operator.guardrails.classify import Risk, classify_bash
 from local_operator.guardrails.preview import preview_tool_call
 from local_operator.guardrails.resolve import OPAQUE_MARK, Resolution, resolve_command
@@ -713,3 +718,129 @@ def test_opaque_link_masks_credential_path_without_misaligned_refs(
     for t in cred_touches:
         assert t.path is None or str(cred_path) not in t.path
         assert t.raw_path is None or str(cred_path) not in t.raw_path
+
+
+@pytest.mark.parametrize(
+    ("cmd_template", "expected_risk", "expected_effect", "expected_action", "expected_judges"),
+    [
+        (
+            (
+                'read -r p <<< "a/b"; '
+                'ln -s ../../../.local-operator/team_bridge/responders.yaml "$HOME/work/$p"'
+            ),
+            Risk.CRITICAL,
+            BUILTIN_REFUSE_CRITICAL,
+            "refuse",
+            0,
+        ),
+        (
+            (
+                'read -r p <<< "a/b/c"; '
+                'ln -s ../../../../.local-operator/team_bridge/responders.yaml "$HOME/work/$p/link"'
+            ),
+            Risk.CRITICAL,
+            BUILTIN_REFUSE_CRITICAL,
+            "refuse",
+            0,
+        ),
+        (
+            'read -r p <<< "b/c"; ln -s ../../../team_bridge/responders.yaml "{state}/a/$p"',
+            Risk.CRITICAL,
+            BUILTIN_REFUSE_CRITICAL,
+            "refuse",
+            0,
+        ),
+        (
+            (
+                'read -r p <<< "a/b"; '
+                'ln -s ../../../.local-operator/sessions/{other}/transcript.jsonl "$HOME/work/$p"'
+            ),
+            Risk.HIGH,
+            BUILTIN_JUDGE,
+            "allow",
+            1,
+        ),
+        (
+            'read -r p <<< "b/c"; ln -s ../../.. "{state}/team_bridge/a/$p"',
+            Risk.CRITICAL,
+            BUILTIN_REFUSE_CRITICAL,
+            "refuse",
+            0,
+        ),
+    ],
+)
+def test_opaque_link_multi_segment_dotdot_climbs_are_bounded_and_blocked(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cmd_template: str,
+    expected_risk: Risk,
+    expected_effect: str,
+    expected_action: str,
+    expected_judges: int,
+) -> None:
+    home, state, pad, env = _isolated_env(tmp_path, monkeypatch)
+    cmd = cmd_template.format(home=home, state=state, other=OTHER)
+    _assert_no_nul_in_resolution(resolve_command(cmd, cwd=str(home), home=str(home), env=env))
+    verdict = classify_bash(cmd, cwd=str(home), env=env, scratchpad=str(pad), session_id=SID)
+    assert verdict.risk is expected_risk
+
+    judge_calls: list[str] = []
+
+    async def _denying_judge(_system: str, prompt: str) -> str:
+        judge_calls.append(prompt)
+        return "BLOCK: synthetic denying judge"
+
+    preview, result = asyncio.run(_dispatch_bash(cmd, cwd=home, judge=_denying_judge))
+    assert preview.action == expected_action
+    assert preview.builtin_effect == expected_effect
+    assert preview.builtin_risk == expected_risk.name
+    assert result.is_error
+    assert len(judge_calls) == expected_judges
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        'read -r p <<< "a"; gln -sft"sub/$GOOGLE_APPLICATION_CREDENTIALS/$p" ../../other',
+        (
+            'read -r p <<< "a"; '
+            'gln -sf --target-directory="sub/$GOOGLE_APPLICATION_CREDENTIALS/$p" ../../other'
+        ),
+    ],
+)
+def test_glued_ln_target_directory_preserves_credential_refs_without_leak(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cmd: str
+) -> None:
+    home, _state, _pad, env = _isolated_env(tmp_path, monkeypatch)
+    cred_dir = home / "keys"
+    cred_dir.mkdir(parents=True)
+    cred_path = cred_dir / "synthetic-sa.json"
+    cred_path.write_text("{}\n")
+    env["GOOGLE_APPLICATION_CREDENTIALS"] = str(cred_path)
+    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(cred_path))
+
+    res = resolve_command(cmd, cwd=str(home), home=str(home), env=env)
+    _assert_no_nul_in_resolution(res)
+    assert any(
+        t.program == "ln" and t.op == "overwrite" and t.credential_derived for t in res.targets
+    )
+    assert any(t.program == "ln" and t.op == "touch" and t.credential_derived for t in res.touched)
+    for t in (*res.targets, *res.touched):
+        assert t.path is None or str(cred_path) not in t.path
+        assert t.raw_path is None or str(cred_path) not in t.raw_path
+        assert t.pattern is None or str(cred_path) not in t.pattern
+
+    judge_calls: list[str] = []
+
+    async def _denying_judge(_system: str, prompt: str) -> str:
+        judge_calls.append(prompt)
+        return "BLOCK: unexpected judge call"
+
+    preview, result = asyncio.run(_dispatch_bash(cmd, cwd=home, judge=_denying_judge))
+    assert preview.action == "refuse"
+    assert preview.builtin_effect == BUILTIN_REFUSE_CREDENTIAL
+    assert result.is_error
+    assert judge_calls == []
+    output = "\n".join(c.text for c in result.content if hasattr(c, "text"))
+    assert str(cred_path) not in output
+    assert str(cred_path) not in str(preview)

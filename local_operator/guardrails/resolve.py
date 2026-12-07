@@ -6873,16 +6873,23 @@ class _Walker:
                 if OPAQUE_MARK in link_lex and ".." in w.text.split("/"):
                     parts = os.path.normpath(w.text).split("/")
                     idx = next((k for k, p in enumerate(parts) if p != ".."), len(parts))
-                    if 0 < idx < len(parts):
+                    if idx > 0:
+                        # An opaque component can hold multiple segments (e.g.
+                        # ``p="a/b"``), so a leading ``..`` climb can exit
+                        # ``prefix`` at any height ``0..min(idx, depth)`` —
+                        # including a pure ``../..`` climb with empty tail.
                         prefix = link_lex[: link_lex.index(OPAQUE_MARK)]
                         prefix = prefix[: prefix.rfind("/") + 1] if "/" in prefix else ""
                         if prefix:
-                            cand = os.path.normpath(os.path.join(prefix, *parts[idx:]))
-                            if OPAQUE_MARK not in cand and cand not in seen_norms:
-                                seen_norms.add(cand)
-                                self.result.touched.append(
-                                    Target(path=cand, op="touch", program="ln")
+                            for up in range(min(idx, prefix.count("/")) + 1):
+                                cand = os.path.normpath(
+                                    os.path.join(prefix, *([".."] * up), *parts[idx:])
                                 )
+                                if OPAQUE_MARK not in cand and cand not in seen_norms:
+                                    seen_norms.add(cand)
+                                    self.result.touched.append(
+                                        Target(path=cand, op="touch", program="ln")
+                                    )
                 if need_opaque:
                     sym = sym_raw if sym_raw is not None else os.path.join(link_lex, w.text)
                     opaque_word = Expanded(
@@ -8848,6 +8855,23 @@ _LN_ADDITIVE_LONGS = frozenset(
 )
 
 
+def _slice_expanded(w: Expanded, offset: int) -> Expanded:
+    """Slice ``w.text[offset:]``, shifting contained ``refs`` spans by ``-offset``."""
+    val = w.text[offset:]
+    refs = [
+        (name, ts - offset, te - offset, ps, pe, quoted)
+        for name, ts, te, ps, pe, quoted in w.refs
+        if ts >= offset
+    ]
+    return Expanded(
+        text=val,
+        empty=list(w.empty),
+        opaque=w.opaque or OPAQUE_MARK in val,
+        opaque_contained=w.opaque_contained,
+        refs=refs,
+    )
+
+
 def _parse_ln_args(
     args: list[Expanded],
 ) -> tuple[list[Expanded], list[Expanded], bool, bool]:
@@ -8874,12 +8898,10 @@ def _parse_ln_args(
             ended = True
             continue
         if t.startswith("--"):
-            key, eq, val = t.partition("=")
+            key, eq, _val = t.partition("=")
             if _long_prefixes(key, ("--target-directory",)):
                 if eq:
-                    target_dirs.append(
-                        Expanded(text=val, empty=w.empty, opaque=w.opaque or OPAQUE_MARK in val)
-                    )
+                    target_dirs.append(_slice_expanded(w, len(key) + 1))
                 elif i < len(args):
                     target_dirs.append(args[i])
                     i += 1
@@ -8900,11 +8922,7 @@ def _parse_ln_args(
                 if c == "t":
                     rest = t[j + 2 :]
                     if rest:
-                        target_dirs.append(
-                            Expanded(
-                                text=rest, empty=w.empty, opaque=w.opaque or OPAQUE_MARK in rest
-                            )
-                        )
+                        target_dirs.append(_slice_expanded(w, j + 2))
                     elif i < len(args):
                         target_dirs.append(args[i])
                         i += 1
