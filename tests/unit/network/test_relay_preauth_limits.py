@@ -315,6 +315,13 @@ def test_churn_from_one_source_is_rate_limited_and_another_source_is_not(
     assert net_fixtures.wait_for(
         lambda: bool(_refusals(server, "handshake_source_rate")), timeout_s=5.0
     ), "a connect/close churn past the burst was never throttled"
+    # ``wait_for`` above can take >= 0.5 s under CI load, long enough for
+    # ``PREAUTH_RATE_PER_S`` (2/s) to refill >= 1 token before the probe connects.
+    # Re-drain the bucket immediately before opening ``churned`` and ``other`` so
+    # ``churned`` is queued while the bucket is empty (< 1 token), while ``other``
+    # on ``SECOND_SOURCE`` stays well inside the default 2 s first-byte window.
+    for _ in range(burst + 5):
+        _connect(host, port).close()
     # The churned source is still throttled (an idle probe is dropped at accept,
     # not held for the first-byte window) while a fresh source is held.
     churned = _connect(host, port)
