@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from typing import Any, cast
 
 import pytest
 import tiktoken
@@ -38,6 +39,15 @@ class TestDetectSelfReportedCaveats:
             "I didn\u2019t\nverify the final table formatting.",
             "Changes remain unsaved in the open editor.",
             "One caveat: the exported PDF was not checked.",
+            "The subject looks floating with no shadow.",
+            "The subject is floating/no shadow.",
+            "The audio was partly trimmed at the end.",
+            "The background shows through around the edges.",
+            "The chart still has Q1 proportions.",
+            "The bars still have their stale proportions.",
+            "The pie still has its previous proportions.",
+            "I skipped the second tab because it did not update.",
+            "I couldn't fix the chart overlap.",
         ],
     )
     def test_catches_self_reported_defect_and_unverified_phrases(self, draft: str) -> None:
@@ -52,14 +62,24 @@ class TestDetectSelfReportedCaveats:
             "Completed all requested edits and verified the persisted file on disk.",
             "Updated every formula, recalculated totals, and confirmed all checks pass.",
             "Saved the workbook cleanly with no unsaved changes.",
+            "Saved cleanly with no remaining unsaved changes.",
+            "Exported cleanly without any remaining unsaved work.",
             "Confirmed zero remaining defects and no remaining issues across all outputs.",
             "The status check still shows no errors.",
+            "The script still has its original permissions.",
+            "The paragraphs still have their original formatting.",
+            "The summary cell still shows the expected total.",
+            "The page still displays the updated header.",
             "I did not modify unrelated files in the workspace.",
             "Verified the rendered visual output matches every requirement.",
         ],
     )
     def test_zero_false_positives_on_clean_summaries(self, clean_summary: str) -> None:
         assert detect_self_reported_caveats(clean_summary) == []
+
+    @pytest.mark.parametrize("bad_input", [None, 123, True, ["still looks off"], {"caveat": True}])
+    def test_non_string_inputs_return_empty_without_raising(self, bad_input: Any) -> None:
+        assert detect_self_reported_caveats(cast(str, bad_input)) == []
 
     def test_deduplicates_and_preserves_appearance_order(self) -> None:
         draft = (

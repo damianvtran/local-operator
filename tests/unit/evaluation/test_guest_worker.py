@@ -3777,7 +3777,7 @@ class TestMatchedEvaluationHooks:
             sess: FakeSession, text: str, images: Sequence[ImageContent] | None
         ) -> None:
             del text, images
-            for _ in range(100):
+            for _ in range(200):
                 if sess.steers:
                     break
                 await asyncio.sleep(0.01)
@@ -3796,13 +3796,14 @@ class TestMatchedEvaluationHooks:
             del spec, roots, mode
             yield fake_long
 
-        cfg_long = _base_config(tmp_path / "wrapup_long", wall_s=0.50, verifier_rounds=0)
+        png_payload = _png_bytes(64, 64)
+        cfg_long = _base_config(tmp_path / "wrapup_long", wall_s=3.0, verifier_rounds=0)
         out_long = await run_guest_worker(
             cfg_long,
             session_opener=opener_long,
-            capture_screen_fn=lambda: _png_bytes(640, 480),
-            wrapup_steer_lead_s=0.45,
-            min_wall_for_wrapup_steer_s=0.40,
+            capture_screen_fn=lambda: png_payload,
+            wrapup_steer_lead_s=2.75,
+            min_wall_for_wrapup_steer_s=1.0,
         )
         assert out_long["status"] == "completed"
         assert len(fake_long.steers) == 1
@@ -3832,13 +3833,13 @@ class TestMatchedEvaluationHooks:
             del spec, roots, mode
             yield fake_short
 
-        cfg_short = _base_config(tmp_path / "wrapup_short", wall_s=0.35, verifier_rounds=0)
+        cfg_short = _base_config(tmp_path / "wrapup_short", wall_s=0.80, verifier_rounds=0)
         out_short = await run_guest_worker(
             cfg_short,
             session_opener=opener_short,
-            capture_screen_fn=lambda: _png_bytes(640, 480),
-            wrapup_steer_lead_s=0.30,
-            min_wall_for_wrapup_steer_s=0.40,
+            capture_screen_fn=lambda: png_payload,
+            wrapup_steer_lead_s=0.60,
+            min_wall_for_wrapup_steer_s=1.0,
         )
         assert out_short["status"] == "completed"
         assert fake_short.steers == []
@@ -3855,18 +3856,22 @@ class TestMatchedEvaluationHooks:
 
         unblock_screenshot = threading.Event()
         screenshot_calls = {"n": 0}
+        png_payload = _png_bytes(64, 64)
 
         def hanging_screenshot() -> bytes:
             screenshot_calls["n"] += 1
             if screenshot_calls["n"] == 1:
-                return _png_bytes(640, 480)
+                return png_payload
             unblock_screenshot.wait(timeout=30.0)
-            return _png_bytes(640, 480)
+            return png_payload
+
+        hung_entered = asyncio.Event()
 
         async def hung_prompt(
             sess: FakeSession, text: str, images: Sequence[ImageContent] | None
         ) -> None:
             del sess, text, images
+            hung_entered.set()
             # Deliberately ignore sess.aborted_reason and hang until force-cancelled.
             await asyncio.sleep(60.0)
 
@@ -3885,7 +3890,7 @@ class TestMatchedEvaluationHooks:
 
         cfg = _base_config(
             tmp_path / "hung_teardown",
-            wall_s=0.05,
+            wall_s=0.15,
             verifier_rounds=1,
             max_usd=1.0,
         )
@@ -3906,6 +3911,7 @@ class TestMatchedEvaluationHooks:
             unblock_screenshot.set()
 
         elapsed = time.monotonic() - started
+        assert hung_entered.is_set()
         assert elapsed < 2.0, f"bounded teardown took too long: {elapsed:.2f}s"
         assert fake.aborted_reason == "guest worker wall budget"
         assert outcome["status"] == "wall_timeout"
@@ -3920,3 +3926,224 @@ class TestMatchedEvaluationHooks:
         persisted = json.loads((Path(cfg.output_dir) / "outcome.json").read_text(encoding="utf-8"))
         assert persisted["status"] == "wall_timeout"
         assert persisted["terminal_reason"] == "wall-timeout"
+
+    @pytest.mark.asyncio
+    async def test_cancel_during_initial_screenshot_cancels_wall_and_wrapup_timers(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """MAJOR-1 regression: cancelling while initial screenshot capture is
+        still running must cancel both wall_timer and wrapup_timer cleanly."""
+        import threading
+
+        loop = asyncio.get_running_loop()
+        orig_call_later = loop.call_later
+        created_handles: list[asyncio.TimerHandle] = []
+
+        def tracking_call_later(
+            delay: float, callback: Callable[..., Any], *args: Any, **kwargs: Any
+        ) -> asyncio.TimerHandle:
+            handle = orig_call_later(delay, callback, *args, **kwargs)
+            if getattr(callback, "__name__", "") in {"_on_wall", "_on_wrapup_steer"}:
+                created_handles.append(handle)
+            return handle
+
+        monkeypatch.setattr(loop, "call_later", tracking_call_later)
+
+        in_screenshot = threading.Event()
+        release_screenshot = threading.Event()
+        shot_calls = {"n": 0}
+
+        def slow_initial_screenshot() -> bytes:
+            shot_calls["n"] += 1
+            if shot_calls["n"] == 1:
+                in_screenshot.set()
+                release_screenshot.wait(timeout=10.0)
+            return _png_bytes(640, 480)
+
+        fake = FakeSession(
+            on_prompt=lambda *_a: pytest.fail("prompt must not start after pre-turn cancel")
+        )
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake
+
+        cfg = _base_config(tmp_path / "cancel_init_shot", wall_s=600.0, verifier_rounds=0)
+        task = asyncio.create_task(
+            run_guest_worker(
+                cfg,
+                session_opener=opener,
+                capture_screen_fn=slow_initial_screenshot,
+                teardown_timeout_s=0.1,
+            )
+        )
+        try:
+            for _ in range(200):
+                if in_screenshot.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            assert in_screenshot.is_set()
+            assert len(created_handles) == 2
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            release_screenshot.set()
+
+        assert all(handle.cancelled() for handle in created_handles), created_handles
+        persisted = json.loads((Path(cfg.output_dir) / "outcome.json").read_text(encoding="utf-8"))
+        assert persisted["status"] == "cancelled"
+        assert persisted["terminal_reason"] == "CancelledError"
+
+    def test_synchronous_abort_cancel_of_prompt_task_records_wall_timeout_and_exit_zero(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """MAJOR-2a regression: when session.abort() synchronously cancels
+        prompt_task on the same tick _on_wall() fires (so prompt_task is in
+        done), guest_worker records status='wall_timeout' and CLI exits 0."""
+        import local_operator.evaluation.guest_worker as gw_mod
+
+        prompt_task_ref: dict[str, asyncio.Task[Any] | None] = {"task": None}
+
+        async def blocking_prompt(
+            sess: FakeSession, text: str, images: Sequence[ImageContent] | None
+        ) -> None:
+            del sess, text, images
+            prompt_task_ref["task"] = asyncio.current_task()
+            await asyncio.sleep(30.0)
+
+        class SyncAbortCancelSession(FakeSession):
+            def abort(self, reason: str = "") -> None:
+                super().abort(reason)
+                task = prompt_task_ref["task"]
+                if task is not None and not task.done():
+                    task.cancel()
+
+        fake = SyncAbortCancelSession(on_prompt=blocking_prompt)
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake
+
+        out_dir = tmp_path / "sync_abort_out"
+        cfg_file = tmp_path / "sync_abort_cli.json"
+        cfg_file.write_text(
+            json.dumps(
+                {
+                    "instruction": "Do the task",
+                    "provider": "anthropic",
+                    "model": "claude-sonnet-4-6",
+                    "output_dir": str(out_dir),
+                    "config_dir": str(tmp_path / "sync_abort_cfg"),
+                    "cwd": str(tmp_path),
+                    "wall_s": 0.20,
+                    "verifier_rounds": 0,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        png_payload = _png_bytes(64, 64)
+        monkeypatch.setattr(gw_mod.sdk, "open_session", opener)
+        monkeypatch.setattr(gw_mod, "capture_screen_local", lambda: png_payload)
+        exit_code = main(["--config", str(cfg_file)])
+        assert exit_code == 0
+        assert prompt_task_ref["task"] is not None
+        assert fake.aborted_reason == "guest worker wall budget"
+        persisted = json.loads((out_dir / "outcome.json").read_text(encoding="utf-8"))
+        assert persisted["status"] == "wall_timeout"
+        assert persisted["terminal_reason"] == "wall-timeout"
+
+    @pytest.mark.asyncio
+    async def test_external_cancel_during_wall_cancel_drain_propagates_cancelled_error(
+        self, tmp_path: Path
+    ) -> None:
+        """MAJOR-2b regression: external task cancellation (SIGTERM) arriving
+        during the post-grace cancel_drain_s await must propagate CancelledError
+        rather than being swallowed."""
+        in_drain = asyncio.Event()
+        release_drain = asyncio.Event()
+
+        async def stubborn_prompt(
+            sess: FakeSession, text: str, images: Sequence[ImageContent] | None
+        ) -> None:
+            del sess, text, images
+            try:
+                # Ignore session.abort() until grace timeout triggers prompt_task.cancel().
+                await asyncio.sleep(60.0)
+            except asyncio.CancelledError:
+                in_drain.set()
+                # Hold briefly inside cleanup so external cancel lands during cancel_drain_s.
+                try:
+                    await asyncio.wait_for(release_drain.wait(), timeout=2.0)
+                except (asyncio.CancelledError, asyncio.TimeoutError):
+                    pass
+                raise
+
+        fake = FakeSession(on_prompt=stubborn_prompt)
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake
+
+        png_payload = _png_bytes(64, 64)
+        cfg = _base_config(tmp_path / "sigterm_drain", wall_s=0.25, verifier_rounds=0)
+        worker_task = asyncio.create_task(
+            run_guest_worker(
+                cfg,
+                session_opener=opener,
+                capture_screen_fn=lambda: png_payload,
+                wall_abort_grace_s=0.05,
+                teardown_timeout_s=2.0,
+            )
+        )
+        try:
+            await asyncio.wait_for(in_drain.wait(), timeout=3.0)
+            worker_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await worker_task
+        finally:
+            release_drain.set()
+
+        persisted = json.loads((Path(cfg.output_dir) / "outcome.json").read_text(encoding="utf-8"))
+        assert persisted["status"] == "cancelled"
+        assert persisted["terminal_reason"] == "CancelledError"
+
+    @pytest.mark.asyncio
+    async def test_wrapup_steer_skips_when_session_is_not_streaming(self, tmp_path: Path) -> None:
+        """MINOR-3 regression: _on_wrapup_steer checks session._is_streaming so
+        a timer firing right at turn completion does not wake an idle session."""
+
+        async def non_streaming_tail(
+            sess: FakeSession, text: str, images: Sequence[ImageContent] | None
+        ) -> None:
+            del text, images
+            # Simulate Session having cleared _is_streaming right before returning,
+            # while remaining inside session.prompt past wrapup_delay (~0.15s).
+            setattr(sess, "_is_streaming", False)
+            await asyncio.sleep(0.35)
+            msg = Message(role="assistant", content=[TextContent(text="Done.")], stop_reason="stop")
+            sess.emit_event(MessageEndEvent(message=msg))
+            sess.emit_event(AgentEndEvent(messages=[msg]))
+
+        fake = FakeSession(on_prompt=non_streaming_tail)
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake
+
+        png_payload = _png_bytes(64, 64)
+        cfg = _base_config(tmp_path / "wrapup_idle", wall_s=3.0, verifier_rounds=0)
+        outcome = await run_guest_worker(
+            cfg,
+            session_opener=opener,
+            capture_screen_fn=lambda: png_payload,
+            wrapup_steer_lead_s=2.85,
+            min_wall_for_wrapup_steer_s=1.0,
+        )
+        assert outcome["status"] == "completed"
+        assert fake.steers == []

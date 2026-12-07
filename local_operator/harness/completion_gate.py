@@ -38,89 +38,166 @@ DEFAULT_MIN_REMAINING_USD = 0.35
 #: tail follow-up stays ultra-concise and never bloats the cached prefix.
 MAX_AUDIT_PROMPT_TOKENS = 140
 
+# Guard for patterns whose negation can include intermediate modifiers
+# (e.g. "no remaining unsaved changes", "without any remaining unsaved work").
+_NEGATED_PREFIX_RE = re.compile(
+    r"\b(?:no|zero|nothing|without|not\s+any|aren't\s+any|are\s+no|is\s+no|free\s+of)\s+"
+    r"(?:(?:any|remaining|other|further|lingering|pending|leftover|open)\s+)*$",
+    re.IGNORECASE,
+)
+
 # Broad, domain-agnostic patterns identifying places where an agent's draft
 # completion summary admits an unresolved fixable defect, unpersisted state,
-# partial edit, or skipped verification. Negative lookbehinds/lookaheads guard
-# clean completions such as "no unsaved changes", "zero remaining defects",
-# "still shows no errors", or "did not modify unrelated files".
-_CAVEAT_PATTERNS: tuple[re.Pattern[str], ...] = (
+# partial edit, or skipped verification. Each entry is ``(pattern, guard_negated)``:
+# when ``guard_negated`` is True, matches immediately preceded by
+# ``_NEGATED_PREFIX_RE`` (such as "no remaining unsaved changes" or "zero
+# remaining defects") are ignored.
+_CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool], ...] = (
     # Lingering visual or rendering defects.
-    re.compile(
-        r"\bstill\s+(?:looks?|appears?|seems?)\s+"
-        r"(?:off|wrong|broken|odd|weird|misaligned|clipped|cut\s+off|truncated|"
-        r"stale|outdated|blank|empty|overlapping|missing|incomplete)\b",
-        re.IGNORECASE,
+    (
+        re.compile(
+            r"\bstill\s+(?:looks?|appears?|seems?)\s+"
+            r"(?:off|wrong|broken|odd|weird|misaligned|clipped|cut\s+off|truncated|"
+            r"stale|outdated|blank|empty|overlapping|missing|incomplete|floating|unnatural)\b",
+            re.IGNORECASE,
+        ),
+        False,
     ),
-    # Stale retained attributes or values ("still have their ...", "still shows ...").
-    re.compile(
-        r"\bstill\s+(?:has|have)\s+(?:its|their)\b",
-        re.IGNORECASE,
+    (
+        re.compile(
+            r"\b(?:looks?\s+(?:floating|off|misaligned|clipped|cut\s+off|unnatural)|"
+            r"floating(?:\s*(?:with|/|,)\s*|\s+without\s+(?:a\s+)?)no\s+shadow|"
+            r"floating\s+without\s+(?:a\s+)?shadow|"
+            r"missing\s+(?:a\s+)?shadow)\b",
+            re.IGNORECASE,
+        ),
+        True,
     ),
-    re.compile(
-        r"\bstill\s+(?:shows?|displays?)\b"
-        r"(?!\s+(?:no|zero)\s+(?:error|issue|warning|problem|defect|failure)s?\b"
-        r"|\s+all\s+(?:tests?|checks?)\s+pass(?:ing|ed)?\b)",
-        re.IGNORECASE,
+    # Stale, outdated, unchanged, or erroneous retained state/values. Requires an
+    # explicit stale/negative indicator (or bleed-through "shows through") so
+    # benign preservation claims like "still has its original permissions" or
+    # "still shows the expected total" do not false-positive.
+    (
+        re.compile(
+            r"\bstill\s+(?:shows?|displays?|has|have|contains?)\s+"
+            r"(?:(?:its|their|the|an?|some)\s+)?"
+            r"(?:old|previous|prior|stale|wrong|incorrect|unchanged|outdated|"
+            r"unupdated|placeholder|broken|blank|empty|missing|overlapping|"
+            r"erroneous|error|q[1-4])\b",
+            re.IGNORECASE,
+        ),
+        False,
+    ),
+    (
+        re.compile(
+            r"\b(?:still\s+)?shows?\s+through\b",
+            re.IGNORECASE,
+        ),
+        True,
+    ),
+    (
+        re.compile(
+            r"\b(?:stayed|remained)\s+"
+            r"(?:stale|unchanged|unupdated|broken|outdated|incomplete|misaligned|off)\b",
+            re.IGNORECASE,
+        ),
+        False,
     ),
     # Explicitly skipped or failed edits/actions (excluding intentional restraint
     # on unrelated/other/existing artifacts).
-    re.compile(
-        r"\b(?:didn't|did\s+not|haven't|have\s+not|couldn't|could\s+not|"
-        r"wasn't\s+able\s+to|was\s+not\s+able\s+to|unable\s+to)\s+"
-        r"(?:add|update|fix|change|modify|include|apply|save|persist|finish|"
-        r"complete|remove|delete|rename|configure|set|enable|disable|install|"
-        r"create|format|adjust|align|render|refresh|reload|recalculate|recompute)\b"
-        r"(?!\s+(?:any\s+)?(?:unrelated|other|existing)\b)",
-        re.IGNORECASE,
+    (
+        re.compile(
+            r"\b(?:didn't|did\s+not|haven't|have\s+not|couldn't|could\s+not|"
+            r"wasn't\s+able\s+to|was\s+not\s+able\s+to|unable\s+to)\s+"
+            r"(?:add|update|fix|change|modify|include|apply|save|persist|finish|"
+            r"complete|remove|delete|rename|configure|set|enable|disable|install|"
+            r"create|format|adjust|align|render|refresh|reload|recalculate|recompute)\b"
+            r"(?!\s+(?:any\s+)?(?:unrelated|other|existing)\b)",
+            re.IGNORECASE,
+        ),
+        False,
+    ),
+    (
+        re.compile(
+            r"\b(?:i\s+)?skipped\s+(?:the|that|this|some|one|a)\s+"
+            r"(?!unrelated\b|optional\b|already[- ]done\b)\w+\b",
+            re.IGNORECASE,
+        ),
+        False,
     ),
     # Changes that failed to propagate or appear.
-    re.compile(
-        r"\b(?:won't|will\s+not|doesn't|does\s+not|didn't|did\s+not)\s+"
-        r"(?:show\s+up|appear|render|reflect|update|save|persist|take\s+effect|apply|reload)\b",
-        re.IGNORECASE,
+    (
+        re.compile(
+            r"\b(?:won't|will\s+not|doesn't|does\s+not|didn't|did\s+not)\s+"
+            r"(?:show\s+up|appear|render|reflect|update|save|persist|take\s+effect|apply|reload)\b",
+            re.IGNORECASE,
+        ),
+        False,
     ),
     # Deliberately abandoned defects ("left it alone", "left them unfixed").
-    re.compile(
-        r"\bleft\s+(?:it|them|that|this|the\s+\w+(?:\s+\w+)?)\s+"
-        r"(?:alone|unfixed|incomplete|unfinished|broken|unverified|unsaved|unpersisted|as[- ]is)\b",
-        re.IGNORECASE,
+    (
+        re.compile(
+            r"\bleft\s+(?:it|them|that|this|the\s+\w+(?:\s+\w+)?)\s+"
+            r"(?:alone|unfixed|incomplete|unfinished|broken|unverified|unsaved|"
+            r"unpersisted|as[- ]is)\b",
+            re.IGNORECASE,
+        ),
+        False,
     ),
-    # Unpersisted / unsaved / unverified state (excluding "no/zero/nothing/without ...").
-    re.compile(
-        r"(?<!\bno\s)(?<!\bzero\s)(?<!\bnothing\s)(?<!\bwithout\s)"
-        r"\b(?:not\s+(?:persisted|saved|committed|applied|written|synced|updated|"
-        r"verified|checked|reflected)|unpersisted|unsaved)\b",
-        re.IGNORECASE,
+    # Unpersisted / unsaved / unverified state (guarded against negated prefixes
+    # like "no remaining unsaved changes" or "without any unsaved edits").
+    (
+        re.compile(
+            r"\b(?:not\s+(?:persisted|saved|committed|applied|written|synced|updated|"
+            r"verified|checked|reflected)|unpersisted|unsaved)\b",
+            re.IGNORECASE,
+        ),
+        True,
     ),
     # Partial completion / partial trimming.
-    re.compile(
-        r"\b(?:only\s+)?partially\s+"
-        r"(?:trimmed|fixed|updated|completed|done|applied|formatted|aligned|"
-        r"migrated|converted|saved|verified|resolved|addressed|implemented|rendered)\b",
-        re.IGNORECASE,
+    (
+        re.compile(
+            r"\b(?:only\s+)?(?:partially|partly)\s+"
+            r"(?:trimmed|fixed|updated|completed|done|applied|formatted|aligned|"
+            r"migrated|converted|saved|verified|resolved|addressed|implemented|rendered)\b",
+            re.IGNORECASE,
+        ),
+        False,
     ),
     # Partial property update ("only their labels changed", "only the title updated").
-    re.compile(
-        r"\bonly\s+(?:their|its|the)\s+\w+\s+(?:changed|updated|(?:was|were)\s+updated)\b",
-        re.IGNORECASE,
+    (
+        re.compile(
+            r"\bonly\s+(?:their|its|the)\s+\w+\s+(?:changed|updated|(?:was|were)\s+updated)\b",
+            re.IGNORECASE,
+        ),
+        False,
     ),
     # Skipped verification or inspection ("didn't verify", "did not scroll", "couldn't verify").
-    re.compile(
-        r"\b(?:didn't|did\s+not|couldn't|could\s+not|haven't|have\s+not|"
-        r"wasn't\s+able\s+to|was\s+not\s+able\s+to|unable\s+to)\s+"
-        r"(?:verify|check|confirm|inspect|validate|scroll|open|view|preview|"
-        r"test|re-?check)\b",
-        re.IGNORECASE,
+    (
+        re.compile(
+            r"\b(?:didn't|did\s+not|couldn't|could\s+not|haven't|have\s+not|"
+            r"wasn't\s+able\s+to|was\s+not\s+able\s+to|unable\s+to)\s+"
+            r"(?:verify|check|confirm|inspect|validate|scroll|open|view|preview|"
+            r"test|re-?check)\b",
+            re.IGNORECASE,
+        ),
+        False,
     ),
     # Explicit caveat or remaining defect callouts.
-    re.compile(
-        r"(?<!\bno\s)(?<!\bzero\s)\b(?:remaining|unresolved|known)\s+"
-        r"(?:caveat|defect|bug|issue|gap|discrepancy|artifact)s?\b",
-        re.IGNORECASE,
+    (
+        re.compile(
+            r"\b(?:remaining|unresolved|known)\s+"
+            r"(?:caveat|defect|bug|issue|gap|discrepancy|artifact)s?\b",
+            re.IGNORECASE,
+        ),
+        True,
     ),
-    re.compile(
-        r"\b(?:one\s+(?:minor\s+)?caveat|caveat\s*:)",
-        re.IGNORECASE,
+    (
+        re.compile(
+            r"\b(?:one\s+(?:minor\s+)?caveat|caveat\s*:)",
+            re.IGNORECASE,
+        ),
+        False,
     ),
 )
 
@@ -133,21 +210,31 @@ def detect_self_reported_caveats(text: str) -> list[str]:
     Returns deduplicated normalized matches in order of detection so callers can
     both tailor the warm audit prompt and record concise telemetry.
     """
-    if not text or not text.strip():
+    if not isinstance(text, str) or not text.strip():
         return []
     # Normalize curly apostrophes and collapse whitespace so line breaks or
     # typographic quotes never defeat matching.
     normalized = _WHITESPACE_RE.sub(" ", text.replace("\u2019", "'").replace("\u2018", "'")).strip()
-    matches: list[tuple[int, str]] = []
-    for pattern in _CAVEAT_PATTERNS:
+    matches: list[tuple[int, int, str]] = []
+    for pattern, guard_negated in _CAVEAT_PATTERNS:
         for match in pattern.finditer(normalized):
+            if guard_negated:
+                prefix = normalized[max(0, match.start() - 40) : match.start()]
+                if _NEGATED_PREFIX_RE.search(prefix) is not None:
+                    continue
             phrase = match.group(0).strip().lower()
             if phrase:
-                matches.append((match.start(), phrase))
-    matches.sort(key=lambda item: item[0])
+                matches.append((match.start(), match.end(), phrase))
+    # Prefer earliest start, then longest span, and drop nested/overlapping
+    # sub-matches (e.g. "looks off" inside "still looks off").
+    matches.sort(key=lambda item: (item[0], -(item[1] - item[0])))
     seen: set[str] = set()
     ordered: list[str] = []
-    for _, phrase in matches:
+    last_end = -1
+    for start, end, phrase in matches:
+        if start < last_end:
+            continue
+        last_end = end
         if phrase not in seen:
             seen.add(phrase)
             ordered.append(phrase)

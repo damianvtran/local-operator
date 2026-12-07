@@ -1902,9 +1902,15 @@ async def run_guest_worker(
             in_active_prompt = False
 
             def _on_wrapup_steer() -> None:
-                # Only steer a currently active turn; calling Session.steer on
-                # an idle session would spawn a new turn during teardown.
-                if wall_fired or not in_active_prompt or not hasattr(session, "steer"):
+                # Only steer a currently active, streaming turn; calling
+                # Session.steer on an idle session (e.g. right as a turn
+                # finishes) would spawn a new turn during teardown.
+                if (
+                    wall_fired
+                    or not in_active_prompt
+                    or not getattr(session, "_is_streaming", True)
+                    or not hasattr(session, "steer")
+                ):
                     return
                 try:
                     try:
@@ -1967,6 +1973,11 @@ async def run_guest_worker(
                     if prompt_task in done:
                         try:
                             prompt_task.result()
+                        except asyncio.CancelledError:
+                            current = asyncio.current_task()
+                            if not wall_fired or (current is not None and current.cancelling() > 0):
+                                raise
+                            # Prompt was cancelled synchronously by session.abort() on wall timeout.
                         except RequestAdmissionRefused:
                             raise
                         except Exception:  # noqa: BLE001 — preserve wall-timeout status
@@ -1983,11 +1994,22 @@ async def run_guest_worker(
                         prompt_task.cancel()
                         try:
                             await asyncio.wait_for(prompt_task, timeout=cancel_drain_s)
-                        except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
+                        except asyncio.CancelledError:
+                            current = asyncio.current_task()
+                            if current is not None and current.cancelling() > 0:
+                                if not prompt_task.done():
+                                    prompt_task.add_done_callback(
+                                        lambda task: (
+                                            None if task.cancelled() else task.exception()
+                                        )
+                                    )
+                                raise
+                            # Prompt finished cancelling after wall grace timeout.
+                        except (asyncio.TimeoutError, Exception):
                             pass
                         if not prompt_task.done():
                             prompt_task.add_done_callback(
-                                lambda task: task.exception() if not task.cancelled() else None
+                                lambda task: None if task.cancelled() else task.exception()
                             )
                     except asyncio.CancelledError:
                         current = asyncio.current_task()
@@ -1997,6 +2019,10 @@ async def run_guest_worker(
                                 await asyncio.wait_for(prompt_task, timeout=cancel_drain_s)
                             except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
                                 pass
+                            if not prompt_task.done():
+                                prompt_task.add_done_callback(
+                                    lambda task: None if task.cancelled() else task.exception()
+                                )
                             raise
                         # Prompt cancelled itself in response to session.abort().
                     except RequestAdmissionRefused:
@@ -2010,6 +2036,10 @@ async def run_guest_worker(
                         await asyncio.wait_for(prompt_task, timeout=cancel_drain_s)
                     except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
                         pass
+                    if not prompt_task.done():
+                        prompt_task.add_done_callback(
+                            lambda task: None if task.cancelled() else task.exception()
+                        )
                     raise
                 finally:
                     in_active_prompt = False
@@ -2350,6 +2380,14 @@ async def run_guest_worker(
                     except (asyncio.TimeoutError, Exception):  # noqa: BLE001
                         pass
         finally:
+            # Unconditionally cancel timers even if cancellation or an error
+            # struck before the inner prompt try-block (e.g. initial screenshot).
+            if wrapup_timer is not None:
+                wrapup_timer.cancel()
+                wrapup_timer = None
+            if wall_timer is not None:
+                wall_timer.cancel()
+                wall_timer = None
             if event_unsubscribe is not None:
                 event_unsubscribe()
                 event_unsubscribe = None
