@@ -135,6 +135,89 @@ _ELIDED_ROW_MARKER = "[tool output elided from this event: {chars:,} chars · {t
 #: reconnect snapshot", which is a different frame with a different reader.
 _ELIDED_BLOCK_MARKER = "[dropped from this event — see the transcript]"
 
+#: Inline ``type == "image"`` base64 ``data`` strings longer than this ceiling
+#: are replaced with a compact metadata placeholder on ``agent_end`` summary
+#: frames BEFORE full-frame JSON measurement runs. Every image already crossed
+#: the wire during the turn (and stays intact in the durable transcript), so
+#: re-serializing 175-260 screenshots on teardown previously produced 8-27 MB
+#: JSON blobs before hitting the string-truncation fallback.
+_INLINE_IMAGE_DATA_MAX_CHARS = 1024
+
+
+def _strip_inline_image_payloads(messages: list[Any]) -> tuple[list[Any], int, int]:
+    """Copy-on-write strip of large inline image base64 payloads from messages.
+
+    Replaces any dict with ``type == "image"`` and ``len(data) > 1024`` (both
+    canonical ``ImageContent`` blocks and nested MCP ``server_result`` image
+    blocks) with ``{"type": "image", "mime_type": ..., "omitted_bytes": N}``.
+    Unmodified subtrees are shared by reference so zero-image turns allocate
+    nothing. ``usage`` subtrees are never descended into.
+    """
+    stripped_count = 0
+    omitted_bytes = 0
+
+    def walk(value: Any) -> tuple[Any, bool]:
+        nonlocal stripped_count, omitted_bytes
+        if isinstance(value, dict):
+            if (
+                value.get("type") == "image"
+                and isinstance(value.get("data"), str)
+                and len(value["data"]) > _INLINE_IMAGE_DATA_MAX_CHARS
+            ):
+                data = value["data"]
+                raw_mime = value.get("mime_type") or value.get("mimeType")
+                mime = (
+                    raw_mime
+                    if isinstance(raw_mime, str) and raw_mime
+                    else "application/octet-stream"
+                )
+                n_bytes = len(data)
+                stripped_count += 1
+                omitted_bytes += n_bytes
+                return (
+                    {
+                        "type": "image",
+                        "mime_type": mime,
+                        "omitted_bytes": n_bytes,
+                    },
+                    True,
+                )
+            changed = False
+            copied_dict: dict[str, Any] | None = None
+            for key, item in value.items():
+                if key == "usage":
+                    if copied_dict is not None:
+                        copied_dict[key] = item
+                    continue
+                new_item, item_changed = walk(item)
+                if item_changed:
+                    if copied_dict is None:
+                        copied_dict = dict(value)
+                    copied_dict[key] = new_item
+                    changed = True
+                elif copied_dict is not None:
+                    copied_dict[key] = item
+            return (copied_dict if copied_dict is not None else value), changed
+        if isinstance(value, list):
+            changed = False
+            copied_list: list[Any] | None = None
+            for idx, item in enumerate(value):
+                new_item, item_changed = walk(item)
+                if item_changed:
+                    if copied_list is None:
+                        copied_list = list(value)
+                    copied_list[idx] = new_item
+                    changed = True
+                elif copied_list is not None:
+                    copied_list[idx] = item
+            return (copied_list if copied_list is not None else value), changed
+        return value, False
+
+    new_messages, changed = walk(messages)
+    if not changed:
+        return messages, 0, 0
+    return new_messages, stripped_count, omitted_bytes
+
 
 def _frame_bytes(payload: Any) -> int:
     """Encoded size of a payload, which is the unit the budget is stated in.
@@ -167,7 +250,14 @@ def bound_agent_end_for_wire(
     1. Not an ``agent_end`` (or nothing to bound) -> returned by IDENTITY. The
        common path costs one ``json.dumps`` — which the caller was doing anyway
        — and allocates nothing beyond it.
-    2. Fits ``cap_bytes`` -> returned by identity, for the same reason.
+    2. Fits ``cap_bytes`` with no inline ``type == "image"`` ``data`` blob over
+       ``_INLINE_IMAGE_DATA_MAX_CHARS`` (1,024 chars) -> returned by IDENTITY,
+       for the same reason. When any inline image exceeds 1,024 chars, those
+       blobs are stripped copy-on-write to compact placeholders
+       (``{"type": "image", "mime_type": ..., "omitted_bytes": N}``) BEFORE
+       measuring the frame, returning a new ``lean_payload`` with
+       ``elided_bytes`` set (skipping row/prose elision when the stripped frame
+       already fits ``cap_bytes``, so text offsets and sidecars stay intact).
     3. Otherwise tool rows are elided on a deep copy of THE ROWS ONLY (the
        frame's other messages are shared by reference and never written to):
        the residual budget — ``cap_bytes`` minus the frame with every tool row
@@ -253,11 +343,29 @@ def bound_agent_end_for_wire(
         messages = payload.get("messages")
         if not isinstance(messages, list) or not messages:
             return payload
-        total = _frame_bytes(payload)
-        if total <= cap_bytes:
-            return payload
+        lean_messages, stripped_images, omitted_image_bytes = _strip_inline_image_payloads(messages)
+        if stripped_images == 0:
+            total = _frame_bytes(payload)
+            if total <= cap_bytes:
+                return payload
+            return _bound_agent_end(
+                payload, messages, session_id=session_id, cap_bytes=cap_bytes, total=total
+            )
+        lean_payload = dict(payload)
+        lean_payload["messages"] = lean_messages
+        lean_payload["elided_bytes"] = omitted_image_bytes
+        lean_bytes = _frame_bytes(lean_payload)
+        if lean_bytes <= cap_bytes:
+            return lean_payload
+        # Estimate pre-strip frame size without json.dumps-ing multi-megabyte
+        # base64 strings: each base64 character is 1 ASCII byte with no escapes.
+        estimated_total = lean_bytes + omitted_image_bytes
         return _bound_agent_end(
-            payload, messages, session_id=session_id, cap_bytes=cap_bytes, total=total
+            lean_payload,
+            lean_messages,
+            session_id=session_id,
+            cap_bytes=cap_bytes,
+            total=estimated_total,
         )
     except Exception:  # noqa: BLE001 — a size bound must never fail a turn
         logger.warning("could not bound an agent_end frame; shipping it unbounded", exc_info=True)
@@ -326,8 +434,9 @@ def _bound_agent_end(
             floor_chars=LIVE_EVENT_TEXT_FLOOR_CHARS,
             bound_row=_bound_live_result_in_place,
         )
-    if _frame_bytes(frame) > cap_bytes:
-        _truncate_oversized_strings(frame, cap_bytes, total=total)
+    current_bytes = _frame_bytes(frame)
+    if current_bytes > cap_bytes:
+        _truncate_oversized_strings(frame, cap_bytes, total=current_bytes)
     if _frame_bytes(frame) > cap_bytes:
         # Read the list from the FRAME, not ``bounded_messages``:
         # ``_truncate_oversized_strings`` rebuilds it on its own walk, so the
@@ -499,7 +608,11 @@ def _spendable_share(
         emptied[index] = {
             **row,
             "content": [
-                {"type": "text", "text": "…"}
+                (
+                    {"type": "text", "text": "…"}
+                    if isinstance(block.get("text"), str)
+                    else {"type": "text", "text": _ELIDED_BLOCK_MARKER}
+                )
                 for block in (row.get("content") or [])
                 if isinstance(block, dict)
             ],
@@ -683,9 +796,13 @@ def _truncate_oversized_strings(frame: dict[str, Any], cap_bytes: int, *, total:
         STREAM_VALUE_LIMIT,
     )
 
+    truncated_any = False
+
     def walk(value: Any) -> Any:
+        nonlocal truncated_any
         if isinstance(value, str):
             if len(value) > STREAM_VALUE_LIMIT:
+                truncated_any = True
                 return value[:STREAM_VALUE_LIMIT] + STREAM_TRUNCATION_MARKER
             return value
         if isinstance(value, dict):
@@ -694,13 +811,15 @@ def _truncate_oversized_strings(frame: dict[str, Any], cap_bytes: int, *, total:
             return [walk(item) for item in value]
         return value
 
+    truncated = walk(frame)
+    if not truncated_any:
+        return
     logger.warning(
         "agent_end frame still oversized after row elision; truncating oversized strings "
         "in a %d-byte frame against a %d-byte budget",
         total,
         cap_bytes,
     )
-    truncated = walk(frame)
     frame.clear()
     frame.update(truncated)
 

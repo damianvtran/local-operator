@@ -21,6 +21,7 @@ import hashlib
 import io
 import random
 import statistics
+from typing import Any
 
 import pytest
 from PIL import Image
@@ -1248,3 +1249,248 @@ def test_is_low_color_line_art_handles_bilevel_mode_1() -> None:
 
     dithered = Image.linear_gradient("L").resize((320, 200)).convert("1")
     assert _is_low_color_line_art(dithered) is False
+
+
+def _desktop_scene_image(width: int = 1280, height: int = 720) -> Image.Image:
+    """Synthetic realistic desktop screenshot with top/bottom OS bars and UI body."""
+    from PIL import ImageDraw
+
+    img = Image.new("RGB", (width, height), (242, 244, 248))
+    draw = ImageDraw.Draw(img)
+    # Top menu bar (inside top 4% = 0..28px) and bottom taskbar (bottom 5% = 684..720px).
+    draw.rectangle((0, 0, width, 26), fill=(32, 36, 44))
+    draw.rectangle((0, height - 34, width, height), fill=(28, 32, 40))
+    # App window chrome + sidebar + form card in the middle viewport.
+    draw.rectangle((60, 60, 300, 640), fill=(224, 228, 236))
+    draw.rectangle((320, 60, 1220, 640), fill=(255, 255, 255), outline=(180, 186, 196))
+    # Form input field (initially blank white with light border).
+    draw.rectangle((380, 180, 860, 224), fill=(255, 255, 255), outline=(140, 150, 165))
+    # Repeating content stripes lower in the page so scrolling produces visible shift.
+    for row in range(6):
+        y0 = 280 + row * 56
+        fill = (210, 220, 235) if row % 2 == 0 else (160, 175, 195)
+        draw.rectangle((380, y0, 1140, y0 + 28), fill=fill)
+    return img
+
+
+def _encode_image(img: Image.Image, fmt: str = "PNG", **kwargs: object) -> bytes:
+    buf = io.BytesIO()
+    img.save(buf, format=fmt, **kwargs)
+    return buf.getvalue()
+
+
+def _load_default_font(size: int = 14) -> Any:
+    from PIL import ImageFont
+
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def test_perceptual_screen_thumbnail_masks_clock_bars_and_degrades_cleanly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from PIL import ImageDraw
+
+    from local_operator.imaging import (
+        clock_masked_screen_digest,
+        perceptual_frames_similar,
+        perceptual_screen_thumbnail,
+        perceptual_screen_thumbnail_with_size,
+        perceptual_screens_similar,
+    )
+
+    base = _desktop_scene_image()
+    base_bytes = _encode_image(base, "PNG")
+    sig_base = perceptual_screen_thumbnail_with_size(base_bytes)
+    assert sig_base is not None
+    assert sig_base[0] == 1280 and sig_base[1] == 720
+    thumb_base = perceptual_screen_thumbnail(base_bytes)
+    assert thumb_base is not None
+    assert thumb_base == sig_base[2]
+    assert len(thumb_base) == 64 * 36
+
+    digest_base = clock_masked_screen_digest(base_bytes)
+    assert digest_base is not None and len(digest_base) == 64
+
+    # 1. Positive control: clock ticks in top 4% bar + status indicator in bottom 5% bar
+    #    produce an IDENTICAL masked thumbnail, exact clock-masked digest, and MAD=0.0.
+    ticked = base.copy()
+    draw = ImageDraw.Draw(ticked)
+    draw.rectangle((1120, 4, 1260, 22), fill=(255, 255, 255))
+    draw.rectangle((1140, 692, 1265, 714), fill=(250, 200, 60))
+    ticked_png = _encode_image(ticked, "PNG")
+    thumb_ticked = perceptual_screen_thumbnail(ticked_png)
+    assert thumb_ticked is not None
+    assert thumb_ticked == thumb_base
+    assert clock_masked_screen_digest(ticked_png) == digest_base
+    similar, mad = perceptual_frames_similar(thumb_base, thumb_ticked)
+    assert similar is True and mad == 0.0
+    assert perceptual_screens_similar(base_bytes, ticked_png) == (True, 0.0)
+
+    # 2. Positive control: 1-px blinking text caret inside a form field across
+    #    PNG, JPEG q=85, and JPEG q=78 stays similar on both thumbnail and full checks.
+    caret = ticked.copy()
+    draw_caret = ImageDraw.Draw(caret)
+    draw_caret.line((392, 190, 392, 208), fill=(20, 20, 20), width=1)
+    for fmt, kw in (("PNG", {}), ("JPEG", {"quality": 85}), ("JPEG", {"quality": 78})):
+        caret_bytes = _encode_image(caret, fmt, **kw)
+        thumb_caret = perceptual_screen_thumbnail(caret_bytes)
+        assert thumb_caret is not None
+        sim_thumb, mad_thumb = perceptual_frames_similar(thumb_base, thumb_caret)
+        assert sim_thumb is True, f"caret {fmt} {kw} rejected at thumbnail: mad={mad_thumb}"
+        assert mad_thumb <= 0.5
+        sim_full, mad_full = perceptual_screens_similar(base_bytes, caret_bytes)
+        assert sim_full is True, f"caret {fmt} {kw} rejected at full check: mad={mad_full}"
+        assert mad_full <= 0.5
+
+    # 3. Edge cases & graceful degradation: empty, corrupt, invalid crop, missing Pillow.
+    assert perceptual_screen_thumbnail(b"") is None
+    assert perceptual_screen_thumbnail(b"not-a-valid-image") is None
+    assert perceptual_screen_thumbnail(base_bytes, crop_top_frac=0.6, crop_bottom_frac=0.5) is None
+    assert clock_masked_screen_digest(b"") is None
+    assert clock_masked_screen_digest(b"not-a-valid-image") is None
+    assert clock_masked_screen_digest(base_bytes, crop_top_frac=0.6, crop_bottom_frac=0.5) is None
+    assert perceptual_frames_similar(b"", thumb_base) == (False, 255.0)
+    assert perceptual_frames_similar(thumb_base[:10], thumb_base) == (False, 255.0)
+    assert perceptual_screens_similar(b"", base_bytes) == (False, 255.0)
+
+    monkeypatch.setattr(imaging, "pillow_image_module", lambda: None)
+    assert perceptual_screen_thumbnail(base_bytes) is None
+    assert clock_masked_screen_digest(base_bytes) is None
+    assert perceptual_screens_similar(base_bytes, ticked_png) == (False, 255.0)
+
+
+def test_perceptual_frames_similar_rejects_real_ui_changes() -> None:
+    """Negative controls: realistic 1280x720 localized UI edits (Pillow 14pt
+    text, single-char typing and counter increments, checkboxes, cell selection
+    borders, toggle switches, buttons, dialogs, tabs, scrolls, and window
+    resizes) must NEVER be marked visually unchanged."""
+    from PIL import ImageDraw
+
+    from local_operator.imaging import (
+        clock_masked_screen_digest,
+        perceptual_frames_similar,
+        perceptual_screen_thumbnail,
+        perceptual_screens_similar,
+    )
+
+    font14: Any = _load_default_font(14)
+    base = _desktop_scene_image()
+    base_bytes = _encode_image(base, "PNG")
+    thumb_base = perceptual_screen_thumbnail(base_bytes)
+    assert thumb_base is not None
+
+    # 1. Realistic 14pt text edits: '42', 'hello', '=SUM(A1:A10)' must fail BOTH
+    #    64x36 perceptual_frames_similar AND full perceptual_screens_similar.
+    for sample in ("42", "hello", "=SUM(A1:A10)"):
+        edited = base.copy()
+        ImageDraw.Draw(edited).text((392, 194), sample, fill=(20, 20, 20), font=font14)
+        edited_bytes = _encode_image(edited, "PNG")
+        thumb_edited = perceptual_screen_thumbnail(edited_bytes)
+        assert thumb_edited is not None
+        assert perceptual_frames_similar(thumb_base, thumb_edited)[0] is False, sample
+        assert perceptual_screens_similar(base_bytes, edited_bytes)[0] is False, sample
+        assert clock_masked_screen_digest(edited_bytes) != clock_masked_screen_digest(base_bytes)
+
+    # 2. Single-character typing ('1') and single-digit counter increments
+    #    ('1' -> '2', '2' -> '3', '8' -> '9') must fail perceptual_screens_similar
+    #    and produce distinct full-res clock-masked digests.
+    digit_bytes: list[bytes] = []
+    for n in ("1", "2", "3", "8", "9"):
+        im = base.copy()
+        ImageDraw.Draw(im).text((402, 194), n, fill=(20, 20, 20), font=font14)
+        digit_bytes.append(_encode_image(im, "PNG"))
+    assert perceptual_screens_similar(base_bytes, digit_bytes[0])[0] is False
+    for prev_b, next_b in (
+        (digit_bytes[0], digit_bytes[1]),  # 1 -> 2
+        (digit_bytes[1], digit_bytes[2]),  # 2 -> 3
+        (digit_bytes[3], digit_bytes[4]),  # 8 -> 9
+    ):
+        assert perceptual_screens_similar(prev_b, next_b)[0] is False
+        assert clock_masked_screen_digest(prev_b) != clock_masked_screen_digest(next_b)
+
+    # 3. 16x16 checkmark-only checkbox and 16x16 filled blue checkbox.
+    cb_unchecked = base.copy()
+    ImageDraw.Draw(cb_unchecked).rectangle((400, 300, 416, 316), outline=(80, 80, 80), width=1)
+    cb_unchecked_bytes = _encode_image(cb_unchecked, "PNG")
+    thumb_cb_unchecked = perceptual_screen_thumbnail(cb_unchecked_bytes)
+    assert thumb_cb_unchecked is not None
+
+    cb_check = cb_unchecked.copy()
+    ImageDraw.Draw(cb_check).line([(403, 308), (407, 313), (414, 303)], fill=(20, 20, 20), width=2)
+    cb_check_bytes = _encode_image(cb_check, "PNG")
+    thumb_cb_check = perceptual_screen_thumbnail(cb_check_bytes)
+    assert thumb_cb_check is not None
+    assert perceptual_frames_similar(thumb_cb_unchecked, thumb_cb_check)[0] is False
+    assert perceptual_screens_similar(cb_unchecked_bytes, cb_check_bytes)[0] is False
+
+    cb_blue = cb_unchecked.copy()
+    ImageDraw.Draw(cb_blue).rectangle((400, 300, 416, 316), fill=(37, 99, 235))
+    cb_blue_bytes = _encode_image(cb_blue, "PNG")
+    thumb_cb_blue = perceptual_screen_thumbnail(cb_blue_bytes)
+    assert thumb_cb_blue is not None
+    assert perceptual_frames_similar(thumb_cb_unchecked, thumb_cb_blue)[0] is False
+    assert perceptual_screens_similar(cb_unchecked_bytes, cb_blue_bytes)[0] is False
+
+    # 4. 100x26 2-px blue cell selection border.
+    cell = base.copy()
+    ImageDraw.Draw(cell).rectangle((500, 300, 600, 326), outline=(37, 99, 235), width=2)
+    cell_bytes = _encode_image(cell, "PNG")
+    thumb_cell = perceptual_screen_thumbnail(cell_bytes)
+    assert thumb_cell is not None
+    assert perceptual_frames_similar(thumb_base, thumb_cell)[0] is False
+    assert perceptual_screens_similar(base_bytes, cell_bytes)[0] is False
+
+    # 5. 40x22 toggle switch (off -> on).
+    tog_off = base.copy()
+    d_off = ImageDraw.Draw(tog_off)
+    d_off.rounded_rectangle((500, 360, 540, 382), radius=11, fill=(200, 205, 212))
+    d_off.ellipse((502, 362, 520, 380), fill=(255, 255, 255))
+    tog_on = base.copy()
+    d_on = ImageDraw.Draw(tog_on)
+    d_on.rounded_rectangle((500, 360, 540, 382), radius=11, fill=(37, 99, 235))
+    d_on.ellipse((520, 362, 538, 380), fill=(255, 255, 255))
+    tog_off_bytes, tog_on_bytes = _encode_image(tog_off, "PNG"), _encode_image(tog_on, "PNG")
+    thumb_off = perceptual_screen_thumbnail(tog_off_bytes)
+    thumb_on = perceptual_screen_thumbnail(tog_on_bytes)
+    assert thumb_off is not None and thumb_on is not None
+    assert perceptual_frames_similar(thumb_off, thumb_on)[0] is False
+    assert perceptual_screens_similar(tog_off_bytes, tog_on_bytes)[0] is False
+
+    # 6. 80x28 solid blue button.
+    btn = base.copy()
+    ImageDraw.Draw(btn).rectangle((500, 420, 580, 448), fill=(37, 99, 235))
+    btn_bytes = _encode_image(btn, "PNG")
+    thumb_btn = perceptual_screen_thumbnail(btn_bytes)
+    assert thumb_btn is not None
+    assert perceptual_frames_similar(thumb_base, thumb_btn)[0] is False
+    assert perceptual_screens_similar(base_bytes, btn_bytes)[0] is False
+
+    # 7. Opening a small modal dialog, switching tabs, and scrolling vertically.
+    dialog = base.copy()
+    ImageDraw.Draw(dialog).rectangle((500, 260, 760, 400), fill=(48, 56, 72), outline=(15, 20, 30))
+    thumb_dialog = perceptual_screen_thumbnail(_encode_image(dialog, "PNG"))
+    assert thumb_dialog is not None
+    assert perceptual_frames_similar(thumb_base, thumb_dialog)[0] is False
+
+    switched = base.copy()
+    ImageDraw.Draw(switched).rectangle((320, 60, 1220, 640), fill=(36, 40, 48))
+    thumb_switched = perceptual_screen_thumbnail(_encode_image(switched, "PNG"))
+    assert thumb_switched is not None
+    assert perceptual_frames_similar(thumb_base, thumb_switched)[0] is False
+
+    scrolled = base.copy()
+    body = scrolled.crop((320, 100, 1220, 640))
+    scrolled.paste(body, (320, 60))
+    ImageDraw.Draw(scrolled).rectangle((320, 600, 1220, 640), fill=(42, 92, 168))
+    thumb_scrolled = perceptual_screen_thumbnail(_encode_image(scrolled, "PNG"))
+    assert thumb_scrolled is not None
+    assert perceptual_frames_similar(thumb_base, thumb_scrolled)[0] is False
+
+    # 8. Dimension mismatch (window resize on uniform solid-color canvas) is NEVER similar.
+    flat_small = _encode_image(Image.new("RGB", (640, 360), (240, 240, 240)), "PNG")
+    flat_large = _encode_image(Image.new("RGB", (800, 450), (240, 240, 240)), "PNG")
+    assert perceptual_screens_similar(flat_small, flat_large) == (False, 255.0)
+    assert clock_masked_screen_digest(flat_small) != clock_masked_screen_digest(flat_large)

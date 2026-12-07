@@ -487,3 +487,221 @@ async def test_steering_resets_advisory_comparison():
     assert any(m.text == "Please check the next state" for m in stream.requests[1].messages)
     assert not advisories(stream.requests[2].messages)
     assert advisories(stream.requests[3].messages)
+
+
+def _clock_ticked_screen_image(*, clock_shade: int, dialog: bool = False) -> list[ImageContent]:
+    """Real 640x360 desktop PNG where ``clock_shade`` varies the top 4% bar."""
+    import io
+
+    from PIL import Image, ImageDraw
+
+    img = Image.new("RGB", (640, 360), (242, 244, 248))
+    draw = ImageDraw.Draw(img)
+    # Top 4% (0..14px) OS clock region and bottom 5% (342..360px) taskbar.
+    draw.rectangle((0, 0, 640, 12), fill=(32, 36, 44))
+    draw.rectangle((560, 2, 632, 10), fill=(clock_shade, clock_shade, clock_shade))
+    draw.rectangle((0, 344, 640, 360), fill=(28, 32, 40))
+    draw.rectangle((40, 36, 600, 320), fill=(255, 255, 255), outline=(180, 186, 196))
+    if dialog:
+        draw.rectangle((180, 100, 460, 250), fill=(48, 56, 72), outline=(10, 14, 22))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return [
+        ImageContent(data=base64.b64encode(buf.getvalue()).decode("ascii"), mime_type="image/png")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_clock_masked_visual_stagnation_nudges_cleanly_and_masks_clock_in_cycle_guard():
+    """Perceptual visual stagnation fires at 6 stagnant image turns (spaced at
+    6 and 12, capped at 2) even when click coordinates vary and the top-bar
+    clock ticks every turn; resets when the screen genuinely changes; and
+    clock ticks no longer disguise an identical-action loop in _result_digest."""
+    from local_operator.compaction.cutpoint import RENDERED_INJECTION_KEY
+    from local_operator.harness.loop import (
+        MAX_VISUAL_STAGNATION_NUDGES,
+        SLEEP_POLL_PIVOT_PROMPT,
+        VISUAL_STAGNATION_PIVOT_PROMPT,
+        VISUAL_STAGNATION_WARNING,
+    )
+
+    # 1. Below boundary (5 stagnant turns with varying coords + ticking clock) -> 0 nudges.
+    calls_5 = [("click", {"x": 100 + i, "y": 200}) for i in range(VISUAL_STAGNATION_WARNING - 1)]
+    imgs_5 = [_clock_ticked_screen_image(clock_shade=120 + i * 20) for i in range(len(calls_5))]
+    _, _, _, end_5 = await run_calls(calls_5, results=imgs_5)
+    assert end_5.error is None
+    assert not any(
+        isinstance(m, Message) and m.text == VISUAL_STAGNATION_PIVOT_PROMPT for m in end_5.messages
+    )
+
+    # 2. 18 stagnant turns with varying click coords and ticking clock -> exactly 2 nudges
+    #    (at turns 6 and 12, zero spam on 7..11 or 13..18), conservative abort does NOT fire.
+    calls_18 = [("click", {"x": 100 + i, "y": 200}) for i in range(18)]
+    imgs_18 = [_clock_ticked_screen_image(clock_shade=50 + i * 10) for i in range(18)]
+    stream_18, _, _, end_18 = await run_calls(calls_18, results=imgs_18)
+    assert end_18.error is None
+    pivot_msgs = [
+        m
+        for m in end_18.messages
+        if isinstance(m, Message) and m.text == VISUAL_STAGNATION_PIVOT_PROMPT
+    ]
+    assert len(pivot_msgs) == MAX_VISUAL_STAGNATION_NUDGES
+    assert all((m.provider_payload or {}).get(RENDERED_INJECTION_KEY) is True for m in pivot_msgs)
+    assert not any(
+        isinstance(m, Message) and m.text == SLEEP_POLL_PIVOT_PROMPT for m in end_18.messages
+    )
+    first_seen = next(
+        idx
+        for idx, req in enumerate(stream_18.requests)
+        if any(m.text == VISUAL_STAGNATION_PIVOT_PROMPT for m in req.messages)
+    )
+    assert first_seen == VISUAL_STAGNATION_WARNING
+
+    # 3. Positive progress control: screen changes on turn 4 -> resets streak -> 0 nudges!
+    calls_prog = [("click", {"x": 100 + i, "y": 200}) for i in range(8)]
+    imgs_prog = [
+        _clock_ticked_screen_image(clock_shade=60 + i * 15, dialog=(i >= 4)) for i in range(8)
+    ]
+    _, _, _, end_prog = await run_calls(calls_prog, results=imgs_prog)
+    assert end_prog.error is None
+    assert not any(
+        isinstance(m, Message) and m.text == VISUAL_STAGNATION_PIVOT_PROMPT
+        for m in end_prog.messages
+    )
+
+    # 4. Identical action + ticking clock PNGs: perceptual digest masks the clock
+    #    so the existing NO_PROGRESS_WARNING (12) still triggers!
+    same_calls = [("wait", {"duration_ms": 100})] * NO_PROGRESS_WARNING
+    ticked_imgs = [
+        _clock_ticked_screen_image(clock_shade=30 + i * 18) for i in range(NO_PROGRESS_WARNING)
+    ]
+    _, _, nudges_cycle, end_cycle = await run_calls(same_calls, results=ticked_imgs)
+    assert end_cycle.error is None
+    assert len(nudges_cycle) == 1
+
+
+@pytest.mark.asyncio
+async def test_sleep_poll_streak_injects_strategy_pivot_and_ignores_non_polling():
+    """4 consecutive structurally similar ``bash`` sleep-polling turns inject
+    ``SLEEP_POLL_PIVOT_PROMPT`` (capped at 2 nudges, zero prefix wipe), while
+    3 turns, distinct commands, or non-sleep commands containing the word
+    ``sleep`` in grep/echo arguments never trigger."""
+    from local_operator.compaction.cutpoint import RENDERED_INJECTION_KEY
+    from local_operator.harness.loop import (
+        MAX_SLEEP_POLL_NUDGES,
+        SLEEP_POLL_PIVOT_PROMPT,
+        SLEEP_POLL_WARNING,
+    )
+
+    # 1. 3 consecutive sleep polls (below boundary) -> 0 nudges.
+    calls_3 = [("bash", {"command": f"sleep {d} && ps aux | grep render"}) for d in (2, 5, 3)]
+    _, _, _, end_3 = await run_calls(
+        calls_3, results=[[TextContent(text=f"tick-{i}")] for i in range(3)]
+    )
+    assert end_3.error is None
+    assert not any(
+        isinstance(m, Message) and m.text == SLEEP_POLL_PIVOT_PROMPT for m in end_3.messages
+    )
+
+    # 2. 10 consecutive sleep polls with varying durations & varying stdout ->
+    #    nudges at turns 4 and 8 (capped at MAX_SLEEP_POLL_NUDGES = 2), no hard abort.
+    durations = [2, 5, 3, 5, 2, 4, 3, 5, 2, 6]
+    calls_10 = [("bash", {"command": f"sleep {d} && ps aux | grep render"}) for d in durations]
+    stream_10, _, _, end_10 = await run_calls(
+        calls_10, results=[[TextContent(text=f"still running {i}")] for i in range(10)]
+    )
+    assert end_10.error is None
+    sleep_nudges = [
+        m for m in end_10.messages if isinstance(m, Message) and m.text == SLEEP_POLL_PIVOT_PROMPT
+    ]
+    assert len(sleep_nudges) == MAX_SLEEP_POLL_NUDGES
+    assert all((m.provider_payload or {}).get(RENDERED_INJECTION_KEY) is True for m in sleep_nudges)
+    first_req = next(
+        idx
+        for idx, req in enumerate(stream_10.requests)
+        if any(m.text == SLEEP_POLL_PIVOT_PROMPT for m in req.messages)
+    )
+    assert first_req == SLEEP_POLL_WARNING
+
+    # 3. Negative controls: grep/echo mentioning sleep, or distinct multi-step scripts -> 0 nudges.
+    non_poll_calls = [
+        ("bash", {"command": 'grep "sleep 5" scripts/run.sh'}),
+        ("bash", {"command": 'echo "sleep 5"'}),
+        ("bash", {"command": "sleep 1 && ./step1.sh"}),
+        ("bash", {"command": "sleep 1 && ./step2.sh"}),
+        ("bash", {"command": "sleep 1 && ./step3.sh"}),
+        ("bash", {"command": "sleep 1 && ./step4.sh"}),
+    ]
+    _, _, _, end_neg = await run_calls(
+        non_poll_calls, results=[[TextContent(text=f"ok-{i}")] for i in range(len(non_poll_calls))]
+    )
+    assert end_neg.error is None
+    assert not any(
+        isinstance(m, Message) and m.text == SLEEP_POLL_PIVOT_PROMPT for m in end_neg.messages
+    )
+
+
+@pytest.mark.asyncio
+async def test_stepper_counter_25_clicks_no_false_stagnation_while_frozen_clock_aborts():
+    """BLOCKER-2 regression: clicking a ``+`` stepper button 25 times while a
+    14pt counter increments ``1..25`` on a 1280x720 desktop canvas must produce
+    0 visual stagnation nudges, 0 ``no_progress`` warnings, and 0 hard aborts;
+    25 genuinely unchanged frames with a ticking top-bar clock on the same
+    stepper button DO trigger stagnation at 6, warning at 12, and abort at 24."""
+    import io
+
+    from PIL import Image, ImageDraw, ImageFont
+
+    from local_operator.harness.loop import VISUAL_STAGNATION_PIVOT_PROMPT
+
+    try:
+        font14 = ImageFont.load_default(size=14)
+    except TypeError:
+        font14 = ImageFont.load_default()
+
+    def _stepper_frame(*, count: int, clock_shade: int) -> list[ImageContent]:
+        img = Image.new("RGB", (1280, 720), (242, 244, 248))
+        draw = ImageDraw.Draw(img)
+        draw.rectangle((0, 0, 1280, 26), fill=(32, 36, 44))
+        draw.rectangle((1120, 4, 1260, 22), fill=(clock_shade, clock_shade, clock_shade))
+        draw.rectangle((0, 686, 1280, 720), fill=(28, 32, 40))
+        draw.rectangle((320, 60, 1220, 640), fill=(255, 255, 255), outline=(180, 186, 196))
+        draw.text((402, 194), str(count), fill=(20, 24, 32), font=font14)
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        return [
+            ImageContent(
+                data=base64.b64encode(buf.getvalue()).decode("ascii"),
+                mime_type="image/png",
+            )
+        ]
+
+    # 1. Progressing 25-click '+' stepper (1..25): zero nudges, zero warnings, zero aborts!
+    stepper_calls = [("click", {"x": 460, "y": 200})] * 25
+    progressing_frames = [
+        _stepper_frame(count=i + 1, clock_shade=60 + (i * 7) % 180) for i in range(25)
+    ]
+    _, executed_prog, nudges_prog, end_prog = await run_calls(
+        stepper_calls, results=progressing_frames
+    )
+    assert len(executed_prog) == 25
+    assert nudges_prog == []
+    assert end_prog.error is None
+    assert not any(
+        isinstance(m, Message) and m.text == VISUAL_STAGNATION_PIVOT_PROMPT
+        for m in end_prog.messages
+    )
+
+    # 2. Frozen 25-click '+' stepper (stuck at count=1 while top-bar clock ticks every turn):
+    #    triggers visual stagnation nudge at 6, NO_PROGRESS_WARNING at 12, hard-abort at 24!
+    frozen_frames = [_stepper_frame(count=1, clock_shade=60 + (i * 7) % 180) for i in range(25)]
+    _, executed_frozen, nudges_frozen, end_frozen = await run_calls(
+        stepper_calls, results=frozen_frames
+    )
+    assert len(executed_frozen) == NO_PROGRESS_LIMIT
+    assert len(nudges_frozen) == 1
+    assert end_frozen.error is not None and "No progress" in end_frozen.error
+    assert any(
+        isinstance(m, Message) and m.text == VISUAL_STAGNATION_PIVOT_PROMPT
+        for m in end_frozen.messages
+    )

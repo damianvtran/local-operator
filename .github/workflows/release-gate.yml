@@ -48,7 +48,7 @@ jobs:
           python-version: "3.12"
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
           cache-dependency-glob: pyproject.toml
@@ -90,7 +90,7 @@ jobs:
           python-version: "3.12"
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
           cache-dependency-glob: pyproject.toml
@@ -107,7 +107,7 @@ jobs:
 
       - name: Restore cached mobile web bundle
         id: mobile_web_cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: local_operator/mobile/web/dist
           key: mobile-web-dist-v2-${{ hashFiles('local_operator/mobile/web/**', '!local_operator/mobile/web/dist/**', '!local_operator/mobile/web/node_modules/**') }}
@@ -162,7 +162,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
           cache-dependency-glob: pyproject.toml
