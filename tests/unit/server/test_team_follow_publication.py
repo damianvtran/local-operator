@@ -273,6 +273,9 @@ def test_owner_provenance_and_exact_predecessor_required(managed, tmp_path, refu
     elif refusal == "inactive":
         with store.mutate(proof.scope.network_id, tmp_path) as network:
             network.trust = "untrusted"
+            store.save(network, tmp_path)
+        # The publisher reloads trust from disk, not from the mutated snapshot.
+        assert store.load(proof.scope.network_id, tmp_path).trust == "untrusted"
     elif refusal == "outbox":
         path.unlink()  # A missing outbox must not be mistaken for a new baseline.
     before = {p.name: p.read_bytes() for p in path.parent.iterdir()}
@@ -282,6 +285,8 @@ def test_owner_provenance_and_exact_predecessor_required(managed, tmp_path, refu
             TEAM_ID, TeamEditFields(description="After"), _ordinary_owner_save=True
         )
     assert {p.name: p.read_bytes() for p in path.parent.iterdir()} == before
+    if refusal == "inactive":
+        assert PublicationOutbox.model_validate_json(path.read_bytes()).publications == []
 
 
 def test_outbox_uses_existing_directory_swap_rollback(managed, tmp_path, monkeypatch):
