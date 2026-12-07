@@ -2227,3 +2227,141 @@ def test_a_live_rows_refused_engage_answers_at_once_without_waiting(
     assert opened.owner.locates == 0 and waited == []
     assert seen["bound"] == [] and seen["slashes"] == [] and seen["steers"] == []
     assert elapsed < 5.0, elapsed
+
+
+# ---------------------------------------------------------------------------
+# A live tail whose display page is refused for SIZE (repro 2026-12-07, Mac ->
+# lop-remote-node-2): served from the owner's journal, clipped, never refused.
+# ---------------------------------------------------------------------------
+
+
+class _OversizedDisplayViewer(_FakeViewer):
+    """A viewer whose bind meets the owner's ``full_required`` size verdict.
+
+    Raised the way the bind's retry loop can re-raise it — chained under a
+    plain ``ConnectionError`` — so the pilot must read the cause, not the type.
+    """
+
+    def __init__(self, error: BaseException | None = None, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.error = error
+
+    async def bind_runtime(
+        self, *, deadline: float | None = None, wait_for_publication: Any = None
+    ) -> None:
+        from local_operator.session.attached import DisplayHistoryTooLargeError
+
+        self.bound = True
+        if self.error is not None:
+            raise self.error
+        verdict = DisplayHistoryTooLargeError(
+            "Try `head=20` for the opening steps or `digest` for a compact fold."
+        )
+        try:
+            raise verdict
+        except DisplayHistoryTooLargeError as exc:
+            raise ConnectionError(str(exc)) from exc
+
+
+def _huge_newest_row(owner_root: Path, size: int = 1_572_864) -> int:
+    """Make the newest journal row a tool result larger than ``size`` bytes."""
+    path = owner_root / "sessions" / SESSION / "transcript.jsonl"
+    rows = path.read_text(encoding="utf-8").splitlines()
+    row = json.loads(rows[-1])
+    text = "BEGIN " + "q" * size + " END"
+    row["payload"].update(role="tool", tool_name="bash", content=[{"text": text}])
+    rows[-1] = json.dumps(row)
+    path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+    return len(text)
+
+
+def test_a_live_tail_refused_for_display_size_is_read_from_the_journal(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """``--peek --steps 2`` of a LIVE session with a >1 MiB newest row: two
+    steps, the big one clipped with its marker, a note naming the source — and
+    the same ``net_session_peek`` read (``steps`` only) every window uses."""
+    monkeypatch.setenv("LOP_LANG", "en")
+    viewer = _OversizedDisplayViewer(rows=[_Message("user", "never painted")])
+    _patch(monkeypatch, viewer, _remote_row())
+    owner_root = _owner_journal(tmp_path)
+    size = _huge_newest_row(owner_root)
+    frames = _owner_relay(monkeypatch, owner_root)
+    assert _run(["sessions", "--json", "--peer", PEER, "--peek", SESSION, "--steps", "2"]) == 0
+    payload = ok(capsys.readouterr().out)
+    assert payload["source"] == "journal" and payload["mode"] == "tail", payload
+    assert payload["display_fallback"] == "display_too_large"
+    assert payload["note"].startswith("The live display page was too large to send")
+    steps = payload["window"]["steps"]
+    assert [step["heading"] for step in steps] == ["user", "bash result"]
+    assert steps[0]["body"] == "row 5"
+    assert steps[1]["body"].startswith("BEGIN") and steps[1]["body"].endswith("END")
+    assert f"[… {size - 600} chars elided …]" in steps[1]["body"]
+    assert [frame.get("steps") for frame in frames] == [2]
+    assert set(frames[0]) == {"op", "timeout", "peer", "session_id", "steps"}, frames
+    assert viewer.bound is True and viewer.disposed is True
+
+    # The human lines lead with the note, then the local peek's own renderer.
+    assert _run(["sessions", "--peer", PEER, "--peek", SESSION, "--steps", "2"]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("note: The live display page was too large to send"), out[:200]
+    assert "2 step(s) from the tail" in out and "chars elided" in out
+    print(out[:600])
+
+
+def test_a_size_verdict_from_an_owner_without_the_journal_read_keeps_its_refusal(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An owner too old for ``net_session_peek``: the size verdict is then the
+    only true answer, refused in today's words (no invented window)."""
+    viewer = _OversizedDisplayViewer()
+    _patch(monkeypatch, viewer, _remote_row())
+    calls: list[str] = []
+
+    def _old(op: str, **fields: Any) -> dict[str, Any]:  # noqa: ARG001
+        calls.append(op)
+        return {"unsupported": True, "reason": f"{PEER} runs a build without the remote peek"}
+
+    monkeypatch.setattr(net_cli, "_relay_answer", _old)
+    monkeypatch.setattr("local_operator.network.store.find_own_relay", lambda _root: object())
+    assert _run(["sessions", "--json", "--peer", PEER, "--peek", SESSION, "--steps", "2"]) == 1
+    payload = ok(capsys.readouterr().out)
+    assert payload["code"] == "peer_unreachable", payload
+    assert "Try `head=20`" in payload["message"]
+    assert calls == ["peer_session_peek"] and viewer.disposed is True
+
+
+@pytest.mark.parametrize(
+    "error",
+    [ConnectionError("the local relay did not answer"), ConnectionError("no such session")],
+)
+def test_a_dial_that_is_not_a_size_verdict_is_still_refused_without_a_journal_read(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], error: Exception
+) -> None:
+    """Real errors stay refusals: only the size verdict routes to the journal."""
+    viewer = _OversizedDisplayViewer(error=error)
+    _patch(monkeypatch, viewer, _remote_row())
+    calls: list[str] = []
+    monkeypatch.setattr(net_cli, "_relay_answer", lambda op, **_f: calls.append(op) or {})
+    monkeypatch.setattr("local_operator.network.store.find_own_relay", lambda _root: object())
+    assert _run(["sessions", "--json", "--peer", PEER, "--peek", SESSION, "--steps", "2"]) == 1
+    payload = ok(capsys.readouterr().out)
+    assert payload["code"] == "peer_unreachable"
+    assert f"produced no session ({error})" in payload["message"]
+    assert calls == [] and viewer.disposed is True
+
+
+def test_a_send_never_takes_the_peek_journal_fallback(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The fallback is a READ's: a ``--send`` that meets the size verdict is
+    refused as before, never answered with someone's journal window."""
+    viewer = _OversizedDisplayViewer()
+    _patch(monkeypatch, viewer, _remote_row())
+    calls: list[str] = []
+    monkeypatch.setattr(net_cli, "_relay_answer", lambda op, **_f: calls.append(op) or {})
+    monkeypatch.setattr("local_operator.network.store.find_own_relay", lambda _root: object())
+    assert _run(["sessions", "--json", "--peer", PEER, "--send", SESSION, "hi"]) == 1
+    payload = ok(capsys.readouterr().out)
+    assert payload.get("ok") is not True and "Try `head=20`" in payload["message"]
+    assert "peer_session_peek" not in calls and viewer.waited == []

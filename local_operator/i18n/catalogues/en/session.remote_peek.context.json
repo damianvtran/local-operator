@@ -3,5 +3,15 @@
     "role": "error",
     "tone": "direct, factual and actionable",
     "note": "A remote viewer could not receive the latest display-history window. Lead with the journal peek alternatives, preserving `head=20` and `digest` as literal commands. {bytes} and {messages} are the two display-page ceilings, not a measured history size. The legacy reply can also mean the runtime socket line was oversized; it cannot distinguish the causes, so do not assert either cause as fact. Opening the conversation on the owning device is the last resort for exact history, not the answer to every refusal. Keep lines short for a 110-cell transcript lane. Copyable CLI commands follow on separate, unlocalized lines."
+  },
+  "session.remote_peek.journal_fallback": {
+    "role": "note",
+    "tone": "direct and factual",
+    "note": "Printed above a remote peek of a LIVE session when the owner's display window was refused for size and the owner's journal was read instead. The window shown is the one requested; each long step body is shortened in the middle with an elision marker. Opening the conversation on the owning device is how to see a whole row. Keep it short: it leads a 110-cell transcript lane."
+  },
+  "session.remote_peek.window_trimmed": {
+    "role": "note",
+    "tone": "direct and factual",
+    "note": "Footer hint of a remote peek window that returned fewer steps than requested because the reply would have exceeded the peek reply size limit. {shown} and {requested} are step counts, {limit} is a pre-formatted byte count; phrase it count-neutrally (no plural agreement with the numbers). Earlier/later paging hints follow it on the same footer line."
   }
 }

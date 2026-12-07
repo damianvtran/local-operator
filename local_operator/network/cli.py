@@ -8901,6 +8901,16 @@ async def _pilot_act(
             # engage returns its real error at once" has to hold for all of them.
             raise MeshRefusal(exc.code, exc.sentence) from exc
         except (TimeoutError, ConnectionError) as exc:
+            if verb == "peek" and not fallback and _display_page_too_large(exc):
+                # A SIZE VERDICT IS NOT A DEAD DIAL. The owner answered on this
+                # build; its display page (whose budget covers a whole message
+                # group, so one long or large newest turn sinks it) was refused
+                # for size. A plain
+                # live tail is then served by the owner's journal read, which
+                # clips each row — see ``_pilot_peek_journal_fallback``. Not
+                # taken when the journal read already said it is unavailable
+                # (``fallback``): the size verdict is then the only answer.
+                raise _PeekDisplayTooLarge(exc) from exc
             # ONE HANDLER, THREE RUNGS, ASKED IN THIS ORDER. A runtime that was
             # REACHED and is merely busy comes first: two of its three shapes are
             # ``ConnectionError``s and one is also a ``TimeoutError``, so either
@@ -8963,6 +8973,16 @@ async def _pilot_act(
             payload, lines = await _pilot_steer(viewer, session_id, device, text)
         else:
             payload, lines = await _pilot_slash(viewer, session_id, device, text)
+    except _PeekDisplayTooLarge as signal:
+        payload, lines = await _pilot_peek_journal_fallback(
+            signal.verdict,
+            session_id=session_id,
+            peer=peer,
+            owner=device_id or peer,
+            device=device,
+            steps=steps,
+            config_dir=config_dir,
+        )
     finally:
         # The viewer goes away and the PEER keeps its runtime: closing a viewer
         # never stops the owner (the product's own rule, and the reason a moved
@@ -9575,6 +9595,92 @@ async def _pilot_slash(
         style=style,
     )
     return payload, [f"{session_id} on {peer}: /{command} — {said or 'no receipt'}"]
+
+
+class _PeekDisplayTooLarge(Exception):
+    """Internal signal: a peek's display bind got the owner's SIZE verdict.
+
+    Raised from inside the bind's error handler so the one ``try``/``finally``
+    that disposes the viewer also routes the fallback; never escapes
+    ``_pilot_act``.
+    """
+
+    def __init__(self, verdict: BaseException) -> None:
+        super().__init__(str(verdict))
+        self.verdict = verdict
+
+
+def _display_page_too_large(exc: BaseException) -> bool:
+    """Whether a bind failure is (or wraps) the owner's display SIZE verdict.
+
+    The bind's retry loop may re-raise the last attempt's error chained under a
+    plain ``ConnectionError`` (``AttachedSession._bind_under_lock``), so the
+    cause chain is walked, bounded, rather than only the outer type checked.
+    """
+    from local_operator.session.attached import DisplayHistoryTooLargeError
+
+    seen: BaseException | None = exc
+    for _ in range(8):
+        if seen is None:
+            return False
+        if isinstance(seen, DisplayHistoryTooLargeError):
+            return True
+        seen = seen.__cause__ or seen.__context__
+    return False
+
+
+async def _pilot_peek_journal_fallback(
+    verdict: BaseException,
+    *,
+    session_id: str,
+    peer: str,
+    owner: str,
+    device: str,
+    steps: int,
+    config_dir: Path,
+) -> tuple[dict[str, Any], list[str]]:
+    """Serve a LIVE plain tail from the owner's journal after a display SIZE verdict.
+
+    WHY (repro 2026-12-07, Mac -> lop-remote-node-2): ``--peek <id> --steps 2``
+    of a live session whose newest history exceeded one display page failed
+    as "the dial ... produced no session" — the page budget covers a whole
+    message group, so one long or large newest turn refused every row — while
+    ``--digest`` against the same session worked. The display read stays
+    first because it names each reply's serving model, which the journal read
+    does not; only its size verdict lands here.
+
+    WHAT IT READS: the SAME ``net_session_peek`` every journal window uses,
+    with ``steps`` (no new op, the same ``view`` capability, the same owner
+    readers). Each step body is clipped head-and-tail by ``comms._clip`` with
+    a visible ``[… N chars elided …]`` marker, and the owner fits the reply
+    under ``network.peek.SESSION_PEEK_REPLY_BUDGET_BYTES`` — fewer steps, said
+    so, rather than a refusal. The note says the source changed.
+
+    AN OWNER (or relay) TOO OLD FOR THE JOURNAL READ keeps today's refusal: the
+    size verdict is then the only true answer, in its own words.
+    """
+    import asyncio
+
+    from local_operator.i18n.keys import session_remote_peek as _srp
+    from local_operator.i18n.messages import render_resolved
+    from local_operator.network.types import MeshRefusal
+
+    answer, _unsupported = await asyncio.to_thread(
+        _peek_journal_call, owner, session_id, {"steps": steps}
+    )
+    if answer is None:
+        code, sentence = await asyncio.to_thread(
+            _pilot_dial_refusal, session_id, peer, verdict, config_dir, verb="peek", device=device
+        )
+        raise MeshRefusal(code, sentence) from verdict
+    payload, lines = _peek_journal_receipt(answer, session_id, device)
+    note = render_resolved(_srp.journal_fallback())
+    payload["note"] = note
+    # A machine-readable reason beside the prose, distinct from ``fallback``
+    # (which means the OPPOSITE degradation: journal asked, display served).
+    payload["display_fallback"] = "display_too_large"
+    lines.insert(0, f"note: {note}")
+    return payload, lines
 
 
 async def _pilot_peek(

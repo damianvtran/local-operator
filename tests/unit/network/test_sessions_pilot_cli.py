@@ -533,6 +533,72 @@ async def test_a_peek_reads_a_live_tail_over_a_real_pair(
 
 
 @pytest.mark.asyncio
+async def test_a_live_tail_too_large_for_one_display_page_reads_over_a_real_pair(
+    peer_pair: Devices, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Repro 2026-12-07 (Mac -> lop-remote-node-2), over the wire: a LIVE
+    session whose newest message group exceeded one display page made the owner
+    answer ``full_required`` and ``--peek --steps 2`` refused the whole tail as
+    "the dial ... produced no session". Now the same CLI returns the window
+    from the owner's journal, the large row clipped with its marker.
+
+    THE VERDICT IS THE OWNER'S REAL ONE, at a lowered threshold: the in-process
+    owner's ``history_window.display_window`` runs with a page budget a few
+    bytes over its own 8 KiB frame reserve, so the newest group cannot ride and
+    the real reader escalates to ``full_required`` exactly as an over-budget
+    group does at the shipped 512 KiB. The viewer (a real CLI subprocess) and
+    both relays are unmodified."""
+    from local_operator.session import history_window
+
+    real_window = history_window.display_window
+
+    def _tiny_pages(*args: Any, **kwargs: Any) -> Any:
+        return real_window(*args, **{**kwargs, "max_wire_bytes": 8192 + 64})
+
+    big = "BIG-HEAD " + "p" * 700_000 + " BIG-TAIL"
+    created = await asyncio.to_thread(
+        _create_named_session_on_a_real_peer,
+        peer_pair,
+        monkeypatch,
+        name="huge-peek",
+        prompt=big,
+    )
+    try:
+        root_a = created.server_a.root
+        (root_a / "config.yml").write_text(
+            "version: 0.0.0\nvalues:\n  hosting: test\n  model_name: mock\n", encoding="utf-8"
+        )
+        assert await _journals(created, "BIG-TAIL"), "the owner never journalled the turn"
+        monkeypatch.setattr(history_window, "display_window", _tiny_pages)
+        code, out, err = await asyncio.to_thread(
+            _run_cli,
+            root_a,
+            _home(tmp_path),
+            "sessions",
+            "--json",
+            "--peer",
+            "device-b",
+            "--peek",
+            "huge-peek",
+            "--steps",
+            "2",
+        )
+        assert code == 0, (code, out[:2000], err[-2000:])
+        payload = json.loads(out)
+        assert payload["source"] == "journal" and payload["mode"] == "tail", payload
+        assert payload["display_fallback"] == "display_too_large", payload
+        steps = payload["window"]["steps"]
+        assert [step["kind"] for step in steps] == ["user", "assistant"], steps
+        assert steps[0]["body"].startswith("BIG-HEAD") and steps[0]["body"].endswith("BIG-TAIL")
+        assert "chars elided" in steps[0]["body"] and len(steps[0]["body"]) < 700
+        assert payload["note"].startswith("The live display page was too large"), payload
+        assert len(out) < 20_000, len(out)
+        print(json.dumps(payload)[:1500])
+    finally:
+        await asyncio.to_thread(created.stop)
+
+
+@pytest.mark.asyncio
 async def test_a_journal_peek_reads_the_original_request_over_a_real_pair(
     peer_pair: Devices, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

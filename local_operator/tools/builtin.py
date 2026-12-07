@@ -21802,6 +21802,12 @@ def _sessions_peek_mesh_journal(
                 anchor=str(request.get("before_id") or request.get("around_id") or ""),
                 query=str(request.get("query") or "").strip(),
             )
+    if payload.get("display_fallback"):
+        details["display_fallback"] = payload["display_fallback"]
+    if payload.get("note"):
+        # The CLI's note (a live tail served from the journal because the
+        # display page was too large) leads the text, as the tail's does.
+        text = f"note: {payload['note']}\n{text}"
     text, spill = spill_truncate(text, "sessions", context)
     if spill:
         details.update(spill)
