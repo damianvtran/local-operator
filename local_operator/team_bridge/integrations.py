@@ -96,6 +96,16 @@ SCOPES: tuple[str, ...] = ("alerts:ingest", "chat:write", "chat:write.thread", "
 #: Sources (wire field ``vendor``) the server accepts for an automation.
 HOOK_VENDORS: tuple[str, ...] = ("datadog", "grafana", "alertmanager", "incidentio", "generic")
 
+#: Allowed ``wake_min_severity`` values ordered from narrowest (0: wakes nothing)
+#: to widest (4: wakes sev1-sev4). Matches agent-server ``wakeSeverityWidthRank``
+#: (empty/missing defaults to ``"sev2"``).
+WAKE_MIN_SEVERITIES: tuple[str, ...] = ("none", "sev1", "sev2", "sev3", "sev4")
+_WAKE_SEVERITY_RANK: dict[str, int] = {sev: idx for idx, sev in enumerate(WAKE_MIN_SEVERITIES)}
+
+#: Maximum configured mention endpoint ids per channel installation (matches
+#: agent-server ``integrationMaxMentions``).
+MAX_CONFIGURED_MENTIONS = 20
+
 #: Show-once credential prefixes (RFC §4.1). Sealing refuses anything else: a
 #: value of an unexpected shape is a protocol surprise, not something to store.
 SEALABLE_PREFIXES: tuple[str, ...] = ("rdi_at_", "rdi_hk_", "rdi_whs_", "whsec_")
@@ -107,6 +117,7 @@ _ID_RE = {
     "token": re.compile(r"^itk_[0-9a-f]{32}$"),
     "hook": re.compile(r"^ihk_[0-9a-f]{32}$"),
     "conversation": re.compile(r"^bcv_[0-9a-f]{32}$"),
+    "endpoint": re.compile(r"^bep_[A-Za-z0-9_\-]{1,60}$"),
     "tenant": re.compile(r"^[A-Za-z0-9_\-]{1,64}$"),
 }
 
@@ -157,6 +168,95 @@ def check_scopes(scopes: Sequence[str] | None) -> list[str]:
             f"unknown scope(s) {unknown}; the closed v1 vocabulary is {list(SCOPES)}.",
         )
     return out
+
+
+def wake_severity_rank(value: str | None) -> int:
+    """Widening rank for ``wake_min_severity`` (``none``=0 .. ``sev4``=4; empty=``sev2``=2)."""
+
+    text = str(value or "").strip()
+    if not text:
+        return _WAKE_SEVERITY_RANK["sev2"]
+    return _WAKE_SEVERITY_RANK.get(text, _WAKE_SEVERITY_RANK["sev2"])
+
+
+def check_wake_min_severity(value: Any) -> str:
+    text = str(value or "").strip()
+    if text not in _WAKE_SEVERITY_RANK:
+        raise IntegrationRefusal(
+            "invalid",
+            f"unknown wake_min_severity {text!r}; expected one of {list(WAKE_MIN_SEVERITIES)}.",
+        )
+    return text
+
+
+def check_configured_mentions(values: Sequence[str]) -> list[str]:
+    """Validate, deduplicate, and sort channel agent ``bep_…`` endpoint ids (``[]`` clears)."""
+
+    checked = sorted({check_id("endpoint", raw) for raw in values})
+    if len(checked) > MAX_CONFIGURED_MENTIONS:
+        raise IntegrationRefusal(
+            "invalid",
+            f"configured_mentions accepts at most {MAX_CONFIGURED_MENTIONS} endpoint ids.",
+        )
+    return checked
+
+
+def effective_installation_settings(
+    inst: Mapping[str, Any],
+) -> tuple[str, list[str], bool]:
+    """Return canonical ``(wake_min_severity, configured_mentions, runbooks)``."""
+
+    raw_wake = str(inst.get("wake_min_severity") or "").strip()
+    wake = raw_wake or "sev2"
+    mentions = sorted(
+        {str(m).strip() for m in (inst.get("configured_mentions") or ()) if str(m).strip()}
+    )
+    runbooks = bool(inst.get("allow_deterministic_runbooks"))
+    return wake, mentions, runbooks
+
+
+def classify_installation_update(
+    inst: Mapping[str, Any], payload: Mapping[str, Any]
+) -> tuple[str, tuple[str, list[str], bool], tuple[str, list[str], bool]]:
+    """Classify an installation PATCH as ``'widen'``, ``'narrow'``, or ``'noop'``.
+
+    Matches agent-server ``installationPatchWidens`` and
+    ``installationPatchStrictlyNarrows``:
+    - Any axis widening (higher severity rank, adding a mention, runbooks false -> true)
+      is ``'widen'`` even if another axis narrows in the same request.
+    - Otherwise, at least one axis strictly narrowing is ``'narrow'``.
+    - Otherwise (including ``"" -> "sev2"`` and ``None/[] -> []``) is ``'noop'``.
+    """
+
+    cur_wake, cur_mentions, cur_runbooks = effective_installation_settings(inst)
+    next_wake = str(payload["wake_min_severity"]) if "wake_min_severity" in payload else cur_wake
+    next_mentions = (
+        list(payload["configured_mentions"]) if "configured_mentions" in payload else cur_mentions
+    )
+    next_runbooks = (
+        bool(payload["allow_deterministic_runbooks"])
+        if "allow_deterministic_runbooks" in payload
+        else cur_runbooks
+    )
+
+    cur_set = set(cur_mentions)
+    next_set = set(next_mentions)
+    widens = (
+        wake_severity_rank(next_wake) > wake_severity_rank(cur_wake)
+        or (next_runbooks and not cur_runbooks)
+        or any(m not in cur_set for m in next_set)
+    )
+    if widens:
+        kind = "widen"
+    elif (
+        wake_severity_rank(next_wake) < wake_severity_rank(cur_wake)
+        or (not next_runbooks and cur_runbooks)
+        or any(m not in next_set for m in cur_set)
+    ):
+        kind = "narrow"
+    else:
+        kind = "noop"
+    return kind, (cur_wake, cur_mentions, cur_runbooks), (next_wake, next_mentions, next_runbooks)
 
 
 #: The coded 404s the integration service itself answers
@@ -282,6 +382,16 @@ class IntegrationsClient:
             {"status": "off"},
         )
 
+    async def patch_installation(
+        self, tenant_id: str, app_id: str, conversation_id: str, body: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """Apply a strict-narrowing channel settings change immediately (server ungates it)."""
+        return await self._call(
+            "PATCH",
+            f"/tenants/{tenant_id}/integrations/apps/{app_id}/installations/{conversation_id}",
+            body,
+        )
+
     async def revoke(self, tenant_id: str, app_id: str, kind: str, target_id: str) -> None:
         segment = "tokens" if kind == "token" else "hooks"
         await self._call(
@@ -290,7 +400,7 @@ class IntegrationsClient:
 
 
 def gated_method(op: str) -> str:
-    if op == "enable_hook":
+    if op in ("enable_hook", "update_channel"):
         return "PATCH"
     if op in ("publish_app", "mint_token", "rotate_token", "create_hook", "add_to_channel"):
         return "POST"
@@ -311,6 +421,8 @@ def gated_path(tenant_id: str, op: str, target: Mapping[str, str]) -> str:
         return f"{base}/hooks/{target['hook_id']}"
     if op == "add_to_channel":
         return f"{base}/installations"
+    if op == "update_channel":
+        return f"{base}/installations/{target['conversation_id']}"
     raise IntegrationRefusal("invalid", f"op {op!r} is not a gated op.")
 
 
@@ -495,6 +607,7 @@ class AskCopy:
     secret_name: str = ""
     detail: str = ""  # op-specific subject: channel name, token id, source
     hook_name: str = ""  # enable_hook: automation name shown in the ask heading
+    settings_summary: str = ""  # update_channel: exact before -> after setting changes
 
 
 def ask_question(copy: AskCopy) -> tuple[dict[str, Any], str, str]:
@@ -519,6 +632,8 @@ def ask_question(copy: AskCopy) -> tuple[dict[str, Any], str, str]:
                 source=copy.detail, hook_name=copy.hook_name, app_name=app, org_name=org
             )
         )
+    elif copy.op == "update_channel":
+        head = _t(k.ask_update_channel_question(channel=copy.detail, app_name=app, org_name=org))
     else:
         head = _t(k.ask_add_to_channel_question(app_name=app, org_name=org, channel=copy.detail))
     scope_words = {
@@ -531,13 +646,18 @@ def ask_question(copy: AskCopy) -> tuple[dict[str, Any], str, str]:
     if copy.op in (
         "publish_app",
         "add_to_channel",
+        "update_channel",
         "create_hook",
         "enable_hook",
         "mint_token",
         "rotate_token",
     ):
-        channels = ", ".join(f"#{c}" for c in copy.channels) or _t(k.ask_details_none())
+        channels = ", ".join(c if c.startswith("#") else f"#{c}" for c in copy.channels) or _t(
+            k.ask_details_none()
+        )
         lines.append(_t(k.ask_details_channels(channels=channels)))
+    if copy.settings_summary:
+        lines.append(_t(k.ask_details_settings(settings=copy.settings_summary)))
     if copy.scopes:
         perms = "; ".join(f"{s} ({scope_words.get(s, s)})" for s in copy.scopes)
         lines.append(_t(k.ask_details_permissions(permissions=perms)))
@@ -583,17 +703,24 @@ __all__ = [
     "HOOK_VENDORS",
     "IntegrationRefusal",
     "IntegrationsClient",
+    "MAX_CONFIGURED_MENTIONS",
     "QUESTION_ID",
     "SCOPES",
     "SealedCredential",
+    "WAKE_MIN_SEVERITIES",
     "action_key",
     "ask_question",
     "ask_ref_for",
+    "check_configured_mentions",
     "check_id",
     "check_scopes",
+    "check_wake_min_severity",
+    "classify_installation_update",
+    "effective_installation_settings",
     "gated_method",
     "gated_path",
     "map_refusal",
     "preflight_secret_name",
     "seal_from_response",
+    "wake_severity_rank",
 ]
