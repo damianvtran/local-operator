@@ -1,0 +1,36 @@
+{
+  "schema": 1,
+  "locale": "ru",
+  "namespace": "cli.sessions_sync",
+  "history_sha256": "5dd48a09c80cdef5e219150b93a1649168c61871c9ea0c8a2eb0761b39b7d976",
+  "entries": [
+    {
+      "locale": "ru",
+      "namespace": "cli.sessions_sync",
+      "source_sha256": "c6e1a6305290bd8e9d1c56fe6c01dfe1b9d16e895f85205f20fb844f24ec45cf",
+      "context_sha256": "e16bb42b85ac1a8e23fb427017788089811ec6a9f18ea79e189b3479f4074a6b",
+      "target_sha256": "71a586f1649987bb0f1447532cf2c72f747acf0a8cd7c26de43b404bdb857728",
+      "translator": {
+        "agent": "lopdev coder (session 6c449ed5-0b6c-4d5b-a40e-e3afb2c565cc; committed in 8014959a866 from prior PR #4620 mesh-lane Round 1 remediation; original translator agent/model not independently certified)",
+        "session": "6c449ed5-0b6c-4d5b-a40e-e3afb2c565cc",
+        "model": null,
+        "model_source": "not independently certified; left null rather than invented",
+        "date": "2026-11-25"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (lopdev team, independent; session b830d097-9fbb-4665-aa6c-a8f85c6d4f73; wrote no locale bytes)",
+        "session": "b830d097-9fbb-4665-aa6c-a8f85c6d4f73",
+        "model": "Gemini 4 Neon (XHigh)",
+        "date": "2026-12-07",
+        "result": "passed",
+        "findings": 0,
+        "minor": 0,
+        "nit": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "keys_audited": 3,
+      "note": "3/3 keys audited at HEAD 9eb0d2e6564 vs en+context, glossary & ru guide. `{command}` intact; вы imperative Выполните, устройство, impersonal Не удалось подтвердить, NFC; no version/zero-row claims; distinct states. 0 findings. No native-speaker review claimed."
+    }
+  ]
+}
