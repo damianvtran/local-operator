@@ -156,6 +156,7 @@ def suspend_recording(module_name: str | None = None) -> Iterator[None]:
     if rec is None:
         yield
         return
+    cond_frame: _SharedFixtureDeps | None = None
     if module_name is not None:
         cur = rec._current_file
         if cur is not None:
@@ -164,10 +165,21 @@ def suspend_recording(module_name: str | None = None) -> Iterator[None]:
             if mrel is not None and mrel in rec._rec(cur).py_files:
                 yield
                 return
+            if mrel is not None and mrel.endswith(".py"):
+                # Record reset/guard deps conditionally on `mrel` so warm
+                # transitive importers (where `mrel` only appears after
+                # `expand_closure()` during merge) still inherit guard deps.
+                rec._rec(cur).conditional_gates.add(mrel)
+                cond_frame = rec._conditional_deps.setdefault(mrel, _SharedFixtureDeps())
+    cond_stack = rec._get_cond_stack() if cond_frame is not None else None
     rec._push_suspend()
+    if cond_stack is not None and cond_frame is not None:
+        cond_stack.append(cond_frame)
     try:
         yield
     finally:
+        if cond_stack is not None and cond_stack and cond_stack[-1] is cond_frame:
+            cond_stack.pop()
         rec._pop_suspend()
 
 
@@ -294,6 +306,7 @@ class _FileRecord:
         "py_files",
         "pep562_roots",
         "pep562_attrs",
+        "conditional_gates",
         "data_files",
         "dir_deps",
         "tainted",
@@ -312,6 +325,8 @@ class _FileRecord:
         self.pep562_roots: set[str] = set()
         # Specific `mod_rel::attr` non-module attributes imported via `from mod import attr`.
         self.pep562_attrs: set[str] = set()
+        # Gate module `.py` paths suspended during this test's setup/teardown.
+        self.conditional_gates: set[str] = set()
         self.data_files: set[str] = set()
         self.dir_deps: set[str] = set()
         self.tainted: bool = False
@@ -415,6 +430,10 @@ class _DependencyRecorder:
         # Shared session/package-scoped repo fixture dependency tracking.
         self._shared_fixture_deps: dict[tuple[str, str, str], _SharedFixtureDeps] = {}
         self._fixture_stack: list[_SharedFixtureDeps] = []
+        # Per-worker deps executed inside `suspend_recording(module_name)`,
+        # unioned by `merge_fragments()` iff the gate module lies in a test's
+        # expanded closure (covers warm transitive importers).
+        self._conditional_deps: dict[str, _SharedFixtureDeps] = {}
 
         self._current_file: str | None = None
         self._last_monitored_file: str | None = None
@@ -441,6 +460,13 @@ class _DependencyRecorder:
         if stack is None:
             stack = []
             self._tls.import_stack = stack
+        return stack
+
+    def _get_cond_stack(self) -> list[_SharedFixtureDeps]:
+        stack = getattr(self._tls, "cond_stack", None)
+        if stack is None:
+            stack = []
+            self._tls.cond_stack = stack
         return stack
 
     def _is_suspended(self) -> bool:
@@ -501,27 +527,38 @@ class _DependencyRecorder:
             return None
         return self._normalize(path)
 
-    def _record_py_dep(self, cur: str, rel: str) -> None:
-        self._rec(cur).py_files.add(rel)
-        for frame in self._fixture_stack:
-            frame.py_files.add(rel)
+    def _record_py_dep(self, cur: str | None, rel: str) -> None:
+        if cur is not None:
+            self._rec(cur).py_files.add(rel)
+            for frame in self._fixture_stack:
+                frame.py_files.add(rel)
+        for cframe in self._get_cond_stack():
+            cframe.py_files.add(rel)
 
-    def _record_pep562_root(self, cur: str, rel: str) -> None:
-        self._rec(cur).pep562_roots.add(rel)
-        for frame in self._fixture_stack:
-            frame.pep562_roots.add(rel)
+    def _record_pep562_root(self, cur: str | None, rel: str) -> None:
+        if cur is not None:
+            self._rec(cur).pep562_roots.add(rel)
+            for frame in self._fixture_stack:
+                frame.pep562_roots.add(rel)
+        for cframe in self._get_cond_stack():
+            cframe.pep562_roots.add(rel)
 
-    def _record_pep562_attr(self, cur: str, mod_rel: str, attr: str) -> None:
+    def _record_pep562_attr(self, cur: str | None, mod_rel: str, attr: str) -> None:
         token = f"{mod_rel}::{attr}"
-        self._rec(cur).pep562_attrs.add(token)
-        for frame in self._fixture_stack:
-            frame.pep562_attrs.add(token)
+        if cur is not None:
+            self._rec(cur).pep562_attrs.add(token)
+            for frame in self._fixture_stack:
+                frame.pep562_attrs.add(token)
+        for cframe in self._get_cond_stack():
+            cframe.pep562_attrs.add(token)
 
     def _record_data_dep(self, cur: str | None, rel: str) -> None:
         if cur is not None:
             self._rec(cur).data_files.add(rel)
             for frame in self._fixture_stack:
                 frame.data_files.add(rel)
+        for cframe in self._get_cond_stack():
+            cframe.data_files.add(rel)
         stack = self._get_import_stack()
         if stack:
             stack[-1].data_files.add(rel)
@@ -531,6 +568,8 @@ class _DependencyRecorder:
             self._rec(cur).dir_deps.add(rel)
             for frame in self._fixture_stack:
                 frame.dir_deps.add(rel)
+        for cframe in self._get_cond_stack():
+            cframe.dir_deps.add(rel)
         stack = self._get_import_stack()
         if stack:
             stack[-1].dir_deps.add(rel)
@@ -640,7 +679,19 @@ class _DependencyRecorder:
 
     def _on_py_start(self, code: Any, _offset: int) -> Any:
         cur = self._current_file
-        if cur is None or self._is_suspended():
+        if cur is None:
+            return None
+        if self._is_suspended():
+            cond_stack = self._get_cond_stack()
+            if cond_stack:
+                fn = code.co_filename
+                if isinstance(fn, str) and fn.endswith(".py"):
+                    rel = self._path_cache.get(fn, _UNSET)
+                    if rel is _UNSET:
+                        rel = self._normalize(fn)
+                    if rel is not None:
+                        for cframe in cond_stack:
+                            cframe.py_files.add(rel)
             # Never return DISABLE while suspended so a real call later in the
             # same test still fires PY_START and records the file.
             return None
@@ -670,15 +721,23 @@ class _DependencyRecorder:
             parent.data_files |= self._module_import_data[mrel]
         if mrel in self._module_import_dirs:
             parent.dir_deps |= self._module_import_dirs[mrel]
-        # Cyclic import detection: if `mod_name` is still being initialized by
-        # an enclosing frame `stack[k]` (absent from `stack[k].before_mods`),
-        # its cold-import reads are not finalized yet. Keep inner frames
-        # `stack[k+1..]` coupled so `child_py_files` does not drop them.
+        # Cyclic import detection: only couple when `mod_name` was entered in
+        # enclosing frame `stack[k]` (absent from `stack[k].before_mods` AND
+        # already present in `stack[k + 1].before_mods`) and is either still
+        # initializing (`spec._initializing` is True/unknown) or unfinalized by
+        # a child frame while `stack[k]` holds buffered reads.
         if isinstance(mod_name, str) and mod_name and len(stack) >= 2:
+            loaded_mod = sys.modules.get(mod_name)
+            spec = getattr(loaded_mod, "__spec__", None) if loaded_mod is not None else None
+            is_init = True if spec is None else bool(getattr(spec, "_initializing", True))
             for k in range(len(stack) - 1):
-                if mod_name not in stack[k].before_mods:
-                    for j in range(k + 1, len(stack)):
-                        stack[j].cyclic_with_parent = True
+                if mod_name not in stack[k].before_mods and mod_name in stack[k + 1].before_mods:
+                    if is_init or (
+                        mrel not in stack[k].child_py_files
+                        and (stack[k].data_files or stack[k].dir_deps)
+                    ):
+                        for j in range(k + 1, len(stack)):
+                            stack[j].cyclic_with_parent = True
                     break
 
     def _record_module_and_ancestors(
@@ -691,12 +750,29 @@ class _DependencyRecorder:
     ) -> str | None:
         mod_name = getattr(mod, "__name__", None)
         rel = self._resolve_module_file(mod)
+        has_cond = bool(self._get_cond_stack())
         if rel is not None and rel.endswith(".py"):
-            if cur is not None:
+            if cur is not None or has_cond:
                 self._record_py_dep(cur, rel)
                 if mark_root:
                     self._record_pep562_root(cur, rel)
             self._bubble_module_import_reads(rel, mod_name if isinstance(mod_name, str) else None)
+        elif isinstance(mod, types.ModuleType) and getattr(mod, "__file__", None) is None:
+            # Warm/cold PEP 420 namespace packages inside the repo carry no
+            # `.py` file; record their own and parent package repo dirs so
+            # adding `ns.py` or `ns/__init__.py` invalidates cached consumers.
+            ns_dirs: set[str] = set()
+            if self._collect_module_package_dirs(mod, ns_dirs):
+                if isinstance(mod_name, str) and "." in mod_name:
+                    parent_mod = sys.modules.get(mod_name.rsplit(".", 1)[0])
+                    if parent_mod is not None:
+                        self._collect_module_package_dirs(parent_mod, ns_dirs)
+                for drel in list(ns_dirs):
+                    parent_dir = os.path.dirname(drel)
+                    if parent_dir:
+                        ns_dirs.add(parent_dir)
+                for drel in ns_dirs:
+                    self._record_dir_dep(cur, drel)
         if isinstance(mod_name, str) and "." in mod_name:
             parts = mod_name.split(".")
             for k in range(1, len(parts)):
@@ -705,7 +781,7 @@ class _DependencyRecorder:
                 if parent is not None:
                     prel = self._resolve_module_file(parent)
                     if prel is not None and prel.endswith(".py"):
-                        if cur is not None:
+                        if cur is not None or has_cond:
                             self._record_py_dep(cur, prel)
                             if mark_ancestors_root:
                                 self._record_pep562_root(cur, prel)
@@ -723,7 +799,8 @@ class _DependencyRecorder:
     ) -> None:
         if mod is None:
             return
-        if cur is None and not self._get_import_stack():
+        has_cond = bool(self._get_cond_stack())
+        if cur is None and not self._get_import_stack() and not has_cond:
             return
         bare_import = not fromlist
         is_seq_fromlist = isinstance(fromlist, (tuple, list))
@@ -737,7 +814,11 @@ class _DependencyRecorder:
             mod_dict = mod.__dict__ if isinstance(getattr(mod, "__dict__", None), dict) else {}
             for attr in fromlist:
                 if not isinstance(attr, str) or attr == "*":
-                    if cur is not None and mod_rel is not None and mod_rel.endswith(".py"):
+                    if (
+                        (cur is not None or has_cond)
+                        and mod_rel is not None
+                        and mod_rel.endswith(".py")
+                    ):
                         self._record_pep562_root(cur, mod_rel)
                     continue
                 if mod_rel is not None and new_py_files:
@@ -750,14 +831,22 @@ class _DependencyRecorder:
                     if isinstance(mod_name, str) and mod_name:
                         sub = sys.modules.get(f"{mod_name}.{attr}", _UNSET)
                 if sub is _UNSET:
-                    if cur is not None and mod_rel is not None and mod_rel.endswith(".py"):
+                    if (
+                        (cur is not None or has_cond)
+                        and mod_rel is not None
+                        and mod_rel.endswith(".py")
+                    ):
                         self._record_pep562_attr(cur, mod_rel, attr)
                     continue
                 is_sub_module = isinstance(sub, types.ModuleType)
                 sub_rel = self._record_module_and_ancestors(sub, cur, mark_root=is_sub_module)
                 if sub_rel is not None and sub_rel.endswith(".py") and mod_rel is not None:
                     self._module_attr_deps[(mod_rel, attr)].add(sub_rel)
-                elif cur is not None and mod_rel is not None and mod_rel.endswith(".py"):
+                elif (
+                    (cur is not None or has_cond)
+                    and mod_rel is not None
+                    and mod_rel.endswith(".py")
+                ):
                     # Non-module attribute (constant, class, function, or PEP 562
                     # cached export): let `test_cache.py` resolve just this name.
                     self._record_pep562_attr(cur, mod_rel, attr)
@@ -768,7 +857,7 @@ class _DependencyRecorder:
                     def_rel = self._record_module_and_ancestors(sys.modules[def_mod_name], cur)
                     if def_rel is not None and def_rel.endswith(".py") and mod_rel is not None:
                         self._module_attr_deps[(mod_rel, attr)].add(def_rel)
-                if cur is not None and mod_rel is not None:
+                if (cur is not None or has_cond) and mod_rel is not None:
                     for extra in self._module_attr_deps.get((mod_rel, attr), ()):
                         self._record_py_dep(cur, extra)
 
@@ -896,6 +985,9 @@ class _DependencyRecorder:
                             self._collect_module_package_dirs(mod, out_dirs)
                             self._collect_module_package_dirs(val, out_dirs)
                             needs_flush = True
+                elif exported is not None:
+                    self._collect_module_package_dirs(mod, out_dirs)
+                    needs_flush = True
                 for val in mod_dict.values():
                     if isinstance(val, types.ModuleType) and self._resolve_module_file(val) is None:
                         self._collect_module_package_dirs(mod, out_dirs)
@@ -1061,7 +1153,7 @@ class _DependencyRecorder:
                 name, globals, fromlist, level
             )
             if warm_mod is not None and fl_tuple is not None:
-                if suspended and not stack:
+                if suspended and not stack and not self._get_cond_stack():
                     return orig(name, globals, locals, fromlist, level)
                 key = (target_name, fl_tuple)
                 if (
@@ -1173,7 +1265,7 @@ class _DependencyRecorder:
             if isinstance(name, str) and name and not name.startswith("."):
                 warm_mod = sys.modules.get(name)
                 if warm_mod is not None and type(warm_mod) is types.ModuleType:
-                    if suspended and not stack:
+                    if suspended and not stack and not self._get_cond_stack():
                         return orig(name, package=package)
                     key = ("import_module", name)
                     if (
@@ -1262,7 +1354,12 @@ class _DependencyRecorder:
         @functools.wraps(orig)
         def _tracked_find_spec(name: str, package: str | None = None) -> Any:
             cur = self._current_file
-            if self._in_import_hook_flag() or cur is None or self._is_suspended():
+            if self._in_import_hook_flag() or cur is None:
+                return orig(name, package)
+            suspended = self._is_suspended()
+            stack = self._get_import_stack()
+            cond_stack = self._get_cond_stack()
+            if suspended and not stack and not cond_stack:
                 return orig(name, package)
             dots = len(name) - len(name.lstrip(".")) if isinstance(name, str) else 0
             tail = name[dots:] if isinstance(name, str) else name
@@ -1278,7 +1375,9 @@ class _DependencyRecorder:
                 self._tls.in_import_hook = True
                 try:
                     eff_cur = None if self._is_suspended() else self._current_file
-                    if eff_cur is not None:
+                    cur_stack = self._get_import_stack()
+                    cur_cond = self._get_cond_stack()
+                    if eff_cur is not None or cur_stack or cur_cond:
                         full = self._resolve_import_target_name(tail, pkg_globals, dots)
                         if full and "." in full:
                             parts = full.split(".")
@@ -1302,10 +1401,15 @@ class _DependencyRecorder:
                                 else None
                             )
                             if orel is not None and orel.endswith(".py"):
-                                self._record_py_dep(eff_cur, orel)
+                                if eff_cur is not None or cur_cond:
+                                    self._record_py_dep(eff_cur, orel)
+                                if cur_stack:
+                                    # Bubble module-level positive `find_spec()` probes
+                                    # into `_module_import_data` for warm importers.
+                                    cur_stack[-1].data_files.add(orel)
                                 if full and "." not in full:
                                     # Record earlier repo `sys.path` dirs that could shadow `orel`.
-                                    winner_dir = self._py_owning_dirs({orel})
+                                    winner_dir = self._py_owning_dirs({orel}) or {"."}
                                     for entry in sys.path:
                                         if not isinstance(entry, (str, os.PathLike)):
                                             continue
@@ -1422,11 +1526,11 @@ class _DependencyRecorder:
                     self._record_taint(cur, f"repo_write:open:{rel}")
                     return
                 if rel.endswith(".py"):
-                    if eff_cur is not None:
+                    if eff_cur is not None or self._get_cond_stack():
                         self._record_py_dep(eff_cur, rel)
-                elif eff_cur is not None or stack:
-                    # While suspended inside a cold import frame, capture data
-                    # reads on the frame so `_module_import_data` stays sound.
+                elif eff_cur is not None or stack or self._get_cond_stack():
+                    # While suspended inside a cold import frame or conditional
+                    # reset block, capture data reads without polluting `cur`.
                     self._record_data_dep(eff_cur, rel)
             elif event in _DIR_AUDIT_EVENTS:
                 raw_arg = args[0] if args else None
@@ -1440,7 +1544,7 @@ class _DependencyRecorder:
                     return
                 if rel is None:
                     return
-                if suspended and not stack:
+                if suspended and not stack and not self._get_cond_stack():
                     return
                 # Buffer CPython `FileFinder._fill_cache` directory scans inside
                 # an active import frame so adding an unrelated sibling file
@@ -1534,6 +1638,7 @@ class _DependencyRecorder:
                 "py_files": sorted(rec.py_files),
                 "pep562_roots": sorted(rec.pep562_roots),
                 "pep562_attrs": sorted(rec.pep562_attrs),
+                "conditional_gates": sorted(rec.conditional_gates),
                 "data_files": sorted(data_files),
                 "dir_deps": sorted(dir_deps),
                 "tainted": rec.tainted or bool(taint_reasons),
@@ -1543,6 +1648,24 @@ class _DependencyRecorder:
                 "failed_nodes": sorted(rec.failed_nodes),
                 "duration_s": round(rec.duration_s, 4),
             }
+
+        cond_payload: dict[str, dict[str, list[str]]] = {}
+        if not self.is_controller:
+            for gate_rel, cdeps in sorted(self._conditional_deps.items()):
+                cdata = set(cdeps.data_files)
+                cdirs = set(cdeps.dir_deps)
+                for py_dep in cdeps.py_files:
+                    if py_dep in self._module_import_data:
+                        cdata |= self._module_import_data[py_dep]
+                    if py_dep in self._module_import_dirs:
+                        cdirs |= self._module_import_dirs[py_dep]
+                cond_payload[gate_rel] = {
+                    "py_files": sorted(cdeps.py_files),
+                    "pep562_roots": sorted(cdeps.pep562_roots),
+                    "pep562_attrs": sorted(cdeps.pep562_attrs),
+                    "data_files": sorted(cdata),
+                    "dir_deps": sorted(cdirs),
+                }
 
         payload = {
             "schema": 1,
@@ -1554,6 +1677,7 @@ class _DependencyRecorder:
             "collected_counts": dict(sorted(self.collected_counts.items())),
             "deselected_files": sorted(self.deselected_files),
             "partial_files": sorted(self.partial_files),
+            "conditional_deps": cond_payload,
             "files": files_payload,
         }
         prefix = "controller" if self.is_controller else self.worker_id

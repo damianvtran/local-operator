@@ -2787,3 +2787,290 @@ def test_suspend_recording_owner_guard_cold_import_thread_local_and_uninstall(
         assert getattr(rec._tls, "suspend_depth", 0) == 0
     finally:
         ctc._ACTIVE_RECORDER = prev
+
+
+def test_wave2_delta_acyclic_depth3_transitive_suspend_findspec_ns_and_pep562(
+    tmp_path: Path,
+) -> None:
+    """Regression coverage for Wave 2 MAJORs #1-#5 (a->b->c, N1a/b/c, N2, N4, N5, N6, N7, N9)."""
+    repo = _make_mini_repo(tmp_path)
+    fx = repo / "fixtures"
+    fx.mkdir(parents=True)
+    (fx / "a_only.txt").write_text("v1", encoding="utf-8")
+    (fx / "guard_cfg.txt").write_text("g1", encoding="utf-8")
+
+    # MAJOR #1: depth-3 acyclic chain `a -> b -> c` must NOT splash `a_only.txt` onto `b` or `c`.
+    chain = repo / "local_operator" / "chain"
+    chain.mkdir(parents=True)
+    (chain / "__init__.py").write_text("", encoding="utf-8")
+    (chain / "c.py").write_text("C = 3\n", encoding="utf-8")
+    (chain / "b.py").write_text(
+        "from local_operator.chain.c import C\nB = C + 1\n", encoding="utf-8"
+    )
+    (chain / "a.py").write_text(
+        "from pathlib import Path\n"
+        "from local_operator.chain.b import B\n"
+        "A = f'{B}:' + "
+        "(Path(__file__).resolve().parents[2] / 'fixtures' / 'a_only.txt').read_text()\n",
+        encoding="utf-8",
+    )
+
+    # MAJOR #2 (N4): warm transitive importer of gated module still gets teardown guard dep.
+    (repo / "local_operator" / "gated_t.py").write_text("G = 1\n", encoding="utf-8")
+    (repo / "local_operator" / "helper_t.py").write_text(
+        "import local_operator.gated_t\nHELPER_CONST = 42\n", encoding="utf-8"
+    )
+    (repo / "local_operator" / "guard_t.py").write_text(
+        "from pathlib import Path\n"
+        "VAL = (Path(__file__).resolve().parents[1] / 'fixtures' / 'guard_cfg.txt').read_text()\n"
+        "def verify():\n    assert VAL == 'g1'\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "conftest.py").write_text(
+        "import sys\n"
+        "from contextlib import nullcontext\n"
+        "import pytest\n"
+        "@pytest.fixture(autouse=True)\n"
+        "def _guard_t():\n"
+        "    yield\n"
+        "    if 'local_operator.gated_t' not in sys.modules:\n"
+        "        return\n"
+        "    tc_mod = sys.modules.get('tests.ci_test_cache')\n"
+        "    ctx = (\n"
+        "        tc_mod.suspend_recording('local_operator.gated_t') if tc_mod else nullcontext()\n"
+        "    )\n"
+        "    with ctx:\n"
+        "        from local_operator import guard_t\n"
+        "        guard_t.verify()\n",
+        encoding="utf-8",
+    )
+
+    # MAJOR #3 (N2 & N9): module-level positive find_spec + cold find_spec while suspended.
+    fsp = repo / "local_operator" / "fsp"
+    fsp.mkdir(parents=True)
+    (fsp / "__init__.py").write_text("", encoding="utf-8")
+    (fsp / "opt.py").write_text("O = 1\n", encoding="utf-8")
+    (fsp / "probe_pos.py").write_text(
+        "import importlib.util\n"
+        "HAS_OPT = importlib.util.find_spec('local_operator.fsp.opt') is not None\n",
+        encoding="utf-8",
+    )
+    (fsp / "probe_neg_susp.py").write_text(
+        "import importlib.util\n"
+        "HAS_MISS = importlib.util.find_spec('local_operator.fsp.absent') is not None\n",
+        encoding="utf-8",
+    )
+
+    # MAJOR #4 (N1a, N1b, N1c): warm PEP 420 namespace package imports.
+    nsp = repo / "local_operator" / "nsp"
+    (nsp / "ns").mkdir(parents=True)
+    (nsp / "__init__.py").write_text("", encoding="utf-8")
+
+    (repo / "tests" / "unit" / "test_0_warm_pkgs.py").write_text(
+        "import local_operator.chain, local_operator.nsp\n"
+        "def test_w():\n    assert local_operator.chain and local_operator.nsp\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_1_chain_a.py").write_text(
+        "def test_a():\n    from local_operator.chain import a\n    assert a.A == '4:v1'\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_2_chain_b.py").write_text(
+        "def test_b():\n    from local_operator.chain import b\n    assert b.B == 4\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_3_chain_c.py").write_text(
+        "def test_c():\n    from local_operator.chain import c\n    assert c.C == 3\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_4_warm_helper.py").write_text(
+        "from local_operator import helper_t\n"
+        "def test_h1():\n    assert helper_t.HELPER_CONST == 42\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_5_trans_helper.py").write_text(
+        "def test_h2():\n    from local_operator import helper_t\n"
+        "    assert helper_t.HELPER_CONST == 42\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_6_pos_fs_cold.py").write_text(
+        "def test_p1():\n    from local_operator.fsp import probe_pos\n"
+        "    assert probe_pos.HAS_OPT\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_7_pos_fs_warm.py").write_text(
+        "def test_p2():\n    from local_operator.fsp import probe_pos\n"
+        "    assert probe_pos.HAS_OPT\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_8_susp_fs_cold.py").write_text(
+        "import sys\n"
+        "def test_s1():\n"
+        "    with sys.modules['tests.ci_test_cache'].suspend_recording():\n"
+        "        import local_operator.fsp.probe_neg_susp\n"
+        "    assert True\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_9_susp_fs_warm.py").write_text(
+        "def test_s2():\n"
+        "    from local_operator.fsp import probe_neg_susp\n"
+        "    assert not probe_neg_susp.HAS_MISS\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_a_ns_cold.py").write_text(
+        "def test_n1():\n    from local_operator.nsp import ns\n"
+        "    assert getattr(ns, '__file__', None) is None\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_b_ns_warm_from.py").write_text(
+        "def test_n2():\n    from local_operator.nsp import ns\n"
+        "    assert getattr(ns, '__file__', None) is None\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_c_ns_warm_impmod.py").write_text(
+        "import importlib\n"
+        "def test_n3():\n"
+        "    m = importlib.import_module('local_operator.nsp.ns')\n"
+        "    assert getattr(m, '__file__', None) is None\n",
+        encoding="utf-8",
+    )
+
+    targets = [
+        "tests/unit/test_0_warm_pkgs.py",
+        "tests/unit/test_1_chain_a.py",
+        "tests/unit/test_2_chain_b.py",
+        "tests/unit/test_3_chain_c.py",
+        "tests/unit/test_4_warm_helper.py",
+        "tests/unit/test_5_trans_helper.py",
+        "tests/unit/test_6_pos_fs_cold.py",
+        "tests/unit/test_7_pos_fs_warm.py",
+        "tests/unit/test_8_susp_fs_cold.py",
+        "tests/unit/test_9_susp_fs_warm.py",
+        "tests/unit/test_a_ns_cold.py",
+        "tests/unit/test_b_ns_warm_from.py",
+        "tests/unit/test_c_ns_warm_impmod.py",
+    ]
+    cache_path = tmp_path / "cache.json"
+    rc, stats = _run_pytest_record(repo, targets, cache_path, workers="0")
+    assert rc == 0 and stats.cached == len(targets)
+
+    # MAJOR #1: editing a_only.txt invalidates test_1_chain_a ONLY (not b or c!).
+    (fx / "a_only.txt").write_text("v2", encoding="utf-8")
+    r_chain = tc.filter_targets(repo, cache_path, targets[1:4])
+    assert r_chain.misses == ("tests/unit/test_1_chain_a.py",)
+    assert set(r_chain.hits) == {"tests/unit/test_2_chain_b.py", "tests/unit/test_3_chain_c.py"}
+    (fx / "a_only.txt").write_text("v1", encoding="utf-8")
+
+    # MAJOR #2 (N4): editing guard_t.py invalidates warm transitive helper importer, NOT chain_c.
+    orig_gt = (repo / "local_operator" / "guard_t.py").read_text(encoding="utf-8")
+    (repo / "local_operator" / "guard_t.py").write_text(orig_gt + "\n# edit\n", encoding="utf-8")
+    r_gt = tc.filter_targets(
+        repo,
+        cache_path,
+        [
+            "tests/unit/test_3_chain_c.py",
+            "tests/unit/test_4_warm_helper.py",
+            "tests/unit/test_5_trans_helper.py",
+        ],
+    )
+    assert r_gt.hits == ("tests/unit/test_3_chain_c.py",)
+    assert set(r_gt.misses) == {
+        "tests/unit/test_4_warm_helper.py",
+        "tests/unit/test_5_trans_helper.py",
+    }
+    (repo / "local_operator" / "guard_t.py").write_text(orig_gt, encoding="utf-8")
+
+    # MAJOR #3 (N2 & N9): deleting opt.py hits warm importer; adding absent.py hits warm importer.
+    (fsp / "opt.py").unlink()
+    assert tc.filter_targets(repo, cache_path, ["tests/unit/test_7_pos_fs_warm.py"]).misses == (
+        "tests/unit/test_7_pos_fs_warm.py",
+    )
+    (fsp / "opt.py").write_text("O = 1\n", encoding="utf-8")
+    (fsp / "absent.py").write_text("A = 1\n", encoding="utf-8")
+    assert tc.filter_targets(repo, cache_path, ["tests/unit/test_9_susp_fs_warm.py"]).misses == (
+        "tests/unit/test_9_susp_fs_warm.py",
+    )
+    (fsp / "absent.py").unlink()
+
+    # MAJOR #4 (N1a, N1b, N1c): creating nsp/ns.py or nsp/ns/__init__.py invalidates warm ns tests.
+    (nsp / "ns.py").write_text("X = 1\n", encoding="utf-8")
+    assert set(
+        tc.filter_targets(
+            repo,
+            cache_path,
+            ["tests/unit/test_b_ns_warm_from.py", "tests/unit/test_c_ns_warm_impmod.py"],
+        ).misses
+    ) == {"tests/unit/test_b_ns_warm_from.py", "tests/unit/test_c_ns_warm_impmod.py"}
+    (nsp / "ns.py").unlink()
+    (nsp / "ns" / "__init__.py").write_text("X = 1\n", encoding="utf-8")
+    assert set(
+        tc.filter_targets(
+            repo,
+            cache_path,
+            ["tests/unit/test_b_ns_warm_from.py", "tests/unit/test_c_ns_warm_impmod.py"],
+        ).misses
+    ) == {"tests/unit/test_b_ns_warm_from.py", "tests/unit/test_c_ns_warm_impmod.py"}
+    (nsp / "ns" / "__init__.py").unlink()
+
+    # MAJOR #5 (N5, N6, N7): dynamic shadow branch, prologue import, and dynamic dict key.
+    n5 = repo / "local_operator" / "n5"
+    n5.mkdir(parents=True)
+    (n5 / "reg.py").write_text("R = 1\n", encoding="utf-8")
+    (n5 / "sub.py").write_text("S = 0\n", encoding="utf-8")
+    (n5 / "alt.py").write_text("S = 5\n", encoding="utf-8")
+    (n5 / "__init__.py").write_text(
+        "import importlib\n"
+        "_EXPORTS = {'R': ('.reg', 'R')}\n"
+        "def __getattr__(name):\n"
+        "    if name == 'sub':\n"
+        "        return importlib.import_module('.alt', __name__).S\n"
+        "    if name in _EXPORTS:\n"
+        "        m, a = _EXPORTS[name]\n"
+        "        return getattr(importlib.import_module(m, __name__), a)\n"
+        "    raise AttributeError(name)\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_n5.py").write_text(
+        "from local_operator.n5 import sub\ndef test_5():\n    assert sub == 5\n",
+        encoding="utf-8",
+    )
+    n6 = repo / "local_operator" / "n6"
+    n6.mkdir(parents=True)
+    (n6 / "shared.py").write_text("TAG = 'a'\n", encoding="utf-8")
+    (n6 / "foo.py").write_text("FOO = 1\n", encoding="utf-8")
+    (n6 / "__init__.py").write_text(
+        "def __getattr__(name):\n"
+        "    from .shared import TAG\n"
+        "    if name == 'FOO':\n"
+        "        from .foo import FOO\n"
+        "        return f'{TAG}:{FOO}'\n"
+        "    raise AttributeError(name)\n",
+        encoding="utf-8",
+    )
+    n7 = repo / "local_operator" / "n7"
+    n7.mkdir(parents=True)
+    (n7 / "a.py").write_text("X = 1\n", encoding="utf-8")
+    (n7 / "b.py").write_text("X = 2\n", encoding="utf-8")
+    (n7 / "__init__.py").write_text(
+        "import importlib\n"
+        "K = 'X'\n"
+        "_EXPORTS = {'X': ('.a', 'X'), K: ('.b', 'X')}\n"
+        "def __getattr__(name):\n"
+        "    m, a = _EXPORTS[name]\n"
+        "    return getattr(importlib.import_module(m, __name__), a)\n",
+        encoding="utf-8",
+    )
+    res = tc._TopLevelImportResolver(repo)
+    assert "local_operator/n5/alt.py" in res.expand_closure(
+        ["tests/unit/test_n5.py"], pep562_roots=[], pep562_attrs=[]
+    )
+    assert "local_operator/n6/shared.py" in res.expand_closure(
+        ["local_operator/n6/__init__.py"],
+        pep562_roots=[],
+        pep562_attrs=[("local_operator/n6/__init__.py", "FOO")],
+    )
+    assert "local_operator/n7/b.py" in res.expand_closure(
+        ["local_operator/n7/__init__.py"],
+        pep562_roots=[],
+        pep562_attrs=[("local_operator/n7/__init__.py", "X")],
+    )
