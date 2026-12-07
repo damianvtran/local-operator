@@ -61,6 +61,7 @@ from local_operator.team_bridge.client import (
     _envelope_result,
     _refusal,
 )
+from local_operator.team_bridge.display_receipt import SESSION_DISPLAY_BIDI_CONTROLS
 
 logger = logging.getLogger(__name__)
 
@@ -199,6 +200,14 @@ def check_configured_mentions(values: Sequence[str]) -> list[str]:
             f"configured_mentions accepts at most {MAX_CONFIGURED_MENTIONS} endpoint ids.",
         )
     return checked
+
+
+def sanitize_configured_mentions(values: Any) -> list[str]:
+    """Keep only exact endpoint ids in server metadata; omitted/null means no mentions."""
+    if not isinstance(values, list):
+        return []
+    endpoint = _ID_RE["endpoint"]
+    return [v for v in values if isinstance(v, str) and endpoint.fullmatch(v)]
 
 
 def effective_installation_settings(
@@ -593,6 +602,46 @@ def seal_from_response(
 # Consent ask copy (user-facing: keyed, see i18n catalogue wire.team_integrations)
 # ---------------------------------------------------------------------------
 
+# Remove whole escape sequences before replacing remaining controls, so neither
+# terminal commands nor their parameters become part of the label.
+_DISPLAY_ESCAPE_RE = re.compile(
+    r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]"  # CSI
+    # Terminal strings must end in BEL or ST; a stray introducer should
+    # not erase the rest of a label. Stop scanning at another introducer.
+    r"|(?:\x1b[\]PX^_]|[\x90\x98\x9d\x9e\x9f])"
+    r"[^\x07\x1b\x90\x98\x9c-\x9f]*(?:\x07|\x1b\\|\x9c)"
+    r"|\x1b[ -/]*[0-~]"  # other ESC sequences
+)
+_DISPLAY_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+_DISPLAY_BIDI_DELETE = dict.fromkeys(map(ord, SESSION_DISPLAY_BIDI_CONTROLS))
+_DISPLAY_LABEL_MAX_LEN = 80
+
+
+def _single_line_text(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    text = _DISPLAY_ESCAPE_RE.sub("", value)
+    text = _DISPLAY_CONTROL_RE.sub(" ", text).translate(_DISPLAY_BIDI_DELETE)
+    return " ".join(text.split())
+
+
+def sanitize_display_label(
+    value: Any, *, fallback: str = "", max_len: int = _DISPLAY_LABEL_MAX_LEN
+) -> str:
+    """Keep remote labels on one card line, using the identifier if no name survives."""
+    text = _single_line_text(value) or _single_line_text(fallback)
+    return text[:max_len].rstrip()
+
+
+def format_channel_label(value: Any, *, fallback: str = "") -> str:
+    """Prefix names, not fallback ids, and never render an empty channel as bare '#'."""
+    name = sanitize_display_label(value)
+    if not name.strip("# "):
+        return sanitize_display_label(fallback)
+    if name.startswith("#") or _ID_RE["conversation"].fullmatch(name):
+        return name
+    return "#" + name[: _DISPLAY_LABEL_MAX_LEN - 1].rstrip()
+
 
 @dataclass
 class AskCopy:
@@ -615,27 +664,37 @@ def ask_question(copy: AskCopy) -> tuple[dict[str, Any], str, str]:
 
     from local_operator.i18n.keys import wire_team_integrations as k
     from local_operator.i18n.text import tr
+    from local_operator.secrets.crypto import MAX_NAME_LENGTH
 
     _t = tr("wire.team_integrations")
-    app, org = copy.app_name, copy.org_name
+    # Protect the host-owned card rows at the point of interpolation, even
+    # when a caller didn't build the display labels through the tool.
+    app = sanitize_display_label(copy.app_name)
+    org = sanitize_display_label(copy.org_name)
+    detail = sanitize_display_label(copy.detail)
+    secret_name = sanitize_display_label(copy.secret_name, max_len=MAX_NAME_LENGTH)
+    rendered_channels = [label for c in copy.channels if (label := format_channel_label(c))]
     if copy.op == "publish_app":
         head = _t(k.ask_publish_question(app_name=app, org_name=org))
     elif copy.op == "mint_token":
         head = _t(k.ask_mint_token_question(app_name=app, org_name=org))
     elif copy.op == "rotate_token":
-        head = _t(k.ask_rotate_token_question(app_name=app, org_name=org, token_id=copy.detail))
+        head = _t(k.ask_rotate_token_question(app_name=app, org_name=org, token_id=detail))
     elif copy.op == "create_hook":
-        head = _t(k.ask_create_hook_question(app_name=app, org_name=org, source=copy.detail))
+        head = _t(k.ask_create_hook_question(app_name=app, org_name=org, source=detail))
     elif copy.op == "enable_hook":
+        hook_name = sanitize_display_label(copy.hook_name)
         head = _t(
             k.ask_enable_hook_question(
-                source=copy.detail, hook_name=copy.hook_name, app_name=app, org_name=org
+                source=detail, hook_name=hook_name, app_name=app, org_name=org
             )
         )
     elif copy.op == "update_channel":
-        head = _t(k.ask_update_channel_question(channel=copy.detail, app_name=app, org_name=org))
+        channel = format_channel_label(detail)
+        head = _t(k.ask_update_channel_question(channel=channel, app_name=app, org_name=org))
     else:
-        head = _t(k.ask_add_to_channel_question(app_name=app, org_name=org, channel=copy.detail))
+        channel = format_channel_label(detail)
+        head = _t(k.ask_add_to_channel_question(app_name=app, org_name=org, channel=channel))
     scope_words = {
         "alerts:ingest": _t(k.scope_alerts_ingest()),
         "chat:write": _t(k.scope_chat_write()),
@@ -652,25 +711,25 @@ def ask_question(copy: AskCopy) -> tuple[dict[str, Any], str, str]:
         "mint_token",
         "rotate_token",
     ):
-        channels = ", ".join(c if c.startswith("#") else f"#{c}" for c in copy.channels) or _t(
-            k.ask_details_none()
-        )
+        channels = ", ".join(rendered_channels) or _t(k.ask_details_none())
         lines.append(_t(k.ask_details_channels(channels=channels)))
-    if copy.settings_summary:
-        lines.append(_t(k.ask_details_settings(settings=copy.settings_summary)))
-    if copy.scopes:
-        perms = "; ".join(f"{s} ({scope_words.get(s, s)})" for s in copy.scopes)
+    # This is a complete settings diff, not a label: don't truncate a grant.
+    if settings := _single_line_text(copy.settings_summary):
+        lines.append(_t(k.ask_details_settings(settings=settings)))
+    scopes = [scope for s in copy.scopes if (scope := sanitize_display_label(s))]
+    if scopes:
+        perms = "; ".join(f"{s} ({scope_words.get(s, s)})" for s in scopes)
         lines.append(_t(k.ask_details_permissions(permissions=perms)))
     if copy.credential == "app_token":
-        lines.append(_t(k.ask_details_credential_token(secret_name=copy.secret_name)))
+        lines.append(_t(k.ask_details_credential_token(secret_name=secret_name)))
     elif copy.credential == "hook_secret":
-        lines.append(_t(k.ask_details_credential_hook(secret_name=copy.secret_name)))
+        lines.append(_t(k.ask_details_credential_hook(secret_name=secret_name)))
     else:
         lines.append(_t(k.ask_details_credential_none()))
     if copy.op == "publish_app":
         affirm = _t(k.option_approve_publish())
         affirm_desc = (
-            _t(k.option_approve_publish_description(secret_name=copy.secret_name))
+            _t(k.option_approve_publish_description(secret_name=secret_name))
             if copy.credential
             else _t(k.option_approve_publish_description_no_credential())
         )
@@ -717,10 +776,13 @@ __all__ = [
     "check_wake_min_severity",
     "classify_installation_update",
     "effective_installation_settings",
+    "format_channel_label",
     "gated_method",
     "gated_path",
     "map_refusal",
     "preflight_secret_name",
+    "sanitize_configured_mentions",
+    "sanitize_display_label",
     "seal_from_response",
     "wake_severity_rank",
 ]

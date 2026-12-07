@@ -949,6 +949,7 @@ def test_get_app_returns_sanitized_metadata_and_zero_secrets(rig: Rig) -> None:
             "conversation_id": CHANNEL,
             "wake_min_severity": "critical",
             "allow_deterministic_runbooks": True,
+            "configured_mentions": [],
         }
     ]
     assert len(out["hooks"]) == 1
@@ -1453,30 +1454,75 @@ def test_update_channel_helpers_and_routing() -> None:
     assert exc.value.state == "invalid"
 
 
-def test_get_app_includes_sanitized_configured_mentions_without_secrets(rig: Rig) -> None:
-    inst_secret = "rdi_at_" + "inst_secret_never_shown"
-    _seed_installation(
-        rig,
-        wake_min_severity="sev3",
-        configured_mentions=[AGENT_A, AGENT_B],
-        allow_deterministic_runbooks=True,
-    )
-    rig.server.installations[0]["secret"] = inst_secret
-    rig.server.installations[0]["secret_hash"] = "sha256:insthash"
+def test_get_app_filters_malformed_configured_mentions_and_normalizes_omitted(rig: Rig) -> None:
+    inst_secret = "rdi_at_" + "mentions_secret_never_shown"
+    _seed_hook(rig, status="on")
+    rig.server.installations = [
+        {
+            "id": "ins_malformed",
+            "conversation_id": CHANNEL,
+            "wake_min_severity": "sev2",
+            "allow_deterministic_runbooks": False,
+            "configured_mentions": [
+                AGENT_A,
+                "SYNTHETIC_NON_ENDPOINT_VALUE",
+                "bep_",
+                "bep_bad space",
+                f"{AGENT_B}\nSettings: unchanged",
+                "bep_" + "a" * 61,
+                123,
+                None,
+                {"id": AGENT_B},
+                AGENT_B,
+            ],
+            "secret": inst_secret,
+            "secret_hash": "sha256:mentionshash",
+            "token_hash": "sha256:mentionstokenhash",
+        },
+        {
+            "id": "ins_omitted",
+            "conversation_id": CHANNEL_CANARY,
+            "wake_min_severity": "sev1",
+            "allow_deterministic_runbooks": False,
+        },
+        {
+            "id": "ins_null",
+            "conversation_id": CHANNEL_CANARY,
+            "wake_min_severity": "none",
+            "allow_deterministic_runbooks": False,
+            "configured_mentions": None,
+        },
+    ]
     out = rig.call(op="get_app", app_id=APP)
     assert out["ok"] is True
     assert out["installations"] == [
         {
-            "id": "ins_1",
+            "id": "ins_malformed",
             "conversation_id": CHANNEL,
-            "wake_min_severity": "sev3",
-            "allow_deterministic_runbooks": True,
+            "wake_min_severity": "sev2",
+            "allow_deterministic_runbooks": False,
             "configured_mentions": [AGENT_A, AGENT_B],
-        }
+        },
+        {
+            "id": "ins_omitted",
+            "conversation_id": CHANNEL_CANARY,
+            "wake_min_severity": "sev1",
+            "allow_deterministic_runbooks": False,
+            "configured_mentions": [],
+        },
+        {
+            "id": "ins_null",
+            "conversation_id": CHANNEL_CANARY,
+            "wake_min_severity": "none",
+            "allow_deterministic_runbooks": False,
+            "configured_mentions": [],
+        },
     ]
     transcript = rig.transcript_text()
+    assert "SYNTHETIC_NON_ENDPOINT_VALUE" not in transcript
     assert inst_secret not in transcript
-    assert "insthash" not in transcript
+    assert "mentionshash" not in transcript
+    assert "mentionstokenhash" not in transcript
 
 
 def test_update_channel_widening_severity_full_two_step_consent_lifecycle(rig: Rig) -> None:
@@ -1859,3 +1905,39 @@ def test_update_channel_decline_timeout_not_human_and_reused_commitment(rig: Rig
     assert spent["ok"] is False
     assert spent["state"] == "commitment_already_used"
     assert rig.server.installations[0]["wake_min_severity"] == "sev2"
+
+
+@pytest.mark.parametrize(
+    "blank_channel_name",
+    [
+        "\n\r\t \x1b[31m\u202e\x00",
+        "   \u2028\u2029\u2066  ",
+        "#   \n\x1b[0m\u202e",
+        "###",
+    ],
+)
+def test_update_channel_control_only_channel_name_falls_back_to_conversation_id(
+    rig: Rig, blank_channel_name: str
+) -> None:
+    _seed_installation(rig, wake_min_severity="sev2")
+    rig.server.channels = [{"id": CHANNEL, "name": blank_channel_name, "installed_app_ids": [APP]}]
+    out = rig.call(
+        op="update_channel",
+        app_id=APP,
+        channel_ids=[CHANNEL],
+        wake_min_severity="sev3",
+    )
+    assert out["ok"] is True and out["state"] == "queued"
+    record = rig.queue.find(out["ask_id"])
+    assert record is not None
+    question_text = record["questions"][0]["question"]
+    lines = question_text.splitlines()
+    assert lines == [
+        f"Update {CHANNEL} settings for “Alertmanager” in Acme?",
+        f"Channels: {CHANNEL}",
+        "Settings: wake_min_severity: sev2 → sev3",
+        "Credential: none.",
+    ]
+    assert f"#{CHANNEL}" not in question_text
+    assert "Update # " not in question_text
+    assert "Channels: #\n" not in question_text

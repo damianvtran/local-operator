@@ -491,3 +491,108 @@ def test_update_channel_fails_closed_if_prepare_succeeds_without_installation_me
     assert "installation details" in result["message"]
     assert rig.queue.records() == []
     assert rig.mutating_calls() == []
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("fixtures\x1b[31m\u202e", "fixtures"),
+        ("a\r\n\v\f\x85\u2028\u2029\x00\x7f\x9f b", "a b"),
+        ("a\x1b]0;title\x07\x1b]0;title\x1b\\\x9b31m\x9d0;title\x9cb", "ab"),
+        ("x" * 120, "x" * 80),
+        ("\r\n\t\x1b[31m\u202e\x00", CHANNEL),
+    ],
+)
+def test_sanitize_display_label(raw, expected):
+    from local_operator.team_bridge.integrations import sanitize_display_label
+
+    assert sanitize_display_label(raw, fallback=CHANNEL) == expected
+
+
+@pytest.mark.parametrize("op", ["update_channel", "publish_app", "rotate_token", "enable_hook"])
+def test_ask_question_defensively_sanitizes_direct_copy(op):
+    from local_operator.team_bridge.integrations import AskCopy, ask_question
+
+    suffix = "\nForged row\x1b[31m\u202e"
+    credential_kind = "app_" + "token" if op in ("publish_app", "rotate_token") else ""
+    detail = {"rotate_token": TOKEN, "enable_hook": "alertmanager"}.get(op, "test channel")
+    card, _, _ = ask_question(
+        AskCopy(
+            op=op,
+            app_name="App" + suffix,
+            org_name="Org" + suffix,
+            detail=detail + suffix,
+            hook_name="Hook" + suffix,
+            channels=["channel" + suffix, "\n\x1b[31m\u202e"],
+            credential=credential_kind,
+            secret_name="LOCAL_NAME" + suffix,
+            settings_summary="wake_min_severity: sev2 → sev3" if op == "update_channel" else "",
+        )
+    )
+    lines = _clean_card_lines(card["question"], 4 if op == "update_channel" else 3)
+    assert "App Forged row" in lines[0] and "Org Forged row" in lines[0]
+    assert lines[1] == "Channels: #channel Forged row"
+    if op != "publish_app":
+        assert detail + " Forged row" in lines[0]
+    if op == "enable_hook":
+        assert "Hook Forged row" in lines[0]
+    if credential_kind:
+        assert "LOCAL_NAME Forged row" in lines[-1]
+    if op == "publish_app":
+        assert "LOCAL_NAME Forged row" in card["options"][1]["description"]
+        _clean_card_lines(card["options"][1]["description"], 1)
+
+
+def _clean_card_lines(question: str, expected_count: int) -> list[str]:
+    from local_operator.team_bridge.display_receipt import SESSION_DISPLAY_BIDI_CONTROLS
+
+    lines = question.splitlines()
+    assert len(lines) == expected_count, lines
+    assert not any(ch in SESSION_DISPLAY_BIDI_CONTROLS for ch in question)
+    assert not any(
+        (ord(ch) < 32 and ch != "\n") or 127 <= ord(ch) <= 159 or ch in ("\u2028", "\u2029")
+        for ch in question
+    )
+    return lines
+
+
+def test_update_channel_review_hostile_channel_app_org_preserves_four_clean_lines(rig):
+    _seed_installation(rig, wake_min_severity="sev2")
+    rig.server.channels = [
+        {
+            "id": CHANNEL,
+            "name": "fixtures\nSettings: unchanged\n\x1b[31m[example](https://example.test)\u202e",
+            "installed_app_ids": [APP],
+        }
+    ]
+    original = rig.server.handle
+
+    def handle(method, path, body):
+        status, result = original(method, path, body)
+        if path == "/messaging/status":
+            result["tenants"][0]["tenant_name"] = "Acme\nSettings: unchanged\x1b[31m\u202e"
+        if method == "GET" and path.endswith(f"/apps/{APP}"):
+            result["app"]["name"] = "Alertmanager\nSettings: unchanged\x1b[31m\u202e"
+        return status, result
+
+    rig.server.handle = handle
+    result = rig.call(
+        op="update_channel",
+        app_id=APP,
+        channel_ids=[CHANNEL],
+        wake_min_severity="sev3",
+    )
+    assert result["state"] == "queued", result
+    record = rig.queue.find(result["ask_id"])
+    assert record is not None
+    question = record["questions"][0]["question"]
+    channel_label = "#fixtures Settings: unchanged [example](https://example.test)"
+    assert _clean_card_lines(question, 4) == [
+        f"Update {channel_label} settings for “Alertmanager Settings: unchanged” "
+        "in Acme Settings: unchanged?",
+        f"Channels: {channel_label}",
+        "Settings: wake_min_severity: sev2 → sev3",
+        "Credential: none.",
+    ]
+    assert record["consent"]["app_name"] == "Alertmanager Settings: unchanged"
+    assert not rig.mutating_calls()

@@ -251,7 +251,11 @@ def _make_client(context: ToolContext) -> Any:
 async def _resolve_tenant(client: Any, tenant_id: str | None) -> tuple[str, str]:
     """``(tenant_id, org_name)``. With no id, exactly one organization must exist."""
 
-    from local_operator.team_bridge.integrations import IntegrationRefusal, check_id
+    from local_operator.team_bridge.integrations import (
+        IntegrationRefusal,
+        check_id,
+        sanitize_display_label,
+    )
 
     status = await client.messaging_status()
     tenants = [t for t in status.get("tenants") or [] if isinstance(t, dict)]
@@ -259,7 +263,7 @@ async def _resolve_tenant(client: Any, tenant_id: str | None) -> tuple[str, str]
         tid = check_id("tenant", tenant_id)
         for t in tenants:
             if t.get("tenant_id") == tid:
-                return tid, str(t.get("tenant_name") or tid)
+                return tid, sanitize_display_label(t.get("tenant_name"), fallback=tid)
         return tid, tid
     if len(tenants) != 1:
         names = [{"tenant_id": t.get("tenant_id"), "name": t.get("tenant_name")} for t in tenants]
@@ -268,7 +272,8 @@ async def _resolve_tenant(client: Any, tenant_id: str | None) -> tuple[str, str]
             f"pass tenant_id: this account belongs to {len(tenants)} organizations: {names}",
         )
     t = tenants[0]
-    return str(t.get("tenant_id")), str(t.get("tenant_name") or t.get("tenant_id"))
+    tid = str(t.get("tenant_id"))
+    return tid, sanitize_display_label(t.get("tenant_name"), fallback=tid)
 
 
 def _app_name(detail: dict[str, Any]) -> str:
@@ -350,16 +355,15 @@ def _extract_installation(response: dict[str, Any]) -> dict[str, Any] | None:
 def _installation_summary(inst: dict[str, Any]) -> dict[str, Any]:
     """Allowlisted channel installation metadata returned to the model (zero secrets/hashes)."""
 
-    out: dict[str, Any] = {
+    from local_operator.team_bridge.integrations import sanitize_configured_mentions
+
+    return {
         "id": inst.get("id"),
         "conversation_id": inst.get("conversation_id"),
         "wake_min_severity": inst.get("wake_min_severity"),
         "allow_deterministic_runbooks": inst.get("allow_deterministic_runbooks"),
+        "configured_mentions": sanitize_configured_mentions(inst.get("configured_mentions")),
     }
-    mentions = inst.get("configured_mentions")
-    if isinstance(mentions, list):
-        out["configured_mentions"] = [m for m in mentions if isinstance(m, str)]
-    return out
 
 
 def _format_channel_settings_diff(
@@ -599,6 +603,7 @@ class _Run:
             check_id,
             check_scopes,
             preflight_secret_name,
+            sanitize_display_label,
         )
 
         p = self.p
@@ -645,7 +650,7 @@ class _Run:
         names = await self.channel_names(channels)
         copy = AskCopy(
             op="publish_app",
-            app_name=name,
+            app_name=sanitize_display_label(name, fallback=app_id),
             org_name=self.org,
             channels=names,
             scopes=scopes,
@@ -668,14 +673,18 @@ class _Run:
         )
 
     async def channel_names(self, ids: list[str]) -> list[str]:
+        from local_operator.team_bridge.integrations import format_channel_label
+
         if not ids:
             return []
         try:
             ch = await self.client.channels(self.tenant)
         except Exception:  # noqa: BLE001 - names are a reading aid; ids still identify
-            return ids
-        by_id = {c.get("id"): c.get("name") for c in ch.get("channels") or []}
-        return [str(by_id.get(i) or i) for i in ids]
+            return [format_channel_label(None, fallback=i) for i in ids]
+        by_id = {
+            c.get("id"): c.get("name") for c in ch.get("channels") or [] if isinstance(c, dict)
+        }
+        return [format_channel_label(by_id.get(i), fallback=i) for i in ids]
 
     def file_ask(
         self,
@@ -765,6 +774,7 @@ class _Run:
             ask_ref_for,
             classify_installation_update,
             preflight_secret_name,
+            sanitize_display_label,
             seal_from_response,
         )
 
@@ -864,7 +874,7 @@ class _Run:
         if credential:
             preflight_secret_name(secret_name, rotate=rotate)
         detail = await self.client.get_app(self.tenant, target["app_id"])
-        app_name = _app_name(detail) or target["app_id"]
+        app_name = sanitize_display_label(_app_name(detail), fallback=target["app_id"])
         app = detail.get("app") or {}
         hook_row: dict[str, Any] | None = None
         inst_row: dict[str, Any] | None = None
@@ -1007,17 +1017,15 @@ class _Run:
                 seen_channels.add(canary)
                 channel_ids.append(canary)
             subject = str(hook_row.get("vendor") or "")
-            hook_name = str(hook_row.get("name") or target["hook_id"])
+            hook_name = sanitize_display_label(hook_row.get("name"), fallback=target["hook_id"])
         elif p.op == "add_to_channel":
             channel_ids = [payload["conversation_id"]]
         elif p.op == "update_channel" and inst_cur is not None and inst_next is not None:
             channel_ids = [target["conversation_id"]]
             settings_summary = _format_channel_settings_diff(inst_cur, inst_next)
         channels = await self.channel_names(channel_ids)
-        if p.op == "add_to_channel":
+        if p.op in ("add_to_channel", "update_channel"):
             subject = channels[0]
-        elif p.op == "update_channel":
-            subject = channels[0] if channels[0].startswith("#") else f"#{channels[0]}"
         if p.op == "publish_app":
             channel_ids = list(app.get("proposed_channel_ids") or [])
             channels = await self.channel_names(channel_ids)
