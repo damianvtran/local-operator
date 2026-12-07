@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "es",
   "namespace": "tui.guard",
-  "history_sha256": "ce9acf22299d65c9cb1d1f1371ef6ba04526027a37aeb51f792bf91fee0844aa",
+  "history_sha256": "3053634cd2e0ff8e1493bf8c019ad8355dff0d929e7a585fd1723d9b9c8d245d",
   "entries": [
     {
       "locale": "es",
@@ -211,6 +211,38 @@
       "auditor_changes": [],
       "rendered_evidence_executed": false,
       "note": "Independent delta audit of tui.guard.report_confirmed (only changed key vs HEAD; 93 unchanged). Accurate, idiomatic, style/glossary compliant, {kind}/{org} + /guard work + Guard intact, NFC, no bidi controls, no auto-send promise. check.py 0 problems; no visual TUI render."
+    },
+    {
+      "locale": "es",
+      "namespace": "tui.guard",
+      "source_sha256": "088d48ff739867f20df5bcc64d88e0284ec7b90c5d378f8e78fc0538059050ad",
+      "context_sha256": "efa21eaad7fd68f6ce36e143c3d59bdabaccc74ef798b3a3c330aab67124280d",
+      "target_sha256": "df27081eabc3cc8c80246d8cf0034ea59f97ab477bb8742cdf1f9948e98d1e77",
+      "translator": {
+        "agent": "coder role acting as i18n translator (no translator specialist on the radientdev roster); independent of the English author (coder session da10471141bd) and of the copy-reviewer/security-reviewer who wrote the English",
+        "session": "9c327c8b08e9",
+        "model": "anthropic/claude-sonnet-5-5 (as shown in this session's header; not independently confirmed)",
+        "fallback": "none observed",
+        "date": "2026-12-06"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "contribution_keys": [
+        "tui.guard.scope_admin_share",
+        "tui.guard.prompt_visibility_admin_share",
+        "tui.guard.prompt_visibility_admin_share_posture",
+        "tui.guard.scope_label_admin_share",
+        "tui.guard.scope_reports",
+        "tui.guard.report_body",
+        "tui.guard.prompt_visibility",
+        "tui.guard.prompt_visibility_posture"
+      ],
+      "contribution_key_count": 8,
+      "note": "Translator-only receipt: 8 keys re-translated for the admin_share disclosure correction (en sha 088d48ff7398): scope_admin_share, prompt_visibility_admin_share(_posture), scope_label_admin_share, scope_reports, report_body, prompt_visibility(_posture). The other 86 keys are byte-identical to the previous audited bytes. Translated from i18n/glossary.md, i18n/style-guides/es.md, the en sidecar and the existing neighbouring tui.guard strings. Independent audit NOT completed: es must not be treated as carrying an audited tui.guard at this English hash until independent auditors append passed receipts."
     }
   ]
 }
