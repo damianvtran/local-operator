@@ -607,6 +607,7 @@ async def test_passive_live_residency_keeps_epoch_drops_watch_lease_and_is_evict
     pool = utils_mod.DesktopSessions(tmp_path)
     sid = await pool.create(str(tmp_path))
     watch_updates: list[tuple[bool, bool]] = []
+    withdraw_calls: list[int] = []
     try:
         async with pool.session(sid, read=True) as bridge:
             remote = bridge.remote
@@ -620,9 +621,15 @@ async def test_passive_live_residency_keeps_epoch_drops_watch_lease_and_is_evict
             async def spy_watch(*, visible: bool, can_notify: bool, timeout: Any = None) -> None:
                 watch_updates.append((visible, can_notify))
 
+            async def spy_withdraw(*, timeout: Any = None) -> None:
+                withdraw_calls.append(1)
+
             monkeypatch.setattr(remote, "update_desktop_watch", spy_watch)
+            monkeypatch.setattr(remote, "withdraw_desktop_watch", spy_withdraw)
             epoch = bridge.epoch
             sub = bridge.subscribe()
+            # Unexpired 45 s watch lease: drops can_notify=False without premature withdraw.
+            sub.expires = now + 45.0
             stream = bridge.events(sub, epoch=epoch, after_seq=0)
             await anext(stream)  # open
             await anext(stream)  # snapshot
@@ -647,6 +654,7 @@ async def test_passive_live_residency_keeps_epoch_drops_watch_lease_and_is_evict
         assert bridge.epoch == epoch
         assert bridge._passive_dwell_task is not None and not bridge._passive_dwell_task.done()
         assert watch_updates and watch_updates[-1] == (False, False)
+        assert withdraw_calls == []
         assert pool._evictable(bridge) is True, "passive bridge must be evictable under LRU"
 
         # Advance past PASSIVE_LIVE_DWELL_S (300 s): bridge detaches cleanly.
@@ -760,8 +768,9 @@ async def test_is_tail_live_checks_runtime_record_busy_while_cold(
 
 @pytest.mark.asyncio
 async def test_cold_approval_mode_restored_from_checkpoint_and_tuning_constants(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
     assert READ_FIRST_FRAME_GRACE_S == pytest.approx(0.15)
     assert utils_mod.SNAPSHOT_BUILD_WORKERS == 4
 
@@ -794,9 +803,11 @@ async def test_cold_approval_mode_restored_from_checkpoint_and_tuning_constants(
         takeover_factory=_no_takeover,
         surface="desktop",
     )
-    assert viewer.frontend_state.approval_mode == "auto"
-    assert viewer.frontend_state.conversation_title == "Saved Title"
-    await viewer.dispose()
+    try:
+        assert viewer.frontend_state.approval_mode == "auto"
+        assert viewer.frontend_state.conversation_title == "Saved Title"
+    finally:
+        await viewer.dispose()
 
 
 # ---------------------------------------------------------------------------
@@ -820,7 +831,9 @@ async def test_delta_resume_skips_snapshot_when_in_ring_and_falls_back_on_gap(
     app.include_router(routes_mod.router)
     status_codes: list[int] = []
 
-    async def _read_sse_frames(query: dict[str, Any], count: int) -> list[dict[str, Any]]:
+    async def _read_sse_frames(
+        query: dict[str, Any], count: int | None = None, *, until_type: str | None = None
+    ) -> list[dict[str, Any]]:
         frames: list[dict[str, Any]] = []
         disconnect = asyncio.Event()
         sent_req = False
@@ -839,8 +852,11 @@ async def test_delta_resume_skips_snapshot_when_in_ring_and_falls_back_on_gap(
             elif msg["type"] == "http.response.body":
                 for line in msg.get("body", b"").splitlines():
                     if line.startswith(b"data: "):
-                        frames.append(json.loads(line[6:]))
-                        if len(frames) >= count:
+                        frame = json.loads(line[6:])
+                        frames.append(frame)
+                        if (count is not None and len(frames) >= count) or (
+                            until_type is not None and frame.get("type") == until_type
+                        ):
                             disconnect.set()
 
         scope = {
@@ -866,10 +882,10 @@ async def test_delta_resume_skips_snapshot_when_in_ring_and_falls_back_on_gap(
         cursor = initial[0]["seq"]
 
         bridge = pool.bridges[sid]
+        assert bridge.remote is not None
         bridge.publish("event", {"type": "custom_tick", "n": 1})
         bridge.publish("event", {"type": "custom_tick", "n": 2})
 
-        # Fail loudly if snapshot() runs on a valid delta_resume=1 request!
         real_snapshot = bridge.snapshot
         snapshot_calls = 0
 
@@ -880,10 +896,34 @@ async def test_delta_resume_skips_snapshot_when_in_ring_and_falls_back_on_gap(
 
         monkeypatch.setattr(bridge, "snapshot", spy_snapshot)
 
+        # M3: While bridge is COLD (or unverified), delta_resume=1 MUST fall back to snapshot!
+        cold_frames = await _read_sse_frames(
+            {"epoch": epoch, "after_seq": cursor, "delta_resume": 1, "open_frame": 1},
+            until_type="snapshot",
+        )
+        assert snapshot_calls == 1
+        assert cold_frames[-1]["type"] == "snapshot"
+        assert "delta_resumed" not in cold_frames[0]["payload"]
+
+        # Connected client but verified_at is still None (unverified/attaching) -> snapshot!
+        monkeypatch.setattr(
+            bridge.remote, "_client", SimpleNamespace(connected=True, features=frozenset())
+        )
+        assert bridge.remote.verified_at is None
+        unverified_frames = await _read_sse_frames(
+            {"epoch": epoch, "after_seq": cursor, "delta_resume": 1, "open_frame": 1},
+            until_type="snapshot",
+        )
+        assert snapshot_calls == 2
+        assert unverified_frames[-1]["type"] == "snapshot"
+        assert "delta_resumed" not in unverified_frames[0]["payload"]
+
+        # Once live AND round-trip verified, delta_resume=1 skips snapshot()!
+        bridge.remote._note_wire_answer()
         resumed = await _read_sse_frames(
             {"epoch": epoch, "after_seq": cursor, "delta_resume": 1, "open_frame": 1}, 3
         )
-        assert snapshot_calls == 0, "delta_resume=1 with gap=False must skip snapshot()"
+        assert snapshot_calls == 2, "delta_resume=1 with live verified gap=False must skip snapshot"
         assert resumed[0]["type"] == "open"
         assert resumed[0]["payload"]["gap"] is False
         assert resumed[0]["payload"]["delta_resumed"] is True
@@ -894,22 +934,32 @@ async def test_delta_resume_skips_snapshot_when_in_ring_and_falls_back_on_gap(
 
         # Mismatched epoch (gap=True) falls back to full snapshot without delta_resumed.
         gapped = await _read_sse_frames(
-            {"epoch": "wrong-epoch", "after_seq": cursor, "delta_resume": 1}, 2
+            {"epoch": "wrong-epoch", "after_seq": cursor, "delta_resume": 1},
+            until_type="snapshot",
         )
-        assert snapshot_calls == 1
-        assert [f["type"] for f in gapped] == ["open", "snapshot"]
+        assert snapshot_calls == 3
+        assert [f["type"] for f in gapped if f["type"] != "attention"] == ["open", "snapshot"]
         assert gapped[0]["payload"]["gap"] is True
         assert "delta_resumed" not in gapped[0]["payload"]
 
         # Default (delta_resume omitted) still returns snapshot + replay as before.
-        default_frames = await _read_sse_frames({"epoch": epoch, "after_seq": cursor}, 4)
-        assert snapshot_calls == 2
-        assert [f["type"] for f in default_frames] == ["open", "event", "event", "snapshot"]
+        default_frames = await _read_sse_frames(
+            {"epoch": epoch, "after_seq": cursor}, until_type="snapshot"
+        )
+        assert snapshot_calls == 4
+        assert [f["type"] for f in default_frames if f["type"] != "attention"] == [
+            "open",
+            "event",
+            "event",
+            "snapshot",
+        ]
         assert "delta_resumed" not in default_frames[0]["payload"]
 
         # Omitting after_seq even with delta_resume=1 falls back to full snapshot.
-        no_seq_frames = await _read_sse_frames({"epoch": epoch, "delta_resume": 1}, 4)
-        assert snapshot_calls == 3
+        no_seq_frames = await _read_sse_frames(
+            {"epoch": epoch, "delta_resume": 1}, until_type="snapshot"
+        )
+        assert snapshot_calls == 5
         assert no_seq_frames[-1]["type"] == "snapshot"
         assert "delta_resumed" not in no_seq_frames[0]["payload"]
 
@@ -924,13 +974,37 @@ async def test_delta_resume_skips_snapshot_when_in_ring_and_falls_back_on_gap(
             for line in text_chunk.splitlines():
                 if line.startswith("data: "):
                     direct_frames.append(json.loads(line[6:]))
-            if len(direct_frames) >= 4:
+            if direct_frames and direct_frames[-1].get("type") == "snapshot":
                 break
         await resp.body_iterator.aclose()  # type: ignore[union-attr]
-        assert snapshot_calls == 4
+        assert snapshot_calls == 6
         assert direct_frames[-1]["type"] == "snapshot"
         assert "delta_resumed" not in direct_frames[0]["payload"]
+
+        # m5: Direct Python call without query_params and after_seq=None does not delta-resume.
+        resp_none = await routes_mod.events(
+            sid,
+            SimpleNamespace(app=app),  # type: ignore[arg-type]
+            epoch=epoch,
+            after_seq=None,  # type: ignore[arg-type]
+            delta_resume=True,
+        )
+        none_frames: list[dict[str, Any]] = []
+        async for chunk in resp_none.body_iterator:
+            text_chunk = chunk.decode("utf-8") if isinstance(chunk, bytes) else str(chunk)
+            for line in text_chunk.splitlines():
+                if line.startswith("data: "):
+                    none_frames.append(json.loads(line[6:]))
+            if none_frames and none_frames[-1].get("type") == "snapshot":
+                break
+        await resp_none.body_iterator.aclose()  # type: ignore[union-attr]
+        assert snapshot_calls == 7
+        assert none_frames[-1]["type"] == "snapshot"
+        assert "delta_resumed" not in none_frames[0]["payload"]
     finally:
+        bridge_ref = pool.bridges.get(sid)
+        if bridge_ref is not None and bridge_ref.remote is not None:
+            bridge_ref.remote._client = None
         await pool.close()
 
 
@@ -1026,3 +1100,633 @@ def test_transcript_defers_prefix_cache_save_off_init_single_flight_no_thread_le
     # No stray lop-prefix-save threads left alive.
     stray = [t.name for t in threading.enumerate() if t.name.startswith("lop-prefix-save-")]
     assert stray == []
+
+
+# ---------------------------------------------------------------------------
+# Wave 1 remediation regression tests (B1, B2, M1-M6, m1-m4)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_b1_recover_runtime_skipped_replay_emits_only_bounded_suffix_not_full_journal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B1: socket reconnect on skip_local_history_replay=True must emit only new rows."""
+    from local_operator.harness.types import HistoryDeltaEvent
+
+    sid = "b1recov00001"
+    jpath = _seed_journal(tmp_path, sid, turns=10)  # 20 rows (u-0..a-9)
+    viewer = await AttachedSession.cold(
+        sid,
+        config_dir=tmp_path,
+        cwd=str(tmp_path),
+        takeover_factory=_no_takeover,
+        surface="desktop",
+        deferred_history=True,
+        skip_local_history_replay=True,
+    )
+    resyncs: list[int] = []
+    viewer.set_history_resync_callback(lambda: resyncs.append(1))
+    try:
+        # Initial live bind captures plain watermark at end of the 20 existing rows.
+        sync1 = _make_sync(sid, live_cursor="a-9")
+        viewer._install_frontend(sync1.snapshot, publish=False)
+        await viewer._load_frontend_history(sync1)
+        viewer._finish_sync()
+        assert viewer._local_replay_watermark is not None
+
+        # Append 1 row during simulated disconnect.
+        with jpath.open("ab") as fh:
+            _write_jsonl_row(
+                fh,
+                {
+                    "id": "u-10",
+                    "ts": 1760000500.0,
+                    "type": "message",
+                    "payload": {
+                        "role": "user",
+                        "content": [{"type": "text", "text": "after drop"}],
+                    },
+                },
+            )
+
+        # Ensure full-journal _read_transcript is NEVER called during reconnect recovery.
+        monkeypatch.setattr(
+            viewer,
+            "_read_transcript",
+            lambda *a, **kw: (_ for _ in ()).throw(AssertionError("_read_transcript called")),
+        )
+        sync2 = _make_sync(sid, epoch="live-epoch-2", live_cursor="u-10")
+        viewer._ready_for_events = False
+        viewer._install_frontend(sync2.snapshot, publish=False)
+        await viewer._recover_local_skipped_history(sync2)
+        deltas = [ev for ev in viewer._buffered_events if isinstance(ev, HistoryDeltaEvent)]
+        assert len(deltas) == 1
+        assert [m.id for m in deltas[0].messages] == ["u-10"]
+        assert resyncs == []
+
+        # On inode swap, recover signals resync callback instead of replaying BOF.
+        raw = jpath.read_bytes()
+        swapped = jpath.with_suffix(".swap")
+        swapped.write_bytes(raw)
+        swapped.replace(jpath)
+        viewer._buffered_events.clear()
+        await viewer._recover_local_skipped_history(sync2)
+        assert resyncs == [1]
+        assert not [ev for ev in viewer._buffered_events if isinstance(ev, HistoryDeltaEvent)]
+    finally:
+        await viewer.dispose()
+
+
+@pytest.mark.asyncio
+async def test_m4_seed_skipped_replay_durable_ids_covers_multi_step_live_events(
+    tmp_path: Path,
+) -> None:
+    """m4: message_end IDs at or before live_cursor inside live_events are seeded durable."""
+    sid = "a4seed000001"
+    _seed_journal(tmp_path, sid, turns=1)
+    viewer = await AttachedSession.cold(
+        sid,
+        config_dir=tmp_path,
+        cwd=str(tmp_path),
+        takeover_factory=_no_takeover,
+        surface="desktop",
+        skip_local_history_replay=True,
+    )
+    try:
+        live_events = [
+            {"type": "message_end", "message": {"id": "step-1"}},
+            {"type": "message_end", "message": {"id": "step-2"}},
+            {"type": "message_end", "message": {"id": "step-3-uncommitted"}},
+        ]
+        sync = _make_sync(sid, live_cursor="step-2", live_events=live_events)
+        viewer._install_frontend(sync.snapshot, publish=False)
+        await viewer._load_frontend_history(sync)
+        assert {"step-1", "step-2"} <= viewer._durable_seed_ids
+        assert "step-3-uncommitted" not in viewer._durable_seed_ids
+    finally:
+        await viewer.dispose()
+
+
+@pytest.mark.asyncio
+async def test_b2_opening_cut_splice_filters_and_merges_inline_ui(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B2: fail closed on >4 MiB, enforce strip/condensed/hide_cross, merge inline_ui."""
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setattr(utils_mod, "RECONNECT_DWELL_S", 0)
+    pool = utils_mod.DesktopSessions(tmp_path)
+    sid = await pool.create(str(tmp_path))
+    jpath = _seed_journal(tmp_path, sid, turns=1)
+    try:
+        async with pool.session(sid, read=True) as bridge:
+            base_history: dict[str, Any] = {
+                "entries": [
+                    {
+                        "id": "u-0",
+                        "ts": 1.0,
+                        "ts_source": "entry",
+                        "type": "message",
+                        "payload": {"role": "user", "content": [{"type": "text", "text": "hi"}]},
+                    },
+                    {
+                        "id": "a-0",
+                        "ts": 2.0,
+                        "ts_source": "entry",
+                        "type": "message",
+                        "payload": {
+                            "role": "assistant",
+                            "content": [{"type": "text", "text": "prior"}],
+                        },
+                    },
+                ],
+                "has_more": False,
+                "cursor_missing": False,
+                "journal_order_state": "ready",
+                "journal_ordinals": {"u-0": 0, "a-0": 1},
+                "inline_ui": {"v": 1, "by_message": {"a-0": {"blocks": ["OLD"]}}},
+            }
+
+            from local_operator.session.transcript import TranscriptEntry
+
+            # (b1) open_frame with supplements=False drops supplement_v1 custom rows.
+            supp_entry = TranscriptEntry(
+                id="supp-1",
+                ts=3.0,
+                type="custom",
+                payload={"custom_type": "supplement_v1", "details": {"kind": "graph"}},
+            )
+            plain_entry = TranscriptEntry(
+                id="a-1",
+                ts=4.0,
+                type="message",
+                payload={"role": "assistant", "content": [{"type": "text", "text": "next"}]},
+            )
+            monkeypatch.setattr(
+                utils_mod,
+                "journal_inline_ui",
+                lambda entries, ids: (
+                    {"v": 1, "by_message": {"a-1": {"blocks": ["NEW"]}}} if "a-1" in ids else None
+                ),
+            )
+            spliced = bridge._splice_appended_snapshot_entries(
+                base_history,
+                [supp_entry, plain_entry],
+                open_frame=True,
+                condensed=False,
+                hide_cross_session=False,
+                supplements=False,
+                diff_bindings=False,
+                inline_ui=True,
+            )
+            assert spliced is not None
+            assert [r["id"] for r in spliced["entries"]] == ["u-0", "a-0", "a-1"]
+            assert spliced["journal_order_state"] == "building"
+            # (c) inline_ui merges a-1 alongside preserved a-0!
+            assert set(spliced["inline_ui"]["by_message"]) == {"a-0", "a-1"}
+            assert spliced["inline_ui"]["by_message"]["a-0"] == {"blocks": ["OLD"]}
+            assert spliced["inline_ui"]["by_message"]["a-1"] == {"blocks": ["NEW"]}
+
+            # (b2) condensed + tool_call (e.g. cross-session send) fails closed (None).
+            tc_entry = TranscriptEntry(
+                id="a-tc",
+                ts=5.0,
+                type="message",
+                payload={
+                    "role": "assistant",
+                    "content": [],
+                    "tool_calls": [{"id": "c1", "name": "send", "arguments": {}}],
+                },
+            )
+            assert (
+                bridge._splice_appended_snapshot_entries(
+                    base_history,
+                    [tc_entry],
+                    open_frame=True,
+                    condensed=True,
+                    hide_cross_session=True,
+                    supplements=False,
+                    diff_bindings=False,
+                    inline_ui=False,
+                )
+                is None
+            )
+
+            # (b3) compaction/prune structural entry fails closed.
+            cmp_entry = TranscriptEntry(
+                id="cmp-1",
+                ts=6.0,
+                type="compaction",
+                payload={"summary": "s", "first_kept_entry_id": "a-0"},
+            )
+            assert (
+                bridge._splice_appended_snapshot_entries(
+                    base_history,
+                    [cmp_entry],
+                    open_frame=True,
+                    condensed=False,
+                    hide_cross_session=False,
+                    supplements=False,
+                    diff_bindings=False,
+                    inline_ui=False,
+                )
+                is None
+            )
+
+            # (a) > COLD_GAP_MAX_BYTES append during snapshot() returns cursor_missing=True
+            # and does NOT advance _cold_snapshot_cut.offset past the unread bytes!
+            monkeypatch.setattr(utils_mod, "COLD_GAP_MAX_BYTES", 64)
+            real_history = bridge.history
+
+            async def append_over_cap(**kwargs: Any) -> dict[str, Any]:
+                page = await real_history(**kwargs)
+                with jpath.open("ab") as fh:
+                    _write_jsonl_row(
+                        fh,
+                        {
+                            "id": "m-huge",
+                            "ts": 1760000900.0,
+                            "type": "message",
+                            "payload": {
+                                "role": "assistant",
+                                "content": [{"type": "text", "text": "H" * 256}],
+                            },
+                        },
+                    )
+                return page
+
+            monkeypatch.setattr(bridge, "history", append_over_cap)
+            snap = await bridge.snapshot(open_frame=True)
+            assert snap["payload"]["history"] == {
+                "entries": [],
+                "has_more": False,
+                "cursor_missing": True,
+            }
+            assert bridge._cold_snapshot_cut is None
+    finally:
+        await pool.close()
+
+
+def test_m1_find_runtime_record_preserves_zombie_and_birth_token_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M1: check_zombie=True rejects zombies and mismatched .execution-lease birth tokens."""
+    from local_operator import resume as resume_mod
+
+    sid = "m1check00001"
+    pid = os.getpid()
+    _write_pid_marker(tmp_path, sid, pid)
+    registry.publish(_record(pid, sid, port=41299, protocol=2), root=tmp_path)
+
+    # 1) Zombie sample with FRESH heartbeat -> rejected under check_zombie=True.
+    zombie_sample = SimpleNamespace(zombie=True, is_birth=lambda _s, _t: True)
+    monkeypatch.setattr(resume_mod, "process_sample", lambda _p: zombie_sample)
+    assert attach_client.find_runtime_record(tmp_path, sid, check_zombie=True) == (None, None)
+
+    # Explicit check_zombie=False still uses the O(1) direct read fast path.
+    found_fast, owner_fast = attach_client.find_runtime_record(tmp_path, sid, check_zombie=False)
+    assert found_fast is not None and owner_fast == pid
+
+    # 2) Mismatched birth token with FRESH heartbeat -> rejected under check_zombie=True.
+    recycled_sample = SimpleNamespace(zombie=False, is_birth=lambda _s, _t: False)
+    monkeypatch.setattr(resume_mod, "process_sample", lambda _p: recycled_sample)
+    monkeypatch.setattr(
+        resume_mod,
+        "_mirror_identity",
+        lambda _dir, _pid: ("ps-lstart-c-v1", "Wed Jan  1 00:00:00 2020"),
+    )
+    assert attach_client.find_runtime_record(tmp_path, sid, check_zombie=True) == (None, None)
+
+
+@pytest.mark.asyncio
+async def test_m2_run_settle_publish_drops_stale_cold_replace_after_live_rollover(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M2: delayed off-loop cold:True frontend.replace must not overwrite a live update."""
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setattr(utils_mod, "RECONNECT_DWELL_S", 0)
+    pool = utils_mod.DesktopSessions(tmp_path)
+    sid = await pool.create(str(tmp_path))
+    try:
+        async with pool.session(sid, read=True) as bridge:
+            remote = bridge.remote
+            assert remote is not None and remote.is_cold
+            entered = asyncio.Event()
+            release = asyncio.Event()
+            real_off_loop = bridge._wire_state_off_loop
+
+            async def delayed_off_loop(capture: Any) -> dict[str, Any]:
+                entered.set()
+                await release.wait()
+                return await real_off_loop(capture)
+
+            monkeypatch.setattr(bridge, "_wire_state_off_loop", delayed_off_loop)
+            bridge.subscribe(frontend_replace=True)
+            bridge._schedule_settle_publish(remote, emit_replace=True)
+            await asyncio.wait_for(entered.wait(), timeout=2.0)
+
+            # Concurrent live rollover lands at a newer bridge seq before build completes.
+            monkeypatch.setattr(
+                remote, "_client", SimpleNamespace(connected=True, features=frozenset())
+            )
+            remote._note_wire_answer()
+            bridge.publish("frontend.update", {"changes": {}, **bridge._cold_fields()})
+            live_seq = bridge.sequence
+            release.set()
+            assert bridge._settle_publish_task is not None
+            await asyncio.wait_for(bridge._settle_publish_task, timeout=2.0)
+
+            assert bridge.sequence == live_seq
+            last_frame = bridge.replay[-1][0]
+            assert last_frame["type"] == "frontend.update"
+            assert last_frame["payload"]["cold"] is False
+            monkeypatch.setattr(remote, "_client", None)
+    finally:
+        await pool.close()
+
+
+@pytest.mark.asyncio
+async def test_m4_on_runtime_retired_does_not_spawn_warm_for_passive_bridge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M4: retiring a passively retained bridge publishes cold replace but does not spawn."""
+    from local_operator.mobile.attach_client import RETIRING_REASON
+
+    now = 3000.0
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setattr(utils_mod, "time", SimpleNamespace(monotonic=lambda: now, time=time.time))
+    monkeypatch.setattr(utils_mod, "DWELL_TICK_S", 0.01)
+    monkeypatch.setattr(utils_mod, "RECONNECT_DWELL_S", 20.0)
+    monkeypatch.setattr(utils_mod, "PASSIVE_LIVE_DWELL_S", 300.0)
+
+    pool = utils_mod.DesktopSessions(tmp_path)
+    sid = await pool.create(str(tmp_path))
+    warm_calls: list[int] = []
+    withdrawn: list[int] = []
+    try:
+        async with pool.session(sid, read=True) as bridge:
+            remote = bridge.remote
+            assert remote is not None
+            monkeypatch.setattr(
+                remote, "_client", SimpleNamespace(connected=True, features=frozenset())
+            )
+            remote._note_wire_answer()
+
+            async def spy_withdraw(*, timeout: Any = None) -> None:
+                withdrawn.append(1)
+
+            monkeypatch.setattr(remote, "withdraw_desktop_watch", spy_withdraw)
+            monkeypatch.setattr(bridge, "_schedule_warm", lambda: warm_calls.append(1))
+            sub = bridge.subscribe()
+            # m2: sub.expires == 0.0 (no /watch beat) -> withdraws on entering passive dwell.
+            stream = bridge.events(sub, epoch=bridge.epoch, after_seq=0)
+            await anext(stream)
+            await anext(stream)
+            bridge.note_stream_ended(sub)
+            await stream.aclose()
+
+        now += 25.0
+        for _ in range(100):
+            if not bridge.dwelling:
+                break
+            await asyncio.sleep(0.01)
+        assert bridge._passive_dwell_task is not None
+        assert withdrawn == [1], "m2: passive dwell without active /watch must withdraw"
+
+        remote._on_disconnected(RETIRING_REASON)
+        assert warm_calls == [], "passive bridge retirement must never call _schedule_warm"
+        for _ in range(100):
+            if bridge.remote is None:
+                break
+            await asyncio.sleep(0.01)
+        assert bridge.remote is None
+    finally:
+        await pool.close()
+
+
+def test_m5_read_appended_entries_since_fails_closed_on_torn_line_offset(
+    tmp_path: Path,
+) -> None:
+    """M5: offset captured mid-line (byte offset-1 != '\\n') returns None instead of dropping."""
+    sid = "m5torn000001"
+    sdir = tmp_path / "sessions" / sid
+    sdir.mkdir(parents=True, exist_ok=True)
+    jpath = sdir / "transcript.jsonl"
+    row1 = (
+        json.dumps(
+            {
+                "id": "m-ok",
+                "ts": 1.0,
+                "type": "message",
+                "payload": {"role": "user", "content": [{"type": "text", "text": "ok"}]},
+            },
+            separators=(",", ":"),
+        )
+        + "\n"
+    ).encode("utf-8")
+    row2 = (
+        json.dumps(
+            {
+                "id": "m-torn",
+                "ts": 2.0,
+                "type": "message",
+                "payload": {"role": "assistant", "content": [{"type": "text", "text": "torn"}]},
+            },
+            separators=(",", ":"),
+        )
+        + "\n"
+    ).encode("utf-8")
+    row3 = (
+        json.dumps(
+            {
+                "id": "m-after",
+                "ts": 3.0,
+                "type": "message",
+                "payload": {"role": "user", "content": [{"type": "text", "text": "after"}]},
+            },
+            separators=(",", ":"),
+        )
+        + "\n"
+    ).encode("utf-8")
+
+    # Write row1 + partial row2; capture mid-line offset.
+    split = len(row2) // 2
+    jpath.write_bytes(row1 + row2[:split])
+    st_mid = jpath.stat()
+    assert st_mid.st_size == len(row1) + split
+
+    # Writer finishes row2 and appends row3.
+    with jpath.open("ab") as fh:
+        fh.write(row2[split:] + row3)
+
+    # Reading from mid-line offset MUST fail closed (None), never silently skip m-torn!
+    assert (
+        read_appended_entries_since(sdir, expected_ino=st_mid.st_ino, offset=st_mid.st_size) is None
+    )
+    assert (
+        read_appended_messages_since(sdir, expected_ino=st_mid.st_ino, offset=st_mid.st_size)
+        is None
+    )
+    # Reading from the clean newline offset after row1 reads BOTH m-torn and m-after.
+    clean = read_appended_entries_since(sdir, expected_ino=st_mid.st_ino, offset=len(row1))
+    assert clean is not None
+    assert [e.id for e in clean[0]] == ["m-torn", "m-after"]
+
+
+@pytest.mark.asyncio
+async def test_m6_multi_viewer_cold_snapshot_cut_does_not_hide_m2_from_viewer1(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M6: Viewer 2's snapshot {m1, m2} must not hide m2 from Viewer 1's gap delta."""
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setattr(utils_mod, "RECONNECT_DWELL_S", 0)
+    pool = utils_mod.DesktopSessions(tmp_path)
+    sid = await pool.create(str(tmp_path))
+    sdir = tmp_path / "sessions" / sid
+    jpath = sdir / "transcript.jsonl"
+    with jpath.open("wb") as fh:
+        _write_jsonl_row(
+            fh,
+            {
+                "id": "m1",
+                "ts": 1.0,
+                "type": "message",
+                "payload": {"role": "user", "content": [{"type": "text", "text": "one"}]},
+            },
+        )
+    try:
+        async with pool.session(sid, read=True) as bridge:
+            remote = bridge.remote
+            assert remote is not None and remote.is_cold
+            sub1 = bridge.subscribe(frontend_replace=True)
+            sub1.opened = True
+
+            # Viewer 1 receives cold snapshot containing only {m1}.
+            snap1 = await bridge.snapshot(open_frame=True)
+            assert [e["id"] for e in snap1["payload"]["history"]["entries"]] == ["m1"]
+
+            # m2 lands on disk before Viewer 2's cold snapshot.
+            with jpath.open("ab") as fh:
+                _write_jsonl_row(
+                    fh,
+                    {
+                        "id": "m2",
+                        "ts": 2.0,
+                        "type": "message",
+                        "payload": {
+                            "role": "assistant",
+                            "content": [{"type": "text", "text": "two"}],
+                        },
+                    },
+                )
+            snap2 = await bridge.snapshot(open_frame=True)
+            assert [e["id"] for e in snap2["payload"]["history"]["entries"]] == ["m1", "m2"]
+            # m2 MUST NOT be seeded into remote._message_events yet!
+            assert "m2" not in remote._message_events
+
+            # Live bind completes -> HistoryDeltaEvent MUST include m2 for Viewer 1.
+            monkeypatch.setattr(
+                remote, "_client", SimpleNamespace(connected=True, features=frozenset())
+            )
+            remote._note_wire_answer()
+            sync = _make_sync(sid, live_cursor="m2")
+            remote._install_frontend(sync.snapshot, publish=False)
+            await remote._load_frontend_history(sync)
+            remote._finish_sync()
+            bridge._schedule_settle_publish(remote, emit_replace=False)
+            assert bridge._settle_publish_task is not None
+            await asyncio.wait_for(bridge._settle_publish_task, timeout=5.0)
+
+            deltas = [
+                f
+                for f, _ in bridge.replay
+                if f["type"] == "event" and f["payload"].get("type") == "history_delta"
+            ]
+            assert len(deltas) == 1
+            assert [m["id"] for m in deltas[0]["payload"]["messages"]] == ["m2"]
+            monkeypatch.setattr(remote, "_client", None)
+    finally:
+        await pool.close()
+
+
+@pytest.mark.asyncio
+async def test_m1_minor_cold_runtime_is_busy_ignores_stale_cached_runtime_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """m1: stale remote._runtime_record(busy=True) after _go_cold must not report tail live."""
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setattr(utils_mod, "RECONNECT_DWELL_S", 0)
+    pool = utils_mod.DesktopSessions(tmp_path)
+    sid = await pool.create(str(tmp_path))
+    try:
+        async with pool.session(sid, read=True) as bridge:
+            assert bridge.remote is not None and bridge.remote.is_cold
+            bridge.remote._runtime_record = _record(999999, sid, busy=True)
+            assert bridge._is_tail_live() is False
+    finally:
+        await pool.close()
+
+
+def test_m3_minor_sync_prefix_save_joins_in_flight_deferred_thread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """m3: _save_prefix_cache_from_path joins any pending deferred save before writing."""
+    sid = "a3join000001"
+    sdir = tmp_path / "sessions" / sid
+    sdir.mkdir(parents=True, exist_ok=True)
+    jpath = sdir / "transcript.jsonl"
+    with jpath.open("wb") as fh:
+        for i in range(4):
+            _write_jsonl_row(
+                fh,
+                {
+                    "id": f"m{i}",
+                    "ts": float(i + 1),
+                    "type": "message",
+                    "payload": {"role": "user", "content": [{"type": "text", "text": f"t{i}"}]},
+                },
+            )
+        _write_jsonl_row(
+            fh,
+            {
+                "id": "cmp0",
+                "ts": 5.0,
+                "type": "compaction",
+                "payload": {"summary": "s", "first_kept_entry_id": "m2"},
+            },
+        )
+        _write_jsonl_row(
+            fh,
+            {
+                "id": "m_end",
+                "ts": 6.0,
+                "type": "message",
+                "payload": {"role": "user", "content": [{"type": "text", "text": "end"}]},
+            },
+        )
+
+    order: list[str] = []
+    started = threading.Event()
+    real_save = prefix_cache.save_prefix_cache
+
+    def ordered_save(*args: Any, **kwargs: Any) -> bool:
+        if threading.current_thread().name.startswith("lop-prefix-save-"):
+            order.append("deferred_start")
+            started.set()
+            time.sleep(0.05)
+            res = real_save(*args, **kwargs)
+            order.append("deferred_end")
+            return res
+        order.append("sync_start")
+        res = real_save(*args, **kwargs)
+        order.append("sync_end")
+        return res
+
+    monkeypatch.setattr(prefix_cache, "save_prefix_cache", ordered_save)
+    tr = Transcript(sdir)
+    try:
+        assert started.wait(timeout=2.0)
+        tr._save_prefix_cache_from_path()
+        assert order == ["deferred_start", "deferred_end", "sync_start", "sync_end"]
+    finally:
+        tr.close()

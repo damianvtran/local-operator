@@ -1424,6 +1424,15 @@ class AttachedSession:
     #: page readers rather than ``remote.history()``. Default False keeps TUI,
     #: mobile, peer viewers, and direct ``AttachedSession`` callers unchanged.
     _skip_local_history_replay: bool = False
+    #: Plain-journal ``(inode_or_none, byte_offset)`` observed at the last bind
+    #: when ``_skip_local_history_replay`` is active, so ``_recover_runtime``
+    #: replays only the bounded appended suffix instead of the entire journal.
+    #: ``None`` means no plain watermark is held (e.g. archive-only session).
+    _local_replay_watermark: tuple[int | None, int] | None = None
+    #: Optional desktop-bridge hook notified when ``_recover_runtime`` cannot
+    #: satisfy a skipped-replay gap with a bounded suffix read (inode swap,
+    #: truncation, torn line boundary, archive, or growth past 4 MiB).
+    _history_resync_callback: Callable[[], None] | None = None
 
     # Only populated during a traced cold call; never part of frontend state.
     _cold_open_trace: open_trace.ColdOpenTrace | None
@@ -1660,6 +1669,8 @@ class AttachedSession:
         self._frontend_store: FrontendStateStore | None = None
         #: Set by the desktop bridge; see :meth:`set_local_cwd_callback`.
         self._local_cwd_callback: Callable[[str], Any] | None = None
+        self._local_replay_watermark: tuple[int | None, int] | None = None
+        self._history_resync_callback: Callable[[], None] | None = None
         #: Store for media that the owner externalized on the live wire, built
         #: on first use (:meth:`_attachment_store`). ``None`` until a frame
         #: actually references an attachment, so a viewer that never sees one
@@ -6835,6 +6846,111 @@ class AttachedSession:
             if watcher is not None and not watcher.done():
                 watcher.cancel()
 
+    def set_history_resync_callback(self, callback: Callable[[], None] | None) -> None:
+        """Register callback fired when skipped-replay reconnect needs a snapshot resync."""
+        self._history_resync_callback = callback
+
+    def _capture_local_journal_watermark(self) -> tuple[int | None, int] | None:
+        """Archive-aware ``(inode_or_none, byte_offset)`` for bounded reconnect gaps."""
+        from local_operator.session import compression as _compression
+        from local_operator.session.transcript import TRANSCRIPT_FILENAME
+
+        directory = self._config_dir / "sessions" / self._session_id
+        try:
+            observed = _compression.observe_transcript_source(directory, plain_only=False)
+        except OSError:
+            return None
+        if observed is None:
+            return (None, 0)
+        name, st = observed
+        if name != TRANSCRIPT_FILENAME:
+            # Archive-only session: no plain byte offset can safely represent it.
+            return None
+        return (st.st_ino, st.st_size)
+
+    def _seed_skipped_replay_durable_ids(self, frontend: FrontendSync) -> None:
+        """Seed ``_durable_seed_ids`` from ``live_cursor`` and earlier committed turn ends."""
+        cursor = str(frontend.live_cursor or "")
+        if not cursor:
+            return
+        self._durable_seed_ids.add(cursor)
+        # In a multi-step in-flight turn, ``live_events`` is ordered oldest to
+        # newest; any ``message_end`` at or before ``live_cursor`` was already
+        # durably committed to the journal and should not be re-emitted as raw
+        # live prose (``DesktopSessionBridge`` delivers cold-snapshot gaps via
+        # ``HistoryDeltaEvent`` using ``cut.painted_ids``, not ``_durable_seed_ids``).
+        prior_end_ids: list[str] = []
+        for raw_event in frontend.snapshot.live_events:
+            if not isinstance(raw_event, Mapping) or raw_event.get("type") != "message_end":
+                continue
+            msg = raw_event.get("message")
+            mid = str(msg.get("id") or "") if isinstance(msg, Mapping) else ""
+            if not mid:
+                continue
+            prior_end_ids.append(mid)
+            if mid == cursor:
+                self._durable_seed_ids.update(prior_end_ids)
+                break
+
+    async def _recover_local_skipped_history(self, frontend: FrontendSync) -> None:
+        """Reconnect gap recovery when ``_skip_local_history_replay`` is active.
+
+        Never scans from BOF or calls ``_replay_durable_suffix`` over the full
+        journal against an unseeded ``_message_events`` set (which would replay
+        every historical row on socket drop, re-introducing QA Q2 #4012).
+        Instead reads only the bounded same-inode suffix past the previous
+        plain-journal watermark (<= 4 MiB) and signals ``_history_resync_callback``
+        whenever the gap exceeds the cap or the journal boundary is invalidated.
+        """
+        from local_operator.session.transcript import read_appended_messages_since
+
+        prev_wm = self._local_replay_watermark
+        self._display_window_supported = False
+        self._display_history = None
+        self._loaded_history_generation = frontend.snapshot.history_generation
+        self._display_revision += 1
+        self._cold_painted_ids = None
+        self._deferred_history = None
+        self._history_hydrated = False
+        self._audit_exhausted = True
+        self._durable_seed_ids.clear()
+        self._durable_seed_tool_ids.clear()
+        self._entry_times = {}
+        self._live_history.clear()
+        self._history = []
+        self._history_ids = set()
+        self._live_message_phase = {}
+        self._seed_skipped_replay_durable_ids(frontend)
+        delta = (
+            await asyncio.to_thread(
+                read_appended_messages_since,
+                self._config_dir / "sessions" / self._session_id,
+                expected_ino=prev_wm[0],
+                offset=prev_wm[1],
+                max_bytes=4 * 1024 * 1024,
+            )
+            if prev_wm is not None
+            else None
+        )
+        if delta is not None:
+            messages, new_ino, new_offset = delta
+            self._local_replay_watermark = (new_ino, new_offset)
+            if messages:
+                self._replay_durable_suffix(messages)
+        else:
+            self._local_replay_watermark = await asyncio.to_thread(
+                self._capture_local_journal_watermark
+            )
+            resync = self._history_resync_callback
+            if resync is not None:
+                try:
+                    resync()
+                except Exception:  # noqa: BLE001 — callback isolation
+                    logger.debug(
+                        "history resync callback failed for %s", self._session_id, exc_info=True
+                    )
+        self._filter_known_messages()
+
     async def _load_frontend_history(self, frontend: FrontendSync) -> None:
         """Install the durable cut before live replay or command readiness."""
         if self._skip_local_history_replay and self._owner.placement.is_local:
@@ -6860,13 +6976,10 @@ class AttachedSession:
             self._history = []
             self._history_ids = set()
             self._live_message_phase = {}
-            if frontend.live_cursor:
-                # Mark the owner's durable cursor id as durable so
-                # ``_finish_sync`` does not duplicate it from ``live_events``.
-                # (Rows committed during a cold-snapshot->bind gap are emitted
-                # separately by ``DesktopSessionBridge`` from its byte offset,
-                # skipping ids already in ``_message_events``.)
-                self._durable_seed_ids.add(str(frontend.live_cursor))
+            self._seed_skipped_replay_durable_ids(frontend)
+            self._local_replay_watermark = await asyncio.to_thread(
+                self._capture_local_journal_watermark
+            )
             self._filter_known_messages()
             return
         # A DEFERRED COLD FACADE IS HYDRATED BEFORE ITS FIRST BIND, and this is
@@ -10514,6 +10627,8 @@ class AttachedSession:
                         # dedupes against the ids the replay just claimed (M4).
                         if self._display_window_requested and frontend.display_history is not None:
                             await self._load_frontend_history(frontend)
+                        elif self._skip_local_history_replay and self._owner.placement.is_local:
+                            await self._recover_local_skipped_history(frontend)
                         else:
                             # A DEFERRED COLD FACADE HAS PAINTED ROWS IT NEVER
                             # RECORDED. Deferral leaves ``_history`` and the

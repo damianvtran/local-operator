@@ -8233,7 +8233,12 @@ async def events(
         await context.__aexit__(None, None, None)
 
     query_params = getattr(request, "query_params", None)
-    has_after_seq = query_params is None or "after_seq" in query_params
+    # On real HTTP requests, require ``after_seq`` to be present in query params.
+    # For direct Python calls without ``query_params``, require an explicit ``int``
+    # (never ``None`` or an un-injected ``fastapi.params.Query`` sentinel).
+    is_explicit_int = isinstance(after_seq, int) and not isinstance(after_seq, bool)
+    has_after_seq = ("after_seq" in query_params) if query_params is not None else is_explicit_int
+    effective_after_seq = after_seq if is_explicit_int else 0
     delta_resume_opts: _DeltaResumeOptions = (
         {"delta_resume": True} if (delta_resume and epoch is not None and has_after_seq) else {}
     )
@@ -8269,7 +8274,7 @@ async def events(
                 bridge.events(
                     sub,
                     epoch=epoch,
-                    after_seq=after_seq,
+                    after_seq=effective_after_seq,
                     entry_times=bool(entry_ts),
                     open_frame=bool(open_frame),
                     condensed=bool(condensed),

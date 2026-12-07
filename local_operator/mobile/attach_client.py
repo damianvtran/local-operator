@@ -1023,14 +1023,16 @@ def find_runtime_record(
     """
     from local_operator.resume import live_runtime_pid
 
-    # O(1) fast path: check ``.session.pid`` via signal-0 only (no macOS ``ps``
-    # fork) and read ``run/mobile/<owner>.json`` directly without globbing the
-    # whole directory. When the owner's heartbeat is fresh (below the derived
-    # zombie-probe threshold), the subsequent dial validates TCP reachability,
-    # auth, and welcome ``session_id`` — a zombie cannot answer TCP. Any miss,
-    # mismatch, quiet/stale heartbeat, or monkeypatched ``scan`` falls back to
-    # the full ``check_zombie`` probe and ``scan(config_dir)`` path.
-    owner = live_runtime_pid(config_dir, session_id, check_zombie=False)
+    # Keep ``check_zombie`` strict upfront: ``live_runtime_pid`` verifies both
+    # zombie state and the ``.execution-lease`` birth token (on macOS via
+    # ``sysctl(KERN_PROC_PID)``, ~90 us without spawning ``ps`` unless sysctl
+    # fails), which non-dialing callers depend on. Passing ``check_zombie=False``
+    # skips that probe for callers that explicitly opt out. Then read
+    # ``run/mobile/<owner>.json`` directly in O(1) to avoid globbing/parsing
+    # the entire run directory and probing unrelated quiet siblings; any miss,
+    # mismatch, stale heartbeat, or monkeypatched ``scan`` falls back to
+    # ``scan(config_dir)``.
+    owner = live_runtime_pid(config_dir, session_id, check_zombie=check_zombie)
     if owner is None:
         return None, None
     if scan is _DEFAULT_REGISTRY_SCAN:
@@ -1047,16 +1049,8 @@ def find_runtime_record(
         ):
             now = time.time()
             age = max(0.0, now - direct.heartbeat_at)
-            if (
-                age <= HEARTBEAT_TIMEOUT_S
-                and (not check_zombie or not _registry.zombie_probe_due(direct, now))
-                and _registry.pid_alive(owner, check_zombie=False)
-            ):
+            if age <= HEARTBEAT_TIMEOUT_S and _registry.pid_alive(owner, check_zombie=False):
                 return (direct, owner) if direct.protocol >= 2 else (None, owner)
-    if check_zombie:
-        owner = live_runtime_pid(config_dir, session_id, check_zombie=True)
-        if owner is None:
-            return None, None
     best: SessionRecord | None = None
     fallback: SessionRecord | None = None
     try:

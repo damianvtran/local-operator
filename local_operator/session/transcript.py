@@ -997,6 +997,13 @@ def read_appended_entries_since(
                 return ([], fst.st_ino, offset)
             if unread > max_bytes:
                 return None
+            if offset > 0:
+                # Verify ``offset`` sits cleanly on a JSONL line boundary. A
+                # stat captured mid-line would seek past the row's opening
+                # bytes and silently drop the completed row via JSON error.
+                handle.seek(offset - 1)
+                if handle.read(1) != b"\n":
+                    return None
             handle.seek(offset)
             chunk = handle.read(unread)
     except OSError:
@@ -4469,6 +4476,23 @@ class Transcript:
 
     # -- lifetime -----------------------------------------------------------
 
+    def _join_prefix_save_thread(
+        self, timeout_s: float = 5.0, *, cache_path: Path | None = None
+    ) -> None:
+        """Join any deferred prefix sidecar write before close or sync rewrite."""
+        current = threading.current_thread()
+        thread = getattr(self, "_prefix_save_thread", None)
+        if thread is not None:
+            self._prefix_save_thread = None
+            if thread.is_alive() and thread is not current:
+                thread.join(timeout=timeout_s)
+        if cache_path is not None:
+            with _PREFIX_SAVE_LOCK:
+                pending = _PENDING_PREFIX_SAVES.get(cache_path)
+            if pending is not None and pending is not thread and pending is not current:
+                if pending.is_alive():
+                    pending.join(timeout=timeout_s)
+
     def close(self) -> None:
         """Release this instance's hold on the session's writer lock.
 
@@ -4481,11 +4505,7 @@ class Transcript:
         of two ``Transcript`` objects on the same directory keep the lock for
         the one that is still open.
         """
-        thread = getattr(self, "_prefix_save_thread", None)
-        if thread is not None:
-            self._prefix_save_thread = None
-            if thread.is_alive() and thread is not threading.current_thread():
-                thread.join(timeout=5.0)
+        self._join_prefix_save_thread(timeout_s=5.0)
         self._release_writer_lock(finalising=False)
 
     def __del__(self) -> None:
@@ -5592,6 +5612,7 @@ class Transcript:
         cache_path = prefix_cache.cache_path_for_session_dir(self.directory)
         if cache_path is None:
             return
+        self._join_prefix_save_thread(timeout_s=5.0, cache_path=cache_path)
         try:
             with self.path.open("rb") as fh:
                 st = os.fstat(fh.fileno())
@@ -7030,6 +7051,7 @@ class Transcript:
 
                     cache_path = prefix_cache.cache_path_for_session_dir(self.directory)
                     if cache_path is not None:
+                        self._join_prefix_save_thread(timeout_s=5.0, cache_path=cache_path)
                         prefix_cache.save_prefix_cache(
                             cache_path,
                             check,
