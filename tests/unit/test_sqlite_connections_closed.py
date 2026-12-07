@@ -20,8 +20,8 @@ bare form; add a file here when converting it, so it cannot regress.
 
 from __future__ import annotations
 
+import ast
 import gc
-import re
 import sqlite3
 import sys
 import warnings
@@ -31,36 +31,97 @@ from tests.fd_probe import open_fds_on
 
 REPO = Path(__file__).resolve().parents[2]
 
-#: A ``with`` statement whose context manager is a bare ``sqlite3.connect(...)``
-#: (including the ``import sqlite3 as _sqlite3`` alias used inside some tests).
-_BARE_WITH = re.compile(r"\bwith\s+_?sqlite3\.connect\(")
-
 CONVERTED = (
+    "tests/unit/analytics/test_session_daily_rollup.py",
+    "tests/unit/analytics/test_session_report_equivalence.py",
+    "tests/unit/analytics/test_stream_recording.py",
     "tests/unit/secrets/test_roundtrip.py",
     "tests/unit/secrets/test_tamper.py",
+    "tests/unit/team_bridge/test_attachments.py",
     "tests/unit/team_bridge/test_batch_screening.py",
     "tests/unit/team_bridge/test_body_turn_e2e.py",
+    "tests/unit/team_bridge/test_card_body.py",
+    "tests/unit/team_bridge/test_card_handoff_idempotency.py",
     "tests/unit/team_bridge/test_conversation_delivery.py",
     "tests/unit/team_bridge/test_conversation_ref_migration.py",
+    "tests/unit/team_bridge/test_every_hold_discardable.py",
+    "tests/unit/team_bridge/test_hold_release.py",
+    "tests/unit/team_bridge/test_holds_triage_release_path.py",
     "tests/unit/team_bridge/test_multi_frame_turn.py",
+    "tests/unit/team_bridge/test_privacy_pass.py",
+    "tests/unit/team_bridge/test_read_context.py",
     "tests/unit/team_bridge/test_routed_delivery.py",
     "tests/unit/team_bridge/test_screening.py",
+    "tests/unit/team_bridge/test_screening_chain.py",
     "tests/unit/team_bridge/test_screening_status.py",
     "tests/unit/team_bridge/test_wake_every_message.py",
 )
+
+
+def _bare_with_lines(source: str) -> list[int]:
+    """Return 1-based line numbers of bare ``sqlite3.connect(...)`` ``with`` items.
+
+    AST-based so multiline parenthesized ``with (...)``, multi-item ``with a, b:``,
+    ``import sqlite3 as <alias>``, and ``from sqlite3 import connect [as <alias>]``
+    are all caught without false positives on ``closing(sqlite3.connect(...))``.
+    """
+    tree = ast.parse(source)
+    mod_aliases: set[str] = {"sqlite3"}
+    fn_aliases: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "sqlite3":
+                    mod_aliases.add(alias.asname or alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module == "sqlite3":
+            for alias in node.names:
+                if alias.name == "connect":
+                    fn_aliases.add(alias.asname or alias.name)
+
+    def _is_sqlite_connect(expr: ast.expr) -> bool:
+        if not isinstance(expr, ast.Call):
+            return False
+        func = expr.func
+        if isinstance(func, ast.Attribute) and func.attr == "connect":
+            return isinstance(func.value, ast.Name) and func.value.id in mod_aliases
+        return isinstance(func, ast.Name) and func.id in fn_aliases
+
+    lines: list[int] = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                if _is_sqlite_connect(item.context_expr):
+                    lines.append(item.context_expr.lineno)
+    return sorted(lines)
 
 
 def test_converted_files_never_use_the_non_closing_with_form() -> None:
     offenders = [
         f"{relative}:{number}"
         for relative in CONVERTED
-        for number, line in enumerate((REPO / relative).read_text().splitlines(), start=1)
-        if _BARE_WITH.search(line)
+        for number in _bare_with_lines((REPO / relative).read_text(encoding="utf-8"))
     ]
     assert offenders == [], (
         "`with sqlite3.connect(...) as conn` commits but never closes; use "
         "`with closing(sqlite3.connect(...)) as conn, conn:` instead: " + ", ".join(offenders)
     )
+
+
+def test_ast_guard_catches_multiline_multi_item_and_aliased_forms() -> None:
+    sample = (
+        "import sqlite3 as sq\n"
+        "from contextlib import closing\n"
+        "from sqlite3 import connect as open_db\n"
+        "with closing(sq.connect(':memory:')) as ok, ok:\n"
+        "    pass\n"
+        "with (\n"
+        "    sq.connect(':memory:') as a,\n"
+        "):\n"
+        "    pass\n"
+        "with closing(sq.connect(':memory:')) as b, open_db(':memory:') as c:\n"
+        "    pass\n"
+    )
+    assert _bare_with_lines(sample) == [7, 10]
 
 
 def test_the_bare_with_form_really_leaves_the_descriptor_open(tmp_path: Path) -> None:
