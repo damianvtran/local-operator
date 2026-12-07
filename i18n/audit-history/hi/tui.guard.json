@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "hi",
   "namespace": "tui.guard",
-  "history_sha256": "0f0922a429b85c8730aa6e820c373429ee45515580f19405927ba4ccc31c9731",
+  "history_sha256": "9a4b0bc0435f1d456c9f08bea01b7970b14ff9ef39ec49d45b774e5fe0549598",
   "entries": [
     {
       "locale": "hi",
@@ -292,6 +292,32 @@
       ],
       "contribution_key_count": 2,
       "note": "Translator-only receipt, round 2 (en sha e4dcc0f4a51c): tui.guard.scope_reports and tui.guard.report_body re-translated for audit finding A1 (named-event sentence now says who sent the report, with name, email and exact time, using the noun for the report); no other key changed. The other keys keep the cc73588cafa translation. Independent audit NOT completed: hi must not be treated as carrying an audited tui.guard at this English hash until independent auditors append passed receipts."
+    },
+    {
+      "locale": "hi",
+      "namespace": "tui.guard",
+      "source_sha256": "e4dcc0f4a51ca01673f209143b76ac11ee180e5ab0c9c2752540957e5007be76",
+      "context_sha256": "c33ce0c008289db078d0cab5b3d386b1b2f706e48d8f1aa5880727a473a7395a",
+      "target_sha256": "f064fdda07b6ae4f92c9d52bbdd468f7f1ccb32ef424584950a13cdef8f9f340",
+      "translator": {
+        "agent": "coder role acting as i18n translator, round 2b (no translator specialist on the radientdev roster); independent of the English author (coder session da10471141bd) and of the copy-reviewer/security-reviewer who wrote the English",
+        "session": "9c327c8b08e9",
+        "model": "anthropic/claude-sonnet-5-5 (as shown in this session's header; not independently confirmed)",
+        "fallback": "none observed",
+        "date": "2026-12-06"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "contribution_keys": [
+        "tui.guard.prompt_visibility_admin_share",
+        "tui.guard.prompt_visibility_admin_share_posture"
+      ],
+      "contribution_key_count": 2,
+      "note": "Translator-only receipt, round 2b (en sha e4dcc0f4a51c): the guardrails off-or-overridden clause of prompt_visibility_admin_share and _posture now states WHETHER, without presupposing it (same class as audit A4) - hi: 'और यह भी शामिल होता है कि आपके सुरक्षा उपाय बंद या ओवरराइड किए गए हैं या नहीं।' The other keys keep the round-2 translation (84fd2186e5a). Independent audit NOT completed: hi must not be treated as carrying an audited tui.guard at this English hash until independent auditors append passed receipts."
     }
   ]
 }
