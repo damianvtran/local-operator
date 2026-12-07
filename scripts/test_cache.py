@@ -400,17 +400,36 @@ class _RepoHasher:
             for slot in _ancestor_test_slots(test_rel):
                 sh = self.file_hash(slot)
                 h.update(f"a:{slot}={sh if sh is not None else '<missing>'}\n".encode("utf-8"))
+        dep_file_set = set(dep_files)
+        checked_ns_ancs: set[str] = set()
         for rel in dep_files:
             fh = self.file_hash(rel)
             if fh is None:
                 return None
             h.update(f"f:{rel}={fh}\n".encode("utf-8"))
-            # Detect a newly created package `mod/__init__.py` shadowing `mod.py`
-            # (closes the gap when `FileFinder._fill_cache` dir scans are skipped).
-            if rel.endswith(".py") and not rel.endswith("/__init__.py") and rel != "__init__.py":
-                shadow = f"{rel[:-3]}/__init__.py"
-                if self.file_hash(shadow) is not None:
-                    h.update(f"s:{shadow}=present\n".encode("utf-8"))
+            if rel.endswith(".py"):
+                # Detect a newly created package `mod/__init__.py` shadowing `mod.py`.
+                if not rel.endswith("/__init__.py") and rel != "__init__.py":
+                    shadow = f"{rel[:-3]}/__init__.py"
+                    if self.file_hash(shadow) is not None:
+                        h.update(f"s:{shadow}=present\n".encode("utf-8"))
+                # Bind absence of `anc/__init__.py` and `anc.py` for PEP 420
+                # namespace ancestors (where `anc/__init__.py` is not in `dep_files`).
+                if "/" in rel:
+                    parts = rel.split("/")[:-1]
+                    for k in range(1, len(parts) + 1):
+                        anc = "/".join(parts[:k])
+                        if anc in checked_ns_ancs:
+                            continue
+                        checked_ns_ancs.add(anc)
+                        anc_init = f"{anc}/__init__.py"
+                        if anc_init not in dep_file_set:
+                            ih = self.file_hash(anc_init)
+                            if ih is not None:
+                                h.update(f"ns:{anc_init}={ih}\n".encode("utf-8"))
+                            ph = self.file_hash(f"{anc}.py")
+                            if ph is not None:
+                                h.update(f"ns:{anc}.py={ph}\n".encode("utf-8"))
         for rel in dep_dirs:
             dh = self.dir_hash(rel)
             if dh is None:
@@ -475,16 +494,22 @@ class _TopLevelImportResolver:
             return f"{prefix}.{mod_name}" if (prefix and mod_name) else (mod_name or prefix)
         return mod_name or ""
 
-    def _resolve_module_str(self, src_rel: str, raw: str) -> set[str]:
+    def _resolve_module_str(self, src_rel: str, raw: str, *, leaf_only: bool = False) -> set[str]:
         val = raw.strip()
         if not val or " " in val or "\n" in val:
             return set()
         if val.startswith("."):
             dots = len(val) - len(val.lstrip("."))
             mod_tail = val[dots:]
-            return self._resolve(src_rel, mod_tail, dots, ()) if mod_tail else set()
+            if not mod_tail:
+                return set()
+            if leaf_only:
+                full = self._full_mod_name(src_rel, mod_tail, dots)
+                target = self._mod_to_file.get(full) if full else None
+                return {target} if target is not None else set()
+            return self._resolve(src_rel, mod_tail, dots, ())
         if val in self._mod_to_file:
-            return self._resolve(src_rel, val, 0, ())
+            return {self._mod_to_file[val]} if leaf_only else self._resolve(src_rel, val, 0, ())
         if "." not in val and src_rel.endswith("/__init__.py"):
             pkg_mod = self._file_to_mod.get(src_rel, "")
             if pkg_mod:
@@ -492,6 +517,19 @@ class _TopLevelImportResolver:
                 if cand in self._mod_to_file:
                     return {self._mod_to_file[cand]}
         return set()
+
+    def _resolve_leaf_from(
+        self, src_rel: str, mod_name: str, level: int, attr_name: str
+    ) -> set[str]:
+        """Resolve an `ImportFrom` alias to its exact leaf `.py` file (no ancestors)."""
+        full = self._full_mod_name(src_rel, mod_name, level)
+        if attr_name and attr_name != "*":
+            sub_mod = f"{full}.{attr_name}" if full else attr_name
+            sub_file = self._mod_to_file.get(sub_mod)
+            if sub_file is not None:
+                return {sub_file}
+        base_file = self._mod_to_file.get(full) if full else None
+        return {base_file} if base_file is not None else set()
 
     def _index_modules(self) -> None:
         for root_name in ("local_operator", "scripts", "tests"):
@@ -517,16 +555,7 @@ class _TopLevelImportResolver:
 
     def _resolve(self, src_rel: str, mod_name: str, level: int, names: Sequence[str]) -> set[str]:
         out: set[str] = set()
-        if level > 0:
-            src_mod = self._file_to_mod.get(src_rel, "")
-            is_pkg = src_rel.endswith("/__init__.py")
-            pkg_parts = src_mod.split(".") if is_pkg else src_mod.split(".")[:-1]
-            up = level - 1
-            base_parts = pkg_parts[:-up] if up > 0 else pkg_parts
-            prefix = ".".join(base_parts)
-            full = f"{prefix}.{mod_name}" if (prefix and mod_name) else (mod_name or prefix)
-        else:
-            full = mod_name or ""
+        full = self._full_mod_name(src_rel, mod_name, level)
         candidates = [full] if full else []
         for n in names:
             if n != "*":
@@ -628,25 +657,8 @@ class _TopLevelImportResolver:
                     [alias.name for alias in subnode.names],
                 )
         for subnode in ast.walk(tree):
-            if not (isinstance(subnode, ast.Constant) and isinstance(subnode.value, str)):
-                continue
-            val = subnode.value.strip()
-            if not val or " " in val or "\n" in val:
-                continue
-            if val.startswith("."):
-                dots = len(val) - len(val.lstrip("."))
-                mod_tail = val[dots:]
-                if mod_tail:
-                    out |= self._resolve(src_rel, mod_tail, dots, ())
-            elif val in self._mod_to_file:
-                out |= self._resolve(src_rel, val, 0, ())
-            elif "." not in val and src_rel.endswith("/__init__.py"):
-                # Handle `_EXPORTS = {"NAME": ("registry", "NAME")}` sibling refs.
-                pkg_mod = self._file_to_mod.get(src_rel, "")
-                if pkg_mod:
-                    cand = f"{pkg_mod}.{val}"
-                    if cand in self._mod_to_file:
-                        out.add(self._mod_to_file[cand])
+            if isinstance(subnode, ast.Constant) and isinstance(subnode.value, str):
+                out |= self._resolve_module_str(src_rel, subnode.value)
 
     def _ancestor_pkg_inits(self, rel: str) -> set[str]:
         """Return existing ancestor package ``__init__.py`` files for ``rel``."""
@@ -699,6 +711,17 @@ class _TopLevelImportResolver:
                         eager_files |= self._ancestor_pkg_inits(sub_file)
                         # Caller holds the imported submodule object directly.
                         pep562_roots.add(sub_file)
+                        # CPython checks PEP 562 `pkg.__getattr__(aname)` before
+                        # importing `pkg/aname.py`, so also track `(base, aname)`
+                        # when `base`'s `__getattr__` maps `aname` elsewhere.
+                        if base_file is not None:
+                            has_ga, _, sym_map, _ = self._pep562_info(base_file)
+                            if has_ga:
+                                mapped = sym_map.get(aname)
+                                if not sym_map or (
+                                    mapped is not None and mapped != frozenset({sub_file})
+                                ):
+                                    pep562_attrs.add((base_file, aname))
                     elif base_file is not None:
                         pep562_attrs.add((base_file, aname))
             elif isinstance(node, ast.If):
@@ -728,6 +751,138 @@ class _TopLevelImportResolver:
                     node.body, src_rel, eager_files, pep562_roots, pep562_attrs
                 )
 
+    @staticmethod
+    def _mutated_dict_names(tree: ast.Module) -> set[str]:
+        """Return variable names assigned more than once or mutated anywhere in ``tree``."""
+        assign_counts: dict[str, int] = {}
+        mutated: set[str] = set()
+        mutating_methods = frozenset({"update", "setdefault", "pop", "popitem", "clear"})
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign):
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name):
+                        assign_counts[tgt.id] = assign_counts.get(tgt.id, 0) + 1
+                    elif isinstance(tgt, ast.Subscript) and isinstance(tgt.value, ast.Name):
+                        mutated.add(tgt.value.id)
+            elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                if isinstance(node.target, ast.Name):
+                    assign_counts[node.target.id] = assign_counts.get(node.target.id, 0) + 1
+                elif isinstance(node.target, ast.Subscript) and isinstance(
+                    node.target.value, ast.Name
+                ):
+                    mutated.add(node.target.value.id)
+            elif isinstance(node, ast.AugAssign):
+                if isinstance(node.target, ast.Name):
+                    mutated.add(node.target.id)
+                elif isinstance(node.target, ast.Subscript) and isinstance(
+                    node.target.value, ast.Name
+                ):
+                    mutated.add(node.target.value.id)
+            elif isinstance(node, ast.Delete):
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name):
+                        mutated.add(tgt.id)
+                    elif isinstance(tgt, ast.Subscript) and isinstance(tgt.value, ast.Name):
+                        mutated.add(tgt.value.id)
+            elif (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr in mutating_methods
+                and isinstance(node.func.value, ast.Name)
+            ):
+                mutated.add(node.func.value.id)
+        for name, cnt in assign_counts.items():
+            if cnt > 1:
+                mutated.add(name)
+        return mutated
+
+    def _extract_dict_exports(
+        self, rel: str, dict_node: ast.Dict, sym_map: dict[str, set[str]]
+    ) -> bool:
+        """Populate leaf target files from a static dict literal.
+
+        Supports literal string entries and pure ``**dict.fromkeys((...), mod)``
+        unpacks (used by ``providers/__init__.py`` and ``ui_console/__init__.py``);
+        returns ``False`` (fail closed) on any other ``**spread``.
+        """
+
+        def _record_pair(k: str, v_node: ast.expr) -> None:
+            if isinstance(v_node, ast.Constant) and isinstance(v_node.value, str):
+                sym_map.setdefault(k, set()).update(
+                    self._resolve_module_str(rel, v_node.value, leaf_only=True)
+                )
+            elif (
+                isinstance(v_node, (ast.Tuple, ast.List))
+                and v_node.elts
+                and isinstance(v_node.elts[0], ast.Constant)
+                and isinstance(v_node.elts[0].value, str)
+            ):
+                sym_map.setdefault(k, set()).update(
+                    self._resolve_module_str(rel, v_node.elts[0].value, leaf_only=True)
+                )
+
+        for k_node, v_node in zip(dict_node.keys, dict_node.values):
+            if k_node is None:
+                if (
+                    isinstance(v_node, ast.Call)
+                    and isinstance(v_node.func, ast.Attribute)
+                    and isinstance(v_node.func.value, ast.Name)
+                    and v_node.func.value.id == "dict"
+                    and v_node.func.attr == "fromkeys"
+                    and len(v_node.args) == 2
+                    and not v_node.keywords
+                    and isinstance(v_node.args[0], (ast.Tuple, ast.List, ast.Set))
+                    and all(
+                        isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                        for elt in v_node.args[0].elts
+                    )
+                ):
+                    for elt in v_node.args[0].elts:
+                        assert isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                        _record_pair(elt.value, v_node.args[1])
+                    continue
+                return False
+            if not (isinstance(k_node, ast.Constant) and isinstance(k_node.value, str)):
+                continue
+            _record_pair(k_node.value, v_node)
+        return True
+
+    def _extract_simple_getattr_branch(
+        self, rel: str, stmts: Sequence[ast.stmt]
+    ) -> set[str] | None:
+        """Extract leaf import deps iff ``stmts`` unconditionally returns/raises with no calls."""
+        if not stmts or not isinstance(stmts[-1], (ast.Return, ast.Raise)):
+            return None
+        deps: set[str] = set()
+        for stmt in stmts:
+            if isinstance(stmt, ast.Import):
+                for alias in stmt.names:
+                    target = self._mod_to_file.get(alias.name)
+                    if target is None:
+                        return None
+                    deps.add(target)
+            elif isinstance(stmt, ast.ImportFrom):
+                for alias in stmt.names:
+                    if alias.name == "*":
+                        return None
+                    leaf = self._resolve_leaf_from(rel, stmt.module or "", stmt.level, alias.name)
+                    if not leaf:
+                        return None
+                    deps |= leaf
+            elif isinstance(stmt, (ast.Assign, ast.Return, ast.Raise, ast.Pass)):
+                for sub in ast.walk(stmt):
+                    if isinstance(sub, ast.Call):
+                        if not (
+                            isinstance(sub.func, ast.Name)
+                            and sub.func.id == "globals"
+                            and not sub.args
+                            and not sub.keywords
+                        ):
+                            return None
+            else:
+                return None
+        return deps if deps else None
+
     def _pep562_info(
         self, rel: str
     ) -> tuple[bool, frozenset[str], dict[str, frozenset[str]], frozenset[str]]:
@@ -754,9 +909,11 @@ class _TopLevelImportResolver:
             return empty
 
         getattr_names = {sub.id for sub in ast.walk(getattr_fn) if isinstance(sub, ast.Name)}
+        mutated_names = self._mutated_dict_names(tree)
         # Unconditional top-level bindings take precedence over PEP 562 `__getattr__`.
         eager_names: set[str] = set()
         sym_map: dict[str, set[str]] = {}
+        dict_tainted = False
         for node in tree.body:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 if node.name != "__getattr__":
@@ -767,24 +924,12 @@ class _TopLevelImportResolver:
                     if isinstance(tgt, ast.Name):
                         eager_names.add(tgt.id)
                         target_names.add(tgt.id)
-                if isinstance(node.value, ast.Dict) and (target_names & getattr_names):
-                    for k_node, v_node in zip(node.value.keys, node.value.values):
-                        if not (isinstance(k_node, ast.Constant) and isinstance(k_node.value, str)):
-                            continue
-                        k = k_node.value
-                        if isinstance(v_node, ast.Constant) and isinstance(v_node.value, str):
-                            sym_map.setdefault(k, set()).update(
-                                self._resolve_module_str(rel, v_node.value)
-                            )
-                        elif (
-                            isinstance(v_node, (ast.Tuple, ast.List))
-                            and v_node.elts
-                            and isinstance(v_node.elts[0], ast.Constant)
-                            and isinstance(v_node.elts[0].value, str)
-                        ):
-                            sym_map.setdefault(k, set()).update(
-                                self._resolve_module_str(rel, v_node.elts[0].value)
-                            )
+                used = target_names & getattr_names
+                if isinstance(node.value, ast.Dict) and used:
+                    if used & mutated_names or not self._extract_dict_exports(
+                        rel, node.value, sym_map
+                    ):
+                        dict_tainted = True
             elif isinstance(node, ast.AnnAssign):
                 ann_name = node.target.id if isinstance(node.target, ast.Name) else None
                 if ann_name is not None and node.value is not None:
@@ -794,23 +939,10 @@ class _TopLevelImportResolver:
                     and ann_name is not None
                     and ann_name in getattr_names
                 ):
-                    for k_node, v_node in zip(node.value.keys, node.value.values):
-                        if not (isinstance(k_node, ast.Constant) and isinstance(k_node.value, str)):
-                            continue
-                        k = k_node.value
-                        if isinstance(v_node, ast.Constant) and isinstance(v_node.value, str):
-                            sym_map.setdefault(k, set()).update(
-                                self._resolve_module_str(rel, v_node.value)
-                            )
-                        elif (
-                            isinstance(v_node, (ast.Tuple, ast.List))
-                            and v_node.elts
-                            and isinstance(v_node.elts[0], ast.Constant)
-                            and isinstance(v_node.elts[0].value, str)
-                        ):
-                            sym_map.setdefault(k, set()).update(
-                                self._resolve_module_str(rel, v_node.elts[0].value)
-                            )
+                    if ann_name in mutated_names or not self._extract_dict_exports(
+                        rel, node.value, sym_map
+                    ):
+                        dict_tainted = True
             elif isinstance(node, ast.Import):
                 for alias in node.names:
                     eager_names.add(alias.asname or alias.name.split(".", 1)[0])
@@ -826,45 +958,50 @@ class _TopLevelImportResolver:
                                 continue
                             aname = alias.asname or alias.name
                             sym_map.setdefault(aname, set()).update(
-                                self._resolve(rel, sub.module or "", sub.level, (alias.name,))
+                                self._resolve_leaf_from(
+                                    rel, sub.module or "", sub.level, alias.name
+                                )
                             )
 
-        # Also recognize simple `if name == "FOO": from pkg.mod import FOO` branches.
-        for sub in ast.walk(getattr_fn):
-            if (
-                isinstance(sub, ast.If)
-                and isinstance(sub.test, ast.Compare)
-                and len(sub.test.ops) == 1
-                and isinstance(sub.test.ops[0], ast.Eq)
-                and len(sub.test.comparators) == 1
-                and isinstance(sub.test.comparators[0], ast.Constant)
-                and isinstance(sub.test.comparators[0].value, str)
-            ):
-                k = sub.test.comparators[0].value
-                branch_deps: set[str] = set()
-                for bnode in ast.walk(ast.Module(body=sub.body, type_ignores=[])):
-                    if isinstance(bnode, ast.Import):
-                        for alias in bnode.names:
-                            branch_deps |= self._resolve(rel, alias.name, 0, ())
-                    elif isinstance(bnode, ast.ImportFrom):
-                        branch_deps |= self._resolve(
-                            rel,
-                            bnode.module or "",
-                            bnode.level,
-                            [a.name for a in bnode.names],
-                        )
-                if branch_deps:
-                    sym_map.setdefault(k, set()).update(branch_deps)
+        # Recognize simple top-level `if <param> == "FOO": from pkg.mod import FOO; return FOO`
+        # branches inside `__getattr__`; anything with calls or fallthrough fails closed.
+        param_name = getattr_fn.args.args[0].arg if getattr_fn.args.args else None
+        if param_name is not None and not dict_tainted:
+            pending_ifs: list[ast.stmt] = list(getattr_fn.body)
+            while pending_ifs:
+                stmt = pending_ifs.pop(0)
+                if not isinstance(stmt, ast.If):
+                    continue
+                if (
+                    isinstance(stmt.test, ast.Compare)
+                    and isinstance(stmt.test.left, ast.Name)
+                    and stmt.test.left.id == param_name
+                    and len(stmt.test.ops) == 1
+                    and isinstance(stmt.test.ops[0], ast.Eq)
+                    and len(stmt.test.comparators) == 1
+                    and isinstance(stmt.test.comparators[0], ast.Constant)
+                    and isinstance(stmt.test.comparators[0].value, str)
+                ):
+                    k = stmt.test.comparators[0].value
+                    branch_deps = self._extract_simple_getattr_branch(rel, stmt.body)
+                    if branch_deps:
+                        sym_map.setdefault(k, set()).update(branch_deps)
+                    else:
+                        # Ambiguous/dynamic branch for `k`: override any TYPE_CHECKING hint.
+                        sym_map.pop(k, None)
+                if len(stmt.orelse) == 1 and isinstance(stmt.orelse[0], ast.If):
+                    pending_ifs.append(stmt.orelse[0])
 
         all_targets: set[str] = set()
         self._collect_pep562_targets(tree, rel, all_targets)
         all_targets.discard(rel)
         all_targets -= _GLOBAL_CONFTEST_FILES
         frozen_map: dict[str, frozenset[str]] = {}
-        for k, vals in sym_map.items():
-            cleaned = (vals - {rel}) - _GLOBAL_CONFTEST_FILES
-            if cleaned:
-                frozen_map[k] = frozenset(cleaned)
+        if not dict_tainted:
+            for k, vals in sym_map.items():
+                cleaned = (vals - {rel}) - _GLOBAL_CONFTEST_FILES
+                if cleaned:
+                    frozen_map[k] = frozenset(cleaned)
         res = (True, frozenset(eager_names), frozen_map, frozenset(all_targets))
         self._pep562_info_cache[rel] = res
         return res
@@ -1439,17 +1576,32 @@ def merge_fragments(
             raw_roots = info.get("pep562_roots")
             raw_attrs = info.get("pep562_attrs")
             if isinstance(raw_roots, list) and isinstance(raw_attrs, list):
-                if rel not in agg_pep562_precise:
-                    agg_pep562_precise[rel] = True
-                agg_pep562_roots.setdefault(rel, set()).update(
-                    r for r in raw_roots if isinstance(r, str)
-                )
-                attr_bucket = agg_pep562_attrs.setdefault(rel, set())
-                for tok in raw_attrs:
-                    if isinstance(tok, str) and "::" in tok:
-                        mrel, aname = tok.split("::", 1)
-                        if mrel and aname:
-                            attr_bucket.add((mrel, aname))
+                valid_meta = True
+                parsed_roots: list[str] = []
+                for r in raw_roots:
+                    if isinstance(r, str) and r:
+                        parsed_roots.append(r)
+                    else:
+                        valid_meta = False
+                        break
+                parsed_attrs: list[tuple[str, str]] = []
+                if valid_meta:
+                    for tok in raw_attrs:
+                        if isinstance(tok, str) and "::" in tok:
+                            mrel, aname = tok.split("::", 1)
+                            if mrel and aname:
+                                parsed_attrs.append((mrel, aname))
+                                continue
+                        valid_meta = False
+                        break
+                if valid_meta:
+                    if rel not in agg_pep562_precise:
+                        agg_pep562_precise[rel] = True
+                    agg_pep562_roots.setdefault(rel, set()).update(parsed_roots)
+                    agg_pep562_attrs.setdefault(rel, set()).update(parsed_attrs)
+                else:
+                    # Corrupt fragment metadata: fail closed to full expansion.
+                    agg_pep562_precise[rel] = False
             else:
                 # Fail closed if any worker fragment lacks precise PEP 562 metadata.
                 agg_pep562_precise[rel] = False

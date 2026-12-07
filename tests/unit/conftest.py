@@ -60,7 +60,11 @@ def _no_borrower_github_revoke_outlives_its_cell() -> Iterator[None]:
     if "local_operator.network.credentials.github" not in sys.modules:
         return
     cache_mod: Any = sys.modules.get("tests.ci_test_cache")
-    guard_ctx = cache_mod.suspend_recording() if cache_mod is not None else nullcontext()
+    guard_ctx = (
+        cache_mod.suspend_recording("local_operator.network.credentials.github")
+        if cache_mod is not None
+        else nullcontext()
+    )
     with guard_ctx:
         from tests.unit.network.self_revoke_guard import stop_every_borrower_revoke
 

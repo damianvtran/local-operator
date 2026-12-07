@@ -1459,15 +1459,17 @@ def warm_tiktoken_encoding() -> None:
         pass
 
 
-def _suspend_test_cache_recording() -> AbstractContextManager[None]:
+def _suspend_test_cache_recording(module_name: str) -> AbstractContextManager[None]:
     """Pause `ci_test_cache` during `sys.modules`-gated cross-test state resets.
 
-    Looks up `tests.ci_test_cache` lazily so ordinary runs never import it.
+    Suspends only when ``module_name`` is purely ambient (not already imported
+    or executed by the current test). Looks up ``tests.ci_test_cache`` lazily
+    so ordinary runs never import it.
     """
     mod: Any = sys.modules.get("tests.ci_test_cache")
     if mod is None:
         return nullcontext()
-    return mod.suspend_recording()
+    return mod.suspend_recording(module_name)
 
 
 @pytest.fixture(autouse=True)
@@ -1493,14 +1495,14 @@ def restore_active_locale() -> Iterator[None]:
     """
     text: Any = sys.modules.get("local_operator.i18n.text")
     if text is not None:
-        with _suspend_test_cache_recording():
+        with _suspend_test_cache_recording("local_operator.i18n.text"):
             text.set_active_locale("en")
     try:
         yield
     finally:
         text = sys.modules.get("local_operator.i18n.text")
         if text is not None:
-            with _suspend_test_cache_recording():
+            with _suspend_test_cache_recording("local_operator.i18n.text"):
                 text.set_active_locale("en")
 
 
@@ -1876,14 +1878,14 @@ def reset_store_maintenance() -> Iterator[None]:
     """
     mod: Any = sys.modules.get("local_operator.session_factory")
     if mod is not None:
-        with _suspend_test_cache_recording():
+        with _suspend_test_cache_recording("local_operator.session_factory"):
             mod.reset_store_maintenance_for_tests()
     try:
         yield
     finally:
         mod = sys.modules.get("local_operator.session_factory")
         if mod is not None:
-            with _suspend_test_cache_recording():
+            with _suspend_test_cache_recording("local_operator.session_factory"):
                 mod.reset_store_maintenance_for_tests()
 
 
@@ -1949,14 +1951,14 @@ def reset_page_cache_between_tests() -> Iterator[None]:
     """
     mod: Any = sys.modules.get("local_operator.session.page_cache")
     if mod is not None:
-        with _suspend_test_cache_recording():
+        with _suspend_test_cache_recording("local_operator.session.page_cache"):
             mod.reset_page_cache()
     try:
         yield
     finally:
         mod = sys.modules.get("local_operator.session.page_cache")
         if mod is not None:
-            with _suspend_test_cache_recording():
+            with _suspend_test_cache_recording("local_operator.session.page_cache"):
                 mod.reset_page_cache()
 
 
@@ -2899,14 +2901,14 @@ def _isolated_operator_caps() -> Iterator[None]:
     """
     approval: Any = sys.modules.get("local_operator.harness.approval")
     if approval is not None:
-        with _suspend_test_cache_recording():
+        with _suspend_test_cache_recording("local_operator.harness.approval"):
             approval.reset_operator_caps_for_tests()
     try:
         yield
     finally:
         approval = sys.modules.get("local_operator.harness.approval")
         if approval is not None:
-            with _suspend_test_cache_recording():
+            with _suspend_test_cache_recording("local_operator.harness.approval"):
                 approval.reset_operator_caps_for_tests()
 
 
