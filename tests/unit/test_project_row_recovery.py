@@ -168,7 +168,7 @@ def test_startup_migration_skips_recovered_row_without_blocking_valid_rows(out_o
     row.update(schema=1, sessions=workers)
     original = json.dumps(row).encode()
     path.write_bytes(original)
-    healthy = Project(id="1" * 32, name="normal-schema-one", schema=1, sessions=workers)
+    healthy = Project(id="1" * 32, name="normal-schema-one", schema_version=1, sessions=workers)
     healthy_path = store.projects_dir / f"{healthy.id}.json"
     healthy_path.write_text(healthy.model_dump_json(by_alias=True), encoding="utf-8")
 
