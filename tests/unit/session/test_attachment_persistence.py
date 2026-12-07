@@ -1042,8 +1042,8 @@ async def test_cold_unbound_team_refuses_with_vetted_copy(tmp_path, registries, 
         assert resumed.attachment_restore_notice == (
             typed
             if team == "lopdev"
-            else "This session’s team isn’t active here because its attachment couldn’t be verified. "
-            "Only the operator can re-attach it with /team."
+            else "This session’s team isn’t active here because its attachment "
+            "couldn’t be verified. Only the operator can re-attach it with /team."
         )
         children = handle.subagent_counts()
         entries = resumed.transcript.entries()
