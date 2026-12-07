@@ -2112,7 +2112,50 @@ _GIT_CLONE_VALUE_FLAGS = frozenset(
         "--reference-if-able",
     }
 )
-_GIT_WORKTREE_ADD_VALUE_FLAGS = frozenset({"-b", "-B", "--reason", "--orphan"})
+_GIT_WORKTREE_ADD_VALUE_FLAGS = frozenset({"-b", "-B", "--reason"})
+
+
+def _parse_git_worktree_add_args(args: list[Expanded]) -> tuple[list[Expanded], bool]:
+    """Split ``git worktree add`` argv into ``(operands, forced)`` without dropping opaque flags."""
+    operands: list[Expanded] = []
+    forced = ended = False
+    i = 0
+    while i < len(args):
+        w = args[i]
+        t = w.text
+        i += 1
+        if ended:
+            if not w.vanished:
+                operands.append(w)
+            continue
+        if t == "--":
+            ended = True
+            continue
+        if t.startswith("--"):
+            key, eq, _ = t.partition("=")
+            if _is_force_abbrev(key) or w.opaque:
+                forced = True
+            elif not eq and len(key) >= 5 and "--reason".startswith(key) and i < len(args):
+                i += 1
+            continue
+        if t.startswith("-") and len(t) > 1:
+            for j, c in enumerate(t[1:]):
+                if c == "f":
+                    forced = True
+                elif c in ("b", "B"):
+                    forced = forced or c == "B"
+                    if j + 2 == len(t) and i < len(args):
+                        i += 1
+                    break
+                elif c == OPAQUE_MARK:
+                    forced = True
+                    break
+            continue
+        if not w.vanished:
+            operands.append(w)
+    return operands, forced
+
+
 #: find: the predicates that make a match destructive.
 _FIND_EXEC = frozenset({"-exec", "-execdir", "-ok", "-okdir"})
 #: ``find`` tests allowed before ``-print0`` in a ``find | xargs rm`` pipe
@@ -6771,30 +6814,35 @@ class _Walker:
         ranks HIGH on its own.
         """
         st = self.state
-        operands = _plain_operands(args, _LN_FLAGS)
-        dest = _cluster_value(args, "t", "--target-directory")
+        operands, dest, additive, no_target_dir = _parse_ln_args(args)
         if dest:
-            sources, link_word = operands, dest[0]
+            sources = operands
+            link_word = next(
+                (d for d in reversed(dest) if d.opaque or OPAQUE_MARK in d.text), dest[-1]
+            )
         elif len(operands) >= 2:
             sources, link_word = operands[:-1], operands[-1]
         else:
             sources, link_word = operands, Expanded(text=".")
+            if len(operands) == 1 and not additive:
+                base_name = os.path.basename(operands[0].text.rstrip("/")) or "."
+                if OPAQUE_MARK in base_name:
+                    self._add(
+                        Expanded(text=base_name, empty=operands[0].empty, opaque=True),
+                        "overwrite",
+                        "ln",
+                    )
         if link_word.opaque or OPAQUE_MARK in link_word.text:
             # Never pass symbolic ``OPAQUE_MARK`` text to filesystem lookups or
-            # emit a literal ``Target`` with embedded NUL. Preserve known
-            # absolute pointees, NUL-free lexical cancellations, and an opaque
-            # ``_target`` for remaining symbolic/climbing paths; explicit
-            # force/backup to an opaque destination ranks as an overwrite.
-            _, ln_flags = _operands(args, _LN_FLAGS.values)
-            if any(
-                f in ("--force", "--backup")
-                or f.startswith("--backup=")
-                or _short_has(f, "f", _LN_FLAGS)
-                or _short_has(f, "b", _LN_FLAGS)
-                for f in ln_flags
-            ):
+            # emit a literal ``Target`` with embedded NUL. Preserve absolute
+            # pointees, NUL-free lexical cancellations (under both link-name and
+            # existing-directory destination interpretations), and an opaque
+            # ``_target`` for remaining symbolic/climbing paths; any argv not
+            # positively known additive ranks as an overwrite.
+            if not additive:
                 self._add(link_word, "overwrite", "ln")
-            link_lex = _joined(link_word.text, st.cwd)
+            link_text = _masked_credential_text(link_word, st.credential_paths)
+            link_lex = _joined(link_text, st.cwd)
             for w in sources:
                 if not w.text or w.opaque or OPAQUE_MARK in w.text:
                     continue
@@ -6805,19 +6853,40 @@ class _Walker:
                     continue
                 if link_lex is None:
                     continue
-                base_lex = link_lex if dest else os.path.dirname(link_lex)
-                raw = os.path.join(base_lex, w.text)
-                norm = os.path.normpath(raw)
-                if OPAQUE_MARK not in norm:
-                    self.result.touched.append(Target(path=norm, op="touch", program="ln"))
-                if OPAQUE_MARK in norm or ".." in w.text.split("/"):
-                    sym = raw if OPAQUE_MARK in raw else os.path.join(link_lex, w.text)
+                bases = [link_lex] if dest else [os.path.dirname(link_lex)]
+                if not dest and not no_target_dir:
+                    bases.append(link_lex)
+                seen_norms: set[str] = set()
+                need_opaque = ".." in w.text.split("/")
+                sym_raw: str | None = None
+                for base_lex in bases:
+                    raw = os.path.join(base_lex, w.text)
+                    norm = os.path.normpath(raw)
+                    if OPAQUE_MARK not in norm:
+                        if norm not in seen_norms:
+                            seen_norms.add(norm)
+                            self.result.touched.append(Target(path=norm, op="touch", program="ln"))
+                    else:
+                        need_opaque = True
+                        if sym_raw is None:
+                            sym_raw = raw
+                if OPAQUE_MARK in link_lex and ".." in w.text.split("/"):
+                    parts = os.path.normpath(w.text).split("/")
+                    idx = next((k for k, p in enumerate(parts) if p != ".."), len(parts))
+                    if 0 < idx < len(parts):
+                        prefix = link_lex[: link_lex.index(OPAQUE_MARK)]
+                        prefix = prefix[: prefix.rfind("/") + 1] if "/" in prefix else ""
+                        if prefix:
+                            cand = os.path.normpath(os.path.join(prefix, *parts[idx:]))
+                            if OPAQUE_MARK not in cand and cand not in seen_norms:
+                                seen_norms.add(cand)
+                                self.result.touched.append(
+                                    Target(path=cand, op="touch", program="ln")
+                                )
+                if need_opaque:
+                    sym = sym_raw if sym_raw is not None else os.path.join(link_lex, w.text)
                     opaque_word = Expanded(
-                        text=sym,
-                        opaque=True,
-                        opaque_contained=False,
-                        empty=link_word.empty,
-                        refs=link_word.refs,
+                        text=sym, opaque=True, opaque_contained=False, empty=link_word.empty
                     )
                     self.result.touched.append(_target(opaque_word, "touch", "ln", st))
             return
@@ -7139,20 +7208,19 @@ class _Walker:
             return
         sub = args[1].text
         if sub == "add":
-            operands, flags = _operands(args[2:], _GIT_WORKTREE_ADD_VALUE_FLAGS)
+            operands, forced = _parse_git_worktree_add_args(args[2:])
             if operands:
                 if base is not None:
                     self._create("worktree", operands[0], base, cwd_fan=cwd_override is None)
-                forced = _has_short(flags, "fB") or any(_is_force_abbrev(f) for f in flags)
                 if forced and (base is None or operands[0].opaque):
                     saved = self.state.cwd
                     self.state.cwd = base
                     try:
                         self._add(operands[0], "overwrite", "git worktree add")
-                        if base is None and cwd_override is not None:
-                            self._add(cwd_override, "overwrite", "git worktree add")
                     finally:
                         self.state.cwd = saved
+                    if base is None and cwd_override is not None:
+                        self._add(cwd_override, "overwrite", "git worktree add")
         elif sub == "remove":
             operands, flags = _operands(args[2:])
             # git's parse-options accepts any unique prefix of a long option,
@@ -8766,6 +8834,104 @@ _LN_FLAGS = _Flags(
     ),
     _LN_VALUE_FLAGS,
 )
+_LN_ADDITIVE_SHORTS = frozenset("snhvTLPr")
+_LN_ADDITIVE_LONGS = frozenset(
+    {
+        "--symbolic",
+        "--no-dereference",
+        "--verbose",
+        "--relative",
+        "--logical",
+        "--physical",
+        "--no-target-directory",
+    }
+)
+
+
+def _parse_ln_args(
+    args: list[Expanded],
+) -> tuple[list[Expanded], list[Expanded], bool, bool]:
+    """Parse ``ln``/``gln`` argv without dropping opaque option clusters.
+
+    ``additive`` stays ``True`` only when every pre-``--`` option is positively
+    known non-overwriting (never ``-f``/``-F``/``-b``/``-i``/``-S``, GNU long
+    abbreviations, unrecognized options, or bare opaque flag tokens).
+    """
+    operands: list[Expanded] = []
+    target_dirs: list[Expanded] = []
+    additive = True
+    no_target_dir = ended = False
+    i = 0
+    while i < len(args):
+        w = args[i]
+        t = w.text
+        i += 1
+        if ended:
+            if not w.vanished:
+                operands.append(w)
+            continue
+        if t == "--":
+            ended = True
+            continue
+        if t.startswith("--"):
+            key, eq, val = t.partition("=")
+            if _long_prefixes(key, ("--target-directory",)):
+                if eq:
+                    target_dirs.append(
+                        Expanded(text=val, empty=w.empty, opaque=w.opaque or OPAQUE_MARK in val)
+                    )
+                elif i < len(args):
+                    target_dirs.append(args[i])
+                    i += 1
+                else:
+                    additive = False
+                additive = additive and key == "--target-directory"
+            elif len(key) >= 4 and "--suffix".startswith(key):
+                if not eq and i < len(args):
+                    i += 1
+                additive = False
+            elif key in _LN_ADDITIVE_LONGS and not eq and not w.opaque:
+                no_target_dir = no_target_dir or key == "--no-target-directory"
+            else:
+                additive = False
+            continue
+        if t.startswith("-") and len(t) > 1:
+            for j, c in enumerate(t[1:]):
+                if c == "t":
+                    rest = t[j + 2 :]
+                    if rest:
+                        target_dirs.append(
+                            Expanded(
+                                text=rest, empty=w.empty, opaque=w.opaque or OPAQUE_MARK in rest
+                            )
+                        )
+                    elif i < len(args):
+                        target_dirs.append(args[i])
+                        i += 1
+                    else:
+                        additive = False
+                    break
+                if c == "S":
+                    if j + 2 == len(t) and i < len(args):
+                        i += 1
+                    additive = False
+                    break
+                if c in _LN_ADDITIVE_SHORTS:
+                    no_target_dir = no_target_dir or c == "T"
+                    continue
+                additive = False
+                if c == OPAQUE_MARK:
+                    break
+            continue
+        if t.startswith(OPAQUE_MARK) and "/" not in t:
+            additive = False
+        if not w.vanished:
+            operands.append(w)
+    if len(target_dirs) > 1:
+        additive = False
+    return operands, target_dirs, additive, no_target_dir
+
+
 _RSYNC_FLAGS = _Flags(
     "avzrlptgoDhPnucqHAXWSxRbmiOJ8",
     frozenset(
@@ -9269,11 +9435,17 @@ def _write_surface(
     if name in ("cp", "gcp"):
         return _copy_dest(args, _CP_FLAGS), _flags_known(args, _CP_FLAGS)
     if name in ("ln", "gln"):
-        operands = _plain_operands(args, _LN_FLAGS)
-        dest = _cluster_value(args, "t", "--target-directory")
+        operands, dest, _additive, _no_target_dir = _parse_ln_args(args)
         if not dest and len(operands) == 1:
             # ``ln -s TARGET`` links into the cwd under the target's basename.
-            dest = [Expanded(text=os.path.basename(operands[0].text.rstrip("/")) or ".")]
+            base_name = os.path.basename(operands[0].text.rstrip("/")) or "."
+            dest = [
+                Expanded(
+                    text=base_name,
+                    empty=operands[0].empty,
+                    opaque=OPAQUE_MARK in base_name,
+                )
+            ]
         elif not dest:
             dest = operands[-1:] if len(operands) >= 2 else []
         return dest, _flags_known(args, _LN_FLAGS)

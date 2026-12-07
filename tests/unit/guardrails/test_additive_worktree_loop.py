@@ -85,15 +85,15 @@ def _assert_no_nul_in_resolution(res: Resolution) -> None:
     for target in (*res.targets, *res.touched):
         for field_name in ("path", "raw_path", "pattern"):
             val = getattr(target, field_name)
-            assert val is None or OPAQUE_MARK not in val, (
-                f"OPAQUE_MARK leaked into Target.{field_name}={val!r}"
-            )
+            assert (
+                val is None or OPAQUE_MARK not in val
+            ), f"OPAQUE_MARK leaked into Target.{field_name}={val!r}"
     for creation in res.created:
         for field_name in ("path", "parent", "pattern"):
             val = getattr(creation, field_name)
-            assert val is None or OPAQUE_MARK not in val, (
-                f"OPAQUE_MARK leaked into Creation.{field_name}={val!r}"
-            )
+            assert (
+                val is None or OPAQUE_MARK not in val
+            ), f"OPAQUE_MARK leaked into Creation.{field_name}={val!r}"
 
 
 def _additive_loop_command(root: Path) -> str:
@@ -231,6 +231,7 @@ def test_additive_worktree_loop_preview_and_real_dispatcher(
         ),
         'for f in "{home}/demo"/*; do ln -s ../../node_modules "$f/node_modules"; done',
         't=$(mktemp -d); ln -s ../../node_modules "$t/node_modules"',
+        'read -r p <<< "alpha"; ln -s "../../node_modules-$p"',
     ],
 )
 def test_opaque_no_force_relative_links_never_hit_fs_with_nul(
@@ -291,6 +292,27 @@ def test_opaque_no_force_relative_links_never_hit_fs_with_nul(
             'read -r p <<< "a"; ln -s ../team_bridge/responders.yaml "{state}/$p/link"',
             Risk.CRITICAL,
         ),
+        # Opaque destination could be an existing directory (link created inside it).
+        (
+            'read -r p <<< "sub"; ln -s ../team_bridge/responders.yaml "{state}/$p"',
+            Risk.CRITICAL,
+        ),
+        (
+            'read -r p <<< "sub"; ln -s ../sessions/{other}/transcript.jsonl "{state}/$p"',
+            Risk.HIGH,
+        ),
+        (
+            'read -r p <<< "sub"; ln -sn ../team_bridge/responders.yaml "{state}/$p"',
+            Risk.CRITICAL,
+        ),
+        (
+            'read -r p <<< "a/b"; ln -s ../../team_bridge/responders.yaml "{state}/$p"',
+            Risk.CRITICAL,
+        ),
+        (
+            'read -r p <<< "sub"; gln -s --t="{state}/$p" ../team_bridge/responders.yaml',
+            Risk.CRITICAL,
+        ),
         # Opaque destination under session state or climbing from own scratchpad stays protected.
         (
             'read -r p <<< "a"; ln -s ../../node_modules "{state}/sessions/$p/sub/link"',
@@ -342,6 +364,49 @@ def test_opaque_link_preserves_evidence_and_policy_spellings(
             'read -r p <<< "a"; '
             'ln -sf --target-directory="{home}/demo/$p/.worktrees/w" ../../node_modules'
         ),
+        # BSD -F, glued opaque short clusters, GNU long abbreviations, and ambiguous/unknown flags.
+        'read -r p <<< "a"; ln -sF ../../node_modules "{home}/demo/$p/.worktrees/w/node_modules"',
+        'read -r p <<< "a"; ln -s -F ../../node_modules "{home}/demo/$p/.worktrees/w/node_modules"',
+        'read -r p <<< "a"; gln -sft"{home}/demo/$p/.worktrees/w" ../../node_modules',
+        'read -r p <<< "a"; gln -sbt"{home}/demo/$p/.worktrees/w" ../../node_modules',
+        'read -r p <<< "a"; gln -sFt"{home}/demo/$p/.worktrees/w" ../../node_modules',
+        (
+            'read -r p <<< "a"; '
+            'gln -sfS"$p" ../../node_modules "{home}/demo/$p/.worktrees/w/node_modules"'
+        ),
+        (
+            'read -r p <<< "a"; '
+            'gln -s --for ../../node_modules "{home}/demo/$p/.worktrees/w/node_modules"'
+        ),
+        (
+            'read -r p <<< "a"; '
+            'gln -s --f ../../node_modules "{home}/demo/$p/.worktrees/w/node_modules"'
+        ),
+        (
+            'read -r p <<< "a"; '
+            'gln -s --b ../../node_modules "{home}/demo/$p/.worktrees/w/node_modules"'
+        ),
+        (
+            'read -r p <<< "a"; '
+            'gln -s --b=numbered ../../node_modules "{home}/demo/$p/.worktrees/w/node_modules"'
+        ),
+        'read -r p <<< "a"; gln -s --t="{home}/demo/$p/.worktrees/w" ../../node_modules',
+        'read -r p <<< "a"; gln -s --target-dir="{home}/demo/$p/.worktrees/w" ../../node_modules',
+        'read -r p <<< "a"; gln -s --target-dir "{home}/demo/$p/.worktrees/w" ../../node_modules',
+        'read -r p <<< "a"; ln -si ../../node_modules "{home}/demo/$p/.worktrees/w/node_modules"',
+        (
+            'read -r p <<< "a"; '
+            'ln -s --unknown ../../node_modules "{home}/demo/$p/.worktrees/w/node_modules"'
+        ),
+        (
+            'read -r p <<< "a"; read -r flg <<< "-f"; '
+            'ln "$flg" -s ../../node_modules "{home}/demo/$p/.worktrees/w/node_modules"'
+        ),
+        (
+            'read -r p <<< "a"; read -r flg <<< "-f"; '
+            'ln -s"$flg" ../../node_modules "{home}/demo/$p/.worktrees/w/node_modules"'
+        ),
+        'read -r p <<< "alpha"; ln -sf "../../node_modules-$p"',
         # Explicit force/branch-reset git worktree add with opaque repo/path.
         (
             'read -r p <<< "a"; '
@@ -360,6 +425,24 @@ def test_opaque_link_preserves_evidence_and_policy_spellings(
         (
             'read -r p <<< "a"; '
             'git -C "{home}/demo/$p" worktree add "{home}/demo/$p/.worktrees/w" -B b origin/main'
+        ),
+        (
+            'read -r p <<< "a"; '
+            'git -C "{home}/demo/$p" worktree add -B"probe/existing-$p" '
+            '"{home}/demo/$p/.worktrees/w" origin/main'
+        ),
+        (
+            'read -r p <<< "a"; '
+            'git -C "{home}/demo/$p" worktree add -fB"probe/existing-$p" '
+            '"{home}/demo/$p/.worktrees/w" origin/main'
+        ),
+        (
+            'read -r p <<< "a"; '
+            'git -C "{home}/demo/$p" worktree add --orphan -f "{home}/demo/$p/.worktrees/w"'
+        ),
+        (
+            'read -r p <<< "a"; '
+            'git -C "{home}/demo/$p" worktree add --orphan --force "{home}/demo/$p/.worktrees/w"'
         ),
         (
             'read -r p <<< "a"; '
@@ -396,9 +479,24 @@ def test_force_and_opaque_removal_negatives_rank_high(
     "template",
     [
         'read -r p <<< "a"; ln -sf ../../node_modules "{home}/demo/$p/.worktrees/w/node_modules"',
+        'read -r p <<< "a"; ln -sF ../../node_modules "{home}/demo/$p/.worktrees/w/node_modules"',
+        'read -r p <<< "a"; gln -sft"{home}/demo/$p/.worktrees/w" ../../node_modules',
+        (
+            'read -r p <<< "a"; '
+            'gln -s --for ../../node_modules "{home}/demo/$p/.worktrees/w/node_modules"'
+        ),
         (
             'read -r p <<< "a"; '
             'git -C "{home}/demo/$p" worktree add -f "{home}/demo/$p/.worktrees/w" -b b origin/main'
+        ),
+        (
+            'read -r p <<< "a"; '
+            'git -C "{home}/demo/$p" worktree add -B"probe/existing-$p" '
+            '"{home}/demo/$p/.worktrees/w" origin/main'
+        ),
+        (
+            'read -r p <<< "a"; '
+            'git -C "{home}/demo/$p" worktree add --orphan -f "{home}/demo/$p/.worktrees/w"'
         ),
         (
             'read -r p <<< "a"; '
@@ -522,3 +620,96 @@ def test_user_guardrail_rule_still_applies_to_additive_worktree_loop(
         not (root / rel / ".worktrees" / f"fixture-{suffix}").exists()
         for rel, suffix, _ in FIXTURE_REPOS
     )
+
+
+def test_opaque_dir_ln_to_responder_policy_refused_in_dispatcher(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, state, _pad, _env = _isolated_env(tmp_path, monkeypatch)
+    sub = state / "sub"
+    sub.mkdir(parents=True)
+    cmd = f'read -r p <<< "sub"; ln -s ../team_bridge/responders.yaml "{state}/$p"'
+    judge_calls: list[str] = []
+
+    async def _judge(_system: str, prompt: str) -> str:
+        judge_calls.append(prompt)
+        return "ALLOW"
+
+    preview, result = asyncio.run(_dispatch_bash(cmd, cwd=home, judge=_judge))
+    assert preview.action == "refuse"
+    assert preview.builtin_risk == "CRITICAL"
+    assert result.is_error
+    assert judge_calls == []
+    assert not (sub / "responders.yaml").exists() and not (sub / "responders.yaml").is_symlink()
+
+
+def test_git_worktree_add_relative_opaque_c_uses_outer_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, state, pad, env = _isolated_env(tmp_path, monkeypatch)
+    cmd = (
+        'read -r p <<< "a"; '
+        f'git -C ".local-operator/$p" worktree add -f "{home}/demo/abs-wt" -b b origin/main'
+    )
+    res = resolve_command(cmd, cwd=str(home), home=str(home), env=env)
+    _assert_no_nul_in_resolution(res)
+    expected_state = os.path.realpath(state)
+    cwd_targets = [
+        t for t in res.targets if t.program == "git worktree add" and t.opaque and not t.unknown_cwd
+    ]
+    assert any(t.path == expected_state for t in cwd_targets)
+    verdict = classify_bash(cmd, cwd=str(home), env=env, scratchpad=str(pad), session_id=SID)
+    assert verdict.risk is Risk.HIGH
+
+
+@pytest.mark.parametrize(
+    "cmd_template",
+    [
+        (
+            'read -r p <<< "a"; '
+            'git -C "{home}/demo/$p" worktree add -bfix "{home}/demo/$p/.worktrees/w" origin/main'
+        ),
+        (
+            'read -r p <<< "a"; '
+            'git -C "{home}/demo/$p" worktree add -bBugfix "{home}/demo/$p/.worktrees/w" '
+            "origin/main"
+        ),
+        (
+            'read -r p <<< "a"; '
+            'git -C "{home}/demo/$p" worktree add -qb"probe/fix-$p" '
+            '"{home}/demo/$p/.worktrees/w" origin/main'
+        ),
+    ],
+)
+def test_git_worktree_add_glued_lowercase_b_with_f_or_B_stays_low(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cmd_template: str
+) -> None:
+    home, _state, pad, env = _isolated_env(tmp_path, monkeypatch)
+    cmd = cmd_template.format(home=home)
+    _assert_no_nul_in_resolution(resolve_command(cmd, cwd=str(home), home=str(home), env=env))
+    verdict = classify_bash(cmd, cwd=str(home), env=env, scratchpad=str(pad), session_id=SID)
+    assert verdict.risk is Risk.LOW
+
+
+def test_opaque_link_masks_credential_path_without_misaligned_refs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, _state, _pad, env = _isolated_env(tmp_path, monkeypatch)
+    cred_dir = home / "keys"
+    cred_dir.mkdir(parents=True)
+    cred_path = cred_dir / "synthetic-sa.json"
+    cred_path.write_text("{}\n")
+    env["GOOGLE_APPLICATION_CREDENTIALS"] = str(cred_path)
+    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(cred_path))
+
+    # Relative prefix shifts character offsets when ``st.cwd`` is prepended.
+    cmd = 'read -r p <<< "a"; ln -s ../../other "sub/$GOOGLE_APPLICATION_CREDENTIALS/$p/link"'
+    res = resolve_command(cmd, cwd=str(home), home=str(home), env=env)
+    _assert_no_nul_in_resolution(res)
+    cred_touches = [
+        t for t in res.touched if t.program == "ln" and t.op == "touch" and t.credential_derived
+    ]
+    assert cred_touches
+    for t in cred_touches:
+        assert t.path is None or str(cred_path) not in t.path
+        assert t.raw_path is None or str(cred_path) not in t.raw_path
