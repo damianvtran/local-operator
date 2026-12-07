@@ -5402,7 +5402,7 @@ async def test_a_settled_result_is_readable_as_it_lands_not_at_turn_end(tmp_path
     session._is_streaming = True  # the marathon turn
     prompts: list[list[Any]] = []
 
-    async def fake_prompt(messages: list[Any]) -> None:
+    async def fake_prompt(messages: list[Any], **_kwargs: Any) -> None:
         prompts.append(list(messages))
 
     session._prompt_messages = fake_prompt  # type: ignore[method-assign]
@@ -5453,7 +5453,7 @@ async def test_a_turn_ending_mid_write_does_not_strand_the_result(tmp_path, monk
     monkeypatch.setattr(transcript, "append_message", ending_append)
     prompts: list[list[Any]] = []
 
-    async def fake_prompt(messages: list[Any]) -> None:
+    async def fake_prompt(messages: list[Any], **_kwargs: Any) -> None:
         prompts.append(list(messages))
 
     session._prompt_messages = fake_prompt  # type: ignore[method-assign]

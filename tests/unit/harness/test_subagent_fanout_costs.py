@@ -414,7 +414,7 @@ async def test_one_delivery_turn_carries_every_result_row(tmp_path: Path, monkey
     parent = _bare_parent(tmp_path)
     prompted: list[list[Any]] = []
 
-    async def fake_prompt(messages: list[Any]) -> None:
+    async def fake_prompt(messages: list[Any], **_kwargs: Any) -> None:
         prompted.append(messages)
 
     parent._prompt_messages = fake_prompt  # type: ignore[method-assign]
