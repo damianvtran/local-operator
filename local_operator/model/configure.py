@@ -5637,6 +5637,8 @@ class SessionStreamFn:
         from local_operator.providers.failover import FallbackTarget
 
         self._route_state.active = FallbackTarget(selector, effort)
+        self._route_state.quota_pinned = False
+        self._route_state.cancel_primary_probe()
         # The same minimum grace the live driver gives a fresh pin (60s):
         # without it the TUI's boot-time quota preflight — which runs seconds
         # after this and probes only that the primary HAS AUTH, not that it
@@ -6339,12 +6341,37 @@ class SessionStreamFn:
         from local_operator.providers.failover import parse_selector
         from local_operator.providers.registry import get_provider_definition
 
-        provider, _model_id = parse_selector(target.selector)
+        provider, model_id = parse_selector(target.selector)
         definition = get_provider_definition(provider)
         if definition is not None and definition.allows_missing_api_key:
             return True
+        # Pass read_only=True and model_id so model-scoped quota caps/blocks
+        # (e.g. ``anthropic:7d:fable`` or ``model:fable``) are evaluated without
+        # mutating session stickiness. Inspect the callable signature so narrow
+        # test doubles declaring only ``(provider, session_id)`` keep working
+        # without swallowing internal TypeErrors.
+        get_key = self._auth_store.get_api_key
+        kwargs: dict[str, Any] = {}
         try:
-            return bool(await self._auth_store.get_api_key(provider, self._session_id))
+            params = inspect.signature(get_key).parameters
+        except (TypeError, ValueError):
+            kwargs["read_only"] = True
+            if model_id:
+                kwargs["model_id"] = model_id
+        else:
+            accepts_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+            kw_kinds = (
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.KEYWORD_ONLY,
+            )
+            if accepts_var_kw or ("read_only" in params and params["read_only"].kind in kw_kinds):
+                kwargs["read_only"] = True
+            if model_id and (
+                accepts_var_kw or ("model_id" in params and params["model_id"].kind in kw_kinds)
+            ):
+                kwargs["model_id"] = model_id
+        try:
+            return bool(await get_key(provider, self._session_id, **kwargs))
         except Exception:
             return False
 
@@ -6818,43 +6845,53 @@ class SessionStreamFn:
         if recheck_due:
             self._quota_recheck_for = None
 
+        retry = RetrySettings.from_settings(self._settings)
+        # Bypassing the TTL memo and ``primary_retry_at_ms`` cooldown on a
+        # quota pin assumes a live usage endpoint can answer definitively and
+        # cheaply. When ``usageAwareFallback`` is disabled no usage probe runs,
+        # so quota pins must honor both guards just like transport pins.
+        live_quota_reprobe = retry.usage_aware_fallback and self._route_state.quota_pinned
+
         now = time.monotonic()
         if (
             selector == self._usage_checked_selector
             and now - self._usage_checked_at < self.USAGE_CHECK_TTL_S
-            and not self._route_state.quota_pinned
+            and not live_quota_reprobe
         ):
             # The memo dedupes the several requests ONE message makes; a
-            # quota-pinned route is re-probed at every boundary regardless,
-            # or a session could sit on a fallback for a whole memo window
-            # past the primary's recovery.
+            # quota-pinned route with live usage probing is re-probed at every
+            # boundary regardless, or a session could sit on a fallback for a
+            # whole memo window past the primary's recovery.
             return
         self._usage_checked_selector = selector
         self._usage_checked_at = now
 
-        retry = RetrySettings.from_settings(self._settings)
         # Credential blocks are scoped to the model family that spent them,
         # so a spent family cap never takes the account out of rotation for
         # models of another family; the reads below are model-scoped.
         if (
             self._route_state.active is not None
             and not self._route_state.primary_retry_due()
-            and not self._route_state.quota_pinned
+            and not live_quota_reprobe
         ):
-            # A quota pin is re-probed at every boundary: the usage endpoint
-            # answers definitively and cheaply, and its cooldown can be hours
-            # long (a 24h advertised reset), which would otherwise glue the
-            # session to a fallback past the primary's window reopening.
-            # Transport pins keep the cooldown — their recovery is not
-            # observable without re-paying the failure.
+            # Under ``usageAwareFallback: true``, a quota pin is re-probed at
+            # every boundary: the usage endpoint answers definitively and
+            # cheaply, and its cooldown can be hours long (a 24h advertised
+            # reset), which would otherwise glue the session to a fallback past
+            # the primary's window reopening. Transport pins — and quota pins
+            # when usage-aware fallback is off — keep the cooldown because
+            # recovery is not observable without retrying the primary.
             return
         if not retry.usage_aware_fallback:
-            if self._route_state.active is not None and await self._primary_has_auth(model):
-                # A real recovery edge, not bookkeeping: a fallback was pinned
-                # and requests are about to return to the primary, so the
-                # host's model display has to hear about it (settled, not
-                # silent — same reasoning as the stream driver's clear).
-                await self._route_state.clear_settled("primary model recovered")
+            if self._route_state.active is not None:
+                if await self._primary_has_auth(model):
+                    # Arm a one-shot probe rather than settling ahead of wire
+                    # proof: having an unblocked credential does not guarantee
+                    # the primary can serve, and clearing early persists fake
+                    # recovery switches on clock skew, stale cache, 429, or 5xx.
+                    self._route_state.schedule_primary_probe("primary model recovered")
+                else:
+                    self._route_state.cancel_primary_probe()
             return
 
         attempted_ids: set[int] = set()
@@ -6949,19 +6986,23 @@ class SessionStreamFn:
                             f"{model.provider} credentials temporarily unavailable",
                             quota=True,
                         )
-                    elif (
-                        self._route_state.launch_pin is not None
-                        and retry.pinned_fallback == PINNED_FALLBACK_SAME_FAMILY
-                    ):
-                        # Pinned + the explicit same-family opt-in: a route
-                        # with no same-family target ANNOUNCES and stays put;
-                        # entering a cross-vendor target is exactly what this
-                        # policy exists to prevent.
-                        await self._announce_pinned_strand(
-                            selector,
-                            f"{model.provider} credentials temporarily unavailable",
-                            self._route_state.launch_pin,
-                        )
+                    else:
+                        self._route_state.cancel_primary_probe()
+                        if (
+                            self._route_state.launch_pin is not None
+                            and retry.pinned_fallback == PINNED_FALLBACK_SAME_FAMILY
+                        ):
+                            # Pinned + the explicit same-family opt-in: a route
+                            # with no same-family target ANNOUNCES and stays put;
+                            # entering a cross-vendor target is exactly what this
+                            # policy exists to prevent.
+                            await self._announce_pinned_strand(
+                                selector,
+                                f"{model.provider} credentials temporarily unavailable",
+                                self._route_state.launch_pin,
+                            )
+                else:
+                    self._route_state.cancel_primary_probe()
                 return
             if access.kind != "oauth" or access.credential_id in attempted_ids:
                 return
@@ -6993,13 +7034,14 @@ class SessionStreamFn:
                 reserve_percent=retry.usage_reserve_percent,
             )
             if health.state == "healthy":
-                # Settled for the same reason as the auth-only path above: this
-                # clear is the moment a pinned fallback stops serving requests.
-                # Also drop the quota-notice latch: recovery means the next
-                # slide back to low/exhausted is a real new transition to
-                # announce, not a duplicate of what we said before recovery.
+                # Arm a one-shot probe rather than settling ahead of wire proof;
+                # ``stream_with_failover`` calls ``clear_settled`` once the
+                # primary completes a non-error stream. Also drop the
+                # quota-notice latch: recovery means the next slide back to
+                # low/exhausted is a real new transition to announce, not a
+                # duplicate of what we said before recovery.
                 self._clear_quota_latch(selector)
-                await self._route_state.clear_settled("primary model recovered")
+                self._route_state.schedule_primary_probe("primary model recovered")
                 return
             if health.state == "unknown":
                 # Fail-open, indeterminate: NOT a transition. Leave the latch as
@@ -7078,7 +7120,9 @@ class SessionStreamFn:
                                     f"for {model.model_id} — resuming {model.provider}",
                                     "info",
                                 )
-                                await self._route_state.clear_settled("recovered account has quota")
+                                self._route_state.schedule_primary_probe(
+                                    "recovered account has quota"
+                                )
                             return
                         # Recovered but depleted for this model: the shared
                         # policy re-blocks and activates the fallback, naming
@@ -7139,7 +7183,7 @@ class SessionStreamFn:
                         "— staying on this account to keep the prompt cache warm",
                         "info",
                     )
-                    await self._route_state.clear_settled("primary model still has quota")
+                    self._route_state.schedule_primary_probe("primary model still has quota")
                     return
                 if health.state == "reserve":
                     # Last account, still holding this model's quota. Same
@@ -7158,7 +7202,7 @@ class SessionStreamFn:
                         f"— continuing until {model.provider} quota is exhausted",
                         "info",
                     )
-                    await self._route_state.clear_settled("primary model still has quota")
+                    self._route_state.schedule_primary_probe("primary model still has quota")
                     return
                 # The last account's family depletion is still a definite
                 # verdict even when no fallback exists. Persist only its binding
@@ -7178,6 +7222,7 @@ class SessionStreamFn:
                     usage_memo=usage_memo,
                 )
                 if fallback is None:
+                    self._route_state.cancel_primary_probe()
                     if (
                         self._route_state.launch_pin is not None
                         and retry.pinned_fallback == PINNED_FALLBACK_SAME_FAMILY
@@ -7427,7 +7472,7 @@ class SessionStreamFn:
                             f"— resuming {model.provider}",
                             "info",
                         )
-                        await self._route_state.clear_settled("recovered account has quota")
+                        self._route_state.schedule_primary_probe("recovered account has quota")
                     return False
                 # Recovered but depleted: the shared policy re-blocks and
                 # activates the fallback; whether a sibling then takes over
@@ -7449,6 +7494,7 @@ class SessionStreamFn:
         if not siblings and fallback is None:
             from local_operator.providers.failover import PINNED_FALLBACK_SAME_FAMILY
 
+            self._route_state.cancel_primary_probe()
             if (
                 self._route_state.launch_pin is not None
                 and retry.pinned_fallback == PINNED_FALLBACK_SAME_FAMILY
@@ -7499,7 +7545,10 @@ class SessionStreamFn:
                 "— continuing until shared windows are exhausted",
                 "info",
             )
-            self._route_state.clear()
+            # Probe-before-settle (no-op when active is None) so recovering from
+            # an active fallback through this tier-spent branch also notifies
+            # ``on_settle`` once the primary actually serves.
+            self._route_state.schedule_primary_probe("primary model still has quota")
             return False
 
         if health.state == "reserve" and on_warm_account:
@@ -7622,7 +7671,7 @@ class SessionStreamFn:
         await self._announce_quota_change(
             f"{model.provider}/{model.model_id}", "account:reserve", text, "info"
         )
-        await self._route_state.clear_settled("primary model still has quota")
+        self._route_state.schedule_primary_probe("primary model still has quota")
 
     def _demote_fresh_pick(self, model: ModelSpec, credential_id: int) -> None:
         """Deprioritize a reserve row the walk only just resolved onto.
@@ -7903,7 +7952,10 @@ class SessionStreamFn:
                 f"{model.provider} account quota recovered — resuming {model.provider}",
                 "info",
             )
-            self._route_state.clear()
+            # Probe-before-settle (no-op when active is None) so an active
+            # fallback banner clears via ``on_settle`` only once the recovered
+            # primary actually serves a response.
+            self._route_state.schedule_primary_probe("primary model recovered")
         access = OAuthAccess(
             access_token=token,
             credential_id=row.id,

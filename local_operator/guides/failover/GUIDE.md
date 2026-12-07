@@ -208,11 +208,18 @@ Returning to the primary is three separate mechanisms:
   window: a user sending messages more often than the cooldown never reached the
   deadline and stayed on the fallback for the entire session, long after the
   primary recovered.
-- **`quota_pinned`** — a pin placed by a *quota* verdict is re-probed at every
-  message boundary **regardless of the cooldown**. Quota resets on a schedule
-  the usage endpoint can state definitively, so a cooldown sized to a 24-hour
-  advertised reset would glue the session to a fallback for a day after the
-  primary's 5-hour window (where the account reports one) reopened.
+- **`quota_pinned`** — when `usageAwareFallback: true`, a pin placed by a
+  *quota* verdict is re-probed at every message boundary **regardless of the
+  cooldown**. Quota resets on a schedule the usage endpoint can state
+  definitively, so a cooldown sized to a 24-hour advertised reset would glue
+  the session to a fallback for a day after the primary's 5-hour window (where
+  the account reports one) reopened. When `usageAwareFallback: false` (the
+  default), no live usage probe runs, so `quota_pinned` honors the TTL memo and
+  `primary_retry_at_ms` cooldown just like a transport pin. In both modes,
+  returning to the primary is **probed before it is settled or announced**:
+  preflight arms a one-shot probe while keeping the fallback pinned, and only a
+  non-error primary stream clears the pin and emits a recovery notice (if the
+  probe fails, cooldown re-arms silently and no false switch notice is written).
 - **`target_retry_at_ms`** — a per-target bench ("kimi 500'd 40s ago") so a
   settled session does not replay a dead target's failure at every message
   boundary. It is deliberately **not** cleared by `clear()`: it records facts
