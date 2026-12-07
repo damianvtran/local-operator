@@ -22,7 +22,7 @@ from pathlib import Path
 
 import pytest
 
-from local_operator.network import identity, sync
+from local_operator.network import approvals, identity, relay, store, sync
 from tests.unit.network.test_relay_e2e import serve_shaped_relay
 
 #: How long ``stop()`` may take to leave both threads dead. The threads wait on an
@@ -62,6 +62,90 @@ def test_stop_ends_both_sync_threads_and_frees_the_relay(
     del server, watcher, refresher
     gc.collect()
     assert ref() is None, "a stopped relay is still referenced"
+
+
+def test_stop_frees_the_relay_while_startup_sweeps_are_blocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Best-effort filesystem work can finish independently of the stopped relay."""
+
+    class _Listener:
+        def __init__(self) -> None:
+            self.closed = threading.Event()
+
+        def getsockname(self) -> tuple[str, int]:
+            # No published port, so stop does not dial to wake the fake listener.
+            return "127.0.0.1", 0
+
+        def accept(self) -> None:
+            self.closed.wait()
+            raise OSError("fake listener closed")
+
+        def close(self) -> None:
+            self.closed.set()
+
+    def _bind(server: relay.RelayServer, attr: str) -> tuple[str, int]:
+        listener = _Listener()
+        setattr(server, attr, listener)
+        return listener.getsockname()
+
+    monkeypatch.setattr(relay.RelayServer, "bind", lambda srv: _bind(srv, "_listener"))
+    monkeypatch.setattr(relay.RelayServer, "bind_control", lambda srv: _bind(srv, "_control"))
+    monkeypatch.setattr(relay, "advertise_endpoints", lambda *args, **kwargs: [])
+
+    entered = {name: threading.Event() for name in ("mesh-start-approvals", "mesh-start-invites")}
+    release = threading.Event()
+    escaped = threading.Event()
+    workers: list[threading.Thread] = []
+    roots: dict[str, Path | None] = {}
+    real_start = threading.Thread.start
+
+    def _start(thread: threading.Thread) -> None:
+        real_start(thread)
+        if thread.name in entered:
+            workers.append(thread)
+
+    def _hold_sweep(root: Path | None) -> None:
+        name = threading.current_thread().name
+        roots[name] = root
+        entered[name].set()
+        # The deadline only breaks a deadlock if stop is changed to join the sweeps.
+        if not release.wait(STOP_BOUND_S * 4):
+            escaped.set()
+
+    monkeypatch.setattr(threading.Thread, "start", _start)
+    monkeypatch.setattr(approvals, "sweep", _hold_sweep)
+    monkeypatch.setattr(store, "sweep_invites", _hold_sweep)
+
+    server = serve_shaped_relay(
+        tmp_path, monkeypatch, identity=identity.mint(tmp_path, name="device-a")
+    )
+    ref = weakref.ref(server)
+    try:
+        try:
+            server.start()
+            for name, event in entered.items():
+                assert event.wait(STOP_BOUND_S), f"{name} did not enter the controlled sweep"
+            assert roots == dict.fromkeys(entered, tmp_path)
+            watcher = sync.ensure_watcher(server)
+            refresher = sync.ensure_refresher(server)
+            assert watcher.is_alive() and refresher.is_alive()
+        finally:
+            server.stop()
+
+        assert not watcher.is_alive(), "mesh-sync-watch outlived RelayServer.stop()"
+        assert not refresher.is_alive(), "mesh-replica-refresh outlived RelayServer.stop()"
+        del server, watcher, refresher
+        gc.collect()
+        assert not escaped.is_set(), "a sweep timed out before collection"
+        assert len(workers) == len(entered), "did not track both startup workers"
+        assert all(thread.is_alive() for thread in workers), "a sweep exited before collection"
+        assert ref() is None, "a blocked startup sweep still holds the stopped relay"
+    finally:
+        release.set()
+        for thread in workers:
+            thread.join(STOP_BOUND_S)
+        assert not any(thread.is_alive() for thread in workers), "a sweep did not exit"
 
 
 def test_a_stopped_relay_is_collectable_after_its_threads_ran(

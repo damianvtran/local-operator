@@ -1,0 +1,5 @@
+{
+  "cli.sessions_sync.audit_degraded": "Chủ sở hữu không thể xác nhận lần làm mới này đã được ghi đầy đủ vào nhật ký kiểm toán. Chạy `{command}` trên thiết bị của chủ sở hữu để kiểm tra bộ ghi nhật ký kiểm toán.",
+  "cli.sessions_sync.audit_legacy": "Chủ sở hữu không cho biết lần làm mới này được ghi đến đâu trong nhật ký kiểm toán.",
+  "cli.sessions_sync.audit_unconfirmed": "Không thể xác nhận lần làm mới này được ghi đến đâu trong nhật ký kiểm toán."
+}

@@ -105,6 +105,7 @@ from pathlib import Path
 from typing import Any
 
 from local_operator.network.store import audit_path
+from local_operator.paths import config_dir
 
 SCHEMA = "lop.mesh.audit.v1"
 
@@ -192,6 +193,7 @@ EVENT_KINDS: frozenset[str] = frozenset(
         "session.workset.consent",
         # A moved session's working set (move-working-set.md §8.3; workset_move).
         "session.workset.serve",
+        "session.replica.admitted",
         "session.workset.restore",
         "session.workset.departed",
         # transport scope (§7.6 of mesh-transport-identity.md)
@@ -958,6 +960,9 @@ DETAIL_KEYS: dict[str, frozenset[str]] = {
     "session.workset.serve": frozenset(
         {"peer", "to_device", "lease_epoch", "artifact", "bytes", "offset", "path", "kind"}
     ),
+    # Session and authenticated requester are the subject and actor. No filenames,
+    # hashes, cursors or transfer data are needed to attribute admission.
+    "session.replica.admitted": frozenset({"phase"}),
     "session.workset.restore": frozenset({"peer", "state", "worktrees"}),
     "session.workset.departed": frozenset({"peer", "marked"}),
 }
@@ -1013,6 +1018,9 @@ DURABLE_EVENTS: frozenset[str] = frozenset(
         # is on disk (``workset_move._audit_workset_serve``, design §8.3): an egress
         # an incident cannot reconstruct is the loss this table exists for.
         "session.workset.serve",
+        # The replica path reports a failed durability acknowledgement instead of
+        # blocking a previously authorized refresh. This does not relax other callers.
+        "session.replica.admitted",
         "panic_raised",
         "panic_received",
         "disconnect_initiated",
@@ -1273,8 +1281,8 @@ class AuditLog:
         registry mirrors, and :meth:`from_config` is the one caller that reads
         them. A caller that passes an explicit value (a test, a probe) still wins.
         """
-        self._root = root
-        self._path = audit_path(root)
+        self._root = config_dir() if root is None else root
+        self._path = audit_path(self._root)
         self._max_bytes = _resolve("max_bytes", max_bytes, AUDIT_MAX_BYTES, int, root)
         self._generations = _resolve("generations", generations, AUDIT_GENERATIONS, int, root)
         self._max_age_s = (
@@ -1462,6 +1470,22 @@ class AuditLog:
         the write lock and proves a row durable.
         """
         return bool(self._enabled) and not self.degraded
+
+    def replica_admission_writer(self) -> AuditLog:
+        """Open a writer to the same log without borrowing the relay's in-process lock.
+
+        Replica admissions may still be in fsync after the source has replied. The
+        relay's normal writer (including shutdown and required peer-file policy)
+        must not join that call via its RLock. Both writers still use the same
+        bounded on-disk lock, sequence allocator and retention policy. Only the
+        replica lane uses this writer, and it never buffers ordinary telemetry.
+        """
+        return AuditLog(
+            self._root,
+            max_bytes=self.max_bytes,
+            generations=self.generations,
+            max_age_days=self.max_age_days,
+        )
 
     def record_required(self, event: AuditEvent, *, expected_file_phase: str = "fetch") -> bool:
         """Commit a durable admission before its caller releases protected bytes.
