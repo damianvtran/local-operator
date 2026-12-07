@@ -67,12 +67,18 @@ def test_a_lo_tier_never_lands_on_the_auto_sentinel() -> None:
     letting the server pick a depth the classifier just judged too much — the
     exact inversion the ``minimal`` arm already guards against.
     """
-    radient_router = ("auto", "low", "medium", "high")
-    assert map_tier_to_effort("lo", radient_router) == "low"
+    narrow_router = ("auto", "low", "medium", "high")
+    assert map_tier_to_effort("lo", narrow_router) == "low"
+    # Full Radient router ladder: still skips ``auto`` and picks real rungs.
+    radient_router = ("auto", "none", "minimal", "low", "medium", "high", "xhigh", "max")
+    assert map_tier_to_effort("lo", radient_router) == "none"
+    assert map_tier_to_effort("med", radient_router) == "medium"
+    assert map_tier_to_effort("hi", radient_router) == "xhigh"
+    assert map_tier_to_effort("hi", radient_router, allow_max=True) == "max"
     # Controls: a plain ladder is untouched by the new arm.
     assert map_tier_to_effort("lo", ("low", "medium", "high")) == "low"
-    assert map_tier_to_effort("med", radient_router) == "medium"
-    assert map_tier_to_effort("hi", radient_router) == "high"
+    assert map_tier_to_effort("med", narrow_router) == "medium"
+    assert map_tier_to_effort("hi", narrow_router) == "high"
 
 
 def test_disabled_by_default() -> None:

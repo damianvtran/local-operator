@@ -632,9 +632,15 @@ _DEEPSEEK_DIRECT_MODELS = frozenset(
 #:
 #: WHY A ROUTE-KEYED RULE AT ALL, not an id-keyed ``model.effort`` table row:
 #: see ``aggregator_router_effort_ladder``.
+#: Radient exposes the full ``auto`` + ``EFFORT_ORDER`` ladder because
+#: ``agent-server`` accepts every rung on ``radient/auto`` and clamps rungs an
+#: underlying routed model does not support (e.g. ``none``/``minimal`` -> ``low``
+#: and ``max`` -> ``xhigh`` on Vertex Gemini 4 Neon, ``minimal`` -> ``low`` on
+#: Bedrock Terra/Haiku, ``medium`` -> ``high`` on Together DeepSeek).
+#: OpenRouter keeps its three canonical rungs.
 ROUTER_EFFORT_LADDERS: dict[str, tuple[str, ...]] = {
-    "radient": ("auto", "low", "medium", "high"),
-    "radient-key": ("auto", "low", "medium", "high"),
+    "radient": ("auto", "none", "minimal", "low", "medium", "high", "xhigh", "max"),
+    "radient-key": ("auto", "none", "minimal", "low", "medium", "high", "xhigh", "max"),
     "openrouter": ("low", "medium", "high"),
 }
 
