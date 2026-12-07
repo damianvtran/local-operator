@@ -732,7 +732,11 @@ MEASURED_TOKENS: dict[str, int] = {
     # action, closed 25-code ``advisory_code`` enum, ``status``, ``scope``,
     # bounded ``note`` with no-secrets guidance, and ``snooze_days`` (449 -> 728;
     # deferred tool, well within the 8 KiB soft cap; no other entry moved).
-    "guard": 728,
+    # Guard advisory history (2026-12-07): adds read-only ``advisory_history``
+    # action and documents member/admin scopes on ``advisory_code``/``status``/
+    # ``scope``/``limit`` (728 -> 791; deferred tool, well within the 8 KiB soft
+    # cap; no other entry moved).
+    "guard": 791,
     # NEW (LOH-14 agent slice): the ``harness_import`` doc advertises the six
     # actions plus the preview-first/confirm/selection contract. Measured with
     # this test's canonical isolated renderer; no existing entry moved. Round-1
