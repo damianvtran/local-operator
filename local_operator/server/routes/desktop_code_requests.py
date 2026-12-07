@@ -80,6 +80,15 @@ _IN_FLIGHT: dict[tuple[str, str], asyncio.Task[Any]] = {}
 #: ``POST .../refresh`` waits for a non-force scan and runs one forced scan
 #: instead of running two scans for the same session concurrently.
 _IN_FLIGHT_FORCE: dict[tuple[str, str], bool] = {}
+#: Monotonic generation per started scan task so ``POST .../refresh`` only
+#: coalesces onto a task started *after* the request arrived (never onto a scan
+#: that was already reading before a fresh transcript append landed).
+_IN_FLIGHT_GEN: dict[tuple[str, str], int] = {}
+_SCAN_SEQ = 0
+#: Count of active ``POST .../refresh`` callers waiting to launch a ``force=True``
+#: scan for a session; concurrent ``GET`` tasks started in the handoff gap are
+#: promoted to ``force=True`` so polling cannot starve forced refreshes.
+_FORCE_WAITERS: dict[tuple[str, str], int] = {}
 #: Cross-session scan concurrency cap, lazily bound per running event loop so a
 #: burst of cold GETs/POSTs across many tabs cannot flood the default executor.
 _SCAN_CONCURRENCY = 2
@@ -468,10 +477,13 @@ def _ensure_scan_task(
     config_dir: Path, session_dir: Path, session_id: str, *, force: bool
 ) -> asyncio.Task[bool] | None:
     """Return the active single-flight scan task for this session, starting one if idle."""
+    global _SCAN_SEQ
     key = (str(config_dir), session_id)
     existing = _IN_FLIGHT.get(key)
     if existing is not None and not existing.done():
         return existing
+
+    effective_force = force or _FORCE_WAITERS.get(key, 0) > 0
 
     async def _run() -> bool:
         try:
@@ -479,7 +491,7 @@ def _ensure_scan_task(
             context = await load_context_async(cwd)
             async with _scan_semaphore():
                 await ledger.refresh_async(
-                    config_dir, session_id, session_dir, context=context, force=force
+                    config_dir, session_id, session_dir, context=context, force=effective_force
                 )
             return True
         except Exception:  # noqa: BLE001 - a failed scan leaves the last answer standing
@@ -489,14 +501,17 @@ def _ensure_scan_task(
             if _IN_FLIGHT.get(key) is asyncio.current_task():
                 _IN_FLIGHT.pop(key, None)
                 _IN_FLIGHT_FORCE.pop(key, None)
+                _IN_FLIGHT_GEN.pop(key, None)
 
     try:
         task = asyncio.get_running_loop().create_task(_run(), name=f"code-requests:{session_id}")
     except RuntimeError:  # no running loop: nothing to schedule on, and that is fine
         logger.debug("no event loop to schedule a code-request scan on")
         return None
+    _SCAN_SEQ += 1
     _IN_FLIGHT[key] = task
-    _IN_FLIGHT_FORCE[key] = force
+    _IN_FLIGHT_FORCE[key] = effective_force
+    _IN_FLIGHT_GEN[key] = _SCAN_SEQ
     return task
 
 
@@ -628,18 +643,35 @@ async def code_requests_refresh(session_id: SessionID, body: RefreshBody, reques
     session_dir = _session_dir(config_dir, session_id)
     started_at = time.time()
     key = (str(config_dir), session_id)
+    arrival_seq = _SCAN_SEQ
     try:
-        existing = _IN_FLIGHT.get(key)
-        if (
-            existing is not None
-            and not existing.done()
-            and body.force
-            and not _IN_FLIGHT_FORCE.get(key)
-        ):
-            # Let the running non-force scan finish before running a forced one
-            # so two scans for the same session never overlap.
-            await asyncio.shield(existing)
-        task = _ensure_scan_task(config_dir, session_dir, session_id, force=body.force)
+        task: asyncio.Task[Any] | None = None
+        if body.force:
+            _FORCE_WAITERS[key] = _FORCE_WAITERS.get(key, 0) + 1
+        try:
+            while True:
+                existing = _IN_FLIGHT.get(key)
+                if existing is not None and not existing.done():
+                    started_after_arrival = _IN_FLIGHT_GEN.get(key, 0) > arrival_seq
+                    force_ok = (not body.force) or _IN_FLIGHT_FORCE.get(key, False)
+                    if started_after_arrival and force_ok:
+                        # Coalesce onto a compatible next-generation scan that
+                        # started after this POST arrived.
+                        task = existing
+                        break
+                    # Drain any pre-arrival or non-force scan before launching ours
+                    # so two scans never overlap and fresh appends are never missed.
+                    await asyncio.shield(existing)
+                    continue
+                task = _ensure_scan_task(config_dir, session_dir, session_id, force=body.force)
+                break
+        finally:
+            if body.force:
+                remaining = _FORCE_WAITERS.get(key, 0) - 1
+                if remaining > 0:
+                    _FORCE_WAITERS[key] = remaining
+                else:
+                    _FORCE_WAITERS.pop(key, None)
         if task is None:
             scanned = False
         else:

@@ -1600,6 +1600,10 @@ class ManagedSkillStorage:
         self.journal.transition(transaction, "blocked", error_class="local-concurrent-edit")
 
 
+# Frozen at import time so class-level monkeypatches bypass the shared empty-journal shortcut.
+_DEFAULT_DOC_RECOVER = ManagedSkillStorage.recover
+
+
 _ACTIVE_MANAGED_READS: contextvars.ContextVar[frozenset[str]] = contextvars.ContextVar(
     "hub_sync_active_managed_skill_reads", default=frozenset()
 )
@@ -1626,7 +1630,10 @@ def managed_skill_read(config_dir: Path) -> Iterator[None]:
     # A bundle install shares this journal and this managed root. Recovery must
     # therefore settle BOTH adapters before a reader sees the root: a crashed
     # bundle swap is just as invisible/half-new to discovery as a text one.
-    from local_operator.hub_sync.skill_bundle_storage import ManagedBundleStorage
+    from local_operator.hub_sync.skill_bundle_storage import (
+        _DEFAULT_BUNDLE_RECOVER,
+        ManagedBundleStorage,
+    )
 
     bundles = ManagedBundleStorage(config_dir)
     if not storage.root.exists() and not (config_dir / "hub" / "transactions").exists():
@@ -1637,8 +1644,12 @@ def managed_skill_read(config_dir: Path) -> Iterator[None]:
         yield
         return
     with config_write_lock(config_dir):
-        doc_default = type(storage).recover is ManagedSkillStorage.recover
-        bundle_default = type(bundles).recover is ManagedBundleStorage.recover
+        doc_default = (
+            type(storage).recover is _DEFAULT_DOC_RECOVER and "recover" not in storage.__dict__
+        )
+        bundle_default = (
+            type(bundles).recover is _DEFAULT_BUNDLE_RECOVER and "recover" not in bundles.__dict__
+        )
         if doc_default and bundle_default:
             # Share one ``pending(kind="skill")`` scan across both adapters.
             pending_skills = storage.journal.pending(kind="skill")

@@ -39,7 +39,7 @@ import threading
 import time
 import zlib
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
@@ -210,7 +210,7 @@ class Publication:
     built_at: float
     path: Path
     token: str = ""
-    schema: int = SCHEMA
+    schema: int = field(default_factory=lambda: SCHEMA)
 
     @property
     def token_id(self) -> str:
@@ -486,7 +486,9 @@ def _latest_publication(
         "scan": scan_payload,
         "journal_generation": latest["generation"],
     }
-    pub = Publication(root, sid, pub_header, identity, built_at, path, latest["token"])
+    pub = Publication(
+        root, sid, pub_header, identity, built_at, path, latest["token"], schema=SCHEMA
+    )
     live = _journal_signature(root, sid)
     if _extends(pub, live):
         return pub
@@ -2697,9 +2699,8 @@ def _estimate_manifest_bytes(checkpoints: list[dict[str, Any]], naming: dict[str
 
 
 def _memo_touch_locked(key: tuple[str, str], memo: tuple[Any, ...]) -> None:
-    if key in _MANIFEST_MEMO:
-        _MANIFEST_MEMO.pop(key)
-        _MANIFEST_MEMO[key] = memo
+    if _MANIFEST_MEMO.get(key) is memo:
+        _MANIFEST_MEMO[key] = _MANIFEST_MEMO.pop(key)
 
 
 def _memo_store_locked(key: tuple[str, str], memo: tuple[Any, ...], size: int) -> None:
@@ -2771,6 +2772,7 @@ def checkpoint_manifest(root: str | Path, sid: str, *, prefix_ok: bool = False) 
             current.built_at,
             _path(current.root, sid, head_tok),
             head_tok,
+            schema=SCHEMA,
         )
         return _naming_identity(head_pub)
 
@@ -2844,6 +2846,7 @@ def checkpoint_manifest(root: str | Path, sid: str, *, prefix_ok: bool = False) 
                 current.built_at,
                 _path(current.root, sid, head_tok),
                 head_tok,
+                schema=SCHEMA,
             )
             return _naming(head_pub)
 

@@ -1413,12 +1413,26 @@ async def _read_skills(
             rows = [{"name": item.name, "description": item.description} for item in discovered]
             links: dict[str, Any] = {}
             tree_sigs: tuple[Any, ...] | None = ()
+            cacheable = True
         else:
+            # Capture tree and link signatures both before AND after building
+            # rows (outside ``managed_skill_read``) so a concurrent edit cannot
+            # pin pre-edit rows under post-edit stats.
+            before_trees = _skill_trees_sig(discovered, desktop_skills_mod)
+            before_links = _skill_links_sig(config_dir)
             links = desktop_skills_mod.link_index(config_dir)
             classifier = desktop_skills_mod.SourceClassifier(config_dir, list(eco_roots), links)
             rows = desktop_skills_mod.build_rows(discovered, classifier, links)
-            tree_sigs = _skill_trees_sig(discovered, desktop_skills_mod)
-        if tree_sigs is not None:
+            after_trees = _skill_trees_sig(discovered, desktop_skills_mod)
+            after_links = _skill_links_sig(config_dir)
+            tree_sigs = after_trees
+            cacheable = (
+                before_trees is not None
+                and after_trees == before_trees
+                and before_links == links_sig
+                and after_links == before_links
+            )
+        if cacheable and tree_sigs is not None:
             frozen_rows = tuple(dict(r) for r in rows)
             with _SKILLS_CACHE_LOCK:
                 _SKILLS_CATALOGUE_CACHE[full_key] = (

@@ -212,6 +212,30 @@ class DesktopDeliveryPublisher:
             gen = self._write_gen
         self._write(expected_gen=gen)
 
+    @staticmethod
+    def _cancel_task_threadsafe(beat_task: asyncio.Task[None]) -> None:
+        """Cancel ``beat_task`` on its owning event loop without cross-thread races."""
+        beat_loop = beat_task.get_loop()
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        if running_loop is beat_loop:
+            beat_task.cancel()
+        else:
+            # ``asyncio.Task.cancel()`` is not thread-safe: under debug mode it raises
+            # ``RuntimeError`` and otherwise fails to wake a sleeping selector.
+            with contextlib.suppress(RuntimeError):
+                beat_loop.call_soon_threadsafe(beat_task.cancel)
+
+    def cancel_beat(self) -> None:
+        """Cancel the background heartbeat task safely from any thread."""
+        with self._lock:
+            beat_task = self._beat_task
+            self._beat_task = None
+        if beat_task is not None:
+            self._cancel_task_threadsafe(beat_task)
+
     def close(self) -> None:
         """Stop beating and withdraw THIS instance's record. Idempotent, never raises.
 
@@ -220,12 +244,10 @@ class DesktopDeliveryPublisher:
         live sibling's lease with it. The sibling's own reader now keeps seeing
         the sibling.
         """
-        beat_task = self._beat_task
-        self._beat_task = None
-        if beat_task is not None:
-            beat_task.cancel()
         with self._lock:
             self._closed = True
+            beat_task = self._beat_task
+            self._beat_task = None
             self._write_gen += 1
             self.claims.clear()
             try:
@@ -234,14 +256,22 @@ class DesktopDeliveryPublisher:
                 # Best-effort by contract, like ``unpublish_viewer``: an exit path
                 # must not raise over a missing file.
                 pass
+        if beat_task is not None:
+            self._cancel_task_threadsafe(beat_task)
 
     def _record_path(self) -> Path:
         """This instance's own record. The ONLY delivery path this class may remove."""
         return delivery_record_path(self.instance_id, self.root)
 
+    def claims_snapshot(self) -> tuple[tuple[str, PresenceClaim], ...]:
+        """Return a thread-safe snapshot of ``(subscription_id, claim)`` pairs."""
+        with self._lock:
+            return tuple(self.claims.items())
+
     def present(self) -> bool:
         """Whether the aggregate currently asserts reachability."""
-        return any(claim.can_notify for claim in self.claims.values())
+        with self._lock:
+            return any(claim.can_notify for claim in self.claims.values())
 
     def kinds(self) -> frozenset[str]:
         """Every kind any live claim says it can deliver.
@@ -249,15 +279,19 @@ class DesktopDeliveryPublisher:
         A union rather than an intersection: two subscribers are two windows,
         and a kind either of them can deliver IS deliverable by this app.
         """
-        return frozenset(
-            kind for claim in self.claims.values() if claim.can_notify for kind in claim.kinds
-        )
+        with self._lock:
+            return frozenset(
+                kind for claim in self.claims.values() if claim.can_notify for kind in claim.kinds
+            )
 
     # -- the beat ----------------------------------------------------------
 
     def _ensure_beat(self) -> None:
-        if self._beat_task is not None and not self._beat_task.done():
-            return
+        with self._lock:
+            if self._closed:
+                return
+            if self._beat_task is not None and not self._beat_task.done():
+                return
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -265,7 +299,12 @@ class DesktopDeliveryPublisher:
             # directly). The write above already happened; only the renewals
             # need a loop, and there is nothing to renew them for.
             return
-        self._beat_task = loop.create_task(self._beat_loop())
+        with self._lock:
+            if self._closed:
+                return
+            if self._beat_task is not None and not self._beat_task.done():
+                return
+            self._beat_task = loop.create_task(self._beat_loop())
 
     async def _beat_loop(self) -> None:
         """Renew the lease every beat, and expire what nobody is renewing.

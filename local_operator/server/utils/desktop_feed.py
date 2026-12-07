@@ -1069,6 +1069,8 @@ class DesktopFeed:
             except (asyncio.CancelledError, Exception):  # noqa: BLE001 — teardown
                 pass
         self.subscribers.clear()
+        # Cancel the asyncio beat task on the event loop before off-loop unlink.
+        self.presence.cancel_beat()
         await asyncio.to_thread(self.presence.close)
 
     # -- frame construction ------------------------------------------------
@@ -1685,7 +1687,7 @@ class DesktopFeed:
         """
         return frozenset(
             subscription_id
-            for subscription_id, claim in self.presence.claims.items()
+            for subscription_id, claim in self.presence.claims_snapshot()
             if claim.can_notify and "update" in claim.kinds and subscription_id in self.subscribers
         )
 

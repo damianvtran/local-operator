@@ -45,6 +45,7 @@ multi-megabyte cache.
 from __future__ import annotations
 
 import contextvars
+import gzip
 import hashlib
 import json
 import logging
@@ -52,6 +53,7 @@ import os
 import re
 import threading
 import time
+import zlib
 from collections import OrderedDict
 from contextlib import closing
 from dataclasses import dataclass, field, replace
@@ -459,13 +461,40 @@ def refresh(
         if codec is not None and budget_s is None:
             # Unbudgeted archive scan: stream straight through the codec reader
             # without populating ``cache/decompressed/`` (zero LRU thrash).
+            # Match ``compression.read_head`` / ``_materialise``: OS access
+            # errors return ``cached``, ``ArchiveError`` propagates, and decoder
+            # errors (including ``gzip.BadGzipFile``, which subclasses
+            # ``OSError``) raise ``ArchiveCorrupt`` before any generic ``OSError``
+            # handler so callers never mistake corruption for a vanished file.
             scan = FileScan(cwd=cwd, home=home, deny=deny)
+            zstd_mod = compression.zstd_decoder()
+            zstd_err = getattr(zstd_mod, "ZstdError", None)
+            corrupt_types: tuple[type[BaseException], ...] = (
+                (gzip.BadGzipFile, EOFError, zlib.error, zstd_err)
+                if isinstance(zstd_err, type) and issubclass(zstd_err, BaseException)
+                else (gzip.BadGzipFile, EOFError, zlib.error)
+            )
             try:
-                with closing(compression._open_archive_reader(source_path, codec)) as handle:
-                    _end, tail, _complete = _read_handle_into(scan, handle, 0, None)
+                reader = compression._open_archive_reader(source_path, codec)
+            except compression.ArchiveError:
+                raise
+            except corrupt_types as exc:
+                raise compression.ArchiveCorrupt(f"{source_path.name}: {exc}") from exc
             except OSError:
                 logger.warning("session-files: could not read %s", source_path, exc_info=True)
                 return cached
+            try:
+                with closing(reader) as handle:
+                    _end, tail, _complete = _read_handle_into(scan, handle, 0, None)
+            except compression.ArchiveError:
+                raise
+            except corrupt_types as exc:
+                raise compression.ArchiveCorrupt(f"{source_path.name}: {exc}") from exc
+            except (FileNotFoundError, IsADirectoryError, PermissionError):
+                logger.warning("session-files: could not read %s", source_path, exc_info=True)
+                return cached
+            except OSError as exc:
+                raise compression.ArchiveCorrupt(f"{source_path.name}: {exc}") from exc
             try:
                 after = compression.observe_transcript_source(session_root)
             except OSError:

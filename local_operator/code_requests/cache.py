@@ -229,20 +229,21 @@ def _missing_drop(host_dir: Path, host: str, key: str) -> None:
             bucket.pop(key, None)
 
 
-def _missing_drop_after_write(
-    host_dir: Path, host: str, key: str, before_mtime_ns: int, after_mtime_ns: int
-) -> None:
-    """Drop ``key`` from negative cache and carry unrelated misses past our own write."""
+def _missing_invalidate_host(host_dir: Path, host: str) -> None:
+    """Drop the negative-cache bucket for ``host_dir`` after a write attempt.
+
+    We intentionally do NOT fast-forward ``_MISSING_MTIME`` across an unlocked
+    disk write: a sibling process writing another ref inside the write window
+    (or creating ``host_dir`` when it did not exist) would be hidden until the
+    next directory mutation.
+    """
     bucket_key = (str(host_dir), host)
     with _LOCK:
-        bucket = _MISSING.get(bucket_key)
-        if bucket is not None:
-            bucket.pop(key, None)
-            if after_mtime_ns != -1 and _MISSING_MTIME.get(bucket_key) == before_mtime_ns:
-                _MISSING_MTIME[bucket_key] = after_mtime_ns
+        _MISSING.pop(bucket_key, None)
+        _MISSING_MTIME.pop(bucket_key, None)
     batch = _DIR_MTIME_BATCH.get()
-    if batch is not None and after_mtime_ns != -1:
-        batch[str(host_dir)] = after_mtime_ns
+    if batch is not None:
+        batch.pop(str(host_dir), None)
 
 
 def _memory_get(host: str, key: str) -> dict[str, Any] | None:
@@ -316,13 +317,14 @@ def write_entry(config_dir: str | Path, entry: Mapping[str, Any], *, ref: Ref) -
     prepared["schema"] = ENTRY_SCHEMA
     prepared, serialized = _bound_serialized(prepared)
     path = entry_path(config_dir, host=ref.host, project=ref.project, number=ref.number)
-    before_mtime_ns = _host_dir_mtime_ns(path.parent, use_batch=False)
     ok = _write_text(path, serialized) if serialized is not None else _write_json(path, prepared)
-    after_mtime_ns = _host_dir_mtime_ns(path.parent, use_batch=False) if ok else -1
     if ok:
-        _missing_drop_after_write(path.parent, ref.host, ref.key, before_mtime_ns, after_mtime_ns)
+        _missing_invalidate_host(path.parent, ref.host)
     else:
         _missing_drop(path.parent, ref.host, ref.key)
+        batch = _DIR_MTIME_BATCH.get()
+        if batch is not None:
+            batch.pop(str(path.parent), None)
     _memory_put(prepared, host=ref.host, key=ref.key)
     return ok
 

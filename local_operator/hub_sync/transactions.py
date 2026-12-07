@@ -309,7 +309,7 @@ class TransactionJournal:
             return []
         file_entries.sort(key=lambda item: item[0])
         file_stamp = tuple(file_entries)
-        can_cache = type(self).read is TransactionJournal.read and "read" not in self.__dict__
+        can_cache = type(self).read is _DEFAULT_JOURNAL_READ and "read" not in self.__dict__
         all_pending: tuple[LocalTransaction, ...] | None = None
         if can_cache:
             with _PENDING_CACHE_LOCK:
@@ -337,3 +337,7 @@ class TransactionJournal:
             if (kind is None or record.kind == kind)
             and (local_id is None or record.local_id == local_id)
         ]
+
+
+# Frozen at import time so class-level monkeypatches bypass ``_PENDING_CACHE``.
+_DEFAULT_JOURNAL_READ = TransactionJournal.read

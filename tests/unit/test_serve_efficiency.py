@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import hashlib
 import json
 import os
 import sqlite3
+import subprocess
+import sys
 import threading
 import time
 import zlib
 from contextlib import closing
 from pathlib import Path
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 from typing import Any
 
 import pytest
@@ -21,7 +24,11 @@ from local_operator.code_requests import cache as cr_cache
 from local_operator.code_requests import ledger as cr_ledger
 from local_operator.code_requests import service as cr_service
 from local_operator.code_requests.refs import Ref
-from local_operator.hub_sync.skill_storage import managed_skill_read
+from local_operator.hub_sync.skill_bundle_storage import ManagedBundleStorage
+from local_operator.hub_sync.skill_storage import (
+    ManagedSkillStorage,
+    managed_skill_read,
+)
 from local_operator.hub_sync.transactions import TransactionJournal
 from local_operator.i18n import catalogues as i18n_catalogues
 from local_operator.i18n import messages as i18n_messages
@@ -410,13 +417,14 @@ def test_code_requests_sweep_advances_within_single_large_host(
     assert len(remaining) == 8
 
 
-def test_code_requests_write_entry_dumps_once_and_preserves_unrelated_missing(
+def test_code_requests_write_entry_dumps_once_and_does_not_mask_sibling_writes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cr_cache._reset_for_tests()
-    missing_ref = Ref("github", "github.com", "o/r", 1, "https://github.com/o/r/pull/1", full=True)
-    written_ref = Ref("github", "github.com", "o/r", 2, "https://github.com/o/r/pull/2", full=True)
-    assert cr_cache.read_entry(tmp_path, missing_ref) is None
+    ref_b = Ref("github", "github.com", "o/r", 1, "https://github.com/o/r/pull/1", full=True)
+    ref_a = Ref("github", "github.com", "o/r", 2, "https://github.com/o/r/pull/2", full=True)
+    # Seed negative cache while host_dir does not exist yet (before_mtime_ns == -1).
+    assert cr_cache.read_entry(tmp_path, ref_b) is None
 
     dumps_count = 0
     real_dumps = cr_cache.json.dumps
@@ -426,22 +434,54 @@ def test_code_requests_write_entry_dumps_once_and_preserves_unrelated_missing(
         dumps_count += 1
         return real_dumps(*args, **kwargs)
 
+    path_b = cr_cache.entry_path(
+        tmp_path, host=ref_b.host, project=ref_b.project, number=ref_b.number
+    )
+    payload_b = json.dumps({"schema": cr_cache.ENTRY_SCHEMA, "key": ref_b.key, "pieces": {}})
+    real_write_text = cr_cache._write_text
+
+    def write_with_sibling_race(path: Path, text: str) -> bool:
+        # Simulate a sibling process creating host_dir + ref_b.json during write_entry(ref_a).
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "from pathlib import Path; import sys; "
+                "p = Path(sys.argv[1]); p.parent.mkdir(parents=True, exist_ok=True); "
+                "p.write_text(sys.argv[2], encoding='utf-8')",
+                str(path_b),
+                payload_b,
+            ],
+            check=True,
+        )
+        return real_write_text(path, text)
+
     monkeypatch.setattr(cr_cache.json, "dumps", spy_dumps)
-    assert cr_cache.write_entry(tmp_path, {"key": written_ref.key, "pieces": {}}, ref=written_ref)
+    monkeypatch.setattr(cr_cache, "_write_text", write_with_sibling_race)
+    assert cr_cache.write_entry(tmp_path, {"key": ref_a.key, "pieces": {}}, ref=ref_a)
     assert dumps_count == 1
+    assert path_b.exists()
+    # Sibling process write MUST be visible immediately (never hidden by negative cache).
+    loaded_b = cr_cache.read_entry(tmp_path, ref_b)
+    assert loaded_b is not None and loaded_b["key"] == ref_b.key
 
-    # Unrelated missing ref stays cached across our own write (zero disk open).
-    read_calls = 0
-    real_read_json = cr_cache._read_json
+    # Repeat the race when host_dir already exists before write_entry().
+    ref_c = Ref("github", "github.com", "o/r", 3, "https://github.com/o/r/pull/3", full=True)
+    ref_d = Ref("github", "github.com", "o/r", 4, "https://github.com/o/r/pull/4", full=True)
+    assert cr_cache.read_entry(tmp_path, ref_c) is None
+    path_c = cr_cache.entry_path(
+        tmp_path, host=ref_c.host, project=ref_c.project, number=ref_c.number
+    )
+    payload_c = json.dumps({"schema": cr_cache.ENTRY_SCHEMA, "key": ref_c.key, "pieces": {}})
 
-    def spy_read_json(path: Path) -> Any:
-        nonlocal read_calls
-        read_calls += 1
-        return real_read_json(path)
+    def write_with_existing_dir_race(path: Path, text: str) -> bool:
+        path_c.write_text(payload_c, encoding="utf-8")
+        return real_write_text(path, text)
 
-    monkeypatch.setattr(cr_cache, "_read_json", spy_read_json)
-    assert cr_cache.read_entry(tmp_path, missing_ref) is None
-    assert read_calls == 0
+    monkeypatch.setattr(cr_cache, "_write_text", write_with_existing_dir_race)
+    assert cr_cache.write_entry(tmp_path, {"key": ref_d.key, "pieces": {}}, ref=ref_d)
+    loaded_c = cr_cache.read_entry(tmp_path, ref_c)
+    assert loaded_c is not None and loaded_c["key"] == ref_c.key
     assert cr_ledger._JSON_CACHE_MAX == 512
 
 
@@ -903,3 +943,381 @@ def test_library_indexer_reconcile_counts_scannable_once(
     idx.reconcile()
     assert len(sig_calls) == len(set(sig_calls)) == 2
     assert int(idx.store.state()[library_indexer.STATE_SESSIONS_TOTAL]) == 2
+
+
+# ---------------------------------------------------------------------------
+# Wave 1 remediation regressions (PR #4912 round 1)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_desktop_presence_close_off_loop_debug_mode_and_locked_claims(
+    tmp_path: Path,
+) -> None:
+    loop = asyncio.get_running_loop()
+    prev_debug = loop.get_debug()
+    loop.set_debug(True)
+    try:
+        pub = desktop_presence.DesktopDeliveryPublisher(tmp_path)
+        pub.update("sub-1", can_notify=True, can_notify_kinds=["update", "complete"])
+        beat_task = pub._beat_task
+        assert beat_task is not None and not beat_task.done()
+        # Let _beat_loop park inside asyncio.sleep(...).
+        await asyncio.sleep(0)
+
+        # Calling close() from a worker thread must NOT raise RuntimeError under debug mode.
+        await asyncio.to_thread(pub.close)
+        await asyncio.wait_for(asyncio.gather(beat_task, return_exceptions=True), timeout=5.0)
+        assert beat_task.cancelled()
+
+        # _ensure_beat() after close() must never spawn a zombie task.
+        pub._ensure_beat()
+        assert pub._beat_task is None
+
+        # Concurrent claims mutations must not raise RuntimeError on readers or feed snapshot.
+        feed = desktop_feed.DesktopFeed(tmp_path)
+        feed_pub = feed.presence
+        stop = threading.Event()
+        errors: list[BaseException] = []
+
+        def mutator() -> None:
+            i = 0
+            try:
+                while not stop.is_set():
+                    sid = f"sub-{i % 16}"
+                    with feed_pub._lock:
+                        if i % 2 == 0:
+                            feed_pub.claims[sid] = desktop_presence.PresenceClaim(
+                                can_notify=True, kinds=frozenset({"update"})
+                            )
+                        else:
+                            feed_pub.claims.pop(sid, None)
+                    i += 1
+            except BaseException as exc:  # pragma: no cover - asserted empty below
+                errors.append(exc)
+
+        thread = threading.Thread(target=mutator)
+        thread.start()
+        try:
+            for _ in range(400):
+                _ = feed_pub.present()
+                _ = feed_pub.kinds()
+                _ = feed_pub.claims_snapshot()
+                _ = feed._update_subscriptions()
+        finally:
+            stop.set()
+            thread.join(timeout=5.0)
+        assert errors == []
+
+        feed.presence.update("sub-live", can_notify=True, can_notify_kinds=["update"])
+        feed_beat = feed.presence._beat_task
+        assert feed_beat is not None
+        await asyncio.sleep(0)
+        await feed.close()
+        await asyncio.wait_for(asyncio.gather(feed_beat, return_exceptions=True), timeout=5.0)
+        assert feed_beat.cancelled()
+    finally:
+        loop.set_debug(prev_debug)
+
+
+def test_session_files_unbudgeted_corrupt_archives_raise_archive_corrupt(
+    tmp_path: Path,
+) -> None:
+    sf_ledger.forget_resident()
+
+    # 1. Corrupt .zst archive.
+    if compression.zstd_decoder() is not None:
+        sid_zst = "550000000001"
+        sdir_zst = tmp_path / "sessions" / sid_zst
+        sdir_zst.mkdir(parents=True)
+        (sdir_zst / "transcript.jsonl.zst").write_bytes(b"not-a-valid-zstd-frame-at-all")
+        with pytest.raises(compression.ArchiveCorrupt):
+            sf_ledger.refresh(tmp_path, sid_zst, sdir_zst, cwd=str(tmp_path), home=str(tmp_path))
+
+    # 2. Bad-magic .gz archive (gzip.BadGzipFile subclasses OSError — must not return None).
+    sid_bad_gz = "550000000002"
+    sdir_bad_gz = tmp_path / "sessions" / sid_bad_gz
+    sdir_bad_gz.mkdir(parents=True)
+    (sdir_bad_gz / "transcript.jsonl.gz").write_bytes(b"definitely-not-gzip-magic")
+    with pytest.raises(compression.ArchiveCorrupt):
+        sf_ledger.refresh(tmp_path, sid_bad_gz, sdir_bad_gz, cwd=str(tmp_path), home=str(tmp_path))
+
+    # 3. Truncated .gz archive (EOFError / zlib.error).
+    sid_trunc_gz = "550000000003"
+    sdir_trunc_gz = tmp_path / "sessions" / sid_trunc_gz
+    sdir_trunc_gz.mkdir(parents=True)
+    valid_gz = gzip.compress(b'{"id":"1","type":"message","payload":{}}\n' * 10)
+    (sdir_trunc_gz / "transcript.jsonl.gz").write_bytes(valid_gz[: len(valid_gz) // 2])
+    with pytest.raises(compression.ArchiveCorrupt):
+        sf_ledger.refresh(
+            tmp_path, sid_trunc_gz, sdir_trunc_gz, cwd=str(tmp_path), home=str(tmp_path)
+        )
+
+
+@pytest.mark.asyncio
+async def test_code_requests_post_refresh_drains_pre_arrival_coalesces_and_blocks_get_hijack(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sid = "660000000001"
+    sdir = tmp_path / "sessions" / sid
+    sdir.mkdir(parents=True)
+    (sdir / "transcript.jsonl").write_text("", encoding="utf-8")
+    req: Any = SimpleNamespace(
+        app=SimpleNamespace(
+            state=SimpleNamespace(config_manager=SimpleNamespace(config_dir=tmp_path))
+        )
+    )
+    key = (str(tmp_path), sid)
+
+    async def wait_force_waiters(expected: int) -> None:
+        deadline = time.monotonic() + 5.0
+        while desktop_code_requests._FORCE_WAITERS.get(key, 0) != expected:
+            assert time.monotonic() < deadline, "timed out waiting for POST to enqueue"
+            await asyncio.sleep(0.005)
+
+    calls: list[tuple[str, bool]] = []
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+    second_started = asyncio.Event()
+    release_second = asyncio.Event()
+    scan_num = 0
+
+    async def fake_refresh_async(
+        config_dir: Path, session_id: str, session_dir: Path, *, context: Any, force: bool
+    ) -> None:
+        nonlocal scan_num
+        scan_num += 1
+        idx = scan_num
+        calls.append(("start", force))
+        if idx == 1:
+            first_started.set()
+            await release_first.wait()
+        elif idx == 2:
+            second_started.set()
+            await release_second.wait()
+        calls.append(("end", force))
+
+    async def fake_load_context_async(cwd: str) -> Any:
+        return None
+
+    monkeypatch.setattr(cr_ledger, "refresh_async", fake_refresh_async)
+    monkeypatch.setattr(desktop_code_requests, "load_context_async", fake_load_context_async)
+    monkeypatch.setattr(cr_ledger, "read_index", lambda *_a, **_kw: {"rows": []})
+
+    # Start a pre-POST force=True scan, then enqueue TWO POST(force=True) callers.
+    pre_task = desktop_code_requests._ensure_scan_task(tmp_path, sdir, sid, force=True)
+    assert pre_task is not None
+    await asyncio.wait_for(first_started.wait(), timeout=5.0)
+
+    p1 = asyncio.create_task(
+        desktop_code_requests.code_requests_refresh(
+            sid, desktop_code_requests.RefreshBody(force=True), req
+        )
+    )
+    p2 = asyncio.create_task(
+        desktop_code_requests.code_requests_refresh(
+            sid, desktop_code_requests.RefreshBody(force=True), req
+        )
+    )
+    await wait_force_waiters(2)
+
+    # Release the pre-arrival scan: both queued POSTs must trigger ONE fresh force=True scan.
+    release_first.set()
+    await asyncio.wait_for(second_started.wait(), timeout=5.0)
+    release_second.set()
+    await asyncio.wait_for(asyncio.gather(p1, p2), timeout=5.0)
+    assert [c for c in calls if c[0] == "start"] == [("start", True), ("start", True)]
+
+    # Now test concurrent GET trying to start force=False while POST(force=True) waits.
+    calls.clear()
+    scan_num = 0
+    first_started.clear()
+    release_first.clear()
+    second_started.clear()
+    release_second.clear()
+
+    bg_task = desktop_code_requests._ensure_scan_task(tmp_path, sdir, sid, force=False)
+    assert bg_task is not None
+    await asyncio.wait_for(first_started.wait(), timeout=5.0)
+    p_force = asyncio.create_task(
+        desktop_code_requests.code_requests_refresh(
+            sid, desktop_code_requests.RefreshBody(force=True), req
+        )
+    )
+    await wait_force_waiters(1)
+
+    # Hook completion of scan 1 to immediately trigger a concurrent GET scan (force=False).
+    def sneak_get(_fut: Any) -> None:
+        desktop_code_requests._start_scan(tmp_path, sdir, sid, force=False)
+
+    bg_task.add_done_callback(sneak_get)
+    release_first.set()
+    await asyncio.wait_for(second_started.wait(), timeout=5.0)
+    release_second.set()
+    await asyncio.wait_for(p_force, timeout=5.0)
+    starts = [force for kind, force in calls if kind == "start"]
+    assert starts == [False, True]
+    assert desktop_code_requests._FORCE_WAITERS.get(key, 0) == 0
+
+    # Non-force POST also drains a pre-arrival running scan so fresh appends are scanned.
+    calls.clear()
+    scan_num = 0
+    first_started.clear()
+    release_first.clear()
+    second_started.clear()
+    release_second.clear()
+
+    pre_nf = desktop_code_requests._ensure_scan_task(tmp_path, sdir, sid, force=False)
+    assert pre_nf is not None
+    await asyncio.wait_for(first_started.wait(), timeout=5.0)
+    p_nf = asyncio.create_task(
+        desktop_code_requests.code_requests_refresh(
+            sid, desktop_code_requests.RefreshBody(force=False), req
+        )
+    )
+    deadline = time.monotonic() + 5.0
+    while not pre_nf.done() and time.monotonic() < deadline:
+        await asyncio.sleep(0.01)
+        break
+    release_first.set()
+    await asyncio.wait_for(second_started.wait(), timeout=5.0)
+    release_second.set()
+    await asyncio.wait_for(p_nf, timeout=5.0)
+    assert [c for c in calls if c[0] == "start"] == [("start", False), ("start", False)]
+
+
+@pytest.mark.asyncio
+async def test_desktop_catalogues_read_skills_skips_cache_on_mid_build_edit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    skills_root = tmp_path / "skills"
+    sdir = skills_root / "beta"
+    refs = sdir / "references"
+    refs.mkdir(parents=True)
+    (sdir / "SKILL.md").write_text(
+        "---\nname: beta\ndescription: beta skill\n---\nBody\n", encoding="utf-8"
+    )
+    ref_file = refs / "ref.md"
+    ref_file.write_text("gen-1\n", encoding="utf-8")
+
+    desktop_catalogues._SKILLS_CATALOGUE_CACHE.clear()
+    desktop_catalogues._SKILLS_DISCOVERY_CACHE.clear()
+
+    build_calls = 0
+    real_build_rows = desktop_skills.build_rows
+
+    def racing_build_rows(discovered: Any, classifier: Any, links: Any) -> list[dict[str, Any]]:
+        nonlocal build_calls
+        build_calls += 1
+        rows = real_build_rows(discovered, classifier, links)
+        if build_calls == 1:
+            # Mutate the reference file mid-build (after rows were computed, before caching).
+            ref_file.write_text("gen-2-updated-content\n", encoding="utf-8")
+        return rows
+
+    monkeypatch.setattr(desktop_skills, "build_rows", racing_build_rows)
+
+    first = await desktop_catalogues._read_skills([skills_root], None, config_dir=tmp_path)
+    second = await desktop_catalogues._read_skills([skills_root], None, config_dir=tmp_path)
+    assert build_calls == 2
+    assert first["skills"][0]["fingerprint"] != second["skills"][0]["fingerprint"]
+
+    # Third steady-state call now hits the cache populated by the clean second build.
+    third = await desktop_catalogues._read_skills([skills_root], None, config_dir=tmp_path)
+    assert build_calls == 2
+    assert third["skills"][0]["fingerprint"] == second["skills"][0]["fingerprint"]
+
+
+def test_hub_sync_class_monkeypatches_bypass_default_shortcuts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tx_dir = tmp_path / "hub" / "transactions"
+    tx_dir.mkdir(parents=True)
+    (tx_dir / "tx1.json").write_text("{}", encoding="utf-8")
+    journal = TransactionJournal(tmp_path)
+
+    # Seed _PENDING_CACHE via class-monkeypatched read vs default read.
+    read_calls = 0
+
+    def fake_read(self: TransactionJournal, tx_id: str) -> Any:
+        nonlocal read_calls
+        read_calls += 1
+        return None
+
+    monkeypatch.setattr(TransactionJournal, "read", fake_read)
+    assert journal.pending(kind="skill") == []
+    assert journal.pending(kind="skill") == []
+    assert read_calls == 2
+
+    # Remove the placeholder file before restoring the default journal reader.
+    (tx_dir / "tx1.json").unlink()
+
+    # Class-level recover monkeypatches must still run even when journal is empty.
+    doc_recovered: list[Path] = []
+    bundle_recovered: list[Path] = []
+
+    def fake_doc_recover(self: ManagedSkillStorage) -> None:
+        doc_recovered.append(self.config_dir)
+
+    def fake_bundle_recover(self: ManagedBundleStorage) -> None:
+        bundle_recovered.append(self.config_dir)
+
+    monkeypatch.setattr(ManagedSkillStorage, "recover", fake_doc_recover)
+    with managed_skill_read(tmp_path):
+        pass
+    assert doc_recovered == [tmp_path]
+
+    monkeypatch.undo()
+    monkeypatch.setattr(ManagedBundleStorage, "recover", fake_bundle_recover)
+    with managed_skill_read(tmp_path):
+        pass
+    assert bundle_recovered == [tmp_path]
+
+
+def test_publication_schema_tracks_dynamic_override_and_memo_touch_keeps_newer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rm.reset_for_tests()
+    bumped = rm.SCHEMA + 1
+    monkeypatch.setattr(rm, "SCHEMA", bumped)
+    sid = "770000000001"
+    jpath = _write_basic_journal(tmp_path, sid)
+    idx = ti.refresh_index(tmp_path, sid)
+    assert idx is not None
+    assert rm.publish(tmp_path, sid, idx) is not None
+    # Append one row on the same inode so the live journal strictly extends the companion.
+    with jpath.open("a", encoding="utf-8") as handle:
+        handle.write(
+            json.dumps(
+                {
+                    "id": "u2",
+                    "ts": 2.0,
+                    "type": "message",
+                    "payload": {"kind": "message", "role": "user", "content": [{"text": "next"}]},
+                }
+            )
+            + "\n"
+        )
+    head_values = {
+        "version": ti.TRANSCRIPT_INDEX_VERSION,
+        "sig": dict(idx.sig),
+        "scan": idx.scan.to_payload(),
+        "journal_generation": idx.journal_generation,
+    }
+    lp = rm._latest_publication(tmp_path, sid, head_values, (1, 1, 1), 1.0)
+    assert lp is not None and lp.schema == bumped
+
+    # Direct Publication() default also tracks dynamic rm.SCHEMA rather than import-time 5.
+    direct = rm.Publication(tmp_path, sid, head_values, (1, 1, 1), 1.0, tmp_path / "x.sqlite")
+    assert direct.schema == bumped
+
+    # Stale _memo_touch_locked must never overwrite a newer memo stored under the same key.
+    old_memo = ("old_tok",)
+    new_memo = ("new_tok",)
+    with rm._MEMO_LOCK:
+        rm._memo_store_locked(("r", sid), old_memo, 100)
+        rm._memo_store_locked(("r", sid), new_memo, 500)
+        rm._memo_touch_locked(("r", sid), old_memo)
+        assert rm._MANIFEST_MEMO[("r", sid)] is new_memo
+        assert rm._MANIFEST_MEMO_SIZES[("r", sid)] == 500
+    rm.reset_for_tests()
