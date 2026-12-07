@@ -101,6 +101,12 @@ Order observation, adoption, detach/switch, placement, trust and policy invalida
 | 3 · Expand eligible ordinary edits · ≤3h per independent edit-family PR | Split roster reorder/catalog activation, profile revision dependency closure, then resolved model/effort/tier/pins. Add one class only after its effective envelope/permission check and real-path negatives. A coherent bundle change across affected profiles must use exact closure and an ordered publication, not untracked side edits. |
 | 4 · Default-on for qualifying new binds · ≤2h bounded rollout/rollback proof; not scheduled until preceding gates pass | Require a disposable two-relay production-path proof with both publisher/home identities, supported launch/wake/retry adapters, and independent security signoff on the then-current implementation. Default-on does not bypass the one-time HEAD-record migration proof. Stage allowlisted verified fixtures first; no live mesh revocation experiment. Rollback freezes managed execution if needed and retains negative records; never roll back into an older binary that ignores them. |
 
+### Slice 1 PR A: publication-only boundary
+
+The ordinary desktop edit marks its existing CAS save as publication-eligible. With the code flag off this is the legacy write and definitions bundle, with no follow lookup, grant, or outbox. With the flag on only for fixtures, a checked owner provider must supply positive seed/HEAD provenance and live trust/key-incarnation and effective dependency commitments. The publisher independently checks the pinned device key and exact current active membership, rejects mirror provenance, and extends the signed outbox only if the exact hydrated predecessor and retained slot/policy commitments match. The existing registry directory swap carries both the complete team row and its outbox. No code in this slice creates a seed, enrolls a grant, transmits a proof, or consumes it.
+
+The production provider is not wired: approval of the design and existing onboarding/link proof do not supply positive owner-seed or checked bind receipts. An unmanaged save stays legacy; missing evidence for a known managed row refuses rather than constructing a new chain. Before activation, prove the production provider and its ordering, bounded retention/delivery, and safe behavior for non-participating writers (including disable/rollback and delete). The outbox is not a second attachment service or an authorization to execute.
+
 ### Defensive test matrix (disposable fixtures only)
 
 | Proof | Positive | Negative / observable invariant |

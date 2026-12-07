@@ -557,7 +557,16 @@ def team_definition_writer(fn: Callable[P, R]) -> Callable[P, R]:
         )
         root = Path(registry.config_dir)
         with definition_lock(root):
+            owner_publication = (
+                fn.__name__ == "update_team"
+                and kwargs.get("_ordinary_owner_save") is True
+                and registry._owner_publication_enabled()
+            )
             if getattr(_LOCAL, "owners", {}).get(str(root.resolve())) is registry:
+                if owner_publication:
+                    raise DefinitionTransactionConflict(
+                        "owner publication cannot run inside another definition transaction"
+                    )
                 return fn(*args, **kwargs)
             from local_operator.teams import Team
 
@@ -567,6 +576,14 @@ def team_definition_writer(fn: Callable[P, R]) -> Callable[P, R]:
                 team_id = target.id
             else:
                 team_id = str(target)
+
+            old_outbox = None
+            if owner_publication:
+                from local_operator.network.team_follow_publisher import snapshot_outbox
+
+                # Both this snapshot and the edit are fenced by definition_lock.
+                # Ordinary rollback must restore the old proof as well as the row.
+                old_outbox = snapshot_outbox(registry.teams_dir / team_id)
 
             def restore(image: Any) -> None:
                 if image is None:
@@ -578,9 +595,15 @@ def team_definition_writer(fn: Callable[P, R]) -> Callable[P, R]:
                     # is different: its captured briefs ARE authoritative.
                     with registry._persistence_lock():
                         registry._load()
-                        registry._save_team_locked(
-                            Team.model_validate(image), briefs_authoritative=True
-                        )
+                        if old_outbox is None:
+                            registry._save_team_locked(
+                                Team.model_validate(image), briefs_authoritative=True
+                            )
+                        else:
+                            registry._save_team_locked(
+                                Team.model_validate(image), briefs_authoritative=True,
+                                restore_outbox=old_outbox,
+                            )
 
             with atomic_edit(
                 root, owner=registry, read=lambda: team_image(registry, team_id), restore=restore
