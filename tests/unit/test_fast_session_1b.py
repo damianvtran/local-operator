@@ -49,6 +49,7 @@ from local_operator.session.transcript import (
     OPEN_FOLD_EMERGENCY_BYTES,
     Transcript,
     _open_fold_policy,
+    flush_pending_prefix_saves,
 )
 
 SID = "abcd12345678"
@@ -437,8 +438,9 @@ def test_prefix_cache_is_non_pickle_and_witness_fails_closed(tmp_path: Path) -> 
             },
         )
 
-    # Cold open writes witnessed sidecar outside session dir.
+    # Cold open schedules witnessed sidecar write off Transcript.__init__.
     tr_cold = Transcript(sdir)
+    assert flush_pending_prefix_saves(timeout_s=5.0)
     cpath = prefix_cache.cache_path_for_session_dir(sdir)
     assert cpath is not None and cpath.is_file()
     assert cpath.read_bytes()[:8] == b"LOPPFX01"

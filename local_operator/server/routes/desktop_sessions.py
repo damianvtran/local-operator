@@ -204,6 +204,9 @@ if TYPE_CHECKING:
     class _EventsSessionOptions(TypedDict, total=False):
         ingress_trace: open_trace.DesktopEventsIngressTrace
 
+    class _DeltaResumeOptions(TypedDict, total=False):
+        delta_resume: bool
+
 
 logger = logging.getLogger(__name__)
 
@@ -8108,6 +8111,11 @@ async def events(
     # Viewer-declared (QA F5 on #3762): a client that can paint nested
     # write/edit binding rows sends 1; default 0 serves today's rows exactly.
     diff_bindings: Annotated[int, Query(ge=0, le=1)] = 0,
+    # Opt-in snapshot-free delta resume on warm revisit when epoch + after_seq
+    # match the bridge's replay ring buffer (gap == False). Annotated default
+    # ``False`` keeps direct Python calls to ``routes.events(...)`` falsy
+    # instead of receiving a truthy ``Query`` sentinel.
+    delta_resume: Annotated[bool, Query()] = False,
 ):
     scope = getattr(request, "scope", None)
     ingress_trace = (
@@ -8224,6 +8232,12 @@ async def events(
         release_paint()
         await context.__aexit__(None, None, None)
 
+    query_params = getattr(request, "query_params", None)
+    has_after_seq = query_params is None or "after_seq" in query_params
+    delta_resume_opts: _DeltaResumeOptions = (
+        {"delta_resume": True} if (delta_resume and epoch is not None and has_after_seq) else {}
+    )
+
     async def stream():
         # One HTTP request owns the correlation; the bridge and its cold/attach
         # tasks may be reused by another stream of this same session.
@@ -8263,6 +8277,7 @@ async def events(
                     hide_cross_session=bool(hide_cross_session),
                     **({"journal_order": True, "order_ids": order_ids} if journal_order else {}),
                     **inline_ui_opt_in(inline_ui),
+                    **delta_resume_opts,
                     peer_journal_source=bool(peer_journal_source),
                     trace_open_id=wire_open_id,
                 )
@@ -8303,9 +8318,14 @@ async def events(
                                 **fields,
                             )
                         yield text
-                        if is_snapshot:
-                            # Written: the first paint no longer needs the GIL to
-                            # itself, so a deferred scan may start now.
+                        if is_snapshot or (
+                            kind == "open"
+                            and isinstance(frame, dict)
+                            and bool((frame.get("payload") or {}).get("delta_resumed"))
+                        ):
+                            # Written: the first paint (or snapshot-free delta
+                            # resume) no longer needs the GIL to itself, so a
+                            # deferred scan may start now.
                             release_paint()
                 finally:
                     # STAMPED BEFORE THE GENERATOR IS CLOSED, AND THE ORDER IS

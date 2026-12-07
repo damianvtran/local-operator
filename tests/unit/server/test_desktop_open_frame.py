@@ -1093,6 +1093,19 @@ async def test_desktop_open_tail_cut(
                     assert ids(older_page) and not older_page["cursor_missing"]
                     assert adjacent == [msg.id for msg in expected[-len(adjacent) :]]
                     assert older_page["has_more"] is (len(adjacent) < len(expected))
+                elif change == "append":
+                    # Same-inode append-only growth during snapshot assembly keeps
+                    # the valid prefix and splices the bounded suffix instead of
+                    # wiping the pane to ``entries: [], cursor_missing: True``.
+                    assert not page["cursor_missing"]
+                    assert ids(page)[: len(ids(opening))] == ids(opening)
+                    assert ids(page)[-len(new) :] == [msg.id for msg in new]
+                    for row, msg in zip(page["entries"][-len(new) :], new, strict=True):
+                        assert (row["id"], row["payload"]["role"]) == (msg.id, msg.role)
+                        assert row["payload"]["content"][0]["text"] == text(msg)
+                    assert reads == [
+                        True
+                    ], "same-inode append must not require a second history read"
                 else:
                     repair = await client.get(f"{base}/history", params=params)
                     assert repair.status_code == 200
@@ -1182,7 +1195,7 @@ async def test_desktop_open_tail_cut(
                         msg.role,
                         text(msg),
                     )
-            if not stable:
+            if not stable and change != "append":
                 page = snapshot["payload"]["history"]
                 assert page["cursor_missing"], "opening SSE advertised a stale cut as current"
                 assert page == {"entries": [], "has_more": False, "cursor_missing": True}
