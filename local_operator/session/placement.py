@@ -250,11 +250,17 @@ _STAMP_CACHE: StatFileCache[MeshStamp] = StatFileCache(maxsize=4096)
 
 
 def _copy_stamp(stamp: MeshStamp) -> MeshStamp:
+    # THE CACHE HANDS OUT THIS COPY, so a field missing from this list is missing from
+    # every read of a stamp. ``pool_member`` is what ``pool_guard_refusal`` reads to
+    # decide whether a pool member still owns the conversation: dropped here, the guard
+    # answered "no pool" for every pooled session and the home copy was engageable
+    # while its member was still writing (§6.5 rule 2).
     return MeshStamp(
         session_id=stamp.session_id,
         network_id=stamp.network_id,
         home_device=stamp.home_device,
         placement=stamp.placement,
+        pool_member=stamp.pool_member,
         origin=clone_json(stamp.origin),
         created_at=stamp.created_at,
         version=stamp.version,
