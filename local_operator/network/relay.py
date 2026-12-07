@@ -7196,12 +7196,14 @@ class RelayServer:
         same terms the slice hooks above run under — a failure is reported and
         swallowed, never a reason a relay or a command fails.
         """
+        # The filesystem sweep can outlive stop(); it needs the path, not the relay.
+        root = self.root
 
         def _run() -> None:
             try:
                 from local_operator.network import approvals
 
-                approvals.sweep(root=self.root)
+                approvals.sweep(root=root)
             except Exception as exc:  # noqa: BLE001 — see the docstring
                 print(f"mesh relay: approvals sweep failed ({exc})", file=sys.stderr)
 
@@ -7217,10 +7219,12 @@ class RelayServer:
         too. Only rows dead by their own expiry AND past retention go
         (``store.prune_invites``), never a live token.
         """
+        # Like the approvals sweep, this worker owns only the path.
+        root = self.root
 
         def _run() -> None:
             try:
-                store.sweep_invites(self.root)
+                store.sweep_invites(root)
             except Exception as exc:  # noqa: BLE001 — a sweep never fails a relay
                 print(f"mesh relay: invite sweep failed ({exc})", file=sys.stderr)
 

@@ -34,6 +34,8 @@ from local_operator.session.condensed_projection import (
     collapse_plan,
     durable_record_from_entry,
     fold_runs,
+    internal_episode_boundary,
+    internal_episode_pins,
     latch_folded_runs,
     normalize_intent,
     owns_material_artifact,
@@ -2102,3 +2104,250 @@ def test_stays_visible_while_collapsed_pins_ask_response_and_ask_timeout() -> No
         CondenseRecord(kind="peer", id="p-2", ts=float(_TS + 3), body="hey", sender=PeerSender()),
     ]
     assert quiet_groups_of(peer_with_timeout) == []
+
+
+def test_queued_local_and_relayed_asks_stay_visible_and_split_tool_groups() -> None:
+    """Queued local & relayed ``ask`` calls stay visible and split long collapsed groups."""
+
+    def _ask_entry(
+        entry_id: str,
+        call_id: str,
+        details: dict[str, Any] | None,
+        *,
+        is_error: bool = False,
+        ts: float = 1_700_000_000.0,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "role": "tool",
+            "tool_call_id": call_id,
+            "tool_name": "ask",
+            "is_error": is_error,
+            "content": [{"type": "text", "text": "ok"}],
+        }
+        if details is not None:
+            payload["provider_payload"] = {"details": details}
+        return {"id": entry_id, "ts": ts, "type": "message", "payload": payload}
+
+    local_ask = durable_record_from_entry(
+        _ask_entry("e-local", "c-local", {"ask_id": "a-2560", "status": "queued"}), seq=2
+    )
+    relayed_ask = durable_record_from_entry(
+        _ask_entry(
+            "e-relay",
+            "c-relay",
+            {
+                "ask_id": "a-f214",
+                "status": "queued",
+                "relay": {"session_id": "2a1e4054b106", "ask_id": "a-6a4a"},
+            },
+        ),
+        seq=5,
+    )
+    legacy_ask = durable_record_from_entry(
+        _ask_entry("e-legacy", "c-legacy", {"ask_id": "a-old1", "question_ids": ["q1"]}), seq=6
+    )
+    errored_ask = durable_record_from_entry(
+        _ask_entry("e-err", "c-err", None, is_error=True), seq=7
+    )
+    withdrawn_ask = durable_record_from_entry(
+        _ask_entry("e-wd", "c-wd", {"ask_id": "a-wd1", "status": "withdrawn"}), seq=8
+    )
+    aborted_ask = durable_record_from_entry(
+        _ask_entry("e-ab", "c-ab", {"ask_id": "a-ab1", "status": "queued", "__fault": "aborted"}),
+        seq=9,
+    )
+    remote_resurface = durable_record_from_entry(
+        _ask_entry(
+            "e-rem",
+            "c-rem",
+            {"status": "resurfaced", "relay": {"session_id": "s", "ask_id": "a", "remote": True}},
+        ),
+        seq=10,
+    )
+
+    assert local_ask is not None and local_ask.is_queued_ask is True
+    assert relayed_ask is not None and relayed_ask.is_queued_ask is True
+    assert legacy_ask is not None and legacy_ask.is_queued_ask is True
+    assert errored_ask is not None and errored_ask.is_queued_ask is False
+    assert withdrawn_ask is not None and withdrawn_ask.is_queued_ask is False
+    assert aborted_ask is not None and aborted_ask.is_queued_ask is False
+    assert remote_resurface is not None and remote_resurface.is_queued_ask is False
+
+    assert stays_visible_while_collapsed(local_ask) is True
+    assert stays_visible_while_collapsed(relayed_ask) is True
+    assert stays_visible_while_collapsed(errored_ask) is False
+    assert stays_visible_while_collapsed(withdrawn_ask) is False
+
+    # Long tool group splits around local_ask and relayed_ask while errored_ask folds inside.
+    records = [
+        CondenseRecord(kind="user", id="u-0", ts=float(_TS), text="Ship it"),
+        _fold_tool("t-1", 1, "read"),
+        CondenseRecord(
+            kind="tool",
+            id="tool:c-local",
+            ts=float(_TS + 2),
+            tool_name="ask",
+            tool_call_id="c-local",
+            is_queued_ask=True,
+        ),
+        _fold_tool("t-2", 3, "bash"),
+        CondenseRecord(
+            kind="tool",
+            id="tool:c-err",
+            ts=float(_TS + 4),
+            tool_name="ask",
+            tool_call_id="c-err",
+            is_error=True,
+            is_queued_ask=False,
+        ),
+        _fold_tool("t-3", 5, "read"),
+        CondenseRecord(
+            kind="tool",
+            id="tool:c-relay",
+            ts=float(_TS + 6),
+            tool_name="ask",
+            tool_call_id="c-relay",
+            is_queued_ask=True,
+        ),
+        _fold_tool("t-4", 7, "bash"),
+        CondenseRecord(
+            kind="assistant",
+            id="a-0",
+            ts=float(_TS + 8),
+            text="All set.",
+            streaming=False,
+            stop_reason="stop",
+        ),
+    ]
+    rows = build_rows(records)
+    plan = collapse_plan(rows, live=False, mode="by-turn")
+    collapsed_segs = [seg for run in plan.runs for seg in run.segments if seg.collapsed]
+    assert len(collapsed_segs) == 3
+    assert [[r.record.id for r in seg.rows] for seg in collapsed_segs] == [
+        ["t-1"],
+        ["t-2", "tool:c-err", "t-3"],
+        ["t-4"],
+    ]
+    hidden = {r.record.id for seg in collapsed_segs for r in seg.rows}
+    visible = [r.record.id for r in rows if r.record.id not in hidden]
+    assert "tool:c-local" in visible
+    assert "tool:c-relay" in visible
+    assert "tool:c-err" in hidden
+
+    # Quiet groups also split across queued asks.
+    peer_with_ask = [
+        CondenseRecord(kind="peer", id="p-1", ts=float(_TS), body="hi", sender=PeerSender()),
+        CondenseRecord(
+            kind="tool",
+            id="tool:c-local",
+            ts=float(_TS + 1),
+            tool_name="ask",
+            tool_call_id="c-local",
+            is_queued_ask=True,
+        ),
+        CondenseRecord(kind="peer", id="p-2", ts=float(_TS + 2), body="hey", sender=PeerSender()),
+    ]
+    assert quiet_groups_of(peer_with_ask) == []
+
+
+def test_internal_episode_boundary_keeps_non_queued_asks_collapsed_and_pins_queued_asks() -> None:
+    """Inside internal episodes, only queued asks are boundaries; withdrawn,
+    remote-resurfaced, and non-error refused ``ask`` calls stay collapsed."""
+
+    def _ask_rec(entry_id: str, call_id: str, details: dict[str, Any], seq: int) -> CondenseRecord:
+        rec = durable_record_from_entry(
+            {
+                "id": entry_id,
+                "ts": 1_700_000_000.0 + seq,
+                "type": "message",
+                "payload": {
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "tool_name": "ask",
+                    "is_error": False,
+                    "content": [{"type": "text", "text": "ok"}],
+                    "provider_payload": {"details": details},
+                },
+            },
+            seq=seq,
+        )
+        assert rec is not None
+        return rec
+
+    withdrawn_ask = _ask_rec("e-wd", "c-wd", {"ask_id": "a-wd1", "status": "withdrawn"}, 2)
+    remote_resurface = _ask_rec(
+        "e-rem",
+        "c-rem",
+        {"status": "resurfaced", "relay": {"session_id": "s", "ask_id": "a", "remote": True}},
+        3,
+    )
+    refused_ask = _ask_rec("e-ref", "c-ref", {"ask_id": "a-ref1", "refused": True}, 4)
+    local_queued = _ask_rec("e-q", "c-q", {"ask_id": "a-q1", "status": "queued"}, 5)
+    relayed_queued = _ask_rec(
+        "e-rq",
+        "c-rq",
+        {"ask_id": "a-rq1", "status": "queued", "relay": {"session_id": "s", "ask_id": "a"}},
+        6,
+    )
+
+    for non_queued in (withdrawn_ask, remote_resurface, refused_ask):
+        assert non_queued.is_queued_ask is False
+        assert internal_episode_boundary(non_queued) is False
+
+        episode = [
+            CondenseRecord(kind="user", id="u-0", ts=float(_TS), text="Watch peers"),
+            CondenseRecord(
+                kind="peer", id="p-0", ts=float(_TS + 1), body="ping", sender=PeerSender()
+            ),
+            non_queued,
+            _fold_tool("t-bash", 10, "bash"),
+            CondenseRecord(
+                kind="assistant",
+                id="a-0",
+                ts=float(_TS + 20),
+                text="Handled.",
+                streaming=False,
+                stop_reason="stop",
+            ),
+        ]
+        assert internal_episode_pins(episode) == set()
+        rows = build_rows(episode)
+        plan = collapse_plan(rows, live=False, mode="by-turn")
+        collapsed_segs = [seg for run in plan.runs for seg in run.segments if seg.collapsed]
+        assert [[r.record.id for r in seg.rows] for seg in collapsed_segs] == [
+            ["p-0", non_queued.id, "t-bash"]
+        ]
+
+    for queued in (local_queued, relayed_queued):
+        assert queued.is_queued_ask is True
+        assert internal_episode_boundary(queued) is True
+
+        episode = [
+            CondenseRecord(kind="user", id="u-0", ts=float(_TS), text="Watch peers"),
+            CondenseRecord(
+                kind="peer", id="p-0", ts=float(_TS + 1), body="ping", sender=PeerSender()
+            ),
+            queued,
+            _fold_tool("t-bash", 10, "bash"),
+            CondenseRecord(
+                kind="assistant",
+                id="a-0",
+                ts=float(_TS + 20),
+                text="Handled.",
+                streaming=False,
+                stop_reason="stop",
+            ),
+        ]
+        assert internal_episode_pins(episode) == {2}
+        rows = build_rows(episode)
+        plan = collapse_plan(rows, live=False, mode="by-turn")
+        hidden = {
+            row.record.id
+            for run in plan.runs
+            for seg in run.segments
+            if seg.collapsed
+            for row in seg.rows
+        }
+        visible = [r.record.id for r in rows if r.record.id not in hidden]
+        assert queued.id in visible
+        assert "t-bash" in hidden

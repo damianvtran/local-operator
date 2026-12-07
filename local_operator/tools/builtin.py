@@ -19482,6 +19482,23 @@ def _sessions_tier(args: dict[str, Any]) -> Literal["read", "write", "exec"]:
     return "exec"
 
 
+def _sessions_interruptible(args: dict[str, Any]) -> bool:
+    """Per-call steering interruptibility for ``sessions``.
+
+    Read-only ops (``list``, ``info``, ``peek``, ``help``) and a ``resume`` dry
+    run have no mutating lifecycle side effects to tear mid-ladder, so user
+    steering may abort them rather than queuing behind a slow scan. Mutating
+    ops (``spawn``, ``resume``, ``stop``, ``park``, ``move``) and unknown ops
+    fail closed to ``False``.
+    """
+    op = str(args.get("op") or "")
+    if op in ("list", "info", "peek", "help"):
+        return True
+    if op == "resume" and args.get("dry_run") is True:
+        return True
+    return False
+
+
 def _describe_sessions_approval(args: dict[str, Any], cwd: str) -> str:
     """What the approval prompt says: the act, who it hits, and enough of the
     body to decide in one glance. The consequence, not the mechanism — and no
@@ -23672,9 +23689,11 @@ def build_sessions_tool(context: ToolContext) -> AgentTool | None:
         # subprocess-free scan, which is bounded.
         concurrency="exclusive",
         # A started spawn or an in-flight stop must not be torn mid-ladder by
-        # a steer; the ops are bounded by their own waits (the launcher bound,
-        # the stop ladder's rungs).
+        # a steer; static ``interruptible=False`` protects those mutating ops
+        # while ``call_interruptible`` allows steering to interrupt read-only
+        # ops (list/info/peek/help and resume dry_run).
         interruptible=False,
+        call_interruptible=_sessions_interruptible,
         describe_approval=_describe_sessions_approval,
         execute=execute_sessions,
     )

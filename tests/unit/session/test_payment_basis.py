@@ -217,3 +217,113 @@ def test_retained_job_receipt_fold_does_not_mix_payment_pools():
         "subscription_api_equivalent": 11.62,
         "billed": 0.79,
     }
+
+
+@pytest.mark.parametrize(
+    "provider",
+    [
+        "google",
+        "google-ai-studio",
+        "google-vertex",
+        "vertexai",
+        "google-vertex-key",
+        "google-vertex-sa",
+        "bedrock",
+        "openrouter",
+        "radient",
+        "radient-key",
+        "alibaba",
+        "deepseek",
+        "mistral",
+        "anthropic-key",
+        "openai-api-key",
+    ],
+)
+@pytest.mark.parametrize("kind", ["oauth", "api_key", None])
+def test_api_only_providers_never_classify_as_subscription(provider, kind):
+    """Cloud SSO / service-account / aggregator OAuth (Vertex, Radient) is billed, not a plan."""
+
+    assert inference_billing_labels(provider, None, credential_kind=kind) == ("billed", "catalogue")
+    assert inference_billing_labels(provider, 0.42, credential_kind=kind) == (
+        "billed",
+        "provider_reported",
+    )
+
+
+@pytest.mark.parametrize(
+    "provider", ["ollama", "lmstudio", "vllm", "llamacpp", "llama-cpp", "local"]
+)
+@pytest.mark.parametrize("kind", ["oauth", "api_key", None])
+def test_local_providers_label_not_tracked_local(provider, kind):
+    assert inference_billing_labels(provider, None, credential_kind=kind) == (
+        "not_tracked",
+        "local",
+    )
+    assert inference_billing_labels(provider, 0.0, credential_kind=kind) == (
+        "not_tracked",
+        "local",
+    )
+
+
+@pytest.mark.parametrize(
+    "provider",
+    ["zai", "zai-oauth", "alibaba-token-plan", "alibaba-token-plan-oauth", "meta-muse"],
+)
+@pytest.mark.parametrize("kind", ["oauth", "api_key", None])
+def test_plan_only_providers_always_classify_as_subscription(provider, kind):
+    assert inference_billing_labels(provider, None, credential_kind=kind) == (
+        "subscription_api_equivalent",
+        "catalogue",
+    )
+    assert inference_billing_labels(provider, 0.5, credential_kind=kind) == (
+        "subscription_api_equivalent",
+        "catalogue",
+    )
+
+
+@pytest.mark.parametrize("provider", ["google-vertex", "radient"])
+def test_cloud_oauth_dispatch_stamps_billed_not_subscription(provider):
+    spec = ModelSpec(provider=provider, model_id="test-model")
+    event = StreamUsageEvent(usage=Usage(estimated_usd_cost=0.25))
+    stamped = _stamp_serving_spec(
+        event, spec, access=OAuthAccess("synthetic-oauth", 1, kind="oauth")
+    )
+    assert isinstance(stamped, StreamUsageEvent)
+    assert stamped.usage.billing_basis == "billed"
+
+
+def test_provider_billing_sets_are_disjoint():
+    from local_operator.providers.registry import (
+        API_ONLY_PROVIDER_IDS,
+        LOCAL_BILLING_PROVIDER_IDS,
+        SUBSCRIPTION_OAUTH_PROVIDER_IDS,
+    )
+
+    assert API_ONLY_PROVIDER_IDS.isdisjoint(SUBSCRIPTION_OAUTH_PROVIDER_IDS)
+    assert API_ONLY_PROVIDER_IDS.isdisjoint(LOCAL_BILLING_PROVIDER_IDS)
+    assert SUBSCRIPTION_OAUTH_PROVIDER_IDS.isdisjoint(LOCAL_BILLING_PROVIDER_IDS)
+
+
+@pytest.mark.parametrize("provider", ["test", "noop"])
+@pytest.mark.parametrize("kind", ["oauth", "api_key", None])
+def test_mock_providers_label_not_tracked_none(provider, kind):
+    assert inference_billing_labels(provider, None, credential_kind=kind) == (
+        "not_tracked",
+        "none",
+    )
+    assert inference_billing_labels(provider, 0.25, credential_kind=kind) == (
+        "not_tracked",
+        "none",
+    )
+
+
+@pytest.mark.parametrize("kind", ["oauth", "api_key", None])
+def test_openai_compatible_only_bills_with_provider_receipt(kind):
+    assert inference_billing_labels("openai-compatible", None, credential_kind=kind) == (
+        "not_tracked",
+        "none",
+    )
+    assert inference_billing_labels("openai-compatible", 0.15, credential_kind=kind) == (
+        "billed",
+        "provider_reported",
+    )

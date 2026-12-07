@@ -1444,6 +1444,86 @@ SUBSCRIPTION_LOGIN_FLAVOURS: frozenset[str] = frozenset(
 PLAN_ONLY_PROVIDER_IDS: frozenset[str] = SUBSCRIPTION_LOGIN_FLAVOURS - {"openai"}
 
 
+#: Self-hosted local model server ids (plus canonical wire aliases) whose
+#: inference is $0 local compute, never metered cloud spend or a vendor plan.
+#: ``openai-compatible`` is intentionally excluded because it may front either
+#: a local engine or a metered cloud gateway.
+LOCAL_BILLING_PROVIDER_IDS: frozenset[str] = frozenset(
+    {
+        "ollama",
+        "lmstudio",
+        "vllm",
+        "llamacpp",
+        "llama-cpp",
+        "local",
+    }
+)
+
+
+#: Providers whose OAuth grants spend a flat-rate / coding-plan subscription
+#: quota rather than metered per-token billing. Cloud-SSO and aggregator OAuth
+#: providers (such as ``google-vertex`` and ``radient``) are deliberately
+#: excluded so their OAuth/service-account credentials stay classified as billed.
+SUBSCRIPTION_OAUTH_PROVIDER_IDS: frozenset[str] = (
+    frozenset(
+        {
+            "anthropic",
+            "openai",
+            "openai-device",
+            "kimi",
+            "kimi-wechat",
+            "moonshot",
+            "xai",
+            "x-ai",
+            "xai-oauth",
+        }
+    )
+    | PLAN_ONLY_PROVIDER_IDS
+)
+
+
+#: Providers that are strictly metered pay-as-you-go API / cloud billing and
+#: NEVER subscriptions, regardless of whether auth uses an API key, cloud OAuth,
+#: service-account JSON, or AWS credentials. Includes every strictly API-billed
+#: row in ``PROVIDER_REGISTRY`` plus canonical wire aliases.
+API_ONLY_PROVIDER_IDS: frozenset[str] = frozenset(
+    {
+        "google",
+        "google-ai-studio",
+        "google-vertex",
+        "vertexai",
+        "google-vertex-key",
+        "google-vertex-sa",
+        "bedrock",
+        "aws-bedrock",
+        "amazon-bedrock",
+        "openrouter",
+        "radient",
+        "radient-pass",
+        "radient-key",
+        "azure",
+        "together",
+        "togetherai",
+        "fireworks",
+        "groq",
+        "deepseek",
+        "mistral",
+        "mistralai",
+        "perplexity",
+        "cohere",
+        "inception",
+        "alibaba",
+        "qwen",
+        "typesafe",
+        "anthropic-key",
+        "openai-api-key",
+        "openai-key",
+        "elevenlabs",
+        "fal",
+    }
+)
+
+
 def subscription_login_flavour(provider_id: str) -> bool:
     """Whether ``provider_id`` names a subscription sign-in (see the set above)."""
     return str(provider_id or "").strip().lower() in SUBSCRIPTION_LOGIN_FLAVOURS

@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import dataclasses
 import datetime as dt
+import sys
 import time
 import uuid
 from collections.abc import Callable, Sequence
@@ -71,6 +72,12 @@ _IN_PROGRESS_VENDOR_STATUSES = _NATIVE_RECOVERY | {"WaitingForIdentity"}
 _PEER_CONNECT_DEFER_DETAIL = (
     "Deferred reconnect while another VPN profile is establishing a connection"
 )
+_UNKNOWN_IDLE_DEFER_DETAIL = (
+    "Deferred reconnect to avoid browser focus theft (unable to read macOS idle time)"
+)
+_CANCELLED_ORPHAN_IDENTITY_DETAIL = (
+    "Cancelled orphaned WaitingForIdentity after failed CLI connect; retrying automatically"
+)
 _DISCONNECTED = frozenset({"NotConnected", "Disconnected"})
 _READ_ERRORS = frozenset({"Error", "Unavailable"})
 _IDENTITY_FAILURES = _DISCONNECTED | {"WaitingForIdentity"}
@@ -87,6 +94,10 @@ _BREAKER_SNAPSHOT_KEYS = (
     "identity_pending_reason",
     "identity_pending_locked",
     "transient_connect_failures",
+    "connect_failed_before_identity",
+    "stale_identity_retry_used",
+    "stale_identity_cancelled_episode",
+    "identity_breaker_since",
 )
 _UNSET = object()
 # About four normal 30s supervisor polls. Five observed successful reconnect
@@ -94,6 +105,15 @@ _UNSET = object()
 # This is a conservative manual-action cutoff, not permission to reset a tunnel.
 _NATIVE_RECOVERY_LIMIT = dt.timedelta(seconds=120)
 _NATIVE_STALL_REASON = "AWS VPN Client recovery stalled; reconnect manually in AWS VPN Client"
+# Measured macOS incident (2026-12-07): an abandoned or orphaned WaitingForIdentity
+# holds AWS VPN Client's single connection-establishment slot (port 35001) for 7+
+# minutes, starving sibling profiles. 180s exceeds normal interactive MFA/SSO logins
+# while still unblocking sibling profiles promptly once a breaker is open.
+_STALE_IDENTITY_CANCEL_AFTER = dt.timedelta(seconds=180)
+# CLI connect failures that can leave aws-client-vpn-daemon stranded in
+# WaitingForIdentity without a callback listener (e.g. exit error 268435456 or CLI
+# timeout while the daemon kept the attempt half-open).
+_CLI_CONNECT_ORPHAN_ERRORS = frozenset({"cli_failed", "cli_timeout"})
 # Measured macOS AWS VPN Client 6.3.3 teardown and port-contention timings:
 # single-profile client.down ~1s; concurrent split-tunnel client.down plus
 # surviving-profile client.up DNS handoff ~9s; concurrent SAML callback port
@@ -199,6 +219,7 @@ class VpnCoordinator:
         sleep_fn: Callable[[float], None] = time.sleep,
         now_fn: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.timezone.utc),
         monotonic_fn: Callable[[], float] = time.monotonic,
+        defer_on_unknown_idle: bool | None = None,
     ) -> None:
         self.store = store
         self.adapters = adapters
@@ -213,6 +234,11 @@ class VpnCoordinator:
         self.sleep_fn = sleep_fn
         self.now_fn = now_fn
         self.monotonic_fn = monotonic_fn
+        self.defer_on_unknown_idle = (
+            (sys.platform == "darwin" and idle_fn is get_hid_idle_seconds)
+            if defer_on_unknown_idle is None
+            else bool(defer_on_unknown_idle)
+        )
 
     def probe(self, req: ProfileRequirement) -> ProbeReport:
         """Inspect readiness, clearing stale recovery or breaker state on sight of recovery."""
@@ -339,6 +365,10 @@ class VpnCoordinator:
                 "identity_pending_locked",
                 "transient_connect_failures",
                 "lock_screen_retry_used",
+                "connect_failed_before_identity",
+                "stale_identity_retry_used",
+                "stale_identity_cancelled_episode",
+                "identity_breaker_since",
                 "breaker_episode",
                 "breaker_open",
                 "breaker_cause",
@@ -362,6 +392,10 @@ class VpnCoordinator:
         pstate.pop("identity_pending_locked", None)
         pstate.pop("transient_connect_failures", None)
         pstate.pop("lock_screen_retry_used", None)
+        pstate.pop("connect_failed_before_identity", None)
+        pstate.pop("stale_identity_retry_used", None)
+        pstate.pop("stale_identity_cancelled_episode", None)
+        pstate.pop("identity_breaker_since", None)
 
     def _probe_can_reconcile(self, pstate: dict[str, Any], status: str) -> bool:
         # Status/doctor must not create state.lock unless a probe could change state.
@@ -375,6 +409,10 @@ class VpnCoordinator:
                     or "identity_pending_locked" in pstate
                     or "transient_connect_failures" in pstate
                     or "lock_screen_retry_used" in pstate
+                    or "connect_failed_before_identity" in pstate
+                    or "stale_identity_retry_used" in pstate
+                    or "stale_identity_cancelled_episode" in pstate
+                    or "identity_breaker_since" in pstate
                 )
             )
             or (status == "WaitingForIdentity" and self._native_only_breaker(pstate))
@@ -388,6 +426,7 @@ class VpnCoordinator:
         status: str,
         *,
         track_recovery: bool,
+        clear_orphan_on_disconnect: bool = True,
     ) -> tuple[bool, bool]:
         """Under state.lock, reconcile profile state; return (changed, native_expired)."""
         if status == "Connected" and pstate.get("breaker_open"):
@@ -402,10 +441,21 @@ class VpnCoordinator:
                     "identity_pending_reason",
                     "identity_pending_locked",
                     "lock_screen_retry_used",
+                    "connect_failed_before_identity",
+                    "stale_identity_retry_used",
+                    "stale_identity_cancelled_episode",
+                    "identity_breaker_since",
                 ):
                     if key in pstate:
                         pstate.pop(key, None)
                         changed = True
+            elif (
+                status in _DISCONNECTED
+                and clear_orphan_on_disconnect
+                and "connect_failed_before_identity" in pstate
+            ):
+                pstate.pop("connect_failed_before_identity", None)
+                changed = True
             if (
                 status in ("Connected", "WaitingForIdentity")
                 and "transient_connect_failures" in pstate
@@ -414,8 +464,11 @@ class VpnCoordinator:
                 changed = True
             if status == "WaitingForIdentity" and self._native_only_breaker(pstate):
                 # Don't reopen browser SSO after an observed identity attempt.
-                # Retire retry eligibility, not the incident or its evidence.
+                # Retire retry eligibility, not the incident or its evidence, and
+                # anchor the stale-identity grace window to when WaitingForIdentity
+                # was first observed (not the earlier native stall tripped_at).
                 pstate["breaker_cause"] = _BreakerCause.IDENTITY
+                pstate["identity_breaker_since"] = self.now_fn().isoformat()
                 changed = True
             return changed, False
         # Failed or unknown reads cannot prove that the native phase ended.
@@ -450,6 +503,7 @@ class VpnCoordinator:
         trip_cause: _BreakerCause = _BreakerCause.MANUAL_REQUIRED,
         identity_cutoff: _IdentityCutoff | None = None,
         connect_rejection: _ConnectRejection | None = None,
+        clear_orphan_on_disconnect: bool = True,
     ) -> tuple[ProbeReport, tuple[Any, ...]]:
         """Apply fresh vendor observations and return the revision they resolved against."""
         adapter = self.adapters.get(req.provider)
@@ -504,7 +558,12 @@ class VpnCoordinator:
                     break
 
                 changed, native_expired = self._reconcile_observation(
-                    req, data, pstate, status, track_recovery=track_recovery
+                    req,
+                    data,
+                    pstate,
+                    status,
+                    track_recovery=track_recovery,
+                    clear_orphan_on_disconnect=clear_orphan_on_disconnect,
                 )
                 native_confirmed = native_expired and cutoff == sampled
                 pending = pstate.get("identity_pending_reason")
@@ -540,6 +599,16 @@ class VpnCoordinator:
                     and not pstate.get("paused")
                     and not pstate.get("breaker_open")
                 ):
+                    if (
+                        connect_rejection.error_code in _CLI_CONNECT_ORPHAN_ERRORS
+                        and status in _NATIVE_RECOVERY | {"WaitingForIdentity"}
+                    ):
+                        # Persist across ticks/restarts so if this failed CLI
+                        # connect leaves aws-client-vpn-daemon stranded in
+                        # WaitingForIdentity past the auth timeout, _await_identity
+                        # can safely cancel the orphan and retry once.
+                        pstate["connect_failed_before_identity"] = True
+                        changed = True
                     if connect_rejection.error_code in _TRANSIENT_CONNECT_ERRORS:
                         # Active/recovering/identity states already cleared the
                         # retry counter in _reconcile_observation above.
@@ -601,6 +670,7 @@ class VpnCoordinator:
                     pstate.pop("identity_pending_reason", None)
                     pstate.pop("identity_pending_locked", None)
                     pstate.pop("transient_connect_failures", None)
+                    pstate.pop("connect_failed_before_identity", None)
                     pstate.update(
                         breaker_open=True,
                         breaker_reason=reason,
@@ -891,6 +961,15 @@ class VpnCoordinator:
                 rep.verdict == "disconnected" or (force and rep.verdict == "needs_person")
             )
             if not disconnected and rep.verdict != "waiting_for_identity":
+                if (
+                    rep.verdict == "needs_person"
+                    and rep.vendor_status == "WaitingForIdentity"
+                    and rep.breaker_open
+                    and not rep.paused
+                ):
+                    cancelled_rep = self._maybe_cancel_stale_identity(req, observed)
+                    if cancelled_rep is not None:
+                        return cancelled_rep
                 return rep
 
             if not req.allow_auto_reconnect and not force:
@@ -908,17 +987,17 @@ class VpnCoordinator:
             # (B2a) so any concurrent set_paused arriving during idle_fn/lock_screen_fn
             # commits first and blocks request_connect below.
             idle_now = self.idle_fn()
-            if (
-                not force
-                and defer_while_active_s > 0
-                and idle_now is not None
-                and idle_now < defer_while_active_s
-            ):
-                rep.detail = (
-                    f"Deferred reconnect to avoid browser focus theft "
-                    f"(user active {idle_now:.1f}s ago < {defer_while_active_s:.0f}s threshold)"
-                )
-                return rep
+            if not force and defer_while_active_s > 0:
+                if idle_now is None:
+                    if self.defer_on_unknown_idle:
+                        rep.detail = _UNKNOWN_IDLE_DEFER_DETAIL
+                        return rep
+                elif idle_now < defer_while_active_s:
+                    rep.detail = (
+                        f"Deferred reconnect to avoid browser focus theft "
+                        f"(user active {idle_now:.1f}s ago < {defer_while_active_s:.0f}s threshold)"
+                    )
+                    return rep
 
             adapter = self.adapters[req.provider]
             # Proactive sibling busy check: even with force=True, AWS VPN Client
@@ -965,7 +1044,12 @@ class VpnCoordinator:
                         # it on disk for crash safety, so a reactive peer-busy
                         # rejection can CAS-restore it if the profile stayed idle.
                         if pstate.get("breaker_open") or (
-                            force and "lock_screen_retry_used" in pstate
+                            force
+                            and (
+                                "lock_screen_retry_used" in pstate
+                                or "stale_identity_retry_used" in pstate
+                                or "stale_identity_cancelled_episode" in pstate
+                            )
                         ):
                             breaker_snapshot = {
                                 key: pstate[key] for key in _BREAKER_SNAPSHOT_KEYS if key in pstate
@@ -990,6 +1074,8 @@ class VpnCoordinator:
                             self.store.record_event(data, kind, req.name, detail)
                         elif force:
                             pstate.pop("lock_screen_retry_used", None)
+                            pstate.pop("stale_identity_retry_used", None)
+                            pstate.pop("stale_identity_cancelled_episode", None)
                         self.store.record_event(
                             data,
                             "connect_requested",
@@ -1068,13 +1154,115 @@ class VpnCoordinator:
         finally:
             self.store.release_lock(lock_fh)
 
+    def _maybe_cancel_stale_identity(
+        self, req: ProfileRequirement, observed: tuple[Any, ...]
+    ) -> ProbeReport | None:
+        """Cancel a stale ``WaitingForIdentity`` on an open identity breaker (>= 180s).
+
+        Runs only while ``ensure()`` holds the host transaction lock. Unblocks
+        sibling profiles without clearing ``breaker_open`` (preventing retry
+        loops on real MFA prompts) and never interrupts a fresher manual login.
+        """
+        adapter = self.adapters.get(req.provider)
+        cancel_fn = (
+            getattr(adapter, "cancel_waiting_for_identity", None) if adapter is not None else None
+        )
+        if adapter is None or not callable(cancel_fn):
+            return None
+
+        pstate_now = self._profile_state(self.store.load(), req.name)
+        if (
+            self._observation_identity(pstate_now) != observed
+            or pstate_now.get("paused")
+            or not pstate_now.get("breaker_open")
+            or pstate_now.get("breaker_cause")
+            not in (_BreakerCause.IDENTITY, _BreakerCause.IDENTITY_LOCKED)
+        ):
+            return None
+
+        now = self.now_fn()
+        anchor_raw = pstate_now.get("identity_breaker_since") or pstate_now.get("tripped_at")
+        tripped = parse_iso_timestamp(anchor_raw)
+        if tripped is None or tripped.tzinfo is None:
+            return None
+        now_cmp = now if now.tzinfo is not None else now.replace(tzinfo=dt.timezone.utc)
+        if now_cmp - tripped < _STALE_IDENTITY_CANCEL_AFTER:
+            return None
+
+        episode_key = str(
+            pstate_now.get("breaker_episode") or pstate_now.get("tripped_at") or "open"
+        )
+        if pstate_now.get("stale_identity_cancelled_episode") == episode_key:
+            return None
+
+        fresh_obs = adapter.observe(req.profile_name)
+        if str((fresh_obs or {}).get("status", "")) != "WaitingForIdentity":
+            return None
+
+        # Fresh manual login guard: if the vendor reports an updated_at younger
+        # than _STALE_IDENTITY_CANCEL_AFTER, a human may have just started a
+        # manual login in AWS VPN Client GUI; leave it untouched.
+        raw_updated = fresh_obs.get("updated_at") if isinstance(fresh_obs, dict) else None
+        updated = parse_iso_timestamp(raw_updated if isinstance(raw_updated, str) else None)
+        if updated is not None:
+            if updated.tzinfo is None:
+                updated = updated.replace(tzinfo=dt.timezone.utc)
+            fresh_now = self.now_fn()
+            fresh_now_cmp = (
+                fresh_now
+                if fresh_now.tzinfo is not None
+                else fresh_now.replace(tzinfo=dt.timezone.utc)
+            )
+            if fresh_now_cmp - updated < _STALE_IDENTITY_CANCEL_AFTER:
+                return None
+
+        # Re-check control state right before invoking disconnect so a concurrent
+        # pause or breaker reset during adapter.observe() aborts cancellation.
+        pstate_pre = self._profile_state(self.store.load(), req.name)
+        if (
+            self._observation_identity(pstate_pre) != observed
+            or pstate_pre.get("paused")
+            or not pstate_pre.get("breaker_open")
+        ):
+            return self._observe(req, track_recovery=True)[0]
+
+        cancel_res = cancel_fn(req.profile_name)
+        cancel_ok = bool(isinstance(cancel_res, dict) and cancel_res.get("ok"))
+
+        with self.store.state_lock():
+            data = self.store.load()
+            pstate = self._profile_state(data, req.name)
+            if (
+                self._observation_identity(pstate) == observed
+                and not pstate.get("paused")
+                and pstate.get("breaker_open")
+            ):
+                pstate["stale_identity_cancelled_episode"] = episode_key
+                pstate.pop("connect_failed_before_identity", None)
+                self.store.record_event(
+                    data,
+                    "stale_identity_cancelled",
+                    req.name,
+                    (
+                        "Cancelled stale WaitingForIdentity on open identity breaker"
+                        if cancel_ok
+                        else "Failed to cancel stale WaitingForIdentity on open identity breaker"
+                    ),
+                )
+                self._save_observed_state(data, req.name, pstate)
+
+        return self._observe(req, track_recovery=True)[0]
+
     def _await_identity(
         self, req: ProfileRequirement, timeout_s: float, observed: tuple[Any, ...]
     ) -> ProbeReport:
         deadline = self.monotonic_fn() + max(0.0, timeout_s)
         last_status = "WaitingForIdentity"
         while True:
-            rep, current = self._observe(req, track_recovery=True)
+            # Preserve connect_failed_before_identity on a pre-deadline drop to
+            # NotConnected here so observation_revision stays equal to observed
+            # and the identity_cutoff branch below trips the breaker cleanly.
+            rep, current = self._observe(req, track_recovery=True, clear_orphan_on_disconnect=False)
             # Only the admitted handoff may use this deadline. A newer control
             # revision or tracked native phase has superseded it.
             if current != observed or rep.paused or rep.breaker_open or rep.verdict == "recovering":
@@ -1090,6 +1278,73 @@ class VpnCoordinator:
                 last_status = rep.vendor_status
             elapsed = self.monotonic_fn() >= deadline
             if elapsed or rep.vendor_status in _DISCONNECTED:
+                cutoff_observed = observed
+                if elapsed and rep.vendor_status == "WaitingForIdentity":
+                    adapter = self.adapters.get(req.provider)
+                    cancel_fn = (
+                        getattr(adapter, "cancel_waiting_for_identity", None)
+                        if adapter is not None
+                        else None
+                    )
+                    pstate_now = self._profile_state(self.store.load(), req.name)
+                    if (
+                        callable(cancel_fn)
+                        and self._observation_identity(pstate_now) == observed
+                        and not pstate_now.get("paused")
+                        and not pstate_now.get("breaker_open")
+                        and pstate_now.get("connect_failed_before_identity") is True
+                        and not pstate_now.get("stale_identity_retry_used")
+                    ):
+                        cancel_res = cancel_fn(req.profile_name)
+                        cancel_ok = bool(isinstance(cancel_res, dict) and cancel_res.get("ok"))
+                        cas_matched = False
+                        with self.store.state_lock():
+                            data = self.store.load()
+                            pstate = self._profile_state(data, req.name)
+                            if (
+                                self._observation_identity(pstate) == observed
+                                and not pstate.get("paused")
+                                and not pstate.get("breaker_open")
+                            ):
+                                pstate.pop("connect_failed_before_identity", None)
+                                pstate["stale_identity_retry_used"] = True
+                                self.store.record_event(
+                                    data,
+                                    "stale_identity_cancelled",
+                                    req.name,
+                                    (
+                                        "Cancelled orphaned WaitingForIdentity after "
+                                        "failed CLI connect"
+                                        if cancel_ok
+                                        else "Failed to cancel orphaned WaitingForIdentity after "
+                                        "failed CLI connect"
+                                    ),
+                                )
+                                self._save_observed_state(data, req.name, pstate)
+                                cas_matched = True
+                        rep, current = self._observe(req, track_recovery=True)
+                        if not cas_matched:
+                            return rep
+                        if (
+                            cancel_ok
+                            and rep.verdict == "disconnected"
+                            and rep.vendor_status in _DISCONNECTED
+                        ):
+                            rep.detail = _CANCELLED_ORPHAN_IDENTITY_DETAIL
+                            return rep
+                        if rep.verdict in ("ready", "connected_unverified", "degraded"):
+                            self.store.update(
+                                lambda data, verdict=rep.verdict: self.store.record_event(
+                                    data, "connect_succeeded", req.name, f"verdict={verdict}"
+                                )
+                            )
+                            return rep
+                        if rep.verdict in ("recovering", "paused") or rep.breaker_open:
+                            return rep
+                        cutoff_observed = current
+                        if rep.vendor_status in _IDENTITY_FAILURES:
+                            last_status = rep.vendor_status
+
                 locked = self.lock_screen_fn()
                 reason = (
                     f"Auth did not complete within {timeout_s:.0f}s (last={last_status}, "
@@ -1099,10 +1354,10 @@ class VpnCoordinator:
                     req,
                     track_recovery=True,
                     identity_cutoff=_IdentityCutoff(
-                        observed, reason, elapsed, screen_locked=locked
+                        cutoff_observed, reason, elapsed, screen_locked=locked
                     ),
                 )
-                if elapsed or current != observed or rep.vendor_status == "Connected":
+                if elapsed or current != cutoff_observed or rep.vendor_status == "Connected":
                     return rep
                 # A transient disconnect did not end the handoff. Keep the same
                 # deadline instead of timing out an in-flight or unreadable login.
@@ -1168,6 +1423,10 @@ class VpnCoordinator:
             pstate.pop("lock_screen_retry_used", None)
             if paused:
                 pstate.pop("native_recovery_since", None)
+                pstate.pop("connect_failed_before_identity", None)
+            else:
+                pstate.pop("stale_identity_retry_used", None)
+                pstate.pop("stale_identity_cancelled_episode", None)
             self.store.record_event(
                 data, "paused" if paused else "resumed", name, f"paused={paused}"
             )

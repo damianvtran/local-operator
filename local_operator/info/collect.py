@@ -345,8 +345,8 @@ def collect_sessions(
     # one pair, so the panel and the JSON cannot disagree about a dead pid.
     from local_operator.session.runtime import stall_watchdog
 
-    held_dumps = stall_watchdog.held_dumps()
-    fired_dumps = stall_watchdog.fired_dumps()
+    target_pids = {rec.pid for rec, _state in scanned}
+    fired_dumps, held_dumps = stall_watchdog.scan_dumps(pids=target_pids)
 
     lines: list[SessionLine] = []
     for rec, state in scanned:

@@ -230,6 +230,7 @@ def test_a_launcher_context_builds_it() -> None:
     assert tool.describe_approval is _describe_sessions_approval
     assert tool.concurrency == "exclusive"
     assert tool.interruptible is False
+    assert tool.call_interruptible is builtin._sessions_interruptible
 
 
 def test_default_set_drops_sessions_without_a_launcher_and_appends_it_with_one() -> None:
@@ -5463,3 +5464,155 @@ async def test_an_older_local_relay_drops_the_raise_limit_hint(
     assert not result.is_error, result.text
     assert "this device's relay predates remote paging/search" in result.text
     assert "raise `limit`" not in result.text
+
+
+def test_sessions_interruptible_table_is_per_op() -> None:
+    """Read-only ``sessions`` ops yield to steering; mutating/unknown ops stay protected."""
+    fn = builtin._sessions_interruptible
+    for op in ("list", "info", "peek", "help"):
+        assert fn({"op": op}) is True, op
+    assert fn({"op": "resume", "dry_run": True}) is True
+    assert fn({"op": "resume", "dry_run": False}) is False
+    for op in ("spawn", "resume", "stop", "park", "move"):
+        assert fn({"op": op}) is False, op
+    assert fn({}) is False
+
+
+@pytest.mark.asyncio
+async def test_loop_interrupts_readonly_sessions_op_but_not_mutating_op() -> None:
+    """Steering interrupts read-only ``sessions`` calls mid-flight while mutating ops finish."""
+    from local_operator.harness.loop import (
+        AgentLoop,
+        LoopContext,
+        _is_call_interruptible,
+    )
+    from local_operator.harness.types import (
+        AgentTool,
+        LoopConfig,
+        Message,
+        ModelSpec,
+        StreamEndEvent,
+        StreamTextDelta,
+        StreamToolCallDelta,
+        TextContent,
+        ToolResult,
+    )
+
+    # Fail-closed check when a custom call_interruptible raises.
+    def _boom(_args: dict[str, Any]) -> bool:
+        raise RuntimeError("broken predicate")
+
+    failing_tool = AgentTool(
+        name="custom",
+        interruptible=False,
+        call_interruptible=_boom,
+        execute=lambda *_a, **_k: asyncio.sleep(0),  # type: ignore[arg-type]
+    )
+    assert _is_call_interruptible(failing_tool, {}) is False
+
+    async def _run_single_call(op: str) -> tuple[bool, bool, str]:
+        started = asyncio.Event()
+        completed = False
+
+        async def _slow_sessions(
+            tool_call_id: str,
+            args: dict[str, Any],
+            signal: Any = None,
+            on_update: Any = None,
+            context: Any = None,
+        ) -> ToolResult:
+            nonlocal completed
+            started.set()
+            await asyncio.sleep(0.5)
+            completed = True
+            return ToolResult(
+                tool_call_id=tool_call_id,
+                tool_name="sessions",
+                content=[TextContent(text=f"finished:{args['op']}")],
+            )
+
+        tool = AgentTool(
+            name="sessions",
+            parameters={
+                "type": "object",
+                "properties": {"op": {"type": "string"}},
+                "required": ["op"],
+            },
+            approval_tier="read",
+            concurrency="exclusive",
+            interruptible=False,
+            call_interruptible=builtin._sessions_interruptible,
+            execute=_slow_sessions,
+        )
+        turn_count = 0
+        steering_queued = False
+        steering_delivered = False
+
+        def _stream(_req: Any, _sig: Any = None) -> Any:
+            nonlocal turn_count
+            turn_count += 1
+            current = turn_count
+
+            async def _gen() -> Any:
+                if current == 1:
+                    yield StreamToolCallDelta(
+                        index=0,
+                        id="call-1",
+                        name="sessions",
+                        argument_delta=json.dumps({"op": op}),
+                    )
+                    yield StreamEndEvent(stop_reason="tool_use")
+                else:
+                    yield StreamTextDelta(delta="done")
+                    yield StreamEndEvent(stop_reason="stop")
+
+            return _gen()
+
+        def _peek_steering() -> bool:
+            return steering_queued
+
+        async def _get_steering() -> list[Any]:
+            nonlocal steering_queued, steering_delivered
+            if not steering_queued:
+                return []
+            steering_queued = False
+            steering_delivered = True
+            return [Message.user("steer now")]
+
+        async def _inject_steer() -> None:
+            nonlocal steering_queued
+            await started.wait()
+            steering_queued = True
+
+        ctx = LoopContext(
+            messages=[],
+            tools=[tool],
+            tool_context=ToolContext(cwd="."),
+        )
+        cfg = LoopConfig(
+            model=ModelSpec(provider="test", model_id="m"),
+            convert_to_llm=lambda msgs: [m for m in msgs if isinstance(m, Message)],
+            stream_fn=_stream,
+            interrupt_mode="immediate",
+            has_steering_messages=_peek_steering,
+            get_steering_messages=_get_steering,
+        )
+        injector = asyncio.create_task(_inject_steer())
+        try:
+            produced = await AgentLoop().run_to_end([Message.user("check sessions")], ctx, cfg)
+        finally:
+            await injector
+
+        tool_msgs = [m for m in produced if isinstance(m, Message) and m.role == "tool"]
+        assert len(tool_msgs) == 1
+        return completed, steering_delivered, tool_msgs[0].text
+
+    read_completed, read_steered, read_text = await _run_single_call("info")
+    assert read_completed is False
+    assert read_steered is True
+    assert "skipped" in read_text.lower() or "redirected" in read_text.lower()
+
+    mut_completed, mut_steered, mut_text = await _run_single_call("stop")
+    assert mut_completed is True
+    assert mut_steered is True
+    assert mut_text == "finished:stop"

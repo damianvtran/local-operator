@@ -652,7 +652,7 @@ def test_v8_to_v10_index_upgrade_preserves_naming(tmp_path: Path) -> None:
     assert idx is not None
     idx_file = ti.index_path(tmp_path, sid)
     raw_doc = json.loads(idx_file.read_text(encoding="utf-8"))
-    assert raw_doc["version"] == ti.TRANSCRIPT_INDEX_VERSION == 13
+    assert raw_doc["version"] == ti.TRANSCRIPT_INDEX_VERSION == 14
     raw_doc["version"] = 8
     raw_doc["naming"] = {
         "prompt_version": ti.NAMING_PROMPT_VERSION,
@@ -736,7 +736,7 @@ def test_v9_to_v10_index_upgrade_gracefully_streams_and_rebuilds_with_intents(
     # Simulate an existing v9 cache on disk (missing "intents" in condensed_runs, custom naming).
     idx_file = ti.index_path(tmp_path, sid)
     raw_doc = json.loads(idx_file.read_text(encoding="utf-8"))
-    assert raw_doc["version"] == ti.TRANSCRIPT_INDEX_VERSION == 13
+    assert raw_doc["version"] == ti.TRANSCRIPT_INDEX_VERSION == 14
     raw_doc["version"] = 9
     raw_doc["naming"] = {
         "prompt_version": ti.NAMING_PROMPT_VERSION,
@@ -860,7 +860,7 @@ def test_v10_to_v11_index_upgrade_reprojects_and_preserves_naming(
         ),
     ]
     sdir = _write_session_journal(tmp_path, sid, lines)
-    assert ti.TRANSCRIPT_INDEX_VERSION == 13
+    assert ti.TRANSCRIPT_INDEX_VERSION == 14
     project_run = ti.project_run
 
     def project_without_between_call_prose(*args, **kwargs):
@@ -909,7 +909,7 @@ def test_v10_to_v11_index_upgrade_reprojects_and_preserves_naming(
     # After refresh + companion publish: current index preserves naming and serves indexed segments.
     rebuilt = _build_index_and_companion(tmp_path, sid)
     assert rebuilt.naming["items"]["u-0"]["title"] == "Preserved V10 Title"
-    assert json.loads(idx_file.read_text(encoding="utf-8"))["version"] == 13
+    assert json.loads(idx_file.read_text(encoding="utf-8"))["version"] == 14
     ti._reset_for_tests()
     index_read_model.reset_for_tests()
     indexed = condensed_reader.read_condensed_page(sdir, session_id=sid, limit_turns=12)
@@ -1205,7 +1205,7 @@ def test_v11_to_v12_index_upgrade_populates_receipt_sender_and_preserves_naming(
         ),
     ]
     sdir = _write_session_journal(tmp_path, sid, lines)
-    assert ti.TRANSCRIPT_INDEX_VERSION == 13
+    assert ti.TRANSCRIPT_INDEX_VERSION == 14
     project_run = ti.project_run
 
     def project_without_receipt_sender(*args, **kwargs):
@@ -1265,7 +1265,7 @@ def test_v11_to_v12_index_upgrade_populates_receipt_sender_and_preserves_naming(
     # indexed receipt_sender.
     rebuilt = _build_index_and_companion(tmp_path, sid)
     assert rebuilt.naming["items"]["u-0"]["title"] == "Preserved V11 Title"
-    assert json.loads(idx_file.read_text(encoding="utf-8"))["version"] == 13
+    assert json.loads(idx_file.read_text(encoding="utf-8"))["version"] == 14
     ti._reset_for_tests()
     index_read_model.reset_for_tests()
     indexed = condensed_reader.read_condensed_page(sdir, session_id=sid, limit_turns=12)
@@ -1429,7 +1429,7 @@ def test_v12_to_v13_index_upgrade_keeps_ask_response_and_ask_timeout_visible_whi
         ),
     ]
     sdir = _write_session_journal(tmp_path, sid, lines)
-    assert ti.TRANSCRIPT_INDEX_VERSION == 13
+    assert ti.TRANSCRIPT_INDEX_VERSION == 14
 
     with monkeypatch.context() as v12:
         v12.setattr(ti, "TRANSCRIPT_INDEX_VERSION", 12)
@@ -1469,7 +1469,7 @@ def test_v12_to_v13_index_upgrade_keeps_ask_response_and_ask_timeout_visible_whi
     # After refresh + companion publish: v13 preserves naming and serves indexed pinned ask rows.
     rebuilt = _build_index_and_companion(tmp_path, sid)
     assert rebuilt.naming["items"]["u-0"]["title"] == "Preserved V12 Title"
-    assert json.loads(idx_file.read_text(encoding="utf-8"))["version"] == 13
+    assert json.loads(idx_file.read_text(encoding="utf-8"))["version"] == 14
     ti._reset_for_tests()
     index_read_model.reset_for_tests()
     indexed = condensed_reader.read_condensed_page(sdir, session_id=sid, limit_turns=12)
@@ -3692,3 +3692,673 @@ def test_bridge_sender_name_rejects_malformed_non_string_fields(tmp_path: Path) 
     assert page.condensed_state == "indexed"
     assert len(page.collapsed_segments) == 1
     assert "receipt_sender" not in page.collapsed_segments[0]
+
+
+def test_indexed_condensed_page_pins_queued_asks_and_rejects_stale_projection(
+    tmp_path: Path,
+) -> None:
+    """Queued local & relayed asks stay visible (with owners) and split collapsed segments;
+    bumping ``index_read_model.PROJECTION`` rejects stale v1 companions."""
+    sid = "sess-inline-asks"
+    t = 1_700_000_000.0
+    lines: list[bytes] = [
+        _entry_line("u-0", t, "message", {"role": "user", "content": [{"text": "Proceed"}]}),
+        _entry_line(
+            "ac-t1",
+            t + 1.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [{"id": "c-t1", "name": "read", "arguments": {"path": "a.py"}}],
+            },
+        ),
+        _entry_line(
+            "tr-t1",
+            t + 1.5,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c-t1",
+                "tool_name": "read",
+                "content": [{"text": "x"}],
+            },
+        ),
+        _entry_line(
+            "ac-ask1",
+            t + 2.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [
+                    {"id": "c-ask1", "name": "ask", "arguments": {"questions": [{"id": "q1"}]}}
+                ],
+            },
+        ),
+        _entry_line(
+            "tr-ask1",
+            t + 2.5,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c-ask1",
+                "tool_name": "ask",
+                "content": [{"text": "queued a-2560"}],
+                "provider_payload": {"details": {"ask_id": "a-2560", "status": "queued"}},
+            },
+        ),
+        _entry_line(
+            "ac-err",
+            t + 3.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [{"id": "c-err", "name": "ask", "arguments": {}}],
+            },
+        ),
+        _entry_line(
+            "tr-err",
+            t + 3.5,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c-err",
+                "tool_name": "ask",
+                "is_error": True,
+                "content": [{"text": "invalid ask"}],
+            },
+        ),
+        _entry_line(
+            "ac-relay",
+            t + 4.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [
+                    {"id": "c-relay", "name": "ask", "arguments": {"relay": "other:a-1"}}
+                ],
+            },
+        ),
+        _entry_line(
+            "tr-relay",
+            t + 4.5,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c-relay",
+                "tool_name": "ask",
+                "content": [{"text": "relayed a-f214"}],
+                "provider_payload": {
+                    "details": {
+                        "ask_id": "a-f214",
+                        "status": "queued",
+                        "relay": {"session_id": "other", "ask_id": "a-1"},
+                    }
+                },
+            },
+        ),
+        _entry_line(
+            "ac-t2",
+            t + 5.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [{"id": "c-t2", "name": "bash", "arguments": {"command": "true"}}],
+            },
+        ),
+        _entry_line(
+            "tr-t2",
+            t + 5.5,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c-t2",
+                "tool_name": "bash",
+                "content": [{"text": "ok"}],
+            },
+        ),
+        _entry_line(
+            "ans-0",
+            t + 6.0,
+            "message",
+            {"role": "assistant", "content": [{"text": "Done."}], "stop_reason": "stop"},
+        ),
+    ]
+    sdir = _write_session_journal(tmp_path, sid, lines)
+    assert index_read_model.PROJECTION == 2
+    _build_index_and_companion(tmp_path, sid)
+    ti._reset_for_tests()
+
+    page = condensed_reader.read_condensed_page(sdir, limit_turns=12, session_id=sid)
+    assert page.condensed_state == "indexed"
+    entry_ids = [e["id"] for e in page.entries]
+    # Both queued asks AND their owning assistant tool_calls rows stay visible.
+    for required in ("u-0", "ac-ask1", "tr-ask1", "ac-relay", "tr-relay", "ans-0"):
+        assert required in entry_ids, (required, entry_ids)
+    # Regular tools and the refused/errored ask stay collapsed into 3 split segments.
+    assert "tr-t1" not in entry_ids
+    assert "tr-err" not in entry_ids
+    assert "tr-t2" not in entry_ids
+    assert len(page.collapsed_segments) == 3
+    assert [(s["span_start_id"], s["span_end_id"]) for s in page.collapsed_segments] == [
+        ("ac-t1", "tr-t1"),
+        ("ac-err", "tr-err"),
+        ("ac-t2", "tr-t2"),
+    ]
+
+    # Downgrade companion meta["projection"] back to stale v1 and verify rejection.
+    comp_dir = index_read_model._directory(tmp_path) / sid
+    sqlite_files = list(comp_dir.glob("*.sqlite"))
+    assert sqlite_files
+    conn = sqlite3.connect(sqlite_files[0])
+    try:
+        meta_obj = json.loads(conn.execute("SELECT payload FROM meta").fetchone()[0])
+        assert meta_obj["projection"] == 2
+        meta_obj["projection"] = 1
+        conn.execute("UPDATE meta SET payload=?", (json.dumps(meta_obj),))
+        conn.commit()
+    finally:
+        conn.close()
+    ti._reset_for_tests()
+    index_read_model.reset_for_tests()
+    stale_win = index_read_model.condensed_window(tmp_path, sid, limit_turns=12)
+    assert stale_win.value is None
+    assert stale_win.reason == "unsupported projection"
+
+
+def test_internal_episode_non_queued_asks_collapse_while_queued_asks_stay_visible(
+    tmp_path: Path,
+) -> None:
+    """Inside internal peer episodes, withdrawn/remote-resurfaced/non-error refused
+    ``ask`` calls stay collapsed while queued asks remain pinned visible."""
+    t = 1_700_000_000.0
+    non_queued_lines: list[bytes] = [
+        _entry_line("u-0", t, "message", {"role": "user", "content": [{"text": "Monitor"}]}),
+        _entry_line(
+            "p-0",
+            t + 1.0,
+            "message",
+            {
+                "kind": "custom",
+                "custom_type": "peer_message",
+                "details": {"body": "check status", "sender": {"conversation_name": "Scout"}},
+            },
+        ),
+        _entry_line(
+            "ac-wd",
+            t + 2.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [{"id": "c-wd", "name": "ask", "arguments": {"questions": []}}],
+            },
+        ),
+        _entry_line(
+            "tr-wd",
+            t + 2.5,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c-wd",
+                "tool_name": "ask",
+                "content": [{"text": "withdrawn"}],
+                "provider_payload": {"details": {"ask_id": "a-wd1", "status": "withdrawn"}},
+            },
+        ),
+        _entry_line(
+            "ac-res",
+            t + 3.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [{"id": "c-res", "name": "ask", "arguments": {"relay": "s:a"}}],
+            },
+        ),
+        _entry_line(
+            "tr-res",
+            t + 3.5,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c-res",
+                "tool_name": "ask",
+                "content": [{"text": "resurfaced remotely"}],
+                "provider_payload": {
+                    "details": {
+                        "status": "resurfaced",
+                        "relay": {"session_id": "s", "ask_id": "a", "remote": True},
+                    }
+                },
+            },
+        ),
+        _entry_line(
+            "ac-ref",
+            t + 4.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [{"id": "c-ref", "name": "ask", "arguments": {}}],
+            },
+        ),
+        _entry_line(
+            "tr-ref",
+            t + 4.5,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c-ref",
+                "tool_name": "ask",
+                "content": [{"text": "refused"}],
+                "provider_payload": {"details": {"ask_id": "a-ref1", "refused": True}},
+            },
+        ),
+        _entry_line(
+            "ac-bash",
+            t + 5.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [{"id": "c-bash", "name": "bash", "arguments": {"command": "true"}}],
+            },
+        ),
+        _entry_line(
+            "tr-bash",
+            t + 5.5,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c-bash",
+                "tool_name": "bash",
+                "content": [{"text": "ok"}],
+            },
+        ),
+        _entry_line(
+            "ans-0",
+            t + 6.0,
+            "message",
+            {"role": "assistant", "content": [{"text": "All clear."}], "stop_reason": "stop"},
+        ),
+    ]
+    sid_non_q = "sess-internal-ep-non-queued-asks"
+    sdir_non_q = _write_session_journal(tmp_path, sid_non_q, non_queued_lines)
+    stream_non_q = condensed_reader.read_condensed_tail_streaming(sdir_non_q, limit_turns=12)
+    _build_index_and_companion(tmp_path, sid_non_q)
+    ti._reset_for_tests()
+    idx_non_q = condensed_reader.read_condensed_page(
+        sdir_non_q, limit_turns=12, session_id=sid_non_q
+    )
+    assert idx_non_q.condensed_state == "indexed"
+
+    for page in (stream_non_q, idx_non_q):
+        entry_ids = [e["id"] for e in page.entries]
+        assert entry_ids == ["u-0", "ans-0"], entry_ids
+        assert [(s["span_start_id"], s["span_end_id"]) for s in page.collapsed_segments] == [
+            ("p-0", "tr-bash")
+        ]
+
+    queued_lines: list[bytes] = [
+        _entry_line("u-0", t, "message", {"role": "user", "content": [{"text": "Monitor"}]}),
+        _entry_line(
+            "p-0",
+            t + 1.0,
+            "message",
+            {
+                "kind": "custom",
+                "custom_type": "peer_message",
+                "details": {"body": "need decision", "sender": {"conversation_name": "Scout"}},
+            },
+        ),
+        _entry_line(
+            "ac-q",
+            t + 2.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [
+                    {"id": "c-q", "name": "ask", "arguments": {"questions": [{"id": "q1"}]}}
+                ],
+            },
+        ),
+        _entry_line(
+            "tr-q",
+            t + 2.5,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c-q",
+                "tool_name": "ask",
+                "content": [{"text": "queued a-q1"}],
+                "provider_payload": {"details": {"ask_id": "a-q1", "status": "queued"}},
+            },
+        ),
+        _entry_line(
+            "ac-bash",
+            t + 3.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [{"id": "c-bash", "name": "bash", "arguments": {"command": "true"}}],
+            },
+        ),
+        _entry_line(
+            "tr-bash",
+            t + 3.5,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c-bash",
+                "tool_name": "bash",
+                "content": [{"text": "ok"}],
+            },
+        ),
+        _entry_line(
+            "ans-0",
+            t + 4.0,
+            "message",
+            {"role": "assistant", "content": [{"text": "Asked user."}], "stop_reason": "stop"},
+        ),
+    ]
+    sid_q = "sess-internal-ep-queued-ask"
+    sdir_q = _write_session_journal(tmp_path, sid_q, queued_lines)
+    stream_q = condensed_reader.read_condensed_tail_streaming(sdir_q, limit_turns=12)
+    _build_index_and_companion(tmp_path, sid_q)
+    ti._reset_for_tests()
+    idx_q = condensed_reader.read_condensed_page(sdir_q, limit_turns=12, session_id=sid_q)
+    assert idx_q.condensed_state == "indexed"
+
+    for page in (stream_q, idx_q):
+        entry_ids = [e["id"] for e in page.entries]
+        assert entry_ids == ["u-0", "p-0", "ac-q", "tr-q", "ans-0"], entry_ids
+        assert [(s["span_start_id"], s["span_end_id"]) for s in page.collapsed_segments] == [
+            ("ac-bash", "tr-bash")
+        ]
+
+
+def test_mixed_parallel_tool_batch_with_ask_keeps_entries_and_segments_disjoint(
+    tmp_path: Path,
+) -> None:
+    """Mixed parallel batches ``assistant(tool_calls=[read, ask])`` and ``[ask, read]``
+    keep the owning assistant row in ``entries`` for ``argsByCall`` without overlapping
+    any collapsed segment in ``seq`` or ``id``, preserving expand and pagination."""
+    t = 1_700_000_000.0
+
+    def _turn_two(offset_s: float) -> list[bytes]:
+        return [
+            _entry_line(
+                "u-1", t + offset_s, "message", {"role": "user", "content": [{"text": "Next"}]}
+            ),
+            _entry_line(
+                "ans-1",
+                t + offset_s + 1.0,
+                "message",
+                {"role": "assistant", "content": [{"text": "Done 2."}], "stop_reason": "stop"},
+            ),
+        ]
+
+    # Case 1: assistant(tool_calls=[read, ask]) -> tr-r1 (collapsed) -> tr-a1 (visible)
+    read_ask_lines: list[bytes] = [
+        _entry_line("u-0", t, "message", {"role": "user", "content": [{"text": "Check & ask"}]}),
+        _entry_line(
+            "ac-mix",
+            t + 1.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [
+                    {"id": "c-r1", "name": "read", "arguments": {"path": "config.yaml"}},
+                    {
+                        "id": "c-a1",
+                        "name": "ask",
+                        "arguments": {"questions": [{"id": "q1", "question": "Ship?"}]},
+                    },
+                ],
+            },
+        ),
+        _entry_line(
+            "tr-r1",
+            t + 1.5,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c-r1",
+                "tool_name": "read",
+                "content": [{"text": "env: prod"}],
+            },
+        ),
+        _entry_line(
+            "tr-a1",
+            t + 2.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c-a1",
+                "tool_name": "ask",
+                "content": [{"text": "queued a-mix1"}],
+                "provider_payload": {"details": {"ask_id": "a-mix1", "status": "queued"}},
+            },
+        ),
+        _entry_line(
+            "ac-r2",
+            t + 2.5,
+            "message",
+            {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [{"id": "c-r2", "name": "read", "arguments": {"path": "README.md"}}],
+            },
+        ),
+        _entry_line(
+            "tr-r2",
+            t + 3.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c-r2",
+                "tool_name": "read",
+                "content": [{"text": "readme"}],
+            },
+        ),
+        _entry_line(
+            "ans-0",
+            t + 3.5,
+            "message",
+            {"role": "assistant", "content": [{"text": "Done 1."}], "stop_reason": "stop"},
+        ),
+        *_turn_two(10.0),
+    ]
+    sid_ra = "sess-mixed-read-ask"
+    sdir_ra = _write_session_journal(tmp_path, sid_ra, read_ask_lines)
+    stream_ra = condensed_reader.read_condensed_tail_streaming(sdir_ra, limit_turns=12)
+    _build_index_and_companion(tmp_path, sid_ra)
+    ti._reset_for_tests()
+    idx_ra = condensed_reader.read_condensed_page(
+        sdir_ra, limit_turns=12, session_id=sid_ra, journal_order=True
+    )
+    assert idx_ra.condensed_state == "indexed"
+
+    for page in (stream_ra, idx_ra):
+        entry_ids = [e["id"] for e in page.entries]
+        assert entry_ids == ["u-0", "ac-mix", "tr-a1", "ans-0", "u-1", "ans-1"], entry_ids
+        ac_mix = next(e for e in page.entries if e["id"] == "ac-mix")
+        assert [tc["id"] for tc in ac_mix["payload"]["tool_calls"]] == ["c-r1", "c-a1"]
+        seg_bounds = [
+            (s["span_start_id"], s["span_end_id"], s["row_count"]) for s in page.collapsed_segments
+        ]
+        assert seg_bounds == [
+            ("tr-r1", "tr-r1", 1),
+            ("ac-r2", "tr-r2", 2),
+        ]
+        # Disjoint IDs across entries and collapsed segment bounds
+        entry_id_set = set(entry_ids)
+        for seg in page.collapsed_segments:
+            assert seg["span_start_id"] not in entry_id_set
+            assert seg["span_end_id"] not in entry_id_set
+
+    # Strict seq disjointness on the indexed journal_order page
+    entry_seqs = {e["id"]: e["journal_seq"] for e in idx_ra.entries}
+    assert [(s["first_seq"], s["last_seq"]) for s in idx_ra.collapsed_segments] == [(2, 2), (4, 5)]
+    for seg in idx_ra.collapsed_segments:
+        for eid, seq in entry_seqs.items():
+            assert not (seg["first_seq"] <= seq <= seg["last_seq"]), (eid, seq, seg)
+
+    # Lazy expand of segment 0 returns ONLY tr-r1 (never duplicating visible ac-mix)
+    span_ra = condensed_reader.read_history_span(sdir_ra, from_id="tr-r1", to_id="tr-r1")
+    assert [e["id"] for e in span_ra.entries] == ["tr-r1"]
+
+    # Backward pagination across turns, mid-turn cursors, and around_id jump
+    p_tail = condensed_reader.read_condensed_page(
+        sdir_ra, limit_turns=1, session_id=sid_ra, journal_order=True
+    )
+    assert [e["id"] for e in p_tail.entries] == ["u-1", "ans-1"]
+    assert p_tail.next_before_id == "u-1"
+    p_prev = condensed_reader.read_condensed_page(
+        sdir_ra,
+        before_id=p_tail.next_before_id,
+        limit_turns=1,
+        session_id=sid_ra,
+        journal_order=True,
+    )
+    assert [e["id"] for e in p_prev.entries] == ["u-0", "ac-mix", "tr-a1", "ans-0"]
+    assert [(s["span_start_id"], s["span_end_id"]) for s in p_prev.collapsed_segments] == [
+        ("tr-r1", "tr-r1"),
+        ("ac-r2", "tr-r2"),
+    ]
+    assert p_prev.next_before_id == "u-0"
+    p_mid_ac = condensed_reader.read_condensed_page(
+        sdir_ra, before_id="ac-mix", limit_turns=1, session_id=sid_ra, journal_order=True
+    )
+    assert [e["id"] for e in p_mid_ac.entries] == ["u-0"]
+    assert p_mid_ac.collapsed_segments == []
+    assert p_mid_ac.next_before_id == "u-0"
+    p_mid_ask = condensed_reader.read_condensed_page(
+        sdir_ra, before_id="tr-a1", limit_turns=1, session_id=sid_ra, journal_order=True
+    )
+    assert [e["id"] for e in p_mid_ask.entries] == ["u-0"]
+    assert [(s["span_start_id"], s["span_end_id"]) for s in p_mid_ask.collapsed_segments] == [
+        ("ac-mix", "tr-r1")
+    ]
+    assert p_mid_ask.next_before_id == "u-0"
+    p_around = condensed_reader.read_condensed_page(
+        sdir_ra, around_id="tr-r1", limit_turns=12, session_id=sid_ra, journal_order=True
+    )
+    assert [e["id"] for e in p_around.entries] == [
+        "u-0",
+        "ac-mix",
+        "tr-r1",
+        "tr-a1",
+        "ans-0",
+        "u-1",
+        "ans-1",
+    ]
+    assert [(s["span_start_id"], s["span_end_id"]) for s in p_around.collapsed_segments] == [
+        ("ac-r2", "tr-r2")
+    ]
+
+    # Case 2: assistant(tool_calls=[ask, read]) -> tr-a1 (visible) -> tr-r1 (collapsed)
+    ask_read_lines: list[bytes] = [
+        _entry_line("u-0", t, "message", {"role": "user", "content": [{"text": "Ask & check"}]}),
+        _entry_line(
+            "ac-mix",
+            t + 1.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [
+                    {
+                        "id": "c-a1",
+                        "name": "ask",
+                        "arguments": {"questions": [{"id": "q1", "question": "Ship?"}]},
+                    },
+                    {"id": "c-r1", "name": "read", "arguments": {"path": "config.yaml"}},
+                ],
+            },
+        ),
+        _entry_line(
+            "tr-a1",
+            t + 1.5,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c-a1",
+                "tool_name": "ask",
+                "content": [{"text": "queued a-mix2"}],
+                "provider_payload": {"details": {"ask_id": "a-mix2", "status": "queued"}},
+            },
+        ),
+        _entry_line(
+            "tr-r1",
+            t + 2.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c-r1",
+                "tool_name": "read",
+                "content": [{"text": "env: prod"}],
+            },
+        ),
+        _entry_line(
+            "ac-r2",
+            t + 2.5,
+            "message",
+            {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [{"id": "c-r2", "name": "read", "arguments": {"path": "README.md"}}],
+            },
+        ),
+        _entry_line(
+            "tr-r2",
+            t + 3.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c-r2",
+                "tool_name": "read",
+                "content": [{"text": "readme"}],
+            },
+        ),
+        _entry_line(
+            "ans-0",
+            t + 3.5,
+            "message",
+            {"role": "assistant", "content": [{"text": "Done 1."}], "stop_reason": "stop"},
+        ),
+        *_turn_two(10.0),
+    ]
+    sid_ar = "sess-mixed-ask-read"
+    sdir_ar = _write_session_journal(tmp_path, sid_ar, ask_read_lines)
+    stream_ar = condensed_reader.read_condensed_tail_streaming(sdir_ar, limit_turns=12)
+    _build_index_and_companion(tmp_path, sid_ar)
+    ti._reset_for_tests()
+    idx_ar = condensed_reader.read_condensed_page(
+        sdir_ar, limit_turns=12, session_id=sid_ar, journal_order=True
+    )
+    assert idx_ar.condensed_state == "indexed"
+
+    for page in (stream_ar, idx_ar):
+        entry_ids = [e["id"] for e in page.entries]
+        assert entry_ids == ["u-0", "ac-mix", "tr-a1", "ans-0", "u-1", "ans-1"], entry_ids
+        ac_mix = next(e for e in page.entries if e["id"] == "ac-mix")
+        assert [tc["id"] for tc in ac_mix["payload"]["tool_calls"]] == ["c-a1", "c-r1"]
+        ar_seg_bounds = [
+            (s["span_start_id"], s["span_end_id"], s["row_count"]) for s in page.collapsed_segments
+        ]
+        assert ar_seg_bounds == [("tr-r1", "tr-r2", 3)]
+
+    ar_entry_seqs = {e["id"]: e["journal_seq"] for e in idx_ar.entries}
+    assert [(s["first_seq"], s["last_seq"]) for s in idx_ar.collapsed_segments] == [(3, 5)]
+    for seg in idx_ar.collapsed_segments:
+        for eid, seq in ar_entry_seqs.items():
+            assert not (seg["first_seq"] <= seq <= seg["last_seq"]), (eid, seq, seg)

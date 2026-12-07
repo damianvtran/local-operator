@@ -734,6 +734,7 @@ store were ``kind=daemon`` when this was written.
 from __future__ import annotations
 
 import faulthandler
+import inspect
 import logging
 import os
 import signal
@@ -742,7 +743,7 @@ import threading
 import time
 from collections import deque
 from pathlib import Path
-from typing import IO, Callable
+from typing import IO, Callable, Iterable
 
 logger = logging.getLogger(__name__)
 
@@ -4126,8 +4127,14 @@ def _fires(text: str) -> bool:
     ``tests/e2e/watchdog.py`` defines it, because surviving the clean exit is not
     enough to call a file a freeze report: a runtime killed without disarming
     leaves a header-only file, and that is a hard death rather than this bound.
+
+    Uses direct substring searches rather than ``text.splitlines()`` so large
+    legacy dump files do not allocate millions of line strings just to check
+    for the marker.
     """
-    return any(line.startswith(FIRED_MARKER) for line in text.splitlines())
+    return (
+        text.startswith(FIRED_MARKER) or f"\n{FIRED_MARKER}" in text or f"\r{FIRED_MARKER}" in text
+    )
 
 
 def dump_evidence(pid: int | None = None, directory: Path | None = None) -> tuple[Path, str] | None:
@@ -4184,6 +4191,18 @@ def _evidence_text(pid: int | None, directory: Path | None) -> str:
     return evidence[1] if evidence is not None else ""
 
 
+def _parse_arm_line(line: str) -> float | None:
+    """Extract the epoch float from one ``ARM_MARKER`` line containing ``' armed for '``."""
+    _, _, rest = line.partition(" armed for ")
+    _, found, rest = rest.partition("s at ")
+    if not found:
+        return None
+    try:
+        return float(rest.split(" ", 1)[0])
+    except ValueError:
+        return None
+
+
 def armed_at(text: str) -> float | None:
     """The epoch the dump's header names as its ARM, or ``None`` when unreadable.
 
@@ -4197,20 +4216,22 @@ def armed_at(text: str) -> float | None:
     ``None`` for a header that cannot be read, and the caller decides what that
     means: this module reports evidence, never a verdict. Kept free of ``re`` — the
     module is on the child's boot path and its imports are held minimal — by
-    partitioning on the two literals :func:`arm` writes them with.
+    partitioning on the two literals :func:`arm` writes them with, and scanned
+    with ``str.find`` rather than ``text.splitlines()`` to avoid allocating a
+    line list over large dumps.
     """
-    for line in text.splitlines():
-        if not line.startswith(ARM_MARKER) or " armed for " not in line:
-            continue
-        _, _, rest = line.partition(" armed for ")
-        _, found, rest = rest.partition("s at ")
-        if not found:
+    pos = 0
+    marker_len = len(ARM_MARKER)
+    while True:
+        idx = text.find(ARM_MARKER, pos)
+        if idx < 0:
             return None
-        try:
-            return float(rest.split(" ", 1)[0])
-        except ValueError:
-            return None
-    return None
+        if idx == 0 or text[idx - 1] in ("\n", "\r"):
+            end = text.find("\n", idx)
+            line = text[idx:] if end < 0 else text[idx:end].rstrip("\r")
+            if " armed for " in line:
+                return _parse_arm_line(line)
+        pos = idx + marker_len
 
 
 def dump_is_current(path: Path | None, started_at: float) -> bool:
@@ -4279,6 +4300,19 @@ _FIRED_AT_FORMAT = "%Y-%m-%d %H:%M:%S"
 _MONOTONIC_TAG = "monotonic "
 
 
+def _parse_held_mono_tail(line: str) -> float | None:
+    """Parse ``(monotonic <float>)`` from the line tail right after ``HELD_MARKER``."""
+    if not line.startswith(_FIRED_AT_PHRASE):
+        return None
+    _, found, rest = line.partition(f"({_MONOTONIC_TAG}")
+    if not found:
+        return None
+    try:
+        return float(rest.split(")", 1)[0])
+    except ValueError:
+        return None
+
+
 def _held_fired_mono(text: str) -> float | None:
     """The ``time.monotonic()`` the LAST :data:`HELD_MARKER` was written at, or ``None``.
 
@@ -4302,15 +4336,7 @@ def _held_fired_mono(text: str) -> float | None:
     if at < 0:
         return None
     line = text[at + len(HELD_MARKER) :].split("\n", 1)[0]
-    if not line.startswith(_FIRED_AT_PHRASE):
-        return None
-    _, found, rest = line.partition(f"({_MONOTONIC_TAG}")
-    if not found:
-        return None
-    try:
-        return float(rest.split(")", 1)[0])
-    except ValueError:
-        return None
+    return _parse_held_mono_tail(line)
 
 
 def _rearmed_since(fields: list[str] | None, fired_mono: float) -> bool:
@@ -4368,6 +4394,19 @@ def _deadline_mono(fields: list[str] | None) -> float | None:
         return None
 
 
+def _sibling_fields_for_arm(dump: Path, arm: float | None) -> list[str] | None:
+    """Read and fence ``dump``'s deadline sibling against a parsed ``arm`` epoch."""
+    if arm is None:
+        return None
+    try:
+        with dump.with_suffix(DEADLINE_SUFFIX).open(encoding="utf-8") as handle:
+            written = os.fstat(handle.fileno()).st_mtime
+            fields = handle.read().split()
+    except (OSError, ValueError):
+        return None
+    return fields if written >= arm - 1.0 else None
+
+
 def _sibling_fields(dump: Path, text: str) -> list[str] | None:
     """This dump's deadline sibling, split, or ``None`` when it cannot be this life's.
 
@@ -4401,16 +4440,7 @@ def _sibling_fields(dump: Path, text: str) -> list[str] | None:
     sibling write, as a backward correction or a board with no RTC can do. That residue
     needs m-A's failed unlink AND a held fire before this life's first re-arm on top.
     """
-    arm = armed_at(text)
-    if arm is None:
-        return None
-    try:
-        with dump.with_suffix(DEADLINE_SUFFIX).open(encoding="utf-8") as handle:
-            written = os.fstat(handle.fileno()).st_mtime
-            fields = handle.read().split()
-    except (OSError, ValueError):
-        return None
-    return fields if written >= arm - 1.0 else None
+    return _sibling_fields_for_arm(dump, armed_at(text))
 
 
 #: What :func:`held_reading` answers. ``HELD_PROVEN`` — a new-format held fire whose
@@ -4461,6 +4491,24 @@ def _holds(dump: Path, text: str) -> bool:
     return held_reading(dump, text) != NOT_HELD
 
 
+def _held_reading_fired(dump: Path, text: str) -> str:
+    """Held classification for ``text`` already proven to satisfy :func:`_fires`."""
+    if HELD_MARKER not in text:
+        return NOT_HELD
+    if text.rfind(OBSERVED_MARKER) > text.rfind(HELD_MARKER):
+        return NOT_HELD
+    fired_mono = _held_fired_mono(text)
+    if fired_mono is None:
+        return HELD_UNPROVEN
+    fields = _sibling_fields(dump, text)
+    if _rearmed_since(fields, fired_mono):
+        return NOT_HELD
+    # Proven only when the sibling that failed to show a re-arm is this life's and
+    # carries the monotonic field: an absent, foreign or old-format sibling answered
+    # "no re-arm" for want of evidence, not because of it.
+    return HELD_PROVEN if _deadline_mono(fields) is not None else HELD_UNPROVEN
+
+
 def held_reading(dump: Path, text: str) -> str:
     """:func:`_holds`, with "held because proven" told apart from "held because unknown".
 
@@ -4475,20 +4523,9 @@ def held_reading(dump: Path, text: str) -> str:
     :data:`HELD_PROVEN` (see ``control._drain_stalled``) and the label takes both
     held answers; neither re-derives the rule.
     """
-    if not _fires(text) or HELD_MARKER not in text:
+    if not _fires(text):
         return NOT_HELD
-    if text.rfind(OBSERVED_MARKER) > text.rfind(HELD_MARKER):
-        return NOT_HELD
-    fired_mono = _held_fired_mono(text)
-    if fired_mono is None:
-        return HELD_UNPROVEN
-    fields = _sibling_fields(dump, text)
-    if _rearmed_since(fields, fired_mono):
-        return NOT_HELD
-    # Proven only when the sibling that failed to show a re-arm is this life's and
-    # carries the monotonic field: an absent, foreign or old-format sibling answered
-    # "no re-arm" for want of evidence, not because of it.
-    return HELD_PROVEN if _deadline_mono(fields) is not None else HELD_UNPROVEN
+    return _held_reading_fired(dump, text)
 
 
 def held_now(
@@ -4629,7 +4666,271 @@ def fired_in_runner_teardown(pid: int | None = None, directory: Path | None = No
     return True if marker_at < fire_at else None
 
 
-def _scan_marked(directory: Path | None, *, held_only: bool) -> dict[int, Path]:
+#: Files up to this size are read directly as text; larger dumps stream in
+#: bounded binary chunks so giant legacy 100+ MiB files never spike RAM.
+_SMALL_DUMP_BYTES = 2 * 1024 * 1024
+_SCAN_CHUNK_BYTES = 256 * 1024
+_FIRED_MARKER_B = FIRED_MARKER.encode("ascii")
+_HELD_MARKER_B = HELD_MARKER.encode("ascii")
+_OBSERVED_MARKER_B = OBSERVED_MARKER.encode("ascii")
+_ARM_MARKER_B = ARM_MARKER.encode("ascii")
+_ARM_FOR_B = b" armed for "
+_SCAN_OVERLAP_BYTES = (
+    max(
+        len(_FIRED_MARKER_B),
+        len(_HELD_MARKER_B),
+        len(_OBSERVED_MARKER_B),
+        len(_ARM_MARKER_B),
+    )
+    + 1
+)
+_MARKER_LINE_CAPTURE_MAX = 512
+
+
+def _classify_dump_streaming(
+    path: Path,
+    *,
+    check_held: bool,
+    chunk_bytes: int = _SCAN_CHUNK_BYTES,
+) -> tuple[bool, bool]:
+    """Bounded-memory single-pass ``(fired, held)`` scan over a large dump file.
+
+    Streams ``path`` in binary chunks with an overlap tail large enough to hold
+    any marker plus its preceding line-break byte, matching :func:`_fires` and
+    :func:`held_reading` without loading multi-megabyte legacy files into RAM.
+    When ``check_held`` is ``False``, returns as soon as a line-start fire
+    marker is seen.
+    """
+    read_size = max(chunk_bytes, _SCAN_OVERLAP_BYTES + 1)
+    fired = False
+    last_held_pos = -1
+    last_held_tail = b""
+    capturing_held_tail = False
+    last_observed_pos = -1
+    arm_resolved = False
+    arm_epoch: float | None = None
+    capturing_arm_line = False
+    arm_line_buf = b""
+
+    carry = b""
+    file_offset = 0
+    try:
+        with path.open("rb") as handle:
+            while True:
+                chunk = handle.read(read_size)
+                if not chunk:
+                    break
+                carry_len = len(carry)
+                buf = carry + chunk
+                base_offset = file_offset - carry_len
+
+                if not fired:
+                    pos = 0 if base_offset == 0 else max(0, carry_len - len(_FIRED_MARKER_B))
+                    while True:
+                        idx = buf.find(_FIRED_MARKER_B, pos)
+                        if idx < 0:
+                            break
+                        if (base_offset + idx) == 0 or (idx > 0 and buf[idx - 1] in (10, 13)):
+                            fired = True
+                            break
+                        pos = idx + len(_FIRED_MARKER_B)
+                    if fired and not check_held:
+                        return (True, False)
+
+                if check_held:
+                    arm_scan_start = (
+                        0 if base_offset == 0 else max(0, carry_len - len(_ARM_MARKER_B))
+                    )
+                    if not arm_resolved and capturing_arm_line:
+                        nl = chunk.find(b"\n")
+                        if nl >= 0:
+                            remaining = _MARKER_LINE_CAPTURE_MAX - len(arm_line_buf)
+                            if remaining > 0:
+                                arm_line_buf += chunk[: min(nl, remaining)]
+                            capturing_arm_line = False
+                            if _ARM_FOR_B in arm_line_buf:
+                                arm_epoch = _parse_arm_line(
+                                    arm_line_buf.decode("utf-8", errors="replace").rstrip("\r")
+                                )
+                                arm_resolved = True
+                            else:
+                                arm_scan_start = carry_len + nl + 1
+                        else:
+                            remaining = _MARKER_LINE_CAPTURE_MAX - len(arm_line_buf)
+                            if remaining > 0:
+                                arm_line_buf += chunk[:remaining]
+                    if not arm_resolved and not capturing_arm_line:
+                        pos = arm_scan_start
+                        while True:
+                            idx = buf.find(_ARM_MARKER_B, pos)
+                            if idx < 0:
+                                break
+                            if (base_offset + idx) == 0 or (idx > 0 and buf[idx - 1] in (10, 13)):
+                                nl = buf.find(b"\n", idx)
+                                if nl >= 0:
+                                    line_b = buf[idx:nl]
+                                    if _ARM_FOR_B in line_b:
+                                        arm_epoch = _parse_arm_line(
+                                            line_b.decode("utf-8", errors="replace").rstrip("\r")
+                                        )
+                                        arm_resolved = True
+                                        break
+                                    pos = nl + 1
+                                    continue
+                                arm_line_buf = buf[idx : idx + _MARKER_LINE_CAPTURE_MAX]
+                                capturing_arm_line = True
+                                break
+                            pos = idx + len(_ARM_MARKER_B)
+
+                    if capturing_held_tail:
+                        nl = chunk.find(b"\n")
+                        if nl >= 0:
+                            remaining = _MARKER_LINE_CAPTURE_MAX - len(last_held_tail)
+                            if remaining > 0:
+                                last_held_tail += chunk[: min(nl, remaining)]
+                            capturing_held_tail = False
+                        else:
+                            remaining = _MARKER_LINE_CAPTURE_MAX - len(last_held_tail)
+                            if remaining > 0:
+                                last_held_tail += chunk[:remaining]
+                            if len(last_held_tail) >= _MARKER_LINE_CAPTURE_MAX:
+                                capturing_held_tail = False
+
+                    obs_idx = buf.rfind(_OBSERVED_MARKER_B)
+                    if obs_idx >= 0:
+                        obs_abs = base_offset + obs_idx
+                        if obs_abs > last_observed_pos:
+                            last_observed_pos = obs_abs
+
+                    held_idx = buf.rfind(_HELD_MARKER_B)
+                    if held_idx >= 0:
+                        held_abs = base_offset + held_idx
+                        if held_abs > last_held_pos:
+                            last_held_pos = held_abs
+                            after = held_idx + len(_HELD_MARKER_B)
+                            nl = buf.find(b"\n", after)
+                            if nl >= 0:
+                                last_held_tail = buf[
+                                    after : min(nl, after + _MARKER_LINE_CAPTURE_MAX)
+                                ]
+                                capturing_held_tail = False
+                            else:
+                                last_held_tail = buf[after : after + _MARKER_LINE_CAPTURE_MAX]
+                                capturing_held_tail = len(last_held_tail) < _MARKER_LINE_CAPTURE_MAX
+
+                file_offset += len(chunk)
+                carry = buf[-_SCAN_OVERLAP_BYTES:]
+    except OSError:
+        return (False, False)
+
+    if not fired:
+        return (False, False)
+    if not check_held:
+        return (True, False)
+    if not arm_resolved and capturing_arm_line and _ARM_FOR_B in arm_line_buf:
+        arm_epoch = _parse_arm_line(arm_line_buf.decode("utf-8", errors="replace").rstrip("\r"))
+    if last_held_pos < 0 or last_observed_pos > last_held_pos:
+        return (True, False)
+    fired_mono = _parse_held_mono_tail(last_held_tail.decode("utf-8", errors="replace"))
+    if fired_mono is None:
+        return (True, True)
+    fields = _sibling_fields_for_arm(path, arm_epoch)
+    return (True, not _rearmed_since(fields, fired_mono))
+
+
+def _classify_dump_file(
+    path: Path,
+    *,
+    check_held: bool,
+    small_limit_bytes: int = _SMALL_DUMP_BYTES,
+    chunk_bytes: int = _SCAN_CHUNK_BYTES,
+) -> tuple[bool, bool]:
+    """Classify one candidate dump file as ``(fired, held)`` in a single pass."""
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return (False, False)
+    if size <= 0:
+        return (False, False)
+    if size <= small_limit_bytes:
+        text = _dump_text(path)
+        if not _fires(text):
+            return (False, False)
+        if not check_held:
+            return (True, False)
+        return (True, _held_reading_fired(path, text) != NOT_HELD)
+    return _classify_dump_streaming(path, check_held=check_held, chunk_bytes=chunk_bytes)
+
+
+def _scan_both(
+    directory: Path | None,
+    *,
+    pids: Iterable[int] | None = None,
+    check_held: bool = True,
+) -> tuple[dict[int, Path], dict[int, Path]]:
+    """Single-pass scan returning ``(fired_dumps, held_dumps)`` across stores.
+
+    When ``pids`` is supplied, ONLY ``dump_path(pid, base)`` for those exact
+    pids is inspected (no directory glob over historical dead-PID dumps) and an
+    empty iterable short-circuits with ``({}, {})``. Preserves first-store-wins
+    semantics across ``bases`` independently for ``fired`` and ``held``.
+    """
+    from local_operator.paths import log_dirs
+
+    bases = (directory,) if directory is not None else log_dirs()
+    fired: dict[int, Path] = {}
+    held: dict[int, Path] = {}
+
+    if pids is not None:
+        # Exclude `bool` before deduplicating (`True == 1` in Python dicts) so
+        # `pids=[True]` never probes PID 1 while `pids=[True, 1]` still keeps PID 1.
+        target_pids = list(
+            dict.fromkeys(
+                int(p) for p in pids if isinstance(p, int) and not isinstance(p, bool) and p > 0
+            )
+        )
+        if not target_pids:
+            return fired, held
+        for base in bases:
+            for pid in target_pids:
+                if pid in fired and (not check_held or pid in held):
+                    continue
+                path = dump_path(pid, base)
+                need_held = check_held and pid not in held
+                is_fired, is_held = _classify_dump_file(path, check_held=need_held)
+                if is_fired:
+                    fired.setdefault(pid, path)
+                    if is_held:
+                        held.setdefault(pid, path)
+        return fired, held
+
+    for base in bases:
+        try:
+            candidates = sorted(base.glob(f"{DUMP_PREFIX}-*.log"))
+        except OSError:
+            continue
+        for path in candidates:
+            suffix = path.name[len(DUMP_PREFIX) + 1 : -len(".log")]
+            if not suffix.isdigit():
+                continue
+            pid = int(suffix)
+            if pid in fired and (not check_held or pid in held):
+                continue
+            need_held = check_held and pid not in held
+            is_fired, is_held = _classify_dump_file(path, check_held=need_held)
+            if is_fired:
+                fired.setdefault(pid, path)
+                if is_held:
+                    held.setdefault(pid, path)
+    return fired, held
+
+
+def _scan_marked(
+    directory: Path | None,
+    *,
+    held_only: bool,
+    pids: Iterable[int] | None = None,
+) -> dict[int, Path]:
     """One pass over every candidate store for the dumps whose text this accepts.
 
     :func:`fired_dumps` (every fire) and :func:`held_dumps` (the fires that did NOT
@@ -4639,39 +4940,75 @@ def _scan_marked(directory: Path | None, *, held_only: bool) -> dict[int, Path]:
     comparing them — "which of the fired ones is still alive" — is comparing exactly
     this scan's two spellings.
 
-
     FIRST STORE WINS for a pid that fired in more than one, mirroring
     :func:`dump_evidence`, so a listing and a narration cannot point at two different
     files for one pid. Unreadable entries are skipped rather than raising: a
     diagnostic must never take the listing down.
     """
-    from local_operator.paths import log_dirs
-
-    # EVERY CANDIDATE STORE, not just this process's: the daemon that renders a
-    # listing does not carry the override the runtimes that wrote these files do, so
-    # a single-directory scan answers "nothing fired" for a fleet of fired dumps (see
-    # ``dump_candidates``). An explicit ``directory`` still means exactly one store.
-    bases = (directory,) if directory is not None else log_dirs()
-    found: dict[int, Path] = {}
-    for base in bases:
-        try:
-            candidates = sorted(base.glob(f"{DUMP_PREFIX}-*.log"))
-        except OSError:
-            continue
-        for path in candidates:
-            text = _dump_text(path)
-            if not _fires(text):
-                continue
-            if held_only and not _holds(path, text):
-                # the one held predicate, so a superseded fire leaves the set too
-                continue
-            suffix = path.name[len(DUMP_PREFIX) + 1 : -len(".log")]
-            if suffix.isdigit():
-                found.setdefault(int(suffix), path)
-    return found
+    fired, held = _scan_both(directory, pids=pids, check_held=held_only)
+    return held if held_only else fired
 
 
-def held_dumps(directory: Path | None = None) -> dict[int, Path]:
+_default_scan_marked = _scan_marked
+
+
+def _call_scan_marked(
+    directory: Path | None,
+    *,
+    held_only: bool,
+    pids: Iterable[int] | None = None,
+) -> dict[int, Path]:
+    """Invoke ``_scan_marked`` while preserving legacy 2-arg monkeypatch seams."""
+    if _scan_marked is _default_scan_marked:
+        return _scan_marked(directory, held_only=held_only, pids=pids)
+    try:
+        sig = inspect.signature(_scan_marked)
+    except (TypeError, ValueError):
+        accepts_pids = False
+    else:
+        pids_param = sig.parameters.get("pids")
+        accepts_pids = (
+            pids_param is not None
+            and pids_param.kind
+            in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        ) or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+    if accepts_pids:
+        return _scan_marked(directory, held_only=held_only, pids=pids)
+    result = _scan_marked(directory, held_only=held_only)
+    if pids is not None:
+        allowed = {int(p) for p in pids if isinstance(p, int) and not isinstance(p, bool) and p > 0}
+        return {pid: path for pid, path in result.items() if pid in allowed}
+    return result
+
+
+def scan_dumps(
+    directory: Path | None = None,
+    *,
+    pids: Iterable[int] | None = None,
+) -> tuple[dict[int, Path], dict[int, Path]]:
+    """Return ``(fired_dumps, held_dumps)`` in ONE pass over candidate files.
+
+    Listings like ``info.collect.collect_sessions`` need both maps for the
+    exact PIDs they scanned. Passing ``pids`` avoids globbing and reading
+    thousands of historical dead-PID stall logs, and scanning both predicates
+    in one pass reads each live candidate file at most once instead of twice.
+    """
+    if _scan_marked is not _default_scan_marked:
+        # Preserve test seams that monkeypatch ``_scan_marked`` to redirect stores,
+        # including legacy 2-arg stubs that only accept ``(directory, *, held_only)``.
+        pid_filter = tuple(pids) if pids is not None else None
+        return (
+            _call_scan_marked(directory, held_only=False, pids=pid_filter),
+            _call_scan_marked(directory, held_only=True, pids=pid_filter),
+        )
+    return _scan_both(directory, pids=pids, check_held=True)
+
+
+def held_dumps(
+    directory: Path | None = None,
+    *,
+    pids: Iterable[int] | None = None,
+) -> dict[int, Path]:
     """The pids whose bound FIRED AND DID NOT END THEM, mapped to their dump.
 
     ``fired_dumps``' companion on every listing that shows both: a fired dump whose
@@ -4685,10 +5022,14 @@ def held_dumps(directory: Path | None = None) -> dict[int, Path]:
     publish site needs for the liveness fence: a held dump's mtime is whether it
     belongs to the life in front of the reader at all (QA round 1, Q-2).
     """
-    return _scan_marked(directory, held_only=True)
+    return _call_scan_marked(directory, held_only=True, pids=pids)
 
 
-def held_pids(directory: Path | None = None) -> set[int]:
+def held_pids(
+    directory: Path | None = None,
+    *,
+    pids: Iterable[int] | None = None,
+) -> set[int]:
     """The pids of :func:`held_dumps`, as a set — the third state's membership test.
 
     The set is this function's whole answer, so a caller that already holds the map,
@@ -4709,7 +5050,7 @@ def held_pids(directory: Path | None = None) -> set[int]:
     single directory answered "nothing held" for dumps written under another
     ``LOCAL_OPERATOR_CONFIG_DIR`` (see :func:`dump_candidates`).
     """
-    return set(held_dumps(directory))
+    return set(held_dumps(directory, pids=pids))
 
 
 def fired_leg(pid: int | None = None, directory: Path | None = None) -> str | None:
@@ -4792,7 +5133,11 @@ def executing_planes(pid: int | None = None, directory: Path | None = None) -> t
     )
 
 
-def fired_dumps(directory: Path | None = None) -> dict[int, Path]:
+def fired_dumps(
+    directory: Path | None = None,
+    *,
+    pids: Iterable[int] | None = None,
+) -> dict[int, Path]:
     """The pids whose bound actually FIRED, mapped to the dump that fired.
 
     The reader for the evidence this module writes, and it has a real consumer rather
@@ -4819,14 +5164,18 @@ def fired_dumps(directory: Path | None = None) -> dict[int, Path]:
     call would re-glob and re-read every store once per session on a surface that
     renders every row.
     """
-    return _scan_marked(directory, held_only=False)
+    return _call_scan_marked(directory, held_only=False, pids=pids)
 
 
-def fired_pids(directory: Path | None = None) -> set[int]:
+def fired_pids(
+    directory: Path | None = None,
+    *,
+    pids: Iterable[int] | None = None,
+) -> set[int]:
     """The pids of :func:`fired_dumps`, as a set — membership without the artifact.
 
     A caller that needs WHICH FILE fired — every publish site does — takes
     :func:`fired_dumps`: the path is a fact only the search holds, and asking
     ``dump_path(pid)`` for it answers from this process's own log directory instead.
     """
-    return set(fired_dumps(directory))
+    return set(fired_dumps(directory, pids=pids))

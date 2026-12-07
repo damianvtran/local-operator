@@ -280,6 +280,65 @@ def test_configure_model_anthropic_and_openai_base_url_env_overrides(
         )
 
 
+def test_configure_model_openrouter_base_url_env_override_and_api_mode(
+    mock_credential_manager, monkeypatch
+):
+    from local_operator.model.configure import _openrouter_api_mode
+
+    monkeypatch.delenv("OPENROUTER_BASE_URL", raising=False)
+    assert (
+        configure_model("openrouter", "openai/gpt-6.2-sol", mock_credential_manager).spec.base_url
+        == "https://openrouter.ai/api/v1"
+    )
+    assert (
+        build_model_spec("openrouter", "openai/gpt-6.2-sol").base_url
+        == "https://openrouter.ai/api/v1"
+    )
+
+    monkeypatch.setenv("OPENROUTER_BASE_URL", "http://127.0.0.1:41235/v1/")
+    assert (
+        configure_model("openrouter", "openai/gpt-6.2-sol", mock_credential_manager).spec.base_url
+        == "http://127.0.0.1:41235/v1"
+    )
+    assert (
+        build_model_spec("openrouter", "openai/gpt-6.2-sol").base_url == "http://127.0.0.1:41235/v1"
+    )
+
+    monkeypatch.setenv("OPENROUTER_BASE_URL", "http://[::1]:8080/v1/")
+    assert build_model_spec("openrouter", "openai/gpt-6.2-sol").base_url == "http://[::1]:8080/v1"
+
+    # Radient must not inherit OPENROUTER_BASE_URL.
+    assert build_model_spec("radient", "openai/gpt-6.2-sol").base_url != "http://[::1]:8080/v1"
+
+    # Malformed / non-http(s) values fail closed to the official OpenRouter base URL.
+    for bad in (
+        "file:///etc/passwd",
+        "http://user:pw@127.0.0.1:8080/v1",
+        "http://127.0.0.1:8080/v1?q=1",
+        "http://127.0.0.1:8080/v1#frag",
+        "http://127.0.0.1:0/v1",
+    ):
+        monkeypatch.setenv("OPENROUTER_BASE_URL", bad)
+        assert (
+            build_model_spec("openrouter", "openai/gpt-6.2-sol").base_url
+            == "https://openrouter.ai/api/v1"
+        )
+
+    # _openrouter_api_mode defaults safely to chat_completions unless explicitly "responses".
+    assert _openrouter_api_mode(None) == "chat_completions"
+    assert _openrouter_api_mode({}) == "chat_completions"
+    assert _openrouter_api_mode({"providers": {"openrouter": {}}}) == "chat_completions"
+    assert (
+        _openrouter_api_mode({"providers": {"openrouter": {"api": "chat_completions"}}})
+        == "chat_completions"
+    )
+    assert (
+        _openrouter_api_mode({"providers": {"openrouter": {"api": "unknown"}}})
+        == "chat_completions"
+    )
+    assert _openrouter_api_mode({"providers": {"openrouter": {"api": "responses"}}}) == "responses"
+
+
 def test_configure_model_kimi_base_url(mock_credential_manager):
     config = configure_model("kimi", "moonshot-v1-8k", mock_credential_manager)
     assert config.spec.base_url == "https://api.moonshot.cn/v1"

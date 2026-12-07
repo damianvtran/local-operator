@@ -6,7 +6,9 @@ All probes are read-only and fail softly (returning ``None``, ``[]``, or
 
 from __future__ import annotations
 
+import ctypes
 import logging
+import math
 import re
 import socket
 import ssl
@@ -48,25 +50,47 @@ def is_screen_locked() -> bool | None:
         return None
     try:
         out = subprocess.check_output(  # noqa: S603 — fixed argv
-            ["ioreg", "-n", "Root", "-d1"], text=True, timeout=3
+            ["ioreg", "-n", "Root", "-d1"], text=True, timeout=5
         )
     except Exception:  # noqa: BLE001 — probe never raises
         return None
     return parse_ioreg_screen_locked(out)
 
 
-def get_hid_idle_seconds() -> float | None:
-    """Return macOS keyboard/mouse idle time in seconds via ``ioreg``, or ``None``."""
+def _get_coregraphics_idle_seconds() -> float | None:
+    """In-process macOS idle probe via CoreGraphics (zero subprocess fork)."""
     if sys.platform != "darwin":
         return None
     try:
-        out = subprocess.check_output(  # noqa: S603 — fixed argv
-            ["ioreg", "-c", "IOHIDSystem"], text=True, timeout=3
-        )
+        cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+        fn = cg.CGEventSourceSecondsSinceLastEventType
+        fn.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+        fn.restype = ctypes.c_double
+        # kCGEventSourceStateCombinedSessionState (0), kCGAnyInputEventType (~0).
+        val = float(fn(0, 0xFFFFFFFF))
     except Exception:  # noqa: BLE001 — probe never raises
         return None
+    if math.isfinite(val) and val >= 0.0:
+        return round(val, 2)
+    return None
+
+
+def get_hid_idle_seconds() -> float | None:
+    """Return macOS keyboard/mouse idle time in seconds via ``ioreg`` with CoreGraphics fallback."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        # Limit ioreg to the single IOHIDSystem node (~4 KB vs ~367 KB full subtree)
+        # so heavy post-reboot/CPU load does not time out focus-deferral checks.
+        out = subprocess.check_output(  # noqa: S603 — fixed argv
+            ["ioreg", "-r", "-c", "IOHIDSystem", "-d", "1"], text=True, timeout=5
+        )
+    except Exception:  # noqa: BLE001 — probe never raises
+        return _get_coregraphics_idle_seconds()
     match = _HID_IDLE_RE.search(out)
-    return round(int(match.group(1)) / 1e9, 2) if match else None
+    if match:
+        return round(int(match.group(1)) / 1e9, 2)
+    return _get_coregraphics_idle_seconds()
 
 
 def get_aws_client_version(version_file: Path = AWS_APP_VERSION_FILE) -> str | None:

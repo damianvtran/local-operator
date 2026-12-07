@@ -1,0 +1,5 @@
+{
+  "cli.sessions_sync.audit_degraded": "The owner could not confirm a complete audit of this refresh. Run `{command}` on the owner device to check its audit writer.",
+  "cli.sessions_sync.audit_legacy": "The owner did not report audit coverage for this refresh.",
+  "cli.sessions_sync.audit_unconfirmed": "Audit coverage for this refresh could not be confirmed."
+}

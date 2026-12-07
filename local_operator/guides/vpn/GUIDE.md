@@ -73,25 +73,42 @@ opt-in right in chat:
   explicitly. Fix by adding a scoped resolver file at
   `/etc/resolver/<private-domain>` pointing `nameserver <vpc-dns-ip>` for the
   shadowed private zone.
-- **Persistent circuit breaker (`NeedsPerson`):** If SAML/SSO times out or AWS
-  VPN Client is still `Connecting` or `Reconnecting` about two minutes after
-  the first observed native recovery, the coordinator pauses automatic attempts
-  and raises one high-priority Local Operator inbox alert. The native timer is
-  per profile and survives supervisor restarts. At the cutoff the coordinator
-  rechecks the vendor and operator controls. If AWS later confirms `NotConnected`
-  or `Disconnected`, a native-only breaker can release into the normal
-  focus-guarded reconnect path. Likewise, if SAML/SSO timed out while the screen
-  was locked, once the screen is unlocked and AWS confirms `NotConnected` or
-  `Disconnected`, the coordinator allows one focus-guarded retry (if that retry
-  also fails, the breaker remains open until manual recovery). While another
-  profile on the same provider is `Connecting`, `Reconnecting`, or
-  `WaitingForIdentity`, reconnects for sibling profiles defer cleanly without
-  burning connect retries or tripping the breaker. An unreadable or unknown
-  result neither ends the native timer nor permits a reconnect. If the client
-  reaches `WaitingForIdentity` while a native-only breaker is open, it stays
-  open for manual recovery even after a disconnect, just like an unlocked auth
-  timeout. The supervisor never disconnects a tunnel or requests another
-  connection during native recovery or an identity transaction.
+- **Focus deferral (macOS):** On macOS, the supervisor checks keyboard/mouse
+  idle time using a single-node `ioreg -r -c IOHIDSystem -d 1` probe and falls
+  back to an in-process CoreGraphics `CGEventSourceSecondsSinceLastEventType`
+  check if `ioreg` times out or returns no match under load. If macOS idle time
+  still cannot be read, automatic reconnects fail closed and defer rather than
+  risking browser focus theft (`--force` overrides).
+- **Persistent circuit breaker (`NeedsPerson`) & stale `WaitingForIdentity`
+  cleanup:** If SAML/SSO times out or AWS VPN Client is still `Connecting` or
+  `Reconnecting` about two minutes after the first observed native recovery,
+  the coordinator pauses automatic attempts and raises one high-priority Local
+  Operator inbox alert. The native timer is per profile and survives supervisor
+  restarts. At the cutoff the coordinator rechecks the vendor and operator
+  controls. If AWS later confirms `NotConnected` or `Disconnected`, a
+  native-only breaker can release into the normal focus-guarded reconnect path.
+  Likewise, if SAML/SSO timed out while the screen was locked, once the screen
+  is unlocked and AWS confirms `NotConnected` or `Disconnected`, the
+  coordinator allows one focus-guarded retry (if that retry also fails, the
+  breaker remains open until manual recovery). While another profile on the
+  same provider is `Connecting`, `Reconnecting`, or `WaitingForIdentity`,
+  reconnects for sibling profiles defer cleanly without burning connect retries
+  or tripping the breaker. An unreadable or unknown result neither ends the
+  native timer nor permits a reconnect. If the client reaches
+  `WaitingForIdentity` while a native-only breaker is open, it stays open for
+  manual recovery even after a disconnect, just like an unlocked auth timeout.
+  To prevent a wedged `WaitingForIdentity` daemon state from starving sibling
+  profiles, the coordinator uses a strictly guarded cancellation path (which
+  always re-verifies live status is still `WaitingForIdentity` before calling
+  `disconnect`) in only two bounded cases: (1) an orphaned `WaitingForIdentity`
+  left behind after a failed/timed-out CLI `connect` past the auth timeout
+  (cancels once and allows one focus-guarded retry before tripping the
+  breaker), and (2) an open identity breaker stuck in `WaitingForIdentity` for
+  at least 180 seconds with no fresher manual login attempt (`updated_at`),
+  cancelling once per episode to unblock sibling profiles while keeping the
+  breaker open. The supervisor **never** disconnects a `Connected`,
+  `Connecting`, or `Reconnecting` tunnel, never interrupts active native
+  recovery or a fresh manual login, and never spawns a second SAML transaction.
 - **Recovering manually:** Reconnect the profile once in AWS VPN Client; sign in
   or complete MFA only if prompted. The supervisor still checks the vendor at
   each poll and clears the breaker when it observes `Connected`. It does not

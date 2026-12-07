@@ -865,6 +865,24 @@ def _redact_diff_detail(
 # Steering-interrupt poll interval for ``interruptible`` tools mid-run.
 STEERING_INTERRUPT_POLL_S = 0.25
 
+
+def _is_call_interruptible(tool: AgentTool, args: dict[str, Any]) -> bool:
+    """Resolve per-call steering interruptibility, failing closed to static.
+
+    Mirrors ``call_approval_tier``: when a multi-op tool defines
+    ``call_interruptible``, read-only ops may opt into steering interruption
+    while static ``interruptible=False`` protects mutating ops. Any exception
+    from the predicate falls back to ``tool.interruptible``.
+    """
+    hook = tool.call_interruptible
+    if hook is None:
+        return bool(tool.interruptible)
+    try:
+        return bool(hook(args))
+    except Exception:
+        return bool(tool.interruptible)
+
+
 # Count identical all-error batches, not seconds or successful repeated reads.
 # Polling and long tasks are legitimate; spending six model calls submitting
 # unchanged failing arguments is not progress. One explicit recovery hint is
@@ -8297,7 +8315,9 @@ class AgentLoop:
                                 continue
                             if (
                                 item.tool is not None
-                                and item.tool.interruptible
+                                and _is_call_interruptible(
+                                    item.tool, item.args or item.call.arguments
+                                )
                                 and poll_interruptible
                             ):
                                 await interruptible_runner(slot, item)

@@ -4928,7 +4928,7 @@ class ServingSessionHandle(SessionHandle):
             ProfileRegistryUnavailable,
         )
 
-        def check_attachment() -> None:
+        def check_attachment(*, retry_standalone_agent: bool = False) -> None:
             registry = getattr(self._session, "agent_registry", None)
             complete = getattr(registry, "require_complete_metadata", None)
             try:
@@ -4938,6 +4938,8 @@ class ServingSessionHandle(SessionHandle):
                     or getattr(self._session, "_unresolved_agent", "")
                     or getattr(self._session, "_unresolved_team", "")
                 ):
+                    if retry_standalone_agent:
+                        self._session._retry_standalone_agent_for_admission()
                     complete()
             except ProfileRegistryUnavailable:
                 self._command_reservations.reject(command_id)
@@ -4954,19 +4956,24 @@ class ServingSessionHandle(SessionHandle):
                 self._command_reservations.reject(command_id)
                 raise AttachmentUnavailable()
 
-        # Retain the old read-only refusal (and its precedence) for anything
-        # that could close, hand over or queue instead of starting a local turn.
-        # Only defer it for a held bound attachment this owner could run now.
-        # The recovery below the early-return gates rechecks the actual proof.
-        # Mobile's local relay is stamped non-local for account-write consent;
-        # the authenticated input surface distinguishes it from a mesh peer.
-        recover_bound_team = False
-        if getattr(self._session, "_pending_moved_team", None) is not None or (
+        # Retain the read-only refusal for anything that could close, hand over
+        # or queue instead of starting a turn. Only the idle owner may finish
+        # an attachment restore, and the recovery rechecks the actual proof.
+        # Mobile's relay exception applies only to the existing bound-team path.
+        pending_bound_team = getattr(self._session, "_pending_moved_team", None) is not None or (
             (mesh_origin is None or input_surface == "mobile")
             and getattr(self._session, "_pending_local_instructions", None) is not None
-        ):
+        )
+        pending_standalone_agent = (
+            mesh_origin is None
+            and owner_typed
+            and not harness_injected
+            and getattr(self._session, "_standalone_agent_recovery", None) == "pending"
+        )
+        recover_attachment = False
+        if pending_bound_team or pending_standalone_agent:
             turn_lock = getattr(self._session, "_turn_lock", None)
-            recover_bound_team = not (
+            recover_attachment = not (
                 self._disposing
                 or self._retiring_cause
                 or self._updating
@@ -4976,7 +4983,7 @@ class ServingSessionHandle(SessionHandle):
                 or (turn_lock is not None and turn_lock.locked())
                 or (_goal_context is not None and not self._goal_prompt_current(_goal_context))
             )
-        if not recover_bound_team:
+        if not recover_attachment:
             check_attachment()
         if self._disposing:
             self._command_reservations.reject(command_id)
@@ -4984,7 +4991,7 @@ class ServingSessionHandle(SessionHandle):
         from local_operator.session.file_provenance import admitted_ticket
 
         file_capture = None
-        if not recover_bound_team:
+        if not recover_attachment:
             file_capture = admitted_ticket(
                 self._session, text, command_id, _file_admission, harness_injected
             )
@@ -5160,16 +5167,17 @@ class ServingSessionHandle(SessionHandle):
             raise RuntimeError(
                 f"prompt queue is full ({MAX_QUEUED_PROMPTS}); wait for an admitted turn to start"
             )
-        if recover_bound_team:
+        if recover_attachment:
             # Nothing awaited on this route: the same owner is still idle and
             # eligible. Do not freeze a file ticket until attachment admission
             # succeeds, just as on the preflight path above.
-            try:
-                self._session._retry_bound_team_for_admission()
-            except ProfileRegistryUnavailable:
-                self._command_reservations.reject(command_id)
-                raise
-            check_attachment()
+            if pending_bound_team:
+                try:
+                    self._session._retry_bound_team_for_admission()
+                except ProfileRegistryUnavailable:
+                    self._command_reservations.reject(command_id)
+                    raise
+            check_attachment(retry_standalone_agent=pending_standalone_agent)
             file_capture = admitted_ticket(
                 self._session, text, command_id, _file_admission, harness_injected
             )

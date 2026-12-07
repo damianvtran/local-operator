@@ -361,11 +361,69 @@ def test_in_turn_keepalive_schedule_per_family() -> None:
     assert keepalive.ANTHROPIC_5M_IN_TURN_KEEPALIVE_INTERVAL_S == 230.0
     assert keepalive.ANTHROPIC_5M_IN_TURN_KEEPALIVE_MIN_CONTEXT_TOKENS == 40_000
     assert keepalive.ANTHROPIC_5M_IN_TURN_KEEPALIVE_MAX_PINGS == 4
+    assert keepalive.IN_TURN_KEEPALIVE_MIN_SLEEP_S == 1.0
     assert keepalive.in_turn_keepalive_schedule("gemini-4-neon") == (240.0, 4)
     assert keepalive.in_turn_keepalive_schedule("claude-sonnet-5-5") == (230.0, 4)
     assert keepalive.in_turn_keepalive_schedule("us.anthropic.claude-opus-5-5-v1:0") == (230.0, 4)
     assert keepalive.in_turn_keepalive_schedule("gpt-6.2-sol") is None
     assert keepalive.in_turn_keepalive_schedule("gemini-3.8-flash") is None
+
+
+@pytest.mark.parametrize(
+    ("now_monotonic", "last_turn_started", "interval_s", "expected"),
+    [
+        # No anchor -> full interval.
+        (1000.0, None, 230.0, 230.0),
+        (1000.0, None, 240.0, 240.0),
+        # Anchor at exact start -> full interval.
+        (1000.0, 1000.0, 230.0, 230.0),
+        # Streaming latency + sequential tool elapsed time deducted from deadline.
+        (1045.0, 1000.0, 230.0, 185.0),
+        (1150.0, 1000.0, 230.0, 80.0),
+        (1228.5, 1000.0, 230.0, 1.5),
+        # Near or past deadline -> clamped to 1.0 s floor.
+        (1229.5, 1000.0, 230.0, 1.0),
+        (1230.0, 1000.0, 230.0, 1.0),
+        (1290.0, 1000.0, 230.0, 1.0),
+        # Future / skewed anchor -> clamped to interval_s ceiling.
+        (1000.0, 1100.0, 230.0, 230.0),
+        # Custom Gemini 240 s interval.
+        (1100.0, 1000.0, 240.0, 140.0),
+        # Sub-second test interval never exceeds interval_s.
+        (1005.0, 1000.0, 0.05, 0.05),
+        # Non-positive or non-finite interval fails safe to 0.0.
+        (1000.0, 950.0, 0.0, 0.0),
+        (1000.0, 950.0, -5.0, 0.0),
+        (1000.0, 950.0, float("nan"), 0.0),
+        (1000.0, 950.0, float("inf"), 0.0),
+        # Non-finite clock falls back to interval_s.
+        (float("nan"), 1000.0, 230.0, 230.0),
+        (1000.0, float("inf"), 230.0, 230.0),
+    ],
+)
+def test_in_turn_keepalive_sleep_s_anchors_to_turn_start(
+    now_monotonic: float,
+    last_turn_started: float | None,
+    interval_s: float,
+    expected: float,
+) -> None:
+    assert (
+        keepalive.in_turn_keepalive_sleep_s(
+            now_monotonic=now_monotonic,
+            last_turn_started=last_turn_started,
+            interval_s=interval_s,
+        )
+        == expected
+    )
+
+
+def test_in_turn_keepalive_sleep_s_default_interval_is_anthropic_5m() -> None:
+    assert (
+        keepalive.in_turn_keepalive_sleep_s(now_monotonic=1050.0, last_turn_started=1000.0) == 180.0
+    )
+    assert (
+        keepalive.in_turn_keepalive_sleep_s(now_monotonic=1050.0, last_turn_started=None) == 230.0
+    )
 
 
 def test_keepalive_module_preserves_import_isolation() -> None:
@@ -387,6 +445,8 @@ def test_keepalive_module_preserves_import_isolation() -> None:
         "model_id='gpt-5.4', context_tokens=200_000, cached_tokens=180_000, "
         "saver_active=False);"
         "assert d_gpt == keepalive.KeepaliveDecision(False, 'unsupported_model');"
+        "assert keepalive.in_turn_keepalive_sleep_s("
+        "now_monotonic=1050.0, last_turn_started=1000.0) == 180.0;"
         "print(json.dumps(sorted(sys.modules)))"
     )
     completed = subprocess.run(

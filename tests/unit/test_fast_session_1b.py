@@ -332,7 +332,7 @@ def test_zlib_compact_snapshot_roundtrip_legacy_compat_and_long_run_watermark(
     idx1 = ti.refresh_index(tmp_path, SID)
     assert idx1 is not None
     head = json.loads(ti.index_path(tmp_path, SID).read_text(encoding="utf-8"))
-    assert head["version"] == 13
+    assert head["version"] == ti.TRANSCRIPT_INDEX_VERSION
     assert head["store"]["encoding"] == "zlib"
     assert head["store"]["compact"] == 1
     assert idx1.scan.watermark_offset is not None
