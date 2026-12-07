@@ -8794,6 +8794,7 @@ def sessions_sync_command(args: argparse.Namespace) -> int:
     """``lop sessions sync`` — pull this device's replica of a peer's session."""
     import json as _json
 
+    from local_operator.i18n.keys import cli_sessions_sync as audit_text
     from local_operator.network import sync as sync_mod
 
     result = sync_mod.request_sync(
@@ -8810,6 +8811,15 @@ def sessions_sync_command(args: argparse.Namespace) -> int:
         f"{result.get('owner_device') or 'its owner'} "
         f"({result.get('bytes')} bytes, {result.get('mode')} of the transcript)."
     )
+    # Audit coverage describes the copy, not whether it succeeded. Preserve the
+    # ordinary success line and JSON contract; qualify only incomplete evidence.
+    match result.get("audit_status"):
+        case "degraded":
+            print(render_resolved(audit_text.audit_degraded(command="lop network status")))
+        case "unconfirmed":
+            print(render_resolved(audit_text.audit_unconfirmed()))
+        case "legacy":
+            print(render_resolved(audit_text.audit_legacy()))
     return 0
 
 

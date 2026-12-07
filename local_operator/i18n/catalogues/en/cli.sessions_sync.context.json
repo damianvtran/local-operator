@@ -1,0 +1,17 @@
+{
+  "cli.sessions_sync.audit_degraded": {
+    "role": "CLI success receipt note",
+    "tone": "factual, actionable",
+    "note": "A replica refresh succeeded, but the owner explicitly did not confirm durable audit coverage for at least one part. Some rows may already exist or appear late. The owner device holds the source conversation. Keep the command placeholder exactly once and next to the instruction to run it on the owner device; it is a literal CLI command, not prose."
+  },
+  "cli.sessions_sync.audit_legacy": {
+    "role": "CLI success receipt note",
+    "tone": "factual",
+    "note": "The owner sent no audit coverage information at all. This typically means an older build; do not claim the version is known, or that no audit rows exist."
+  },
+  "cli.sessions_sync.audit_unconfirmed": {
+    "role": "CLI success receipt note",
+    "tone": "factual",
+    "note": "There was not enough consistent or recognized evidence to confirm coverage. Unlike degraded, no known audit gap was reported; unlike legacy, the result cannot be explained by a completely absent status."
+  }
+}

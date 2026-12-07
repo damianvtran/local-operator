@@ -422,6 +422,15 @@ def is_legacy_local_attachment(directory: Path) -> bool:
     evidence reads cleanly and names a team. Any error reading these is
     ``False``.
     """
+    return _is_unbound_local_attachment(directory)
+
+
+def is_local_standalone_attachment(directory: Path, agent: str) -> bool:
+    """Verify the exact agent-only journal has no evidence of a mesh arrival."""
+    return bool(agent) and _is_unbound_local_attachment(directory, agent=agent)
+
+
+def _is_unbound_local_attachment(directory: Path, *, agent: str = "") -> bool:
     from local_operator.fork import FORK_BOUNDARY_NAME
     from local_operator.network.sync import replica_dir
     from local_operator.resume import read_session_attachment_evidence
@@ -436,7 +445,12 @@ def is_legacy_local_attachment(directory: Path) -> bool:
         if os.path.lexists(replica_dir(root, directory.name)):
             return False
         stored = read_session_attachment_evidence(directory)
-        if stored is None or not stored.team:
+        if stored is None:
+            return False
+        if agent:
+            if stored.team or stored.agent != agent:
+                return False
+        elif not stored.team:
             return False
         if _arrival_lineage(root, directory):
             return False
