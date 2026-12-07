@@ -76,15 +76,15 @@ EXPECTED = {
         "Reports you choose to send, such as a suspected exposed key or too much "
         "blocking. {org} admins see that a report of that kind was sent, and on "
         "which day, with no minimum group size. If you also share the admin view of "
-        "your timing, they see it with your name, email and time. No one at {org} "
-        "can open your report. Radient staff open a report only when you ask us for "
-        "help with it or the law requires it."
+        "your timing, they see who sent the report, with your name, email and exact "
+        "time. No one at {org} can open your report. Radient staff open a report only "
+        "when you ask us for help with it or the law requires it."
     ),
     "report_body": (
         "Only the kind of report is sent. Nothing from your work is attached. {org} "
         "admins see that a report of that kind was sent, and on which day, with no "
         "minimum group size. If you also share the admin view of your timing, they "
-        "see it with your name, email and time."
+        "see who sent the report, with your name, email and exact time."
     ),
     "prompt_visibility": (
         "Admins do not see your name. They see group totals only when at least 5 "
@@ -116,6 +116,15 @@ NAMED_FOOTERS = ("prompt_visibility_admin_share", "prompt_visibility_admin_share
 UNNAMED_FOOTERS = ("prompt_visibility", "prompt_visibility_posture")
 BULLET = EXPECTED["scope_admin_share"]
 
+#: The sentence audit finding A1 replaced. "they see it" has two candidate
+#: antecedents (Guard also "sends" the timing), so it could be read as the
+#: timing being shown with the name. The noun "the report" removes the choice.
+NAMED_REPORT_SENTENCE = (
+    "If you also share the admin view of your timing, "
+    "they see who sent the report, with your name, email and exact time."
+)
+RETIRED_REPORT_SENTENCE_TAIL = "they see it with"
+
 #: Phrases the inventory proved false, or that promised less than the data
 #: flow. No English value may carry them again (case-insensitive).
 FALSE_PHRASES = (
@@ -125,6 +134,8 @@ FALSE_PHRASES = (
     "let {org} admins see",
     "beyond that, admins see totals",
     "admins see totals",
+    # Audit finding A1: a pronoun that could be the timing, not the report.
+    "they see it with",
 )
 
 #: First 16 hex digits of the SHA-256 (UTF-8) of every locale's value for the
@@ -202,6 +213,44 @@ OLD_TRANSLATION_SHA256_PREFIX = {
         "report_body": "ce63be60b29128f0",
         "prompt_visibility": "dc3c7de085c031de",
         "prompt_visibility_posture": "bb10cbfd181f264c",
+    },
+}
+
+
+#: First 16 hex digits of the SHA-256 (UTF-8) of every locale's value for the two
+#: report slots as the first audited translation shipped them (they render
+#: "they see it with your name, email and time"). Audit finding A1 changed the
+#: English sentence, so those translations are now stale. The generator compares
+#: only the English hash, so a ledger row could be appended without anyone
+#: re-translating; this pins the meaning by content instead.
+SUPERSEDED_TRANSLATION_SHA256_PREFIX = {
+    "fr": {
+        "scope_reports": "056c8d4781d32e0a",
+        "report_body": "35959a62277a1345",
+    },
+    "es": {
+        "scope_reports": "7a5cbd4bd5511bac",
+        "report_body": "cdf6689d064ef9d4",
+    },
+    "zh-CN": {
+        "scope_reports": "c12f15279956126c",
+        "report_body": "a57e2b5f91b10c96",
+    },
+    "ru": {
+        "scope_reports": "b1df80db3459957e",
+        "report_body": "1ad95287d7c0d59b",
+    },
+    "vi": {
+        "scope_reports": "0cd26961f645dcf5",
+        "report_body": "96d38f960861dcde",
+    },
+    "ur": {
+        "scope_reports": "3084ada40445182f",
+        "report_body": "617900f631e03cad",
+    },
+    "hi": {
+        "scope_reports": "4b2e042f7f830224",
+        "report_body": "1aa28a667ff3b4b5",
     },
 }
 
@@ -288,6 +337,13 @@ def test_the_sidecar_briefs_the_translator_on_every_changed_slot() -> None:
         assert "maxCells" not in entry, slot
     assert "{org}" in sidecar["tui.guard.scope_admin_share"]["note"]
     assert "{org}" in sidecar["tui.guard.scope_reports"]["note"]
+    # The named-event sentence is briefed with its referent and the exact-time rule, so a
+    # translator cannot read "they see who sent the report" as being about the timing.
+    for slot in ("scope_reports", "report_body"):
+        note = sidecar[f"tui.guard.{slot}"]["note"]
+        assert "'they' = the {org} admins" in note, slot
+        assert "never the report's contents" in note or "never see the report's contents" in note
+        assert "exact time" in note, slot
 
 
 def test_no_english_value_carries_a_false_or_understated_promise() -> None:
@@ -315,9 +371,20 @@ def test_exact_time_is_claimed_for_security_events_only() -> None:
     assert BULLET.count("exact") == 1
     assert BULLET.endswith(" Events show the exact time.")
     assert "security event" in BULLET.partition("exact")[0]
+    # A report is a security event too: agent-server stamps it OccurredAt=now and the admin
+    # read shows that second with the name when the member shares the admin view
+    # (guard_report_service.go:745-760, guard_admin_observability.go:1983-1990). So the two
+    # report slots may say "exact time", but only inside the named-event sentence, and
+    # never anywhere that describes the step-by-step timing.
     for slot, text in EXPECTED.items():
-        if slot != "scope_admin_share":
-            assert "exact" not in text, slot
+        if slot == "scope_admin_share":
+            continue
+        if slot in ("scope_reports", "report_body"):
+            assert text.count("exact") == 1, slot
+            assert NAMED_REPORT_SENTENCE.endswith("exact time."), slot
+            assert NAMED_REPORT_SENTENCE in text, slot
+            continue
+        assert "exact" not in text, slot
 
 
 def test_the_bullet_names_who_sees_which_fields() -> None:
@@ -372,8 +439,10 @@ def test_the_reports_line_names_the_named_event_and_has_no_group_floor() -> None
     text = EXPECTED["scope_reports"]
     kind_and_day = "{org} admins see that a report of that kind was sent, and on which day, "
     assert kind_and_day + "with no minimum group size." in text
-    named = "If you also share the admin view of your timing, "
-    assert named + "they see it with your name, email and time." in text
+    assert NAMED_REPORT_SENTENCE in text
+    # The noun, not a pronoun: "they see it" could refer to the timing.
+    assert RETIRED_REPORT_SENTENCE_TAIL not in text
+    assert "exact time" in NAMED_REPORT_SENTENCE
     # The last two sentences are unchanged from the audited text: translators keep them.
     assert text.endswith(
         "No one at {org} can open your report. Radient staff open a report only when you ask us "
@@ -396,7 +465,8 @@ def test_the_report_card_no_longer_promises_counts_only() -> None:
     reports = EXPECTED["scope_reports"]
     shared = reports.split("No one at {org}")[0].partition("blocking. ")[2].strip()
     assert shared.startswith("{org} admins see that a report") and shared in text
-    assert text.endswith("they see it with your name, email and time.")
+    assert text.endswith(NAMED_REPORT_SENTENCE)
+    assert RETIRED_REPORT_SENTENCE_TAIL not in text
     assert "with no minimum group size." in text
 
 
@@ -534,6 +604,15 @@ def test_no_locale_still_ships_the_pre_correction_translation(locale: str, slot:
         f"{locale} tui.guard.{slot} still carries the pre-correction translation: it needs an "
         "independent re-translation and audit (docs/I18N.md) before this can ship"
     )
+    # The two report slots were translated once already, from the sentence audit finding A1
+    # replaced. That translation is stale too, and only a new one clears this.
+    superseded = SUPERSEDED_TRANSLATION_SHA256_PREFIX.get(locale, {}).get(slot)
+    if superseded is not None:
+        assert not digest.startswith(superseded), (
+            f"{locale} tui.guard.{slot} still carries the translation of 'they see it with your "
+            "name, email and time': re-translate 'they see who sent the report, with your name, "
+            "email and exact time' and re-audit it (docs/I18N.md, audit finding A1)"
+        )
     assert value != EXPECTED[slot], f"{locale} {slot} is untranslated English"
 
 
