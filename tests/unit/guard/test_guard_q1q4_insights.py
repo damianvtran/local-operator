@@ -6127,9 +6127,7 @@ def test_radient_client_and_guard_tool_update_advisory_end_to_end(
     assert redir_exc.value.code == "unexpected_redirect"
     guard_server.put_redirects.pop("/v1/guard/me/advisories/state")
 
-    guard_server.put_redirects["/v1/guard/insights/advisories/state"] = (
-        "https://evil.example/steal"
-    )
+    guard_server.put_redirects["/v1/guard/insights/advisories/state"] = "https://evil.example/steal"
     with pytest.raises(APIError) as redir_exc2:
         client.update_guard_insights_advisory_state(
             ORG_A,
@@ -6139,6 +6137,22 @@ def test_radient_client_and_guard_tool_update_advisory_end_to_end(
         )
     assert redir_exc2.value.code == "unexpected_redirect"
     guard_server.put_redirects.pop("/v1/guard/insights/advisories/state")
+
+    # Reject bool snooze_days directly on RadientClient (R-minor 1).
+    before_bool_puts = len(guard_server.put_requests)
+    with pytest.raises(ValueError, match="snooze_days"):
+        client.update_guard_me_advisory_state(
+            ORG_A, advisory_code="low_cache_hit_rate", status="dismissed", snooze_days=True
+        )
+    with pytest.raises(ValueError, match="snooze_days"):
+        client.update_guard_insights_advisory_state(
+            ORG_A,
+            scope="org",
+            advisory_code="org_guardrails_weakened",
+            status="dismissed",
+            snooze_days=False,
+        )
+    assert len(guard_server.put_requests) == before_bool_puts
 
     # 2. Admin tool: org scope inferred from org advisory code (single admin org ORG_A).
     res_org = _run_tool(
@@ -6382,7 +6396,7 @@ def test_guard_tool_advisory_state_prose_formatting_across_all_views() -> None:
     assert "Advisory status counts: active=1, acknowledged=1, addressed=1, dismissed=1" in diag_txt
     assert "[RESURFACED from dismissed]" in diag_txt
 
-    # 4. Hostile state fields cannot forge bracket tags or unquoted timestamps.
+    # 4. Hostile state fields cannot forge tags or unquoted timestamps (incl. Unicode digits).
     hostile = [
         {
             "code": "low_cache_hit_rate",
@@ -6406,11 +6420,119 @@ def test_guard_tool_advisory_state_prose_formatting_across_all_views() -> None:
                 "expires_at": "2026-12-21] INJECT",
             },
         },
+        {
+            "code": "stale_teams_or_skills",
+            "severity": "low",
+            "title": "Unicode Digits",
+            "state": {
+                "status": "dismissed",
+                "expires_at": "\u0662\u0660\u0662\u0666-\u0661\u0662-\u0663\u0661T00:00:00Z",
+                "updated_at": "\u0662\u0660\u0662\u0666-\u0661\u0662-\u0660\u0667T00:00:00Z",
+            },
+        },
+        {
+            "code": "cache_breaking_detected",
+            "severity": "low",
+            "title": "Offset Nano TS",
+            "state": {
+                "status": "dismissed",
+                "expires_at": "2026-12-21T12:34:56.123456789+05:30",
+                "updated_at": "2026-12-07T12:34:56.123456789+05:30",
+            },
+        },
     ]
     hostile_txt = "\n".join(guard_tool._format_advisories(hostile))
-    assert "[RESURFACED] \"Cache\" [low_cache_hit_rate]" in hostile_txt
+    assert '[RESURFACED] "Cache" [low_cache_hit_rate]' in hostile_txt
     assert "prior_status" not in hostile_txt and "bad_reason" not in hostile_txt
     assert "spoofed" not in hostile_txt
     assert 'at="2026-12-07] INJECT"' in hostile_txt
     assert '[DISMISSED] "Latency" [high_p95_latency]' in hostile_txt
-    assert "until 2026-12-21" not in hostile_txt
+    assert '[DISMISSED] "Unicode Digits" [stale_teams_or_skills]' in hostile_txt
+    assert 'at="\u0662\u0660\u0662\u0666-\u0661\u0662-\u0660\u0667T00:00:00Z"' in hostile_txt
+    assert '[DISMISSED until 2026-12-21] "Offset Nano TS" [cache_breaking_detected]' in hostile_txt
+    assert "at=2026-12-07T12:34:56.123456789+05:30" in hostile_txt
+
+
+def test_dispatch_to_guard_telemetry_never_bills_mock_or_unreceipted_openai_compatible() -> None:
+    """End-to-end S-3 regression: test/noop and unreceipted openai-compatible stay unknown."""
+
+    from local_operator.harness.types import ModelSpec, StreamUsageEvent
+    from local_operator.providers.failover import _stamp_serving_spec
+
+    # 1. openai-compatible without receipt -> not_tracked -> Guard unknown (no billed_usd_cost).
+    oc_spec = ModelSpec(provider="openai-compatible", model_id="local-qwen")
+    oc_no_rcpt = _stamp_serving_spec(
+        StreamUsageEvent(usage=Usage(input_tokens=500, output_tokens=100, estimated_usd_cost=0.15)),
+        oc_spec,
+        access=None,
+    )
+    assert isinstance(oc_no_rcpt, StreamUsageEvent)
+    assert oc_no_rcpt.usage.billing_basis == "not_tracked"
+    oc_turn = diag.extract_turn_telemetry(new_messages=[SimpleNamespace(usage=oc_no_rcpt.usage)])
+    assert oc_turn["billing_mode"] == "unknown"
+    assert "billed_usd_cost" not in oc_turn
+    assert "subscription_usd_cost" not in oc_turn
+
+    # Even if manually stamped billed without a receipt, openai-compatible stays unknown.
+    oc_manual = diag.extract_turn_telemetry(
+        new_messages=[
+            SimpleNamespace(
+                usage=Usage(
+                    provider="openai-compatible",
+                    billing_basis="billed",
+                    usd_cost=None,
+                    estimated_usd_cost=0.15,
+                )
+            )
+        ]
+    )
+    assert oc_manual["billing_mode"] == "unknown"
+    assert "billed_usd_cost" not in oc_manual
+
+    # 2. openai-compatible WITH an actual provider receipt -> billed.
+    oc_with_rcpt = _stamp_serving_spec(
+        StreamUsageEvent(usage=Usage(input_tokens=500, output_tokens=100, usd_cost=0.15)),
+        oc_spec,
+        access=None,
+    )
+    assert isinstance(oc_with_rcpt, StreamUsageEvent)
+    assert oc_with_rcpt.usage.billing_basis == "billed"
+    oc_billed_turn = diag.extract_turn_telemetry(
+        new_messages=[SimpleNamespace(usage=oc_with_rcpt.usage)]
+    )
+    assert oc_billed_turn["billing_mode"] == "billed"
+    assert oc_billed_turn["billed_usd_cost"] == pytest.approx(0.15)
+
+    # 3. Mock providers (test, noop) NEVER classify as billed (even with receipt or manual stamp).
+    for mock_prov in ("test", "noop"):
+        m_spec = ModelSpec(provider=mock_prov, model_id="mock-model")
+        m_stamped = _stamp_serving_spec(
+            StreamUsageEvent(
+                usage=Usage(
+                    input_tokens=100, output_tokens=20, usd_cost=0.25, estimated_usd_cost=0.25
+                )
+            ),
+            m_spec,
+            access=None,
+        )
+        assert isinstance(m_stamped, StreamUsageEvent)
+        assert m_stamped.usage.billing_basis == "not_tracked"
+        m_turn = diag.extract_turn_telemetry(new_messages=[SimpleNamespace(usage=m_stamped.usage)])
+        assert m_turn["billing_mode"] == "unknown"
+        assert "billed_usd_cost" not in m_turn
+        assert "subscription_usd_cost" not in m_turn
+
+        m_forced = diag.extract_turn_telemetry(
+            new_messages=[
+                SimpleNamespace(
+                    usage=Usage(
+                        provider=mock_prov,
+                        billing_basis="billed",
+                        usd_cost=0.25,
+                        estimated_usd_cost=0.25,
+                    )
+                )
+            ]
+        )
+        assert m_forced["billing_mode"] == "unknown"
+        assert "billed_usd_cost" not in m_forced

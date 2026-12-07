@@ -96,7 +96,7 @@ _ADMIN_ONLY_FIELDS = (
     "limit",
 )
 
-_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_DAY_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 _PROVIDER_HARNESS_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
 _MODEL_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,95}$")
 _TEAM_RE = re.compile(r"^[a-zA-Z0-9 _.-]{1,64}$")
@@ -157,17 +157,22 @@ _ADVISORY_RESURFACE_REASONS = frozenset(
 )
 _ADVISORY_SOURCES = frozenset({"console", "lop", "mcp"})
 _ISO_TS_RE = re.compile(
-    r"^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2}))?$"
+    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}"
+    r"(?:T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?(?:Z|[+-][0-9]{2}:[0-9]{2}))?$"
 )
+# Secret-shape markers complementing ``local_operator.redaction_shapes.scrub_secrets``
+# for outbound ``update_advisory`` notes (S-1): Radient keys (``rad_...``) and
+# single-line PEM headers (``-----BEGIN ...``) without false-positiving on English
+# words like ``radient`` or ``upgrade``.
+_RADIENT_SECRET_RE = re.compile(r"(?<![A-Za-z0-9_])rad_[A-Za-z0-9_-]{8,}", re.ASCII)
+_PEM_HEADER_RE = re.compile(r"-----BEGIN\s+", re.ASCII | re.IGNORECASE)
 
 _MAX_ADVISORY_NOTE_LEN = 280
 _MAX_ADVISORY_NOTE_BYTES = 1024
 # Mirrors agent-server ValidSafeSingleLineText / ValidNotificationRuleName (S-7):
 # reject Unicode BiDi override/isolate marks and BOM/zero-width spoofing runes.
 _FORBIDDEN_TEXT_CODEPOINTS: frozenset[int] = frozenset(
-    {0x061C, 0x200E, 0x200F, 0xFEFF}
-    | set(range(0x202A, 0x202F))
-    | set(range(0x2066, 0x206A))
+    {0x061C, 0x200E, 0x200F, 0xFEFF} | set(range(0x202A, 0x202F)) | set(range(0x2066, 0x206A))
 )
 
 # Closed 25-code advisory catalog mirrored from agent-server guard_advisories.go:
@@ -238,12 +243,25 @@ AdvisoryScopeLiteral = Literal["me", "org", "member"]
 
 
 def _has_forbidden_note_char(text: str) -> bool:
-    """True if ``text`` contains any control, line/paragraph separator, or BiDi/BOM char."""
+    """True if ``text`` has any Unicode ``C*`` (control/format/tag/BiDi/BOM) or ``Zl``/``Zp``."""
 
     for ch in text:
-        if unicodedata.category(ch) in ("Cc", "Zl", "Zp") or ord(ch) in _FORBIDDEN_TEXT_CODEPOINTS:
+        cat = unicodedata.category(ch)
+        if cat[0] == "C" or cat in ("Zl", "Zp") or ord(ch) in _FORBIDDEN_TEXT_CODEPOINTS:
             return True
     return False
+
+
+def _note_contains_secret_shape(text: str) -> bool:
+    """True if ``text`` carries a credential/token/DSN/PEM shape that must never leave the host."""
+
+    if not text:
+        return False
+    if _RADIENT_SECRET_RE.search(text) is not None or _PEM_HEADER_RE.search(text) is not None:
+        return True
+    from local_operator.redaction_shapes import scrub_secrets
+
+    return scrub_secrets(text) != text
 
 
 DetectionCategoryLiteral = Literal[
@@ -474,6 +492,11 @@ class GuardParams(BaseModel):
             raise ValueError(f"note must be at most {_MAX_ADVISORY_NOTE_LEN} characters")
         if len(trimmed.encode("utf-8")) > _MAX_ADVISORY_NOTE_BYTES:
             raise ValueError(f"note must be at most {_MAX_ADVISORY_NOTE_BYTES} UTF-8 bytes")
+        if _note_contains_secret_shape(trimmed):
+            # Never echo the rejected note value back into validation error text (S-1).
+            raise ValueError(
+                "note must not contain secrets, credentials, API keys, tokens, or private keys"
+            )
         return trimmed
 
     @field_validator("snooze_days", mode="before")
@@ -588,9 +611,7 @@ def _safe_text(value: Any, *, cap: int = _TEXT_CAP) -> str:
 
     raw = "" if value is None else str(value)
     flat = "".join(
-        " "
-        if unicodedata.category(ch)[0] == "C" or ord(ch) in _FORBIDDEN_TEXT_CODEPOINTS
-        else ch
+        " " if unicodedata.category(ch)[0] == "C" or ord(ch) in _FORBIDDEN_TEXT_CODEPOINTS else ch
         for ch in raw
     )
     flat = " ".join(flat.split())
@@ -661,12 +682,28 @@ def _schema(admin: bool) -> dict[str, Any]:
     return schema
 
 
+# Positive allowlist of read-only / local-draft-only Guard actions (S-4): any
+# mutating, missing, or future unrecognized action fails closed to ``"write"``.
+_READ_ONLY_ACTIONS: frozenset[str] = frozenset(
+    {
+        "status",
+        "report_draft",
+        "my_insights",
+        "open_insights",
+        "security_events",
+        "usage_adoption",
+        "diagnostics",
+        "traces",
+        "notification_rules",
+    }
+)
+
+
 def _guard_call_approval_tier(args: dict[str, Any]) -> Literal["read", "write", "exec"]:
-    return (
-        "write"
-        if (isinstance(args, Mapping) and args.get("action") == "update_advisory")
-        else "read"
-    )
+    if not isinstance(args, Mapping):
+        return "write"
+    action = args.get("action")
+    return "read" if (isinstance(action, str) and action in _READ_ONLY_ACTIONS) else "write"
 
 
 def _gate() -> tuple[bool, bool]:
@@ -736,9 +773,7 @@ def _sanitize_data(value: Any, *, depth: int = 0, text_cap: int = _TEXT_CAP) -> 
             _safe_text(k, cap=64): _sanitize_data(
                 v,
                 depth=depth + 1,
-                text_cap=_MAX_ADVISORY_NOTE_LEN
-                if str(k).strip().lower() == "note"
-                else _TEXT_CAP,
+                text_cap=_MAX_ADVISORY_NOTE_LEN if str(k).strip().lower() == "note" else _TEXT_CAP,
             )
             for k, v in list(value.items())[:100]
             if str(k).strip().lower() not in _SECRET_DETAIL_KEYS
@@ -1010,7 +1045,7 @@ def _format_advisory_state_tag(state: Any) -> str:
     if status == "addressed":
         return "[ADDRESSED]"
     if status == "dismissed":
-        expires_at = _safe_text(state.get("expires_at") or "", cap=32)
+        expires_at = _safe_text(state.get("expires_at") or "", cap=40)
         if expires_at and _ISO_TS_RE.fullmatch(expires_at):
             return f"[DISMISSED until {expires_at[:10]}]"
         return "[DISMISSED]"
@@ -1089,7 +1124,7 @@ def _format_advisories(
             source_raw = _safe_text(state.get("updated_by_source") or "", cap=24).lower()
             if source_raw in _ADVISORY_SOURCES:
                 state_bits.append(f"via={source_raw}")
-            updated_at = _safe_text(state.get("updated_at") or "", cap=32)
+            updated_at = _safe_text(state.get("updated_at") or "", cap=40)
             if updated_at:
                 ts_disp = (
                     updated_at
@@ -1253,7 +1288,7 @@ def _format_advisory_state_update(org_name: str, data: Mapping[str, Any]) -> str
             else json.dumps(target_acct, ensure_ascii=False)
         )
         meta.append(f"target_account_id={acct_disp}")
-    expires_at = _safe_text(data.get("expires_at") or "", cap=32)
+    expires_at = _safe_text(data.get("expires_at") or "", cap=40)
     if expires_at:
         exp_disp = (
             expires_at
@@ -1261,7 +1296,7 @@ def _format_advisory_state_update(org_name: str, data: Mapping[str, Any]) -> str
             else json.dumps(expires_at, ensure_ascii=False)
         )
         meta.append(f"expires_at={exp_disp}")
-    updated_at = _safe_text(data.get("updated_at") or "", cap=32)
+    updated_at = _safe_text(data.get("updated_at") or "", cap=40)
     if updated_at:
         ts_disp = (
             updated_at
@@ -1983,11 +2018,7 @@ def _call_insights_api(
                 "Guard notification rules are not supported by this server version yet.",
                 details={"action": action, "tenant": tenant, "code": "guard_unsupported_server"},
             )
-        if (
-            action == "update_advisory"
-            and status_code == 404
-            and not raw_code.startswith("guard_")
-        ):
+        if action == "update_advisory" and status_code == 404 and not raw_code.startswith("guard_"):
             return _error(
                 tool_call_id,
                 TOOL_NAME,

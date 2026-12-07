@@ -138,16 +138,21 @@ def test_member_schema_has_no_analytics_and_recommends_self_reporting(
     assert tool.approval_tier == "read"
     assert tool.call_approval_tier is not None
     assert tool.call_approval_tier({"action": "update_advisory"}) == "write"
+    assert tool.call_approval_tier({"action": "future_mutating_action"}) == "write"
+    assert tool.call_approval_tier({}) == "write"
+    assert tool.call_approval_tier(None) == "write"  # type: ignore[arg-type]
     for read_action in (
         "status",
         "report_draft",
         "my_insights",
+        "open_insights",
         "security_events",
+        "usage_adoption",
         "diagnostics",
         "traces",
+        "notification_rules",
     ):
         assert tool.call_approval_tier({"action": read_action}) == "read"
-    assert tool.call_approval_tier({}) == "read"
 
     actions = tool.parameters["properties"]["action"]["enum"]
     assert actions == ["status", "report_draft", "my_insights", "update_advisory"]
@@ -175,9 +180,9 @@ def test_member_schema_has_no_analytics_and_recommends_self_reporting(
         "snooze_days",
     }
     scope_prop = tool.parameters["properties"]["scope"]
-    scope_enum = scope_prop.get("enum") or next(
-        b for b in scope_prop["anyOf"] if "enum" in b
-    )["enum"]
+    scope_enum = (
+        scope_prop.get("enum") or next(b for b in scope_prop["anyOf"] if "enum" in b)["enum"]
+    )
     assert scope_enum == ["me"]
     code_prop = tool.parameters["properties"]["advisory_code"]
     code_enum = code_prop.get("enum") or next(b for b in code_prop["anyOf"] if "enum" in b)["enum"]
@@ -216,9 +221,9 @@ def test_admin_schema_adds_open_insights(root: Path, monkeypatch: pytest.MonkeyP
         assert admin_action in tool.description
     assert "update_advisory" in enum_actions
     scope_prop = tool.parameters["properties"]["scope"]
-    scope_enum = scope_prop.get("enum") or next(
-        b for b in scope_prop["anyOf"] if "enum" in b
-    )["enum"]
+    scope_enum = (
+        scope_prop.get("enum") or next(b for b in scope_prop["anyOf"] if "enum" in b)["enum"]
+    )
     assert scope_enum == ["me", "org", "member"]
     code_prop = tool.parameters["properties"]["advisory_code"]
     code_enum = code_prop.get("enum") or next(b for b in code_prop["anyOf"] if "enum" in b)["enum"]
@@ -511,6 +516,9 @@ def test_update_advisory_local_validation_and_role_guards(
         "\t",
         "\x00",
         "\x1b",
+        "\u00ad",
+        "\u200b",
+        "\u2060",
         "\u2028",
         "\u2029",
         "\u061c",
@@ -521,6 +529,8 @@ def test_update_advisory_local_validation_and_role_guards(
         "\u202e",
         "\u2066",
         "\u2069",
+        "\U000e0001",
+        "\U000e0041",
     ):
         res = _run(
             {
@@ -531,6 +541,43 @@ def test_update_advisory_local_validation_and_role_guards(
             }
         )
         assert res.is_error, f"should reject U+{ord(bad_char):04X}"
+
+    # Secret-like outbound notes rejected without echoing the rejected secret (S-1).
+    synthetic_secrets = (
+        "-".join(["sk", "ant", "api03", "0123456789abcdef0123456789abcdef"]),
+        "_".join(["ghp", "0123456789abcdef0123456789abcdef0123"]),
+        "postgres://" + "admin:s3cr3tp4ss@db.internal:5432/prod",
+        "Bearer " + "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123def456",
+        "_".join(["rad", "live", "9876543210abcdef"]),
+        "-----BEGIN " + "PRIVATE KEY-----",
+    )
+    for leaked in synthetic_secrets:
+        res = _run(
+            {
+                "action": "update_advisory",
+                "advisory_code": "credential_exposure_reported",
+                "status": "addressed",
+                "note": f"Rotated leaked value {leaked}",
+            }
+        )
+        assert res.is_error, f"should reject secret shape: {leaked[:12]}"
+        err_text = _text(res)
+        assert "secret" in err_text.lower()
+        assert leaked not in err_text
+
+    # Benign triage notes (including English words containing "rad" and 40-char git SHAs) pass.
+    for safe_note in (
+        "Rotated key and completed radient upgrade for org skills",
+        "Fixed in commit 0123456789abcdef0123456789abcdef01234567",
+        "Tracked in JIRA-1234; expected during CI migration",
+    ):
+        parsed = guard_tool.GuardParams(
+            action="update_advisory",
+            advisory_code="low_cache_hit_rate",
+            status="acknowledged",
+            note=safe_note,
+        )
+        assert parsed.note == safe_note
 
     # Scope / code / account_id mismatches rejected locally.
     assert _run(

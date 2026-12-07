@@ -170,6 +170,10 @@ def inference_billing_labels(
     provider = str(provider or "").strip().lower()
     if provider in LOCAL_BILLING_PROVIDER_IDS:
         return BASIS_NOT_TRACKED, "local"
+    if provider in {"test", "noop"}:
+        return BASIS_NOT_TRACKED, "none"
+    if provider == "openai-compatible" and usd_cost is None:
+        return BASIS_NOT_TRACKED, "none"
     plan = (
         provider in PLAN_ONLY_PROVIDER_IDS
         or (credential_kind == "oauth" and provider in SUBSCRIPTION_OAUTH_PROVIDER_IDS)

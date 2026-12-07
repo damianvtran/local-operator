@@ -44,6 +44,7 @@ _CACHED_CLIENT_VERSION: str | None = None
 _LOCAL_PROVIDERS: Final = frozenset(
     {"ollama", "lmstudio", "vllm", "llamacpp", "llama-cpp", "local"}
 )
+_MOCK_PROVIDERS: Final = frozenset({"test", "noop"})
 _FALLBACK_NO_BREAK_CACHE_TYPES: Final = frozenset(
     {"baseline", "unchanged", "unchanged_block_tail", "pending"}
 )
@@ -776,17 +777,18 @@ def _classify_usage_billing_basis(raw_basis: Any, provider: str, receipt: float 
 
     Precedence:
     1. Self-hosted local providers → ``"local"`` ($0, never cloud spend).
-    2. Strictly API-billed providers → ``"billed"`` (never subscription/unknown,
+    2. Mock/synthetic providers (``test``, ``noop``) → ``"unknown"`` (never billed).
+    3. Strictly API-billed providers → ``"billed"`` (never subscription/unknown,
        even when auth is cloud OAuth/SA or pricing came from the catalogue).
-    3. Plan-only providers → ``"subscription"``.
-    4. Explicit ``subscription`` / ``subscription_api_equivalent`` stamp → ``"subscription"``.
-    5. Explicit ``billed`` stamp → ``"billed"`` (catalogue-priced direct API calls
-       have no provider receipt yet still represent metered API usage).
-    6. Everything else (``estimated``, ``not_tracked``, or unset on dual-mode /
+    4. Plan-only providers → ``"subscription"``.
+    5. Explicit ``subscription`` / ``subscription_api_equivalent`` stamp → ``"subscription"``.
+    6. Explicit ``billed`` stamp → ``"billed"`` (catalogue-priced direct API calls
+       have no provider receipt yet still represent metered API usage; generic
+       ``openai-compatible`` gateways require a provider ``receipt`` to classify as
+       ``"billed"`` because they may front local self-hosted servers).
+    7. Everything else (``estimated``, ``not_tracked``, or unset on dual-mode /
        unknown providers) → ``"unknown"`` so costs stay honestly unattributed.
     """
-
-    del receipt  # Direct API providers price via catalogue without a provider receipt.
 
     from local_operator.providers.registry import (
         API_ONLY_PROVIDER_IDS,
@@ -801,6 +803,8 @@ def _classify_usage_billing_basis(raw_basis: Any, provider: str, receipt: float 
     prov_key = provider.strip().lower() if isinstance(provider, str) else ""
     if prov_key in _LOCAL_PROVIDERS:
         return "local"
+    if prov_key in _MOCK_PROVIDERS:
+        return "unknown"
     if prov_key in API_ONLY_PROVIDER_IDS:
         return "billed"
     if prov_key in PLAN_ONLY_PROVIDER_IDS:
@@ -812,6 +816,8 @@ def _classify_usage_billing_basis(raw_basis: Any, provider: str, receipt: float 
     if isinstance(raw_basis, str) and raw_basis.strip().lower().replace("-", "_") == "subscription":
         return "subscription"
     if norm == BASIS_BILLED:
+        if prov_key == "openai-compatible" and receipt is None:
+            return "unknown"
         return "billed"
     return "unknown"
 

@@ -1921,7 +1921,9 @@ class RadientClient:
         if note is not None:
             payload["note"] = note
         if snooze_days is not None:
-            payload["snooze_days"] = int(snooze_days)
+            if isinstance(snooze_days, bool) or not isinstance(snooze_days, int):
+                raise ValueError("snooze_days must be an integer")
+            payload["snooze_days"] = snooze_days
         return self._guard_call(
             "PUT",
             "me/advisories/state",
@@ -1953,7 +1955,9 @@ class RadientClient:
         if note is not None:
             payload["note"] = note
         if snooze_days is not None:
-            payload["snooze_days"] = int(snooze_days)
+            if isinstance(snooze_days, bool) or not isinstance(snooze_days, int):
+                raise ValueError("snooze_days must be an integer")
+            payload["snooze_days"] = snooze_days
         return self._guard_call(
             "PUT",
             "insights/advisories/state",

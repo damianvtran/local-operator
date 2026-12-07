@@ -302,3 +302,28 @@ def test_provider_billing_sets_are_disjoint():
     assert API_ONLY_PROVIDER_IDS.isdisjoint(SUBSCRIPTION_OAUTH_PROVIDER_IDS)
     assert API_ONLY_PROVIDER_IDS.isdisjoint(LOCAL_BILLING_PROVIDER_IDS)
     assert SUBSCRIPTION_OAUTH_PROVIDER_IDS.isdisjoint(LOCAL_BILLING_PROVIDER_IDS)
+
+
+@pytest.mark.parametrize("provider", ["test", "noop"])
+@pytest.mark.parametrize("kind", ["oauth", "api_key", None])
+def test_mock_providers_label_not_tracked_none(provider, kind):
+    assert inference_billing_labels(provider, None, credential_kind=kind) == (
+        "not_tracked",
+        "none",
+    )
+    assert inference_billing_labels(provider, 0.25, credential_kind=kind) == (
+        "not_tracked",
+        "none",
+    )
+
+
+@pytest.mark.parametrize("kind", ["oauth", "api_key", None])
+def test_openai_compatible_only_bills_with_provider_receipt(kind):
+    assert inference_billing_labels("openai-compatible", None, credential_kind=kind) == (
+        "not_tracked",
+        "none",
+    )
+    assert inference_billing_labels("openai-compatible", 0.15, credential_kind=kind) == (
+        "billed",
+        "provider_reported",
+    )
