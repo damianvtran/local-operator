@@ -476,30 +476,75 @@ RED_FULL = jobs(
 IN_FLIGHT = jobs(("precondition", "success"), ("test (3.12, 0)", None))
 
 
-def hourly(serve, tmp_path, runs, job_map=None):
+def hourly(serve, tmp_path, runs, job_map=None, extra_routes=None):
     routes = {FULL: {"workflow_runs": runs}}
     for rid, body in (job_map or {}).items():
         routes[attempt(rid)] = body
+    if extra_routes:
+        routes.update(extra_routes)
     code, out, o = cli(serve(routes), tmp_path, *HOURLY, "--run-id", str(ME))
     assert code == 0, out
     return o["superseded"], out
 
 
+#: Non-bump release commit (touches CHANGELOG.md, so push always runs full matrix).
+NON_BUMP_RELEASE_COMMIT = {
+    "sha": SHA,
+    "commit": {"message": "chore(release): prepare 1.0"},
+    "parents": [{"sha": "d" * 40}],
+    "files": [{"filename": "CHANGELOG.md", "patch": "@@ -1 +1 @@\n-a\n+b"}],
+}
+
+#: Live 6-shard 3.13 + 2-shard Linux push (full batch fallback, in progress).
+IN_FLIGHT_FULL_BATCH = jobs(
+    ("changes", "success"),
+    ("precondition", "success"),
+    ("test (3.13, 0)", None),
+    ("test (3.13, 1)", None),
+    ("test (3.13, 2)", None),
+    ("test (3.13, 3)", None),
+    ("test (3.13, 4)", None),
+    ("test (3.13, 5)", None),
+    ("tui-e2e (ubuntu-latest, 0)", None),
+    ("tui-e2e (ubuntu-latest, 1)", None),
+)
+
+
 @pytest.mark.parametrize(
-    ("runs", "job_map"),
+    ("runs", "job_map", "extra_routes"),
     [
-        ([full_run(1)], {1: GREEN_FULL}),
+        ([full_run(1)], {1: GREEN_FULL}, None),
         (
             [full_run(1, conclusion="failure")],
             {1: RED_FULL},
+            None,
         ),  # a red verdict is not re-proved hourly
-        ([full_run(1, status="in_progress")], {1: IN_FLIGHT}),
-        ([full_run(1, status="queued")], {1: jobs()}),  # older schedule run still deciding
-        ([full_run(1, status="queued", event="push", msg="chore(release): bump")], {1: jobs()}),
+        ([full_run(1, status="in_progress")], {1: IN_FLIGHT}, None),
+        (
+            [full_run(1, status="in_progress", event="workflow_dispatch")],
+            {1: jobs(("precondition", "success"), ("test (3.13, 0)", None))},
+            None,
+        ),
+        (
+            [full_run(1, status="in_progress", event="push", msg="chore(release): 1.0")],
+            {1: IN_FLIGHT},
+            None,
+        ),
+        (
+            [full_run(1, status="in_progress", event="push", msg="chore(release): bump")],
+            {1: IN_FLIGHT_FULL_BATCH},
+            None,
+        ),
+        ([full_run(1, status="queued")], {1: jobs()}, None),  # older schedule run still deciding
+        (
+            [full_run(1, status="queued", event="push", msg="chore(release): prepare 1.0")],
+            {1: jobs()},
+            {f"/repos/{REPO}/commits/{SHA}": NON_BUMP_RELEASE_COMMIT},
+        ),
     ],
 )
-def test_hourly_skips_a_tip_already_covered(serve, tmp_path, runs, job_map):
-    superseded, out = hourly(serve, tmp_path, runs, job_map)
+def test_hourly_skips_a_tip_already_covered(serve, tmp_path, runs, job_map, extra_routes):
+    superseded, out = hourly(serve, tmp_path, runs, job_map, extra_routes)
     assert superseded == "true" and "HOURLY SKIP" in out
 
 
@@ -515,6 +560,18 @@ def test_hourly_skips_a_tip_already_covered(serve, tmp_path, runs, job_map):
             {ME + 1: jobs()},
         ),  # NEWER deciding run: no mutual wait
         ([full_run(1, status="queued", event="push")], {1: jobs()}),  # ordinary push will batch
+        (
+            [full_run(1, status="queued", event="push", msg="chore(release): bump")],
+            {1: jobs()},
+        ),  # commit API 404 -> cannot prove non-bump full push -> run in full
+        (
+            [full_run(1, status="in_progress")],
+            {1: BATCHED},
+        ),  # earlier hourly already skipped its matrix, not yet flipped to completed
+        (
+            [full_run(1, status="in_progress")],
+            {1: jobs(("precondition", "failure"))},
+        ),  # precondition already failed
         ([full_run(1, event="pull_request")], {1: GREEN_FULL}),  # a PR run tests a merge ref
         ([full_run(ME)], {ME: GREEN_FULL}),  # never counts itself
         ([full_run(1)], {}),  # jobs API 404: unknown -> full
@@ -1100,6 +1157,116 @@ def test_one_shard_incremental_run_is_not_treated_as_full_batch_verdict(serve, t
     }
     code, _, o = cli(serve(routes), tmp_path, *PUSH)
     assert (code, o["ok"], o["release_bump_skip"]) == (0, "true", "false")
+
+
+@pytest.mark.parametrize(
+    "live_subset",
+    [
+        # Live 1-shard unit-only release_bump_tiered (exact v0.118.22 / #4920 shape)
+        jobs(
+            ("changes", "success"),
+            ("precondition", "success"),
+            ("test (3.13, 0)", None),
+            ("tui-e2e", "skipped"),
+        ),
+        # Live 2-shard unit + 1-shard e2e release_bump_tiered
+        jobs(
+            ("changes", "success"),
+            ("precondition", "success"),
+            ("test (3.13, 0)", None),
+            ("test (3.13, 1)", None),
+            ("tui-e2e (ubuntu-latest, 0)", None),
+        ),
+        # Live e2e-only 1-shard release_bump_tiered
+        jobs(
+            ("changes", "success"),
+            ("precondition", "success"),
+            ("test", "skipped"),
+            ("tui-e2e (ubuntu-latest, 0)", None),
+        ),
+        # Live push whose expanded full-batch shards were already cancelled
+        jobs(
+            ("changes", "success"),
+            ("precondition", "success"),
+            ("test (3.12, 0)", "cancelled"),
+        ),
+    ],
+)
+def test_live_incremental_release_bump_push_does_not_trigger_hourly_skip(
+    serve, tmp_path, live_subset
+):
+    """In-progress 1-2 shard release_bump_tiered pushes must never suppress the 6h batch."""
+    run = full_run(
+        1,
+        status="in_progress",
+        event="push",
+        msg="chore(release): bump version to 0.118.22 (#4920)",
+    )
+    # Even with rid < ME and a release subject, expanded incremental shards must
+    # neither match live batch coverage nor fall through to the deciding branch.
+    extra = {
+        f"/repos/{REPO}/commits/{SHA}": _bump_commit(
+            subject="chore(release): bump version to 0.118.22 (#4920)"
+        ),
+        f"/repos/{REPO}/actions/workflows/full-suite.yml/runs?head_sha={PARENT_SHA}": {
+            "workflow_runs": []
+        },
+    }
+    superseded, out = hourly(serve, tmp_path, [run], {1: live_subset}, extra)
+    assert superseded == "false", out
+
+
+def test_queued_verified_release_bump_push_does_not_suppress_hourly_unless_parent_covered(
+    serve, tmp_path
+):
+    """A queued 1-line release bump may take release_bump_tiered, so only parent coverage skips."""
+    queued_bump = full_run(
+        1,
+        status="queued",
+        event="push",
+        msg="chore(release): bump version to 0.118.23",
+    )
+    # Parent uncovered -> 6-hourly batch MUST run in full.
+    uncovered_routes = {
+        f"/repos/{REPO}/commits/{SHA}": _bump_commit(
+            subject="chore(release): bump version to 0.118.23"
+        ),
+        f"/repos/{REPO}/actions/workflows/full-suite.yml/runs?head_sha={PARENT_SHA}": {
+            "workflow_runs": []
+        },
+    }
+    superseded, out = hourly(serve, tmp_path, [queued_bump], {1: jobs()}, uncovered_routes)
+    assert superseded == "false", out
+
+    # Parent already has a green 6-hourly batch verdict -> HOURLY SKIP via parent check.
+    covered_routes = {
+        f"/repos/{REPO}/commits/{SHA}": _bump_commit(
+            subject="chore(release): bump version to 0.118.23"
+        ),
+        f"/repos/{REPO}/actions/workflows/full-suite.yml/runs?head_sha={PARENT_SHA}": {
+            "workflow_runs": [full_run(77, sha=PARENT_SHA)]
+        },
+        attempt(77): GREEN_BATCH,
+    }
+    superseded, out = hourly(serve, tmp_path, [queued_bump], {1: jobs()}, covered_routes)
+    assert superseded == "true" and "HOURLY SKIP" in out and PARENT_SHA in out, out
+
+
+def test_live_incremental_push_still_yields_to_older_full_verdict_on_same_sha(serve, tmp_path):
+    """Skipping an in-progress 1-shard push must still inspect older runs on the same SHA."""
+    live_one_shard = full_run(
+        2,
+        status="in_progress",
+        event="push",
+        msg="chore(release): bump version to 0.118.22",
+    )
+    older_full = full_run(1, status="completed", conclusion="success", event="schedule")
+    job_map = {
+        2: jobs(("precondition", "success"), ("test (3.13, 0)", None), ("tui-e2e", "skipped")),
+        1: GREEN_BATCH,
+    }
+    superseded, out = hourly(serve, tmp_path, [live_one_shard, older_full], job_map)
+    assert superseded == "true" and "full verdict" in out, out
 
 
 def test_verified_release_bump_emits_release_bump_parent_for_incremental_delta(serve, tmp_path):
