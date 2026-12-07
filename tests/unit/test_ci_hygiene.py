@@ -3695,8 +3695,32 @@ def test_every_heavy_full_suite_job_is_gated_on_the_precondition() -> None:
     assert jobs["coverage-report"]["needs"] == "test"
     assert "precondition" in jobs["merge-gate"]["needs"]
     assert jobs["precondition"]["permissions"] == {"contents": "read", "actions": "read"}
-    # The helper must come from a trusted tree, never from the PR checkout.
-    assert "actions/checkout" not in str(jobs["precondition"])
+    # The fast-gate helper must always come from the trusted API fetch, never
+    # from any checkout. A post-gate checkout is permitted ONLY for verified
+    # `release_bump_batch` pushes already on `refs/heads/main` (so PRs never
+    # run `actions/checkout` in `precondition`).
+    pre_steps = jobs["precondition"]["steps"]
+    gate_idx = next(i for i, st in enumerate(pre_steps) if st.get("id") == "gate")
+    for st in pre_steps[: gate_idx + 1]:
+        assert "actions/checkout" not in str(st), st.get("name")
+    for st in pre_steps[gate_idx + 1 :]:
+        if "actions/checkout" in str(st):
+            cond = str(st.get("if") or "")
+            assert "github.event_name == 'push'" in cond, cond
+            assert "github.ref == 'refs/heads/main'" in cond, cond
+            assert "steps.gate.outputs.release_bump_batch == 'true'" in cond, cond
+            assert (st.get("with") or {}).get("ref") == "${{ github.sha }}", st
+    # Exact release-bump planner step overrides gate outputs cleanly and fails
+    # closed to full 6-shard + 2-e2e on any error; PR `changes` must NEVER pass
+    # `--allow-version-only-pyproject`.
+    plan_bump = next(st for st in pre_steps if st.get("id") == "plan_bump")
+    assert "github.event_name == 'push'" in str(plan_bump.get("if") or "")
+    assert "github.ref == 'refs/heads/main'" in str(plan_bump.get("if") or "")
+    assert "--allow-version-only-pyproject" in plan_bump["run"]
+    assert "shards_json=[0, 1, 2, 3, 4, 5]" in plan_bump["run"]
+    assert "e2e_shards_json=[0, 1]" in plan_bump["run"]
+    changes_lane = next(st for st in jobs["changes"]["steps"] if st.get("id") == "lane")
+    assert "--allow-version-only-pyproject" not in changes_lane["run"]
     # The trusted tree is the live main tip `changes` resolved, never the stale
     # event base SHA (which can predate the helper). `changes` must not depend
     # on `precondition` (a cycle) and must not be gated by it.
@@ -5102,10 +5126,25 @@ def test_every_full_suite_checkout_is_rebuilt_on_the_run_main_tip() -> None:
     event's PR head SHA.
     """
     jobs = yaml.safe_load(FULL_SUITE_YML.read_text())["jobs"]
+
+    # Checkouts gated strictly to `push` on `refs/heads/main` with `ref: github.sha`
+    # (such as `precondition`'s post-gate release-bump planner checkout) never execute
+    # on `pull_request` events and therefore have no PR merge ref to rebuild.
+    def _is_main_push_only_checkout(step: dict[str, Any]) -> bool:
+        cond = str(step.get("if") or "")
+        return (
+            "github.event_name == 'push'" in cond
+            and "github.ref == 'refs/heads/main'" in cond
+            and (step.get("with") or {}).get("ref") == "${{ github.sha }}"
+        )
+
     checkout_jobs = {
         job_id
         for job_id, job in jobs.items()
-        if any("actions/checkout" in str(step.get("uses")) for step in job.get("steps", []))
+        if any(
+            "actions/checkout" in str(step.get("uses")) and not _is_main_push_only_checkout(step)
+            for step in job.get("steps", [])
+        )
     }
     assert checkout_jobs == set(GATE_MERGE_JOBS), checkout_jobs
     for job_id, base_expr in GATE_MERGE_JOBS.items():

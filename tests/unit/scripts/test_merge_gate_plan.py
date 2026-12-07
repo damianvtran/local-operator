@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import textwrap
 from pathlib import Path
 
@@ -843,3 +845,172 @@ def test_cli_writes_outputs_and_plan_json(tmp_path: Path) -> None:
     payload = json.loads(plan_file.read_text())
     assert payload["lane"] == "full"
     assert "Merge gate plan: Tier FULL" in summary.read_text()
+
+
+def test_allow_version_only_pyproject_strips_intermediate_release_bump(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    (repo / "local_operator" / "alpha" / "mod.py").parent.mkdir(parents=True, exist_ok=True)
+    (repo / "local_operator" / "alpha" / "mod.py").write_text("X = 1\n", encoding="utf-8")
+    (repo / "tests" / "unit" / "alpha").mkdir(parents=True, exist_ok=True)
+    (repo / "tests" / "unit" / "alpha" / "test_mod.py").write_text(
+        "from local_operator.alpha import mod\ndef test_ok(): assert mod.X == 1\n",
+        encoding="utf-8",
+    )
+    bump_diff = (
+        "diff --git a/pyproject.toml b/pyproject.toml\n"
+        "index 1111111..2222222 100644\n"
+        "--- a/pyproject.toml\n"
+        "+++ b/pyproject.toml\n"
+        "@@ -4,7 +4,7 @@\n"
+        " [project]\n"
+        '-version = "0.118.17"\n'
+        '+version = "0.118.18"\n'
+    )
+
+    # Default (regular PRs): pyproject.toml alongside code ALWAYS stays Tier 3B.
+    default_plan = merge_gate_plan.plan(
+        repo,
+        event="pull_request",
+        base="HEAD^",
+        changed_paths=["pyproject.toml", "local_operator/alpha/mod.py"],
+        pyproject_diff=bump_diff,
+    )
+    assert default_plan.tier == "3b" and default_plan.lane == "full"
+
+    # Opt-in release-bump cumulative delta: plain 1-line version bump is ignored.
+    scoped_plan = merge_gate_plan.plan(
+        repo,
+        event="pull_request",
+        base="HEAD^",
+        changed_paths=["pyproject.toml", "local_operator/alpha/mod.py"],
+        pyproject_diff=bump_diff,
+        allow_version_only_pyproject=True,
+    )
+    assert scoped_plan.tier == "2" and scoped_plan.lane == "tiered"
+
+    # Version bump + inert docs -> Tier 0 skip.
+    inert_plan = merge_gate_plan.plan(
+        repo,
+        event="pull_request",
+        base="HEAD^",
+        changed_paths=["pyproject.toml", "docs/notes.md"],
+        pyproject_diff=bump_diff,
+        allow_version_only_pyproject=True,
+    )
+    assert inert_plan.tier == "0" and inert_plan.lane == "skip"
+
+    # Version bump alone -> Tier 0 skip.
+    solo_plan = merge_gate_plan.plan(
+        repo,
+        event="pull_request",
+        base="HEAD^",
+        changed_paths=["pyproject.toml"],
+        pyproject_diff=bump_diff,
+        allow_version_only_pyproject=True,
+    )
+    assert solo_plan.tier == "0" and solo_plan.lane == "skip"
+
+    # Non-version / unsafe pyproject diffs MUST still fail closed to Tier 3B.
+    unsafe_diffs: list[str | None] = [
+        None,
+        "",
+        bump_diff + '+    "httpx>=0.29",\n',
+        bump_diff.replace("index 1111111..2222222 100644\n", "old mode 100644\nnew mode 100755\n"),
+        bump_diff.replace(
+            "index 1111111..2222222 100644\n", "new file mode 100644\nindex 0000000..2222222\n"
+        ),
+        bump_diff.replace("--- a/pyproject.toml\n", "--- /dev/null\n"),
+        bump_diff.replace("+++ b/pyproject.toml\n", "+++ /dev/null\n"),
+        bump_diff.replace('+version = "0.118.18"\n', '+version = {attr = "pkg.__version__"}\n'),
+        bump_diff + '-version = "1.0.0"\n+version = "1.0.1"\n',
+        bump_diff + "diff --git a/other.toml b/other.toml\n",
+        bump_diff.replace("a/pyproject.toml b/pyproject.toml", "a/other.toml b/pyproject.toml"),
+    ]
+    for bad in unsafe_diffs:
+        bad_plan = merge_gate_plan.plan(
+            repo,
+            event="pull_request",
+            base="HEAD^",
+            changed_paths=["pyproject.toml", "local_operator/alpha/mod.py"],
+            pyproject_diff=bad,
+            allow_version_only_pyproject=True,
+        )
+        assert bad_plan.tier == "3b" and bad_plan.lane == "full", bad
+
+
+def test_cli_allow_version_only_pyproject_reads_real_git_diff(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    (repo / "pyproject.toml").write_text('[project]\nversion = "0.1.0"\n', encoding="utf-8")
+    (repo / "local_operator" / "alpha").mkdir(parents=True, exist_ok=True)
+    (repo / "local_operator" / "alpha" / "mod.py").write_text("X = 1\n", encoding="utf-8")
+    (repo / "tests" / "unit" / "alpha").mkdir(parents=True, exist_ok=True)
+    (repo / "tests" / "unit" / "alpha" / "test_mod.py").write_text(
+        "from local_operator.alpha import mod\ndef test_ok(): assert mod.X == 1\n",
+        encoding="utf-8",
+    )
+    git_env = {
+        **os.environ,
+        "GIT_CONFIG_SYSTEM": "/dev/null",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_ASKPASS": "/bin/false",
+        "GIT_AUTHOR_NAME": "t",
+        "GIT_AUTHOR_EMAIL": "t@example.com",
+        "GIT_COMMITTER_NAME": "t",
+        "GIT_COMMITTER_EMAIL": "t@example.com",
+    }
+    subprocess.run(["git", "init", "-q"], cwd=repo, env=git_env, check=True)
+    subprocess.run(["git", "add", "."], cwd=repo, env=git_env, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=repo, env=git_env, check=True)
+    base = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+    # Commit 1: intermediate release version bump + code change in commit 2.
+    (repo / "pyproject.toml").write_text('[project]\nversion = "0.1.1"\n', encoding="utf-8")
+    subprocess.run(["git", "commit", "-q", "-am", "bump"], cwd=repo, env=git_env, check=True)
+    (repo / "local_operator" / "alpha" / "mod.py").write_text("X = 2\n", encoding="utf-8")
+    subprocess.run(["git", "commit", "-q", "-am", "code"], cwd=repo, env=git_env, check=True)
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+    gh_out = tmp_path / "out.txt"
+    plan_file = tmp_path / "plan.json"
+    rc = merge_gate_plan.main(
+        [
+            "--event",
+            "pull_request",
+            "--base",
+            base,
+            "--head",
+            head,
+            "--allow-version-only-pyproject",
+            "--root",
+            str(repo),
+            "--plan-out",
+            str(plan_file),
+            "--github-output",
+            str(gh_out),
+        ]
+    )
+    assert rc == 0
+    out_map = dict(line.split("=", 1) for line in gh_out.read_text().splitlines() if "=" in line)
+    assert out_map["tier"] == "2" and out_map["lane"] == "tiered"
+
+    # Without the flag, the exact same real git range stays Tier 3B.
+    gh_out_strict = tmp_path / "out_strict.txt"
+    rc2 = merge_gate_plan.main(
+        [
+            "--event",
+            "pull_request",
+            "--base",
+            base,
+            "--head",
+            head,
+            "--root",
+            str(repo),
+            "--github-output",
+            str(gh_out_strict),
+        ]
+    )
+    assert rc2 == 0
+    strict_map = dict(
+        line.split("=", 1) for line in gh_out_strict.read_text().splitlines() if "=" in line
+    )
+    assert strict_map["tier"] == "3b" and strict_map["lane"] == "full"

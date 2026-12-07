@@ -50,6 +50,7 @@ import argparse
 import json
 import math
 import os
+import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -326,9 +327,55 @@ def _changed_paths(root: Path, base: str, head: str) -> list[str] | None:
     return sorted(set(p for p in paths if p))
 
 
+_PYPROJECT_UNSAFE_DIFF_PREFIXES: tuple[str, ...] = (
+    "new file mode",
+    "deleted file mode",
+    "rename from",
+    "rename to",
+    "copy from",
+    "copy to",
+    "old mode",
+    "new mode",
+    "Binary files ",
+)
+_QUOTED_VERSION_LINE_RE = re.compile(r"""^version[ \t]*=[ \t]*(?:"[^"\r\n]+"|'[^'\r\n]+')[ \t]*$""")
+
+
 def _pyproject_diff(root: Path, base: str, head: str) -> str | None:
     proc = _git(root, "diff", base, head, "--", "pyproject.toml")
     return proc.stdout if proc.returncode == 0 else None
+
+
+def _is_version_only_pyproject_diff(diff: str | None) -> bool:
+    """True iff ``diff`` is a plain 1-line quoted ``version = ...`` edit in ``pyproject.toml``.
+
+    Used solely when ``--allow-version-only-pyproject`` is passed for post-merge
+    cumulative release-bump deltas on ``main`` (where an intermediate
+    ``chore(release)`` commit bumped ``version``). Fails strictly closed on
+    missing/empty diffs, creation/deletion/rename/copy/mode changes, binary or
+    multi-file diffs, multi-line changes, or non-literal ``version =`` values.
+    """
+    if not diff:
+        return False
+    lines = diff.splitlines()
+    file_headers = [ln for ln in lines if ln.startswith("diff --git ")]
+    if len(file_headers) > 1 or (
+        file_headers and file_headers[0] != "diff --git a/pyproject.toml b/pyproject.toml"
+    ):
+        return False
+    if any(
+        ln.startswith(_PYPROJECT_UNSAFE_DIFF_PREFIXES) or ln in ("--- /dev/null", "+++ /dev/null")
+        for ln in lines
+    ):
+        return False
+    if not ci_scope.is_release_bump(["pyproject.toml"], diff):
+        return False
+    removed, added = ci_scope._diff_changed_lines(diff)
+    if len(removed) != 1 or len(added) != 1:
+        return False
+    return bool(
+        _QUOTED_VERSION_LINE_RE.match(removed[0]) and _QUOTED_VERSION_LINE_RE.match(added[0])
+    )
 
 
 def _is_hard_denylisted(path: str, *, release_bump: bool) -> bool:
@@ -932,6 +979,7 @@ def plan(
     labels: Sequence[str] = (),
     changed_paths: Sequence[str] | None = None,
     pyproject_diff: str | None = None,
+    allow_version_only_pyproject: bool = False,
 ) -> GatePlan:
     """Compute the risk-tiered merge-gate plan. Any error fails safe to Tier 3B."""
     try:
@@ -952,6 +1000,20 @@ def plan(
 
         if pyproject_diff is None and "pyproject.toml" in changed and changed_paths is None:
             pyproject_diff = _pyproject_diff(root, base, head)
+
+        # Post-merge cumulative release-bump deltas on `main` may span an earlier
+        # in-flight `chore(release)` version bump commit whose only pyproject.toml
+        # edit is the 1-line `version = "..."` increment. Never enabled on PRs.
+        if (
+            allow_version_only_pyproject
+            and "pyproject.toml" in changed
+            and _is_version_only_pyproject_diff(pyproject_diff)
+        ):
+            remaining = [p for p in changed if p != "pyproject.toml"]
+            if not remaining:
+                return _skip_plan("Tier 0: verified version-only release bump")
+            changed = remaining
+            pyproject_diff = None
 
         flags = ci_scope.classify(changed, pyproject_diff)
         release_bump = bool(flags.get("release_bump", False))
@@ -1169,6 +1231,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--root", default=".")
     ap.add_argument("--labels-json", default="[]")
     ap.add_argument("--planner-blob", default="")
+    ap.add_argument(
+        "--allow-version-only-pyproject",
+        action="store_true",
+        help=(
+            "Ignore pyproject.toml when its verified diff between --base and --head "
+            "is a plain 1-line quoted version bump (for post-merge release-bump deltas only)"
+        ),
+    )
     ap.add_argument("--plan-out", help="Write the full JSON shard plan to this path")
     ap.add_argument("--github-output")
     ap.add_argument("--summary")
@@ -1186,6 +1256,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         base=ns.base,
         head=ns.head,
         labels=labels,
+        allow_version_only_pyproject=bool(ns.allow_version_only_pyproject),
     )
 
     if ns.plan_out:
