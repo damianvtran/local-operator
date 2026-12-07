@@ -4567,7 +4567,12 @@ def classify_targets(
             if (
                 t.op == "write"
                 and t.path is not None
-                and not _pad_exemptible(t)
+                and (
+                    (t.opaque and not t.opaque_contained)
+                    or t.climbs
+                    or _has_null(t.path)
+                    or _has_null(t.raw_path)
+                )
                 and any(_in_own_pad(s, prot) for s in _spellings(t.path))
             ):
                 # ``op="write"`` targets (from ``touched``) never pass through

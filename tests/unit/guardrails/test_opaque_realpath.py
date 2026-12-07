@@ -906,3 +906,39 @@ def test_s6_remaining_safe_realpath_fail_closed_and_nul_guards(
     monkeypatch.undo()
     nul_path = f"{sandbox.work}/{OPAQUE_MARK}/wt"
     assert eval_delete_ranking([nul_path], "own") == (nul_path,)
+
+
+def test_wave2_benign_dotdot_writes_inside_own_scratchpad_stay_low(
+    sandbox: SimpleNamespace,
+) -> None:
+    rig = sandbox.pad / "rig"
+    rig.mkdir(parents=True)
+    (rig / "a").write_text("hi\n")
+    env = {**sandbox.env, "PAD": str(sandbox.pad)}
+
+    # Non-opaque ``..`` writes whose physical landing stays inside own scratchpad remain LOW.
+    for cmd in ("echo hi > ../out.txt", "cp a ../out.txt", "touch ../done"):
+        verdict = classify_bash(
+            cmd, cwd=str(rig), env=env, scratchpad=str(sandbox.pad), session_id="own"
+        )
+        assert verdict.risk is Risk.LOW, f"{cmd} -> {verdict}"
+
+    # Uncontained opaque write inside own scratchpad stays HIGH.
+    opaque_verdict = classify_bash(
+        'EVIL=$(echo "../transcript.jsonl"); cp a "$PAD/$EVIL"',
+        cwd=str(rig),
+        env=env,
+        scratchpad=str(sandbox.pad),
+        session_id="own",
+    )
+    assert opaque_verdict.risk is Risk.HIGH, opaque_verdict
+
+    # Unpinned ``..`` through a missing component inside own scratchpad stays CRITICAL.
+    unpinned_verdict = classify_bash(
+        'cp a "$PAD/missing/../out.txt"',
+        cwd=str(rig),
+        env=env,
+        scratchpad=str(sandbox.pad),
+        session_id="own",
+    )
+    assert unpinned_verdict.risk is Risk.CRITICAL, unpinned_verdict
