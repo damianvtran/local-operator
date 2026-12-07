@@ -4852,6 +4852,16 @@ class _ReplicaAuditSlot:
         return finished.wait(_REPLICA_AUDIT_WAIT_S) and confirmed.is_set()
 
 
+def _replica_link_id(link: Any) -> str | None:
+    link_id = getattr(link, "link_id", None)
+    return link_id if isinstance(link_id, str) and link_id else None
+
+
+def _replica_actor_id(link: Any) -> str | None:
+    device_id = getattr(link, "device_id", None)
+    return device_id if isinstance(device_id, str) and device_id else None
+
+
 class _ReplicaAdmissions:
     """Evidence only, never authority to serve. Auth runs before the sync handler.
 
@@ -4869,8 +4879,19 @@ class _ReplicaAdmissions:
     def plan(self, link: Any, frame: dict[str, Any], reply: dict[str, Any]) -> None:
         session_id = str(frame["session_id"])
         purpose = str(frame.get("purpose") or "replica")
-        key = (str(link.link_id), session_id, str(reply["plan_id"]))
-        if purpose != "replica" or not _replica_audit_eligible(self.server, session_id):
+        link_id = _replica_link_id(link)
+        actor = _replica_actor_id(link)
+        if link_id is None:
+            # A caller without a link identity cannot scope continuation evidence.
+            if purpose == "replica":
+                reply["audit_status"] = "unconfirmed"
+            return
+        key = (link_id, session_id, str(reply["plan_id"]))
+        if (
+            purpose != "replica"
+            or actor is None
+            or not _replica_audit_eligible(self.server, session_id)
+        ):
             with self.lock:
                 self.plans.pop(key, None)
             if purpose == "replica":
@@ -4879,7 +4900,7 @@ class _ReplicaAdmissions:
         transcript = reply["transcript"]
         starts = {str(item["name"]): 0 for item in (*reply["items"], *reply["attachments"])}
         starts[TRANSCRIPT_NAME] = int(transcript["prefix_bytes"])
-        audited = self.writer.healthy() and self.writer.record(link.device_id, session_id, "plan")
+        audited = self.writer.healthy() and self.writer.record(actor, session_id, "plan")
         healthy = self.writer.healthy()
         state = _ReplicaAdmission(
             starts, audited and healthy, healthy, missed=healthy and not audited
@@ -4898,8 +4919,11 @@ class _ReplicaAdmissions:
         reply: dict[str, Any],
         phase: Literal["fetch", "verify"],
     ) -> None:
+        link_id = _replica_link_id(link)
+        if link_id is None:
+            return
         session_id = str(frame["session_id"])
-        key = (str(link.link_id), session_id, str(frame.get("plan_id") or ""))
+        key = (link_id, session_id, str(frame.get("plan_id") or ""))
         with self.lock:
             state = self.plans.get(key)
         if state is None:
@@ -4907,9 +4931,11 @@ class _ReplicaAdmissions:
             # or change the move/legacy reply. A new holder sees missing evidence.
             return
         name = str(frame.get("name") or "")
+        actor = _replica_actor_id(link)
         with state.lock:
             if (
-                name not in state.starts
+                actor is None
+                or name not in state.starts
                 or not _replica_audit_eligible(self.server, session_id)
                 or _plan_whole_transcript(self.server.root, session_id, key[2])
             ):
@@ -4943,7 +4969,7 @@ class _ReplicaAdmissions:
             now = time.monotonic()
             audited = healthy and state.healthy and covered
             if healthy and not audited and now >= state.retry_after:
-                audited = self.writer.record(link.device_id, session_id, phase)
+                audited = self.writer.record(actor, session_id, phase)
                 state.retry_after = (
                     time.monotonic() + _REPLICA_AUDIT_WAIT_S
                     if state.missed and not audited

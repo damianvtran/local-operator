@@ -1044,6 +1044,43 @@ def test_replica_refresh_does_not_classify_a_prepared_handoff_as_replica(
     print("prepared_handoff=unconfirmed despite replica label; same_digest_move=unchanged")
 
 
+def test_replica_refresh_fails_closed_when_link_lacks_link_id(
+    pair: Devices, monkeypatch: pytest.MonkeyPatch  # noqa: F811 — the imported fixture
+) -> None:
+    from types import SimpleNamespace
+
+    owner, holder, _host, _port = pair
+    _owned_session(owner)
+    monkeypatch.setattr(sync, "ensure_watcher", lambda server: None)
+    handler = sync.make_handler(owner)
+
+    for link in (
+        SimpleNamespace(device_id=holder.identity.device_id, capabilities=["view"]),
+        SimpleNamespace(link_id="lnk_no_actor", capabilities=["view"]),
+    ):
+        replica_plan = handler(
+            link, {"op": "net_sync", "phase": "plan", "session_id": SESSION, "purpose": "replica"}
+        )
+        assert replica_plan["audit_status"] == "unconfirmed", replica_plan
+        fetch = handler(
+            link,
+            {
+                "op": "net_sync",
+                "phase": "fetch",
+                "session_id": SESSION,
+                "plan_id": replica_plan["plan_id"],
+                "name": sync.TRANSCRIPT_NAME,
+                "offset": 0,
+            },
+        )
+        assert "audit_status" not in fetch, fetch
+        move_plan = handler(
+            link, {"op": "net_sync", "phase": "plan", "session_id": SESSION, "purpose": "move"}
+        )
+        assert "audit_status" not in move_plan, move_plan
+        assert not _replica_admissions(owner.root)
+
+
 def test_a_push_makes_the_holder_pull_the_last_message_over_a_real_link(
     pair: Devices, monkeypatch: pytest.MonkeyPatch  # noqa: F811 — the imported fixture
 ) -> None:
