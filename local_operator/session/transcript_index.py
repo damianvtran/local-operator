@@ -231,7 +231,11 @@ CROSS_SESSION_TOOL_NAME = "send"
 #: tool groups via ``stays_visible_while_collapsed`` (matching Desktop
 #: ``turn-collapse-model.ts``). Discards v12 caches on rebuild while preserving
 #: ``naming`` via ``preserved_naming``.
-TRANSCRIPT_INDEX_VERSION = 13
+#: 14: pins queued local and relayed ``tool(name="ask")`` calls outside
+#: collapsed tool groups so inline ask cards split long tool runs at the ask
+#: site. Discards v13 caches on rebuild while preserving ``naming`` via
+#: ``preserved_naming``.
+TRANSCRIPT_INDEX_VERSION = 14
 
 #: Per-doc cap on stored message text. A match beyond the cap is a stated miss.
 DOC_TEXT_CAP = 32 * 1024

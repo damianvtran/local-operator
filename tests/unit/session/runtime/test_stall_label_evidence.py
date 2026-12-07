@@ -872,3 +872,104 @@ def test_the_stalled_probe_never_raises(monkeypatch: pytest.MonkeyPatch) -> None
     monkeypatch.setattr(control.registry, "classify", boom)
     record = _bare_record(pid=os.getpid())
     assert control._drain_stalled(record) == ""
+
+
+def test_scan_dumps_pid_filter_skips_unrelated_dead_pid_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``pids=`` avoids globbing and reading hundreds of historical dead-PID dumps."""
+    logs = tmp_path / "logs"
+    logs.mkdir(parents=True)
+    for dead_pid in range(20_000, 20_200):
+        stall_watchdog.dump_path(dead_pid, logs).write_text(
+            f"{_arm_header(dead_pid)}{stall_watchdog.FIRED_MARKER}0:05:00)!\n",
+            encoding="utf-8",
+        )
+    # One fired+held live pid, one fired-only (recovered) live pid, one missing live pid.
+    _held_dump(logs, 7001, fired_mono=10_000.0, deadline_mono=10_001.0)
+    _held_dump(logs, 7002, fired_mono=10_000.0, deadline_mono=10_000.0 + 3600.0)
+
+    def _forbid_glob(self: Path, pattern: str) -> Any:
+        raise AssertionError(f"glob must not run when pids is given: {self} / {pattern}")
+
+    monkeypatch.setattr(Path, "glob", _forbid_glob)
+
+    assert stall_watchdog.scan_dumps(logs, pids=()) == ({}, {})
+    fired, held = stall_watchdog.scan_dumps(logs, pids=(7001, 7002, 7003))
+    assert set(fired) == {7001, 7002}
+    assert set(held) == {7001}
+    assert stall_watchdog.fired_dumps(logs, pids=(7001, 7002, 7003)) == fired
+    assert stall_watchdog.held_dumps(logs, pids=(7001, 7002, 7003)) == held
+    assert stall_watchdog.fired_pids(logs, pids=(7001, 7002, 7003)) == {7001, 7002}
+    assert stall_watchdog.held_pids(logs, pids=(7001, 7002, 7003)) == {7001}
+
+
+def test_scan_dumps_matches_fired_and_held_first_store_wins(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Single-pass ``scan_dumps`` preserves first-store-wins across multiple log dirs."""
+    from local_operator import paths
+
+    store_a = tmp_path / "store-a"
+    store_b = tmp_path / "store-b"
+    # Pid 8001 fired (recovered) in store_a, fired+held in store_b:
+    # first-store-wins for fired (store_a), first held store wins for held (store_b).
+    dump_a = _held_dump(store_a, 8001, fired_mono=10_000.0, deadline_mono=10_000.0 + 3600.0)
+    dump_b = _held_dump(store_b, 8001, fired_mono=10_000.0, deadline_mono=10_001.0)
+    # Pid 8002 only in store_b.
+    dump_b2 = _held_dump(store_b, 8002, fired_mono=10_000.0, deadline_mono=10_001.0)
+
+    monkeypatch.setattr(paths, "log_dirs", lambda: (store_a, store_b))
+    fired_all, held_all = stall_watchdog.scan_dumps()
+    assert fired_all == stall_watchdog.fired_dumps() == {8001: dump_a, 8002: dump_b2}
+    assert held_all == stall_watchdog.held_dumps() == {8001: dump_b, 8002: dump_b2}
+
+    fired_sub, held_sub = stall_watchdog.scan_dumps(pids=(8001, 8002))
+    assert fired_sub == fired_all
+    assert held_sub == held_all
+
+
+def test_fires_and_streaming_classifier_match_across_chunk_boundaries(tmp_path: Path) -> None:
+    """``_fires`` and chunked streaming match ``held_reading`` even with tiny chunks."""
+    # _fires: line-start matching across \n, \r\n, \r without splitlines()
+    assert stall_watchdog._fires(f"{stall_watchdog.FIRED_MARKER}0:05:00)!") is True
+    assert stall_watchdog._fires(f"header\n{stall_watchdog.FIRED_MARKER}0:05:00)!\n") is True
+    assert stall_watchdog._fires(f"header\r\n{stall_watchdog.FIRED_MARKER}0:05:00)!\r\n") is True
+    assert stall_watchdog._fires(f"header\r{stall_watchdog.FIRED_MARKER}0:05:00)!\r") is True
+    assert stall_watchdog._fires(f"mid-line {stall_watchdog.FIRED_MARKER}0:05:00)!\n") is False
+    assert stall_watchdog._fires("header only\n") is False
+
+    # Exercise _classify_dump_streaming across small chunk boundaries so every marker
+    # (ARM_MARKER, FIRED_MARKER, HELD_MARKER, OBSERVED_MARKER) splits across chunks.
+    logs = tmp_path / "logs"
+    cases = [
+        # (pid, extra, deadline_mono, expected_fired, expected_held)
+        (9101, "", 10_001.0, True, True),
+        (9102, "", 10_000.0 + 3600.0, True, False),
+        (9103, f"{stall_watchdog.OBSERVED_MARKER}idle\n", 10_001.0, True, False),
+    ]
+    for pid, extra, deadline_mono, exp_fired, exp_held in cases:
+        dump = _held_dump(
+            logs,
+            pid,
+            fired_mono=10_000.0,
+            deadline_mono=deadline_mono,
+            extra=("padding line " * 10 + "\n") + extra,
+        )
+        for chunk_bytes in (40, 53, 79, 128):
+            assert stall_watchdog._classify_dump_streaming(
+                dump, check_held=True, chunk_bytes=chunk_bytes
+            ) == (exp_fired, exp_held)
+            assert stall_watchdog._classify_dump_streaming(
+                dump, check_held=False, chunk_bytes=chunk_bytes
+            ) == (exp_fired, False)
+
+    # Header-only (not fired) file returns (False, False).
+    header_only = stall_watchdog.dump_path(9104, logs)
+    header_only.write_text(_arm_header(9104) + "not fired\n" * 20, encoding="utf-8")
+    assert stall_watchdog._classify_dump_streaming(
+        header_only, check_held=True, chunk_bytes=48
+    ) == (
+        False,
+        False,
+    )

@@ -652,7 +652,7 @@ def test_v8_to_v10_index_upgrade_preserves_naming(tmp_path: Path) -> None:
     assert idx is not None
     idx_file = ti.index_path(tmp_path, sid)
     raw_doc = json.loads(idx_file.read_text(encoding="utf-8"))
-    assert raw_doc["version"] == ti.TRANSCRIPT_INDEX_VERSION == 13
+    assert raw_doc["version"] == ti.TRANSCRIPT_INDEX_VERSION == 14
     raw_doc["version"] = 8
     raw_doc["naming"] = {
         "prompt_version": ti.NAMING_PROMPT_VERSION,
@@ -736,7 +736,7 @@ def test_v9_to_v10_index_upgrade_gracefully_streams_and_rebuilds_with_intents(
     # Simulate an existing v9 cache on disk (missing "intents" in condensed_runs, custom naming).
     idx_file = ti.index_path(tmp_path, sid)
     raw_doc = json.loads(idx_file.read_text(encoding="utf-8"))
-    assert raw_doc["version"] == ti.TRANSCRIPT_INDEX_VERSION == 13
+    assert raw_doc["version"] == ti.TRANSCRIPT_INDEX_VERSION == 14
     raw_doc["version"] = 9
     raw_doc["naming"] = {
         "prompt_version": ti.NAMING_PROMPT_VERSION,
@@ -860,7 +860,7 @@ def test_v10_to_v11_index_upgrade_reprojects_and_preserves_naming(
         ),
     ]
     sdir = _write_session_journal(tmp_path, sid, lines)
-    assert ti.TRANSCRIPT_INDEX_VERSION == 13
+    assert ti.TRANSCRIPT_INDEX_VERSION == 14
     project_run = ti.project_run
 
     def project_without_between_call_prose(*args, **kwargs):
@@ -909,7 +909,7 @@ def test_v10_to_v11_index_upgrade_reprojects_and_preserves_naming(
     # After refresh + companion publish: current index preserves naming and serves indexed segments.
     rebuilt = _build_index_and_companion(tmp_path, sid)
     assert rebuilt.naming["items"]["u-0"]["title"] == "Preserved V10 Title"
-    assert json.loads(idx_file.read_text(encoding="utf-8"))["version"] == 13
+    assert json.loads(idx_file.read_text(encoding="utf-8"))["version"] == 14
     ti._reset_for_tests()
     index_read_model.reset_for_tests()
     indexed = condensed_reader.read_condensed_page(sdir, session_id=sid, limit_turns=12)
@@ -1205,7 +1205,7 @@ def test_v11_to_v12_index_upgrade_populates_receipt_sender_and_preserves_naming(
         ),
     ]
     sdir = _write_session_journal(tmp_path, sid, lines)
-    assert ti.TRANSCRIPT_INDEX_VERSION == 13
+    assert ti.TRANSCRIPT_INDEX_VERSION == 14
     project_run = ti.project_run
 
     def project_without_receipt_sender(*args, **kwargs):
@@ -1265,7 +1265,7 @@ def test_v11_to_v12_index_upgrade_populates_receipt_sender_and_preserves_naming(
     # indexed receipt_sender.
     rebuilt = _build_index_and_companion(tmp_path, sid)
     assert rebuilt.naming["items"]["u-0"]["title"] == "Preserved V11 Title"
-    assert json.loads(idx_file.read_text(encoding="utf-8"))["version"] == 13
+    assert json.loads(idx_file.read_text(encoding="utf-8"))["version"] == 14
     ti._reset_for_tests()
     index_read_model.reset_for_tests()
     indexed = condensed_reader.read_condensed_page(sdir, session_id=sid, limit_turns=12)
@@ -1429,7 +1429,7 @@ def test_v12_to_v13_index_upgrade_keeps_ask_response_and_ask_timeout_visible_whi
         ),
     ]
     sdir = _write_session_journal(tmp_path, sid, lines)
-    assert ti.TRANSCRIPT_INDEX_VERSION == 13
+    assert ti.TRANSCRIPT_INDEX_VERSION == 14
 
     with monkeypatch.context() as v12:
         v12.setattr(ti, "TRANSCRIPT_INDEX_VERSION", 12)
@@ -1469,7 +1469,7 @@ def test_v12_to_v13_index_upgrade_keeps_ask_response_and_ask_timeout_visible_whi
     # After refresh + companion publish: v13 preserves naming and serves indexed pinned ask rows.
     rebuilt = _build_index_and_companion(tmp_path, sid)
     assert rebuilt.naming["items"]["u-0"]["title"] == "Preserved V12 Title"
-    assert json.loads(idx_file.read_text(encoding="utf-8"))["version"] == 13
+    assert json.loads(idx_file.read_text(encoding="utf-8"))["version"] == 14
     ti._reset_for_tests()
     index_read_model.reset_for_tests()
     indexed = condensed_reader.read_condensed_page(sdir, session_id=sid, limit_turns=12)
@@ -3692,3 +3692,179 @@ def test_bridge_sender_name_rejects_malformed_non_string_fields(tmp_path: Path) 
     assert page.condensed_state == "indexed"
     assert len(page.collapsed_segments) == 1
     assert "receipt_sender" not in page.collapsed_segments[0]
+
+
+def test_indexed_condensed_page_pins_queued_asks_and_rejects_stale_projection(
+    tmp_path: Path,
+) -> None:
+    """Queued local & relayed asks stay visible (with owners) and split collapsed segments;
+    bumping ``index_read_model.PROJECTION`` rejects stale v1 companions."""
+    sid = "sess-inline-asks"
+    t = 1_700_000_000.0
+    lines: list[bytes] = [
+        _entry_line("u-0", t, "message", {"role": "user", "content": [{"text": "Proceed"}]}),
+        _entry_line(
+            "ac-t1",
+            t + 1.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [{"id": "c-t1", "name": "read", "arguments": {"path": "a.py"}}],
+            },
+        ),
+        _entry_line(
+            "tr-t1",
+            t + 1.5,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c-t1",
+                "tool_name": "read",
+                "content": [{"text": "x"}],
+            },
+        ),
+        _entry_line(
+            "ac-ask1",
+            t + 2.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [
+                    {"id": "c-ask1", "name": "ask", "arguments": {"questions": [{"id": "q1"}]}}
+                ],
+            },
+        ),
+        _entry_line(
+            "tr-ask1",
+            t + 2.5,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c-ask1",
+                "tool_name": "ask",
+                "content": [{"text": "queued a-2560"}],
+                "provider_payload": {"details": {"ask_id": "a-2560", "status": "queued"}},
+            },
+        ),
+        _entry_line(
+            "ac-err",
+            t + 3.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [{"id": "c-err", "name": "ask", "arguments": {}}],
+            },
+        ),
+        _entry_line(
+            "tr-err",
+            t + 3.5,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c-err",
+                "tool_name": "ask",
+                "is_error": True,
+                "content": [{"text": "invalid ask"}],
+            },
+        ),
+        _entry_line(
+            "ac-relay",
+            t + 4.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [
+                    {"id": "c-relay", "name": "ask", "arguments": {"relay": "other:a-1"}}
+                ],
+            },
+        ),
+        _entry_line(
+            "tr-relay",
+            t + 4.5,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c-relay",
+                "tool_name": "ask",
+                "content": [{"text": "relayed a-f214"}],
+                "provider_payload": {
+                    "details": {
+                        "ask_id": "a-f214",
+                        "status": "queued",
+                        "relay": {"session_id": "other", "ask_id": "a-1"},
+                    }
+                },
+            },
+        ),
+        _entry_line(
+            "ac-t2",
+            t + 5.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [{"id": "c-t2", "name": "bash", "arguments": {"command": "true"}}],
+            },
+        ),
+        _entry_line(
+            "tr-t2",
+            t + 5.5,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c-t2",
+                "tool_name": "bash",
+                "content": [{"text": "ok"}],
+            },
+        ),
+        _entry_line(
+            "ans-0",
+            t + 6.0,
+            "message",
+            {"role": "assistant", "content": [{"text": "Done."}], "stop_reason": "stop"},
+        ),
+    ]
+    sdir = _write_session_journal(tmp_path, sid, lines)
+    assert index_read_model.PROJECTION == 2
+    _build_index_and_companion(tmp_path, sid)
+    ti._reset_for_tests()
+
+    page = condensed_reader.read_condensed_page(sdir, limit_turns=12, session_id=sid)
+    assert page.condensed_state == "indexed"
+    entry_ids = [e["id"] for e in page.entries]
+    # Both queued asks AND their owning assistant tool_calls rows stay visible.
+    for required in ("u-0", "ac-ask1", "tr-ask1", "ac-relay", "tr-relay", "ans-0"):
+        assert required in entry_ids, (required, entry_ids)
+    # Regular tools and the refused/errored ask stay collapsed into 3 split segments.
+    assert "tr-t1" not in entry_ids
+    assert "tr-err" not in entry_ids
+    assert "tr-t2" not in entry_ids
+    assert len(page.collapsed_segments) == 3
+    assert [(s["span_start_id"], s["span_end_id"]) for s in page.collapsed_segments] == [
+        ("ac-t1", "tr-t1"),
+        ("ac-err", "tr-err"),
+        ("ac-t2", "tr-t2"),
+    ]
+
+    # Downgrade companion meta["projection"] back to stale v1 and verify rejection.
+    comp_dir = index_read_model._directory(tmp_path) / sid
+    sqlite_files = list(comp_dir.glob("*.sqlite"))
+    assert sqlite_files
+    conn = sqlite3.connect(sqlite_files[0])
+    try:
+        meta_obj = json.loads(conn.execute("SELECT payload FROM meta").fetchone()[0])
+        assert meta_obj["projection"] == 2
+        meta_obj["projection"] = 1
+        conn.execute("UPDATE meta SET payload=?", (json.dumps(meta_obj),))
+        conn.commit()
+    finally:
+        conn.close()
+    ti._reset_for_tests()
+    index_read_model.reset_for_tests()
+    stale_win = index_read_model.condensed_window(tmp_path, sid, limit_turns=12)
+    assert stale_win.value is None
+    assert stale_win.reason == "unsupported projection"

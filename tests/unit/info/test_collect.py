@@ -1553,3 +1553,59 @@ def test_stored_rows_default_to_the_advertised_cap_on_a_real_store(
     assert [line.session_id for line in capped.lines if line.state == "stored"] == [
         f"dead{index:04d}" for index in range(59, 52, -1)
     ]
+
+
+def test_collect_sessions_passes_scanned_pids_to_single_pass_stall_scan(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """``collect_sessions`` scans stall dumps in one pass scoped strictly to scanned PIDs."""
+    from local_operator import paths
+    from local_operator.session.runtime import stall_watchdog
+
+    logs = tmp_path / "logs"
+    logs.mkdir(parents=True)
+    # Create unrelated dead-PID dumps that must never be globbed or opened.
+    for dead_pid in range(30_000, 30_050):
+        stall_watchdog.dump_path(dead_pid, logs).write_text(
+            f"[stall watchdog] pid {dead_pid} armed for 300s at {NOW_FIXTURE - 50:.0f}\n"
+            f"{stall_watchdog.FIRED_MARKER}0:05:00)!\n",
+            encoding="utf-8",
+        )
+    live_dump = stall_watchdog.dump_path(41001, logs)
+    live_dump.write_text(
+        f"[stall watchdog] pid 41001 armed for 300s at {NOW_FIXTURE - 50:.0f}\n"
+        f"{stall_watchdog.FIRED_MARKER}0:05:00)!\n"
+        f"{stall_watchdog.HELD_MARKER}the bound fired at 2026-12-07 10:00:00 "
+        f"(monotonic 1000.000) and did NOT end this runtime.\n",
+        encoding="utf-8",
+    )
+
+    seen_pids: list[set[int] | None] = []
+    real_scan_dumps = stall_watchdog.scan_dumps
+
+    def _spy_scan_dumps(
+        directory: Path | None = None, *, pids: Any = None
+    ) -> tuple[dict[int, Path], dict[int, Path]]:
+        seen_pids.append(set(pids) if pids is not None else None)
+        return real_scan_dumps(directory, pids=pids)
+
+    monkeypatch.setattr(paths, "log_dirs", lambda: (logs,))
+    monkeypatch.setattr(stall_watchdog, "scan_dumps", _spy_scan_dumps)
+
+    info = collect_sessions(
+        tmp_path,
+        scan=_scan(
+            [
+                (_Record(pid=41001, session_id="s1", started_at=NOW_FIXTURE - 100), "live"),
+                (_Record(pid=41002, session_id="s2", started_at=NOW_FIXTURE - 100), "live"),
+            ]
+        ),
+        usage=_usage({}),
+        now=NOW_FIXTURE,
+    )
+    assert seen_pids == [{41001, 41002}]
+    by_pid = {line.pid: line for line in info.lines}
+    assert by_pid[41001].stall_dump == str(live_dump)
+    assert by_pid[41001].stall_held is True
+    assert by_pid[41002].stall_dump is None
+    assert by_pid[41002].stall_held is False

@@ -3222,6 +3222,13 @@ class AgentTool(BaseModel):
         default=None, exclude=True, repr=False
     )
     interruptible: bool = False
+    #: Per-CALL interruptibility override. Mirrors ``call_approval_tier``: a
+    #: multi-op tool whose static ``interruptible`` is ``False`` to protect
+    #: mutating ops (such as ``sessions`` spawn/stop) may still allow steering
+    #: to interrupt its read-only ops. ``None`` uses static ``interruptible``.
+    call_interruptible: Callable[[dict[str, Any]], bool] | None = Field(
+        default=None, exclude=True, repr=False
+    )
     hidden: bool = False
     execute: ToolExecuteFn = Field(exclude=True)
     describe_approval: ApprovalDescribeFn | None = Field(default=None, exclude=True)
