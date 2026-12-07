@@ -1,6 +1,6 @@
 ---
 name: guard
-description: "Radient Guard for Team orgs: query personal or org-wide Q1-Q4 Guard insights (security events, adoption, diagnostics, traces), draft one-shot reports, or mint a Console link."
+description: "Radient Guard for Team orgs: query personal or org-wide Q1-Q4 Guard insights (security events, adoption, diagnostics, traces), triage advisories, draft one-shot reports, or mint a Console link."
 requires: radient-guard
 ---
 
@@ -57,6 +57,59 @@ Org owners and admins can query org-wide read-only Guard insights directly:
   dashboard in their browser.
 
 Never invent or estimate Guard stats; report only what the tool returns.
+
+## Triaging advisories (`update_advisory`)
+
+Advisories from `my_insights`, `security_events`, and `diagnostics` carry a
+closed `[<code>]` identifier and optional triage state. You can update their
+lifecycle status with `guard(action="update_advisory", ...)` (this is a write
+action and uses the write approval tier):
+
+```
+guard(
+  action="update_advisory",
+  advisory_code="stale_teams_or_skills",
+  status="addressed",
+  scope="me",
+  note="Ran lop hub org pull to sync latest skills"
+)
+```
+
+### Status meanings & auto-resurface rules
+
+- **`acknowledged`** — noted/accepted. Moves the advisory into
+  `handled_advisories` and keeps it handled during routine ongoing evidence.
+- **`addressed`** — fixed/mitigated. Moves the advisory into
+  `handled_advisories`, and **auto-resurfaces** back to active
+  (`[RESURFACED from addressed]`) if new triggering evidence arrives after the
+  update.
+- **`dismissed`** — suppressed/not applicable. Accepts an optional
+  `snooze_days` (`1..90`, valid **only** when `status="dismissed"`; omit for an
+  indefinite dismissal until reopened or 180-day inactivity retention).
+  **Auto-resurfaces** (`[RESURFACED from dismissed]`) when the snooze expires.
+- **`active`** — reopens a previously handled advisory back to active and clears
+  any snooze expiry.
+- **Credential exposure safety rule:** Credential exposure advisories
+  (`credential_exposure_detected`, `org_credential_exposures`, and
+  `credential_exposure_reported`) **always auto-resurface** whenever new
+  credential exposure evidence arrives after the update, even if previously
+  `acknowledged` or `dismissed`.
+
+### Scopes (`me` vs admin `org` / `member`)
+
+- **All Team members (`scope="me"`):** Pass `scope="me"` (or omit `scope` with a
+  personal member advisory code) to update your own personal advisory state.
+- **Org owners & admins (`scope="org"` / `scope="member"`):** Pass `scope="org"`
+  (or omit `scope` with an org-level code) to triage an org-wide security or
+  diagnostic advisory. Pass `scope="member"` with `account_id="<member_id>"` to
+  triage a specific member's advisory (shared with that member's `my_insights`
+  view — any note is visible to both org admins and that member).
+
+### No-secrets rule for `note`
+
+`note` is an optional single-line summary (max 280 chars; no newlines, control
+characters, or BiDi/zero-width formatting runes). **Never** include secrets, API
+keys, tokens, passwords, private keys, or sensitive file paths in `note`.
 
 ## When to draft a report
 

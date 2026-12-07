@@ -41,7 +41,9 @@ HARNESS_NAME: Final = "local-operator"
 
 _CACHED_CLIENT_VERSION: str | None = None
 
-_LOCAL_PROVIDERS: Final = frozenset({"ollama", "lmstudio", "vllm", "llama-cpp", "local"})
+_LOCAL_PROVIDERS: Final = frozenset(
+    {"ollama", "lmstudio", "vllm", "llamacpp", "llama-cpp", "local"}
+)
 _FALLBACK_NO_BREAK_CACHE_TYPES: Final = frozenset(
     {"baseline", "unchanged", "unchanged_block_tail", "pending"}
 )
@@ -770,31 +772,47 @@ def _usage_amount(usage: Any, field: str) -> float | None:
 
 
 def _classify_usage_billing_basis(raw_basis: Any, provider: str, receipt: float | None) -> str:
-    """Map ``Usage.billing_basis`` (plus local-provider identity) onto Guard billing mode.
+    """Map provider taxonomy + ``Usage.billing_basis`` onto Guard billing mode.
 
-    Never guesses on unset/unknown cloud bases: returns ``"unknown"`` so costs remain
-    honestly unattributed rather than misclassified as billed or subscription.
+    Precedence:
+    1. Self-hosted local providers → ``"local"`` ($0, never cloud spend).
+    2. Strictly API-billed providers → ``"billed"`` (never subscription/unknown,
+       even when auth is cloud OAuth/SA or pricing came from the catalogue).
+    3. Plan-only providers → ``"subscription"``.
+    4. Explicit ``subscription`` / ``subscription_api_equivalent`` stamp → ``"subscription"``.
+    5. Explicit ``billed`` stamp → ``"billed"`` (catalogue-priced direct API calls
+       have no provider receipt yet still represent metered API usage).
+    6. Everything else (``estimated``, ``not_tracked``, or unset on dual-mode /
+       unknown providers) → ``"unknown"`` so costs stay honestly unattributed.
     """
 
+    del receipt  # Direct API providers price via catalogue without a provider receipt.
+
+    from local_operator.providers.registry import (
+        API_ONLY_PROVIDER_IDS,
+        PLAN_ONLY_PROVIDER_IDS,
+    )
     from local_operator.session.channel_spend import (
         BASIS_BILLED,
-        BASIS_NOT_TRACKED,
         BASIS_SUBSCRIPTION,
         normalise_basis,
     )
+
+    prov_key = provider.strip().lower() if isinstance(provider, str) else ""
+    if prov_key in _LOCAL_PROVIDERS:
+        return "local"
+    if prov_key in API_ONLY_PROVIDER_IDS:
+        return "billed"
+    if prov_key in PLAN_ONLY_PROVIDER_IDS:
+        return "subscription"
 
     norm = normalise_basis(raw_basis)
     if norm == BASIS_SUBSCRIPTION:
         return "subscription"
     if isinstance(raw_basis, str) and raw_basis.strip().lower().replace("-", "_") == "subscription":
         return "subscription"
-    # A PAYGO credential can be stamped billed without a provider receipt. Neither
-    # that catalogue price nor an explicit quote is evidence of a charge.
-    if norm == BASIS_BILLED and receipt is not None:
+    if norm == BASIS_BILLED:
         return "billed"
-    prov_key = provider.strip().lower() if isinstance(provider, str) else ""
-    if prov_key in _LOCAL_PROVIDERS and (raw_basis is None or norm in (None, BASIS_NOT_TRACKED)):
-        return "local"
     return "unknown"
 
 
@@ -881,12 +899,16 @@ def extract_turn_telemetry(
         )
         seen_billing_modes.add(msg_basis)
 
-        # Subscription amounts are API-equivalent values, never a plan fee.
-        msg_cost = (
-            estimate
-            if receipt is None or (msg_basis == "subscription" and estimate is not None)
-            else receipt
-        )
+        # Local models have $0 cloud cost; subscription amounts are API-equivalent
+        # values, never a plan fee.
+        if msg_basis == "local":
+            msg_cost = 0.0 if (receipt is not None or estimate is not None) else None
+        else:
+            msg_cost = (
+                estimate
+                if receipt is None or (msg_basis == "subscription" and estimate is not None)
+                else receipt
+            )
         if msg_cost is not None:
             cost_sum += msg_cost
             has_cost = True

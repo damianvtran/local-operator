@@ -1902,6 +1902,65 @@ class RadientClient:
             params=params,
         )
 
+    def update_guard_me_advisory_state(
+        self,
+        tenant_id: str,
+        *,
+        advisory_code: str,
+        status: str,
+        note: str | None = None,
+        snooze_days: int | None = None,
+    ) -> Dict[str, Any]:
+        """``PUT /v1/guard/me/advisories/state``: update caller's personal advisory state."""
+
+        payload: dict[str, Any] = {
+            "tenant_id": tenant_id,
+            "advisory_code": advisory_code,
+            "status": status,
+        }
+        if note is not None:
+            payload["note"] = note
+        if snooze_days is not None:
+            payload["snooze_days"] = int(snooze_days)
+        return self._guard_call(
+            "PUT",
+            "me/advisories/state",
+            action="update your Radient Guard advisory state",
+            json=payload,
+        )
+
+    def update_guard_insights_advisory_state(
+        self,
+        tenant_id: str,
+        *,
+        scope: str,
+        advisory_code: str,
+        status: str,
+        target_account_id: str | None = None,
+        note: str | None = None,
+        snooze_days: int | None = None,
+    ) -> Dict[str, Any]:
+        """``PUT /v1/guard/insights/advisories/state``: admin org/member advisory state."""
+
+        payload: dict[str, Any] = {
+            "tenant_id": tenant_id,
+            "scope": scope,
+            "advisory_code": advisory_code,
+            "status": status,
+        }
+        if target_account_id:
+            payload["target_account_id"] = target_account_id
+        if note is not None:
+            payload["note"] = note
+        if snooze_days is not None:
+            payload["snooze_days"] = int(snooze_days)
+        return self._guard_call(
+            "PUT",
+            "insights/advisories/state",
+            action="update Radient Guard advisory state",
+            json=payload,
+        )
+
     def guard_revoke(self, tenant_id: str, *, namespace_epoch: int | None = None) -> Dict[str, Any]:
         """JWT-only tenant stop. A bound action must keep its original epoch on retries."""
 
