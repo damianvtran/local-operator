@@ -1066,6 +1066,43 @@ _STOPPED_WORK_RESIDUE_TYPES = frozenset(
     }
 )
 
+#: WHO OPENED A RUN: the closed vocabulary ``attention_started`` records as its
+#: ``opener`` (and the already-held-input WARNING names). Added after a live
+#: defect (2026-12-07): a durable peer row was handed back to the loop as new
+#: input on three consecutive turns after a quiet end, and the re-feeding caller
+#: could not be named because the run's open row recorded nothing about who
+#: opened it. A closed set, not free text, so the row can never carry content;
+#: anything unlisted records ``other``.
+TURN_OPENERS = frozenset(
+    {
+        "prompt",
+        "peer_wake",
+        "steering_wake",
+        "parked_flush",
+        "body_followup",
+        "card_fallback",
+        "wake",
+        "monitor",
+        "ask",
+        "resume_catchup",
+        "continuation",
+        "quiet_refusal_correction",
+        "job_result",
+        "other",
+    }
+)
+
+
+#: Assistant stop reasons that do NOT count as the model having answered what
+#: precedes them: the stub a cut-off or failed request leaves in the context.
+_UNANSWERED_STOP_REASONS = frozenset({"aborted", "error"})
+
+
+def _turn_opener(opener: str | None) -> str:
+    """Clamp a caller-supplied opener onto :data:`TURN_OPENERS`."""
+    return opener if opener in TURN_OPENERS else "other"
+
+
 #: How many admitted operator messages the ask card's context line can count
 #: (SA-D7, design §15). Bounded for the reason every ring in this file is: a long
 #: conversation must not grow the stamp without limit. An ask that predates the
@@ -4805,6 +4842,10 @@ class Session:
         #: pipeline head, populated at admission and by ``_drain_steering``,
         #: consumed exactly once by ``_finalize_attention_notify``.
         self._run_triggers: set[str] = set()
+        #: The :data:`TURN_OPENERS` value naming who opened the current run
+        #: (a continuation/correction ``_run_turn`` relabels it). Read only by
+        #: the already-held-input WARNING, so the next re-feed names its caller.
+        self._turn_opener: str = "other"
         self._run_notify_requested: bool = False
         #: Set when THIS run posted an inbox item through ``notify`` (any
         #: priority; ``docs/design/notifications-inbox.md`` §3.4). Reset with
@@ -12721,6 +12762,7 @@ class Session:
                 # is evidence for a cut-off verdict even before any provider
                 # round-trip is spent — see ``_attention_run_has_evidence``.
                 carried_prompt=True,
+                opener="prompt",
             )
         finally:
             # The note belongs to THIS prompt's turn: a wake, monitor or steer
@@ -13026,6 +13068,7 @@ class Session:
                 guard=lambda: not self._steering_queue.empty(),
                 guard_note="the queue was already drained",
                 drain_steering_on_open=True,
+                opener="steering_wake",
             )
         )
         if task is None:
@@ -14363,7 +14406,9 @@ class Session:
             # A peer is a person at the other end of `lop send`: the run keeps
             # prompt provenance, so a cut-off of it is an error even before a
             # provider round-trip (see ``_attention_run_has_evidence``).
-            self._spawn_background(self._prompt_messages([message], carried_prompt=True))
+            self._spawn_background(
+                self._prompt_messages([message], carried_prompt=True, opener="peer_wake")
+            )
             return receipt("delivered (opened a turn)")
         # mode == "mailbox"
         body_waiter = self._pending_body_followup_task
@@ -14390,7 +14435,9 @@ class Session:
             await self._emit_peer_receipt(message, sender)
             self._peer_arrival.mark()
             # Same provenance as the idle-steer arm above: a person's words.
-            self._spawn_background(self._prompt_messages([message], carried_prompt=True))
+            self._spawn_background(
+                self._prompt_messages([message], carried_prompt=True, opener="peer_wake")
+            )
             return receipt("delivered and woke the session")
         # Record-only (idle without wake, or busy): persist durably NOW so the
         # human sees it and a crash cannot lose it, and make it visible to the
@@ -14542,7 +14589,7 @@ class Session:
         if self._is_dismissal_batch(messages):
             await self._hold_deliveries_at_admission(list(messages))
             return
-        self._spawn_background(self._prompt_messages(list(messages)))
+        self._spawn_background(self._prompt_messages(list(messages), opener="ask"))
 
     async def _hydrate_deferred_images(
         self, messages: list[AgentMessage], *, strict: bool = False
@@ -24703,6 +24750,7 @@ class Session:
         pending_body_selected: tuple[str, str] | None = None,
         pending_body_scope: tuple[float, frozenset[tuple[str, str]]] | None = None,
         initial_after_guard: Callable[[], list[AgentMessage]] | None = None,
+        opener: str = "other",
     ) -> None:
         """Shared turn runner for wake deliveries (prompt() owns its own lock
         handling so it can REJECT reentrants instead of queueing).
@@ -24743,6 +24791,9 @@ class Session:
         appended to the retirement log so the line stops naming one caller's
         cause for every caller (agent review round 1, NIT-1); empty leaves
         the line bare. Other callers pass nothing and are unchanged.
+
+        ``opener`` names the caller from :data:`TURN_OPENERS`; it rides to the
+        run's ``attention_started`` row (see :meth:`_run_turn_pipeline`).
         """
         if self._disposed:
             raise RuntimeError("session is disposed")
@@ -24897,6 +24948,7 @@ class Session:
                 carried_prompt=carried_prompt,
                 drain_steering_on_open=drain_steering_on_open,
                 opened_body=opened_body,
+                opener=opener,
             )
         finally:
             if initial_after_guard is not None:
@@ -24965,6 +25017,7 @@ class Session:
         carried_prompt: bool = False,
         drain_steering_on_open: bool = False,
         opened_body: Any = None,
+        opener: str = "other",
     ) -> None:
         """One turn + its auto-continuations. Caller holds ``_turn_lock``.
 
@@ -25142,6 +25195,20 @@ class Session:
         self._turn_items = []
         self._prepared_writes = {}
         self._turn_text_budget = TURN_TEXT_BUDGET
+        self._turn_opener = _turn_opener(opener)
+        # A RUN NEVER RE-PRESENTS WHAT THE MODEL ALREADY HOLDS. Filtered here,
+        # at the choke point every opened run passes, BEFORE the inputs are
+        # noted as this run's triggers: a re-fed row must not label (or notify
+        # for) a run it did not cause. See ``_drop_already_held_input``.
+        initial, retire_if_idle = self._drop_already_held_input(initial, seam="turn_open")
+        if retire_if_idle and opened_body is None:
+            # Opened ONLY to re-present an answered row: run the same silent
+            # retire an empty steering wake takes. The loop's opening drain
+            # still takes anything genuinely queued (and then runs on it);
+            # with nothing queued it returns before ``agent_start`` and no
+            # provider request is spent. A body-carrying run keeps its turn:
+            # its input rides the request transform, not ``initial``.
+            drain_steering_on_open = True
         for message in initial:
             self._note_run_input(message)
         # Cleared at the head of EVERY turn, alongside the outcome, so a cause
@@ -25167,6 +25234,11 @@ class Session:
             {
                 "conversation_id": conversation_identity(self._transcript.directory),
                 "token": self._attention_run_token,
+                # Who opened this run and how many inputs it carried -- never
+                # their content. The live re-feed defect could not be traced
+                # because this row named no caller.
+                "opener": self._turn_opener,
+                "input_count": len(initial),
             },
         )
         if not initial:
@@ -25527,6 +25599,7 @@ class Session:
                         pending_body_only=True,
                         pending_body_selected=identity,
                         pending_body_scope=(horizon, frozenset(attempted)),
+                        opener="body_followup",
                     )
                     attempted.update(self._pending_body_tried)
                     # Each attempt releases the ordinary turn lock. Selecting
@@ -25563,6 +25636,7 @@ class Session:
                             " read by a later turn"
                         ),
                         initial_after_guard=self._fallback_card_wake_initial,
+                        opener="card_fallback",
                     )
                 if not self._pending_body_followup_again:
                     return
@@ -26007,7 +26081,11 @@ class Session:
                     "Harness quiet request was not accepted: " + refusal,
                     provider_payload={RENDERED_INJECTION_KEY: True},
                 )
-                await self._run_turn([correction], drain_steering_on_open=True)
+                await self._run_turn(
+                    [correction],
+                    drain_steering_on_open=True,
+                    opener="quiet_refusal_correction",
+                )
                 continue
             # _quiet_end_refusal currently has no suspended await internally;
             # after its awaited permission result, commit synchronously and
@@ -26045,6 +26123,7 @@ class Session:
         drain_steering_on_open: bool = False,
         opened_body: Any = None,
         pending_attention_started: tuple[str, dict[str, Any]] | None = None,
+        opener: str | None = None,
     ) -> None:
         """One loop run + persistence. Caller holds ``_turn_lock``.
 
@@ -26055,7 +26134,13 @@ class Session:
         :meth:`_ensure_steering_wake` for the one caller that sets it. The
         continuation runs ``_drain_continuation`` opens call this method
         directly and inherit the default — a continuation is not an opening.
+
+        ``opener`` relabels :attr:`_turn_opener` for a direct caller (the
+        continuation and quiet-refusal correction); the pipeline sets it for
+        every opened run, so ``None`` keeps that label.
         """
+        if opener is not None:
+            self._turn_opener = _turn_opener(opener)
         if self._quiet_accepted_generation is not None:
             # Fail before touching initial/queued input or issuing inference.
             # A real new turn must use pipeline admission, which resets the
@@ -26110,6 +26195,13 @@ class Session:
                 producer_command_id=producer_command_id,
             )
             return
+        # THE SAME INVARIANT AS THE PIPELINE'S, for the direct callers that do
+        # not pass through it (continuation, quiet-refusal correction): a row
+        # the live context already holds is never extended into it again. A
+        # no-op for pipeline runs, which arrive already filtered.
+        initial, retire_if_idle = self._drop_already_held_input(initial, seam="turn_open")
+        if retire_if_idle and opened_body is None:
+            drain_steering_on_open = True
         # A turn is really running, so any run of drops has ended; the next one
         # earns a fresh notice.
         self._pre_aborted_drops = 0
@@ -27518,7 +27610,9 @@ class Session:
         carries_peer = any(
             getattr(item, "custom_type", None) == PEER_MESSAGE_MESSAGE_TYPE for item in parked
         )
-        task = self._spawn_background(self._prompt_messages(parked, carried_prompt=carries_peer))
+        task = self._spawn_background(
+            self._prompt_messages(parked, carried_prompt=carries_peer, opener="parked_flush")
+        )
         if task is None:
             # A belt with no race to catch (agent review round 1, NIT-2):
             # nothing between the guard above and this spawn awaits, and
@@ -27732,7 +27826,7 @@ class Session:
                 )
                 return
             message = self._continuation_queue.pop(0)
-            await self._run_turn([message])
+            await self._run_turn([message], opener="continuation")
             continuations += 1
 
     def _spawn_background(self, coro: Coroutine[Any, Any, Any]) -> asyncio.Task[Any] | None:
@@ -31136,7 +31230,7 @@ class Session:
             messages = [
                 self._job_result_message(job_id, text, job) for job_id, text, job in results
             ]
-        self._spawn_background(self._prompt_messages(list(messages)))
+        self._spawn_background(self._prompt_messages(list(messages), opener="job_result"))
 
     async def _hold_job_results_for_next_turn(
         self, results: list[tuple[str, str, Any]], messages: list[CustomMessage]
@@ -31475,6 +31569,7 @@ class Session:
                 initial_after_guard=take_unread,
                 guard=may_retry,
                 guard_note="held job-result handoff not due, already covered, or stopped",
+                opener="job_result",
             )
         finally:
             # If admission failed before the loop restored the moved cards,
@@ -31881,6 +31976,73 @@ class Session:
         except Exception:  # noqa: BLE001 - a stale spool row is deduped at replay
             logger.warning("could not drop the spooled copy of steer %s", command_id, exc_info=True)
 
+    def _drop_already_held_input(
+        self, messages: list[AgentMessage], *, seam: str
+    ) -> tuple[list[AgentMessage], bool]:
+        """Remove turn input the live context already holds; say if it was all answered.
+
+        THE INVARIANT: a message that is already DURABLE and already in
+        ``self._context.messages`` (matched by ``id``) is never handed to the
+        loop as turn input again. ``AgentLoop.run`` extends the context with
+        every input unconditionally, and the two durable-skip arms (``_run_turn``'s
+        append loop, ``_drain_steering``'s ``has_entry`` arm) skipped only the
+        transcript WRITE, still passing the message on. Live (2026-12-07): after
+        a quiet end, one durable peer row was re-appended on three consecutive
+        turns -- a paid call each, ~1250 input tokens, no new row -- and the
+        caller that re-fed it was never identified. Enforced here, at the seams,
+        so whichever caller does it next spends nothing and is named in the log.
+
+        Not a type, keyword or prefix rule: membership is the only test. A
+        caller that legitimately re-presents a row (the bridge card fallback,
+        held job results) moves it OUT of the context first, so it passes.
+
+        Returns ``(kept, retire_if_idle)``. ``retire_if_idle`` is True only when
+        something was dropped, nothing was kept, and every dropped row is
+        already ANSWERED -- a completed assistant message follows it in the
+        context, so the model has seen it and replied (a quiet ``no_reply`` is
+        such a reply; an ``aborted``/``error`` stub left by a cut-off is not).
+        A row that is held but unanswered (a record-only delivery, a
+        successor's replay of a row whose turn was cut off) is still dropped as
+        input -- the next request carries it once from the context -- but the
+        run keeps its model call, or the model would never answer it.
+        """
+        if not messages:
+            return messages, False
+        history = self._context.messages
+        position: dict[str, int] = {}
+        last_assistant = -1
+        for index, held in enumerate(history):
+            position[held.id] = index
+            if (
+                getattr(held, "role", None) == "assistant"
+                and getattr(held, "stop_reason", None) not in _UNANSWERED_STOP_REASONS
+            ):
+                last_assistant = index
+        kept: list[AgentMessage] = []
+        dropped = 0
+        unanswered = False
+        for message in messages:
+            index = position.get(message.id)
+            if index is None or not self._transcript.has_entry(message.id):
+                kept.append(message)
+                continue
+            answered = last_assistant > index
+            dropped += 1
+            unanswered = unanswered or not answered
+            # Names the caller, the id and the type -- never the body.
+            logger.warning(
+                "turn input %s (%s) is already in live context (%s); not handing it"
+                " to the loop again (opener=%s, seam=%s)",
+                message.id,
+                getattr(message, "custom_type", None) or getattr(message, "role", "?"),
+                "answered" if answered else "unanswered",
+                self._turn_opener,
+                seam,
+            )
+        if not dropped:
+            return messages, False
+        return kept, not kept and not unanswered
+
     async def _drain_steering(self) -> list[AgentMessage]:
         """Consume the steering queue. Steering messages are real injected
         turns, so they are persisted here — the loop never returns them in its
@@ -31944,7 +32106,14 @@ class Session:
                     # Durable already, so any spooled copy is a duplicate — the
                     # same rule the append path below applies.
                     await self._forget_spooled_steer(producer_command_id)
-                messages.append(message)
+                # Durable AND already in live context: consumed, not returned
+                # (see ``_drop_already_held_input``). Returning it made the loop
+                # extend the context with a second copy and buy a call for it.
+                # Unlike a turn opening, a drain never keeps a held row alive
+                # for an unanswered reason: the context already carries it on
+                # the next request, which is the record-only contract.
+                if self._drop_already_held_input([message], seam="steering_drain")[0]:
+                    messages.append(message)
                 continue
             try:
                 message = await self._append_injected_message(
@@ -41304,7 +41473,7 @@ class Session:
             # Same wake-a-parked-`wait` mark as _deliver_wake, same ordering.
             self._peer_arrival.mark(WAKE_PROMPT_MESSAGE_TYPE)
             return
-        self._spawn_background(self._prompt_messages([catchup]))
+        self._spawn_background(self._prompt_messages([catchup], opener="resume_catchup"))
 
     async def _deliver_wake_catchup(self, due: DueWake) -> None:
         """Deliver hook while the resume catch-up is pending.
@@ -42998,7 +43167,7 @@ class Session:
             # find the message already queued.
             self._peer_arrival.mark(WAKE_PROMPT_MESSAGE_TYPE)
             return
-        self._spawn_background(self._prompt_messages([wake_message]))
+        self._spawn_background(self._prompt_messages([wake_message], opener="wake"))
 
     # -- wake deferral --------------------------------------------------------
 
@@ -43084,7 +43253,7 @@ class Session:
                         )
                     )
             initial: list[AgentMessage] = list(parked)
-            self._spawn_background(self._prompt_messages(initial))
+            self._spawn_background(self._prompt_messages(initial, opener="wake"))
 
     def _take_parked_wakes(self) -> list[CustomMessage]:
         """Take (and clear) the parked batch; cancel the deadline task.
@@ -43717,7 +43886,7 @@ class Session:
             self._steering_queue.put_nowait(message)
             self._peer_arrival.mark(MONITOR_PROMPT_MESSAGE_TYPE)
             return
-        self._spawn_background(self._prompt_messages([message]))
+        self._spawn_background(self._prompt_messages([message], opener="monitor"))
 
     async def _announce_monitor_notice(self, notice: MonitorNotice) -> None:
         """Deliver one lifecycle notice (§D4): disabled, stalled or restored.
@@ -43853,6 +44022,7 @@ class Session:
                 [wake_message],
                 guard=self._patience_guard(due.schedule, pol),
                 guard_note="a reply landed",
+                opener="wake",
             )
         )
 
