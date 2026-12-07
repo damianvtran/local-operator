@@ -61,6 +61,7 @@ from local_operator.harness.types import (
     AudioContent,
     CustomMessage,
     DocumentContent,
+    ImageContent,
     Message,
     TextContent,
     cache_diagnostics_id_of,
@@ -428,6 +429,61 @@ def is_bookkeeping_message(message: object) -> bool:
 #: the rewrite amortized-free while still bounding a long session's file.
 COMPACT_FILE_THRESHOLD_BYTES = 256 * 1024
 
+#: Minimum fraction of the journal that must be provably dead before open-time
+#: detection schedules an idle post-boot ``compact_file()`` rewrite.
+COMPACT_FILE_MIN_RATIO = 0.20
+
+#: Emergency open-time fold ratio: synchronous rewrite during ``Transcript.__init__``
+#: only fires when dead bytes meet BOTH ``COMPACT_FILE_THRESHOLD_BYTES`` AND this
+#: fraction of file size (preserves 670/974 MiB ``96cf57e7acb7`` protection while
+#: eliminating 690 MB inode-swap cascades caused by ~1 MB of superseded checkpoints).
+OPEN_FOLD_EMERGENCY_RATIO = 0.50
+
+#: Absolute dead-bytes threshold above which open defers an idle post-boot
+#: ``compact_file()`` even if the ratio is below ``COMPACT_FILE_MIN_RATIO``.
+OPEN_FOLD_EMERGENCY_BYTES = 64 * 1024 * 1024
+
+#: Backward chunk size when locating the newest compaction marker in binary mode.
+_BACKWARD_COMPACTION_CHUNK_BYTES = 256 * 1024
+
+#: Cap backward binary compaction probe so an uncompacted 690 MB file does not
+#: scan twice before entering the forward pass.
+_BACKWARD_COMPACTION_MAX_SCAN_BYTES = 64 * 1024 * 1024
+
+
+def _open_fold_policy(dead_bytes: int, file_size: int) -> Literal["skip", "defer", "immediate"]:
+    """Classify open-time handling of superseded collapsible rows."""
+    if dead_bytes <= 0:
+        return "skip"
+    emergency = max(COMPACT_FILE_THRESHOLD_BYTES, int(file_size * OPEN_FOLD_EMERGENCY_RATIO))
+    if dead_bytes >= emergency:
+        return "immediate"
+    defer_floor = max(COMPACT_FILE_THRESHOLD_BYTES, int(file_size * COMPACT_FILE_MIN_RATIO))
+    if dead_bytes >= defer_floor or dead_bytes >= OPEN_FOLD_EMERGENCY_BYTES:
+        return "defer"
+    return "skip"
+
+
+def _has_bare_cr(raw_line: bytes) -> bool:
+    """True when ``raw_line`` contains ``\\r`` not immediately before ``\\n``."""
+    if b"\r" not in raw_line:
+        return False
+    return b"\r" in raw_line.replace(b"\r\n", b"")
+
+
+def _first_positive_context_tokens(entry: "TranscriptEntry") -> int:
+    """Return ``usage.context_tokens`` if ``entry`` is a message with a positive int."""
+    if entry.type != ENTRY_MESSAGE:
+        return 0
+    usage = entry.payload.get("usage")
+    if not isinstance(usage, dict):
+        return 0
+    ctx = usage.get("context_tokens")
+    if isinstance(ctx, int) and not isinstance(ctx, bool) and ctx > 0:
+        return ctx
+    return 0
+
+
 #: Marks the entry that sat at or before a prune whose journal entry has since
 #: been folded away. Read by :func:`usages_since_newest_shrink` as the surviving
 #: evidence of WHERE the blanking happened; see :func:`_shrink_marked`.
@@ -551,6 +607,10 @@ _COLLAPSIBLE_CUSTOM_TYPES = frozenset(
 _CUSTOM_ROW_PREFIX = re.compile(
     r'\{"id":\s*"[^"\\]*",\s*"ts":\s*[-+0-9.eE]+,\s*"type":\s*"custom",\s*'
     r'"payload":\s*\{"custom_type":\s*"([^"\\]+)"'
+)
+_CUSTOM_ROW_PREFIX_BYTES = re.compile(
+    rb'\{"id":\s*"[^"\\]*",\s*"ts":\s*[-+0-9.eE]+,\s*"type":\s*"custom",\s*'
+    rb'"payload":\s*\{"custom_type":\s*"([^"\\]+)"'
 )
 
 
@@ -752,9 +812,11 @@ class _PrefixSink:
         #: prefix. Kept as a compact array rather than ``TranscriptEntry`` rows
         #: so the boot footprint stays the index's, not the journal's.
         self.ts = array("d")
-        self.positions: dict[str, int] = {}
+        self._positions: dict[str, int] | None = None
+        self._entry_ids_set: set[str] | None = None
         self.compactions: list[TranscriptEntry] = []
-        self.residue: list[TranscriptEntry] = []
+        self._residue_cache: list[TranscriptEntry] | None = []
+        self._residue_zlib: bytes | None = None
         #: Prefix-row index of each ``residue`` row, so ``recent_entries`` can
         #: keep its "newest N rows of the journal" window exact.
         self.residue_index: list[int] = []
@@ -770,17 +832,119 @@ class _PrefixSink:
         self.identity: tuple[int, int] = (0, 0)
         self.skip_bytes = 0
         self.residue_bytes = 0
+        self.first_context_tokens = 0
+        self.admitted_command_ids: set[str] = set()
         from local_operator.community.taint import entry_is_community_source
         from local_operator.harness.bridge_egress import entry_is_taint_source
 
         self._sources = (entry_is_taint_source, entry_is_community_source)
 
+    @property
+    def positions(self) -> dict[str, int]:
+        """Lazy id -> last prefix index mapping (avoids 191k-entry dict build on boot)."""
+        pos = self._positions
+        if pos is None:
+            pos = {row_id: idx for idx, row_id in enumerate(self.ids)}
+            self._positions = pos
+        return pos
+
+    @positions.setter
+    def positions(self, value: dict[str, int]) -> None:
+        self._positions = value
+
+    @property
+    def entry_ids_set(self) -> set[str]:
+        """Lazy set of all prefix row ids for constant-time ``has_entry`` lookups."""
+        cached = self._entry_ids_set
+        if cached is None:
+            cached = set(self.ids)
+            self._entry_ids_set = cached
+        return cached
+
+    @property
+    def residue(self) -> list[TranscriptEntry]:
+        """Ordered projection rows; decoded lazily when restored from prefix cache."""
+        cached = self._residue_cache
+        if cached is None:
+            from local_operator.session import prefix_cache
+
+            cached = prefix_cache.decode_residue_entries(
+                self._residue_zlib or b"",
+                lambda eid, ts_val, etype, payload: TranscriptEntry(
+                    id=eid, ts=ts_val, type=etype, payload=payload
+                ),
+            )
+            self._residue_cache = cached
+            self._residue_zlib = None
+        return cached
+
+    @residue.setter
+    def residue(self, value: list[TranscriptEntry]) -> None:
+        self._residue_cache = value
+        self._residue_zlib = None
+
+    @classmethod
+    def from_loaded(cls, loaded: Any) -> "_PrefixSink":
+        """Reconstruct a ``_PrefixSink`` from a validated ``prefix_cache.LoadedPrefix``."""
+        sink = cls.__new__(cls)
+        sink.offsets = loaded.offsets
+        sink.lengths = loaded.lengths
+        sink.ts = loaded.ts
+        sink.ids = loaded.ids
+        sink._positions = None
+        sink._entry_ids_set = None
+        sink.compactions = [
+            TranscriptEntry(id=item[0], ts=float(item[1]), type=item[2], payload=item[3])
+            for item in loaded.compactions
+        ]
+        sink._residue_cache = None
+        sink._residue_zlib = loaded.residue_zlib
+        sink.residue_index = loaded.residue_index
+        sink.injection_ids = loaded.injection_ids
+        sink.has_message = loaded.has_message
+        sink.has_assistant = loaded.has_assistant
+        sink.has_non_bookkeeping = loaded.has_non_bookkeeping
+        sink.has_channel_activity = loaded.has_channel_activity
+        sink.latest_by_type = {
+            k: TranscriptEntry(id=v[0], ts=float(v[1]), type=v[2], payload=v[3])
+            for k, v in loaded.latest_by_type.items()
+        }
+        sink.latest_custom_entries = {
+            k: TranscriptEntry(id=v[0], ts=float(v[1]), type=v[2], payload=v[3])
+            for k, v in loaded.latest_custom_entries.items()
+        }
+        lu = loaded.latest_user
+        sink.latest_user = (
+            TranscriptEntry(id=lu[0], ts=float(lu[1]), type=lu[2], payload=lu[3])
+            if lu is not None
+            else None
+        )
+        sink.prefix_end = loaded.prefix_end
+        sink.identity = loaded.identity
+        sink.skip_bytes = loaded.skip_bytes
+        sink.residue_bytes = loaded.residue_bytes
+        sink.first_context_tokens = loaded.first_context_tokens
+        sink.admitted_command_ids = loaded.admitted_command_ids
+        from local_operator.community.taint import entry_is_community_source
+        from local_operator.harness.bridge_egress import entry_is_taint_source
+
+        sink._sources = (entry_is_taint_source, entry_is_community_source)
+        return sink
+
     def observe(self, entry: TranscriptEntry, offset: int, length: int) -> None:
-        self.positions[entry.id] = len(self.ids)
+        idx = len(self.ids)
+        if self._positions is not None:
+            self._positions[entry.id] = idx
+        if self._entry_ids_set is not None:
+            self._entry_ids_set.add(entry.id)
         self.ids.append(entry.id)
         self.ts.append(float(entry.ts))
         self.offsets.append(offset)
         self.lengths.append(length)
+        if self.first_context_tokens == 0:
+            ctx = _first_positive_context_tokens(entry)
+            if ctx > 0:
+                self.first_context_tokens = ctx
         payload = entry.payload or {}
         custom_type = payload.get("custom_type")
         if entry.type == ENTRY_MESSAGE:
@@ -793,6 +957,7 @@ class _PrefixSink:
             self.has_non_bookkeeping = True
             if not custom_type:
                 self.has_channel_activity = True
+        residue = self.residue
         if entry.type == ENTRY_COMPACTION:
             first_kept = payload.get("first_kept_entry_id")
             stub = TranscriptEntry(
@@ -804,8 +969,8 @@ class _PrefixSink:
             self.compactions.append(stub)
             # Also in the residue: the economic gate's backward walk reads the
             # POSITION of each marker between usage rows (its yield window).
-            self.residue.append(stub)
-            self.residue_index.append(len(self.ids) - 1)
+            residue.append(stub)
+            self.residue_index.append(idx)
             return
         if (
             entry.type == ENTRY_PRUNE
@@ -815,14 +980,153 @@ class _PrefixSink:
             and (entry.type == ENTRY_CUSTOM or payload.get("kind") == CUSTOM_KIND_CUSTOM)
             or any(source(entry.type, payload) for source in self._sources)
         ):
-            self.residue.append(entry)
-            self.residue_index.append(len(self.ids) - 1)
+            residue.append(entry)
+            self.residue_index.append(idx)
             self.residue_bytes += length
             return
         skeleton = _skeleton(entry)
         if skeleton is not None:
-            self.residue.append(skeleton)
-            self.residue_index.append(len(self.ids) - 1)
+            residue.append(skeleton)
+            self.residue_index.append(idx)
+
+    def drop_superseded_slots(self, dropped_indices: set[int]) -> None:
+        """Compact out the handful of superseded collapsible custom rows in-place."""
+        if not dropped_indices:
+            return
+        from array import array
+
+        new_offsets = array("Q")
+        new_lengths = array("Q")
+        new_ts = array("d")
+        new_ids: list[str] = []
+        remap: dict[int, int] = {}
+        residue_set = set(self.residue_index)
+        for old_idx in range(len(self.ids)):
+            if old_idx in dropped_indices:
+                continue
+            new_idx = len(new_ids)
+            if old_idx in residue_set:
+                remap[old_idx] = new_idx
+            new_offsets.append(self.offsets[old_idx])
+            new_lengths.append(self.lengths[old_idx])
+            new_ts.append(self.ts[old_idx])
+            new_ids.append(self.ids[old_idx])
+        old_residue = self.residue
+        new_residue: list[TranscriptEntry] = []
+        new_residue_index: list[int] = []
+        for entry, old_idx in zip(old_residue, self.residue_index):
+            if old_idx in dropped_indices:
+                continue
+            new_residue.append(entry)
+            new_residue_index.append(remap[old_idx])
+        self.offsets = new_offsets
+        self.lengths = new_lengths
+        self.ts = new_ts
+        self.ids = new_ids
+        self._residue_cache = new_residue
+        self._residue_zlib = None
+        self.residue_index = new_residue_index
+        self._positions = None
+        self._entry_ids_set = None
+
+
+def _entry_from_raw_bytes(
+    raw_line: bytes, *, warn_malformed: bool = True
+) -> "TranscriptEntry | None":
+    """Parse one UTF-8 JSONL bytes line into ``TranscriptEntry`` without re-encoding.
+
+    Propagates ``UnicodeDecodeError`` so byte-corrupt journals fail identically
+    to text-mode loading.
+    """
+    try:
+        raw = json.loads(raw_line)
+    except UnicodeDecodeError:
+        raise
+    except (json.JSONDecodeError, ValueError):
+        if warn_malformed:
+            logger.warning(
+                "dropping malformed transcript line: %.120s",
+                raw_line.decode("utf-8", errors="replace"),
+            )
+        return None
+    if not isinstance(raw, dict):
+        if warn_malformed:
+            logger.warning(
+                "dropping malformed transcript line: %.120s",
+                raw_line.decode("utf-8", errors="replace"),
+            )
+        return None
+    try:
+        return TranscriptEntry(
+            id=str(raw["id"]),
+            ts=float(raw.get("ts", 0.0)),
+            type=str(raw["type"]),
+            payload=dict(raw.get("payload", {})),
+            inline_ui_source_version=_parse_inline_ui_version(raw.get("inline_ui_source_version")),
+            inline_ui_source_blocks=_read_inline_ui_blocks(raw.get("inline_ui_source_blocks")),
+        )
+    except (KeyError, TypeError, ValueError):
+        if warn_malformed:
+            logger.warning(
+                "dropping malformed transcript line: %.120s",
+                raw_line.decode("utf-8", errors="replace"),
+            )
+        return None
+
+
+def _find_newest_compaction_binary(
+    handle: BinaryIO, file_size: int
+) -> tuple[int, str | None] | None:
+    """Seek backward in 256 KiB binary chunks to find the newest compaction row."""
+    if file_size <= 0:
+        return None
+    pos = file_size
+    scanned = 0
+    carry = b""
+    while pos > 0 and scanned < _BACKWARD_COMPACTION_MAX_SCAN_BYTES:
+        step = min(pos, _BACKWARD_COMPACTION_CHUNK_BYTES)
+        pos -= step
+        scanned += step
+        handle.seek(pos)
+        chunk = handle.read(step)
+        if not chunk:
+            break
+        buf = chunk + carry
+        # Split on LF; the leading slice before the first LF may be partial unless pos == 0.
+        lines = buf.splitlines(keepends=True)
+        if pos > 0 and lines:
+            carry = lines[0]
+            candidates = lines[1:]
+            base_off = pos + len(carry)
+        else:
+            carry = b""
+            candidates = lines
+            base_off = pos
+        if not candidates:
+            continue
+        # Compute exact start offsets forward, then scan backward for newest compaction.
+        offsets: list[int] = []
+        cursor = base_off
+        for ln in candidates:
+            offsets.append(cursor)
+            cursor += len(ln)
+        for idx in range(len(candidates) - 1, -1, -1):
+            ln = candidates[idx]
+            if b'"compaction"' not in ln:
+                continue
+            try:
+                raw = json.loads(ln)
+            except (UnicodeDecodeError, ValueError):
+                continue
+            if (
+                isinstance(raw, dict)
+                and "id" in raw
+                and raw.get("type") == ENTRY_COMPACTION
+                and isinstance(raw.get("payload"), dict)
+            ):
+                first_kept = raw["payload"].get("first_kept_entry_id")
+                return offsets[idx], (str(first_kept) if first_kept is not None else None)
+    return None
 
 
 def _superseded_collapsible_lines(
@@ -1066,6 +1370,7 @@ def encode_message_payload(
     _stamp_audio_discriminants(message, payload)
     _stamp_document_discriminants(message, payload)
     _stamp_cache_diagnostics_id(message, payload)
+    _stamp_prestaged_image_refs(message, payload, attachments)
     _externalize_attachments(payload, attachments)
     for call in payload.get("tool_calls") or ():
         raw = call.get("raw_arguments")
@@ -1211,6 +1516,35 @@ def _stamp_document_discriminants(
             encoded["type"] = block.type
 
 
+def _stamp_prestaged_image_refs(
+    message: Message | CustomMessage,
+    payload: dict[str, Any],
+    attachments: AttachmentStore | None,
+) -> None:
+    """Write pre-staged ``ImageContent.digest`` directly under ``attachment``.
+
+    Avoids base64 decode, SHA-256 re-hash, and duplicate blob write when an
+    image was already staged in ``AttachmentStore`` via ``POST /v1/desktop/attachments``
+    (or resolved earlier from the same store).
+    """
+    if attachments is None:
+        return
+    content = payload.get("content")
+    source = getattr(message, "content", None)
+    if not isinstance(content, list) or not isinstance(source, list):
+        return
+    for block, encoded in zip(source, content):
+        if not isinstance(block, ImageContent) or not isinstance(encoded, dict):
+            continue
+        digest = getattr(block, "digest", None)
+        if not isinstance(digest, str) or not digest:
+            continue
+        if attachments.has(digest):
+            encoded.pop("data", None)
+            encoded[ATTACHMENT_KEY] = digest
+            encoded["mime_type"] = block.mime_type
+
+
 def _externalize_attachments(payload: dict[str, Any], attachments: AttachmentStore | None) -> None:
     """Move inline base64 image payloads out of ``payload`` into the store.
 
@@ -1353,6 +1687,12 @@ def _resolve_attachments(payload: dict[str, Any], attachments: AttachmentStore) 
         data, mime_type = resolved
         block["data"] = data
         block["mime_type"] = mime_type
+        if block.get("type") in (None, "image"):
+            block["digest"] = digest
+            try:
+                block["byte_len"] = attachments.size_for(digest)
+            except OSError:
+                pass
 
 
 #: Below this many base64 characters an image stays inline. The reference
@@ -3749,6 +4089,16 @@ class Transcript:
         #: threshold) or failed. Priced into :meth:`reclaimable_bytes`, and
         #: reason enough for :meth:`compact_file` to run, which zeroes it.
         self._load_collapsed_bytes = 0
+        #: True when open-time dead bytes met the 20% ratio or 64 MiB threshold
+        #: (below the 50% emergency synchronous fold) so runtime can schedule an
+        #: idle post-boot ``compact_file()``.
+        self._needs_idle_compact = False
+        #: True when a warm prefix cache hit observed a newer compaction inside
+        #: the appended suffix so runtime can refresh the sidecar off-loop.
+        self._prefix_cache_stale = False
+        #: Cached first positive ``usage.context_tokens`` across the full journal
+        #: (O(1) replacement for ``all_usage_rows()`` during pre-turn sweeps).
+        self._first_context_tokens = 0
         #: The rows BEFORE the resident suffix, or ``None`` when every row is
         #: resident (no compaction, a lockless/read-only open, an unresolvable
         #: anchor). See :class:`_PrefixSink` and :meth:`entries`.
@@ -3811,20 +4161,26 @@ class Transcript:
             # writer keeps resident only the rows from the newest compaction's
             # anchor onward; older rows are parsed once here, reduced into
             # :class:`_PrefixSink` and dropped. See :meth:`_load_rows`.
-            with self.path.open(encoding="utf-8", newline="") as handle:
-                layout = _OpenLayout() if self._may_load_lazily() else None
-                skip = self._collapse_superseded_on_open(handle, layout)
-                cut = self._suffix_cut(layout, skip)
-                try:
-                    self._load_rows(handle, skip, cut)
-                except _AnchorMoved:
-                    # The anchor line did not parse to the anchor id (a torn or
-                    # duplicated row the head regex could not tell apart). Rows
-                    # already dropped cannot be un-dropped, so start over eagerly:
-                    # the eager list is always correct.
-                    self._reset_loaded_state()
-                    handle.seek(0)
-                    self._load_rows(handle, skip, None)
+            loaded_fast = False
+            if self._may_load_lazily():
+                loaded_fast = self._try_fast_binary_open()
+            if not loaded_fast:
+                with self.path.open(encoding="utf-8", newline="") as handle:
+                    layout = _OpenLayout() if self._may_load_lazily() else None
+                    skip = self._collapse_superseded_on_open(handle, layout)
+                    cut = self._suffix_cut(layout, skip)
+                    try:
+                        self._load_rows(handle, skip, cut)
+                    except _AnchorMoved:
+                        # The anchor line did not parse to the anchor id (a torn or
+                        # duplicated row the head regex could not tell apart). Rows
+                        # already dropped cannot be un-dropped, so start over eagerly:
+                        # the eager list is always correct.
+                        self._reset_loaded_state()
+                        handle.seek(0)
+                        self._load_rows(handle, skip, None)
+                if self._prefix is not None:
+                    self._save_prefix_cache_from_path()
 
     # -- lifetime -----------------------------------------------------------
 
@@ -4005,6 +4361,57 @@ class Transcript:
             build, preserve_mtime=preserve_mtime, _file_finish=finish if _file_captures else None
         )
 
+    async def append_batch(
+        self,
+        items: Sequence[
+            tuple[str, dict[str, Any]]
+            | tuple[str, dict[str, Any], str | None]
+            | Message
+            | CustomMessage
+        ],
+        *,
+        producer_command_id: str | None = None,
+        preserve_mtime: bool = False,
+    ) -> list[TranscriptEntry]:
+        """Durably commit mixed custom bookkeeping + message rows in ONE ``fsync``.
+
+        Preserves exact caller ordering (e.g. ``attention_started`` strictly
+        before the user message row) while cutting admission durability from 2
+        fsyncs to 1 and avoiding orphaned ``attention_started`` rows if user
+        message validation/encoding raises.
+        """
+        if not items:
+            return []
+        msg_count = sum(1 for item in items if isinstance(item, (Message, CustomMessage)))
+        if producer_command_id is not None and msg_count != 1:
+            raise ValueError("producer admission requires exactly one message")
+
+        def build() -> list[TranscriptEntry]:
+            now = time.time()
+            rows: list[TranscriptEntry] = []
+            for item in items:
+                if isinstance(item, (Message, CustomMessage)):
+                    kind = CUSTOM_KIND_MESSAGE if isinstance(item, Message) else CUSTOM_KIND_CUSTOM
+                    payload = {"kind": kind, **encode_message_payload(item, self._attachments)}
+                    if producer_command_id is not None:
+                        payload["producer_command_id"] = producer_command_id
+                    rows.append(_message_entry(item.id, now, ENTRY_MESSAGE, payload, item))
+                else:
+                    custom_type = item[0]
+                    details = item[1]
+                    entry_id = item[2] if len(item) == 3 else None
+                    rows.append(
+                        TranscriptEntry(
+                            entry_id or uuid.uuid4().hex,
+                            now,
+                            ENTRY_CUSTOM,
+                            {"custom_type": custom_type, "details": details},
+                        )
+                    )
+            return rows
+
+        return await self._commit(build, preserve_mtime=preserve_mtime)
+
     async def append_imported(
         self,
         entries: Sequence[TranscriptEntry],
@@ -4041,8 +4448,9 @@ class Transcript:
         ids = [entry.id for entry in incoming]
         if len(set(ids)) != len(ids):
             raise ValueError("imported batch contains duplicate entry ids")
-        known = self._entry_ids | set(ids)
-        existing = self._entry_ids.intersection(ids)
+        all_ids = self.entry_ids()
+        known = all_ids | set(ids)
+        existing = all_ids.intersection(ids)
         if existing:
             raise ValueError(f"imported entry ids already committed: {sorted(existing)[:3]}")
         for entry in incoming:
@@ -4840,10 +5248,12 @@ class Transcript:
         handle.seek(0)
         if not skip:
             return frozenset()
+        file_size = os.fstat(handle.fileno()).st_size
+        policy = _open_fold_policy(dead_bytes, file_size)
         if (
-            not self._read_only
+            policy == "immediate"
+            and not self._read_only
             and self._writer_lock_held
-            and dead_bytes >= COMPACT_FILE_THRESHOLD_BYTES
             and self._sole_writer()
         ):
             try:
@@ -4878,8 +5288,322 @@ class Transcript:
                     # handle the caller loads from (the pre-fold inode).
                     self._open_folded = True
                     return skip
+        if policy == "defer":
+            self._needs_idle_compact = True
         self._load_collapsed_bytes = dead_bytes
         return skip
+
+    def _save_prefix_cache_from_path(self) -> None:
+        from local_operator.session import prefix_cache
+
+        sink = self._prefix
+        if sink is None:
+            return
+        cache_path = prefix_cache.cache_path_for_session_dir(self.directory)
+        if cache_path is None:
+            return
+        try:
+            with self.path.open("rb") as fh:
+                st = os.fstat(fh.fileno())
+                if (st.st_ino, st.st_dev) != sink.identity or st.st_size < sink.prefix_end:
+                    return
+                prefix_cache.save_prefix_cache(
+                    cache_path, fh, sink, sink.admitted_command_ids, sink.first_context_tokens
+                )
+        except OSError:
+            pass
+
+    def _try_fast_binary_open(self) -> bool:
+        """Fast ``"rb"`` open: witnessed prefix sidecar first, else single-pass cold scan."""
+        from local_operator.session import prefix_cache
+
+        cache_path = prefix_cache.cache_path_for_session_dir(self.directory)
+        try:
+            with self.path.open("rb", buffering=1024 * 1024) as handle:
+                st = os.fstat(handle.fileno())
+                if st.st_size == 0:
+                    return True
+                if cache_path is not None and self._try_load_from_prefix_cache(
+                    handle, st, cache_path
+                ):
+                    return True
+                comp = _find_newest_compaction_binary(handle, st.st_size)
+                if comp is None:
+                    return False
+                comp_offset, first_kept_id = comp
+                if comp_offset <= 0:
+                    return False
+                handle.seek(0)
+                if not self._load_lazy_binary(handle, st, comp_offset, first_kept_id):
+                    self._reset_loaded_state()
+                    return False
+                if cache_path is not None and self._prefix is not None:
+                    prefix_cache.save_prefix_cache(
+                        cache_path,
+                        handle,
+                        self._prefix,
+                        self._prefix.admitted_command_ids,
+                        self._prefix.first_context_tokens,
+                    )
+                return True
+        except UnicodeDecodeError:
+            self._reset_loaded_state()
+            return False
+        except OSError:
+            self._reset_loaded_state()
+            return False
+
+    def _try_load_from_prefix_cache(
+        self, handle: BinaryIO, st: os.stat_result, cache_path: Path
+    ) -> bool:
+        """Restore ``self._prefix`` from witnessed sidecar and scan only ``[prefix_end, EOF)``."""
+        from local_operator.session import prefix_cache
+
+        loaded = prefix_cache.load_prefix_cache(cache_path, handle, st)
+        if loaded is None:
+            return False
+        try:
+            sink = _PrefixSink.from_loaded(loaded)
+        except (KeyError, TypeError, ValueError, IndexError):
+            self._reset_loaded_state()
+            return False
+        handle.seek(loaded.prefix_end)
+        suffix_entries: list[TranscriptEntry | None] = []
+        newest_suffix_collapsible: dict[str, tuple[int, int]] = {}
+        suffix_dead_bytes = 0
+        saw_compaction_in_suffix = False
+        prefix_custom_types = set(sink.latest_custom_entries.keys())
+        for raw_line in handle:
+            if _has_bare_cr(raw_line):
+                self._reset_loaded_state()
+                return False
+            if not raw_line.strip():
+                continue
+            c_match = _CUSTOM_ROW_PREFIX_BYTES.match(raw_line)
+            c_type: str | None = None
+            if c_match is not None:
+                cand_type = c_match.group(1).decode("utf-8", errors="ignore")
+                if cand_type in _COLLAPSIBLE_CUSTOM_TYPES:
+                    c_type = cand_type
+            entry = _entry_from_raw_bytes(raw_line)
+            if entry is None:
+                continue
+            if (
+                c_type is not None
+                and entry.type == ENTRY_CUSTOM
+                and entry.payload.get("custom_type") == c_type
+            ):
+                if c_type in prefix_custom_types:
+                    # A suffix collapsible row supersedes a prefix row: fall back
+                    # to cold scan so prefix row dropping stays bit-identical.
+                    self._reset_loaded_state()
+                    return False
+                prev = newest_suffix_collapsible.get(c_type)
+                if prev is not None:
+                    old_slot, old_len = prev
+                    suffix_entries[old_slot] = None
+                    suffix_dead_bytes += old_len
+                newest_suffix_collapsible[c_type] = (len(suffix_entries), len(raw_line))
+            if entry.type == ENTRY_COMPACTION:
+                saw_compaction_in_suffix = True
+            suffix_entries.append(entry)
+
+        total_dead = sink.skip_bytes + suffix_dead_bytes
+        policy = _open_fold_policy(total_dead, st.st_size)
+        if policy == "immediate":
+            self._reset_loaded_state()
+            return False
+
+        self._prefix = sink
+        self._latest_by_type = dict(sink.latest_by_type)
+        self._latest_custom_entries = dict(sink.latest_custom_entries)
+        self._latest_user = sink.latest_user
+        self._admitted_command_ids = set(sink.admitted_command_ids)
+        self._first_context_tokens = sink.first_context_tokens
+        if sink.compactions:
+            self._history_generation += len(sink.compactions)
+        for item in suffix_entries:
+            if item is None:
+                continue
+            self._index_entry(item)
+            cmd_id = _admitted_command_id(item)
+            if cmd_id is not None:
+                self._admitted_command_ids.add(cmd_id)
+            self._entries.append(item)
+        self._load_collapsed_bytes = sink.skip_bytes + suffix_dead_bytes
+        if policy == "defer":
+            self._needs_idle_compact = True
+        if saw_compaction_in_suffix:
+            self._prefix_cache_stale = True
+        return True
+
+    def _load_lazy_binary(
+        self,
+        handle: BinaryIO,
+        st: os.stat_result,
+        comp_offset: int,
+        first_kept_id: str | None,
+    ) -> bool:
+        """Single-pass binary cold loader merging collapsible scan + ``_PrefixSink``."""
+        sink = _PrefixSink()
+        # (region: 0=prefix 1=suffix, slot_idx, res_idx_or_-1, raw_len, entry_id)
+        newest_collapsible: dict[str, tuple[int, int, int, int, str]] = {}
+        dropped_prefix_slots: set[int] = set()
+        suffix_entries: list[TranscriptEntry | None] = []
+        prefix_dead_bytes = 0
+        suffix_dead_bytes = 0
+        in_suffix = False
+        position = 0
+        cut_found_offset: int | None = None
+        prefix_latest_by_type: dict[str, TranscriptEntry] = {}
+        prefix_latest_custom: dict[str, TranscriptEntry] = {}
+        prefix_latest_user: TranscriptEntry | None = None
+        prefix_admitted: set[str] = set()
+
+        for raw_line in handle:
+            if _has_bare_cr(raw_line):
+                return False
+            length = len(raw_line)
+            if not raw_line.strip():
+                position += length
+                continue
+
+            c_match = _CUSTOM_ROW_PREFIX_BYTES.match(raw_line)
+            c_type: str | None = None
+            if c_match is not None:
+                cand_type = c_match.group(1).decode("utf-8", errors="ignore")
+                if cand_type in _COLLAPSIBLE_CUSTOM_TYPES:
+                    c_type = cand_type
+
+            entry = _entry_from_raw_bytes(raw_line)
+            if entry is None:
+                if not in_suffix and position == comp_offset:
+                    return False
+                position += length
+                continue
+
+            is_collapsible = (
+                c_type is not None
+                and entry.type == ENTRY_CUSTOM
+                and entry.payload.get("custom_type") == c_type
+            )
+
+            if not in_suffix:
+                should_cut = (
+                    first_kept_id is not None and entry.id == first_kept_id
+                ) or position >= comp_offset
+                if should_cut:
+                    if position == 0:
+                        return False
+                    if first_kept_id is not None and entry.id != first_kept_id:
+                        # Anchor id never appeared at or before compaction row -> eager.
+                        return False
+                    in_suffix = True
+                    cut_found_offset = position
+                    sink.prefix_end = position
+                    prefix_latest_by_type = dict(self._latest_by_type)
+                    prefix_latest_custom = dict(self._latest_custom_entries)
+                    prefix_latest_user = self._latest_user
+                    prefix_admitted = set(self._admitted_command_ids)
+
+            if not in_suffix:
+                res_before = len(sink.residue_index)
+                slot_idx = len(sink.ids)
+                if is_collapsible and c_type is not None:
+                    prev = newest_collapsible.get(c_type)
+                    if prev is not None:
+                        _reg, old_slot, old_res, old_len, _old_id = prev
+                        dropped_prefix_slots.add(old_slot)
+                        prefix_dead_bytes += old_len
+                        if old_res >= 0:
+                            sink.residue_bytes = max(0, sink.residue_bytes - old_len)
+                        if old_res >= 0 and sink._residue_cache is not None:
+                            # Immediately release superseded payload from RAM.
+                            sink._residue_cache[old_res] = TranscriptEntry(
+                                id="", ts=0.0, type=ENTRY_CUSTOM, payload={}
+                            )
+                self._latest_by_type[entry.type] = entry
+                if entry.type == ENTRY_CUSTOM:
+                    self._latest_custom_entries[str(entry.payload.get("custom_type", ""))] = entry
+                if entry.type == ENTRY_MESSAGE and entry.payload.get("role") == "user":
+                    self._latest_user = entry
+                if entry.type in (ENTRY_COMPACTION, ENTRY_PRUNE):
+                    self._history_generation += 1
+                    self._display_window_cache = None
+                if self._first_context_tokens == 0:
+                    ctx = _first_positive_context_tokens(entry)
+                    if ctx > 0:
+                        self._first_context_tokens = ctx
+                cmd_id = _admitted_command_id(entry)
+                if cmd_id is not None:
+                    self._admitted_command_ids.add(cmd_id)
+                sink.observe(entry, position, length)
+                if is_collapsible and c_type is not None:
+                    new_res = res_before if len(sink.residue_index) > res_before else -1
+                    newest_collapsible[c_type] = (0, slot_idx, new_res, length, entry.id)
+            else:
+                if is_collapsible and c_type is not None:
+                    prev = newest_collapsible.get(c_type)
+                    if prev is not None:
+                        old_reg, old_slot, old_res, old_len, _old_id = prev
+                        if old_reg == 0:
+                            dropped_prefix_slots.add(old_slot)
+                            prefix_dead_bytes += old_len
+                            if old_res >= 0:
+                                sink.residue_bytes = max(0, sink.residue_bytes - old_len)
+                            if old_res >= 0 and sink._residue_cache is not None:
+                                sink._residue_cache[old_res] = TranscriptEntry(
+                                    id="", ts=0.0, type=ENTRY_CUSTOM, payload={}
+                                )
+                            prefix_latest_custom.pop(c_type, None)
+                        else:
+                            if old_slot == 0 and cut_found_offset == position:
+                                return False
+                            suffix_entries[old_slot] = None
+                            suffix_dead_bytes += old_len
+                    newest_collapsible[c_type] = (1, len(suffix_entries), -1, length, entry.id)
+                suffix_entries.append(entry)
+            position += length
+
+        if not in_suffix or not sink.ids:
+            return False
+        if first_kept_id is not None and (not suffix_entries or suffix_entries[0] is None):
+            # Anchor line itself was superseded -> fall back to eager load.
+            return False
+
+        total_dead = prefix_dead_bytes + suffix_dead_bytes
+        policy = _open_fold_policy(total_dead, st.st_size)
+        if policy == "immediate":
+            # Emergency >=50% dead ratio: let the text loader synchronously fold.
+            return False
+
+        if dropped_prefix_slots:
+            sink.drop_superseded_slots(dropped_prefix_slots)
+            sink.skip_bytes = prefix_dead_bytes
+        if not sink.ids:
+            return False
+        sink.latest_by_type = prefix_latest_by_type
+        sink.latest_custom_entries = prefix_latest_custom
+        sink.latest_user = prefix_latest_user
+        sink.admitted_command_ids = prefix_admitted
+        sink.identity = (st.st_ino, st.st_dev)
+        self._prefix = sink
+        self._latest_by_type = dict(prefix_latest_by_type)
+        self._latest_custom_entries = dict(prefix_latest_custom)
+        self._latest_user = prefix_latest_user
+        self._admitted_command_ids = set(prefix_admitted)
+        for item in suffix_entries:
+            if item is None:
+                continue
+            self._index_entry(item)
+            cmd_id = _admitted_command_id(item)
+            if cmd_id is not None:
+                self._admitted_command_ids.add(cmd_id)
+            self._entries.append(item)
+        self._load_collapsed_bytes = prefix_dead_bytes + suffix_dead_bytes
+        if policy == "defer":
+            self._needs_idle_compact = True
+        return True
 
     def _sole_writer(self) -> bool:
         """Whether this object is the process's only holder of the writer lock (Q1)."""
@@ -4970,6 +5694,7 @@ class Transcript:
                 sink.latest_by_type = dict(self._latest_by_type)
                 sink.latest_custom_entries = dict(self._latest_custom_entries)
                 sink.latest_user = self._latest_user
+                sink.admitted_command_ids = set(self._admitted_command_ids)
             if line.strip():
                 entry = TranscriptEntry.from_json(line)
                 if entry is not None:
@@ -5006,6 +5731,12 @@ class Transcript:
         self._latest_custom_entries.clear()
         self._latest_user = None
         self._admitted_command_ids.clear()
+        self._first_context_tokens = 0
+        self._load_collapsed_bytes = 0
+        self._needs_idle_compact = False
+        self._prefix_cache_stale = False
+        self._history_generation = 0
+        self._display_window_cache = None
 
     def _rewrite_without_lines(self, source: TextIO, skip: frozenset[int]) -> bool:
         """Copy ``source`` minus ``skip`` to a temp file and replace the journal.
@@ -5071,10 +5802,16 @@ class Transcript:
             self._latest_custom_entries[str(entry.payload.get("custom_type", ""))] = entry
         if entry.type == ENTRY_MESSAGE and entry.payload.get("role") == "user":
             self._latest_user = entry
+        if self._first_context_tokens == 0:
+            ctx = _first_positive_context_tokens(entry)
+            if ctx > 0:
+                self._first_context_tokens = ctx
 
     def has_entry(self, entry_id: str) -> bool:
         """Constant-time durable identity check for repeated turn flushes."""
-        return entry_id in self._entry_ids
+        if entry_id in self._entry_ids:
+            return True
+        return self._prefix is not None and entry_id in self._prefix.entry_ids_set
 
     def latest_entry(self, entry_type: str) -> TranscriptEntry | None:
         """Newest durable row of a journal type, without copying history."""
@@ -5164,7 +5901,9 @@ class Transcript:
 
     def entry_ids(self) -> set[str]:
         """Every durable row id, prefix included, with no re-read."""
-        return set(self._entry_ids)
+        if self._prefix is None:
+            return set(self._entry_ids)
+        return self._entry_ids | self._prefix.entry_ids_set
 
     def entry_times_for(self, ids: Iterable[str]) -> dict[str, float]:
         """``{id: ts}`` for each of ``ids`` that is a journal row, prefix included.
@@ -5367,6 +6106,14 @@ class Transcript:
         :meth:`usages_since_compaction` delegates the opposite one.
         """
         return all_usage_rows(self.history_projection())
+
+    def first_context_tokens(self) -> int:
+        """O(1) cached first positive ``usage.context_tokens`` across the journal.
+
+        Replaces copying every usage dict via :meth:`all_usage_rows` in pre-turn
+        sweep checks (``session.py``) when only the baseline context size is needed.
+        """
+        return self._first_context_tokens
 
     def lost_money_rows(self) -> bool:
         """Whether this journal POSITIVELY reports a dropped money row.
@@ -5797,10 +6544,17 @@ class Transcript:
             # applied ABOVE, so the worker serializes the marked list.
             payload, reclaimed = await asyncio.to_thread(self._render_folded, folded, before)
             # I2: a lazily dropped prefix is NOT rendered from memory (it is not
-            # there); its bytes are copied through verbatim ahead of ``payload``,
-            # so they still count toward the new file's size.
-            prefix_end = self._prefix.prefix_end if self._prefix is not None else 0
-            reclaimed -= prefix_end
+            # there). When ``skip_bytes == 0``, copy ``[0, prefix_end)`` verbatim;
+            # when superseded collapsible rows sit inside the prefix (deferred
+            # idle compaction), stream only the surviving ``(offset, length)``
+            # spans so dead prefix bytes are actually reclaimed on disk.
+            prefix = self._prefix
+            prefix_end = prefix.prefix_end if prefix is not None else 0
+            filter_prefix = prefix is not None and prefix.skip_bytes > 0
+            kept_prefix_bytes = (
+                sum(prefix.lengths) if (filter_prefix and prefix is not None) else prefix_end
+            )
+            reclaimed -= kept_prefix_bytes
             if reclaimed < min_reclaim_bytes:
                 return 0
             # The replace is a filesystem side effect too. A cancellation
@@ -5811,11 +6565,14 @@ class Transcript:
             # shape (one argument) is unchanged for patched replacements.
             # Two typed calls rather than a ``(str, int)`` / ``(str,)`` tuple
             # splat, which the type checker could only see as ``str | int``.
-            replace = (
-                asyncio.to_thread(self._replace_file, payload, prefix_end)
-                if prefix_end
-                else asyncio.to_thread(self._replace_file, payload)
-            )
+            if filter_prefix:
+                replace = asyncio.to_thread(
+                    self._replace_file, payload, prefix_end, filter_prefix=True
+                )
+            elif prefix_end:
+                replace = asyncio.to_thread(self._replace_file, payload, prefix_end)
+            else:
+                replace = asyncio.to_thread(self._replace_file, payload)
             worker = asyncio.create_task(replace)
             cancelled = False
             while True:
@@ -5837,13 +6594,15 @@ class Transcript:
             self._latest_by_type.clear()
             self._latest_custom_entries.clear()
             self._latest_user = None
+            self._first_context_tokens = 0
+            self._needs_idle_compact = False
             if self._prefix is not None:
                 # The prefix rows are still on disk and still indexed: re-seed
                 # the whole-journal indexes from the slots captured at the cut.
-                self._entry_ids.update(self._prefix.ids)
                 self._latest_by_type.update(self._prefix.latest_by_type)
                 self._latest_custom_entries.update(self._prefix.latest_custom_entries)
                 self._latest_user = self._prefix.latest_user
+                self._first_context_tokens = self._prefix.first_context_tokens
             for entry in folded:
                 self._index_entry(entry)
             if cancelled:
@@ -5886,7 +6645,9 @@ class Transcript:
         payload = "".join(entry.to_json() + "\n" for entry in folded)
         return payload, before - len(payload.encode("utf-8"))
 
-    def _replace_file(self, payload: str, prefix_end: int = 0) -> None:
+    def _replace_file(
+        self, payload: str, prefix_end: int = 0, *, filter_prefix: bool = False
+    ) -> None:
         """Write the compacted transcript beside the old one and move it over.
 
         Worker-thread half of :meth:`compact_file`. Crash safety is the whole
@@ -5894,26 +6655,67 @@ class Transcript:
         interrupted compaction leaves the original transcript readable.
 
         ``prefix_end`` > 0 (a lazily dropped prefix): bytes ``[0, prefix_end)``
-        of the CURRENT journal are copied first, verbatim and in chunks, so the
-        prefix is byte-identical at offset 0 and its row index stays valid (I2).
-        The source is verified to be the file the index describes (I5); after
-        the rename the index adopts the new inode, and the first suffix byte is
-        re-checked to start a row.
+        of the CURRENT journal are copied first — verbatim when
+        ``filter_prefix=False``, or coalesced surviving ``(offset, length)``
+        spans when ``filter_prefix=True`` (reclaiming superseded collapsible
+        custom rows from the prefix without loading rows into RAM). After the
+        rename the index adopts the new inode (and updated offsets/sidecar when
+        filtered), and the first suffix byte is re-checked to start a row.
         """
+        from array import array
+
         tmp = self.path.with_suffix(self.path.suffix + ".compact")
+        new_offsets: Any = None
+        new_prefix_end = prefix_end
         try:
             with tmp.open("wb") as sink:
                 _keep_private(sink.fileno())
                 if prefix_end:
                     with self.path.open("rb") as source:
                         self._verify_prefix_source(source)
-                        remaining = prefix_end
-                        while remaining:
-                            chunk = source.read(min(remaining, 1 << 20))
-                            if not chunk:
-                                raise _StalePrefix(f"{self.path}: journal shorter than its prefix")
-                            sink.write(chunk)
-                            remaining -= len(chunk)
+                        if filter_prefix and self._prefix is not None:
+                            new_offsets = array("Q")
+                            new_prefix_end = 0
+                            span_start = -1
+                            span_len = 0
+
+                            def _flush_span() -> None:
+                                nonlocal span_start, span_len
+                                if span_len <= 0:
+                                    return
+                                source.seek(span_start)
+                                rem = span_len
+                                while rem:
+                                    chunk = source.read(min(rem, 1 << 20))
+                                    if not chunk:
+                                        raise _StalePrefix(
+                                            f"{self.path}: journal shorter than its prefix"
+                                        )
+                                    sink.write(chunk)
+                                    rem -= len(chunk)
+                                span_start = -1
+                                span_len = 0
+
+                            for off, length in zip(self._prefix.offsets, self._prefix.lengths):
+                                new_offsets.append(new_prefix_end)
+                                new_prefix_end += length
+                                if span_len > 0 and off == span_start + span_len:
+                                    span_len += length
+                                else:
+                                    _flush_span()
+                                    span_start = off
+                                    span_len = length
+                            _flush_span()
+                        else:
+                            remaining = prefix_end
+                            while remaining:
+                                chunk = source.read(min(remaining, 1 << 20))
+                                if not chunk:
+                                    raise _StalePrefix(
+                                        f"{self.path}: journal shorter than its prefix"
+                                    )
+                                sink.write(chunk)
+                                remaining -= len(chunk)
                 sink.write(payload.encode("utf-8"))
                 if prefix_end:
                     sink.flush()
@@ -5925,10 +6727,26 @@ class Transcript:
         if prefix_end and self._prefix is not None:
             stat = os.stat(self.path)
             self._prefix.identity = (stat.st_ino, stat.st_dev)
+            if new_offsets is not None:
+                self._prefix.offsets = new_offsets
+                self._prefix.prefix_end = new_prefix_end
+                self._prefix.skip_bytes = 0
             with self.path.open("rb") as check:
-                check.seek(prefix_end)
+                check.seek(new_prefix_end)
                 if payload and not check.read(7) == b'{"id":"':
                     raise _StalePrefix(f"{self.path}: suffix did not land at the prefix end")
+                if new_offsets is not None:
+                    from local_operator.session import prefix_cache
+
+                    cache_path = prefix_cache.cache_path_for_session_dir(self.directory)
+                    if cache_path is not None:
+                        prefix_cache.save_prefix_cache(
+                            cache_path,
+                            check,
+                            self._prefix,
+                            self._admitted_command_ids,
+                            self._first_context_tokens,
+                        )
 
     def flush(self) -> None:
         """Writes are flushed per append; provided for dispose() symmetry."""

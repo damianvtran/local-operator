@@ -359,6 +359,11 @@ class ImageContent(BaseModel):
     data: str = ""
     mime_type: str = "image/png"
     marker: int | None = Field(default=None, exclude=True)
+    #: Cached content-addressed ``AttachmentStore`` identity and raw byte size.
+    #: Excluded from wire/LLM/transcript dumps so serialization stays identical
+    #: while avoiding repeated base64 decode and SHA-256 re-hashing on the loop.
+    digest: str | None = Field(default=None, exclude=True)
+    byte_len: int | None = Field(default=None, exclude=True)
     #: Harness-stamped capture provenance (see :class:`CapturedFrame`).
     #: ``None`` for every image without producer-stamped identity — user
     #: uploads, unknown images, legacy rows — which is exactly the set

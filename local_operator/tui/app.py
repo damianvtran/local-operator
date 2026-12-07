@@ -8365,32 +8365,22 @@ class OperatorApp(App[None]):
     ) -> bool:
         """Whether a parked presentation can be revealed without rebuilding.
 
-        The strict form — every stamp equal — made nearly every click cold:
-        ANY event on a hidden session bumps ``presentation_revision`` (see
-        ``_on_message``), so a session that received a single durable row
-        while parked was rebuilt from scratch on return. The reveal path
-        already projects appended rows at commit (``_commit_sidebar_session``
-        paints ``history[-(total - history_size):]``), so staleness that is
-        ONLY "more durable rows were appended" is safe to accept.
+        Allows reuse for idle, actively ``streaming=True``, AND pending-gate
+        (``gate is not None``) sessions whenever ``source_token`` and
+        ``replay_revision`` match and ``total >= cached.history_size``. On
+        commit, appended durable rows are reconciled by id, live streaming
+        blocks are delta-patched via ``restore_live_projection``, and pending
+        gate cards are mounted via ``resume_viewer_gates`` / ``_prearm_known_gate``
+        without tearing down and rebuilding the historical transcript.
 
-        Everything else still misses, because the widgets would be wrong:
-
-        - a different ``source_token`` is a different attachment entirely;
-        - a streaming turn has a live block the cache did not capture;
-        - a changed ``replay_revision`` means compaction/prune/recovery
-          rewrote rows the cache already painted — the commit's "fewer rows"
-          branch handles a rewrite only from a rebuild;
-        - a pending ask/approval is PRESENTATION state (a gate card in the
-          view), not a durable row, so the delta projection cannot supply it.
-          A session waiting on the user must always rebuild.
+        Still misses on:
+        - a different ``source_token`` (different attachment);
+        - a changed ``replay_revision`` (compaction/prune/recovery rewrite);
+        - missing or smaller ``history_message_count`` (``total < cached.history_size``).
         """
+        _ = gate
         session = source.session
         if cached.source_token != source.token:
-            return False
-        if gate is not None:
-            return False
-        state = getattr(session, "frontend_state", None)
-        if getattr(state, "streaming", False):
             return False
         if cached.replay_revision != getattr(session, "display_history_revision", 0):
             return False
@@ -8564,20 +8554,28 @@ class OperatorApp(App[None]):
             # turn this TUI into an owner or recursively create a cold facade.
             raise RuntimeError("a sidebar viewer never takes over a session")
 
+        preview_identity: tuple[str, int, int] | None = None
         if not speculative:
-            remote = await AttachedSession.saved_preview(
+            preview_cwd = await self._preview_cwd(directory, session_id)
+            preview_coro = AttachedSession.saved_preview(
                 session_id,
                 config_dir=directory,
-                cwd=await self._preview_cwd(directory, session_id),
+                cwd=preview_cwd,
                 takeover_factory=no_takeover,
             )
-            stored = self._last_known_states.get(session_id)
-            if stored is None:
-                stored = await asyncio.to_thread(
-                    _read_stored_frontend_state, directory / "sessions" / session_id, session_id
+            cached_stored = self._last_known_states.get(session_id)
+            if cached_stored is None:
+                remote, stored = await asyncio.gather(
+                    preview_coro,
+                    asyncio.to_thread(
+                        _read_stored_frontend_state, directory / "sessions" / session_id, session_id
+                    ),
                 )
                 if stored is not None:
                     self._last_known_states.setdefault(session_id, stored)
+            else:
+                remote = await preview_coro
+                stored = cached_stored
             if stored is not None:
                 # ON THE FACADE, not only in the band: the dock's todo panel
                 # reads `session.frontend_state`, so a row painted into the band
@@ -8585,6 +8583,17 @@ class OperatorApp(App[None]):
                 # viewport shrank at the bind (the residual half of D1 measured
                 # in the PR's evidence).
                 remote.install_saved_facts(stored)
+                p_epoch = str(getattr(stored, "epoch", "") or "")
+                p_gen = int(getattr(stored, "generation", 0) or 0)
+                p_count = getattr(remote, "history_message_count", None)
+                if (
+                    p_epoch
+                    and p_gen > 0
+                    and isinstance(p_count, int)
+                    and not getattr(stored, "streaming", False)
+                    and getattr(stored, "pending_gate", None) is None
+                ):
+                    preview_identity = (p_epoch, p_gen, p_count)
         else:
             record, owner = await asyncio.to_thread(find_runtime_record, directory, session_id)
             if record is None or owner is None:
@@ -8630,6 +8639,7 @@ class OperatorApp(App[None]):
                 raise RuntimeError("The launcher returned a different conversation")
             source = SessionInteraction(remote)
             source.display_only = remote.is_cold
+            source.preview_identity = preview_identity
             source.draft = await self._sidebar_drafts.get(session_id)
             if source.draft.approve_all is None:
                 source.draft.approve_all = self._approvals_default_auto
@@ -8757,6 +8767,15 @@ class OperatorApp(App[None]):
                 # would evict each other the moment a third is visited.
                 self._sidebar_presentations.pop(session_id, None)
                 self._sidebar_presentations[session_id] = cached
+                state = getattr(session, "frontend_state", None)
+                if (
+                    getattr(state, "streaming", False)
+                    or cached.streaming_block is not None
+                    or cached.working_block is not None
+                ):
+                    # Delta-patch live streaming/working widgets on commit
+                    # rather than rebuilding the historical transcript.
+                    cached.needs_live_projection = True
                 if not source.draft.following_tail and source.draft.scroll_anchor_id:
                     cached.replay.view.restore_navigation_anchor(
                         source.draft.scroll_anchor_id,
@@ -10795,9 +10814,19 @@ class OperatorApp(App[None]):
                 # were preparing.
                 self._reproject_retained_view(incoming, history)
             if incoming.needs_live_projection and self._controller is not None:
+                # Clear any stale parked live blocks before re-attaching the
+                # active streaming projection so returning to a streaming turn
+                # never double-mounts two live blocks.
+                if self._streaming_block is not None:
+                    self._transcript_view().remove_block(self._streaming_block)
+                    self._streaming_block = None
+                if self._working_block is not None:
+                    self._transcript_view().remove_block(self._working_block)
+                    self._working_block = None
                 self._controller.restore_live_projection(
                     session.frontend_state, self._resume_mounted_ids, set(self._resume_results)
                 )
+                incoming.needs_live_projection = False
                 self._controller.register_restored_tools(
                     {
                         block.tool_call_id
@@ -11620,21 +11649,47 @@ class OperatorApp(App[None]):
             if source.scroll_revision != source.preview_scroll_revision:
                 self._capture_sidebar_scroll(source)
             scroll_revision = source.scroll_revision
-            prepared = await self._prepare_sidebar_session(session.session_id, refresh=True)
-            if source.scroll_revision != scroll_revision:
-                retry = True
-                return
-            if (
-                source.retired
-                or not self._is_current(source)
-                or generation != self._sidebar_navigation.generation
-                or self._sidebar_navigation.requested_id
-            ):
-                return
-            source.display_only = False
-            source.command_frame_pending = True
-            ready = self._commit_sidebar_session(session.session_id, prepared, generation)
-            prepared = None
+            live_state = getattr(session, "frontend_state", None)
+            live_identity = (
+                str(getattr(live_state, "epoch", "") or ""),
+                int(getattr(live_state, "generation", 0) or 0),
+                getattr(session, "history_message_count", None),
+            )
+            preview_matches = (
+                source.preview_identity is not None
+                and source.preview_identity == live_identity
+                and source.scroll_revision == source.preview_scroll_revision
+                and not getattr(live_state, "streaming", False)
+                and getattr(live_state, "pending_gate", None) is None
+                and getattr(session, "display_history_current", False)
+                and not session.is_cold
+            )
+            source.preview_identity = None
+            ready: asyncio.Future[None] | None = None
+            if preview_matches:
+                # Preview already painted the exact (epoch, generation,
+                # history_message_count) the live runtime confirmed: avoid the
+                # redundant full widget rebuild.
+                source.display_only = False
+                source.command_frame_pending = True
+                session.resume_viewer_gates()
+                self._refresh_band()
+            else:
+                prepared = await self._prepare_sidebar_session(session.session_id, refresh=True)
+                if source.scroll_revision != scroll_revision:
+                    retry = True
+                    return
+                if (
+                    source.retired
+                    or not self._is_current(source)
+                    or generation != self._sidebar_navigation.generation
+                    or self._sidebar_navigation.requested_id
+                ):
+                    return
+                source.display_only = False
+                source.command_frame_pending = True
+                ready = self._commit_sidebar_session(session.session_id, prepared, generation)
+                prepared = None
             # THE BELT FOR THE OTHER HALF OF THE WINDOW, AND IT IS NOT
             # CONDITIONAL ON A FRAME. `post_display_hook` closes the
             # commit->paint half; an owner lost between the bind postcondition
@@ -11978,7 +12033,9 @@ class OperatorApp(App[None]):
         self._restate_composer_refusal()
         return True
 
-    def _select_sidebar_session(self, session_id: str) -> asyncio.Task[None] | None:
+    def _select_sidebar_session(
+        self, session_id: str, *, cancel_session_workers: bool = True
+    ) -> asyncio.Task[None] | None:
         """Start a sidebar navigation to ``session_id`` — the ONE way to switch.
 
         Extracted so the notification-click path (:meth:`viewer_resume_session`)
@@ -12026,7 +12083,8 @@ class OperatorApp(App[None]):
                 # starts a preparation, so leaving it set commits to nothing.
                 self._sidebar_navigation.intend(session_id)
                 return None
-        self._sidebar_prior_workers.update(self.workers.cancel_group(self, "session"))
+        if cancel_session_workers:
+            self._sidebar_prior_workers.update(self.workers.cancel_group(self, "session"))
         return self._sidebar_navigation.select(session_id)
 
     def _apply_sidebar_settings(self) -> None:
@@ -19382,65 +19440,55 @@ class OperatorApp(App[None]):
             resolve_resume_id,
         )
 
-        try:
-            # Resolve ``@latest`` to a concrete id BEFORE the owner check.
-            # Skipping the sentinel left bare ``/resume`` / ``/resume @latest``
-            # on the second-writer path this method exists to close (F1).
-            concrete = resolve_resume_id(config_dir(), resume_id)
-        except Exception:
-            concrete = resume_id
-        if concrete != RESUME_LATEST:
-            # A SESSION ON ANOTHER DEVICE IS NOT RESUMABLE FROM HERE YET (review
-            # round 4 MINOR 3, and UX round 5 U27 made it the SAME guard the
-            # sidebar's own pick asks). The producer puts a peer's sessions in
-            # this list, so a row selected from the sidebar names one — and
-            # without the guard the resume factory would look it up in THIS
-            # machine's store, fail, and report a missing session about a session
-            # that is running perfectly well one device over. The sentence, the
-            # cache policy and the cold-cache fallback all live in
-            # `_open_session_or_refuse`, so this arm and the pick cannot answer
-            # one session two ways.
-            if self._open_session_or_refuse(concrete, config_dir()):
-                return
-            owner = live_runtime_pid(config_dir(), concrete)
-            if owner is not None and owner != os.getpid():
-                # Discovery scans the filesystem; run it as a worker so the
-                # UI thread never blocks on it, and settle attach-vs-refuse
-                # when the record is in hand.
-                self._run_session_transition(self._attach_or_refuse(config_dir(), concrete))
-                return
-        # A navigation entered during /fork must not queue a stop behind its
-        # snapshot RPC. The original's ownership guarantee lasts through that
-        # create, even when the ordinary resume preference would stop it.
-        preserve_outgoing = preserve_outgoing or (
-            self._session is not None and self._session is self._fork_source_session
-        )
-        left_running = preserve_outgoing or self._detach_or_stop_outgoing()
-        self._session_factory = lambda: self._resume_factory(resume_id)  # type: ignore[misc]
-        # Name what happened to the session being LEFT (round 1, D5). This is
-        # the release's headline behaviour change and it INVERTS a prior
-        # guarantee: leaving a conversation used to end it, and now the
-        # runtime keeps working, keeps model calls in flight and keeps its
-        # memory resident. The old receipt was word-for-word identical, so the
-        # same sentence silently came to mean the opposite thing — a user
-        # switching between four conversations had four runtimes alive and was
-        # never told once.
-        if left_running:
-            notice(f"resuming session {resume_id}… (previous session left running)")
-        else:
-            notice(f"resuming session {resume_id}…")
-        opening: Awaitable[None] = self._reload_session(preserve_outgoing=preserve_outgoing)
-        if self._aida_resume_targets_her(concrete):
-            # R20/R22's OTHER first contact: an install that already resolves a
-            # provider boots to a normal conversation and meets her from
-            # `/aida` (or the picker) instead of through the setup seam. Arm
-            # the owed greeting BEFORE the reload, so it fires into the
-            # conversation this resume is opening — the same deal
-            # `_open_aida_first_run` keeps for the setup exit (review round 1,
-            # U2: nothing armed it on this path, so first contact got no
-            # greeting at all).
-            opening = self._aida_arm_first_contact_then(concrete, opening)
-        self._run_session_transition(opening)
+        async def _resolve_and_resume() -> None:
+            cfg = config_dir()
+            try:
+                # Resolve ``@latest`` off the Textual event loop before owner check.
+                concrete = await asyncio.to_thread(resolve_resume_id, cfg, resume_id)
+            except Exception:
+                concrete = resume_id
+            if concrete != RESUME_LATEST:
+                if self._open_session_or_refuse(concrete, cfg):
+                    return
+                # Reuse an already-cached sidebar presentation instead of tearing
+                # it down when the target session is warm and current.
+                cached_pres = self._sidebar_presentations.get(concrete)
+                cached_src = self._sidebar_sources.get(concrete)
+                if (
+                    cached_pres is not None
+                    and cached_src is not None
+                    and not cached_src.retired
+                    and cached_src.session is not None
+                ):
+                    gate = getattr(
+                        getattr(cached_src.session, "frontend_state", None), "pending_gate", None
+                    )
+                    if self._sidebar_presentation_current(cached_pres, cached_src, gate):
+                        # ``_resolve_and_resume`` already runs inside ``group="session"``;
+                        # skip cancelling our own worker group before awaiting the swap.
+                        task = self._select_sidebar_session(concrete, cancel_session_workers=False)
+                        if task is not None:
+                            await task
+                        return
+                owner = await asyncio.to_thread(live_runtime_pid, cfg, concrete)
+                if owner is not None and owner != os.getpid():
+                    await self._attach_or_refuse(cfg, concrete)
+                    return
+            keep_outgoing = preserve_outgoing or (
+                self._session is not None and self._session is self._fork_source_session
+            )
+            left_running = keep_outgoing or self._detach_or_stop_outgoing()
+            self._session_factory = lambda: self._resume_factory(resume_id)  # type: ignore[misc]
+            if left_running:
+                notice(f"resuming session {resume_id}… (previous session left running)")
+            else:
+                notice(f"resuming session {resume_id}…")
+            opening: Awaitable[None] = self._reload_session(preserve_outgoing=keep_outgoing)
+            if self._aida_resume_targets_her(concrete):
+                opening = self._aida_arm_first_contact_then(concrete, opening)
+            await opening
+
+        self._run_session_transition(_resolve_and_resume())
 
     def _detach_or_stop_outgoing(self) -> bool:
         """Decide what happens to the session being LEFT by a /resume.
@@ -48748,20 +48796,37 @@ class OperatorApp(App[None]):
                     else f"model switched, but could not save default: {error}"
                 )
         if self._status is not None:
-            # The window and the effort belong to the SPEC, not the session:
-            # a switch that repainted only the label would leave the context
-            # percentage measured against the previous model's window.
-            # `_effective_label`, though after an explicit switch it equals
-            # `model_label` — `set_model` clears any pinned fallback — so this
-            # is one vocabulary for every model paint, not a second opinion.
-            self._status.update(
-                model_label=_effective_label(session),
-                model_name=_model_name(session),
-                effort=_effort_label(session),
-                fast=_fast_label(session),
-                saver=_saver_label(session),
-                context_window=_context_window(session),
-            )
+            # Optimistically reflect the chosen model/effort chip on viewers
+            # right away; the next ``frontend_update`` / ``settings_result``
+            # from the owner reconciles or reverts it authoritatively.
+            if (
+                not write_only
+                and _is_viewer(session)
+                and getattr(session, "_client", None) is not None
+            ):
+                optimistic_spec = self._spec_with_chosen_fast_mode(live_spec)
+                optimistic_label = f"{optimistic_spec.provider}/{optimistic_spec.model_id}"
+                optimistic_effort = getattr(optimistic_spec, "reasoning_effort", None) or ""
+                self._status.update(
+                    model_label=optimistic_label,
+                    model_name=(
+                        getattr(optimistic_spec, "display_name", None) or optimistic_spec.model_id
+                    ),
+                    effort=str(optimistic_effort),
+                    fast=_fast_label(session),
+                    saver=_saver_label(session),
+                    context_window=getattr(optimistic_spec, "context_window", None)
+                    or _context_window(session),
+                )
+            else:
+                self._status.update(
+                    model_label=_effective_label(session),
+                    model_name=_model_name(session),
+                    effort=_effort_label(session),
+                    fast=_fast_label(session),
+                    saver=_saver_label(session),
+                    context_window=_context_window(session),
+                )
         # The access note answers "can I use the model I just switched to". On
         # the write-only form nothing was switched to, so the note is filler on
         # a row that is already three lines at 50 columns (UX review U7) and
@@ -49438,7 +49503,12 @@ class OperatorApp(App[None]):
         # which `hasattr(set_model)` alone does not establish.
         landed = getattr(_model_spec(session), "reasoning_effort", None) == level
         if self._status is not None:
-            self._status.update(effort=_effort_label(session))
+            if not landed and _is_viewer(session) and getattr(session, "_client", None) is not None:
+                # Optimistic effort chip pending authoritative ``frontend_update``
+                # / ``settings_result`` from the owner runtime.
+                self._status.update(effort=str(level or ""))
+            else:
+                self._status.update(effort=_effort_label(session))
         return landed
 
     def _fast_mode_available(self) -> bool:

@@ -26,22 +26,25 @@ nothing here may turn a previously-ready answer into ``building``.
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import hashlib
 import json
 import logging
 import os
 import re
+import shutil
 import sqlite3
+import sys
 import threading
 import time
 import zlib
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable, Iterator
 
 from local_operator import procstate
-from local_operator.atomic_files import atomic_write_text, unique_temp
+from local_operator.atomic_files import atomic_write_text, discard_temp, unique_temp
 from local_operator.session import transcript_index as ti
 from local_operator.session.condensed_projection import CondensedRunSummary
 
@@ -49,8 +52,27 @@ from local_operator.session.condensed_projection import CondensedRunSummary
 #: is then *unsupported* (fallback), never misread.
 #: 4: adds ``byte_start, byte_end`` on ``nodes``, ``condensed_runs`` table,
 #:    and ``tail_facts`` byte-range pointers in ``meta``.
-SCHEMA = 4
+#: 5: 4 KiB pages, ascending ``seq INTEGER PRIMARY KEY`` on ``nodes`` with
+#:    post-load ``UNIQUE`` index on ``id``, zlib-1 packed payloads, incremental
+#:    CoW clone-and-append support, and ``latest.json`` prefix pointer.
+SCHEMA = 5
 PROJECTION = 1
+
+#: Chunk size for SQLite ``executemany`` so background builds yield cleanly to
+#: open paints on the GIL without dropping transaction throughput.
+_INSERT_CHUNK = 4096
+
+#: Maximum companion size eligible for non-CoW ``shutil.copyfile`` incremental
+#: cloning when the filesystem lacks ``clonefile(2)`` / ``FICLONE``.
+_COPY_FALLBACK_MAX_BYTES = 32 * 1024 * 1024
+
+#: Linux ``FICLONE`` ioctl request code (``_IOW(0x94, 9, int)``).
+_FICLONE = 0x40049409
+
+_LATEST_FILENAME = "latest.json"
+_BUILD_LOCK_FILENAME = ".build.lock"
+_LIBC_CLONEFILE: Any = None
+_LIBC_CLONEFILE_READY = False
 
 #: How long a relay link thread may wait for one bounded projection. The page
 #: read's own bound is 60 s and a MISSING optimization must never spend it: the
@@ -140,6 +162,9 @@ _MATERIALIZE_CHAIN_S = 20.0
 #: that cannot start promptly is dropped rather than deferred into a future poll.
 _MATERIALIZE_START_S = 0.25
 _MEMO_LOCK = threading.Lock()
+#: In-process per-session single-flight set preventing concurrent SQLite builds
+#: for the same ``(root, sid)`` from contending on disk or the GIL.
+_BUILDING: set[tuple[str, str]] = set()
 _TOKEN = re.compile(r"[0-9a-f]{32}\Z")
 _SID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 
@@ -311,7 +336,143 @@ def _path(root: Path, sid: str, token: str) -> Path:
     return path
 
 
-def header(root: str | Path, sid: str, *, stale_ok: bool = False) -> Result:
+def _latest_path(root: Path, sid: str) -> Path:
+    if not _SID.fullmatch(sid):
+        raise ValueError("unsafe read-model session identity")
+    directory = _directory(root)
+    path = directory / sid / _LATEST_FILENAME
+    if not path.resolve().is_relative_to(directory.resolve()):
+        raise ValueError("read-model path escapes cache directory")
+    return path
+
+
+def _read_latest(root: Path, sid: str) -> dict[str, Any] | None:
+    try:
+        raw = json.loads(_latest_path(root, sid).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict) or raw.get("schema") != SCHEMA:
+        return None
+    token = raw.get("token")
+    if not isinstance(token, str) or not _TOKEN.fullmatch(token):
+        return None
+    if (
+        type(raw.get("inode")) is not int
+        or type(raw.get("size")) is not int
+        or not isinstance(raw.get("mtime"), (int, float))
+        or not isinstance(raw.get("generation"), str)
+        or not raw.get("generation")
+    ):
+        return None
+    return raw
+
+
+def _write_latest(root: Path, sid: str, token: str, index: ti.TranscriptIndex) -> None:
+    """Atomically advance ``read-models/<sid>/latest.json`` for prefix survival."""
+    sig = index.sig
+    inode = sig.get("inode")
+    size = sig.get("size")
+    mtime = sig.get("mtime")
+    if (
+        type(inode) is not int
+        or type(size) is not int
+        or not isinstance(mtime, (int, float))
+        or not index.journal_generation
+    ):
+        return
+    try:
+        existing = _read_latest(root, sid)
+        if (
+            existing is not None
+            and existing["inode"] == inode
+            and existing["generation"] == index.journal_generation
+            and existing["size"] > size
+        ):
+            # Never regress the pointer behind a newer publication on the same lineage.
+            return
+        payload = {
+            "schema": SCHEMA,
+            "token": token,
+            "inode": inode,
+            "size": size,
+            "mtime": mtime,
+            "last_id": str(sig.get("last_id") or ""),
+            "generation": index.journal_generation,
+            "version": ti.TRANSCRIPT_INDEX_VERSION,
+            "scan": index.scan.to_payload(),
+        }
+        atomic_write_text(_latest_path(root, sid), json.dumps(payload, separators=(",", ":")))
+    except (OSError, ValueError):
+        logger.debug("read-model latest.json write failed for %s", sid, exc_info=True)
+
+
+def _latest_publication(
+    root: Path,
+    sid: str,
+    head_values: dict[str, Any],
+    identity: tuple[int, int, int],
+    built_at: float,
+) -> Publication | None:
+    """Resolve the newest surviving prefix companion via ``latest.json``."""
+    latest = _read_latest(root, sid)
+    if latest is None:
+        return None
+    if latest["generation"] != head_values.get("journal_generation"):
+        return None
+    head_sig = head_values.get("sig")
+    if not isinstance(head_sig, dict) or head_sig.get("inode") != latest["inode"]:
+        return None
+    try:
+        path = _path(root, sid, latest["token"])
+    except ValueError:
+        return None
+    if not path.is_file():
+        return None
+    scan_payload = latest.get("scan")
+    version = latest.get("version", ti.TRANSCRIPT_INDEX_VERSION)
+    if not isinstance(scan_payload, dict) or version != ti.TRANSCRIPT_INDEX_VERSION:
+        # Support minimal 7-key latest.json fixtures by reading scan from meta once.
+        try:
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+                row = db.execute("SELECT payload FROM meta LIMIT 1").fetchone()
+            if row is None:
+                return None
+            meta = json.loads(row[0])
+            if (
+                meta.get("schema") != SCHEMA
+                or meta.get("publication_id") != latest["token"]
+                or meta.get("version") != ti.TRANSCRIPT_INDEX_VERSION
+                or not isinstance(meta.get("scan"), dict)
+            ):
+                return None
+            scan_payload = meta["scan"]
+        except (OSError, sqlite3.Error, ValueError, TypeError):
+            return None
+    pub_header = {
+        "version": ti.TRANSCRIPT_INDEX_VERSION,
+        "sig": {
+            "inode": latest["inode"],
+            "size": latest["size"],
+            "mtime": latest["mtime"],
+            "last_id": str(latest.get("last_id") or ""),
+        },
+        "scan": scan_payload,
+        "journal_generation": latest["generation"],
+    }
+    pub = Publication(root, sid, pub_header, identity, built_at, path, latest["token"])
+    live = _journal_signature(root, sid)
+    if _extends(pub, live):
+        return pub
+    return None
+
+
+def header(
+    root: str | Path,
+    sid: str,
+    *,
+    stale_ok: bool = False,
+    prefix_ok: bool = False,
+) -> Result:
     """Read only the ordered head, binding built_at and token to the same FD.
 
     ``stale_ok`` accepts a document whose journal has moved. Default callers get
@@ -319,6 +480,10 @@ def header(root: str | Path, sid: str, *, stale_ok: bool = False) -> Result:
     must not do; the ONE caller that passes it wants the publication's own naming
     sidecar, which is still the newest naming for those turns (see
     ``naming_for_root``).
+
+    ``prefix_ok`` falls back to ``read-models/<sid>/latest.json`` when the head's
+    exact ``<token>.sqlite`` is absent and the live journal extends the latest
+    published companion on the same ``(inode, journal_generation)``.
     """
     if not _SID.fullmatch(sid):
         return Result("unsupported")
@@ -359,6 +524,10 @@ def header(root: str | Path, sid: str, *, stale_ok: bool = False) -> Result:
         except (TypeError, ValueError, KeyError):
             return Result("corrupt")
         if not path.is_file():
+            if prefix_ok:
+                fallback = _latest_publication(Path(root), sid, values, _identity(st), st.st_mtime)
+                if fallback is not None:
+                    return Result("stale", fallback)
             # No companion for THIS derivation: the caller takes base's path.
             return Result("missing")
         publication = Publication(Path(root), sid, values, _identity(st), st.st_mtime, path, token)
@@ -492,18 +661,521 @@ def source_of(index: ti.TranscriptIndex) -> tuple[int, int, float]:
     )
 
 
+@contextmanager
+def _try_build_flock(session_dir: Path) -> Iterator[bool]:
+    """Non-blocking cross-process advisory lock on ``read-models/<sid>/.build.lock``.
+
+    Prevents ``lop serve``, ``mobile.service``, and a runtime from building the
+    same 191k-row SQLite companion concurrently. Leaves the tiny lock file in
+    place (files only; never ``rmdir``/``rmtree``) to avoid unlink inode races.
+    """
+    lock_path = session_dir / _BUILD_LOCK_FILENAME
+    handle = None
+    try:
+        try:
+            import fcntl as _fcntl
+        except ImportError:  # pragma: no cover - Windows only
+            _fcntl = None  # type: ignore[assignment]
+        if _fcntl is not None:
+            try:
+                handle = lock_path.open("a")
+            except OSError:
+                yield True
+                return
+            try:
+                _fcntl.flock(handle.fileno(), _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+            except OSError:
+                yield False
+                return
+            yield True
+            return
+        try:
+            import msvcrt as _msvcrt
+        except ImportError:  # pragma: no cover - exotic platforms
+            _msvcrt = None  # type: ignore[assignment]
+        locking = getattr(_msvcrt, "locking", None) if _msvcrt is not None else None
+        if _msvcrt is not None and locking is not None:  # pragma: no cover - Windows only
+            try:
+                handle = lock_path.open("a")
+                handle.seek(0)
+                locking(handle.fileno(), getattr(_msvcrt, "LK_NBLCK", 2), 1)
+            except OSError:
+                yield False
+                return
+        yield True
+    finally:
+        if handle is not None:
+            handle.close()
+
+
+def _darwin_clonefile() -> Any:
+    global _LIBC_CLONEFILE, _LIBC_CLONEFILE_READY
+    if not _LIBC_CLONEFILE_READY:
+        _LIBC_CLONEFILE_READY = True
+        if sys.platform == "darwin":
+            try:
+                libc = ctypes.CDLL(None, use_errno=True)
+                fn = libc.clonefile
+                fn.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32]
+                fn.restype = ctypes.c_int
+                _LIBC_CLONEFILE = fn
+            except (OSError, AttributeError):
+                _LIBC_CLONEFILE = None
+    return _LIBC_CLONEFILE
+
+
+def _clone_file(src: Path, dst: Path, *, allow_copy: bool) -> bool:
+    """Clone ``src`` into non-existent ``dst`` via CoW if available, else bounded copy."""
+    if sys.platform == "darwin":
+        fn = _darwin_clonefile()
+        if fn is not None:
+            try:
+                if fn(os.fsencode(src), os.fsencode(dst), 0) == 0:
+                    return True
+            except OSError:
+                pass
+    elif sys.platform.startswith("linux"):  # pragma: no cover - Linux only
+        try:
+            import fcntl as _fcntl
+
+            with src.open("rb") as src_f, dst.open("wb") as dst_f:
+                _fcntl.ioctl(dst_f.fileno(), _FICLONE, src_f.fileno())
+            return True
+        except OSError:
+            # Remove the 0-byte placeholder created by ``dst.open("wb")`` so
+            # ``allow_copy=False`` callers never see a stray empty file.
+            discard_temp(dst)
+    if allow_copy:
+        try:
+            shutil.copyfile(src, dst)
+            return True
+        except OSError:
+            return False
+    return False
+
+
+def _exec_chunked(
+    db: sqlite3.Connection,
+    sql: str,
+    rows: Iterable[tuple[Any, ...]],
+    yield_to: Callable[[], None],
+) -> None:
+    """Execute ``executemany`` in bounded chunks, yielding to open paints between chunks."""
+    batch: list[tuple[Any, ...]] = []
+    for row in rows:
+        batch.append(row)
+        if len(batch) >= _INSERT_CHUNK:
+            db.executemany(sql, batch)
+            batch.clear()
+            yield_to()
+    if batch:
+        db.executemany(sql, batch)
+
+
+def _apply_temp_build_pragmas(db: sqlite3.Connection, *, fresh: bool) -> None:
+    # Private temp file fsynced before atomic temp.replace(path), so temp
+    # rollback journaling is unnecessary overhead during build.
+    if fresh:
+        db.execute("PRAGMA page_size=4096")
+    db.execute("PRAGMA journal_mode=OFF")
+    db.execute("PRAGMA synchronous=OFF")
+    db.execute("PRAGMA locking_mode=EXCLUSIVE")
+    db.execute("PRAGMA temp_store=MEMORY")
+    db.execute("PRAGMA cache_size=-32768")
+
+
+def _ordered_journal_rows(index: ti.TranscriptIndex) -> Iterable[tuple[str, int]]:
+    """Yield ``(row_id, seq)`` in strictly ascending ``seq`` order for sequential PK inserts."""
+    items = index.journal_rows.items()
+    prev = -1
+    ordered = True
+    for _row_id, seq in items:
+        if seq <= prev:
+            ordered = False
+            break
+        prev = seq
+    if ordered:
+        return items
+    return sorted(items, key=lambda kv: kv[1])
+
+
+def _fresh_build(
+    temp: Path,
+    index: ti.TranscriptIndex,
+    meta: dict[str, Any],
+    yield_to: Callable[[], None],
+) -> None:
+    """Build a brand-new ``SCHEMA = 5`` companion into ``temp``."""
+    with closing(sqlite3.connect(temp)) as db:
+        _apply_temp_build_pragmas(db, fresh=True)
+        db.executescript("""
+            CREATE TABLE meta(payload TEXT NOT NULL);
+            -- Ascending INTEGER PRIMARY KEY on seq makes 191k node inserts
+            -- strictly sequential B-tree appends; nodes_id UNIQUE is built once
+            -- after bulk load.
+            CREATE TABLE nodes(id TEXT NOT NULL, seq INTEGER PRIMARY KEY,
+                               role TEXT, injected INTEGER,
+                               byte_start INTEGER NOT NULL,
+                               byte_end INTEGER NOT NULL);
+            CREATE TABLE runs(position INTEGER PRIMARY KEY, first_seq INTEGER, last_seq INTEGER,
+                              payload BLOB NOT NULL);
+            CREATE TABLE condensed_runs(position INTEGER PRIMARY KEY,
+                                        first_seq INTEGER NOT NULL,
+                                        last_seq INTEGER NOT NULL,
+                                        payload BLOB NOT NULL);
+            CREATE TABLE checkpoints(position INTEGER PRIMARY KEY, id TEXT, seq INTEGER,
+                                     payload BLOB NOT NULL);
+        """)
+        db.execute("INSERT INTO meta VALUES (?)", (json.dumps(meta, separators=(",", ":")),))
+        # Only the rows the opener proof can consult carry a role: a genuine
+        # user or assistant doc, never a tool body or an injected doc.
+        roles = {
+            m.id: (m.role, int(m.injected))
+            for m in index.messages
+            if m.role in ("user", "assistant")
+        }
+        ranges = index.journal_ranges
+        _exec_chunked(
+            db,
+            "INSERT INTO nodes VALUES (?,?,?,?,?,?)",
+            (
+                (
+                    row_id,
+                    seq,
+                    *(roles.get(row_id) or (None, None)),
+                    ranges[row_id][0],
+                    ranges[row_id][1],
+                )
+                for row_id, seq in _ordered_journal_rows(index)
+                if row_id in ranges
+            ),
+            yield_to,
+        )
+        _exec_chunked(
+            db,
+            "INSERT INTO runs VALUES (?,?,?,?)",
+            (
+                (n, r.first_seq, r.last_seq, _packed(r.to_payload()))
+                for n, r in enumerate(index.runs)
+            ),
+            yield_to,
+        )
+        _exec_chunked(
+            db,
+            "INSERT INTO condensed_runs VALUES (?,?,?,?)",
+            (
+                (n, cr.first_seq, cr.last_seq, _packed(cr.to_payload()))
+                for n, cr in enumerate(index.condensed_runs)
+            ),
+            yield_to,
+        )
+        _exec_chunked(
+            db,
+            "INSERT INTO checkpoints VALUES (?,?,?,?)",
+            ((n, c.id, c.seq, _packed(c.to_payload())) for n, c in enumerate(index.checkpoints)),
+            yield_to,
+        )
+        yield_to()
+        # Create all secondary indexes AFTER bulk load for sequential B-tree builds.
+        db.execute("CREATE UNIQUE INDEX nodes_id ON nodes(id)")
+        yield_to()
+        db.execute("CREATE INDEX runs_first ON runs(first_seq)")
+        db.execute("CREATE INDEX condensed_runs_first ON condensed_runs(first_seq)")
+        db.execute("CREATE INDEX condensed_runs_last ON condensed_runs(last_seq)")
+        db.execute("CREATE INDEX checkpoints_id ON checkpoints(id, position)")
+        db.commit()
+
+
+def _find_incremental_base(
+    root: Path, sid: str, target_token: str, index: ti.TranscriptIndex
+) -> tuple[Path, int | None] | None:
+    """Return ``(prev_sqlite_path, known_prev_rows)`` for the newest compatible companion."""
+    sig_inode = index.sig.get("inode")
+    sig_size = index.sig.get("size")
+    if type(sig_inode) is not int or type(sig_size) is not int or not index.journal_generation:
+        return None
+    latest = _read_latest(root, sid)
+    if (
+        latest is not None
+        and latest["token"] != target_token
+        and latest["inode"] == sig_inode
+        and latest["generation"] == index.journal_generation
+        and 0 < latest["size"] <= sig_size
+    ):
+        try:
+            cand = _path(root, sid, latest["token"])
+            if cand.is_file():
+                scan = latest.get("scan")
+                prev_rows = int(scan["rows"]) if isinstance(scan, dict) and "rows" in scan else None
+                return cand, prev_rows
+        except (ValueError, TypeError, OSError):
+            pass
+    session_dir = _directory(root) / sid
+    try:
+        candidates = sorted(
+            (
+                p
+                for p in session_dir.iterdir()
+                if p.suffix == ".sqlite" and p.stem != target_token and _TOKEN.fullmatch(p.stem)
+            ),
+            key=lambda p: p.stat().st_mtime_ns,
+            reverse=True,
+        )[:4]
+    except OSError:
+        return None
+    for cand in candidates:
+        try:
+            with closing(sqlite3.connect(cand.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+                row = db.execute("SELECT payload FROM meta LIMIT 1").fetchone()
+            if row is None:
+                continue
+            pmeta = json.loads(row[0])
+            psig = pmeta.get("sig")
+            pscan = pmeta.get("scan")
+            if (
+                pmeta.get("schema") == SCHEMA
+                and pmeta.get("projection") == PROJECTION
+                and pmeta.get("coverage_complete") is True
+                and pmeta.get("journal_generation") == index.journal_generation
+                and isinstance(psig, dict)
+                and psig.get("inode") == sig_inode
+                and type(psig.get("size")) is int
+                and 0 < psig["size"] <= sig_size
+                and isinstance(pscan, dict)
+                and type(pscan.get("rows")) is int
+            ):
+                return cand, int(pscan["rows"])
+        except (OSError, sqlite3.Error, ValueError, TypeError):
+            continue
+    return None
+
+
+def _update_suffix_table(
+    db: sqlite3.Connection,
+    table: str,
+    seq_col: str,
+    items: list[Any],
+    floor_seq: int,
+    insert_sql: str,
+    encode: Callable[[int, Any], tuple[Any, ...]],
+    yield_to: Callable[[], None],
+) -> None:
+    """Replace only the divergent tail of a position-indexed companion table."""
+    total = len(items)
+    cut = total
+    existing_rows = 0
+    for pos, row_seq, blob in db.execute(
+        f"SELECT position, {seq_col}, payload FROM {table} ORDER BY position DESC"
+    ):
+        existing_rows += 1
+        pos_i = int(pos)
+        if pos_i >= total:
+            cut = min(cut, pos_i)
+            continue
+        if _unpacked(blob) != items[pos_i].to_payload():
+            cut = min(cut, pos_i)
+            continue
+        if row_seq is not None and int(row_seq) >= floor_seq:
+            continue
+        break
+    if existing_rows == 0:
+        cut = 0
+    else:
+        # Handle growth where every prior row matched identically.
+        max_row = db.execute(f"SELECT MAX(position) FROM {table}").fetchone()
+        prev_len = (int(max_row[0]) + 1) if (max_row is not None and max_row[0] is not None) else 0
+        cut = min(cut, prev_len)
+    db.execute(f"DELETE FROM {table} WHERE position >= ?", (cut,))
+    if cut < total:
+        _exec_chunked(
+            db,
+            insert_sql,
+            (encode(n, items[n]) for n in range(cut, total)),
+            yield_to,
+        )
+
+
+def _try_incremental_build(
+    root: Path,
+    sid: str,
+    target_token: str,
+    temp: Path,
+    index: ti.TranscriptIndex,
+    meta: dict[str, Any],
+    yield_to: Callable[[], None],
+) -> bool:
+    """Clone the prior companion via CoW and apply only O(suffix) changes."""
+    facts = index.source_projection_facts
+    if len(facts) != index.scan.rows:
+        return False
+    found = _find_incremental_base(root, sid, target_token, index)
+    if found is None:
+        return False
+    base_path, known_prev_rows = found
+    try:
+        base_size = base_path.stat().st_size
+    except OSError:
+        return False
+    new_rows = index.scan.rows
+    allow_copy = False
+    if base_size < _COPY_FALLBACK_MAX_BYTES:
+        if known_prev_rows is None:
+            allow_copy = True
+        else:
+            delta_rows = max(0, new_rows - known_prev_rows)
+            allow_copy = delta_rows <= max(4096, known_prev_rows // 20)
+    if not _clone_file(base_path, temp, allow_copy=allow_copy):
+        return False
+    try:
+        with closing(sqlite3.connect(temp)) as db:
+            _apply_temp_build_pragmas(db, fresh=False)
+            rows = db.execute("SELECT payload FROM meta LIMIT 2").fetchall()
+            if len(rows) != 1:
+                return False
+            prev_meta = json.loads(rows[0][0])
+            prev_sig = prev_meta.get("sig")
+            prev_scan = prev_meta.get("scan")
+            if (
+                prev_meta.get("schema") != SCHEMA
+                or prev_meta.get("projection") != PROJECTION
+                or prev_meta.get("coverage_complete") is not True
+                or prev_meta.get("journal_generation") != index.journal_generation
+                or not isinstance(prev_sig, dict)
+                or prev_sig.get("inode") != index.sig.get("inode")
+                or type(prev_sig.get("size")) is not int
+                or not (0 < prev_sig["size"] <= int(index.sig.get("size", 0)))
+                or not isinstance(prev_scan, dict)
+                or type(prev_scan.get("rows")) is not int
+            ):
+                return False
+            prev_rows = int(prev_scan["rows"])
+            if prev_rows <= 0 or prev_rows > new_rows:
+                return False
+            # Verify the boundary row at prev_rows - 1 matches the cloned DB so
+            # we never extend an incompatible or mutated prefix.
+            prev_last_id = str(prev_sig.get("last_id") or "")
+            if prev_last_id:
+                last_fact = facts[prev_rows - 1]
+                if last_fact.get("id") != prev_last_id:
+                    return False
+                db_last = db.execute(
+                    "SELECT id, byte_start, byte_end FROM nodes WHERE seq=?",
+                    (prev_rows - 1,),
+                ).fetchone()
+                if (
+                    db_last is None
+                    or db_last[0] != prev_last_id
+                    or int(db_last[2]) != prev_sig["size"]
+                ):
+                    return False
+                if index.journal_rows.get(prev_last_id) == prev_rows - 1:
+                    span = index.journal_ranges.get(prev_last_id)
+                    if span is None or (int(db_last[1]), int(db_last[2])) != (span[0], span[1]):
+                        return False
+            else:
+                return False
+
+            prev_window = prev_scan.get("window")
+            prev_window_rows = (
+                int(prev_window["rows"])
+                if isinstance(prev_window, dict) and type(prev_window.get("rows")) is int
+                else 0
+            )
+            cut_seq = prev_rows
+            db.execute("DELETE FROM nodes WHERE seq >= ?", (cut_seq,))
+            if cut_seq < new_rows:
+                # Collect roles for suffix rows only (walk messages backwards: O(suffix)).
+                suffix_roles: dict[str, tuple[str, int]] = {}
+                for msg in reversed(index.messages):
+                    if msg.seq < cut_seq:
+                        break
+                    if msg.role in ("user", "assistant"):
+                        suffix_roles[msg.id] = (msg.role, int(msg.injected))
+                j_rows = index.journal_rows
+                j_ranges = index.journal_ranges
+                new_node_rows: list[tuple[Any, ...]] = []
+                dup_ids: list[str] = []
+                for fact in facts[cut_seq:]:
+                    row_id = fact.get("id")
+                    seq = fact.get("seq")
+                    if (
+                        isinstance(row_id, str)
+                        and row_id
+                        and type(seq) is int
+                        and j_rows.get(row_id) == seq
+                        and row_id in j_ranges
+                    ):
+                        span = j_ranges[row_id]
+                        role, injected = suffix_roles.get(row_id) or (None, None)
+                        new_node_rows.append((row_id, seq, role, injected, span[0], span[1]))
+                        dup_ids.append(row_id)
+                # Remove any earlier occurrence of duplicate IDs superseded by the suffix.
+                for start in range(0, len(dup_ids), 128):
+                    chunk = dup_ids[start : start + 128]
+                    slots = ",".join("?" for _ in chunk)
+                    db.execute(f"DELETE FROM nodes WHERE id IN ({slots})", chunk)
+                _exec_chunked(
+                    db,
+                    "INSERT INTO nodes VALUES (?,?,?,?,?,?)",
+                    new_node_rows,
+                    yield_to,
+                )
+
+            floor_seq = min(cut_seq, prev_window_rows)
+            _update_suffix_table(
+                db,
+                "runs",
+                "last_seq",
+                index.runs,
+                floor_seq,
+                "INSERT INTO runs VALUES (?,?,?,?)",
+                lambda n, r: (n, r.first_seq, r.last_seq, _packed(r.to_payload())),
+                yield_to,
+            )
+            _update_suffix_table(
+                db,
+                "condensed_runs",
+                "last_seq",
+                index.condensed_runs,
+                floor_seq,
+                "INSERT INTO condensed_runs VALUES (?,?,?,?)",
+                lambda n, cr: (n, cr.first_seq, cr.last_seq, _packed(cr.to_payload())),
+                yield_to,
+            )
+            _update_suffix_table(
+                db,
+                "checkpoints",
+                "seq",
+                index.checkpoints,
+                floor_seq,
+                "INSERT INTO checkpoints VALUES (?,?,?,?)",
+                lambda n, c: (n, c.id, c.seq, _packed(c.to_payload())),
+                yield_to,
+            )
+            db.execute("DELETE FROM meta")
+            db.execute("INSERT INTO meta VALUES (?)", (json.dumps(meta, separators=(",", ":")),))
+            db.commit()
+        return True
+    except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, IndexError):
+        return False
+
+
 def publish(root: str | Path, sid: str, index: ti.TranscriptIndex) -> str | None:
     """Build one immutable companion for this derivation, if it is still current.
 
-    CALLED FROM A BACKGROUND PASS, never from the canonical write: the build is
-    the expensive part (~1.3 s measured on the append path) and putting it in the
-    writer delayed every refresh's publish. Everything here is compare-and-
-    publish against the head on disk — a journal that moved mid-build, or a
-    document replaced under us, leaves the finished file unreferenced and the
-    collector reclaims it.
+    CALLED FROM A BACKGROUND PASS, never from the canonical write. Uses:
+    - per-session single-flight ``_BUILDING`` plus non-blocking cross-process
+      advisory ``flock`` on ``read-models/<sid>/.build.lock``;
+    - incremental APFS ``clonefile(2)`` / Linux ``FICLONE`` clone-and-append
+      when a prior companion on the same ``(inode, journal_generation)`` exists;
+    - fast bulk build with ascending ``seq INTEGER PRIMARY KEY``, post-load
+      secondary indexes, zlib-1 payloads, and chunked yields to open paints;
+    - prefix survival: if the head moved to a newer append on the same
+      ``(inode, journal_generation)`` mid-build, still publish ``<token>.sqlite``
+      and advance ``latest.json`` instead of throwing away a completed build.
 
-    Returns the token published, or ``None`` when the derivation is no longer the
-    current one.
+    Returns the token published, or ``None`` when another build owns this
+    session or the journal changed lineage mid-build.
     """
     values = {
         "version": ti.TRANSCRIPT_INDEX_VERSION,
@@ -513,119 +1185,83 @@ def publish(root: str | Path, sid: str, index: ti.TranscriptIndex) -> str | None
     }
     if index.coverage.get("complete") is not True or not index.journal_generation:
         raise ValueError("incomplete index projection")
+    root_path = Path(root)
     token = _token_for(values)
-    path = _path(Path(root), sid, token)
+    path = _path(root_path, sid, token)
     if path.is_file():
+        _write_latest(root_path, sid, token, index)
         return token  # already published for this exact derivation
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp = unique_temp(path)
-    meta = {
-        "schema": SCHEMA,
-        "projection": PROJECTION,
-        "publication_id": token,
-        **values,
-        "checkpoint_count": len(index.checkpoints),
-        "run_count": len(index.runs),
-        "last_run": len(index.runs) - 1,
-        "condensed_run_count": len(index.condensed_runs),
-        "tail_facts": index.tail_facts,
-        "coverage_complete": True,
-    }
+    build_key = ti._key(root, sid)
+    with _MEMO_LOCK:
+        if build_key in _BUILDING:
+            return None
+        _BUILDING.add(build_key)
     try:
-        with closing(sqlite3.connect(temp)) as db:
-            db.executescript("""
-                -- 1024-byte pages: this file is thousands of TINY rows and the
-                -- default 4 KiB page left most of every page as slack.
-                PRAGMA page_size=1024;
-                PRAGMA journal_mode=DELETE;
-                CREATE TABLE meta(payload TEXT NOT NULL);
-                -- ONE table where the projection used to keep two: the id->ordinal
-                -- map, byte range and role/injected witness answer every question
-                -- about one row without a second index over every id.
-                CREATE TABLE nodes(id TEXT PRIMARY KEY, seq INTEGER NOT NULL,
-                                   role TEXT, injected INTEGER,
-                                   byte_start INTEGER NOT NULL,
-                                   byte_end INTEGER NOT NULL);
-                CREATE INDEX nodes_seq ON nodes(seq);
-                CREATE TABLE runs(position INTEGER PRIMARY KEY, first_seq INTEGER, last_seq INTEGER,
-                                  payload BLOB NOT NULL);
-                CREATE INDEX runs_first ON runs(first_seq);
-                CREATE TABLE condensed_runs(position INTEGER PRIMARY KEY,
-                                            first_seq INTEGER NOT NULL,
-                                            last_seq INTEGER NOT NULL,
-                                            payload BLOB NOT NULL);
-                CREATE INDEX condensed_runs_first ON condensed_runs(first_seq);
-                CREATE INDEX condensed_runs_last ON condensed_runs(last_seq);
-                CREATE TABLE checkpoints(position INTEGER PRIMARY KEY, id TEXT, seq INTEGER,
-                                         payload BLOB NOT NULL);
-                CREATE INDEX checkpoints_id ON checkpoints(id, position);
-            """)
-            db.execute("INSERT INTO meta VALUES (?)", (json.dumps(meta),))
-            # Only the rows the opener proof can consult carry a role: a genuine
-            # user or assistant doc, never a tool body or an injected doc.
-            roles = {
-                m.id: (m.role, int(m.injected))
-                for m in index.messages
-                if m.role in ("user", "assistant")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with _try_build_flock(path.parent) as locked:
+            if not locked:
+                return None
+            if path.is_file():
+                _write_latest(root_path, sid, token, index)
+                return token
+            temp = unique_temp(path)
+            meta = {
+                "schema": SCHEMA,
+                "projection": PROJECTION,
+                "publication_id": token,
+                **values,
+                "checkpoint_count": len(index.checkpoints),
+                "run_count": len(index.runs),
+                "last_run": len(index.runs) - 1,
+                "condensed_run_count": len(index.condensed_runs),
+                "tail_facts": index.tail_facts,
+                "coverage_complete": True,
             }
-            ranges = index.journal_ranges
-            db.executemany(
-                "INSERT INTO nodes VALUES (?,?,?,?,?,?)",
-                (
-                    (
-                        row_id,
-                        seq,
-                        *(roles.get(row_id) or (None, None)),
-                        ranges[row_id][0],
-                        ranges[row_id][1],
+            yield_to = ti.yield_to_any_open()
+            try:
+                if not _try_incremental_build(root_path, sid, token, temp, index, meta, yield_to):
+                    discard_temp(temp)
+                    _fresh_build(temp, index, meta, yield_to)
+                # fsync THE FILE WE WROTE, through a descriptor opened for writing: a
+                # read-only handle's fsync is EINVAL/EBADF on Windows, and this ran there
+                # inside a bare ``except OSError`` once already.
+                fd = os.open(temp, os.O_RDWR)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                if _head_token(root, sid) != token:
+                    # Keep the finished build as a valid prefix when the live
+                    # journal only appended on the same (inode, generation).
+                    live = _journal_signature(root_path, sid)
+                    head_info = ti._read_resume_head(root, sid)
+                    head_gen = head_info[2] if head_info is not None else None
+                    sig_inode = index.sig.get("inode")
+                    sig_size = index.sig.get("size")
+                    same_lineage = (
+                        live is not None
+                        and type(sig_inode) is int
+                        and type(sig_size) is int
+                        and live[0] == sig_inode
+                        and live[1] >= sig_size
+                        and (head_gen is None or head_gen == index.journal_generation)
                     )
-                    for row_id, seq in index.journal_rows.items()
-                    if row_id in ranges
-                ),
-            )
-            db.executemany(
-                "INSERT INTO runs VALUES (?,?,?,?)",
-                (
-                    (n, r.first_seq, r.last_seq, _packed(r.to_payload()))
-                    for n, r in enumerate(index.runs)
-                ),
-            )
-            db.executemany(
-                "INSERT INTO condensed_runs VALUES (?,?,?,?)",
-                (
-                    (n, cr.first_seq, cr.last_seq, _packed(cr.to_payload()))
-                    for n, cr in enumerate(index.condensed_runs)
-                ),
-            )
-            db.executemany(
-                "INSERT INTO checkpoints VALUES (?,?,?,?)",
-                (
-                    (n, c.id, c.seq, _packed(c.to_payload()))
-                    for n, c in enumerate(index.checkpoints)
-                ),
-            )
-            db.commit()
-            db.execute("VACUUM")
-        # fsync THE FILE WE WROTE, through a descriptor opened for writing: a
-        # read-only handle's fsync is EINVAL/EBADF on Windows, and this ran there
-        # inside a bare ``except OSError`` once already.
-        fd = os.open(temp, os.O_RDWR)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        if _head_token(root, sid) != token:
-            return None  # the derivation moved while this was building
-        temp.replace(path)
-        _fsync_directory(path.parent)
+                    if not same_lineage:
+                        return None
+                temp.replace(path)
+                _fsync_directory(path.parent)
+                _write_latest(root_path, sid, token, index)
+            finally:
+                temp.unlink(missing_ok=True)
+                # SQLite's rollback journal is a SIBLING (``<temp>-journal``) that the
+                # connection deletes only on a clean commit/close; a build that raised
+                # mid-transaction on some platforms, or whose temp was replaced away,
+                # left it behind with nothing else ever naming it.
+                Path(f"{temp}-journal").unlink(missing_ok=True)
+        return token
     finally:
-        temp.unlink(missing_ok=True)
-        # SQLite's rollback journal is a SIBLING (``<temp>-journal``) that the
-        # connection deletes only on a clean commit/close; a build that raised
-        # mid-transaction on some platforms, or whose temp was replaced away,
-        # left it behind with nothing else ever naming it.
-        Path(f"{temp}-journal").unlink(missing_ok=True)
-    return token
+        with _MEMO_LOCK:
+            _BUILDING.discard(build_key)
 
 
 def _rearm(root: str | Path, sid: str, index: ti.TranscriptIndex) -> None:
@@ -669,7 +1305,9 @@ def _publish_when_idle(key: tuple[str, str], sid: str) -> None:
     # path that builds before checking would inherit that stale decision.
     if _companion_exists(root, sid, index):
         return
-    if key in ti._IN_FLIGHT or not _MATERIALIZE_SLOTS.acquire(blocking=False):
+    with _MEMO_LOCK:
+        already_building = key in _BUILDING
+    if already_building or key in ti._IN_FLIGHT or not _MATERIALIZE_SLOTS.acquire(blocking=False):
         _PENDING[key] = entry
         _arm(key, sid, loop)
         return
@@ -731,14 +1369,14 @@ def _head_token(root: str | Path, sid: str) -> str | None:
 
 
 def _packed(payload: dict[str, Any]) -> bytes:
-    """One record payload, zlib-compressed.
+    """One record payload, zlib-1 compressed.
 
     The companion held 69% of the index's bytes before this: records were stored
     as plain JSON text, and these payloads are highly repetitive
-    (``"settled":true,"complete":true,...``). Compression is applied per record
-    so a bounded read still decodes only the rows it selected.
+    (``"settled":true,"complete":true,...``). Level 1 keeps the companion well
+    under half of the index while cutting build CPU 4-6x vs level 6.
     """
-    return zlib.compress(json.dumps(payload, separators=(",", ":")).encode("utf-8"), 6)
+    return zlib.compress(json.dumps(payload, separators=(",", ":")).encode("utf-8"), 1)
 
 
 def _unpacked(blob: Any) -> dict[str, Any]:
@@ -850,7 +1488,7 @@ def _read(
     selector that does not opt in keeps the exact-signature contract.
     """
     for _ in range(2):
-        probe = header(root, sid)
+        probe = header(root, sid, prefix_ok=prefix_ok)
         current = _current
         if (
             prefix_ok
@@ -1767,7 +2405,11 @@ def collect(root: str | Path, sid: str, token: str | None) -> None:
     session = directory / sid
     try:
         files = sorted(
-            (path for path in session.iterdir() if path.suffix in {".sqlite", ".json"}),
+            (
+                path
+                for path in session.iterdir()
+                if path.suffix in {".sqlite", ".json"} and path.name != _LATEST_FILENAME
+            ),
             key=lambda path: path.stat().st_mtime_ns,
             reverse=True,
         )
@@ -1927,7 +2569,7 @@ def apply_order(answer: dict[str, Any], facts: FrameFacts) -> bool:
     return True
 
 
-def checkpoint_manifest(root: str | Path, sid: str) -> Result:
+def checkpoint_manifest(root: str | Path, sid: str, *, prefix_ok: bool = False) -> Result:
     """Complete O(output) rail, never a capped frame slice labelled complete.
 
     The manifest is re-derived from cached checkpoint/naming objects when the
@@ -1936,68 +2578,197 @@ def checkpoint_manifest(root: str | Path, sid: str) -> Result:
     re-opening SQLite and rebuilding the projection on every poll (79-104 ms).
     Naming STATE is still evaluated per call, so a cooldown expiry is visible
     without a new publication.
+
+    When ``prefix_ok=True`` and the live journal extends the companion on the
+    same ``(inode, journal_generation)`` (including via ``latest.json``), neutral
+    appended rows return ``Result("ready", manifest)`` while non-neutral rows
+    return ``Result("building", manifest)`` carrying the covered prefix
+    checkpoints — avoiding any synchronous ``.snapshot`` JSON decode.
     """
     key = (str(root), sid)
-    probe = header(root, sid)
-    if probe.state != "ready":
+    probe = header(root, sid, prefix_ok=prefix_ok)
+    live_sig: tuple[int, int, float] | None = None
+    if probe.state == "ready":
+        live_sig = _journal_signature(probe.value.root, sid)
+    elif prefix_ok and probe.state == "stale" and isinstance(probe.value, Publication):
+        live_sig = _journal_signature(probe.value.root, sid)
+        if not _extends(probe.value, live_sig):
+            return probe
+    else:
         return probe
+
+    def _naming_id_for_manifest(current: Publication) -> tuple[int, int, int] | None:
+        nid = _naming_identity(current)
+        if nid is not None or not prefix_ok:
+            return nid
+        head_tok = _head_token(current.root, sid)
+        if head_tok is None or head_tok == current.token_id:
+            return None
+        head_pub = Publication(
+            current.root,
+            sid,
+            current.header,
+            current.identity,
+            current.built_at,
+            _path(current.root, sid, head_tok),
+            head_tok,
+        )
+        return _naming_identity(head_pub)
+
     with _MEMO_LOCK:
         memo = _MANIFEST_MEMO.get(key)
     if memo is not None:
-        identity, naming_identity, built_at, journal, checkpoints, naming = memo
+        m_token, identity, naming_identity, built_at, m_sig, checkpoints, naming = memo
         if (
-            identity == probe.value.identity
-            and _naming_identity(probe.value) == naming_identity
-            and journal == _journal_signature(probe.value.root, sid)
+            m_token == probe.value.token_id
+            and identity == probe.value.identity
+            and _naming_id_for_manifest(probe.value) == naming_identity
         ):
-            with _MEMO_LOCK:
-                _MANIFEST_MEMO[key] = memo  # LRU recency, so a sweep cannot evict it
-            pub = Publication(
-                probe.value.root,
+            if probe.state == "ready" and m_sig == live_sig:
+                with _MEMO_LOCK:
+                    _MANIFEST_MEMO[key] = memo
+                pub = Publication(
+                    probe.value.root,
+                    sid,
+                    probe.value.header,
+                    identity,
+                    built_at,
+                    probe.value.path,
+                    probe.value.token,
+                )
+                return Result("ready", _manifest(sid, pub, checkpoints, naming))
+            if prefix_ok and probe.state == "stale" and live_sig is not None:
+                # Reuse cached prefix checkpoints ONLY when the resolved publication
+                # still matches ``m_token`` and against a fresh journal signature
+                # (prevents returning T1's checkpoints stamped ``ready`` under T2).
+                def _check_tail(
+                    db: sqlite3.Connection, current: Publication, meta: dict[str, Any]
+                ) -> str | None:
+                    if current.token_id != m_token:
+                        return None
+                    fresh_sig = _journal_signature(current.root, sid)
+                    if fresh_sig is None:
+                        return None
+                    try:
+                        _tail_ordinals(db, current, meta, fresh_sig, True)
+                        return "ready"
+                    except ValueError:
+                        return "building"
+
+                tail_res = _read(root, sid, _check_tail, with_publication=True, prefix_ok=True)
+                if tail_res.state == "ready":
+                    resolved, mstate = tail_res.value
+                    if mstate is not None and resolved.token_id == m_token:
+                        with _MEMO_LOCK:
+                            _MANIFEST_MEMO[key] = memo
+                        return Result(
+                            mstate, _manifest(sid, resolved, checkpoints, naming, state=mstate)
+                        )
+
+    def _load_naming_for_manifest(current: Publication) -> dict[str, Any]:
+        try:
+            return _naming(current)
+        except FileNotFoundError:
+            if not prefix_ok:
+                raise
+            # A prefix resolved through latest.json may pair with a newer head's
+            # naming sidecar after collection; read it only when exact sidecar is absent.
+            head_tok = _head_token(current.root, sid)
+            if head_tok is None or head_tok == current.token_id:
+                raise
+            head_pub = Publication(
+                current.root,
                 sid,
-                probe.value.header,
-                identity,
-                built_at,
-                probe.value.path,
+                current.header,
+                current.identity,
+                current.built_at,
+                _path(current.root, sid, head_tok),
+                head_tok,
             )
-            return Result("ready", _manifest(sid, pub, checkpoints, naming))
+            return _naming(head_pub)
 
     def select(db: sqlite3.Connection, current: Publication, meta: dict[str, Any]) -> Any:
-        naming = _naming(current)
-        checkpoints = []
-        for expected, (position, payload) in enumerate(
-            db.execute("SELECT position,payload FROM checkpoints ORDER BY position")
-        ):
-            checkpoint = ti.Checkpoint.from_payload(_unpacked(payload))
-            if position != expected or checkpoint is None:
-                raise ValueError("incomplete checkpoint projection")
-            checkpoints.append(checkpoint)
-        if len(checkpoints) != meta["checkpoint_count"]:
+        naming = _load_naming_for_manifest(current)
+        rows = db.execute("SELECT position,payload FROM checkpoints ORDER BY position").fetchall()
+        expected_count = meta["checkpoint_count"]
+        if len(rows) != expected_count:
             raise ValueError("incomplete manifest")
-        return naming, checkpoints
+        parts: list[str] = []
+        decompress = zlib.decompress
+        for expected, (position, payload) in enumerate(rows):
+            if position != expected:
+                raise ValueError("incomplete checkpoint projection")
+            if isinstance(payload, str):
+                parts.append(payload)
+            elif isinstance(payload, (bytes, bytearray, memoryview)):
+                parts.append(decompress(bytes(payload)).decode("utf-8"))
+            else:
+                parts.append(str(payload))
+        decoded = json.loads("[" + ",".join(parts) + "]") if parts else []
+        # Validate exact Checkpoint payload contract without constructing and
+        # immediately discarding 18k+ dataclass instances + to_payload() dicts.
+        checkpoints: list[dict[str, Any]] = []
+        for item in decoded:
+            if not isinstance(item, dict):
+                raise ValueError("invalid packed record")
+            try:
+                cid = item["id"]
+                ckind = item["kind"]
+                cturn = item["turn"]
+                cts = item["ts"]
+                cseq = item["seq"]
+                ctext = item["text"]
+                outcome = item.get("outcome")
+                entry: dict[str, Any] = {
+                    "id": cid if isinstance(cid, str) else str(cid),
+                    "kind": ckind if isinstance(ckind, str) else str(ckind),
+                    "turn": cturn if type(cturn) is int else int(cturn),
+                    "ts": cts if type(cts) is float else float(cts),
+                    "seq": cseq if type(cseq) is int else int(cseq),
+                    "text": ctext if isinstance(ctext, str) else str(ctext),
+                }
+                if outcome is not None:
+                    entry["outcome"] = outcome if isinstance(outcome, str) else str(outcome)
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError("incomplete checkpoint projection") from exc
+            checkpoints.append(entry)
+        live = _journal_signature(current.root, sid)
+        is_exact = live is None or live == current.signature
+        if is_exact:
+            return "ready", naming, checkpoints
+        # Check whether appended rows are strictly run/checkpoint-neutral.
+        try:
+            _tail_ordinals(db, current, meta, live, True)
+            return "ready", naming, checkpoints
+        except ValueError:
+            return "building", naming, checkpoints
 
-    result = _read(root, sid, select, with_publication=True)
+    result = _read(root, sid, select, with_publication=True, prefix_ok=prefix_ok)
     if result.state != "ready":
         return result
-    resolved, (naming, checkpoints) = result.value
+    resolved, (manifest_state, naming, checkpoints) = result.value
     with _MEMO_LOCK:
         while len(_MANIFEST_MEMO) >= _MANIFEST_MEMO_CAP and key not in _MANIFEST_MEMO:
             _MANIFEST_MEMO.pop(next(iter(_MANIFEST_MEMO)))
         _MANIFEST_MEMO[key] = (
+            resolved.token_id,
             resolved.identity,
-            _naming_identity(resolved),
+            _naming_id_for_manifest(resolved),
             resolved.built_at,
-            _journal_signature(resolved.root, sid),
+            resolved.signature,
             checkpoints,
             naming,
         )
-    return Result("ready", _manifest(sid, resolved, checkpoints, naming))
+    return Result(
+        manifest_state, _manifest(sid, resolved, checkpoints, naming, state=manifest_state)
+    )
 
 
 def reset_for_tests() -> None:
     """Drop in-process memo/failure/migration state (tests only, never production)."""
     with _MEMO_LOCK:
         _MANIFEST_MEMO.clear()
+        _BUILDING.clear()
     _FAILED.clear()
     _PENDING.clear()
     for handle in list(_TIMERS.values()):
@@ -2022,12 +2793,44 @@ def _naming_identity(pub: Publication) -> tuple[int, int, int] | None:
 def _manifest(
     sid: str,
     pub: Publication,
-    checkpoints: list[ti.Checkpoint],
+    checkpoints: list[dict[str, Any]],
     naming: dict[str, Any],
+    *,
+    state: str = "ready",
 ) -> dict[str, Any]:
-    answer = ti._manifest_state(sid, "ready", None, pub.built_at)
-    answer["checkpoints"] = [
-        ti.checkpoint_entry(checkpoint, item)
-        for checkpoint, item in ti.resolve_naming_items(checkpoints, naming)
-    ]
+    from local_operator.session import checkpoint_naming
+
+    naming_state_fn = checkpoint_naming.naming_state
+    section = naming if isinstance(naming, dict) else {}
+    raw_items = (
+        section.get("items") if section.get("prompt_version") == ti.NAMING_PROMPT_VERSION else {}
+    )
+    items = raw_items if isinstance(raw_items, dict) else {}
+    kind_user = ti.KIND_USER
+    kind_comp = ti.KIND_COMPLETION
+    users = {c["turn"]: c["id"] for c in checkpoints if c["kind"] == kind_user} if items else {}
+    default_naming: dict[str, Any] | None = None
+    if not items:
+        default_state = naming_state_fn(None)
+        default_naming = {"state": default_state, "name": None, "summary": None}
+    out_entries: list[dict[str, Any]] = []
+    for c in checkpoints:
+        entry = dict(c)
+        if c["kind"] == kind_comp:
+            if default_naming is not None:
+                entry["naming"] = dict(default_naming)
+            else:
+                item = items.get(users.get(c["turn"]))
+                nstate = naming_state_fn(item)
+                if nstate == "ready" and isinstance(item, dict):
+                    entry["naming"] = {
+                        "state": nstate,
+                        "name": item.get("name"),
+                        "summary": item.get("summary") or "",
+                    }
+                else:
+                    entry["naming"] = {"state": nstate, "name": None, "summary": None}
+        out_entries.append(entry)
+    answer = ti._manifest_state(sid, state, None, pub.built_at)
+    answer["checkpoints"] = out_entries
     return answer

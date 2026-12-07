@@ -279,6 +279,22 @@ BUSY_DELIVERY_UNSUPPORTED = (
 #: that may send a file on a prompt may send one on a steer.
 DOCUMENT_ATTACHMENTS_CAPABILITY = "document-attachments-v1"
 
+#: Additive attach capability: this owner's ``prompt``/``steer`` accept
+#: digest-referenced images ``{digest, mime_type, bytes?, origin_path?}``
+#: pre-staged in ``AttachmentStore``, resolving metadata via ``stat`` at
+#: admission and hydrating bytes lazily off-loop before provider dispatch.
+IMAGE_REFS_CAPABILITY = "image-refs-v1"
+
+#: Additive attach capability: this owner's live inbox drain resolves optional
+#: ``image_refs`` and ``file_refs`` on ``SOURCE_USER`` ``InboxLine`` rows so
+#: busy image/file sends spool cleanly instead of returning ``503 runtime_busy``.
+INBOX_IMAGE_REFS_CAPABILITY = "inbox-image-refs-v1"
+
+#: Additive attach capability: this owner's ``prompt`` accepts ``auto_steer=True``
+#: and routes straight to ``steer`` when a turn is already in flight (1 RTT
+#: instead of 2-RTT ``TurnInFlight -> steer`` fallback).
+AUTO_STEER_CAPABILITY = "auto-steer-v1"
+
 #: Additive attach capability: this owner's ``ask_respond`` accepts IMAGES on a
 #: queued-ask answer (``images`` on the frame: a flat list of
 #: ``{question_id, data_b64, mime_type}``; design

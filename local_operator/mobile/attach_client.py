@@ -99,12 +99,18 @@ try:
     # which is the same rule the relay's strip-gate (``MobileDaemon.request``)
     # follows.
     from local_operator.session.runtime.types import (
+        AUTO_STEER_CAPABILITY,
         DOCUMENT_ATTACHMENTS_CAPABILITY,
+        IMAGE_REFS_CAPABILITY,
+        INBOX_IMAGE_REFS_CAPABILITY,
         INPUT_MODE_CAPABILITY,
     )
 except ImportError:  # pragma: no cover — only on a pre-carriage tree
     INPUT_MODE_CAPABILITY = ""
     DOCUMENT_ATTACHMENTS_CAPABILITY = ""
+    IMAGE_REFS_CAPABILITY = ""
+    INBOX_IMAGE_REFS_CAPABILITY = ""
+    AUTO_STEER_CAPABILITY = ""
 
 #: Capability token advertised on ``SessionRecord.capabilities`` (alongside
 #: ``welcome["capabilities"]["ask_lane"] = True``) when the runtime routes
@@ -1295,6 +1301,9 @@ class AttachClient:
         self._exclusive_move_supported = False
         self._ask_attachments_supported = False
         self._busy_delivery_supported = False
+        self._image_refs_supported = False
+        self._inbox_image_refs_supported = False
+        self._auto_steer_supported = False
         #: Whether the owner takes a relayed ``peer_message`` and stamps the
         #: sending device (``MESH_PEER_MESSAGE_CAPABILITY``). False until a dial.
         self._mesh_peer_message_supported = False
@@ -1441,6 +1450,15 @@ class AttachClient:
         # answers a question the user believes was about the attached file.
         self._document_attachments_supported = bool(DOCUMENT_ATTACHMENTS_CAPABILITY) and (
             DOCUMENT_ATTACHMENTS_CAPABILITY in record.capabilities
+        )
+        self._image_refs_supported = bool(IMAGE_REFS_CAPABILITY) and (
+            IMAGE_REFS_CAPABILITY in record.capabilities
+        )
+        self._inbox_image_refs_supported = bool(INBOX_IMAGE_REFS_CAPABILITY) and (
+            INBOX_IMAGE_REFS_CAPABILITY in record.capabilities
+        )
+        self._auto_steer_supported = bool(AUTO_STEER_CAPABILITY) and (
+            AUTO_STEER_CAPABILITY in record.capabilities
         )
         # The supplements twin: this build renders the family, and only an
         # owner that advertises ``supplements-v1`` (a handle that honours

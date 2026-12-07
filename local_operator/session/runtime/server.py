@@ -129,6 +129,7 @@ from local_operator.session.runtime.types import (
     ASK_ATTACHMENTS_UNSUPPORTED,
     ATTACH_ACTIVITY_CAPABILITY,
     ATTACH_MAX_CLIENTS,
+    AUTO_STEER_CAPABILITY,
     BUSY_DELIVERY_CAPABILITY,
     DESKTOP_WATCH_CAPABILITY,
     DESKTOP_WATCH_LEASE_S,
@@ -138,6 +139,8 @@ from local_operator.session.runtime.types import (
     EVENT_MUTE_DROP_TYPES,
     EXCLUSIVE_MOVE_CAPABILITY,
     HEARTBEAT_INTERVAL_S,
+    IMAGE_REFS_CAPABILITY,
+    INBOX_IMAGE_REFS_CAPABILITY,
     INPUT_MODE_CAPABILITY,
     LIVE_INBOX_CAPABILITY,
     MESH_PEER_MESSAGE_CAPABILITY,
@@ -276,6 +279,51 @@ def image_blocks(images: list[dict[str, str]] | None) -> list["ImageContent"]:
         if not isinstance(item, dict):
             logger.debug("mobile image dropped: not a dict (%r)", type(item).__name__)
             continue
+        digest = item.get("digest")
+        if isinstance(digest, str) and digest and not item.get("data_b64") and not item.get("data"):
+            from local_operator.session.attachments import AttachmentStore
+            from local_operator.session.errors import AttachmentMissing
+
+            allowed_image_mimes = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
+            max_image_ref_bytes = 5 * 1024 * 1024
+            store = AttachmentStore()
+            if not store.has(digest):
+                raise AttachmentMissing(filename=digest)
+            stored_mime = (store.mime_type_for(digest) or "").strip().lower()
+            if stored_mime not in allowed_image_mimes:
+                raise ValueError(
+                    f"attachment {digest} is not an allowed image type ({stored_mime or 'unknown'})"
+                )
+            byte_len = store.size_for(digest)
+            if byte_len is None or byte_len <= 0 or byte_len > max_image_ref_bytes:
+                raise ValueError(
+                    f"attachment {digest} exceeds the allowed image size limit ({byte_len})"
+                )
+            # Cheap 16-byte magic-header check so a spoofed `.json` sidecar over
+            # non-image bytes is rejected without loading the entire attachment.
+            try:
+                with store.path_for(digest).open("rb") as fh:
+                    head = fh.read(16)
+            except OSError as exc:
+                raise AttachmentMissing(filename=digest) from exc
+            magic_ok = (
+                head.startswith(b"\x89PNG\r\n\x1a\n")
+                or head.startswith(b"\xff\xd8\xff")
+                or head.startswith((b"GIF87a", b"GIF89a"))
+                or (len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP")
+            )
+            if not magic_ok:
+                raise ValueError(f"attachment {digest} does not contain valid image bytes")
+            out.append(
+                ImageContent(
+                    data="",
+                    mime_type=stored_mime,
+                    path=str(item.get("origin_path") or "") or None,
+                    digest=digest,
+                    byte_len=byte_len,
+                )
+            )
+            continue
         # The client's declared ``mime_type`` is deliberately NOT read: the
         # format is decided by CONTENT below, and the wire mime comes back from
         # the bound. A phone that mislabels a HEIC as image/png would otherwise
@@ -336,6 +384,18 @@ async def image_blocks_in_thread(images: list[dict[str, str]] | None) -> list["I
 
     if not images:
         return []
+    # Pre-staged digest refs require only a single stat per image (no PIL or
+    # base64 decode), so resolve them directly without a thread-pool hop when
+    # every entry carries a digest and no inline data_b64.
+    if all(
+        isinstance(item, dict)
+        and isinstance(item.get("digest"), str)
+        and bool(item.get("digest"))
+        and not item.get("data_b64")
+        and not item.get("data")
+        for item in images
+    ):
+        return image_blocks(images)
     return await asyncio.to_thread(image_blocks, images)
 
 
@@ -2062,6 +2122,17 @@ async def _answer_attachment_kwargs(
     return {"attachments": attachments}
 
 
+def _takes_auto_steer(handle: Any) -> bool:
+    """Whether ``handle.prompt`` accepts ``auto_steer`` for 1-RTT busy steer routing."""
+    method = getattr(handle, "prompt", None)
+    if method is None:
+        return False
+    try:
+        return "auto_steer" in inspect.signature(method).parameters
+    except (TypeError, ValueError):
+        return False
+
+
 def _takes_document_files(handle: Any) -> bool:
     """Whether ``handle``'s ``prompt`` AND ``steer`` take the ``files`` keyword.
 
@@ -3497,6 +3568,11 @@ class RuntimeServer:
                 # it — the send is then REFUSED (contract amendment 1), never
                 # forwarded without its files.
                 + ([DOCUMENT_ATTACHMENTS_CAPABILITY] if _takes_document_files(handle) else [])
+                # DIGEST-REF IMAGES: owner accepts ``{digest, mime_type, bytes?, origin_path?}``
+                # pre-staged in ``AttachmentStore`` via ``stat`` at admission.
+                + ([IMAGE_REFS_CAPABILITY] if getattr(handle, "supports_image_refs", False) else [])
+                # 1-RTT AUTO-STEER: owner's ``prompt`` routes busy turns straight to ``steer``.
+                + ([AUTO_STEER_CAPABILITY] if _takes_auto_steer(handle) else [])
                 # IMAGES ON A QUEUED-ASK ANSWER, gated on the handle that would
                 # KEEP them for the reason above, and read by senders that
                 # REFUSE (rather than strip) when it is absent: an image is
@@ -3523,7 +3599,11 @@ class RuntimeServer:
                 # instead of refusing a busy owner, because this owner reads its
                 # spool while it runs. Read at record construction, which is
                 # after ``amain`` set the flag; a TUI host never sets it.
-                + ([LIVE_INBOX_CAPABILITY] if getattr(handle, "live_inbox_drain", False) else [])
+                + (
+                    [LIVE_INBOX_CAPABILITY, INBOX_IMAGE_REFS_CAPABILITY]
+                    if getattr(handle, "live_inbox_drain", False)
+                    else []
+                )
                 # ADVERTISED UNCONDITIONALLY (revision 2, §2.3). The runtime can
                 # always VERIFY an operator or device signature: the anchor is a
                 # file it reads, and the public half is all verification needs.
@@ -9737,6 +9817,8 @@ class RuntimeServer:
             # refuses a busy session outright, which is the answer asked for.
             if "wait_for_turn" in parameters and frame.get("wait_for_turn") is False:
                 fields["wait_for_turn"] = False
+            if "auto_steer" in parameters and frame.get("auto_steer") is True:
+                fields["auto_steer"] = True
             if "command_id" in parameters:
                 fields["command_id"] = frame.get("command_id")
             # Silent input metadata (see ``Message.input_mode``), probed exactly

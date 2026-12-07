@@ -459,6 +459,7 @@ async def prepare_selection(
     *,
     deadline: float | None = None,
     local_ready: bool = False,
+    executor: Any = None,
 ) -> None:
     """Refresh only at an explicit model mutation, off the owner event loop.
 
@@ -469,7 +470,11 @@ async def prepare_selection(
     provider = provider.strip().lower()
     if provider != "openai":
         return
+    if local_ready:
+        # Caller already verified a warm/cached local resolution; skip thread hop.
+        return
     import asyncio
+    import functools
 
     now = time.monotonic()
     timeout = (
@@ -483,17 +488,20 @@ async def prepare_selection(
     # Keeping the same margin under THIS timeout means the fetch's own typed
     # refusal always lands first, whatever the queue cost.
     fetch_deadline = now + max(0.0, timeout - (SELECTION_WAIT_S - SELECTION_FETCH_S))
+    call = functools.partial(
+        prepare_selection_sync,
+        provider,
+        root,
+        local_ready=local_ready,
+        deadline=fetch_deadline,
+    )
     try:
-        await asyncio.wait_for(
-            asyncio.to_thread(
-                prepare_selection_sync,
-                provider,
-                root,
-                local_ready=local_ready,
-                deadline=fetch_deadline,
-            ),
-            timeout,
+        coro = (
+            asyncio.get_running_loop().run_in_executor(executor, call)
+            if executor is not None
+            else asyncio.to_thread(call)
         )
+        await asyncio.wait_for(coro, timeout)
     except TimeoutError as error:
         raise MeshRefusal("owner_offline", "catalogue metadata unavailable") from error
 

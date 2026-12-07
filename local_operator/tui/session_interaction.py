@@ -388,6 +388,10 @@ class SessionInteraction:
     connect_attempts: int = 0
     scroll_revision: int = 0
     preview_scroll_revision: int = 0
+    #: Snapshot identity ``(epoch, generation, history_message_count)`` painted
+    #: during ``saved_preview`` so post-bind connect skips redundant full rebuilds
+    #: when the live runtime matches the preview verbatim.
+    preview_identity: tuple[str, int, int] | None = None
     # A gate draft can contain a secret. It stays only in this live context,
     # never in the general draft spill or diagnostic repr.
     gate_draft: tuple[tuple[Any, ...], Any] | None = field(default=None, repr=False)
