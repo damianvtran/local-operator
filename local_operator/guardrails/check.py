@@ -2231,9 +2231,9 @@ def build_delete_case(verdict: Verdict, ctx: CallContext) -> DeleteCase:
                 matches = sorted(_glob.glob(t.pattern))
             except (OSError, ValueError):
                 matches = []
-            if not matches:
-                unverifiable.append(t.pattern)
             resolved_matches = [r for m in matches if (r := _safe_realpath(m)) is not None]
+            if not matches or len(resolved_matches) < len(matches):
+                unverifiable.append(t.pattern)
             paths.extend(resolved_matches)
             if t.op in _ASKED_OPS:
                 destroying.update(resolved_matches)
@@ -2625,10 +2625,17 @@ def eval_delete_ranking(paths: Sequence[str], session_id: str) -> tuple[str, ...
     )
     from local_operator.guardrails.removals import change_flags, is_linked_worktree
 
-    reached = prov.linked_worktrees_reached(paths) or ()
+    unresolvable: list[str] = []
+    safe_paths: list[str] = []
+    for path in paths:
+        if _safe_realpath(path) is None:
+            unresolvable.append(path)
+        else:
+            safe_paths.append(path)
+    reached = (prov.linked_worktrees_reached(safe_paths) or ()) if safe_paths else ()
     # Even when the bounded ancestor scan cannot finish, check exact roots.
     roots = set(reached)
-    for path in paths:
+    for path in safe_paths:
         if os.path.islink(path):
             continue
         real = _safe_realpath(path)
@@ -2645,7 +2652,8 @@ def eval_delete_ranking(paths: Sequence[str], session_id: str) -> tuple[str, ...
     )
     # A failed or budget-expired status read is NOT a clean bill for a known
     # foreign tree. Unlike the audit snapshot, no count cap admits a path.
-    return tuple(root for root in foreign if looked.get(root) != (False, False))
+    flagged = [root for root in foreign if looked.get(root) != (False, False)]
+    return tuple(dict.fromkeys([*flagged, *unresolvable]))
 
 
 def eval_delete_verdict(paths: Sequence[str]) -> Verdict:

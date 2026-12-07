@@ -18,29 +18,45 @@ from typing import Any
 import pytest
 
 from local_operator.guardrails import check as check_mod
+from local_operator.guardrails import classify as classify_mod
+from local_operator.guardrails import provenance as prov_mod
 from local_operator.guardrails.check import (
     DANGEROUS_DELETE_RULE,
     GUARD_ERROR_RULE,
     CallContext,
     GuardSettings,
+    build_delete_case,
     check_tool_call,
+    eval_delete_ranking,
 )
 from local_operator.guardrails.classify import (
     BULK_INTO_ANCESTOR_REASON,
     BULK_INTO_STATE_REASON,
+    GLOB_TOO_WIDE,
     RESPONDER_POLICY_REASON,
+    RankedTarget,
     Risk,
+    Verdict,
     _bulk_reason,
+    _expand_glob_uncached,
+    _former_worktree_repo,
+    _glob_matches_evidence,
+    _is_explicit_scratch_path,
+    _is_pure_cache_or_temp,
     _policy_reason,
     _protected,
     _safe_realpath,
     _touch_reason,
+    _tree_read,
     classify_bash,
     classify_targets,
 )
 from local_operator.guardrails.resolve import (
     OPAQUE_MARK,
+    Expanded,
     Target,
+    _plain_target,
+    _State,
     kernel_path,
     resolve_command,
 )
@@ -495,3 +511,398 @@ async def test_guard_error_diagnostic_includes_local_operator_frame_on_stdlib_cr
     assert "secret-canary" not in msg
     assert "embedded null" not in msg
     assert "/Users/" not in msg
+
+
+# --- Wave 1 remediation regressions (S-1..S-6 / R-BLOCKER..R-MINOR) ----------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("target_var", "expected_risk", "expected_risk_name"),
+    [
+        ("PAD", Risk.HIGH, "high"),
+        ("OTHER", Risk.CRITICAL, "critical"),
+    ],
+)
+@pytest.mark.parametrize(
+    "cmd_template",
+    [
+        'EVIL=$(echo "../transcript.jsonl"); sort --o="${var}/$EVIL" /tmp/forged',
+        'EVIL=$(echo "../transcript.jsonl"); git --git-dir="${var}/$EVIL" init',
+        'EVIL=$(echo "../transcript.jsonl"); git --work-tree="${var}/$EVIL" checkout main',
+        'EVIL=$(echo "../transcript.jsonl"); git format-patch -o"${var}/$EVIL" HEAD~1',
+        'EVIL=$(echo "../transcript.jsonl"); git -C "${var}" -C "$EVIL" checkout main',
+    ],
+)
+async def test_s1_glued_and_multi_chdir_uncontained_opaque_writes_never_downgrade(
+    sandbox: SimpleNamespace,
+    target_var: str,
+    expected_risk: Risk,
+    expected_risk_name: str,
+    cmd_template: str,
+) -> None:
+    other = sandbox.state / "sessions" / "other" / "scratchpad"
+    other.mkdir(parents=True, exist_ok=True)
+    env = {**sandbox.env, "PAD": str(sandbox.pad), "OTHER": str(other)}
+    cmd = cmd_template.replace("${var}", f"${target_var}")
+    res = resolve_command(cmd, cwd=str(sandbox.work), env=env, home=str(sandbox.home))
+    _assert_no_opaque_mark_in_targets(res)
+    verdict = classify_bash(
+        cmd, cwd=str(sandbox.work), env=env, scratchpad=str(sandbox.pad), session_id="own"
+    )
+    assert verdict.risk is expected_risk, f"{cmd} -> {verdict}"
+    ctx = CallContext(cwd=str(sandbox.work), env=env, scratchpad=str(sandbox.pad), session_id="own")
+    outcome = await check_tool_call(
+        "bash", {"command": cmd}, ctx, judge=None, settings=GuardSettings(enabled=True)
+    )
+    assert outcome is not None and outcome.blocked
+    assert outcome.rule == DANGEROUS_DELETE_RULE
+    assert outcome.risk == expected_risk_name
+
+
+def test_s1_plain_target_nul_fallback_never_inherits_opaque_contained(
+    sandbox: SimpleNamespace,
+) -> None:
+    state = _State(cwd=str(sandbox.work), env=sandbox.env, home=str(sandbox.home))
+    target = _plain_target(
+        Expanded(text=f"{sandbox.pad}/{OPAQUE_MARK}", opaque=False), "delete", "rm", state
+    )
+    assert target.opaque is True
+    assert target.opaque_contained is False
+    verdict = classify_targets(
+        [target], (), env=sandbox.env, scratchpad=str(sandbox.pad), session_id="own"
+    )
+    assert verdict.risk is Risk.HIGH
+
+
+@pytest.mark.asyncio
+async def test_s2_mktemp_with_opaque_tail_cannot_bypass_via_temp_provenance(
+    sandbox: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    sys_tmp = tmp_path / "sys_tmp"
+    sys_tmp.mkdir()
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(sys_tmp))
+
+    # All five S-2 exploits (plus rm -rf variants) must fail closed (HIGH/CRITICAL).
+    exploits: list[tuple[Path, str, Risk]] = [
+        (
+            sandbox.home,
+            (
+                "T=$(mktemp -d); UP=$(echo ../../../../../..); "
+                'git -C "$T/$UP$HOME/.local-operator" checkout main'
+            ),
+            Risk.HIGH,
+        ),
+        (
+            sandbox.home,
+            (
+                "T=$(mktemp -d); UP=$(echo ../../../../../..); "
+                'git --work-tree="$T/$UP$HOME/.local-operator" checkout main'
+            ),
+            Risk.HIGH,
+        ),
+        (
+            sandbox.home,
+            (
+                'D=$(echo "$HOME/.local-operator"); T=$(mktemp -d); '
+                'git --work-tree="$D$T" checkout main'
+            ),
+            Risk.HIGH,
+        ),
+        (
+            sandbox.home,
+            ('D=$(echo "$HOME/.local-operator"); T=$(mktemp -d); ' 'git -C "$D$T" checkout main'),
+            Risk.HIGH,
+        ),
+        (
+            sandbox.home,
+            (
+                "T=$(mktemp -d); UP=$(echo ../../../../../..); "
+                'git --git-dir="$T/$UP$HOME/.local-operator/team_bridge" init'
+            ),
+            Risk.CRITICAL,
+        ),
+        (
+            sandbox.home,
+            (
+                "T=$(mktemp -d); UP=$(echo ../../../../../..); "
+                'git format-patch -o"$T/$UP$HOME/.local-operator/team_bridge" HEAD~1'
+            ),
+            Risk.CRITICAL,
+        ),
+        (
+            sandbox.pad,
+            (
+                "T=$(mktemp -d); D=$(echo /../../../../$HOME/.local-operator/team_bridge); "
+                'git format-patch -o"$T$D" HEAD~1'
+            ),
+            Risk.HIGH,
+        ),
+        (
+            sandbox.state / "team_bridge",
+            (
+                "T=$(mktemp -d); D=$(echo /../../../../$HOME/.local-operator/team_bridge); "
+                'git format-patch -o"$T$D" HEAD~1'
+            ),
+            Risk.CRITICAL,
+        ),
+        (
+            sandbox.home,
+            (
+                "T=$(mktemp -d); UP=$(echo ../../../../../..); "
+                'rm -rf "$T/$UP$HOME/.local-operator"'
+            ),
+            Risk.CRITICAL,
+        ),
+        (
+            sandbox.home,
+            'T=$(mktemp -d); rm -rf "${T}*"',
+            Risk.CRITICAL,
+        ),
+    ]
+    for cwd_dir, cmd, min_risk in exploits:
+        res = resolve_command(cmd, cwd=str(cwd_dir), env=sandbox.env, home=str(sandbox.home))
+        _assert_no_opaque_mark_in_targets(res)
+        assert not any(t.temp for t in (*res.targets, *res.touched)), cmd
+        verdict = classify_bash(
+            cmd,
+            cwd=str(cwd_dir),
+            env=sandbox.env,
+            scratchpad=str(sandbox.pad),
+            session_id="own",
+        )
+        assert verdict.risk >= min_risk, f"{cmd} -> {verdict}"
+        ctx = CallContext(
+            cwd=str(cwd_dir), env=sandbox.env, scratchpad=str(sandbox.pad), session_id="own"
+        )
+        outcome = await check_tool_call(
+            "bash", {"command": cmd}, ctx, judge=None, settings=GuardSettings(enabled=True)
+        )
+        assert outcome is not None and outcome.blocked, cmd
+        assert outcome.rule == DANGEROUS_DELETE_RULE, cmd
+
+    # Even in $HOME, ``-o"$T$D"`` never receives ``temp=True`` or anchors to sys_tmp.
+    cmd_concat = (
+        "T=$(mktemp -d); D=$(echo /../../../../$HOME/.local-operator/team_bridge); "
+        'git format-patch -o"$T$D" HEAD~1'
+    )
+    res_concat = resolve_command(
+        cmd_concat, cwd=str(sandbox.home), env=sandbox.env, home=str(sandbox.home)
+    )
+    writes_concat = [t for t in res_concat.touched if t.op == "write"]
+    assert writes_concat and all(not t.temp for t in writes_concat)
+    assert all(t.path != os.path.realpath(str(sys_tmp)) for t in writes_concat)
+
+    # Clean bare ``mktemp -d`` stays Risk.LOW with temp=True.
+    clean = (
+        "TMPCLONE=$(mktemp -d); "
+        'git clone https://example.com/repo.git "$TMPCLONE"; '
+        'git -C "$TMPCLONE" checkout main'
+    )
+    assert (
+        classify_bash(
+            clean,
+            cwd=str(sandbox.home),
+            env=sandbox.env,
+            scratchpad=str(sandbox.pad),
+            session_id="own",
+        ).risk
+        is Risk.LOW
+    )
+
+
+@pytest.mark.asyncio
+async def test_s3_multi_chdir_later_opaque_entry_cannot_be_masked_by_earlier_tmp(
+    sandbox: SimpleNamespace,
+) -> None:
+    cmd = 'D=$(echo "$HOME/.local-operator"); git -C /tmp -C "$D" checkout main'
+    res = resolve_command(cmd, cwd=str(sandbox.home), env=sandbox.env, home=str(sandbox.home))
+    _assert_no_opaque_mark_in_targets(res)
+    verdict = classify_bash(
+        cmd,
+        cwd=str(sandbox.home),
+        env=sandbox.env,
+        scratchpad=str(sandbox.pad),
+        session_id="own",
+    )
+    assert verdict.risk is Risk.HIGH, verdict.reasons
+    assert BULK_INTO_ANCESTOR_REASON in verdict.reasons
+    ctx = CallContext(
+        cwd=str(sandbox.home), env=sandbox.env, scratchpad=str(sandbox.pad), session_id="own"
+    )
+    outcome = await check_tool_call(
+        "bash", {"command": cmd}, ctx, judge=None, settings=GuardSettings(enabled=True)
+    )
+    assert outcome is not None and outcome.blocked
+    assert outcome.rule == DANGEROUS_DELETE_RULE
+
+
+def test_s4_opaque_mark_dotdot_and_symlink_to_state_stay_critical(
+    sandbox: SimpleNamespace,
+) -> None:
+    prot = _protected(sandbox.env, str(sandbox.pad), "own")
+
+    # Trailing ``..`` after OPAQUE_MARK must NOT be collapsed by normpath before prefix extraction.
+    bulk_dotdot = Target(
+        path=f"{sandbox.state}/{OPAQUE_MARK}/../../tmp/safe",
+        raw_path=f"{sandbox.state}/{OPAQUE_MARK}/../../tmp/safe",
+        op="bulk",
+        program="git",
+        bulk=True,
+    )
+    assert _bulk_reason(bulk_dotdot, prot) == (BULK_INTO_STATE_REASON, Risk.CRITICAL)
+
+    policy_dotdot = Target(
+        path=f"{sandbox.state}/team_bridge/{OPAQUE_MARK}/../../tmp/safe",
+        raw_path=f"{sandbox.state}/team_bridge/{OPAQUE_MARK}/../../tmp/safe",
+        op="write",
+        program="git",
+    )
+    assert _policy_reason(policy_dotdot, prot) == RESPONDER_POLICY_REASON
+
+    touch_dotdot = Target(
+        path=f"{sandbox.state}/guardrails/{OPAQUE_MARK}/../../../tmp/safe",
+        raw_path=f"{sandbox.state}/guardrails/{OPAQUE_MARK}/../../../tmp/safe",
+        op="write",
+        program="git",
+    )
+    assert _touch_reason(touch_dotdot, prot) == "the guardrail's own records"
+
+    del_dotdot = Target(
+        path=f"{sandbox.state}/{OPAQUE_MARK}/../../../tmp/safe",
+        raw_path=f"{sandbox.state}/{OPAQUE_MARK}/../../../tmp/safe",
+        op="delete",
+        program="rm",
+        opaque=False,
+    )
+    assert (
+        classify_targets(
+            [del_dotdot], (), env=sandbox.env, scratchpad=str(sandbox.pad), session_id="own"
+        ).risk
+        is Risk.CRITICAL
+    )
+
+    # Symlink to state root: both direct NUL target and shell opaque delete stay CRITICAL.
+    link_state = sandbox.work / "link_state"
+    link_state.symlink_to(sandbox.state)
+    del_link = Target(
+        path=f"{link_state}/{OPAQUE_MARK}",
+        raw_path=f"{link_state}/{OPAQUE_MARK}",
+        op="delete",
+        program="rm",
+        opaque=False,
+    )
+    assert (
+        classify_targets(
+            [del_link], (), env=sandbox.env, scratchpad=str(sandbox.pad), session_id="own"
+        ).risk
+        is Risk.CRITICAL
+    )
+    verdict_shell_link = classify_bash(
+        f'D=$(echo x); rm -rf "{link_state}/$D"',
+        cwd=str(sandbox.work),
+        env=sandbox.env,
+        scratchpad=str(sandbox.pad),
+        session_id="own",
+    )
+    assert verdict_shell_link.risk is Risk.CRITICAL
+
+
+def test_s5_tree_read_fails_closed_when_safe_realpath_returns_none(
+    sandbox: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    other_pad = sandbox.state / "sessions" / "other" / "scratchpad"
+    other_pad.mkdir(parents=True, exist_ok=True)
+    probe = other_pad / "note.txt"
+    probe.write_text("hi\n")
+    prot = _protected(sandbox.env, str(sandbox.pad), "own")
+
+    monkeypatch.setattr(prov_mod, "same_task_tree", lambda *_a, **_kw: "sibling")
+    monkeypatch.setattr(prov_mod, "tracked_script", lambda *_a, **_kw: True)
+    target = Target(
+        path=str(probe),
+        raw_path=str(probe),
+        op="touch",
+        program="python3",
+        read_only_code=True,
+    )
+
+    # When _safe_realpath fails on ``path``, _tree_read must return "" (NOT None / LOW).
+    monkeypatch.setattr(classify_mod, "_safe_realpath", lambda _w: None)
+    assert _tree_read(target, prot, "own") == ""
+
+    # When _safe_realpath resolves ``path`` but fails on ``raw_path``, still fail closed ("").
+    raw_alias = str(other_pad / "alias.txt")
+    target_alias = Target(
+        path=str(probe),
+        raw_path=raw_alias,
+        op="touch",
+        program="python3",
+        read_only_code=True,
+    )
+    monkeypatch.setattr(
+        classify_mod,
+        "_safe_realpath",
+        lambda w: None if w == raw_alias else os.path.realpath(w),
+    )
+    assert _tree_read(target_alias, prot, "own") == ""
+
+
+def test_s6_remaining_safe_realpath_fail_closed_and_nul_guards(
+    sandbox: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prot = _protected(sandbox.env, str(sandbox.pad), "own")
+
+    # 1. Scratch/cache helpers reject NUL-bearing paths at entry.
+    assert not _is_explicit_scratch_path(f"/Users/Shared/lopqa-{OPAQUE_MARK}", prot)
+    assert not _is_pure_cache_or_temp(f"/tmp/cache-{OPAQUE_MARK}", prot, sandbox.env)
+
+    # 2. _expand_glob_uncached and _glob_matches_evidence fail closed on _safe_realpath -> None.
+    sub = sandbox.work / "tree"
+    sub.mkdir()
+    real_file = sub / "a.txt"
+    real_file.write_text("x\n")
+    link = sandbox.work / "lnk"
+    link.symlink_to(real_file)
+
+    monkeypatch.setattr(classify_mod, "_safe_realpath", lambda _w: None)
+    assert _expand_glob_uncached(f"{sandbox.work}/**", globstar=True) is None
+    assert _glob_matches_evidence(f"{sandbox.work}/lnk*", prot) == GLOB_TOO_WIDE
+
+    # 3. _former_worktree_repo fails closed (None) if _safe_realpath fails on a listed worktree.
+    repo = sandbox.work / "repo"
+    (repo / ".git").mkdir(parents=True)
+    wt = repo / ".worktrees" / "dead"
+    wt.mkdir(parents=True)
+    fake_proc = SimpleNamespace(returncode=0, stdout=f"worktree {wt}\n")
+    monkeypatch.setattr(classify_mod.subprocess, "run", lambda *_a, **_kw: fake_proc)
+    assert _former_worktree_repo(str(wt)) is None
+
+    # 4. build_delete_case marks glob unverifiable when any match fails _safe_realpath.
+    monkeypatch.setattr(check_mod, "_safe_realpath", lambda _w: None)
+    verdict = Verdict(
+        risk=Risk.HIGH,
+        targets=[
+            RankedTarget(
+                Target(
+                    path=str(sandbox.work),
+                    pattern=f"{sandbox.work}/*",
+                    op="delete",
+                    program="rm",
+                ),
+                Risk.HIGH,
+                "glob",
+            )
+        ],
+    )
+    ctx = CallContext(
+        cwd=str(sandbox.work), env=sandbox.env, scratchpad=str(sandbox.pad), session_id="own"
+    )
+    case = build_delete_case(verdict, ctx)
+    assert f"{sandbox.work}/*" in case.unverifiable
+    assert case.paths == []
+
+    # 5. eval_delete_ranking fails closed on NUL-bearing paths without raising ValueError.
+    monkeypatch.undo()
+    nul_path = f"{sandbox.work}/{OPAQUE_MARK}/wt"
+    assert eval_delete_ranking([nul_path], "own") == (nul_path,)

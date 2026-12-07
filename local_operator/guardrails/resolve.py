@@ -1673,6 +1673,79 @@ def _target(exp: Expanded, op: str, program: str, state: _State) -> Target:
     return target
 
 
+def _is_bounded_temp(text: str, *, temp: bool, opaque: bool, empty: Sequence[str]) -> bool:
+    """True only when ``text`` is anchored at a single leading ``$(mktemp …)``
+    component (``OPAQUE_MARK`` or ``OPAQUE_MARK/...``) with no second opaque
+    marker, no ``..`` traversal, and no empty expansions (review S-2).
+    """
+    if not (temp and opaque and text.startswith(OPAQUE_MARK) and not empty):
+        return False
+    if text.count(OPAQUE_MARK) != 1:
+        return False
+    tail = text[len(OPAQUE_MARK) :]
+    return (not tail or tail.startswith("/")) and ".." not in text.split("/")
+
+
+def _sliced_expanded(src: Expanded, val: str, *, allow_temp: bool = False) -> Expanded:
+    """Build the ``Expanded`` for a flag's glued value ``val`` sliced from ``src``.
+
+    Propagates ``opaque``, ``opaque_contained`` (never defaulting back to ``True``
+    on an uncontained opaque word, review S-1), ``fresh_dir``, and single-marker
+    bounded ``temp`` (review S-2).
+    """
+    opaque = src.opaque or OPAQUE_MARK in val
+    # Require ``src.opaque`` so a non-opaque fallback never inherits the
+    # dataclass default ``opaque_contained=True``.
+    contained = src.opaque and src.opaque_contained
+    bounded_temp = (
+        allow_temp
+        and src.text.count(OPAQUE_MARK) == 1
+        and _is_bounded_temp(val, temp=src.temp, opaque=src.opaque, empty=src.empty)
+    )
+    return Expanded(
+        text=val,
+        empty=src.empty,
+        opaque=opaque,
+        opaque_contained=contained,
+        temp=bounded_temp,
+        fresh_dir=src.fresh_dir and src.opaque and src.opaque_contained,
+    )
+
+
+def _compose_chdirs(chdirs: list[Expanded]) -> list[Expanded]:
+    """Compose successive ``git -C`` directories, preserving provenance.
+
+    * Single ``-C`` returns the original ``Expanded`` unchanged (preserving
+      ``opaque``, ``opaque_contained``, ``temp``, ``fresh_dir``, ``empty``).
+    * Multiple ``-C``s reset at the last statically absolute entry (like
+      ``os.path.join``), compose the remaining chain with
+      ``opaque_contained=False`` (review S-1), and also emit any later opaque
+      candidate independently because it may expand to an absolute path at
+      runtime and discard earlier ``-C`` prefixes (review S-3).
+    """
+    if len(chdirs) == 1:
+        return [chdirs[0]]
+    start = 0
+    for idx, entry in enumerate(chdirs):
+        if entry.text.startswith("/"):
+            start = idx
+    used = chdirs[start:]
+    if len(used) == 1:
+        return [used[0]]
+    joined = os.path.join(*(w.text for w in used))
+    composed = Expanded(
+        text=joined,
+        empty=[name for w in used for name in w.empty],
+        opaque=any(w.opaque for w in used) or OPAQUE_MARK in joined,
+        opaque_contained=False,
+    )
+    out = [composed]
+    for w in used[1:]:
+        if w.text.startswith(OPAQUE_MARK) or (w.opaque and not w.text.startswith("/")):
+            out.append(w)
+    return out
+
+
 def _plain_target(exp: Expanded, op: str, program: str, state: _State) -> Target:
     text = exp.text
     pattern = exp.pattern
@@ -1681,7 +1754,9 @@ def _plain_target(exp: Expanded, op: str, program: str, state: _State) -> Target
     # literal directory prefix rather than leaking NUL into ``Target.path`` or
     # ``Target.raw_path``.
     opaque = exp.opaque or OPAQUE_MARK in text
-    contained = opaque and exp.opaque_contained
+    # Never inherit dataclass default ``opaque_contained=True`` when ``opaque``
+    # came only from the NUL-leak fallback (review S-1 / R-BLOCKER).
+    contained = exp.opaque and exp.opaque_contained
     if exp.fresh_dir:
         # Freshness belongs to ONE whole path component, not to a prefix:
         # `${ROOT}old` may name a pre-existing symlink beside the fresh tree.
@@ -1730,13 +1805,7 @@ def _plain_target(exp: Expanded, op: str, program: str, state: _State) -> Target
     else:
         path, unknown, unpinned = _physical(text or ".", state.cwd)
         raw_path = _joined(text or ".", state.cwd)
-    is_temp = (
-        exp.temp
-        and opaque
-        and text.startswith(OPAQUE_MARK)
-        and ".." not in text.split("/")
-        and not exp.empty
-    )
+    is_temp = _is_bounded_temp(text, temp=exp.temp, opaque=exp.opaque, empty=exp.empty)
     if is_temp:
         # ``mktemp`` prints an ABSOLUTE path under the temp directory, so the
         # word is anchored there — not at the cwd the empty literal prefix
@@ -7053,7 +7122,19 @@ class _Walker:
         for text, as_output, assigned in texts:
             for raw in _MENTION_RE.findall(text):
                 if OPAQUE_MARK in raw or TEMP_MARK in raw:
-                    continue  # an opaque part: the word itself is added below
+                    # An opaque prefix like ``$T/$UP$HOME/.local-operator/...``
+                    # can pull a trailing literal absolute path behind a leading
+                    # ``/`` before ``OPAQUE_MARK``. Recover only a non-credential
+                    # literal suffix strictly after the last opaque marker (S-2)
+                    # without exposing any preceding credential path.
+                    suffix = raw.rsplit(OPAQUE_MARK, 1)[-1]
+                    if (
+                        not suffix.startswith("/")
+                        or TEMP_MARK in suffix
+                        or any(cred in suffix for cred in st.credential_paths)
+                    ):
+                        continue
+                    raw = suffix
                 path = _mention_path(raw, st.home, st.cwd)
                 if path is None:
                     continue
@@ -9337,43 +9418,14 @@ def _git_work_trees(args: list[Expanded]) -> list[Expanded]:
             continue
         if t.startswith("--work-tree="):
             val = t.split("=", 1)[1]
-            work_tree = [
-                Expanded(
-                    text=val,
-                    empty=rest[0].empty,
-                    opaque=rest[0].opaque or OPAQUE_MARK in val,
-                    temp=rest[0].temp and val.startswith(OPAQUE_MARK),
-                )
-            ]
+            work_tree = [_sliced_expanded(rest[0], val, allow_temp=True)]
         rest = rest[2:] if t in ("-c", "--git-dir", "--namespace") else rest[1:]
     if not rest or rest[0].text not in _GIT_TREE_WRITERS:
         return []
     if work_tree:
         return work_tree
     if chdirs:
-        # Preserve ``Expanded`` provenance (``opaque``, ``temp``, ``fresh_dir``,
-        # ``empty``) rather than stripping down to raw ``.text`` — dropping
-        # ``opaque`` leaked ``OPAQUE_MARK`` (NUL) into ``Target.path`` and
-        # crashed ``os.path.realpath`` in ``classify._bulk_reason``.
-        if len(chdirs) == 1:
-            return [chdirs[0]]
-        # ``-C a -C b`` composes like successive chdirs; an absolute ``-C``
-        # resets earlier entries just like ``os.path.join``.
-        start = 0
-        for idx, entry in enumerate(chdirs):
-            if entry.text.startswith("/"):
-                start = idx
-        used = chdirs[start:]
-        if len(used) == 1:
-            return [used[0]]
-        joined = os.path.join(*(w.text for w in used))
-        return [
-            Expanded(
-                text=joined,
-                empty=[name for w in used for name in w.empty],
-                opaque=any(w.opaque for w in used) or OPAQUE_MARK in joined,
-            )
-        ]
+        return _compose_chdirs(chdirs)
     return [Expanded(text=".")]
 
 
@@ -9569,13 +9621,7 @@ def _sort_output_abbrev(args: list[Expanded]) -> list[Expanded]:
         if key == "--output" or not _long_prefixes(key, ("--output",)):
             continue  # the full spelling is ``_cluster_value``'s
         if eq:
-            out.append(
-                Expanded(
-                    text=value,
-                    empty=w.empty,
-                    opaque=w.opaque or OPAQUE_MARK in value,
-                )
-            )
+            out.append(_sliced_expanded(w, value))
         elif k + 1 < len(args):
             out.append(args[k + 1])
     return out
@@ -9666,25 +9712,26 @@ def _git_writes(args: list[Expanded]) -> list[Expanded]:
     destinations are the resolver's creations, checked as writes in classify.
     """
     out: list[Expanded] = []
+    chdirs: list[Expanded] = []
     rest = list(args)
     while rest and rest[0].text.startswith("-"):
         t = rest[0].text
         if t in ("-C", "--git-dir", "--work-tree", "--namespace") and len(rest) > 1:
+            if t == "-C":
+                chdirs.append(rest[1])
             if t != "--namespace":
                 out.append(rest[1])
             rest = rest[2:]
             continue
         if t.startswith(("--git-dir=", "--work-tree=")):
             val = t.split("=", 1)[1]
-            out.append(
-                Expanded(
-                    text=val,
-                    empty=rest[0].empty,
-                    opaque=rest[0].opaque or OPAQUE_MARK in val,
-                    temp=rest[0].temp and val.startswith(OPAQUE_MARK),
-                )
-            )
+            out.append(_sliced_expanded(rest[0], val, allow_temp=True))
         rest = rest[2:] if t == "-c" else rest[1:]
+    if len(chdirs) > 1:
+        # Compose consecutive ``-C`` flags for write/evidence checks too so
+        # ``git -C "$PAD" -C "$EVIL" checkout`` cannot bypass ``_touch_reason``
+        # by keeping ``$PAD`` literal and resolving ``$EVIL`` against cwd (S-1).
+        out.extend(_compose_chdirs(chdirs))
     sub = rest[0].text if rest else ""
     tail = rest[1:]
     out += _flag_value(tail, "", "--output") + _flag_value(tail, "", "--output-directory")
@@ -9695,14 +9742,7 @@ def _git_writes(args: list[Expanded]) -> list[Expanded]:
             out.append(tail[k + 1])
         elif t.startswith("-o") and len(t) > 2 and not t.startswith("--"):
             val = t[2:]
-            out.append(
-                Expanded(
-                    text=val,
-                    empty=w.empty,
-                    opaque=w.opaque or OPAQUE_MARK in val,
-                    temp=w.temp and val.startswith(OPAQUE_MARK),
-                )
-            )
+            out.append(_sliced_expanded(w, val, allow_temp=True))
     operands = [w for w in tail if not w.text.startswith("-")]
     if sub == "init":
         out += operands[-1:] or [Expanded(text=".")]

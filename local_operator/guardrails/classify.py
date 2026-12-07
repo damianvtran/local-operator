@@ -163,35 +163,45 @@ def _safe_realpath(word: str | None) -> str | None:
 
 
 def _opaque_prefix(word: str) -> str | None:
-    """Literal directory above the first ``OPAQUE_MARK``/NUL in ``word``, or ``None``.
+    """Normalised literal directory above the first ``OPAQUE_MARK``/NUL in ``word``.
 
-    When a word still contains ``OPAQUE_MARK`` (for instance a directly
-    constructed ``Target`` bypassing ``resolve._plain_target``), judging the
-    literal directory above the marker keeps protected-root ancestry and bulk
-    checks fail-closed instead of letting the NUL byte defeat prefix matching.
+    Slices BEFORE ``os.path.normpath`` so trailing ``..`` after ``OPAQUE_MARK``
+    (e.g. ``<state>/\\x00/../../tmp/safe``) can never lexically cancel the marker
+    and climb out of a protected root (review S-4 / R-MAJOR).
     """
     if not _has_null(word):
         return None
-    cut = len(word)
+    expanded = os.path.expanduser(word)
+    cut = len(expanded)
     for mark in (OPAQUE_MARK, "\x00"):
-        at = word.find(mark)
+        at = expanded.find(mark)
         if at != -1:
             cut = min(cut, at)
-    prefix = word[:cut]
+    prefix = expanded[:cut]
+    if not prefix.startswith("/"):
+        prefix = os.path.join(os.getcwd(), prefix)
     if "/" not in prefix:
         return None
-    return prefix[: prefix.rfind("/") + 1] or "/"
+    parent = prefix[: prefix.rfind("/") + 1] or "/"
+    return os.path.normpath(parent)
 
 
 def _add_word_spellings(spellings: set[str], word: str) -> None:
-    """Add normalised, resolved, and (for opaque-marked words) literal-prefix spellings."""
-    norm = _norm(word)
-    spellings.add(norm)
-    if (prefix := _opaque_prefix(norm)) is not None:
-        prefix_norm = _norm(prefix)
-        spellings.add(prefix_norm)
-        if (prefix_real := _safe_realpath(prefix_norm)) is not None:
-            spellings.add(prefix_real)
+    """Add normalised and resolved spellings for ``word``.
+
+    For a word carrying ``OPAQUE_MARK``/NUL, add ONLY the normalised/resolved
+    literal directory prefix above the marker — never ``_norm(word)``, whose
+    ``os.path.normpath`` could collapse ``\\x00/..`` into a NUL-free decoy path
+    (review S-4).
+    """
+    if _has_null(word):
+        prefix = _opaque_prefix(word)
+        if prefix is not None:
+            spellings.add(prefix)
+            if (prefix_real := _safe_realpath(prefix)) is not None:
+                spellings.add(prefix_real)
+        return
+    spellings.add(_norm(word))
     if (real := _safe_realpath(word)) is not None:
         spellings.add(real)
 
@@ -664,14 +674,17 @@ def _tree_read(
         or _has_null(target.raw_path)
     ):
         return ""
-    # Review R2-M2: the owner comes from EVERY spelling, the resolved one
-    # included. ``<sibling pad>/lnk -> <stranger pad>`` names the sibling
-    # lexically but the kernel reads the stranger's file, so a lexical owner
-    # alone would carry the tree's LOW to a session outside the tree.
-    spellings = {path}
-    if (real := _safe_realpath(path)) is not None:
-        spellings.add(real)
-    if target.raw_path and (raw_real := _safe_realpath(target.raw_path)) is not None:
+    # Review R2-M2 + S-5: every spelling (lexical + resolved ``path`` / ``raw_path``)
+    # must resolve and belong to the task tree; fail closed (return ``""``) if
+    # physical resolution fails rather than dropping back to lexical-only checks.
+    real = _safe_realpath(path)
+    if real is None:
+        return ""
+    spellings = {path, real}
+    if target.raw_path:
+        raw_real = _safe_realpath(target.raw_path)
+        if raw_real is None:
+            return ""
         spellings.add(raw_real)
     roots = set(prot.state_roots) | {
         r for s in prot.state_roots if (r := _safe_realpath(s)) is not None
@@ -749,7 +762,7 @@ def _tree_read(
         and not os.path.islink(path)
     ):
         return None
-    owner = _pad_owner(_safe_realpath(path) or path, roots) or ""
+    owner = _pad_owner(real, roots) or ""
     shown = f"session {owner} is this session's {relations.get(owner, '')} in one task tree"
     if lineage:
         shown += _lineage_facts(target, only_assigned=only_assigned)
@@ -1286,7 +1299,9 @@ def _expand_glob_uncached(pattern: str, *, globstar: bool = False) -> list[tuple
         deep = part == "**" and globstar
         if deep:
             real = _safe_realpath(base)
-            if real is None or real in walked:
+            if real is None:
+                return None
+            if real in walked:
                 continue
             walked.add(real)
         try:
@@ -1343,7 +1358,7 @@ def _glob_matches_evidence(pattern: str, prot: _Protected, *, globstar: bool = F
             continue
         real = _safe_realpath(match)
         if real is None:
-            continue
+            return GLOB_TOO_WIDE
         for state in prot.state_roots:
             if _under_evidence(real, os.path.join(state, _LEDGER_DIRNAME)):
                 return "the guardrail's own records (through a link)"
@@ -1434,6 +1449,8 @@ def _is_pure_cache_or_temp(path: str, prot: _Protected, env: Mapping[str, str]) 
     ``rm -rf /tmp/<other-session-tmp>``) while non-cache foreign directories under
     ``~/worktrees/<child>`` keep foreign-session ledger protection.
     """
+    if _has_null(path):
+        return False
     norm = path.rstrip("/") or "/"
     if norm == "/":
         return False
@@ -1474,6 +1491,8 @@ def _is_pure_cache_or_temp(path: str, prot: _Protected, env: Mapping[str, str]) 
 def _is_explicit_scratch_path(path: str, prot: _Protected) -> bool:
     """True for non-git scratch directories: ``~/workspace/<child>``,
     ``~/worktrees/<child>``, ``~/qa-*``, and ``/Users/Shared/lopqa-*``."""
+    if _has_null(path):
+        return False
     norm = path.rstrip("/") or "/"
     if norm == "/":
         return False
@@ -1870,8 +1889,10 @@ def _former_worktree_repo(real: str) -> str | None:
         if listed.returncode != 0:
             return None
         for row in listed.stdout.splitlines():
-            if row.startswith("worktree ") and _safe_realpath(row[9:]) == real:
-                return None
+            if row.startswith("worktree "):
+                listed_real = _safe_realpath(row[9:])
+                if listed_real is None or listed_real == real:
+                    return None
         return repo
     try:
         if not stat.S_ISREG(os.lstat(marker).st_mode):
@@ -2618,7 +2639,7 @@ def _spelling_order(path: str, spellings: set[str]) -> list[str]:
     refusal must get the same answer for the same command. The lexical
     spelling leads because it names what the command actually addresses.
     """
-    lexical = _norm(path)
+    lexical = (_opaque_prefix(path) or _norm(path)) if _has_null(path) else _norm(path)
     return sorted(spellings, key=lambda s: (s != lexical, s))
 
 
@@ -2759,9 +2780,19 @@ def _rank_target(
         )
     if path is None:
         return RankedTarget(target, Risk.HIGH, "; ".join(notes) or "unresolved target")
-    ordered = _spelling_order(path, spellings if spellings is not None else _spellings(path))
-    opaque_root = _opaque_prefix(_norm(path)) if has_opaque_mark else None
-    opaque_root_norm = _norm(opaque_root) if opaque_root is not None else None
+    base_spellings = spellings if spellings is not None else _spellings(path)
+    if has_opaque_mark and target.raw_path:
+        base_spellings = set(base_spellings)
+        _add_word_spellings(base_spellings, target.raw_path)
+    ordered = _spelling_order(path, base_spellings)
+    opaque_roots: set[str] = set()
+    if has_opaque_mark:
+        for word in (path, target.raw_path):
+            if word and (prefix := _opaque_prefix(word)) is not None:
+                opaque_roots.add(prefix)
+                if (prefix_real := _safe_realpath(prefix)) is not None:
+                    opaque_roots.add(prefix_real)
+    protected_roots = prot.state_roots | prot.homes
     # A link's OWN path that is protected (``~/.local-operator``, config.yml,
     # the install layout) is still CRITICAL here: those spellings are lexical.
     for spelling in ordered:
@@ -2781,15 +2812,14 @@ def _rank_target(
             reason is not None
             and is_opaque
             and (
-                path in prot.state_roots | prot.homes
-                or (
-                    opaque_root_norm is not None
-                    and opaque_root_norm in prot.state_roots | prot.homes
-                )
+                path in protected_roots
+                or spelling in protected_roots
+                or bool(opaque_roots & protected_roots)
             )
         ):
-            # An opaque component directly under a protected root still names
-            # something inside it — and may be empty or ``..``: no benefit of doubt.
+            # An opaque component directly under a protected root (or a symlink
+            # resolving to one, review S-4) still names something inside it —
+            # and may be empty or ``..``: no benefit of doubt.
             return RankedTarget(target, Risk.CRITICAL, "; ".join([reason, *notes]))
     # S1: fresh-temp/contained-path exemptions cannot prove a privacy-hidden
     # suffix safe. Keep protected-root CRITICAL precedence above, but never let
@@ -4533,6 +4563,26 @@ def classify_targets(
             if reason is not None:
                 risk = Risk.HIGH if reason == GLOB_TOO_WIDE else Risk.CRITICAL
                 evidence_hits.append(RankedTarget(t, risk, reason))
+                continue
+            if (
+                t.op == "write"
+                and t.path is not None
+                and not _pad_exemptible(t)
+                and any(_in_own_pad(s, prot) for s in _spellings(t.path))
+            ):
+                # ``op="write"`` targets (from ``touched``) never pass through
+                # ``_rank_target``; an uncontained opaque writer inside own
+                # scratchpad (``$PAD/$EVIL``) could climb into session state and
+                # must stay at least HIGH like own-pad opaque deletes/overwrites
+                # rather than falling through to LOW (review S-1).
+                evidence_hits.append(
+                    RankedTarget(
+                        t,
+                        Risk.HIGH,
+                        "uncontained opaque write inside the session scratchpad "
+                        "(contains an unresolvable substitution or variable)",
+                    )
+                )
         critical = {h.target.path for h in evidence_hits}
         for t in touched:
             # A path already refused as a write needs no second, HIGH row.
