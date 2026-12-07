@@ -1,0 +1,6 @@
+{
+  "wire.settings.network_preauth.first_byte_timeout_s.help": "Segundos que una conexión nueva puede permanecer en silencio antes de cerrarse. Cuenta dentro del tiempo límite del handshake, sin sumarse a él. 0 desactiva el tiempo límite del primer byte.",
+  "wire.settings.network_preauth.first_byte_timeout_s.label": "Tiempo límite del primer byte",
+  "wire.settings.network_preauth.max_handshakes_per_source.help": "Conexiones sin autenticar que una dirección puede mantener a la vez. Queda por debajo del límite de handshakes simultáneos para que ninguna dirección pueda llenarlo por sí sola; lo que supere este límite se descarta al aceptar, sin trama de respuesta.",
+  "wire.settings.network_preauth.max_handshakes_per_source.label": "Handshakes por origen"
+}

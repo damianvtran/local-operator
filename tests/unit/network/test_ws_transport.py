@@ -457,6 +457,60 @@ def test_an_over_cap_message_closes_the_link_instead_of_buffering() -> None:
 # ---------------------------------------------------------------------------
 
 
+def test_member_handshake_and_link_use_distinct_preauth_accounting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Inject a local socketpair at the production preconnected dial seam. Source
+    # occupancy is fixture state only; no listener, pairing ceremony, or extra dials.
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    listener = relay.RelayServer(
+        root=tmp_path / "a", settings=relay.NetworkSettings(max_handshakes_per_source=1)
+    )
+    dialer = _relay(tmp_path / "b")
+    network_id = store.new_network_id()
+    secret = wire.b64u(token_bytes(32))
+    members = [
+        (s.identity.device_id, s.identity.public_key, s.identity.name, [])
+        for s in (listener, dialer)
+    ]
+    for server in (listener, dialer):
+        _write_network(server, network_id=network_id, secret=secret, members=members)
+    # The local socketpair has no TCP options. Everything above the carrier,
+    # including the listener and dialer proofs, follows the real path.
+    monkeypatch.setattr(ws, "tune_tcp", lambda _sock: None)
+    limiter = listener._preauth  # noqa: SLF001
+    held_source, member_source = "192.0.2.1", "192.0.2.2"
+    assert limiter.admit(held_source) == ""
+    refused, closed_by_peer = socket.socketpair()
+    inbound, outbound = socket.socketpair()
+    with refused, closed_by_peer, inbound, outbound:
+        try:
+            assert listener._admit_inbound(refused, (held_source, 1))  # noqa: SLF001
+            closed_by_peer.settimeout(1.0)
+            assert closed_by_peer.recv(1) == b""
+            assert limiter.inflight(held_source) == 1
+            assert listener._admit_inbound(inbound, (member_source, 2))  # noqa: SLF001
+            peer_id = listener.identity.device_id
+            link, reason = dialer.dial(
+                network_id, host=f"{member_source}:2", connected=outbound, expected_device=peer_id
+            )
+            assert link is not None, reason
+            assert link.peer_verified
+            assert wait_for(lambda: limiter.inflight(member_source) == 0)
+            assert limiter.admit(member_source) == ""
+            try:
+                reply = link.request({"op": "net_catalog", "req": 41, "locality": "remote"})
+                assert reply is not None and reply["op"] == "ack" and reply["req"] == 41
+                assert reply["detail"]["device"]["device_id"] == peer_id
+            finally:
+                limiter.release(member_source)
+        finally:
+            limiter.release(held_source)
+            dialer.stop()
+            listener.stop()
+
+
 def test_two_relays_link_and_answer_an_op_over_a_loopback_websocket(
     loopback_relays: tuple[relay.RelayServer, relay.RelayServer, str],
 ) -> None:
@@ -734,6 +788,31 @@ def _stub_connection(method_calls: list[tuple[str, Any]]) -> Any:
             method_calls.append(("close_socket", None))
 
     return _Stub()
+
+
+def test_first_byte_peek_preserves_a_whole_message_for_the_handshake_reader(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server = _relay(tmp_path)
+    hello = {"mode": "member", "network_id": "synthetic"}
+    pending = iter((b"", wire.encode_line(hello)))
+    reads: list[float] = []
+
+    def recv(*, timeout: float) -> bytes:
+        reads.append(timeout)
+        return next(pending)
+
+    connection = _stub_connection([])
+    monkeypatch.setattr(connection, "recv", recv)
+    sock = ws.WebSocketPeerSocket(connection)
+    try:
+        deadline = wire.deadline_in(1.0)
+        assert server._await_first_byte(sock, ("192.0.2.2", 2), deadline)  # noqa: SLF001
+        assert wire.FrameReader(cast(socket.socket, sock)).read_line(deadline) == hello
+        assert len(reads) == 2  # FrameReader did not fetch beyond the buffered message.
+        assert 0 < reads[1] <= reads[0] <= 1.0
+    finally:
+        sock.close()
 
 
 def test_wait_closed_answers_its_own_event_not_an_optional_library_method() -> None:

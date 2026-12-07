@@ -266,8 +266,10 @@ def _consumer_defaults() -> dict[str, object]:
     from local_operator.network.credentials.github import DEFAULT_REPOSITORIES
     from local_operator.network.relay import (
         DEFAULT_ADVERTISE_HOSTS,
+        DEFAULT_FIRST_BYTE_TIMEOUT_S,
         DEFAULT_LISTEN_ADDRESS,
         DEFAULT_MAX_HANDSHAKES,
+        DEFAULT_MAX_HANDSHAKES_PER_SOURCE,
         DEFAULT_PORT,
     )
     from local_operator.network.rollouts import DEFAULT_ROLLOUT_ON_UPDATE
@@ -523,6 +525,8 @@ def _consumer_defaults() -> dict[str, object]:
         "network.listen_address": DEFAULT_LISTEN_ADDRESS,
         "network.port": DEFAULT_PORT,
         "network.max_handshakes": DEFAULT_MAX_HANDSHAKES,
+        "network.max_handshakes_per_source": DEFAULT_MAX_HANDSHAKES_PER_SOURCE,
+        "network.first_byte_timeout_s": DEFAULT_FIRST_BYTE_TIMEOUT_S,
         # Read fresh by every update front end and re-read by the rollout driver
         # (``rollouts.rollout_policy`` resolves an absent key against exactly
         # this constant — the reader's own fallback, not a restatement).
@@ -3207,6 +3211,33 @@ class TestConfigEditQualifiesALoosening:
         assert "Successfully updated tool_approval_mode to Ask" in out, out
         assert ConfigManager(tmp_path).get_config_value("tool_approval_mode") == "ask"
         assert "Running sessions are unchanged" not in out, out
+
+
+@pytest.mark.parametrize(
+    ("key", "default", "valid", "invalid"),
+    [
+        ("network.max_handshakes_per_source", 3, (1, 1024), (0, 1025, 1.5)),
+        ("network.first_byte_timeout_s", 2.0, (0.0, 60.0), (-0.1, 60.1, math.inf)),
+    ],
+)
+def test_network_preauth_settings_keep_their_write_bounds(
+    manager: ConfigManager,
+    key: str,
+    default: int | float,
+    valid: tuple[int | float, ...],
+    invalid: tuple[int | float, ...],
+) -> None:
+    row = settings_io.BY_KEY[key]
+    assert settings_io.read_setting(manager, row) == default
+    for value in valid:
+        settings_io.write_setting(manager, row, value, notify=False)
+        manager.reload()
+        assert settings_io.read_setting(manager, row) == value
+    for value in invalid:
+        with pytest.raises(ValueError):
+            settings_io.write_setting(manager, row, value, notify=False)
+        manager.reload()
+        assert settings_io.read_setting(manager, row) == valid[-1]
 
 
 class TestRegistryLocaleResolution:

@@ -2420,6 +2420,10 @@ export type MessageParams = {
   "wire.settings.keymap.transcript_half_up.label": undefined;
   "wire.settings.keymap.transcript_up.help": undefined;
   "wire.settings.keymap.transcript_up.label": undefined;
+  "wire.settings.network_preauth.first_byte_timeout_s.help": undefined;
+  "wire.settings.network_preauth.first_byte_timeout_s.label": undefined;
+  "wire.settings.network_preauth.max_handshakes_per_source.help": undefined;
+  "wire.settings.network_preauth.max_handshakes_per_source.label": undefined;
   "wire.settings.transcript_display.choice.by_response.description": undefined;
   "wire.settings.transcript_display.choice.by_response.label": undefined;
   "wire.settings.transcript_display.choice.by_turn.description": undefined;

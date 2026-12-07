@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "locale": "ru",
+  "namespace": "wire.settings.network_preauth",
+  "history_sha256": "bf9dd5454e9cba3caeb3d548a62cf4336b0912c3c73757c7f7f40348ba5f8e0f",
+  "entries": [
+    {
+      "locale": "ru",
+      "namespace": "wire.settings.network_preauth",
+      "source_sha256": "5417a0cfe5d9623c47f8c560bff7bbd358efe1994cecf23c6bcc4b51af8851dc",
+      "context_sha256": "0efbb5cc038b560817d4fd2cd8bd1dad2184fddf9bbaf5a40df0079ff89f0943",
+      "target_sha256": "26f7824532746788dd67516c26ce9c476770e54aa0ad942a783b3dd5a9ade081",
+      "translator": {
+        "agent": "i18n-translator subagent (db085adc-05ee-4eca-8f01-4df3a9354b74, lopdev team)",
+        "model": "Gemini 4 Neon (XHigh)",
+        "date": "2026-12-07"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (lopdev team, conversation fa616909-b133-4d71-a3df-f7e04371851a; independent of translator)",
+        "model": "Gemini 4 Neon (XHigh)",
+        "date": "2026-12-07",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "PR #4290 independent audit of wire.settings.network_preauth (4/4 keys): meaning, sibling terms, ё/Тайм-аут orthography, NFC, maxCells<=29 (22/23) clean; 0 blocker/major/minor/nit. Same model family as translator disclosed."
+    }
+  ]
+}
