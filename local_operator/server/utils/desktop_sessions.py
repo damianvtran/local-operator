@@ -8750,6 +8750,26 @@ class DesktopSessionBridge:
         self.subscribers[sub.id] = sub
         return sub
 
+    def replay_authorized(self) -> bool:
+        """Whether retained frames may be served to a NEWLY OPENED subscriber.
+
+        INVARIANT: a bridge whose conversation lives on ANOTHER device replays its
+        ring only while its upstream attachment is live. The upstream is the one
+        thing that holds the owner's current grant for this device: when the owner
+        takes ``view`` away it ends the stream, the facade goes cold, and from then
+        on a cursor that still matches this bridge's epoch must not be enough to
+        read the ring back (a fresh transcript read from the owner is refused at
+        that point). A local bridge is its own authority and always replays.
+
+        Cost, stated: a remote viewer that reconnects while its upstream is ALSO
+        down (a link flap) gets the open frame with ``gap: true`` plus a snapshot
+        instead of a replay. That is the designed gap path, not an error.
+        """
+        if self.remote_row is None:
+            return True
+        remote = self.remote
+        return remote is not None and not remote.is_cold
+
     async def events(
         self,
         sub: DesktopSubscription,
@@ -8773,7 +8793,16 @@ class DesktopSessionBridge:
         try:
             cutoff = self.sequence
             first = self.replay[0][0]["seq"] if self.replay else cutoff + 1
-            gap = epoch != self.epoch or after_seq < first - 1 or after_seq > cutoff
+            # A GAP ALSO WHEN THE RING CANNOT BE RE-AUTHORIZED (see
+            # ``replay_authorized``): the renderer then takes the in-band snapshot,
+            # which is built through the authorized read path, instead of retained
+            # frames nobody has re-checked.
+            gap = (
+                epoch != self.epoch
+                or after_seq < first - 1
+                or after_seq > cutoff
+                or not self.replay_authorized()
+            )
             replay = (
                 [
                     (

@@ -4451,6 +4451,8 @@ STREAM_CLOSE_MACHINE_CAUSES: dict[str, str] = {
     "owner-socket-gone": "owner_gone",
     "no-peer-link": "peer_unreachable",
     "peer-stopped-answering": "peer_unreachable",
+    # The owner ended a stream because its peer no longer holds ``view`` here.
+    "view-revoked": "not_authorised",
 }
 
 
@@ -5195,6 +5197,10 @@ class _Stream:
     #: and two writers on one socket interleave into unparseable JSON.
     lock: threading.Lock = field(default_factory=threading.Lock)
     pump: "threading.Thread | None" = None
+    #: OWNER HALF ONLY. The stat of the network record the last time this stream's
+    #: peer was seen to still hold ``view`` (see ``RelayServer._stream_view_held``);
+    #: ``None`` until the first check, so the first frame always reads the row.
+    grant_stamp: "tuple[int, int, int] | None" = None
 
     def write_to_viewer(self, frame: dict[str, Any]) -> bool:
         """Write one session frame to the viewer socket, or buffer it."""
@@ -13915,12 +13921,68 @@ class RelayServer:
             ) from exc
         return {"stream": stream_id, "delivered": True}
 
+    def _stream_view_held(self, stream: _Stream) -> bool:
+        """Whether the peer on this OWNER-half stream still holds ``view`` right now.
+
+        INVARIANT: no session frame is forwarded to a peer whose current member row
+        lacks ``view``. The row is read per question (``StoreView``), which is a
+        file read; a stream pushes at transcript rate, so the read is gated on one
+        ``stat`` of the record file (mtime, size, inode — an atomic replace changes
+        the inode). Only a POSITIVE answer is cached against a stamp, so an
+        unreadable record, a missing member or an inactive one never short-circuits
+        to "still allowed". A grant change for an unrelated peer rewrites the same
+        record and costs this stream one re-read, never a close.
+        """
+        link = stream.link
+        if link is None or not link.alive:
+            return False
+        try:
+            info = store.record_path(link.network_id, self.root).stat()
+            stamp: tuple[int, int, int] | None = (info.st_mtime_ns, info.st_size, info.st_ino)
+        except OSError:
+            stamp = None
+        if stamp is not None and stamp == stream.grant_stamp:
+            return True
+        held = "view" in link.role_capabilities()
+        stream.grant_stamp = stamp if held else None
+        return held
+
+    def _fence_view_streams(self, network_id: str, device_id: str) -> int:
+        """End every owner-half stream ``device_id`` holds here; returns how many.
+
+        Called when that device's ``view`` was just taken away. Scoped to one
+        (network, device): another peer's streams, and the LINK itself, stay up —
+        the peer keeps whatever else it was granted (list, prompt...), and a
+        reconnect storm for grants that did not change is the cost this avoids.
+        """
+        with self._streams_lock:
+            victims = [
+                stream.stream_id
+                for stream in self._streams.values()
+                if stream.dial is not None
+                and stream.link is not None
+                and stream.link.device_id == device_id
+                and stream.link.network_id == network_id
+            ]
+        for stream_id in victims:
+            self._close_stream(stream_id, cause="view-revoked")
+        return len(victims)
+
     def _stream_pump(self, stream: _Stream) -> None:
         """Push the owner's frames to the opening relay until either end goes."""
         dialect = stream.dial
         assert dialect is not None
         while not stream.closed and not self._stop.is_set():
             frame = dialect.recv(0.5)
+            # FAIL CLOSED ON VIEW LOSS, BEFORE ANYTHING IS FORWARDED. Opening this
+            # stream cost ``view`` once; the peer's row is the live authority, and
+            # a receiver-local ``member revoke`` edits it without touching this
+            # pipe. The frame already read from the runtime is dropped, not sent.
+            # Checked on an idle tick too, so an edit made by any writer (not only
+            # ``_ctl_member_caps``' own fence) ends a quiet stream within a tick.
+            if not stream.closed and not self._stream_view_held(stream):
+                self._close_stream(stream.stream_id, cause="view-revoked")
+                return
             if frame is None:
                 if dialect.eof:
                     break
@@ -16463,6 +16525,11 @@ class RelayServer:
             if change.changed:
                 store.save(record, self.root)
                 self.audit.record(capability_change_event(record, change))
+        if "view" in change.removed:
+            # A reduced grant does not rotate or close anything on its own, so the
+            # streams this peer already holds would keep delivering. Fenced AFTER
+            # the save so the pump's own re-read agrees with this decision.
+            self._fence_view_streams(record.network_id, change.device_id)
         return {
             "network_id": record.network_id,
             "network": record.name,
