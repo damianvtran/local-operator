@@ -1902,6 +1902,64 @@ class RadientClient:
             params=params,
         )
 
+    def get_guard_me_advisory_history(
+        self,
+        tenant_id: str,
+        *,
+        status: str | None = None,
+        advisory_code: str | None = None,
+        limit: int | None = None,
+    ) -> Dict[str, Any]:
+        """``GET /v1/guard/me/advisories/history``: caller's personal advisory states & history."""
+
+        params: dict[str, Any] = {"tenant_id": tenant_id}
+        if status:
+            params["status"] = status
+        if advisory_code:
+            params["advisory_code"] = advisory_code
+        if limit is not None:
+            if isinstance(limit, bool) or not isinstance(limit, int):
+                raise ValueError("limit must be an integer")
+            params["limit"] = limit
+        return self._guard_call(
+            "GET",
+            "me/advisories/history",
+            action="read your Radient Guard advisory history",
+            params=params,
+        )
+
+    def get_guard_insights_advisory_history(
+        self,
+        tenant_id: str,
+        *,
+        scope: str | None = None,
+        status: str | None = None,
+        advisory_code: str | None = None,
+        target_account_id: str | None = None,
+        limit: int | None = None,
+    ) -> Dict[str, Any]:
+        """``GET /v1/guard/insights/advisories/history``: admin advisory states & audit history."""
+
+        params: dict[str, Any] = {"tenant_id": tenant_id}
+        if scope:
+            params["scope"] = scope
+        if status:
+            params["status"] = status
+        if advisory_code:
+            params["advisory_code"] = advisory_code
+        if target_account_id:
+            params["target_account_id"] = target_account_id
+        if limit is not None:
+            if isinstance(limit, bool) or not isinstance(limit, int):
+                raise ValueError("limit must be an integer")
+            params["limit"] = limit
+        return self._guard_call(
+            "GET",
+            "insights/advisories/history",
+            action="read Radient Guard advisory history",
+            params=params,
+        )
+
     def update_guard_me_advisory_state(
         self,
         tenant_id: str,

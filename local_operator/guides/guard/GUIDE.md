@@ -1,6 +1,6 @@
 ---
 name: guard
-description: "Radient Guard for Team orgs: query Guard insights (security, adoption, diagnostics, traces), triage advisories, draft one-shot reports, or mint a Console link."
+description: "Radient Guard for Team orgs: query Guard insights (security, adoption, diagnostics, traces), triage or audit advisories, draft one-shot reports, or mint a Console link."
 requires: radient-guard
 ---
 
@@ -110,6 +110,29 @@ guard(
 `note` is an optional single-line summary (max 280 chars; no newlines, control
 characters, or BiDi/zero-width formatting runes). **Never** include secrets, API
 keys, tokens, passwords, private keys, or sensitive file paths in `note`.
+
+## Auditing advisory history (`advisory_history`)
+
+Use `guard(action="advisory_history", ...)` (read-only; uses the read approval
+tier) to inspect persisted advisory states — including former/historical
+advisories no longer firing in the current window and expired snoozes — along
+with the append-only chronological audit trail of status transitions (`console`,
+`lop`, `mcp`):
+
+```
+guard(action="advisory_history", scope="me", status="dismissed", limit=20)
+```
+
+Use this to audit past `acknowledged`, `addressed`, or `dismissed` advisories
+and find the exact `[<code>]` needed to reopen one with
+`guard(action="update_advisory", advisory_code="...", status="active", ...)`.
+
+- **All Team members (`scope="me"`):** Pass `scope="me"` (with optional
+  `status`, personal `advisory_code`, and `limit` 1–200) to inspect your own
+  persisted states and transition history.
+- **Org owners & admins:** Omit `scope` to view all org + member states and
+  audit entries, or filter with `scope="org"` or `scope="member"` (optional
+  `account_id`, `status`, `advisory_code`, and `limit` 1–200).
 
 ## When to draft a report
 
