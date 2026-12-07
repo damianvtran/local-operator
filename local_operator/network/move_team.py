@@ -958,7 +958,12 @@ def _snapshot(
 
 
 def _compare(
-    expected: Any, actual: dict[str, Any], *, local: bool, exact_revision: bool = False
+    expected: Any,
+    actual: dict[str, Any],
+    *,
+    local: bool,
+    exact_revision: bool = False,
+    live: TeamAuthority | None = None,
 ) -> None:
     name = actual["name"]
     if not isinstance(expected, dict) or not isinstance(expected.get("delegation"), dict):
@@ -975,14 +980,38 @@ def _compare(
             return "team_definition_changed"
         return "team_authority_missing"
 
-    try:
-        _ceiling(name, expected.get("manager"), actual["manager"])
-    except TeamIdentityRefused as refusal:
-        # Keep comparison ordering and wait types; an ID mismatch is never
-        # a change to the original team's definition, even at an earlier gate.
-        if local and (expected.get("id") != actual["id"] or not _restore_record_shape(expected)):
-            refusal.restore_reason = "team_authority_missing"
-        raise
+    def compare_role(
+        allowed: Any,
+        candidate: dict[str, Any],
+        current: tuple[dict[str, Any], AgentProfile | None, str] | None,
+        *,
+        manager: bool = False,
+    ) -> None:
+        try:
+            _ceiling(name, allowed, candidate)
+        except TeamIdentityRefused as refusal:
+            # Copy only: preserve the wait type and the order of identity and
+            # authority checks. A different identity cannot prove an edit.
+            if local and (manager or current is not None):
+                same_team = expected.get("id") == actual["id"] and _restore_record_shape(expected)
+                if not same_team:
+                    refusal.restore_reason = "team_authority_missing"
+                elif (
+                    current is not None
+                    and expected.get("name") == name
+                    and not isinstance(refusal, _DefinitionNotLoaded)
+                ):
+                    if allowed["id"] == candidate["id"]:
+                        issue = _role_effort_restore_issue(expected, allowed, candidate, current)
+                        # For managers, only add the journal-specific copy;
+                        # existing unrelated refusals keep their fallback.
+                        if issue is not None or not manager:
+                            refusal.restore_reason = _restore_reason_for_journal(issue)
+            raise
+
+    compare_role(
+        expected.get("manager"), actual["manager"], live.manager if live else None, manager=True
+    )
     if expected.get("name") != name or (local and expected.get("id") != actual["id"]):
         raise TeamIdentityRefused(name, restore_reason="team_authority_missing" if local else None)
     if local and expected["manager"].get("id") != actual["manager"]["id"]:
@@ -1015,12 +1044,14 @@ def _compare(
                     name, restore_reason="team_authority_missing" if local else None
                 )
             if key == "roles":
-                _ceiling(name, entry, candidate)
+                compare_role(entry, candidate, live.roles.get(slot) if live else None)
             elif entry.get(revision) != candidate[revision]:
+                reason = revision_reason()
+                if reason == "team_definition_changed" and live is not None and slot in live.teams:
+                    issue = _tier_restore_issue(expected, slot, entry, live.teams[slot])
+                    reason = _restore_reason_for_journal(issue)
                 raise TeamIdentityRefused(
-                    name,
-                    f"team definition {slot!r} does not match",
-                    restore_reason=revision_reason(),
+                    name, f"team definition {slot!r} does not match", restore_reason=reason
                 )
 
 
@@ -1361,7 +1392,9 @@ def _compare_local_restore(
         return snapshot, False
 
     try:
-        return _compare_local_restore_exact(root, directory, expected, snapshot, actual, eligible)
+        return _compare_local_restore_exact(
+            root, directory, expected, snapshot, actual, eligible, live=live
+        )
     except _DefinitionNotLoaded:
         raise  # Preserve the existing move/definition wait semantics.
     except TeamIdentityRefused as refusal:
@@ -1418,11 +1451,13 @@ def _compare_local_restore_exact(
     snapshot: TeamAuthority,
     actual: dict[str, Any],
     eligible: Any,
+    *,
+    live: TeamAuthority | None,
 ) -> tuple[TeamAuthority, bool]:
     """The exact comparison plus its receipted (approved-edit/roster) exceptions."""
     continued = isinstance(expected, dict) and expected.get(_LOCAL_ROSTER_CONTINUED) is True
     try:
-        _compare(expected, actual, local=True)
+        _compare(expected, actual, local=True, live=live)
         # A byte-compatible inherited binding needs no founder exception.
         return snapshot, False
     except _DefinitionNotLoaded:
@@ -1451,7 +1486,7 @@ def _compare_local_restore_exact(
         try:
             if comparison is actual:
                 raise refusal
-            _compare(expected, comparison, local=True)
+            _compare(expected, comparison, local=True, live=live)
         except _DefinitionNotLoaded:
             raise
         except TeamIdentityRefused as error:
@@ -3026,28 +3061,31 @@ def _with_recorded_tiers(authority: TeamAuthority, expected: Any) -> TeamAuthori
     recorded = expected.get(MEMBER_TIERS_KEY) if isinstance(expected, dict) else None
     if not isinstance(recorded, dict):
         return authority
-    teams: dict[str, Team] = {}
-    for key, team in authority.teams.items():
-        pairs = recorded.get(key)
-        if (
-            not isinstance(pairs, list)
-            or len(pairs) != len(team.members)
-            or not all(
-                isinstance(pair, list)
-                and len(pair) == 2
-                and all(value is None or isinstance(value, str) for value in pair)
-                for pair in pairs
-            )
-        ):
-            teams[key] = team
-            continue
-        members = [
-            member.model_copy(update={"tier": tier, "effort": effort})
-            for member, (tier, effort) in zip(team.members, pairs, strict=True)
-        ]
-        teams[key] = team.model_copy(update={"members": members})
+    teams = {
+        key: _with_recorded_member_tiers(team, recorded.get(key))
+        for key, team in authority.teams.items()
+    }
     root = teams[authority.team.name.casefold()]
     return replace(authority, team=root, teams=teams)
+
+
+def _with_recorded_member_tiers(team: Team, pairs: Any) -> Team:
+    if (
+        not isinstance(pairs, list)
+        or len(pairs) != len(team.members)
+        or not all(
+            isinstance(pair, list)
+            and len(pair) == 2
+            and all(value is None or isinstance(value, str) for value in pair)
+            for pair in pairs
+        )
+    ):
+        return team
+    members = [
+        member.model_copy(update={"tier": tier, "effort": effort})
+        for member, (tier, effort) in zip(team.members, pairs, strict=True)
+    ]
+    return team.model_copy(update={"members": members})
 
 
 # The SAME split for a role's own ``effort:`` tag (the third tier layer: launch
@@ -3075,6 +3113,58 @@ def _with_recorded_tiers(authority: TeamAuthority, expected: Any) -> TeamAuthori
 #: Binding key for each role's attested ``effort:`` tag (roles and manager).
 #: Local journal only, like :data:`MEMBER_TIERS_KEY`.
 ROLE_EFFORTS_KEY = "role_efforts"
+
+
+def _restore_reason_for_journal(issue: str | None) -> TeamRestoreReason:
+    if issue is None:
+        return "team_definition_changed"
+    # Keep fixed diagnostic codes in the owner log, not in the refusal that
+    # travels to desktop or mesh clients. No journal fields are logged.
+    logger.debug("Team restore journal could not be verified: %s", issue)
+    return "team_authority_missing"
+
+
+def _tier_restore_issue(expected: Any, slot: str, allowed: Any, live: Team) -> str | None:
+    journal = expected.get(MEMBER_TIERS_KEY)
+    pairs = journal.get(slot) if isinstance(journal, dict) else None
+    if not isinstance(pairs, list) or len(pairs) == len(live.members):
+        return None
+    # A count discrepancy alone is ambiguous. A retained prefix, with the
+    # recorded pairs, proves an append only if it re-derives the entire old
+    # structure. Never use the reconstructed row for admission.
+    if len(pairs) < len(live.members):
+        prefix = live.model_copy(update={"members": live.members[: len(pairs)]})
+        image = _with_recorded_member_tiers(prefix, pairs)
+        if image is not prefix and _digest(image, structure_only=True) == allowed["structure"]:
+            return None
+    elif expected["id"] == live.id and _local_roster_subset(expected, live) is not None:
+        # The existing flat-roster proof can also attest a real contraction.
+        return None
+    return "member_tier_journal_wrong_slot_count"
+
+
+def _role_effort_restore_issue(
+    expected: Any,
+    allowed: dict[str, Any],
+    candidate: dict[str, Any],
+    live: tuple[dict[str, Any], AgentProfile | None, str],
+) -> str | None:
+    meta, profile, _ = live
+    if profile is None or allowed["digest"] == candidate["digest"]:
+        return None  # The refusal can be proved without relying on an effort substitution.
+    journal = expected.get(ROLE_EFFORTS_KEY)
+    name = meta["name"]
+    if ROLE_EFFORTS_KEY not in expected or (isinstance(journal, dict) and name not in journal):
+        return "role_effort_journal_missing"
+    if not isinstance(journal, dict) or (
+        journal[name] is not None and not isinstance(journal[name], str)
+    ):
+        return "role_effort_journal_malformed"
+    if journal[name] != profile.effort:
+        # A substituted effort that does not reproduce the old digest cannot
+        # distinguish an edited role from a forged or stale journal.
+        return "role_effort_journal_unverified"
+    return None
 
 
 ROLE_SUGGESTIONS_KEY = "role_suggestions"
