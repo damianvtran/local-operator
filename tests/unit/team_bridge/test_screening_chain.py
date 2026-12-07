@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 import time
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -275,7 +276,7 @@ def _cycle(tmp_path: Path, owner: Any, message_id: str = "bmsg_1", body: str | N
 
 
 def _rows(tmp_path: Path, sql: str, *args: Any) -> list[tuple[Any, ...]]:
-    with sqlite3.connect(state_db_path(tmp_path)) as db:
+    with closing(sqlite3.connect(state_db_path(tmp_path))) as db, db:
         return db.execute(sql, args).fetchall()
 
 
@@ -516,7 +517,7 @@ def test_old_holds_table_gains_failure_class_and_keeps_its_rows(tmp_path) -> Non
     key = _owner_key(owner)
     # Rebuild screening_holds in the exact pre-change shape (schema v8 without
     # the column: the column is additive and moves no stamp) with a live row.
-    with sqlite3.connect(state_db_path(tmp_path)) as db:
+    with closing(sqlite3.connect(state_db_path(tmp_path))) as db, db:
         db.execute("DROP TABLE screening_holds")
         db.execute(_PRE_CHANGE_HOLDS_DDL)
         db.execute(
@@ -559,7 +560,7 @@ def test_old_holds_table_gains_failure_class_and_keeps_its_rows(tmp_path) -> Non
 
 
 def _policy_and_receipt(tmp_path: Path, owner: Any) -> tuple[dict[str, Any], dict[str, Any]]:
-    with sqlite3.connect(state_db_path(tmp_path)) as db:
+    with closing(sqlite3.connect(state_db_path(tmp_path))) as db, db:
         db.row_factory = sqlite3.Row
         policy = db.execute(
             "SELECT * FROM screening_policy WHERE owner_key = ?", (_owner_key(owner),)
@@ -655,7 +656,7 @@ def test_a_model_outside_the_published_chain_is_still_stale(tmp_path) -> None:
 
 def test_legacy_policy_table_gains_approved_serving_and_keeps_its_row(tmp_path) -> None:
     store, owner = _setup(tmp_path)
-    with sqlite3.connect(state_db_path(tmp_path)) as db:
+    with closing(sqlite3.connect(state_db_path(tmp_path))) as db, db:
         db.execute("DROP TABLE screening_policy")
         db.execute(
             "CREATE TABLE screening_policy (owner_key TEXT PRIMARY KEY, version TEXT NOT NULL, "
@@ -1024,7 +1025,7 @@ def test_damaged_serving_set_is_repaired_by_the_next_cycle(tmp_path, monkeypatch
     _cycle(tmp_path, owner, message_id="bmsg_1")
     good = _rows(tmp_path, "SELECT approved_serving, epoch FROM screening_policy")
     assert good[0][0] == '[["deepseek", "deepseek-flash"], ["openai", "gpt-5.4"]]'
-    with sqlite3.connect(state_db_path(tmp_path)) as db:
+    with closing(sqlite3.connect(state_db_path(tmp_path))) as db, db:
         db.execute("UPDATE screening_policy SET approved_serving = 'junk'")
 
     _cycle(tmp_path, owner, message_id="bmsg_2")
@@ -1332,7 +1333,7 @@ def test_old_breaker_table_gains_last_failure_class_and_keeps_its_row(tmp_path) 
 
     store, owner = _setup(tmp_path)
     scope = store._account_scope(owner)
-    with sqlite3.connect(state_db_path(tmp_path)) as db:
+    with closing(sqlite3.connect(state_db_path(tmp_path))) as db, db:
         db.execute("DROP TABLE screening_breaker")
         db.execute(_PRE_CHANGE_BREAKER_DDL)
         db.execute("INSERT INTO screening_breaker VALUES (?,?,?,?)", (scope, 2, 1e12, 100.0))
@@ -1373,7 +1374,7 @@ def test_breaker_read_never_takes_the_write_lock(tmp_path, monkeypatch) -> None:
     store, owner = _setup(tmp_path)
     scope = store._account_scope(owner)
     # The ONLY case that ever asked for the lock: a file with no column yet.
-    with sqlite3.connect(state_db_path(tmp_path)) as db:
+    with closing(sqlite3.connect(state_db_path(tmp_path))) as db, db:
         db.execute("DROP TABLE screening_breaker")
         db.execute(_PRE_CHANGE_BREAKER_DDL)
         db.execute("INSERT INTO screening_breaker VALUES (?,?,?,?)", (scope, 2, 1e12, 100.0))
@@ -1839,3 +1840,92 @@ def test_a_sender_pinned_breaker_never_yields_an_unscreened_deliver(tmp_path, mo
     for index in (1, 2, 3):
         decision = store.work_scope_decision(owner, f"bmsg_p{index}")
         assert decision is not None and decision["hold_code"] == "screening_failed"
+
+
+# -- write-once fix PR-2 (2026-11-24): failover + moved revision, end to end -----
+
+
+def _request_item_cycle(tmp_path: Path, owner: Any) -> Any:
+    raw = _consent_status(owner, {"version": "bridge_consent_v1", "text": "v1 consent"})
+    verified = _scheduler.VerifiedStatus(_scheduler._VERIFIED_TOKEN, raw)
+    item = _item(message_id="bmsg_1")
+    item["message"]["type"] = "request"
+    item["message"]["request"] = {"state": "pending"}
+
+    async def fetch() -> Any:
+        return verified
+
+    return asyncio.run(
+        _scheduler.run_screening_cycle(
+            config_dir=tmp_path,
+            owner=owner,
+            items=[item],
+            auth_store=None,
+            status_fetcher=fetch,
+        )
+    )
+
+
+def test_a_failover_allow_under_a_moved_revision_is_superseded_and_delivers(
+    tmp_path, monkeypatch
+) -> None:
+    """The 27 stuck holds, reproduced through the real chain: hop 1 allowed
+    under the chained policy's revision; the chain then changed (revision moved)
+    and the re-screen is served by the default model. Before PR-2 the commit
+    refused ``write_once_conflict`` (served model differs) and every later fence
+    refused the stale revision; now the live allow supersedes the stale one and
+    the request-delivery stamp and envelope re-validation both pass."""
+
+    store, owner = _setup(tmp_path)
+    _config(tmp_path, chain=["deepseek/deepseek-flash"])
+    _install_wire(
+        monkeypatch, _Wire({"gpt-5.4": ("fail", 503), "deepseek-flash": ("reply", DELIVER)})
+    )
+    first = _request_item_cycle(tmp_path, owner)
+    assert first.disposition == "deliver" and first.receipt.model == "deepseek-flash"
+    _policy, prior = _policy_and_receipt(tmp_path, owner)
+
+    _config(tmp_path, chain=None)  # the chain edit moves the admission revision
+    wire = _Wire({"gpt-5.4": ("reply", DELIVER)})
+    _install_wire(monkeypatch, wire)
+    second = _request_item_cycle(tmp_path, owner)
+    assert wire.guard_entries == ["gpt-5.4"]  # a real re-screen, one send
+    assert second.disposition == "deliver" and second.receipt.model == "gpt-5.4"
+
+    policy, head = _policy_and_receipt(tmp_path, owner)
+    assert head["model"] == "gpt-5.4" and head["admission_revision"] == policy["revision"]
+    assert prior["admission_revision"] != policy["revision"]
+    history = _rows(
+        tmp_path,
+        "SELECT model, admission_revision, created_at, reason FROM screening_receipt_history",
+    )
+    assert history == [
+        (
+            "deepseek-flash",
+            prior["admission_revision"],
+            prior["created_at"],
+            "live_allow_supersedes_stale_allow",
+        )
+    ]
+    store.update_designated_session(owner, "sess_1")
+    store.claim(owner, "bmsg_1", "sess_1", "tok-1", time.time() + 300)
+    envelope = store.write_screened_request_delivery(
+        owner,
+        delivery_ref="dref_1",
+        message_id="bmsg_1",
+        designated_session="sess_1",
+        display_digest="d" * 64,
+        body_sha256=head["body_sha256"],
+        claim_token="tok-1",
+        request={
+            "thread_id": "bth_1",
+            "message_kind": "request",
+            "request_state": "pending",
+            "sender_account_id": "acc_sender1",
+            "sender_endpoint_id": "bep_s",
+            "recipient_account_id": owner.account_id,
+            "recipient_endpoint_id": owner.endpoint_id,
+        },
+    )
+    assert envelope["model"] == "gpt-5.4"
+    assert store.verify_original_envelope_current(owner, envelope) == ("", "")

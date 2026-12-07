@@ -524,7 +524,7 @@ async def heartbeat_loop(publisher: session_registry.RecordPublisher) -> None:
     while True:
         await asyncio.sleep(HEARTBEAT_INTERVAL_S)
         try:
-            publisher.heartbeat()
+            await asyncio.to_thread(publisher.heartbeat)
         except Exception:  # noqa: BLE001 — a missed beat is self-healing
             continue
 

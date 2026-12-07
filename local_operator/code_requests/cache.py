@@ -52,6 +52,9 @@ network is.
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
+import heapq
 import json
 import logging
 import os
@@ -60,9 +63,10 @@ import threading
 import time
 from collections import OrderedDict
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any, Iterable, Iterator, Mapping
 from urllib.parse import quote
 
+from local_operator.atomic_files import atomic_write_text
 from local_operator.code_requests.adapters.base import FetchOutcome
 from local_operator.code_requests.refs import Ref
 
@@ -72,8 +76,9 @@ logger = logging.getLogger(__name__)
 #: (treated as absent) rather than misread.
 ENTRY_SCHEMA = 1
 
-#: Per-host memory LRU size (design §D.2).
-MEM_ENTRIES_PER_HOST = 256
+#: Per-host memory LRU size (raised from 256 so heavy 1,000+ ref sessions do
+#: not thrash at 100% miss rate across repeated GETs).
+MEM_ENTRIES_PER_HOST = 4096
 
 #: The entry bound: comments are trimmed to at most this many convention
 #: comments of at most COMMENT_BODY_MAX each, which keeps a normal entry well
@@ -84,10 +89,16 @@ COMMENT_BODY_MAX = 4 * 1024
 ENTRY_SERIALIZED_MAX = 256 * 1024
 
 #: TTLs (seconds), design §D.3. GitHub's own Cache-Control is max-age=60 and
-#: is where the 60 comes from; GitLab's 90 s is the design's answer to its
-#: 304s costing quota.
+#: is where the 60 comes from; GitLab's and Gitea/Forgejo's 90 s answer their
+#: non-free conditional checks and community-hosted limits.
 TTL_OPEN_PENDING_GITHUB_S = 60.0
 TTL_OPEN_PENDING_GITLAB_S = 90.0
+TTL_OPEN_PENDING_GITEA_S = 90.0
+_TTL_OPEN_PENDING_BY_FORGE: dict[str, float] = {
+    "github": TTL_OPEN_PENDING_GITHUB_S,
+    "gitlab": TTL_OPEN_PENDING_GITLAB_S,
+    "gitea": TTL_OPEN_PENDING_GITEA_S,
+}
 TTL_OPEN_SETTLED_S = 5 * 60.0
 TTL_SETTLED_S = 24 * 3600.0
 
@@ -142,6 +153,97 @@ def dirty_path(config_dir: str | Path, session_id: str) -> Path:
 # ---------------------------------------------------------------------------
 
 _MEMORY: dict[str, "OrderedDict[str, dict[str, Any]]"] = {}
+#: Bounded per-host negative cache for missing/unreadable disk entries,
+#: validated by the host cache directory's ``st_mtime_ns`` so any cross-process
+#: write invalidates misses immediately without re-statting every missing file.
+#: Storing the bucket's directory ``st_mtime_ns`` in ``_MISSING_MTIME`` lets an
+#: in-process ``write_entry`` advance the stamp in O(1) without invalidating
+#: unrelated missing refs in the same host directory.
+_MISSING: dict[tuple[str, str], "OrderedDict[str, int]"] = {}
+_MISSING_MTIME: dict[tuple[str, str], int] = {}
+_DIR_MTIME_BATCH: contextvars.ContextVar[dict[str, int] | None] = contextvars.ContextVar(
+    "code_requests_dir_mtime_batch", default=None
+)
+
+
+@contextlib.contextmanager
+def batch_dir_mtimes() -> Iterator[None]:
+    """Coalesce repeated ``host_dir.stat()`` lookups within one view/plan call."""
+    existing = _DIR_MTIME_BATCH.get()
+    if existing is not None:
+        yield
+        return
+    token = _DIR_MTIME_BATCH.set({})
+    try:
+        yield
+    finally:
+        _DIR_MTIME_BATCH.reset(token)
+
+
+def _host_dir_mtime_ns(host_dir: Path, *, use_batch: bool = True) -> int:
+    batch = _DIR_MTIME_BATCH.get() if use_batch else None
+    key = str(host_dir) if batch is not None else ""
+    if batch is not None and key in batch:
+        return batch[key]
+    try:
+        value = host_dir.stat().st_mtime_ns
+    except OSError:
+        value = -1
+    if batch is not None:
+        batch[key] = value
+    return value
+
+
+def _missing_get(host_dir: Path, host: str, key: str, dir_mtime_ns: int) -> bool:
+    bucket_key = (str(host_dir), host)
+    with _LOCK:
+        if _MISSING_MTIME.get(bucket_key) != dir_mtime_ns:
+            _MISSING.pop(bucket_key, None)
+            _MISSING_MTIME.pop(bucket_key, None)
+            return False
+        bucket = _MISSING.get(bucket_key)
+        if bucket is None or key not in bucket:
+            return False
+        bucket.move_to_end(key)
+        return True
+
+
+def _missing_put(host_dir: Path, host: str, key: str, dir_mtime_ns: int) -> None:
+    bucket_key = (str(host_dir), host)
+    with _LOCK:
+        if _MISSING_MTIME.get(bucket_key) != dir_mtime_ns:
+            _MISSING[bucket_key] = OrderedDict()
+            _MISSING_MTIME[bucket_key] = dir_mtime_ns
+        bucket = _MISSING.setdefault(bucket_key, OrderedDict())
+        bucket[key] = dir_mtime_ns
+        bucket.move_to_end(key)
+        while len(bucket) > MEM_ENTRIES_PER_HOST:
+            bucket.popitem(last=False)
+
+
+def _missing_drop(host_dir: Path, host: str, key: str) -> None:
+    bucket_key = (str(host_dir), host)
+    with _LOCK:
+        bucket = _MISSING.get(bucket_key)
+        if bucket is not None:
+            bucket.pop(key, None)
+
+
+def _missing_invalidate_host(host_dir: Path, host: str) -> None:
+    """Drop the negative-cache bucket for ``host_dir`` after a write attempt.
+
+    We intentionally do NOT fast-forward ``_MISSING_MTIME`` across an unlocked
+    disk write: a sibling process writing another ref inside the write window
+    (or creating ``host_dir`` when it did not exist) would be hidden until the
+    next directory mutation.
+    """
+    bucket_key = (str(host_dir), host)
+    with _LOCK:
+        _MISSING.pop(bucket_key, None)
+        _MISSING_MTIME.pop(bucket_key, None)
+    batch = _DIR_MTIME_BATCH.get()
+    if batch is not None:
+        batch.pop(str(host_dir), None)
 
 
 def _memory_get(host: str, key: str) -> dict[str, Any] | None:
@@ -174,28 +276,37 @@ def _read_json(path: Path) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
-def _write_json(path: Path, payload: Mapping[str, Any]) -> bool:
-    """Atomic write (pid-suffixed temp + replace). False when it could not land."""
+def _write_text(path: Path, text: str) -> bool:
+    """Atomic text write (per-write temp + replace). False when it could not land."""
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-        with tmp.open("w", encoding="utf-8") as handle:
-            json.dump(payload, handle, separators=(",", ":"))
-        os.replace(tmp, path)
+        atomic_write_text(path, text, hidden=True)
         return True
     except OSError:
         logger.debug("could not write code-request cache entry %s", path, exc_info=True)
         return False
 
 
+def _write_json(path: Path, payload: Mapping[str, Any]) -> bool:
+    """Atomic write (per-write temp + replace). False when it could not land."""
+    return _write_text(path, json.dumps(payload, separators=(",", ":")))
+
+
 def read_entry(config_dir: str | Path, ref: Ref) -> dict[str, Any] | None:
-    """One ref's entry: memory first, then disk (which fills memory back)."""
+    """One ref's entry: memory first, then negative cache, then disk."""
     in_memory = _memory_get(ref.host, ref.key)
     if in_memory is not None and in_memory.get("schema") == ENTRY_SCHEMA:
         return in_memory
-    data = _read_json(entry_path(config_dir, host=ref.host, project=ref.project, number=ref.number))
-    if data is None or data.get("schema") != ENTRY_SCHEMA:
+    path = entry_path(config_dir, host=ref.host, project=ref.project, number=ref.number)
+    host_dir = path.parent
+    dir_mtime_ns = _host_dir_mtime_ns(host_dir)
+    if _missing_get(host_dir, ref.host, ref.key, dir_mtime_ns):
         return None
+    data = _read_json(path)
+    if data is None or data.get("schema") != ENTRY_SCHEMA:
+        _missing_put(host_dir, ref.host, ref.key, dir_mtime_ns)
+        return None
+    _missing_drop(host_dir, ref.host, ref.key)
     _memory_put(data, host=ref.host, key=ref.key)
     return data
 
@@ -204,12 +315,48 @@ def write_entry(config_dir: str | Path, entry: Mapping[str, Any], *, ref: Ref) -
     """Bound, persist and memoize one entry. Disk first, memory second."""
     prepared = dict(entry)
     prepared["schema"] = ENTRY_SCHEMA
-    prepared = _bound(prepared)
-    ok = _write_json(
-        entry_path(config_dir, host=ref.host, project=ref.project, number=ref.number), prepared
-    )
+    prepared, serialized = _bound_serialized(prepared)
+    path = entry_path(config_dir, host=ref.host, project=ref.project, number=ref.number)
+    ok = _write_text(path, serialized) if serialized is not None else _write_json(path, prepared)
+    if ok:
+        _missing_invalidate_host(path.parent, ref.host)
+    else:
+        _missing_drop(path.parent, ref.host, ref.key)
+        batch = _DIR_MTIME_BATCH.get()
+        if batch is not None:
+            batch.pop(str(path.parent), None)
     _memory_put(prepared, host=ref.host, key=ref.key)
     return ok
+
+
+def _bound_serialized(entry: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
+    """Bound ``entry`` and return its serialized JSON to avoid a second ``json.dumps``."""
+    pieces = entry.get("pieces")
+    if isinstance(pieces, dict):
+        for name, value in list(pieces.items()):
+            if isinstance(value, list):
+                pieces[name] = _trim_comments(value)
+    try:
+        serialized = json.dumps(entry, separators=(",", ":"))
+    except (TypeError, ValueError):
+        return entry, None
+    if len(serialized) <= ENTRY_SERIALIZED_MAX:
+        return entry, serialized
+    # Last-resort bound: drop the body of every comment but keep the parsed
+    # lanes (which is what the surfaces render). A reader that wanted the
+    # bodies gets the note instead of a blown entry.
+    pieces = entry.get("pieces")
+    if isinstance(pieces, dict):
+        for name, value in pieces.items():
+            if isinstance(value, list):
+                pieces[name] = [
+                    {**item, "body": ""} if isinstance(item, Mapping) else item for item in value
+                ]
+        entry["comments_truncated"] = True
+    try:
+        return entry, json.dumps(entry, separators=(",", ":"))
+    except (TypeError, ValueError):
+        return entry, None
 
 
 def _bound(entry: dict[str, Any]) -> dict[str, Any]:
@@ -223,29 +370,8 @@ def _bound(entry: dict[str, Any]) -> dict[str, Any]:
     This is what keeps a normal entry far under :data:`ENTRY_SERIALIZED_MAX`;
     the last-resort pass below is for a pathological thread, not routine work.
     """
-    pieces = entry.get("pieces")
-    if isinstance(pieces, dict):
-        for name, value in list(pieces.items()):
-            if isinstance(value, list):
-                pieces[name] = _trim_comments(value)
-    try:
-        size = len(json.dumps(entry, separators=(",", ":")))
-    except (TypeError, ValueError):
-        return entry
-    if size <= ENTRY_SERIALIZED_MAX:
-        return entry
-    # Last-resort bound: drop the body of every comment but keep the parsed
-    # lanes (which is what the surfaces render). A reader that wanted the
-    # bodies gets the note instead of a blown entry.
-    pieces = entry.get("pieces")
-    if isinstance(pieces, dict):
-        for name, value in pieces.items():
-            if isinstance(value, list):
-                pieces[name] = [
-                    {**item, "body": ""} if isinstance(item, Mapping) else item for item in value
-                ]
-        entry["comments_truncated"] = True
-    return entry
+    bounded, _serialized = _bound_serialized(entry)
+    return bounded
 
 
 def _trim_comments(items: list[Any]) -> list[dict[str, Any]]:
@@ -322,7 +448,7 @@ def ttl_seconds(entry: Mapping[str, Any] | None, *, forge: str) -> float | None:
     ci = entry.get("ci")
     ci_status = str(ci.get("status") or "") if isinstance(ci, Mapping) else ""
     if ci_status == "pending":
-        return TTL_OPEN_PENDING_GITLAB_S if forge == "gitlab" else TTL_OPEN_PENDING_GITHUB_S
+        return _TTL_OPEN_PENDING_BY_FORGE.get(forge, TTL_OPEN_PENDING_GITHUB_S)
     return TTL_OPEN_SETTLED_S
 
 
@@ -537,11 +663,14 @@ def _reset_for_tests() -> None:
     global _SWEPT_AT, _SWEEP_CURSOR
     with _LOCK:
         _MEMORY.clear()
+        _MISSING.clear()
+        _MISSING_MTIME.clear()
+        _SWEPT_AT = 0.0
+        _SWEEP_CURSOR = 0
+        _SWEEP_HOST_CURSORS.clear()
     _COOLING.clear()
     _COOLING_STEP.clear()
     _KEY_BACKOFF.clear()
-    _SWEPT_AT = 0.0
-    _SWEEP_CURSOR = 0
 
 
 # ---------------------------------------------------------------------------
@@ -553,8 +682,12 @@ _SWEPT_AT = 0.0
 #: The rotating walk's resume point: the INDEX of the host the next sweep
 #: starts at. A store holding more files than :data:`_SWEEP_LIMIT` visits a
 #: different prefix each pass rather than the same one forever (review round
-#: 1, F10). Module state, like the throttle maps.
+#: 1, F10). Module state guarded by :data:`_LOCK`.
 _SWEEP_CURSOR = 0
+#: Per-host filename cursor (``str(host_dir) -> last_visited_name``) so a single
+#: host with more entries than :data:`_SWEEP_LIMIT` (e.g. ``github.com`` with
+#: 15k cached PR files) advances through its full directory across passes.
+_SWEEP_HOST_CURSORS: dict[str, str] = {}
 
 
 def sweep(
@@ -563,60 +696,95 @@ def sweep(
     """Remove entries untouched for :data:`SWEEP_AGE_S`, at most hourly.
 
     Bounded on purpose: the walk stops after :data:`_SWEEP_LIMIT` files so a
-    pathological store cannot make a routine fetch pay a full-tree scan. The
-    sweep is an optimisation; skipping files is always safe — and because the
-    walk ROTATES its starting host, a store over the limit still gets every
-    host visited across passes (the cursor resumes past the host the limit
-    fired in). One caveat: a single host holding more than ``_SWEEP_LIMIT``
-    files is re-entered from its start each pass, so its tail is reached only
-    if it shrinks; that is accepted — the alternative is per-host cursors for
-    a store shape no session has shown.
+    pathological store cannot make a routine fetch pay a full-tree scan. Uses
+    ``os.scandir`` (zero ``stat()`` calls on top-level ``.json`` scan caches or
+    skipped entries) and tracks both a rotating host cursor and a per-host
+    filename resume cursor so single hosts larger than :data:`_SWEEP_LIMIT` are
+    still swept end-to-end across passes.
     """
     global _SWEPT_AT, _SWEEP_CURSOR
     moment = time.time() if now is None else now
-    if moment - _SWEPT_AT < min_interval_s:
-        return 0
-    _SWEPT_AT = moment
+    with _LOCK:
+        if moment - _SWEPT_AT < min_interval_s:
+            return 0
+        _SWEPT_AT = moment
+        cursor_snapshot = _SWEEP_CURSOR
+        host_cursors = dict(_SWEEP_HOST_CURSORS)
+    limit = max(0, int(_SWEEP_LIMIT))
     removed = 0
     seen = 0
     root = fetch_dir(config_dir)
     try:
-        hosts = sorted(
-            (item for item in root.iterdir() if item.is_dir() and not item.name.startswith(".")),
-            key=lambda item: item.name,
-        )
+        with os.scandir(root) as it:
+            hosts = sorted(
+                entry.name
+                for entry in it
+                if not entry.name.startswith(".") and entry.is_dir(follow_symlinks=False)
+            )
     except OSError:
         return 0
     if not hosts:
         return 0
-    start = _SWEEP_CURSOR % len(hosts)
-    for offset, host_dir in enumerate(hosts[start:] + hosts[:start]):
+    start = cursor_snapshot % len(hosts)
+    next_cursor = (start + len(hosts)) % len(hosts)
+    cursor_updates: dict[str, str | None] = {}
+    for offset, host_name in enumerate(hosts[start:] + hosts[:start]):
+        host_dir = root / host_name
+        host_key = str(host_dir)
+        resume_after = host_cursors.get(host_key, "")
+        remaining = limit - seen
         try:
-            files = list(host_dir.iterdir())
+            with os.scandir(host_dir) as it:
+                if remaining <= 0:
+                    # Mirror the exact limit-hit semantics when entering a non-empty host.
+                    if any(entry.name > resume_after for entry in it):
+                        next_cursor = (start + offset + 1) % len(hosts)
+                        break
+                    if resume_after:
+                        cursor_updates[host_key] = None
+                    continue
+                selected = heapq.nsmallest(
+                    remaining + 1,
+                    (entry for entry in it if entry.name > resume_after),
+                    key=lambda entry: entry.name,
+                )
         except OSError:
             continue
-        for path in files:
+        has_more = len(selected) > remaining
+        batch = selected[:remaining]
+        for entry in batch:
             seen += 1
-            if seen > _SWEEP_LIMIT:
-                # Resume PAST the host the limit fired in: the prefix already
-                # walked this pass is not re-walked next pass.
-                _SWEEP_CURSOR = (start + offset + 1) % len(hosts)
-                return removed
             try:
-                stat = path.stat()
+                st = entry.stat(follow_symlinks=False)
             except OSError:
                 continue
-            if moment - stat.st_mtime > SWEEP_AGE_S:
+            if moment - st.st_mtime > SWEEP_AGE_S:
                 try:
-                    path.unlink()
+                    Path(entry.path).unlink()
                     removed += 1
                 except OSError:
                     continue
-    _SWEEP_CURSOR = (start + len(hosts)) % len(hosts)
+        if has_more:
+            if batch:
+                cursor_updates[host_key] = batch[-1].name
+            # Resume PAST the host the limit fired in so other hosts still get a
+            # turn; when rotation returns here, ``cursor_updates`` resumes past
+            # ``batch[-1].name``.
+            next_cursor = (start + offset + 1) % len(hosts)
+            break
+        if resume_after:
+            cursor_updates[host_key] = None
+    with _LOCK:
+        _SWEEP_CURSOR = next_cursor
+        for host_key, marker in cursor_updates.items():
+            if marker is None:
+                _SWEEP_HOST_CURSORS.pop(host_key, None)
+            else:
+                _SWEEP_HOST_CURSORS[host_key] = marker
     return removed
 
 
-_SWEEP_LIMIT = 2000
+_SWEEP_LIMIT = 500
 
 
 __all__ = [

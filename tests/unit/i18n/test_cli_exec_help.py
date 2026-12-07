@@ -315,7 +315,10 @@ def test_extracted_sites_ratchet_without_activating_legacy_cli(i18n_check):
     # is now DERIVED (no slack: ceiling == live count) plus a never-rises bound
     # -- the pin's real meaning, without the chain.
     entries = i18n_check.load_allowlist(i18n_check.ALLOWLIST)
-    scanned = i18n_check.scan_tree(i18n_check.REPO)
+    # Scan only ``local_operator/cli.py`` rather than walking all 1,683 files
+    # in ``REPO``: the assertion below only inspects ``local_operator/cli.py``.
+    cli_source = (i18n_check.REPO / "local_operator/cli.py").read_text(encoding="utf-8")
+    scanned = {"local_operator/cli.py": i18n_check.scan_source("local_operator/cli.py", cli_source)}
     live = i18n_check._counts(scanned, entries).get("local_operator/cli.py", 0)
     assert baseline["files"]["local_operator/cli.py"] == live, (
         baseline["files"]["local_operator/cli.py"],

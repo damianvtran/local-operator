@@ -23,6 +23,7 @@ import asyncio
 import os
 import re
 import subprocess
+import sys
 import time
 import uuid
 from dataclasses import dataclass
@@ -1564,9 +1565,15 @@ async def _spool_quiet_note(
     NO history is refused by the caller, so nothing here can become the opening
     row of a conversation nobody started.
     """
+    from local_operator.guard.session_scope import is_session_sealed
     from local_operator.session.runtime.inbox import InboxLine, append_inbox
 
-    directory = config_dir() / "sessions" / session_id
+    root = config_dir()
+    if is_session_sealed(root, session_id):
+        raise RuntimeError(
+            "this Guard work session is finished and read-only; no further messages may be spooled"
+        )
+    directory = root / "sessions" / session_id
     written = await asyncio.to_thread(
         append_inbox,
         directory,
@@ -1799,6 +1806,14 @@ async def deliver_peer_message_outcome(
         message_id = mint_peer_message_id()
     elif not valid_peer_message_id(message_id):
         raise ValueError("invalid peer message id")
+    # Durable one-way Guard work seal (MAJOR-2): refuse peer delivery (live or cold)
+    # to any session sealed read-only after Finish.
+    from local_operator.guard.session_scope import is_session_sealed
+
+    if is_session_sealed(config_dir(), session_id):
+        raise RuntimeError(
+            "this Guard work session is finished and read-only; start a new session to continue"
+        )
     if record is not None:
         # The unengaged gate, at this layer as well as in resolution: a caller
         # can bypass resolution (a hand-built record, a future entry point).
@@ -2292,20 +2307,53 @@ def validate_peer_body(text: str) -> "str | None":
 #: Bounded so a pathological tree cannot turn identity lookup into a walk, and
 #: because a session more than a few hops up is not plausibly the sender.
 _ANCESTRY_MAX_HOPS = 8
+_PROC_ROOT = Path("/proc")
+
+
+def _linux_proc_parent_pid(pid: int, *, proc_root: Path = _PROC_ROOT) -> "int | None":
+    """Read PPID from ``/proc/<pid>/stat`` on Linux without spawning ``ps``.
+
+    Per ``proc(5)``, field 2 (``comm``) is parenthesized and may itself contain
+    spaces, newlines, or ``)``. Splitting after the *last* ``)`` yields
+    ``fields[0] == state`` and ``fields[1] == ppid``.
+    """
+    try:
+        raw = (proc_root / str(pid) / "stat").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    rparen = raw.rfind(")")
+    if rparen < 0:
+        return None
+    fields = raw[rparen + 1 :].split()
+    if len(fields) < 2:
+        return None
+    try:
+        parent = int(fields[1])
+    except ValueError:
+        return None
+    return parent if parent > 0 else None
 
 
 def _parent_pid(pid: int) -> "int | None":
     """The parent of ``pid``, or ``None`` when it cannot be determined.
 
-    Uses ``ps`` because it is the one answer available on both macOS and Linux
-    without a dependency; ``/proc`` does not exist on macOS and ``psutil`` is not
-    a hard requirement of this package. Every failure mode (no such process, a
-    ``ps`` that is missing or slow, unparseable output) degrades to ``None``,
-    which simply ends the walk — identity is advisory and must never block a
-    send.
+    Uses ``os.getppid()`` for the current process, reads ``/proc/<pid>/stat``
+    directly on Linux when procfs is mounted (avoiding up to 8 ``ps`` forks per
+    ancestry walk on TUI/CLI startup and keeping pure Linux unit tests free of
+    spurious subprocess spawns), and falls back to ``ps`` on macOS or hosts
+    without procfs. Every failure mode degrades to ``None``, which simply ends
+    the walk — identity is advisory and must never block a send.
     """
     if pid <= 1:
         return None
+    if pid == os.getpid():
+        ppid = os.getppid()
+        return ppid if ppid > 0 else None
+    # Use `os.path.isfile` rather than `Path.is_file()` so EACCES/EPERM on a
+    # hardened procfs (`/proc/self` unreadable) degrades cleanly to the `ps`
+    # fallback instead of raising PermissionError out of `_parent_pid`.
+    if sys.platform.startswith("linux") and os.path.isfile(_PROC_ROOT / "self" / "stat"):
+        return _linux_proc_parent_pid(pid, proc_root=_PROC_ROOT)
     try:
         out = subprocess.run(
             ["ps", "-o", "ppid=", "-p", str(pid)],

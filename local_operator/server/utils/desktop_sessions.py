@@ -49,7 +49,11 @@ from local_operator.harness.jobs import TRAJECTORY_SEQ_KEY
 # every existing caller and test stays put; there is ONE definition, in the
 # host-free module (see its docstring).
 from local_operator.harness.rows import visible_transcript_rows  # noqa: F401
-from local_operator.harness.types import ModelSpec, SupplementProgressEvent
+from local_operator.harness.types import (
+    HistoryDeltaEvent,
+    ModelSpec,
+    SupplementProgressEvent,
+)
 from local_operator.i18n.keys import wire_errors_desktop as _wd
 from local_operator.resume import (
     ORIGIN_AGENT_CONFIG,
@@ -64,17 +68,16 @@ from local_operator.resume import (
 )
 from local_operator.server.models.desktop_sessions import AdmissionStatus, MoveReceipt
 from local_operator.server.retire import RETIRING_MESSAGE, DaemonRetiring
+from local_operator.server.utils.attention_coordinator import AttentionCoordinator
+from local_operator.server.utils.executors import run_interactive
 
 # The derived per-session index behind the checkpoint rail (design D1/D8/D9):
 # one module owns the scan, its cache and its invalidation, and this adapter is
 # only the door. Imported as a module so tests can drive its decision paths off
 # the bridge without a second seam.
-from local_operator.session import (
-    index_read_model,
-    open_trace,
-    transcript_find,
-    transcript_index,
-)
+from local_operator.session import compression, index_read_model, open_trace
+from local_operator.session import row_clip as _row_clip
+from local_operator.session import transcript_find, transcript_index
 
 # The pin store is the sidebar's OWN module, reused rather than re-implemented —
 # for the reason the `move_targets` import above cites, which is also that
@@ -96,7 +99,11 @@ from local_operator.session.attached import (
     AttachedSession,
 )
 from local_operator.session.attachments import ATTACHMENTS_DIRNAME, AttachmentStore
-from local_operator.session.attention import AttentionStore, acknowledge_session_receipt
+from local_operator.session.attention import (
+    BULK_RECEIPT_SESSION_ID_RE,
+    AttentionStore,
+    acknowledge_session_receipt,
+)
 from local_operator.session.catalog import (
     DECORATION_ATTENTION,
     CatalogueScope,
@@ -105,6 +112,14 @@ from local_operator.session.catalog import (
 )
 from local_operator.session.cleanup import delete_session
 from local_operator.session.cold_model import resolve_birth_effort
+from local_operator.session.condensed_reader import (
+    CONDENSED_DEFAULT_LIMIT,
+    CONDENSED_MAX_LIMIT,
+    SPAN_DEFAULT_LIMIT,
+    SPAN_DEFAULT_MAX_BYTES,
+    read_condensed_page,
+    read_history_span,
+)
 
 # The merge taxonomy the subscriber fold shares with the runtime's own queue
 # fold. Imported from the zero-import leaf module rather than re-spelled here:
@@ -124,6 +139,7 @@ from local_operator.session.frontend_state import (
     job_trajectory_wire_value,
     sync_wire_payload,
 )
+from local_operator.session.inline_ui import inline_ui_opt_in
 from local_operator.session.last_user import last_user_at
 from local_operator.session.model_selection import session_uses_test_hosting
 from local_operator.session.open_frame import (
@@ -139,6 +155,7 @@ from local_operator.session.open_frame import (
     page_seq_bounds,
     paintable,
     served_bytes,
+    strip_entry,
     tail_head_reachable,
 )
 from local_operator.session.page_cache import load_transcript_page
@@ -157,15 +174,29 @@ from local_operator.session.retention import (
 from local_operator.session.row_clip import (
     bound_history_entries,
     canonical_row_bytes,
+    clip_row,
     resolve_ref,
     row_range,
 )
 from local_operator.session.runtime import registry
+from local_operator.session.runtime.inline_ui_egress import (
+    _MAX_SIDECAR_BYTES as _MAX_INLINE_UI_SIDECAR_BYTES,
+)
+from local_operator.session.runtime.inline_ui_egress import (
+    InlineUiEvents,
+    attach_journal_inline_ui,
+    journal_inline_ui,
+    without_desktop_inline_ui,
+)
 from local_operator.session.runtime.types import JOURNAL_ORDER_EVENT
 from local_operator.session.session_search import search_store
 from local_operator.session.temporary import RowProjector as _TemporaryRows
 from local_operator.session.transcript import (
+    TRANSCRIPT_FILENAME,
+    _page_source_signature,
     custom_type_proven_absent,
+    read_appended_entries_since,
+    read_appended_messages_since,
     read_entry_by_id,
     read_latest_custom,
     validate_page_request,
@@ -255,6 +286,14 @@ RESYNC_MARKER = "resync"
 MERGE_CAP_BYTES = 1 << 20
 SUBSCRIBER_COUNT = 32
 BRIDGE_COUNT = 64
+#: How long a BACKGROUND read that would cold-build a bridge yields to an
+#: interactive ``/events`` open still building its first frame, before it runs
+#: anyway. See :meth:`DesktopSessions.hold_interactive_open` for the measurement.
+#: The bound exists so a nonstop run of clicks (or a leaked hold) can only
+#: DELAY a background reader, never starve it: the 12 traced opens on v0.113.1
+#: took 7-2889 ms entry->snapshot (median 643), so 2 s covers all but the one
+#: open that was itself stretched by the contention this removes.
+INTERACTIVE_ADMISSION_WAIT_S = 2.0
 
 #: How long a READ waits for its attach when the conversation is ANOTHER DEVICE'S.
 #:
@@ -382,6 +421,22 @@ WATCH_TTL = 45.0
 #: rather than a convention.
 RECONNECT_DWELL_S = 20.0
 
+#: Bounded passive live bridge residency for switched-away LOCAL sessions whose
+#: runtime is already attached (``not remote.is_cold``).
+#:
+#: After ``RECONNECT_DWELL_S`` expires, the dwelling subscription is popped and
+#: ``refresh_watch()`` drops ``visible`` and ``can_notify`` to ``False`` so the
+#: bridge NEVER holds the desktop watch lease or pins an idle runtime alive.
+#: Retaining the passive ``AttachedSession`` socket and bridge epoch for up to
+#: 5 minutes lets tab revisits reuse the live state and replay ring buffer
+#: (enabling zero-snapshot ``delta_resume=1``) while staying evictable under
+#: ``BRIDGE_COUNT`` LRU pressure. Disabled whenever ``RECONNECT_DWELL_S <= 0``.
+PASSIVE_LIVE_DWELL_S = 300.0
+
+#: Maximum unread journal suffix scanned to bridge a ``[cold_snapshot, bind]``
+#: gap or same-inode append during snapshot assembly.
+COLD_GAP_MAX_BYTES: Final = 4 * 1024 * 1024
+
 #: How often the dwell re-reads the module clock before it lets go.
 #:
 #: The dwell is deadline-driven rather than one ``asyncio.sleep`` precisely so
@@ -424,6 +479,14 @@ _LEASE_WARM_POLL_S = 1.0
 #: refresh keeps going and publishes an ``attention`` frame when it lands.
 ATTENTION_SNAPSHOT_WAIT_S = 0.05
 
+#: One metadata observation, not a second tail read. Give a contended executor
+#: a small slice of the first-frame budget; when it misses, use the ordinary
+#: cursorless repair rather than holding this or any other pane on filesystem IO.
+#: The slice is counted from the moment the concurrent wire build FINISHES, not
+#: from when both start (``_OpeningHistoryCut.settle``): it bounds how long the
+#: probe may delay the frame, never how long the build may take.
+OPENING_CUT_WAIT_S = 0.035
+
 #: Worker threads that build desktop snapshot frames (the canonical-state clone
 #: plus ``sync_wire_payload``) OFF the serving event loop.
 #:
@@ -435,7 +498,7 @@ ATTENTION_SNAPSHOT_WAIT_S = 0.05
 #: workers keep two different sessions' opens independent while bounding the
 #: GIL share a burst of opens can take from the loop; opens of the SAME state
 #: coalesce onto one build (``DesktopSessionBridge._wire_state_off_loop``).
-SNAPSHOT_BUILD_WORKERS: Final = 2
+SNAPSHOT_BUILD_WORKERS: Final = 4
 _snapshot_executor: concurrent.futures.ThreadPoolExecutor | None = None
 
 
@@ -499,6 +562,92 @@ class _WireCapture:
     attention: dict[str, Any]
 
 
+@dataclass(slots=True)
+class _ColdSnapshotCut:
+    """Durable transcript watermark captured when a cold snapshot is served.
+
+    When the local facade later finishes binding (``cold: true -> false``), the
+    bridge reads only ``[offset, EOF)`` on the same inode (bounded by
+    :data:`COLD_GAP_MAX_BYTES`) so rows persisted during ``[cold_snapshot, bind]``
+    are emitted once as a ``HistoryDeltaEvent`` instead of silently dropped.
+    """
+
+    ino: int | None
+    offset: int
+    painted_ids: set[str] = field(default_factory=set)
+    # Subset of ``painted_ids`` that THIS bridge seeded into
+    # ``remote._message_events``. Tracked separately so intersecting a second
+    # viewer's cold snapshot removes any ID no longer common to all waiting
+    # cold viewers without touching IDs emitted by live events.
+    seeded_ids: set[str] = field(default_factory=set)
+
+
+@dataclass(slots=True)
+class _OpeningHistoryCut:
+    """Request-local source of the page, never a bridge cache or a wire field."""
+
+    signature: tuple[int, int, float] | None = None
+    source_is_plain: bool | None = None
+    archive_generation: compression.ArchiveGeneration | None = None
+    attempted: bool = False
+    absent: bool = False
+    appended_size: int | None = None
+
+    def invalidated(self, directory: Path) -> bool:
+        """Recheck the winning source without resolving or reading a journal."""
+        is_plain = self.source_is_plain is True
+        if not (self.signature if is_plain else self.archive_generation or self.absent):
+            return True  # A raced reader can't certify any returned bodies.
+        try:
+            observed = compression.observe_transcript_source(directory, plain_only=is_plain)
+        except OSError:
+            return True
+        if observed is None:
+            return not self.absent
+        name, current = observed
+        if is_plain:
+            assert self.signature is not None
+            prev_ino, prev_size, _prev_mtime = self.signature
+            if _page_source_signature(current) == self.signature:
+                self.appended_size = None
+                return False
+            # Same-inode append-only growth leaves the read prefix valid; avoid
+            # wiping active streaming panes to ``entries: [], cursor_missing: True``.
+            # Inode swap (atomic replace/compaction), truncation, and same-size
+            # mtime shifts still invalidate fully.
+            if current.st_ino == prev_ino and current.st_size > prev_size:
+                self.appended_size = current.st_size
+                return False
+            return True
+        # A restored plain file or newly preferred codec invalidates the archive.
+        return (name, compression.journal_file_stamp(current)) != self.archive_generation
+
+    def start(self, directory: Path) -> asyncio.Task[bool]:
+        """Begin the off-loop recheck; :meth:`settle` bounds the wait for it."""
+        return asyncio.ensure_future(asyncio.to_thread(self.invalidated, directory))
+
+    @staticmethod
+    async def settle(probe: asyncio.Task[bool]) -> bool:
+        """The probe's verdict, or invalidated when it misses its slice.
+
+        WHY THE CLOCK STARTS HERE, AFTER THE WIRE BUILD. The probe runs beside
+        ``_wire_state_off_loop``, whose dump holds the GIL for hundreds of ms on
+        a large roster (~343 ms at 2,000 jobs, ``_wire_state_of``). A deadline
+        started with the build starved the few-ms stat behind it, so every open
+        of a big session discarded a valid page (``test_desktop_slim_job_rows``
+        open-record cells: ``invalidated`` False, ``check`` timed out). Counting
+        ``OPENING_CUT_WAIT_S`` from the build's end keeps the original bound --
+        the probe never delays the frame by more than that -- without making the
+        verdict depend on roster size. A genuinely stalled probe still falls
+        back (``test_slow_opening_cut_does_not_hold_a_sibling_snapshot``).
+        """
+        try:
+            async with asyncio.timeout(OPENING_CUT_WAIT_S):
+                return await probe
+        except TimeoutError:
+            return True
+
+
 def _wire_state_of(capture: _WireCapture) -> dict[str, Any]:
     """Build the bounded ``FrontendSync`` wire payload from one capture.
 
@@ -516,7 +665,40 @@ def _wire_state_of(capture: _WireCapture) -> dict[str, Any]:
     # triggers them, which is what still reached ``/health`` from the worker).
     # The bytes are identical: ``test_desktop_snapshot_off_loop`` compares the
     # two builds. ``model_copy`` is shallow and builds a new object.
-    state = capture.reference.model_copy(update={"attention": capture.attention})
+    # Pre-slim heavy per-job fields that desktop omits BEFORE Pydantic
+    # serialization so 256+ settled children do not serialize 500-event
+    # trajectories or todos only for slim_desktop_job_rows_in_place to drop them.
+    raw_jobs = capture.reference.jobs
+    if raw_jobs:
+        preslimmed_jobs = [
+            (
+                job.model_copy(
+                    update={
+                        k: v
+                        for k, v in (
+                            ("trajectory", ()),
+                            ("todos", None),
+                            ("descendant_usage", None),
+                            ("attempt_aliases", ()),
+                        )
+                        if getattr(job, k, None)
+                    }
+                )
+                if (
+                    getattr(job, "trajectory", None)
+                    or getattr(job, "todos", None)
+                    or getattr(job, "descendant_usage", None)
+                    or getattr(job, "attempt_aliases", None)
+                )
+                else job
+            )
+            for job in raw_jobs
+        ]
+        state = capture.reference.model_copy(
+            update={"attention": capture.attention, "jobs": preslimmed_jobs}
+        )
+    else:
+        state = capture.reference.model_copy(update={"attention": capture.attention})
     payload = sync_wire_payload(
         FrontendSync(
             epoch=state.epoch,
@@ -581,6 +763,18 @@ DESKTOP_JOB_ROW_KEYS: Final = frozenset(
         "prompt",
         "launch_prompts",
         "launch_message_id",
+        # The subagent composer's four row facts (docs/SUBAGENT_COMPOSER.md
+        # §3.5), read by the child reader's composer (busy spinner, queued
+        # count, send-vs-resume, paused). The ``frontend.update`` delta rows
+        # keep every key (``bound_delta_rows_in_place``), so without these the
+        # OPEN snapshot read ``queued_steers: 0 / input_ready: false`` until a
+        # row's first delta (review round 1, M2). ``_empty_wire_value`` omits
+        # ``False`` (never ``0``): the app reads an absent ``streaming`` /
+        # ``input_ready`` / ``paused`` as false, exactly like ``queued``.
+        "streaming",
+        "queued_steers",
+        "input_ready",
+        "paused",
     }
 )
 
@@ -602,6 +796,16 @@ _DESKTOP_SETTLED_JOB_STATUSES: Final = frozenset(
 #: Keys every slim row carries even when empty: the row's identity and the two
 #: words the roster partitions and folds on.
 _DESKTOP_JOB_ROW_ALWAYS: Final = frozenset({"id", "type", "status"})
+_SETTINGS_WAKE_FIELDS: Final = frozenset(
+    {
+        "selected_model",
+        "effective_model",
+        "reasoning_effort",
+        "fast_mode",
+        "settings_result",
+        "settings_results",
+    }
+)
 
 
 def _empty_wire_value(value: Any) -> bool:
@@ -913,7 +1117,6 @@ def _checkpoint_proven_absent(path: Path) -> bool:
         read_anchor,
         validate_anchor,
     )
-    from local_operator.session.transcript import TRANSCRIPT_FILENAME
 
     if ANCHOR_CUSTOM_TYPE != FRONTEND_CHECKPOINT_CUSTOM_TYPE:
         return False
@@ -1754,6 +1957,47 @@ def strip_history_delta_family(frame: dict[str, Any]) -> dict[str, Any]:
     return {**frame, "payload": payload}
 
 
+class PreEncodedFrame(dict[str, Any]):
+    """A dict frame paired with its pre-encoded ASCII SSE wire payload.
+
+    Subclasses ``dict`` so every replay consumer and test that inspects frame
+    keys or compares against plain dicts keeps working unchanged while
+    ``_sse_data()`` emits ``sse_chunk`` in O(1) without serializing once per
+    subscriber.
+    """
+
+    __slots__ = ("encoded_json", "sse_chunk", "byte_len", "_without_inline_ui")
+
+    def __init__(self, frame: Mapping[str, Any]) -> None:
+        super().__init__(frame)
+        encoded = _row_clip.wire_json(frame)
+        self.encoded_json: str = encoded
+        self.sse_chunk: str = "data: " + encoded + "\n\n"
+        # ``wire_json`` uses ``json.dumps(..., separators=(",", ":"))`` with
+        # default ``ensure_ascii=True``, so ``len(encoded)`` is the exact UTF-8
+        # byte length on the wire.
+        self.byte_len: int = len(encoded)
+        self._without_inline_ui: PreEncodedFrame | None = None
+
+    def without_inline_ui(self) -> PreEncodedFrame:
+        """Return a lazily cached frame with desktop ``inline_ui`` stripped."""
+        cached = self._without_inline_ui
+        if cached is not None:
+            return cached
+        stripped = without_desktop_inline_ui(self)
+        if stripped is self:
+            self._without_inline_ui = self
+        else:
+            self._without_inline_ui = PreEncodedFrame(stripped)
+        return self._without_inline_ui
+
+    def __copy__(self) -> dict[str, Any]:
+        return dict(self)
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> dict[str, Any]:
+        return copy.deepcopy(dict(self), memo)
+
+
 @dataclass(eq=False)
 class DesktopSubscription:
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
@@ -1866,8 +2110,12 @@ class DesktopSessionBridge:
         cwd_unconfirmed: bool = False,
         remote_row: SessionRow | None = None,
         draft: _Draft | None = None,
+        attention_coordinator: AttentionCoordinator | None = None,
     ) -> None:
         self.root, self.session_id, self.cwd = root, session_id, cwd
+        self._attention_coordinator: AttentionCoordinator | None = attention_coordinator
+        self._refresh_watch_task: asyncio.Task[None] | None = None
+        self._refresh_watch_pending: bool = False
         #: A ``resume.SessionRow`` when ANOTHER DEVICE holds this conversation,
         #: ``None`` for one on this disk. THE ONE FACT THAT MAKES THIS BRIDGE
         #: REMOTE, and it is read twice below: the facade it builds (a viewer whose
@@ -1903,6 +2151,9 @@ class DesktopSessionBridge:
         #: ``_arm_dwell``). Held so teardown can cancel them: a forgotten bridge
         #: must leave no task asserting presence on its behalf.
         self._dwell_tasks: dict[str, asyncio.Task[None]] = {}
+        #: Bounded passive live residency timer (see :data:`PASSIVE_LIVE_DWELL_S`).
+        self._passive_dwell_task: asyncio.Task[None] | None = None
+        self._passive_dwell_until: float = 0.0
         #: When the last subscriber STREAM ended, and whether the bridge itself
         #: revoked that stream (overflow). The dwell's policy evaluated from a
         #: TIMESTAMP rather than from a generator's ``finally`` -- see
@@ -2008,6 +2259,14 @@ class DesktopSessionBridge:
         #: leaving A's pane on the cold view with no transition. An attempt's own
         #: membership here cannot be cleared by a later one.
         self.read_attach_outran: set[asyncio.Task[bool]] = set()
+        #: Durable watermark of the earliest cold local snapshot served before
+        #: the current facade finished binding; drained into a single bounded
+        #: ``HistoryDeltaEvent`` on ``cold: true -> false``.
+        self._cold_snapshot_cut: _ColdSnapshotCut | None = None
+        #: Off-loop settle task handling cold-gap delta emission and coalesced
+        #: ``frontend.replace`` frames without calling ``self.state()`` on the loop.
+        self._settle_publish_task: asyncio.Task[None] | None = None
+        self._settle_replace_pending: bool = False
         #: The runtime pid the lease-driven warm last left the viewer BOUND to, so
         #: the next cold period can ask how that runtime ended before it decides
         #: whether to pace (see :meth:`_lease_warm_loop`). ``None`` is "unknown",
@@ -2027,6 +2286,12 @@ class DesktopSessionBridge:
         #: in time, so the refresh that lands afterwards must publish the
         #: ``attention`` frame even when this bridge had no baseline before.
         self.attention_served_stale = False
+        #: Monotonic count incremented synchronously whenever
+        #: :meth:`refresh_attention` commits a fresh read via
+        #: :meth:`_apply_attention_state`, so :meth:`snapshot` can tell at
+        #: capture time whether its shielded refresh landed before capture
+        #: without letting unrelated coordinator polls mask a still-blocked read.
+        self._attention_applied_seq = 0
         #: Pace for the next lease-driven attempt, valid only between an attempt
         #: that failed and the retry it earned; ``warm_not_before`` is the
         #: monotonic deadline, ``warm_backoff_s`` the value it was set from so
@@ -2189,8 +2454,19 @@ class DesktopSessionBridge:
             "verified_at": verified_at,
         }
 
-    async def acquire(self, *, read: bool = False) -> AttachedSession:
+    async def acquire(
+        self,
+        *,
+        read: bool = False,
+        control_only: bool = False,
+        join_warm: bool = False,
+        ingress_trace: open_trace.DesktopEventsIngressTrace | None = None,
+    ) -> AttachedSession:
         """Take one reference on this bridge, binding the owner if it is cold.
+
+        ``control_only`` reserves the same reference without binding display
+        state. Durable ask controls own their authenticated one-shot connection;
+        transient epoch-bound gates must keep the normal acquisition path.
 
         ``read`` is the READ envelope, and it is a property of the ROUTE rather
         than of the facade: reading state must never be able to fail because an
@@ -2223,12 +2499,22 @@ class DesktopSessionBridge:
         (see :meth:`_read_attach_settled`).
         """
         tracing = open_trace.enabled()
+        trace_id = uuid.uuid4().hex if tracing else None
+        owner_lookup_trace = (
+            open_trace.ReadAttachOwnerLookupTrace(trace_id)
+            if read and ingress_trace is not None and trace_id is not None
+            else None
+        )
+        if ingress_trace is not None:
+            # Join the existing acquisition diagnostics without copying their
+            # session field into the new, payload-free request trace. Keep this
+            # extra write outside the existing acquire/witness duration.
+            ingress_trace.mark("desktop.events.acquire", acquire_id=trace_id)
         trace_at = time.monotonic() if tracing else 0.0
         # Nested spans, not additive: birth/cold belong to facade, facade to
         # held. Missing fields mean the phase was skipped or did not finish.
         # Pass this call's metadata explicitly; readers share the bridge/task.
         phases: dict[str, float] | None = {} if tracing else None
-        trace_id = uuid.uuid4().hex if tracing else None
         loop_handle: asyncio.Handle | None = None
         loop_delay_ms: float | None = None
         if tracing:
@@ -2241,6 +2527,7 @@ class DesktopSessionBridge:
             loop_handle = asyncio.get_running_loop().call_soon(witness)
             open_trace.mark("a.acquire.start", session=self.session_id, acquire_id=trace_id)
         task: asyncio.Task[bool] | None = None
+        draft_bridge: bool | None = None
         attach_landed: bool | None = None
         completed = False
         try:
@@ -2251,6 +2538,7 @@ class DesktopSessionBridge:
                     phases["lock_wait_ms"] = (lock_at - lock_wait_at) * 1000
                 self.users += 1
                 self.touched = time.monotonic()
+                self._cancel_passive_dwell()
                 try:
                     facade_at = time.monotonic() if phases is not None else 0.0
                     remote = (
@@ -2266,7 +2554,15 @@ class DesktopSessionBridge:
                         await self._detach()
                     raise
                 if read:
-                    task = self._start_read_attach(remote)
+                    if owner_lookup_trace is not None:
+                        # Materialization can clear this marker after we yield
+                        # to the flight; report the bridge scope at scheduling.
+                        draft_bridge = self.draft is not None
+                        task = self._start_read_attach(
+                            remote, owner_lookup_trace=owner_lookup_trace
+                        )
+                    else:
+                        task = self._start_read_attach(remote)
                 if phases is not None:
                     phases["lock_held_ms"] = (time.monotonic() - lock_at) * 1000
             try:
@@ -2306,8 +2602,39 @@ class DesktopSessionBridge:
                         attach_landed = bool(done)
                         if not done:
                             self.read_attach_outran.add(task)
-                else:
-                    await remote.attach_existing(control_budget=DESKTOP_CONTROL_ATTACH_S)
+                elif not control_only:
+                    # Only skip the bounded ``attach_existing`` probe when an
+                    # active warm/engage is spawning a brand-new local runtime
+                    # (no live owner record or pid exists yet). If an owner
+                    # already exists — including a live-but-silent/SIGSTOPped
+                    # owner — we MUST run ``attach_existing(control_budget=...)``
+                    # so the 3.0 s desktop control envelope always holds.
+                    # ``lease_warm_task`` is intentionally excluded because it
+                    # stays alive sleeping in backoff for the entire lifetime of
+                    # a visible ``/watch`` subscription.
+                    warm_in_flight = (
+                        join_warm
+                        and remote.is_cold
+                        and self.remote_row is None
+                        and (
+                            (self.warm_task is not None and not self.warm_task.done())
+                            or remote.engage_in_flight
+                        )
+                    )
+                    skip_existing_attach = False
+                    if warm_in_flight:
+                        from local_operator.mobile import attach_client
+
+                        record, owner_pid = await asyncio.to_thread(
+                            attach_client.find_runtime_record, self.root, self.session_id
+                        )
+                        skip_existing_attach = record is None and owner_pid is None
+                    if not skip_existing_attach:
+                        # A durable ask is validated by ID at its owner, independently
+                        # of display epochs. Do not require a canonical snapshot before
+                        # delivering it: older owners can exceed the snapshot line cap
+                        # while their control socket remains fully operational.
+                        await remote.attach_existing(control_budget=DESKTOP_CONTROL_ATTACH_S)
             except BaseException:
                 # SHIELDED, the shape the routes' ``_give_the_bridge_back`` settled in
                 # review rounds 2 and 3 (review round 1 of this change, F4).
@@ -2331,6 +2658,17 @@ class DesktopSessionBridge:
                 loop_handle.cancel()
                 # Keep attach_landed's historical completion meaning. Never read
                 # task.result(): failure/cancellation belongs to the existing path.
+                lookup_fields: dict[str, object] = {}
+                if owner_lookup_trace is not None:
+                    # This cutoff is acquire exit, not first snapshot. Missing,
+                    # shared, skipped, or cancelled attempts stay unknown here.
+                    lookup_result = owner_lookup_trace.finish_acquire()
+                    if not completed or (task is not None and task.cancelled()):
+                        lookup_result = open_trace.OwnerLookupResult.UNKNOWN
+                    lookup_fields = {
+                        "owner_lookup_result_at_acquire": lookup_result,
+                        "draft_bridge": draft_bridge,
+                    }
                 open_trace.mark(
                     "a.acquire",
                     (time.monotonic() - trace_at) * 1000,
@@ -2345,23 +2683,35 @@ class DesktopSessionBridge:
                     loop_witness_ran=loop_delay_ms is not None,
                     loop_queue_delay_ms=loop_delay_ms,
                     **(phases or {}),
+                    **lookup_fields,
                 )
 
-    def _start_read_attach(self, remote: AttachedSession) -> asyncio.Task[bool] | None:
+    def _start_read_attach(
+        self,
+        remote: AttachedSession,
+        *,
+        owner_lookup_trace: open_trace.ReadAttachOwnerLookupTrace | None = None,
+    ) -> asyncio.Task[bool] | None:
         """The bridge's one read-envelope attach attempt, started if none is live.
 
-        ``None`` when there is nothing to wait for: a facade that is already
-        attached (every read of a live conversation), or one whose attempt is
-        already running — the second reader joins it rather than dialling again,
-        which is what used to serialise two reads into 4 s. Called under
-        ``self.lock`` so two readers cannot both find no task.
+        ``None`` when the facade is already attached. If an attempt is
+        already running, the second reader joins it without lending it a new
+        trace identity or dialling again. Called under ``self.lock`` so two
+        readers cannot both find no task.
         """
         running = self.read_attach_task
         if running is not None and not running.done():
             return running
         if not remote.is_cold:
             return None
-        task = asyncio.create_task(remote.attach_existing(budget=READ_ATTACH_BUDGET_S))
+        attach = (
+            remote.attach_existing(
+                budget=READ_ATTACH_BUDGET_S, _owner_lookup_trace=owner_lookup_trace
+            )
+            if owner_lookup_trace is not None
+            else remote.attach_existing(budget=READ_ATTACH_BUDGET_S)
+        )
+        task = asyncio.create_task(attach)
         self.read_attach_task = task
         task.add_done_callback(lambda settled: self._read_attach_settled(remote, settled))
         return task
@@ -2395,6 +2745,8 @@ class DesktopSessionBridge:
         outran = task in self.read_attach_outran
         self.read_attach_outran.discard(task)
         if self.remote is not remote or not outran:
+            if self.remote is remote and not remote.is_cold and self._cold_snapshot_cut is not None:
+                self._schedule_settle_publish(remote, emit_replace=False)
             return
         # PUBLISHED FOR A RETAINED DIAL TOO. The served frame may predate the
         # attempt's CLASSIFICATION, not only its outcome: under load the
@@ -2403,7 +2755,180 @@ class DesktopSessionBridge:
         # the documented unclassified default (``no-runtime`` with
         # ``attaching: true``). This frame is the correction; a retained dial's
         # own late rollover still follows if the owner answers.
-        self.publish_frontend_replace()
+        custom_replace = (
+            "publish_frontend_replace" in self.__dict__
+            or type(self).publish_frontend_replace
+            is not DesktopSessionBridge.publish_frontend_replace
+        )
+        if not remote.is_cold:
+            # ``_publish_read_rollover`` already published ``frontend.update``
+            # with ``cold: false``. Avoid synchronous ``self.state()`` on the
+            # event loop: only emit ``frontend.replace`` when a subscriber
+            # negotiated it (or a test double overrides the method), and build
+            # its payload off-loop via ``_wire_state_off_loop`` after draining
+            # any ``[cold_snapshot, bind]`` durable delta.
+            if custom_replace:
+                if self._cold_snapshot_cut is not None:
+                    self._schedule_settle_publish(remote, emit_replace=False)
+                self.publish_frontend_replace()
+                return
+            wants_replace = any(s.frontend_replace for s in self.subscribers.values())
+            if wants_replace or self._cold_snapshot_cut is not None:
+                self._schedule_settle_publish(remote, emit_replace=wants_replace)
+            return
+        if custom_replace:
+            self.publish_frontend_replace()
+            return
+        if any(s.frontend_replace for s in self.subscribers.values()):
+            self._schedule_settle_publish(remote, emit_replace=True)
+
+    def _record_cold_snapshot_cut(
+        self,
+        *,
+        ino: int | None,
+        offset: int,
+        entries: Sequence[Any],
+    ) -> None:
+        """Remember the earliest cold snapshot watermark awaiting live bind."""
+        if self.remote_row is not None:
+            return
+        painted = {str(row["id"]) for row in entries if isinstance(row, Mapping) and row.get("id")}
+        remote = self.remote
+        msg_events = getattr(remote, "_message_events", None) if remote is not None else None
+        existing = self._cold_snapshot_cut
+        if existing is None:
+            newly_seeded: set[str] = set()
+            if isinstance(msg_events, set) and painted:
+                newly_seeded = painted - msg_events
+                msg_events.update(newly_seeded)
+            self._cold_snapshot_cut = _ColdSnapshotCut(
+                ino=ino,
+                offset=offset,
+                painted_ids=painted,
+                seeded_ids=newly_seeded,
+            )
+            return
+        if existing.ino == ino and offset < existing.offset:
+            existing.offset = offset
+        elif existing.ino != ino:
+            # Inode changed across concurrent cold viewers: force a resync on
+            # bind rather than reading the wrong offset from a new inode.
+            existing.ino = -1
+            existing.offset = 0
+        # Keep ONLY the intersection of IDs painted by every waiting cold
+        # viewer, and do NOT add Viewer 2's newer rows into shared
+        # ``remote._message_events`` (that hid Viewer 2's new rows from Viewer 1
+        # in the post-cold gap delta). Remove any previously seeded ID that fell
+        # out of the intersection (later viewers dedupe by message id).
+        existing.painted_ids &= painted
+        if isinstance(msg_events, set) and existing.seeded_ids:
+            dropped = existing.seeded_ids - existing.painted_ids
+            if dropped:
+                msg_events.difference_update(dropped)
+                existing.seeded_ids.difference_update(dropped)
+
+    def _request_all_resync(self) -> None:
+        """Invalidate replay cursor and queue in-band resync for active viewers.
+
+        Used when a bounded suffix read cannot cover a gap (``> COLD_GAP_MAX_BYTES``,
+        inode swap, truncation, torn line boundary, or archive-only session) so
+        both connected streams and reconnecting ``delta_resume=1`` callers
+        receive a fresh authoritative snapshot without emitting multi-MB deltas.
+        """
+        self.sequence += 1
+        self.replay.clear()
+        self.replay_bytes = 0
+        for sub in list(self.subscribers.values()):
+            if not sub.overflow:
+                self._request_resync(sub, self.sequence)
+
+    def _schedule_settle_publish(self, remote: AttachedSession, *, emit_replace: bool) -> None:
+        """Coalesce off-loop cold-gap delta emission and ``frontend.replace``."""
+        if emit_replace:
+            self._settle_replace_pending = True
+        running = self._settle_publish_task
+        if running is not None and not running.done():
+            return
+        self._settle_publish_task = asyncio.create_task(self._run_settle_publish(remote))
+
+    async def _run_settle_publish(self, remote: AttachedSession) -> None:
+        try:
+            while self.remote is remote and not self._closing:
+                cut = None
+                if not remote.is_cold and self._cold_snapshot_cut is not None:
+                    cut, self._cold_snapshot_cut = self._cold_snapshot_cut, None
+                want_replace, self._settle_replace_pending = self._settle_replace_pending, False
+                if cut is None and not want_replace:
+                    break
+                if cut is not None and self.remote_row is None:
+                    delta_result = await asyncio.to_thread(
+                        read_appended_messages_since,
+                        self.root / "sessions" / self.session_id,
+                        expected_ino=cut.ino,
+                        offset=cut.offset,
+                        max_bytes=COLD_GAP_MAX_BYTES,
+                    )
+                    if self.remote is not remote or self._closing:
+                        break
+                    if delta_result is not None:
+                        messages, _ino, _new_offset = delta_result
+                        msg_events = getattr(remote, "_message_events", None)
+                        already_known = (
+                            cut.painted_ids | msg_events
+                            if isinstance(msg_events, set)
+                            else set(cut.painted_ids)
+                        )
+                        gap_rows = []
+                        claimed: list[str] = []
+                        for message in messages:
+                            mid = str(getattr(message, "id", "") or "")
+                            if not mid or mid in already_known:
+                                continue
+                            claimed.append(mid)
+                            already_known.add(mid)
+                            gap_rows.append(message)
+                        if gap_rows:
+                            if isinstance(msg_events, set):
+                                msg_events.update(claimed)
+                            self._event(HistoryDeltaEvent(messages=gap_rows))
+                    else:
+                        # Gap exceeded COLD_GAP_MAX_BYTES, inode changed, or
+                        # watermark sat on a torn trailing line: signal resync
+                        # so connected and reconnecting viewers never miss rows.
+                        self._request_all_resync()
+                if want_replace and self.remote is remote and not self._closing:
+                    for _attempt in range(3):
+                        captured_seq = self.sequence
+                        capture = self._capture_wire_state()
+                        cold_fields = self._cold_fields()
+                        state = await self._wire_state_off_loop(capture)
+                        if self.remote is not remote or self._closing:
+                            break
+                        cur_cold = self._cold_fields()
+                        stale = (
+                            self.sequence != captured_seq
+                            or cur_cold != cold_fields
+                            or self._canonical_state() is not capture.reference
+                        )
+                        if stale:
+                            # Never publish a superseded off-loop build at a
+                            # higher outer sequence: a stale ``cold: True``
+                            # replace must be dropped immediately once a live
+                            # rollover has landed. When still cold (e.g. an
+                            # unrelated ``attention`` frame bumped ``sequence``)
+                            # or still live, rebuild briefly (bounded).
+                            if cold_fields.get("cold") and not cur_cold.get("cold"):
+                                break
+                            continue
+                        self.publish("frontend.replace", {"frontend": state, **cold_fields})
+                        break
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 — never leak unhandled task error on loop
+            logger.debug("settle publish failed for %s", self.session_id, exc_info=True)
+        finally:
+            if self._settle_publish_task is asyncio.current_task():
+                self._settle_publish_task = None
 
     async def _ensure_facade(
         self, *, phase_times: dict[str, float] | None = None, trace_span: str | None = None
@@ -2507,6 +3032,10 @@ class DesktopSessionBridge:
                     # argument and stay eager, because each of them paints or
                     # folds ``history()`` and none has a page reader behind it.
                     deferred_history=True,
+                    # Local desktop NEVER reads ``remote.history()`` (it uses
+                    # ``load_transcript_page`` / ``read_condensed_page``), so
+                    # skip both full-journal replays on live bind.
+                    skip_local_history_replay=True,
                     _trace_span=trace_span,
                 )
                 if phase_times is not None:
@@ -2557,6 +3086,9 @@ class DesktopSessionBridge:
             # delta the renderer discards — the frame is published here
             # instead, through the bridge's own outer cursor.
             remote.set_local_cwd_callback(lambda _cwd: self.publish_frontend_replace())
+            resync_setter = getattr(remote, "_set_history_resync_callback", None)
+            if callable(resync_setter):
+                resync_setter(self._request_all_resync)
             self.unsubscribers = [
                 remote.subscribe(self._event),
                 self._subscribe_frontend_updates(remote),
@@ -2681,7 +3213,96 @@ class DesktopSessionBridge:
             # the epoch under a client that is reconnecting this second. See
             # ``note_stream_ended``.
             if self.users == 0 and not self.dwelling and not self._within_stream_grace():
-                await self._detach()
+                if self._should_retain_passive_live():
+                    self._arm_passive_dwell()
+                else:
+                    await self._detach()
+
+    def _should_retain_passive_live(self) -> bool:
+        """Whether an already-attached local bridge may stay passively warm.
+
+        Only applies after a real SSE stream ended cleanly (never for one-shot
+        REST calls, overflowed disconnects, remote/peer bridges, cold facades,
+        or when ``RECONNECT_DWELL_S <= 0``). Never holds a watch lease and stays
+        evictable under ``BRIDGE_COUNT`` LRU pressure.
+        """
+        if RECONNECT_DWELL_S <= 0 or PASSIVE_LIVE_DWELL_S <= 0:
+            return False
+        if self._closing or self.stream_ended_at is None or self.stream_ended_overflowed:
+            return False
+        if self.remote_row is not None:
+            return False
+        remote = self.remote
+        if remote is None or getattr(remote, "is_cold", True):
+            return False
+        return (time.monotonic() - self.stream_ended_at) < PASSIVE_LIVE_DWELL_S
+
+    def _arm_passive_dwell(self) -> None:
+        if self.stream_ended_at is None:
+            return
+        self._passive_dwell_until = self.stream_ended_at + PASSIVE_LIVE_DWELL_S
+        running = self._passive_dwell_task
+        if running is not None and not running.done():
+            return
+        self._passive_dwell_task = asyncio.create_task(self._end_passive_dwell())
+
+    def _cancel_passive_dwell(self) -> None:
+        task = self._passive_dwell_task
+        self._passive_dwell_task = None
+        self._passive_dwell_until = 0.0
+        if task is not None and task is not asyncio.current_task():
+            task.cancel()
+
+    def _schedule_passive_detach(self) -> None:
+        """Detach a passively retained bridge once its runtime retires."""
+        self._cancel_passive_dwell()
+
+        async def _detach_if_idle() -> None:
+            try:
+                async with self.lock:
+                    if (
+                        self.users == 0
+                        and not self.dwelling
+                        and not self._within_stream_grace()
+                        and self.remote is not None
+                    ):
+                        await self._detach()
+            finally:
+                if self._passive_dwell_task is asyncio.current_task():
+                    self._passive_dwell_task = None
+                    self._passive_dwell_until = 0.0
+
+        self._passive_dwell_task = asyncio.create_task(_detach_if_idle())
+
+    async def _end_passive_dwell(self) -> None:
+        """Detach a passively retained local live bridge once its bound expires."""
+        try:
+            while True:
+                remote = self.remote
+                if (
+                    self._closing
+                    or self.users > 0
+                    or self.dwelling
+                    or remote is None
+                    or getattr(remote, "is_cold", True)
+                ):
+                    break
+                remaining = self._passive_dwell_until - time.monotonic()
+                if remaining <= 0:
+                    break
+                await asyncio.sleep(min(remaining, DWELL_TICK_S))
+            async with self.lock:
+                if (
+                    self.users == 0
+                    and not self.dwelling
+                    and not self._within_stream_grace()
+                    and self.remote is not None
+                ):
+                    await self._detach()
+        finally:
+            if self._passive_dwell_task is asyncio.current_task():
+                self._passive_dwell_task = None
+                self._passive_dwell_until = 0.0
 
     async def _arm_dwell(self, sub: DesktopSubscription) -> None:
         """Hold the bridge open across one viewer's lost transport.
@@ -2726,10 +3347,32 @@ class DesktopSessionBridge:
                 # changes, and MEASURED as unpinned: deleting it fails no case in
                 # ``tests/unit/server/test_desktop_stream_teardown.py``, which is
                 # recorded in the PR body rather than implied by this comment.
+                entered_passive = False
+                passive_remote: AttachedSession | None = None
                 if self.users == 0 and not self.dwelling and not self._within_stream_grace():
-                    await self._detach()
+                    if self._should_retain_passive_live():
+                        self._arm_passive_dwell()
+                        entered_passive = True
+                        passive_remote = self.remote
+                    else:
+                        await self._detach()
             with contextlib.suppress(ConnectionError, RuntimeError):
-                await self.refresh_watch()
+                if (
+                    entered_passive
+                    and passive_remote is not None
+                    and sub.expires <= time.monotonic()
+                ):
+                    # No unexpired 45 s /watch lease (e.g. /watch was never sent
+                    # or already lapsed): withdraw rather than sending a
+                    # ``(False, False)`` beat that would create/extend
+                    # ``_desktop_attach_seen`` for another 45 s.
+                    withdraw = getattr(passive_remote, "withdraw_desktop_watch", None)
+                    if callable(withdraw):
+                        await cast(Callable[[], Any], withdraw)()
+                    else:
+                        await self.refresh_watch()
+                else:
+                    await self.refresh_watch()
         finally:
             self._dwell_tasks.pop(sub.id, None)
 
@@ -2740,11 +3383,32 @@ class DesktopSessionBridge:
         # from a pool entry a later open has rebuilt, and assert presence for a
         # viewer nobody can reach. `close()` routes through here too.
         self._cancel_dwells()
+        passive_task = self._passive_dwell_task
+        self._passive_dwell_task = None
+        self._passive_dwell_until = 0.0
+        if passive_task is not None and passive_task is not asyncio.current_task():
+            passive_task.cancel()
+            with contextlib.suppress(BaseException):
+                await passive_task
+        settle_task = self._settle_publish_task
+        self._settle_publish_task = None
+        self._settle_replace_pending = False
+        self._cold_snapshot_cut = None
+        if settle_task is not None and settle_task is not asyncio.current_task():
+            settle_task.cancel()
+            with contextlib.suppress(BaseException):
+                await settle_task
         if self.watch_task is not None:
             self.watch_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self.watch_task
             self.watch_task = None
+        if self._refresh_watch_task is not None:
+            self._refresh_watch_task.cancel()
+            with contextlib.suppress(BaseException):
+                await self._refresh_watch_task
+            self._refresh_watch_task = None
+        self._refresh_watch_pending = False
         # THE LOOP GOES FIRST, before the engage it may be awaiting. Cancelling
         # the engage alone would resume the loop on a cancellation it did not
         # ask for and leave it to interpret that; cancelling the observer first
@@ -2863,6 +3527,7 @@ class DesktopSessionBridge:
         self._dwell_tasks.clear()
         for sub_id in [s.id for s in self.subscribers.values() if s.dwelling]:
             self.subscribers.pop(sub_id, None)
+        self._cancel_passive_dwell()
 
     def _disconnect(self, sub: DesktopSubscription) -> None:
         sub.overflow = True
@@ -3044,14 +3709,16 @@ class DesktopSessionBridge:
         receipt cursor every renderer keeps.
         """
         self.sequence += 1
-        frame = {
-            "session_id": self.session_id,
-            "epoch": self.epoch,
-            "seq": self.sequence,
-            "type": kind,
-            "payload": payload,
-        }
-        size = len(json.dumps(frame, separators=(",", ":")).encode())
+        frame: dict[str, Any] = PreEncodedFrame(
+            {
+                "session_id": self.session_id,
+                "epoch": self.epoch,
+                "seq": self.sequence,
+                "type": kind,
+                "payload": payload,
+            }
+        )
+        size = cast(PreEncodedFrame, frame).byte_len
         if replay and size > REPLAY_BYTES:
             # A FRAME LARGER THAN THE WHOLE REPLAY BUDGET IS NEVER RETAINED.
             # Appending it evicted every retained frame and then itself, so the
@@ -3075,7 +3742,7 @@ class DesktopSessionBridge:
         # frame is the family's absence — the bytes this bridge produced before
         # the family existed. Built at most ONCE per frame for the whole
         # fan-out, and only a frame that actually carries a key pays for it.
-        stripped_frame: dict[str, Any] | None = None
+        stripped_frame: PreEncodedFrame | None = None
         stripped_size = 0
         for sub in self.subscribers.values():
             if sub.overflow or sub.dwelling:
@@ -3108,8 +3775,8 @@ class DesktopSessionBridge:
             wire_frame, wire_size = frame, size
             if not sub.peer_journal_source and history_delta_family_frame(frame):
                 if stripped_frame is None:
-                    stripped_frame = strip_history_delta_family(frame)
-                    stripped_size = len(json.dumps(stripped_frame, separators=(",", ":")).encode())
+                    stripped_frame = PreEncodedFrame(strip_history_delta_family(frame))
+                    stripped_size = stripped_frame.byte_len
                 wire_frame, wire_size = stripped_frame, stripped_size
             if wire_size > REPLAY_BYTES:
                 # No queue can ever hold this frame, so it is never queued and
@@ -3233,14 +3900,16 @@ class DesktopSessionBridge:
         if sub is None or sub.overflow:
             return False
         self.sequence += 1
-        frame = {
-            "session_id": self.session_id,
-            "epoch": self.epoch,
-            "seq": self.sequence,
-            "type": kind,
-            "payload": payload,
-        }
-        size = len(json.dumps(frame, separators=(",", ":")).encode())
+        frame = PreEncodedFrame(
+            {
+                "session_id": self.session_id,
+                "epoch": self.epoch,
+                "seq": self.sequence,
+                "type": kind,
+                "payload": payload,
+            }
+        )
+        size = frame.byte_len
         if sub.queue.full() or sub.queued_bytes + size > REPLAY_BYTES:
             # The SAME relief valve every other publication in this file uses,
             # on the same accounting: a subscriber that cannot take the frame is
@@ -3291,7 +3960,13 @@ class DesktopSessionBridge:
         return True
 
     def _event(self, event: Any) -> None:
-        self.publish("event", event.model_dump(mode="json"))
+        if isinstance(event, HistoryDeltaEvent):
+            # The facade can synthesize a catch-up delta from the journal in
+            # this process, bypassing the owner's already projected event relay.
+            payload = InlineUiEvents(sidecars=True).dump(event)
+        else:
+            payload = event.model_dump(mode="json")
+        self.publish("event", payload)
 
     @property
     def watched_trajectory_jobs(self) -> frozenset[str]:
@@ -3740,27 +4415,63 @@ class DesktopSessionBridge:
                     roster_size = len(self.state()["snapshot"].get("jobs") or ())
                 bound_delta_rows_in_place(upserted, roster_size=roster_size)
         self.publish("frontend.update", payload)
+        # If a cold snapshot was served earlier and this rollover flipped the
+        # local facade live (e.g. retained late sync or warm/engage), flush any
+        # durable rows written during ``[cold_snapshot, bind]`` off-loop.
+        if (
+            self._cold_snapshot_cut is not None
+            and self.remote_row is None
+            and self.remote is not None
+            and not self.remote.is_cold
+        ):
+            self._schedule_settle_publish(self.remote, emit_replace=False)
+        # Push-wake any active SettingsApplier waiting to confirm a queued
+        # model/effort/fast intent on this session instead of waiting CONFIRM_POLL_S.
+        changes_map = payload.get("changes")
+        if isinstance(changes_map, dict) and (_SETTINGS_WAKE_FIELDS & changes_map.keys()):
+            from local_operator.server.utils.settings_intents import (
+                notify_active_appliers,
+            )
+
+            sr = changes_map.get("settings_result")
+            srs = changes_map.get("settings_results")
+            notify_active_appliers(
+                self.root,
+                self.session_id,
+                sr if isinstance(sr, dict) else None,
+                settings_results=srs if isinstance(srs, dict) else None,
+            )
 
     async def refresh_attention(self) -> dict[str, Any]:
         state = await self._read_attention()
+        return await self._apply_attention_state(state, from_refresh=True)
+
+    async def _apply_attention_state(
+        self, state: dict[str, Any], *, from_refresh: bool = False
+    ) -> dict[str, Any]:
         remote = self.remote
         state["supported"] = bool(
             remote is not None
             and (remote.is_cold or getattr(remote, "supports_completion_ack", False))
         )
-        if state != self.attention:
-            previous = self.attention
+        changed = state != self.attention
+        # The initial snapshot owns the baseline; later changes have their
+        # own receipt clock rather than borrowing a runtime sequence. A
+        # snapshot that went out WITHOUT confirmed attention (the store was
+        # contended past ``ATTENTION_SNAPSHOT_WAIT_S``) did not own one, so
+        # the read that lands afterwards must publish its confirmation even if
+        # ``self.attention`` already held the same value from an earlier poll.
+        stale, self.attention_served_stale = self.attention_served_stale, False
+        previous = self.attention
+        if changed or stale:
             self.attention = state
-            # The initial snapshot owns the baseline; later changes have their
-            # own receipt clock rather than borrowing a runtime sequence. A
-            # snapshot that went out WITHOUT confirmed attention (the store was
-            # contended past ``ATTENTION_SNAPSHOT_WAIT_S``) did not own one, so
-            # the read that lands afterwards is published as the correction.
-            stale, self.attention_served_stale = self.attention_served_stale, False
-            if previous or stale:
-                # The frame carries the attach projection; ``self.attention`` and
-                # the notification edge below keep the full store state (R3-2).
-                self.publish("attention", attach_frame_attention(state))
+        if from_refresh:
+            self._attention_applied_seq += 1
+        if (changed or stale) and (previous or stale):
+            # The frame carries the attach projection; ``self.attention`` and
+            # the notification edge below keep the full store state (R3-2).
+            self.publish("attention", attach_frame_attention(state))
+            if changed:
                 # THE NOTIFICATION EDGE, published AFTER the attention frame so
                 # a reader that toasts already holds the receipt state that
                 # explains the toast. The same `previous` baseline rule governs
@@ -3919,6 +4630,97 @@ class DesktopSessionBridge:
             logger.debug("notification compose failed for %s", self.session_id, exc_info=True)
 
     async def _poll_attention(self) -> None:
+        coordinator = self._attention_coordinator
+        if coordinator is not None and self.remote_row is None:
+            await self._poll_attention_coordinated(coordinator)
+            if self.remote_row is None:
+                return
+        await self._poll_attention_standalone()
+
+    async def _poll_attention_coordinated(self, coordinator: AttentionCoordinator) -> None:
+        """Zero-I/O local attention waiter driven by the pool's shared coordinator.
+
+        Keeps ``bridge.attention_task`` and ``bridge.attention_poll_key`` intact
+        while delegating all SQLite reads to the pool's single 1 Hz coordinator.
+        """
+        sub = coordinator.register(self.session_id)
+        failing = 0
+        try:
+            while True:
+                if self.remote_row is not None:
+                    # Bridge switched to a peer conversation dynamically; drop the
+                    # local SQLite registration and fall through to the remote path.
+                    return
+                try:
+                    await asyncio.wait_for(sub.event.wait(), timeout=1.0)
+                except TimeoutError:
+                    if self.remote_row is not None:
+                        return
+                    # Pure in-memory check for ``supported`` flips (runtime attaching
+                    # or going cold) while ``attention.db`` stays quiet.
+                    remote = self.remote
+                    supported = bool(
+                        remote is not None
+                        and (remote.is_cold or getattr(remote, "supports_completion_ack", False))
+                    )
+                    if (
+                        self.attention_poll_key is not None
+                        and self.attention_poll_key[1] != supported
+                        and self.attention
+                    ):
+                        try:
+                            await self._apply_attention_state(dict(self.attention))
+                            self.attention_poll_key = (self.attention_poll_key[0], supported)
+                        except Exception as error:
+                            failing += 1
+                            self.attention_poll_key = None
+                            if failing == 1:
+                                logger.warning(
+                                    "attention poll failed for %s (further failures quiet "
+                                    "until it recovers): %s",
+                                    self.session_id,
+                                    error,
+                                )
+                    continue
+                sub.event.clear()
+                if self.remote_row is not None:
+                    return
+                try:
+                    if sub.error is not None:
+                        raise sub.error
+                    remote = self.remote
+                    supported = bool(
+                        remote is not None
+                        and (remote.is_cold or getattr(remote, "supports_completion_ack", False))
+                    )
+                    key = sub.revision
+                    if (key, supported) != self.attention_poll_key:
+                        if sub.state is not None:
+                            await self._apply_attention_state(copy.deepcopy(sub.state))
+                        else:
+                            await self._shared_attention_refresh()
+                        self.attention_poll_key = (key, supported)
+                    if failing:
+                        logger.info(
+                            "attention poll recovered for %s after %d failure(s)",
+                            self.session_id,
+                            failing,
+                        )
+                        failing = 0
+                except Exception as error:
+                    failing += 1
+                    self.attention_poll_key = None
+                    if failing == 1:
+                        logger.warning(
+                            "attention poll failed for %s (further failures quiet "
+                            "until it recovers): %s",
+                            self.session_id,
+                            error,
+                        )
+        finally:
+            coordinator.unregister(sub)
+
+    async def _poll_attention_standalone(self) -> None:
         # Read-only polling is shared by every subscriber of this bridge and
         # independent of watch leases. It also works while no runtime is running.
         #
@@ -4186,6 +4988,7 @@ class DesktopSessionBridge:
                 root,
                 self.session_id,
                 lapsed_visible_ms=window,
+                conversation_only=True,
             )
         except Exception:  # noqa: BLE001 — a read of derived data never fails a paint
             logger.debug("cold ask rows unavailable for %s", self.session_id, exc_info=True)
@@ -4218,198 +5021,132 @@ class DesktopSessionBridge:
         *,
         entry_times: bool = False,
         open_frame: bool = False,
+        condensed: bool = False,
+        display_mode: Literal["by-turn", "by-response"] = "by-turn",
+        hide_cross_session: bool = False,
         journal_order: bool = False,
         order_ids: list[str] | None = None,
         peer_journal_source: bool = False,
         supplements: bool = False,
         diff_bindings: bool = False,
         on_capture: Callable[[int], None] | None = None,
+        inline_ui: bool = False,
+        trace_open_id: str | None = None,
     ) -> dict[str, Any]:
         """The authoritative snapshot frame.
 
         ``on_capture`` is called with the frame's ``seq`` the instant the state
         and watermark are captured, BEFORE the off-loop build (see the capture
         comment below); ``events`` uses it to stop evicting a pre-open queue.
+
+        PARALLEL OFF-LOOP READS BEFORE ATOMIC CAPTURE. Attention refresh,
+        history page read, cold-ask index read, and stored title fallback are
+        independent read-only off-loop operations. Running them concurrently via
+        ``asyncio.gather`` eliminates their serial latency sum before the
+        synchronous, zero-await ``_capture_wire_state()`` + ``(sequence, epoch)``
+        + ``on_capture(seq)`` watermark step.
         """
-        # THE FRAME'S DEADLINE STARTS HERE, at the request, not at its own read:
-        # everything this method does before the page (the attention glance, the
-        # canonical state) is time the renderer pays for too, so it comes out of
-        # the same budget rather than being spent on top of it.
         started = time.monotonic()
-        # Decorative, so a busy or damaged receipt sidecar cannot stop a
-        # conversation from OPENING. Before this field existed the snapshot
-        # never touched `attention.db`; letting it raise here turned routine
-        # write contention into a failure of the primary read path. The last
-        # known state is kept rather than blanked -- it is what the previous
-        # successful poll actually saw.
-        #
-        # AND IT IS NO LONGER WAITED ON PAST A GLANCE (B-F6). The store is the
-        # most contended file on the machine (~25 sessions publish into it with
-        # ``BEGIN IMMEDIATE``), and since the WAL adoption a writer no longer
-        # blocks its readers: a reader takes a snapshot and proceeds even while
-        # the write lock is held. Writer-against-writer serialization remains,
-        # which is what the store's own bounded retry budget (two 5 s windows,
-        # ~10.2 s worst case) is sized for -- and the wait below stays
-        # deliberately shorter than even that: an uncontended read answers in
-        # ~1 ms, so the ordinary open still carries fresh receipts; a contended
-        # one serves the last known state now and the refresh publishes the
-        # ``attention`` frame the renderer already consumes when it lands.
-        # Shielded so the refresh survives the snapshot giving up on it.
-        refresh = self._shared_attention_refresh()
-        try:
-            await asyncio.wait_for(asyncio.shield(refresh), timeout=ATTENTION_SNAPSHOT_WAIT_S)
-        except TimeoutError:
-            self.attention_served_stale = True
-        except (sqlite3.Error, OSError):
-            pass
-        if open_trace.enabled():
-            open_trace.mark(
-                "a.snap.attention", (time.monotonic() - started) * 1000, session=self.session_id
-            )
-        # THE GATE READS THE STORE'S OWN FIELD RATHER THAN A STATE CLONE, because
-        # the clone is now taken LAST (see the watermark note above the return).
-        # ``self.remote.frontend_state`` is the store object itself
-        # (``session/attached.py``) and ``history_cursor`` is a real field on it,
-        # so this is the same predicate the clone answered.
+        trace_fields = {} if trace_open_id is None else {"open_id": trace_open_id}
         remote = self.remote
-        # ``_canonical_state``, NOT ``remote.frontend_state``: on an
-        # ``AttachedSession`` that property is a deep clone of every job (the
-        # serve stall's second on-loop cost, measured ~1 s for a 2,000-job
-        # roster), paid here for one string.
         cursor = self._canonical_state().history_cursor if remote is not None else None
-        history: dict[str, Any] = {"entries": [], "has_more": False, "cursor_missing": False}
-        # The gate is about the STATE, not about bounding the page, and the empty
-        # page it produces is a signal a reader ACTS on: "no history cursor, so
-        # reconcile through /history". That promise lives in the other repository
-        # (``local-operator-ui`` reconciles on an empty page or ``cursor_missing``),
-        # which is why it is stated here and in ``docs/DESKTOP_API.md`` rather than
-        # left to be inferred -- and why this branch is the one place where the
-        # snapshot still serves something not derived from the journal.
-        #
-        # A COLD FACADE GETS THE PAGE TOO. Its state has no cursor by
-        # construction (nothing refreshed it from a live session), so the gate
-        # above skipped the page on every cold open and first paint became this
-        # frame PLUS a serial ``/history`` round trip for the very same tail.
-        # The page served here IS that tail (``history()``, the method the route
-        # calls), so the reader loses nothing by painting from it; a renderer
-        # that sees a non-empty page beside ``cold_reason`` knows this backend
-        # fills it and skips the duplicate fetch, and an older one reconciles
-        # on an empty page only, which a cold open with rows no longer is.
-        # A PEER'S PAGE IS SERVED WHATEVER THE CURSOR SAYS, and the difference is
-        # where the rows come from. The cursor gate above exists because this method
-        # must not bound the page it reads from the journal by a FRONTEND watermark
-        # -- so when a live owner has published no cursor yet, the honest answer is
-        # to serve nothing and let the reader reconcile. A conversation on another
-        # device has no journal here at all: its page is the WIRE's own window
-        # (``_remote_history``), which is the same rows the paired state was built
-        # from, so there is nothing that could be "inconsistent" with a cursor that
-        # does not exist yet -- and gating it means every first open of a peer's row
-        # pays a second round trip (``/history``) for the transcript the click had
-        # already asked for. Merging is by row id on both sides, which is the rule a
-        # live local owner's snapshot already relies on.
-        if (
+        want_history = bool(
             journal_order
             or cursor
             or (remote is not None and (remote.is_cold or self.remote_row is not None))
-        ):
-            # THE PAGE IS THE JOURNAL'S TAIL. Its upper bound is NOT the frontend
-            # cursor above, and that is the fix rather than a detail: this is a
-            # read of the TRANSCRIPT, while ``history_cursor`` is a FRONTEND
-            # refresh watermark -- ``transcript.entries()[-1].id`` as of the
-            # owning store's last ``refresh_from_session``
-            # (``frontend_state.py``), which a turn advances only at its message,
-            # tool and turn boundaries and which a checkpoint persists verbatim.
-            #
-            # Bounding one source's read by another source's watermark silently
-            # LOSES rows. Any row durable past the watermark is outside the page,
-            # and because the bound row itself is still on disk
-            # ``read_transcript_page`` reports no ``cursor_missing`` -- so a
-            # reader that reconciles only for an empty page or a missing cursor
-            # (the desktop client does exactly that) accepts the short page as
-            # complete and never learns the rows exist. Measured on the reported
-            # flow: a steer drained mid-turn pins the watermark at the steer row,
-            # every later row of that turn is then outside the page, and the user
-            # sees a transcript that stops at their own steer. A viewer that lost
-            # its owner (`_can_go_cold`) or a state restored from a checkpoint
-            # that predates the rows reaches the same short page with no error.
-            #
-            # The cursor keeps its real job, and one job only: it is the
-            # ``live_cursor`` DEDUPE watermark on the wire, telling a reader which
-            # rows the paired frontend state has already accounted for. It is not
-            # a pairing field for this read and never was one that needed the
-            # truncation -- ``/history`` serves this very same unbounded tail, so
-            # the page and the state were already paired on rows, not on the
-            # bound. Nothing is dropped from the contract by not cutting at it,
-            # and reads stay bounded by their OWN source's cut: see
-            # ``read_transcript_page`` for the inclusive-boundary rule it still
-            # applies when a caller asks for one.
-            history = await self.history(
+        )
+        opening_cut = (
+            _OpeningHistoryCut()
+            if want_history and self.remote_row is None and (open_frame or condensed)
+            else None
+        )
+
+        attention_applied_before = self._attention_applied_seq
+        attention_timed_out = False
+
+        async def _wait_attention() -> float:
+            nonlocal attention_timed_out
+            refresh = self._shared_attention_refresh()
+            try:
+                await asyncio.wait_for(asyncio.shield(refresh), timeout=ATTENTION_SNAPSHOT_WAIT_S)
+            except TimeoutError:
+                attention_timed_out = True
+            except (sqlite3.Error, OSError):
+                pass
+            return (time.monotonic() - started) * 1000
+
+        pre_read_cold_stat: tuple[int | None, int] | None = None
+
+        async def _read_history() -> tuple[dict[str, Any], float | None]:
+            nonlocal pre_read_cold_stat
+            if not want_history:
+                return {"entries": [], "has_more": False, "cursor_missing": False}, None
+            if (
+                opening_cut is None
+                and self.remote_row is None
+                and remote is not None
+                and getattr(remote, "is_cold", False)
+            ):
+                observed = await asyncio.to_thread(
+                    compression.observe_transcript_source,
+                    self.root / "sessions" / self.session_id,
+                    plain_only=True,
+                )
+                if observed is None:
+                    pre_read_cold_stat = (None, 0)
+                else:
+                    pre_read_cold_stat = (observed[1].st_ino, observed[1].st_size)
+            page = await self.history(
+                limit=None,
                 entry_times=entry_times,
                 open_frame=open_frame,
+                condensed=condensed,
+                display_mode=display_mode,
+                hide_cross_session=hide_cross_session,
+                snapshot_budget=True,
                 **({"journal_order": True, "order_ids": order_ids} if journal_order else {}),
                 peer_journal_source=peer_journal_source,
                 **supplement_read_options(supplements),
-                # Only when declared, like supplements: a forwarding path that
-                # predates the flag keeps its exact call shape.
                 **cast("DiffBindingReadOptions", {"diff_bindings": True} if diff_bindings else {}),
-                # THE SNAPSHOT'S OWN BUDGET, measured from the request: the frame
-                # read may spend what REMAINS of it on facts and nothing more. See
-                # ``open_frame.OPEN_FRAME_SNAPSHOT_BUDGET_S`` for the figure and
-                # why the renderer's own paint time is the reason for it.
                 deadline=started + OPEN_FRAME_SNAPSHOT_BUDGET_S,
+                _opening_cut=opening_cut,
+                **inline_ui_opt_in(inline_ui),
             )
-            if open_trace.enabled():
+            return page, (time.monotonic() - started) * 1000
+
+        attention_ms, (history, history_ms), cold_asks, stored_title = await asyncio.gather(
+            _wait_attention(),
+            _read_history(),
+            self._cold_ask_rows(),
+            self._stored_title_fallback(),
+        )
+        # Emit stage marks in canonical order after parallel gather completes:
+        # each coroutine records its own elapsed ms from ``started`` while running
+        # concurrently, and emitting here keeps open_trace stage order deterministic
+        # regardless of which off-loop read finished first.
+        if open_trace.enabled():
+            open_trace.mark(
+                "a.snap.attention",
+                attention_ms,
+                session=self.session_id,
+                **trace_fields,
+            )
+            if history_ms is not None:
                 open_trace.mark(
-                    "a.snap.history", (time.monotonic() - started) * 1000, session=self.session_id
+                    "a.snap.history",
+                    history_ms,
+                    session=self.session_id,
+                    **trace_fields,
                 )
-        # THE WATERMARK IS READ WITH THE STATE IT DESCRIBES, AND NOTHING AWAITS
-        # BETWEEN THEM. Both reads used to sit ABOVE the ``history()`` await, so
-        # this frame's ``seq`` was a watermark older than the last suspension in
-        # its own construction -- and a subscriber that dropped everything at or
-        # below it would have dropped frames the snapshot does not contain.
-        #
-        # THE CAPTURE IS ATOMIC; THE BUILD IS NOT ON THE LOOP (serve stall,
-        # 2026-11-15). The state is captured BY REFERENCE (``_capture_wire_state``,
-        # O(1)) in the same synchronous step as ``self.sequence`` -- so every
-        # frame published before the capture is ``<= seq`` and inside the
-        # captured state, exactly as before. The clone and ``sync_wire_payload``
-        # (seconds on a large session, which held the loop until ``/health``
-        # timed out) then run on the snapshot pool, and the loop keeps
-        # publishing meanwhile. Those frames are ``> seq`` -- NOT in this
-        # snapshot -- and must reach the subscriber after it: ``on_capture``
-        # lets ``events`` drain the superseded frames at the capture instant
-        # and switch the queue's overflow policy from eviction to backpressure
-        # (``DesktopSubscription.captured``), and its post-snapshot drain keeps
-        # every frame above the watermark. The captured object never changes
-        # (the store installs new objects; see
-        # ``FrontendStateStore.state_reference``), so the worker serializes the
-        # state AS OF the watermark however long it takes.
-        # ``tests/unit/server/test_desktop_sessions.py`` pins the capture order;
-        # ``tests/unit/server/test_desktop_snapshot_off_loop.py`` pins the
-        # off-loop build and the frames published during it.
-        # COLD ASK ROWS COME FROM THE DURABLE INDEX (#1363 QA Q-1, SA-D8).
-        #
-        # A COLD FACADE'S ASK FOLD IS NOT DERIVABLE AND NOT TRUSTWORTHY. Two
-        # shapes reach here and both were the bug: a retained viewer that went
-        # cold keeps the LAST canonical state it was handed (``_go_cold`` keeps
-        # the conversation on screen), so its ``asks`` still say ``open`` long
-        # after the ask settled; and a fresh cold facade carries no asks at all,
-        # so a settled receipt never reaches the card. Neither can be repaired
-        # from the runtime — there is none — while the DURABLE answer is already
-        # on this disk: ``<config_dir>/asks/<sid>.json`` is what the cold door
-        # writes and what ``GET /v1/desktop/asks`` reads, and this method's own
-        # ``cold`` verdict is exactly "no verified owner to ask".
-        #
-        # READ BEFORE THE CAPTURE, and that ordering is the contract above rather
-        # than tidiness: no await may sit between the state capture and the
-        # watermark read, or a subscriber's queued frame could be dropped as
-        # superseded on a watermark that never contained it. ``_cold_ask_rows`` is
-        # the one await, so it happens first. An index with no entry for this
-        # session leaves the facade's own values alone: absence of the file is
-        # "this conversation has no queued-ask entry", not a claim that its queue
-        # is empty, and a runtime that never ran the engine must keep reading as a
-        # host that cannot answer (``asks_open`` absent).
-        cold_asks = await self._cold_ask_rows()
+        # ATOMIC WATERMARK CAPTURE: zero awaits between stale-flag decision,
+        # state capture, cold verdict, (sequence, epoch) read, and
+        # ``on_capture(seq)``. Only mark attention stale if the shielded
+        # refresh STILL has not applied by capture time; marking it early inside
+        # ``_wait_attention`` races with ``_read_history`` and lets a refresh
+        # that completes during the same gather publish a redundant ``attention``
+        # frame (bumping ``self.sequence``) before this snapshot even captures.
+        if attention_timed_out and self._attention_applied_seq == attention_applied_before:
+            self.attention_served_stale = True
         capture = self._capture_wire_state()
         # THE VERDICT IS ASKED AGAIN HERE, not carried over (review round 1, m1).
         # The read above yields the loop twice, and a facade can finish a resync
@@ -4425,7 +5162,81 @@ class DesktopSessionBridge:
         seq, epoch = self.sequence, self.epoch
         if on_capture is not None:
             on_capture(seq)
-        state = await self._wire_state_off_loop(capture)
+        # The watermark can supersede events committed after the history read.
+        # Verify AFTER the atomic capture and in parallel with wire assembly:
+        # a later mutation may conservatively cost a repair, but a metadata
+        # stall must never block this loop or move the captured seq/epoch.
+        if opening_cut is not None and opening_cut.attempted and self.remote_row is None:
+            probe = opening_cut.start(self.root / "sessions" / self.session_id)
+            try:
+                state = await self._wire_state_off_loop(capture)
+            except BaseException:
+                probe.cancel()  # Nobody will read the verdict; don't leak the task.
+                raise
+            if await opening_cut.settle(probe):
+                opening_cut.appended_size = None
+                history = {"entries": [], "has_more": False, "cursor_missing": True}
+            elif opening_cut.appended_size is not None and opening_cut.signature is not None:
+                # Same-inode append-only growth during snapshot assembly: splice
+                # only when bounded (<= COLD_GAP_MAX_BYTES), clean line boundary,
+                # non-structural, and projected through the exact negotiated
+                # stripping/clipping/visibility rules; otherwise fail closed so
+                # no row is ever dropped or leaked across capability gates.
+                prev_ino, prev_size, _prev_mtime = opening_cut.signature
+                session_dir = self.root / "sessions" / self.session_id
+                appended = await asyncio.to_thread(
+                    read_appended_entries_since,
+                    session_dir,
+                    expected_ino=prev_ino,
+                    offset=prev_size,
+                    max_bytes=COLD_GAP_MAX_BYTES,
+                )
+                if appended is None:
+                    opening_cut.appended_size = None
+                    history = {"entries": [], "has_more": False, "cursor_missing": True}
+                else:
+                    new_entries, _ino, new_offset = appended
+                    spliced = self._splice_appended_snapshot_entries(
+                        history,
+                        new_entries,
+                        open_frame=open_frame,
+                        condensed=condensed,
+                        hide_cross_session=hide_cross_session,
+                        supplements=supplements,
+                        diff_bindings=diff_bindings,
+                        inline_ui=inline_ui,
+                    )
+                    if spliced is None:
+                        opening_cut.appended_size = None
+                        history = {"entries": [], "has_more": False, "cursor_missing": True}
+                    else:
+                        opening_cut.appended_size = new_offset
+                        history = spliced
+        else:
+            state = await self._wire_state_off_loop(capture)
+        if (
+            cold_fields.get("cold")
+            and self.remote_row is None
+            and not history.get("cursor_missing")
+        ):
+            entries_for_cut = history.get("entries")
+            entry_seq = entries_for_cut if isinstance(entries_for_cut, list) else ()
+            if opening_cut is not None and opening_cut.attempted:
+                if opening_cut.absent:
+                    self._record_cold_snapshot_cut(ino=None, offset=0, entries=entry_seq)
+                elif opening_cut.source_is_plain and opening_cut.signature is not None:
+                    cut_offset = (
+                        opening_cut.appended_size
+                        if opening_cut.appended_size is not None
+                        else opening_cut.signature[1]
+                    )
+                    self._record_cold_snapshot_cut(
+                        ino=opening_cut.signature[0], offset=cut_offset, entries=entry_seq
+                    )
+            elif pre_read_cold_stat is not None:
+                self._record_cold_snapshot_cut(
+                    ino=pre_read_cold_stat[0], offset=pre_read_cold_stat[1], entries=entry_seq
+                )
         if apply_cold_asks and cold_asks is not None:
             rows, open_count = cold_asks
             snapshot = state.get("snapshot")
@@ -4447,11 +5258,26 @@ class DesktopSessionBridge:
                 # the rows this frame carries.
                 snapshot.pop("asks_truncated", None)
                 bound_ask_snapshot_in_place(snapshot)
+        # THE LIVE TITLE WINS; THE STORED ONE FILLS A BLANK (UI #2099 Q1C-F1).
+        # Applied to the BUILT frame, not the canonical state: the canonical
+        # object is never mutated (``FrontendStateStore.state_reference``), and
+        # a blank there is the runtime's honest "I have no name", which only
+        # this frame needs to paper over. Re-checked against the captured
+        # state because a rename may have landed between the read and the
+        # capture -- the live name is the newer one (it reaches frontend state
+        # before ``title.json``).
+        if stored_title:
+            snapshot = state.get("snapshot")
+            if isinstance(snapshot, dict) and not snapshot.get("conversation_title"):
+                snapshot["conversation_title"] = stored_title
         if open_trace.enabled():
             open_trace.mark(
-                "a.snap.total", (time.monotonic() - started) * 1000, session=self.session_id
+                "a.snap.total",
+                (time.monotonic() - started) * 1000,
+                session=self.session_id,
+                **trace_fields,
             )
-        return {
+        frame = {
             "session_id": self.session_id,
             "epoch": epoch,
             "seq": seq,
@@ -4462,6 +5288,48 @@ class DesktopSessionBridge:
                 **cold_fields,
             },
         }
+        return frame if inline_ui else without_desktop_inline_ui(frame)
+
+    async def _stored_title_fallback(self) -> str:
+        """The persisted title, for a frame whose state carries none; else ``""``.
+
+        WHY (UI #2099 Q1C-F1): a session that is not running and was not
+        restored with a durable checkpoint title (an older session, or one never
+        on a loaded catalogue page) opens on a facade whose
+        ``conversation_title`` is ``""``. The desktop header and tab read that
+        field, so they said "Untitled chat" / "New chat" while the sidebar row
+        for the SAME session showed its name.
+
+        THE CATALOGUE'S RESOLVER, not a second one: the row title comes from
+        ``resume.session_name``, whose stored-title half is
+        ``stored_session_title`` (``title.json`` first, then the journalled
+        ``conversation_name`` rows), so list and snapshot agree by
+        construction. Deliberately NOT ``session_name`` itself: its last
+        fallback is the opening message, which is a row LABEL, not a title --
+        putting it in ``conversation_title`` would tell the client the
+        conversation has been named when it has not.
+
+        Skipped when the live state already has a title (the common, attached
+        case costs nothing), and run off the loop because a miss on the
+        stat-keyed memo scans two transcript windows. Best-effort: a title is
+        decoration and must never cost the open.
+        """
+        remote = self.remote
+        if remote is not None:
+            try:
+                if getattr(self._canonical_state(), "conversation_title", ""):
+                    return ""
+            except Exception:  # noqa: BLE001 -- fall through to the stored read
+                pass
+        from local_operator.resume import stored_session_title
+
+        try:
+            return await asyncio.to_thread(
+                stored_session_title, self.root / "sessions" / self.session_id
+            )
+        except Exception:  # noqa: BLE001 -- decoration must not cost the open
+            logger.debug("stored title read failed for %s", self.session_id, exc_info=True)
+            return ""
 
     def _can_paint_supplements(self, declared: bool) -> bool:
         """Cold history has no attach socket; negotiate its reader, not another viewer.
@@ -4477,6 +5345,302 @@ class DesktopSessionBridge:
         record = getattr(self.remote, "_runtime_record", None)
         return record is None or negotiated(record.capabilities, True)
 
+    def _splice_appended_snapshot_entries(
+        self,
+        history: dict[str, Any],
+        new_entries: Sequence[Any],
+        *,
+        open_frame: bool,
+        condensed: bool,
+        hide_cross_session: bool,
+        supplements: bool,
+        diff_bindings: bool,
+        inline_ui: bool,
+    ) -> dict[str, Any] | None:
+        """Project and append same-inode tail entries, or return ``None`` to fail closed."""
+        if not new_entries:
+            return history
+        for entry in new_entries:
+            if getattr(entry, "type", None) in ("compaction", "prune"):
+                # Structural rewrite markers alter earlier turns; re-read instead.
+                return None
+        existing_entries = history.get("entries")
+        if not isinstance(existing_entries, list):
+            return None
+        wire_new = self._wire_rows(new_entries)
+        if not wire_new:
+            # Bookkeeping-only append (checkpoints, spend, wake snapshots): no
+            # visible rows changed, so the read page stays exact.
+            return history
+        allow_supplements = self._can_paint_supplements(supplements)
+        binding_view = self.session_id if diff_bindings else None
+        seen_ids = {
+            row.get("id") for row in existing_entries if isinstance(row, Mapping) and row.get("id")
+        }
+        clip_reason: Literal["open_frame_cap", "history_cap"] = (
+            "open_frame_cap" if open_frame else "history_cap"
+        )
+        fresh: list[dict[str, Any]] = []
+        for raw_row in wire_new:
+            rid = raw_row.get("id")
+            if rid in seen_ids:
+                continue
+            # Apply the exact shared surface projection (filters unnegotiated
+            # supplement_v1, diff_bindings, binding notices, and replay metadata).
+            stripped = strip_entry(
+                raw_row,
+                supplements=allow_supplements,
+                diff_bindings=binding_view,
+            )
+            if stripped is None:
+                continue
+            payload = stripped.get("payload")
+            payload_map = payload if isinstance(payload, Mapping) else {}
+            role = str(payload_map.get("role") or "")
+            etype = str(stripped.get("type") or "")
+            is_plain_dialogue = (
+                etype == "message"
+                and role in ("user", "assistant")
+                and not payload_map.get("tool_calls")
+                and not payload_map.get("injected")
+                and not payload_map.get("sender")
+                and payload_map.get("kind") != "custom"
+                and not payload_map.get("custom_type")
+            )
+            if condensed and not is_plain_dialogue:
+                # Tool calls, tool results, custom rows, or injected/cross-session
+                # messages affect condensed segment collapsing; fail closed so
+                # ``read_condensed_page`` projects the updated tail cleanly.
+                return None
+            if hide_cross_session and not is_plain_dialogue:
+                # Avoid duplicating cross-session tool/receipt classification in a
+                # second place: fail closed so the canonical reader filters it.
+                return None
+            clipped = dict(
+                clip_row(
+                    stripped,
+                    full=raw_row,
+                    session_id=self.session_id,
+                    reason=clip_reason,
+                )
+            )
+            if rid:
+                seen_ids.add(rid)
+            fresh.append(clipped)
+        if not fresh:
+            return history
+        combined = [*existing_entries, *fresh]
+        if served_bytes(combined) > OPEN_FRAME_MAX_BYTES:
+            return None
+        updated = {**history, "entries": combined}
+        if updated.get("journal_order_state") == "ready":
+            ordinals = updated.get("journal_ordinals")
+            if not isinstance(ordinals, Mapping) or any(
+                row.get("id") not in ordinals for row in fresh if row.get("id")
+            ):
+                updated["journal_order_state"] = "building"
+        if inline_ui:
+            fresh_ids = {
+                row["id"]
+                for row in fresh
+                if isinstance(row.get("id"), str) and not row.get("truncated")
+            }
+            new_sidecar = journal_inline_ui(new_entries, fresh_ids)
+            if new_sidecar:
+                prev_sidecar = history.get("inline_ui")
+                if isinstance(prev_sidecar, Mapping):
+                    prev_msgs = prev_sidecar.get("messages")
+                    new_msgs = new_sidecar.get("messages")
+                    prev_ver = prev_sidecar.get("version", 1)
+                    new_ver = new_sidecar.get("version", prev_ver)
+                    if (
+                        not isinstance(prev_msgs, Mapping)
+                        or not isinstance(new_msgs, Mapping)
+                        or prev_ver != new_ver
+                    ):
+                        return None
+                    merged_sidecar = {
+                        "version": new_ver,
+                        "messages": {**prev_msgs, **new_msgs},
+                    }
+                    if (
+                        len(json.dumps(merged_sidecar, separators=(",", ":")))
+                        > _MAX_INLINE_UI_SIDECAR_BYTES
+                    ):
+                        return None
+                    updated["inline_ui"] = merged_sidecar
+                else:
+                    updated["inline_ui"] = new_sidecar
+        return updated
+
+    def _cold_runtime_is_busy(self) -> bool:
+        """Best-effort O(1) busy check for a cold local bridge's live owner."""
+        if self.remote_row is not None:
+            return False
+        # Do NOT trust cached ``remote._runtime_record`` while cold: ``_go_cold``
+        # retains the previous owner's record, so a dead busy runtime would
+        # otherwise report ``busy=True`` indefinitely. Query the O(1) live
+        # record directly instead (verifies PID signal-0 + fresh heartbeat).
+        try:
+            from local_operator.mobile.attach_client import find_runtime_record
+
+            found, _pid = find_runtime_record(self.root, self.session_id, check_zombie=False)
+            return bool(found is not None and getattr(found, "busy", False))
+        except Exception:  # noqa: BLE001 — fallback hint must never fail history reads
+            return False
+
+    def _is_tail_live(self) -> bool:
+        """Whether this session currently has an active/unsettled tail run.
+
+        When True, condensed reads leave the newest run raw (uncondensed) so
+        streaming, waiting, or parked ask/approval rows never collapse.
+        """
+        remote = self.remote
+        if remote is None:
+            return False
+        if getattr(remote, "is_cold", False):
+            # While cold during an in-flight attach, check the local runtime
+            # record's ``busy`` flag so condensed reads keep the active tail
+            # uncollapsed and hit ``condensed_reader``'s O(suffix) fast path.
+            return self._cold_runtime_is_busy()
+        try:
+            st = self._canonical_state()
+        except Exception:  # noqa: BLE001
+            return False
+        if bool(getattr(st, "streaming", False)):
+            return True
+        if getattr(st, "pending_gate", None) is not None:
+            return True
+        asks = getattr(st, "asks", None)
+        if isinstance(asks, list) and any(
+            getattr(a, "status", None) in ("open", "pending") for a in asks
+        ):
+            return True
+        return False
+
+    async def _condensed_history(
+        self,
+        *,
+        before_id: str | None,
+        around_id: str | None,
+        limit: int,
+        open_frame: bool,
+        display_mode: Literal["by-turn", "by-response"],
+        hide_cross_session: bool,
+        journal_order: bool,
+        order_ids: list[str] | None,
+        supplements: bool,
+        diff_bindings: bool,
+        inline_ui: bool,
+        snapshot_budget: bool,
+        opening_cut: _OpeningHistoryCut | None,
+    ) -> dict[str, Any]:
+        """Serve one condensed page via ``session.condensed_reader.read_condensed_page``.
+
+        Schedules background v9 index refresh whenever the read took the cold
+        streaming fallback or an append-prefix hybrid; ``transcript_index``
+        automatically defers that refresh past any active ``hold_paint``.
+        """
+        remote = self.remote
+        if remote is not None and getattr(remote, "is_cold", False):
+            tail_live = await asyncio.to_thread(self._is_tail_live)
+        else:
+            tail_live = self._is_tail_live()
+        result = await asyncio.to_thread(
+            read_condensed_page,
+            self.root / "sessions" / self.session_id,
+            before_id=before_id,
+            around_id=around_id,
+            limit_turns=min(limit, CONDENSED_MAX_LIMIT),
+            display_mode=display_mode,
+            hide_cross_session=hide_cross_session,
+            live=tail_live,
+            session_id=self.session_id,
+            journal_order=journal_order,
+            order_ids=order_ids,
+            supplements=self._can_paint_supplements(supplements),
+            diff_bindings=diff_bindings,
+            inline_ui=inline_ui,
+            snapshot_budget=snapshot_budget,
+        )
+        if opening_cut is not None:
+            opening_cut.attempted = True
+            opening_cut.absent = result.source_absent
+            opening_cut.source_is_plain = result.source_is_plain
+            opening_cut.signature = result.source_signature
+            opening_cut.archive_generation = result.archive_generation
+        if result.needs_index_refresh:
+            transcript_index.start_refresh(self.root, self.session_id)
+        answer: dict[str, Any] = {
+            "entries": result.entries,
+            "has_more": result.has_more,
+            "cursor_missing": result.cursor_missing,
+            "has_newer": result.has_newer,
+            "condensed": True,
+            "condensed_state": result.condensed_state,
+            "collapsed_segments": result.collapsed_segments,
+            "next_before_id": result.next_before_id,
+        }
+        if open_frame:
+            answer["runs"] = []
+            answer["runs_state"] = "ready" if result.condensed_state == "indexed" else "building"
+            answer["head_cut"] = False
+        if journal_order:
+            answer["journal_order_state"] = result.journal_order_state or "building"
+            if result.journal_generation is not None:
+                answer["journal_generation"] = result.journal_generation
+            if result.journal_ordinals is not None:
+                answer["journal_ordinals"] = result.journal_ordinals
+            if result.journal_missing_ids is not None:
+                answer["journal_missing_ids"] = result.journal_missing_ids
+        if result.inline_ui is not None:
+            answer["inline_ui"] = result.inline_ui
+        return answer
+
+    async def history_span(
+        self,
+        *,
+        from_id: str,
+        to_id: str,
+        after_id: str | None = None,
+        limit: int = SPAN_DEFAULT_LIMIT,
+        max_bytes: int = SPAN_DEFAULT_MAX_BYTES,
+        journal_order: bool = False,
+        supplements: bool = False,
+        diff_bindings: bool = False,
+        inline_ui: bool = False,
+    ) -> dict[str, Any]:
+        """Bounded forward slice of raw rows in ``[from_id..to_id]`` for lazy bar expand."""
+        if self.remote_row is not None:
+            raise ValueError("history spans are served for local sessions only")
+        result = await asyncio.to_thread(
+            read_history_span,
+            self.root / "sessions" / self.session_id,
+            from_id=from_id,
+            to_id=to_id,
+            after_id=after_id,
+            limit=limit,
+            max_bytes=max_bytes,
+            session_id=self.session_id,
+            journal_order=journal_order,
+            supplements=self._can_paint_supplements(supplements),
+            diff_bindings=diff_bindings,
+            inline_ui=inline_ui,
+        )
+        answer: dict[str, Any] = {
+            "entries": result.entries,
+            "has_more_in_span": result.has_more_in_span,
+            "next_after_id": result.next_after_id,
+            "remaining_rows": result.remaining_rows,
+        }
+        if journal_order and result.journal_order_state is not None:
+            answer["journal_order_state"] = result.journal_order_state
+            if result.journal_generation is not None:
+                answer["journal_generation"] = result.journal_generation
+        if result.inline_ui is not None:
+            answer["inline_ui"] = result.inline_ui
+        return answer
+
     async def history(
         self,
         *,
@@ -4485,9 +5649,13 @@ class DesktopSessionBridge:
         around_id: str | None = None,
         before: int | None = None,
         after: int | None = None,
-        limit: int = 100,
+        limit: int | None = None,
         entry_times: bool = False,
         open_frame: bool = False,
+        condensed: bool = False,
+        display_mode: Literal["by-turn", "by-response"] = "by-turn",
+        hide_cross_session: bool = False,
+        snapshot_budget: bool = False,
         journal_order: bool = False,
         order_ids: list[str] | None = None,
         peer_journal_source: bool = False,
@@ -4496,6 +5664,8 @@ class DesktopSessionBridge:
         supplements: bool = False,
         diff_bindings: bool = False,
         deadline: float | None = None,
+        inline_ui: bool = False,
+        _opening_cut: _OpeningHistoryCut | None = None,
     ) -> dict[str, Any]:
         """One page of the durable journal.
 
@@ -4559,7 +5729,16 @@ class DesktopSessionBridge:
         construction, so it always reads ``entry``. False — an older renderer —
         leaves the wire reader exactly as it was, serve-stamp included.
         """
-        validate_page_request(before_id, through_id, around_id, before, after, limit)
+        eff_raw_limit = 100 if limit is None else limit
+        eff_cond_limit = CONDENSED_DEFAULT_LIMIT if limit is None else limit
+        validate_page_request(
+            before_id,
+            through_id,
+            around_id,
+            before,
+            after,
+            eff_cond_limit if condensed else eff_raw_limit,
+        )
         if order_ids is not None and (
             len(order_ids) > 512
             or any(not isinstance(id_, str) or not 1 <= len(id_) <= 128 for id_ in order_ids)
@@ -4588,6 +5767,46 @@ class DesktopSessionBridge:
                 source_read=source_read,
                 order_ids=order_ids or [],
                 expected_generation=expected_journal_generation,
+            )
+        if condensed:
+            if self.remote_row is not None or through_id is not None:
+                # Peer sessions do not serve condensed spans in Phase 1, and
+                # ``through_id`` is a raw-page inclusive upper bound not modeled
+                # by condensed turn windows: fall back cleanly to the raw page
+                # restoring the raw default limit (100 when caller omitted
+                # ``limit``) and signal ``condensed_state="unsupported"``.
+                fallback_page = await self.history(
+                    before_id=before_id,
+                    through_id=through_id,
+                    around_id=around_id,
+                    before=before,
+                    after=after,
+                    limit=eff_raw_limit,
+                    entry_times=entry_times,
+                    open_frame=open_frame,
+                    journal_order=journal_order,
+                    order_ids=order_ids,
+                    peer_journal_source=peer_journal_source,
+                    supplements=supplements,
+                    diff_bindings=diff_bindings,
+                    deadline=deadline,
+                    inline_ui=inline_ui,
+                )
+                return {**fallback_page, "condensed": False, "condensed_state": "unsupported"}
+            return await self._condensed_history(
+                before_id=before_id,
+                around_id=around_id,
+                limit=eff_cond_limit,
+                open_frame=open_frame,
+                display_mode=display_mode,
+                hide_cross_session=hide_cross_session,
+                journal_order=journal_order,
+                order_ids=order_ids,
+                supplements=supplements,
+                diff_bindings=diff_bindings,
+                inline_ui=inline_ui,
+                snapshot_budget=snapshot_budget,
+                opening_cut=_opening_cut,
             )
         if open_frame:
             # A PEER'S FRAME IS BUILT BY ITS OWNER, AND THE FLAG NOW TRAVELS WITH
@@ -4621,7 +5840,7 @@ class DesktopSessionBridge:
                 return await self._remote_history(
                     before_id=before_id,
                     through_id=through_id,
-                    limit=limit,
+                    limit=eff_raw_limit,
                     entry_times=entry_times,
                     **({"journal_order": True, "order_ids": order_ids} if journal_order else {}),
                     peer_journal_source=peer_journal_source,
@@ -4640,9 +5859,10 @@ class DesktopSessionBridge:
                     around_id=around_id,
                     before=before,
                     after=after,
-                    limit=limit,
+                    limit=eff_raw_limit,
                     entry_times=entry_times,
                     **({"journal_order": True, "order_ids": order_ids} if journal_order else {}),
+                    **inline_ui_opt_in(inline_ui),
                 )
                 return {**page, "runs": [], "runs_state": "unsupported", "head_cut": False}
             return await self._open_frame_history(
@@ -4651,7 +5871,7 @@ class DesktopSessionBridge:
                 around_id=around_id,
                 before=before,
                 after=after,
-                limit=limit,
+                limit=eff_raw_limit,
                 entry_times=entry_times,
                 journal_order=journal_order,
                 order_ids=order_ids,
@@ -4660,6 +5880,8 @@ class DesktopSessionBridge:
                 # the strip re-validates against THIS session; the viewer's
                 # declaration is the only input.
                 diff_bindings=diff_bindings,
+                inline_ui=inline_ui,
+                opening_cut=_opening_cut,
                 # ONLY A CALLER-SUPPLIED DEADLINE bounds the display-only proof
                 # join: that is the snapshot's first frame. A standalone
                 # ``/history`` page keeps waiting for the join, because it is
@@ -4699,7 +5921,7 @@ class DesktopSessionBridge:
             return await self._remote_history(
                 before_id=before_id,
                 through_id=through_id,
-                limit=limit,
+                limit=eff_raw_limit,
                 entry_times=entry_times,
                 **({"journal_order": True, "order_ids": order_ids} if journal_order else {}),
                 peer_journal_source=peer_journal_source,
@@ -4712,7 +5934,7 @@ class DesktopSessionBridge:
                 around_id=around_id,
                 before=before,
                 after=after,
-                limit=limit,
+                limit=eff_raw_limit,
             )
         except FileNotFoundError:
             return {
@@ -4747,6 +5969,8 @@ class DesktopSessionBridge:
             "cursor_missing": page.reconciled,
             "has_newer": True if capped_newer else page.has_newer,
         }
+        if inline_ui:
+            attach_journal_inline_ui(answer, page.entries)
         answer = await self._with_peer_cycle_records(answer, [page])
         return (
             await self._journal_order_page(answer, [page], order_ids or [])
@@ -4808,6 +6032,8 @@ class DesktopSessionBridge:
         supplements: bool = False,
         diff_bindings: bool = False,
         paint_deadline: float | None = None,
+        inline_ui: bool = False,
+        opening_cut: _OpeningHistoryCut | None = None,
     ) -> dict[str, Any]:
         """The paint-only, run-aligned page of ``docs/DESKTOP_API.md`` §"The open frame".
 
@@ -4907,6 +6133,8 @@ class DesktopSessionBridge:
                 ),
             )
             answer = self._frame_answer(result)
+            if inline_ui:
+                attach_journal_inline_ui(answer, page.entries)
             # ONLY the older side (review round 3, F15): a cut on the newer side
             # leaves older rows untouched, so folding it here made ``has_more``
             # true on a page whose oldest row is the journal's first.
@@ -4978,6 +6206,8 @@ class DesktopSessionBridge:
             except FileNotFoundError:
                 if collected:
                     break
+                if opening_cut is not None and tail_read:
+                    opening_cut.attempted = opening_cut.absent = True
                 # A draft's journal does not exist yet. The empty page is the
                 # documented answer (see ``history``), and the frame says its
                 # facts are unsupported rather than promising a scan of nothing.
@@ -5063,7 +6293,7 @@ class DesktopSessionBridge:
                 break
             if (
                 len(paintable_rows) >= OPEN_FRAME_MAX_ROWS
-                or served_bytes(paintable_rows) >= OPEN_FRAME_MAX_BYTES
+                or served_bytes(paintable_rows, memo=strip_memo) >= OPEN_FRAME_MAX_BYTES
             ):
                 break
             if not page.has_more:
@@ -5092,6 +6322,15 @@ class DesktopSessionBridge:
                     collected = collected[-sum(rows for rows, _more in page_rows[:stop]) :]
                     has_more = page_rows[stop - 1][1]
                     order_pages = order_pages[:stop]
+        if opening_cut is not None and tail_read and order_pages:
+            # The first page read EOF. Older contributors can only confirm its
+            # generation. Cache copies of one archive needn't share an inode.
+            opening_cut.attempted = True
+            opening_cut.source_is_plain = order_pages[0].source_is_plain
+            opening_cut.signature = index_read_model.page_source(order_pages)
+            archive = order_pages[0].archive_generation
+            if archive is not None and all(p.archive_generation == archive for p in order_pages):
+                opening_cut.archive_generation = archive
         # THE CUT IS APPLIED ONCE, HERE, AND IT IS THE CONTRACT ITSELF: at least
         # ``limit`` paintable rows, starting at a user row when one is in reach,
         # and exactly ``limit`` rows with ``head_reached=False`` when none is. A
@@ -5144,6 +6383,10 @@ class DesktopSessionBridge:
             ),
         )
         answer = self._frame_answer(result)
+        if inline_ui:
+            attach_journal_inline_ui(
+                answer, (entry for page in order_pages for entry in page.entries)
+            )
         # A cut that DROPPED rows the read had already fetched still owes the
         # client a "there is more above this page": ``has_more`` describes the
         # page served, never the reads behind it, and a reader that trimmed rows
@@ -6866,6 +8109,40 @@ class DesktopSessionBridge:
             # heartbeat never pays the engage it triggers.
             self._arm_lease_warm(remote)
 
+    def schedule_refresh_watch(self) -> None:
+        """Schedule a coalesced background :meth:`refresh_watch` off the HTTP path.
+
+        Prompt and command admission already confirmed work on the owner;
+        reasserting the watch lease happens asynchronously so HTTP 200 never
+        stalls behind the 5 s watch-ack envelope. Concurrent calls coalesce
+        into at most one in-flight task plus one trailing rerun, cancelled
+        cleanly by :meth:`_detach`.
+        """
+        if self._closing or self.remote is None:
+            return
+        if self._refresh_watch_task is not None and not self._refresh_watch_task.done():
+            self._refresh_watch_pending = True
+            return
+        self._refresh_watch_pending = False
+        self._refresh_watch_task = asyncio.create_task(self._run_scheduled_refresh_watch())
+
+    async def _run_scheduled_refresh_watch(self) -> None:
+        try:
+            while True:
+                self._refresh_watch_pending = False
+                with contextlib.suppress(ConnectionError, RuntimeError):
+                    await self.refresh_watch()
+                if not self._refresh_watch_pending or self._closing or self.remote is None:
+                    return
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 — background watch refresh never crashes the loop
+            logger.debug("background refresh_watch failed for %s", self.session_id, exc_info=True)
+        finally:
+            if self._refresh_watch_task is asyncio.current_task():
+                self._refresh_watch_task = None
+            self._refresh_watch_pending = False
+
     def _arm_lease_warm(self, remote: AttachedSession) -> None:
         """Start the lease-driven warm's retry loop, unless it is already running.
 
@@ -7358,6 +8635,17 @@ class DesktopSessionBridge:
             # same not-a-fault read ``roster_jobs`` makes. Its cold triple
             # rides whatever frame follows.
             logger.debug("retire frame for %s arrived before any canonical state", self.session_id)
+        if self._passive_dwell_task is not None or (self.users == 0 and not self.subscribers):
+            # Passively retained or viewerless bridge: keep the honest cold
+            # replacement published above, but never spawn a replacement
+            # runtime for an abandoned session.
+            logger.debug(
+                "not re-engaging %s after retire; bridge has no active viewers",
+                self.session_id,
+            )
+            if self._passive_dwell_task is not None:
+                self._schedule_passive_detach()
+            return
         try:
             self._schedule_warm()
         except DaemonRetiring:
@@ -7470,11 +8758,18 @@ class DesktopSessionBridge:
         after_seq: int,
         entry_times: bool = False,
         open_frame: bool = False,
+        condensed: bool = False,
+        display_mode: Literal["by-turn", "by-response"] = "by-turn",
+        hide_cross_session: bool = False,
         journal_order: bool = False,
         order_ids: list[str] | None = None,
         peer_journal_source: bool = False,
+        inline_ui: bool = False,
+        delta_resume: bool = False,
+        trace_open_id: str | None = None,
     ) -> AsyncGenerator[dict[str, Any], None]:
         gen_at = time.monotonic()
+        trace_fields = {} if trace_open_id is None else {"open_id": trace_open_id}
         try:
             cutoff = self.sequence
             first = self.replay[0][0]["seq"] if self.replay else cutoff + 1
@@ -7556,54 +8851,92 @@ class DesktopSessionBridge:
                 drain(watermark)
                 sub.captured = True
 
-            async def cut_snapshot() -> dict[str, Any]:
+            async def cut_snapshot(trace_id: str | None = None) -> dict[str, Any]:
                 # ONE argument list for the open snapshot and every in-band
                 # resync snapshot (``RESYNC_MARKER``), so a resync restates the
                 # world in exactly the shape this subscriber negotiated at open.
+                # Only the initial snapshot belongs to the first-paint trace.
                 return await self.snapshot(
                     entry_times=entry_times,
                     open_frame=open_frame,
+                    condensed=condensed,
+                    display_mode=display_mode,
+                    hide_cross_session=hide_cross_session,
                     **({"journal_order": True, "order_ids": order_ids} if journal_order else {}),
                     peer_journal_source=peer_journal_source,
                     **supplement_read_options(sub.supplements),
+                    **inline_ui_opt_in(inline_ui),
                     **cast(
                         "DiffBindingReadOptions",
                         {"diff_bindings": True} if sub.diff_bindings else {},
                     ),
                     on_capture=captured,
+                    trace_open_id=trace_id,
                 )
 
-            snapshot = await cut_snapshot()
-            if open_trace.enabled():
-                open_trace.mark(
-                    "a.gen.snapshot",
-                    (time.monotonic() - gen_at) * 1000,
-                    session=self.session_id,
-                    open_frame=open_frame,
-                )
-            # THE PRE-OPEN WINDOW ENDS HERE, AND IT IS CLOSED SYNCHRONOUSLY.
-            # ``snapshot()`` captures its state and sequence with nothing
-            # awaiting between them, and the frames published while it then
-            # built the frame off the loop carry ``seq`` above that watermark --
-            # which is what makes the split below exact rather than a race:
-            # everything at or below the
-            # watermark is already inside ``frontend`` and is dropped as
-            # superseded, and anything above it is newer than the snapshot and
-            # must be delivered after it. Order corrections are the exception:
-            # they are not frontend state and their IDs may be outside both the
-            # bounded page and order_ids lookup; the drain below preserves them.
-            #
-            # The frames are drained BEFORE ``open`` is yielded. The overflow
-            # policy switched to backpressure at the capture (``captured``),
-            # the moment the queue started receiving frames the snapshot does
-            # not contain; ``opened`` below keeps it there.
-            drain(snapshot["seq"])
-            sub.opened = True
+            # Opt-in snapshot-free delta resume: ONLY when the bridge is live
+            # and round-trip verified (never on ``cold: True`` or
+            # ``attaching: True`` / ``verified_at is None``, where out-of-band
+            # durable writes would be hidden or cached frontend promoted early),
+            # ``epoch`` matches, and ``after_seq`` is in-ring (``gap is False``).
+            # Zero awaits occur between ``cutoff = self.sequence`` above and
+            # ``sub.opened = True`` below, so the cursor split is exact.
+            cold_info = self._cold_fields()
+            live_remote = self.remote
+            live_verified = (
+                live_remote is not None
+                and not getattr(live_remote, "is_cold", True)
+                and getattr(live_remote, "verified_at", None) is not None
+                and not cold_info.get("cold", True)
+                and not cold_info.get("attaching", False)
+            )
+            delta_resumed = bool(
+                delta_resume
+                and epoch is not None
+                and epoch == self.epoch
+                and not gap
+                and live_verified
+            )
+            snapshot: dict[str, Any] | None = None
+            if delta_resumed:
+                drain(cutoff)
+                sub.captured = True
+                sub.opened = True
+            else:
+                snapshot = await cut_snapshot(trace_open_id)
+                if open_trace.enabled():
+                    open_trace.mark(
+                        "a.gen.snapshot",
+                        (time.monotonic() - gen_at) * 1000,
+                        session=self.session_id,
+                        open_frame=open_frame,
+                        **trace_fields,
+                    )
+                # THE PRE-OPEN WINDOW ENDS HERE, AND IT IS CLOSED SYNCHRONOUSLY.
+                # ``snapshot()`` captures its state and sequence with nothing
+                # awaiting between them, and the frames published while it then
+                # built the frame off the loop carry ``seq`` above that watermark --
+                # which is what makes the split below exact rather than a race:
+                # everything at or below the
+                # watermark is already inside ``frontend`` and is dropped as
+                # superseded, and anything above it is newer than the snapshot and
+                # must be delivered after it. Order corrections are the exception:
+                # they are not frontend state and their IDs may be outside both the
+                # bounded page and order_ids lookup; the drain below preserves them.
+                #
+                # The frames are drained BEFORE ``open`` is yielded. The overflow
+                # policy switched to backpressure at the capture (``captured``),
+                # the moment the queue started receiving frames the snapshot does
+                # not contain; ``opened`` below keeps it there.
+                drain(snapshot["seq"])
+                sub.opened = True
             open_payload: dict[str, Any] = {
                 "subscription_id": sub.id,
                 "gap": gap,
                 "watch_ttl_seconds": WATCH_TTL,
             }
+            if delta_resumed:
+                open_payload["delta_resumed"] = True
             if open_frame:
                 # LIVE IS COMING, SAID ONE FRAME EARLIER (docs/DESKTOP_API.md
                 # §"The open frame"). The snapshot below carries the same fact,
@@ -7614,20 +8947,21 @@ class DesktopSessionBridge:
                 # being corrected in front of the reader.
                 #
                 # NO HOLD IS ADDED FOR THE DIAL, and the measurement is why: the
-                # read envelope already spends READ_FIRST_FRAME_GRACE_S (50 ms)
-                # on the attach before this generator runs, and on the S4
-                # fixture the attach landed 356-985 ms after the open — a second
-                # hold would delay every attaching open for a frame that does not
-                # land inside it. A session with no runtime reports
-                # ``attaching: false``, so nothing here can delay one.
+                # read envelope already spends READ_FIRST_FRAME_GRACE_S
+                # on the attach before this generator runs. A session with no
+                # runtime reports ``attaching: false``, so nothing here can delay
+                # one.
                 open_payload["attaching"] = bool(
-                    (snapshot.get("payload") or {}).get("attaching", False)
+                    self._cold_fields().get("attaching", False)
+                    if snapshot is None
+                    else (snapshot.get("payload") or {}).get("attaching", False)
                 )
             if open_trace.enabled():
                 open_trace.mark(
                     "a.gen.open_yield",
                     (time.monotonic() - gen_at) * 1000,
                     session=self.session_id,
+                    **trace_fields,
                 )
             yield {
                 "session_id": self.session_id,
@@ -7641,13 +8975,15 @@ class DesktopSessionBridge:
             # The open frame is metadata, NOT permission to skip this replay.
             for frame in replay:
                 yield frame
-            if open_trace.enabled():
-                open_trace.mark(
-                    "a.gen.snapshot_yield",
-                    (time.monotonic() - gen_at) * 1000,
-                    session=self.session_id,
-                )
-            yield snapshot
+            if snapshot is not None:
+                if open_trace.enabled():
+                    open_trace.mark(
+                        "a.gen.snapshot_yield",
+                        (time.monotonic() - gen_at) * 1000,
+                        session=self.session_id,
+                        **trace_fields,
+                    )
+                yield snapshot
             # Frames still to deliver, in queue order. A deque rather than the
             # old straight iteration because an in-band resync (below) must be
             # able to drop the ones its fresh snapshot supersedes.
@@ -8808,13 +10144,46 @@ class DraftAlreadyMaterialised(ValueError):
 #: scan, stated at that read below.
 
 
+def _copy_session_page(page: SessionPage) -> SessionPage:
+    """Return a shallow copy of ``page`` so coalesced callers never alias row dicts."""
+    return SessionPage(
+        rows=[dict(row) for row in page.rows],
+        off_page=[dict(row) for row in page.off_page],
+        truncated=page.truncated,
+        next_cursor=page.next_cursor,
+        cursor_missing=page.cursor_missing,
+        counts=copy.deepcopy(page.counts) if page.counts is not None else None,
+        remote=[dict(row) for row in page.remote],
+    )
+
+
 class DesktopSessions:
     """Bounded adapter cache; canonical identity lives in the session directory."""
 
-    def __init__(self, root: Path, *, retiring: Callable[[], bool] | None = None) -> None:
+    def __init__(
+        self,
+        root: Path,
+        *,
+        retiring: Callable[[], bool] | None = None,
+        executors: Any = None,
+    ) -> None:
         self.root = root
+        self._executors = executors
         self.bridges: dict[str, DesktopSessionBridge] = {}
         self.lock = asyncio.Lock()
+        #: Single shared 1 Hz attention coordinator for all local bridges in
+        #: this pool (started lazily on first registration, closed in ``close``).
+        self.attention_coordinator = AttentionCoordinator(
+            AttentionStore(root / "attention.db"),
+            executors=executors,
+        )
+        #: Monotone write epoch fencing in-flight ``list()`` coalescing so a
+        #: read arriving after any mutation never joins a pre-write scan.
+        self._list_mutation_epoch: int = 0
+        self._inflight_lists: dict[
+            tuple[Any, ...],
+            tuple[int, asyncio.AbstractEventLoop, asyncio.Task[SessionPage]],
+        ] = {}
         #: Session ids with at least one caller inside the HANDOUT window — from
         #: the moment this pool resolves a bridge for them to the moment that
         #: caller's first ``acquire()`` returns. Eviction skips a session in this
@@ -8837,6 +10206,14 @@ class DesktopSessions:
         #: makes a cancelled LEADER harmless — the task itself is never cancelled
         #: by a waiter (``asyncio.shield``), so it still settles and still
         #: publishes.
+        #: INTERACTIVE-FIRST ADMISSION: how many ``/events`` opens are between
+        #: their route entry and their snapshot frame (see
+        #: :meth:`hold_interactive_open`), plus the event set whenever that count
+        #: is zero. The event is keyed with its loop, as ``_locate_flights`` is,
+        #: so a torn-down test loop's event reads as absent rather than as a
+        #: future bound to a dead loop. Loop-only mutation, never across an await.
+        self._interactive_opens = 0
+        self._interactive_idle: tuple[asyncio.AbstractEventLoop, asyncio.Event] | None = None
         self._locate_flights: dict[
             str, tuple[asyncio.AbstractEventLoop, asyncio.Task[_LocatedSession]]
         ] = {}
@@ -8865,6 +10242,11 @@ class DesktopSessions:
         #: truthful reading was "create is in flight". Loop-only mutation, like
         #: ``self.drafts``.
         self._materialising: set[str] = set()
+
+    def bump_list_epoch(self) -> int:
+        """Advance the write epoch so subsequent ``list()`` calls never join pre-write scans."""
+        self._list_mutation_epoch += 1
+        return self._list_mutation_epoch
 
     def assert_admitting(self) -> None:
         """Raise ``DaemonRetiring`` when this daemon has LATCHED against new work.
@@ -9065,13 +10447,19 @@ class DesktopSessions:
                 )
                 continue
             if detail.startswith("rehomed: "):
-                moved.append((expected, f"{provider}/{model_id}"))
+                # Read the landed ID from the owner: the requested ID can be
+                # omitted, and the receipt must show what actually switched.
+                _, _, landed = detail.partition(" → ")
+                if landed.startswith(f"{provider}/"):
+                    moved.append((expected, landed))
             elif detail == REHOME_BUSY_REPLY:
                 # The owner has already told the conversation itself; this is
                 # the count the sign-in's receipt names.
                 deferred.append(expected)
             else:
                 logger.debug("re-home refused for session %s: %s", bridge.session_id, detail)
+        if moved:
+            self.bump_list_epoch()
         return moved, deferred
 
     async def acknowledge_attention(self, session_id: str, token: str) -> dict[str, Any]:
@@ -9090,7 +10478,9 @@ class DesktopSessions:
         def acknowledge() -> dict[str, Any]:
             return acknowledge_session_receipt(self.root, session_id, token)
 
-        return await asyncio.to_thread(acknowledge)
+        result = await run_interactive(self._executors, acknowledge)
+        self.bump_list_epoch()
+        return result
 
     async def tags(self) -> dict[str, Any]:
         """Counts describe distinct assignments, never conversation deletion."""
@@ -9105,12 +10495,13 @@ class DesktopSessions:
                 ]
             }
 
-        return await asyncio.to_thread(read)
+        return await run_interactive(self._executors, read)
 
     async def replace_tags(self, desired: list[tuple[str | None, str]]) -> dict[str, Any]:
         from local_operator.session.session_tags import write_categories
 
-        await asyncio.to_thread(write_categories, self.root, desired)
+        await run_interactive(self._executors, write_categories, self.root, desired)
+        self.bump_list_epoch()
         return await self.tags()
 
     async def set_tags(
@@ -9157,7 +10548,9 @@ class DesktopSessions:
                 "tags_revision": str(state["revision"]),
             }
 
-        return await asyncio.to_thread(apply)
+        result = await run_interactive(self._executors, apply)
+        self.bump_list_epoch()
+        return result
 
     async def set_pin(self, session_id: str, pinned: bool) -> dict[str, Any]:
         """Put a session's pin into the state the caller asked for.
@@ -9219,7 +10612,9 @@ class DesktopSessions:
                 "pinned": set_sidebar_pin(self.root, session_id, pinned),
             }
 
-        return await asyncio.to_thread(apply)
+        result = await run_interactive(self._executors, apply)
+        self.bump_list_epoch()
+        return result
 
     async def set_temporary(
         self, session_id: str, on: bool, *, by: str = "desktop"
@@ -9252,7 +10647,9 @@ class DesktopSessions:
                 "temporary": temp.RowProjector(self.root).info(session_id),
             }
 
-        return await asyncio.to_thread(apply)
+        result = await run_interactive(self._executors, apply)
+        self.bump_list_epoch()
+        return result
 
     async def set_archived(self, session_id: str, archived: bool) -> dict[str, Any]:
         """Put a session's archive into the state the caller asked for.
@@ -9289,7 +10686,9 @@ class DesktopSessions:
                 "archived": set_session_archived(self.root, session_id, archived),
             }
 
-        return await asyncio.to_thread(apply)
+        result = await run_interactive(self._executors, apply)
+        self.bump_list_epoch()
+        return result
 
     async def delete(self, session_id: str) -> dict[str, Any]:
         """Permanently remove ONE conversation, or refuse with a sentence.
@@ -9340,7 +10739,8 @@ class DesktopSessions:
                 raise SessionDeletionRefused(outcome.refusal)
             return {"session_id": session_id, "deleted": True}
 
-        result = await asyncio.to_thread(apply)
+        result = await run_interactive(self._executors, apply)
+        self.bump_list_epoch()
         # BEST-EFFORT, and it cannot be anything else: the directory is already
         # gone, so letting a failure out of here would answer 500 for a deletion
         # that HAPPENED — telling the client the act failed when the conversation
@@ -9411,12 +10811,10 @@ class DesktopSessions:
             outcomes: list[tuple[str, dict[str, Any] | None]] = [("unknown", None) for _ in items]
             batched: list[int] = []
             for index, (session_id, token) in enumerate(items):
+                if not BULK_RECEIPT_SESSION_ID_RE.fullmatch(session_id):
+                    continue
                 path = self.root / "sessions" / session_id
-                if (
-                    not SESSION_ID.fullmatch(session_id)
-                    or not path.is_dir()
-                    or not is_user_session(path)
-                ):
+                if not path.is_dir() or not is_user_session(path):
                     continue
                 batched.append(index)
             verdicts = store.acknowledge_many(
@@ -9432,7 +10830,10 @@ class DesktopSessions:
                     result[status].append(session_id)
             return result
 
-        return await asyncio.to_thread(acknowledge)
+        result = await run_interactive(self._executors, acknowledge)
+        if result.get("read"):
+            self.bump_list_epoch()
+        return result
 
     def bridged_notify_sessions(self) -> set[str]:
         """The FEED's key domain for sessions whose bridge will announce them.
@@ -9637,6 +11038,42 @@ class DesktopSessions:
             )
         except CardBodyNotFound as missing:
             raise KeyError("Unknown bridge card") from missing
+
+    async def agent_notification_picture(self, session_id: str) -> tuple[bytes, str]:
+        """``(picture bytes, verified sha256)`` of the agent this session is bound to.
+
+        The source of the desktop banner composite
+        (``/v1/desktop/sessions/{id}/notification-avatar``). The session gate is
+        an EXISTENCE check over the LOCAL user-session namespace only: a peer
+        session's agent and picture live on another device, and its banner keeps
+        today's app icon rather than reaching across the mesh for decoration.
+        The binding is resolved by the same resolver every listing row uses
+        (``agent_avatar.session_agent_identity``), and the bytes are read
+        through ``agent_avatar.read_stored`` -- metadata authority, no symlink,
+        digest match -- so the sha returned is the body's own, never the
+        index's possibly one-second-stale copy. Any miss (unknown session, no
+        bound agent, no or invalid picture) is ``KeyError``: the route answers
+        all of them with one ``not_found`` refusal, because the desktop's only
+        decision is "composite or today's banner".
+        """
+        from local_operator import agent_avatar
+
+        def read() -> tuple[bytes, str]:
+            if not SESSION_ID.fullmatch(session_id):
+                raise KeyError("Unknown session")
+            path = self.root / "sessions" / session_id
+            if not path.is_dir() or not is_user_session(path):
+                raise KeyError("Unknown session")
+            identity = agent_avatar.session_agent_identity(self.root, session_id)
+            if identity is None or not identity.avatar_sha256:
+                raise KeyError("No agent picture")
+            try:
+                data, _mime, sha = agent_avatar.read_stored(self.root, identity.agent_id)
+            except agent_avatar.AvatarError as exc:
+                raise KeyError("No agent picture") from exc
+            return data, sha
+
+        return await asyncio.to_thread(read)
 
     async def attachment_waveform(self, session_id: str, digest: str) -> dict[str, Any]:
         """The waveform payload ``{version, bars, peaks}`` for one attachment.
@@ -10149,7 +11586,9 @@ class DesktopSessions:
             if target:
                 # Shared with the relay's start route (``resume.bind_session_attachment``)
                 # so the two creators cannot disagree on what a bound session is.
-                if not bind_session_attachment(path, agent=binding["agent"], team=binding["team"]):
+                if not bind_session_attachment(
+                    path, agent=binding["agent"], team=binding["team"], root=self.root
+                ):
                     # Never publish desktop.json after a best-effort writer lost
                     # the attachment. No possibly admitted work is deleted.
                     raise ValueError(
@@ -10180,7 +11619,7 @@ class DesktopSessions:
             write_desktop_marker(path, directory, model=model, purpose=purpose)
 
         try:
-            await asyncio.to_thread(persist)
+            await run_interactive(self._executors, persist)
         finally:
             # The materialising window CLOSES here, on success or failure
             # (R2-1): until the marker is on disk the id is neither a draft
@@ -10191,6 +11630,7 @@ class DesktopSessions:
             # the correct end state for a consume that will never publish.
             if from_draft and session_id is not None:
                 self._materialising.discard(session_id)
+        self.bump_list_epoch()
         return session_id
 
     async def mint_draft(
@@ -10251,6 +11691,7 @@ class DesktopSessions:
             model=model,
             created=time.monotonic(),
         )
+        self.bump_list_epoch()
         return draft_id
 
     def active_config_run(self) -> str | None:
@@ -10321,8 +11762,11 @@ class DesktopSessions:
         Loop-only mutation, never across an await (``self.drafts``).
         """
         deadline = time.monotonic() - DRAFT_TTL_S
-        for draft_id in [key for key, draft in self.drafts.items() if draft.created < deadline]:
+        expired = [key for key, draft in self.drafts.items() if draft.created < deadline]
+        for draft_id in expired:
             del self.drafts[draft_id]
+        if expired:
+            self.bump_list_epoch()
 
     async def files_target(self, session_id: str) -> tuple[str, Path | None]:
         """Where a session's FILE INDEX lives, without taking a bridge: ``(kind, directory)``.
@@ -10478,13 +11922,15 @@ class DesktopSessions:
                 "team": stored.team or None if stored else None,
             }
 
-        return await asyncio.to_thread(read)
+        return await run_interactive(self._executors, read)
 
     async def list(
         self,
         limit: int,
         status_stamps: tuple[str, dict[str, int]] | None = None,
         *,
+        workspace_rest_ids: frozenset[str] = frozenset(),
+        workspace_rest_epoch: str | None = None,
         include_archived: bool = False,
         include_temporary: bool = False,
         include_peers: bool = False,
@@ -10573,6 +12019,16 @@ class DesktopSessions:
             # states for its own lazy imports).
             from local_operator.server.utils.desktop_mesh import remote_session_rows
 
+            rest_fence = None
+            if workspace_rest_ids and workspace_rest_epoch:
+                from local_operator.server.utils.workspace_rest import (
+                    capture_veto_fence,
+                )
+
+                # Capture generations, not contents, before any permissive
+                # projection. Only an eligible on-page row justifies proof I/O.
+                rest_fence = capture_veto_fence(self.root)
+
             # ONE ``read_pins`` per request, and it is read BEFORE the catalogue
             # so the catalogue can resolve the pins the page will not carry.
             # `read_pins` already applies both the store's own read-time prune
@@ -10649,29 +12105,32 @@ class DesktopSessions:
             entries = page.entries
             page_entries = entries[:limit]
             extra_entries = entries[limit:]
+            all_entries = (*page_entries, *extra_entries)
             attention: dict[str, dict[str, Any]] = {}
-            # NOT ``contextlib.suppress``: the suppression was silent, so this
-            # route answered ``degraded: []`` -- "everything about this page was
-            # read" -- while the ``attention`` key it could not build was simply
-            # absent, which a client renders as "nothing unread". That is the
-            # same confidently-wrong negative the catalogue's own attention read
-            # is written to stop (``session.catalog.load_catalog``), one read
-            # further out: the catalogue reads this store for the ROW's unseen
-            # mark, and this is a second read of it for the wire's per-row
-            # ``attention`` object, so a transient SQLITE_BUSY can hit one and
-            # not the other.
-            #
-            # The failure is named on the rows rather than carried beside them
-            # for the reason the catalogue states: every consumer walks the rows,
-            # and a sibling value is a second channel a caller can forget.
+            # Reuse the per-session attention snapshot ``catalogue_page``
+            # already fetched in ``_ranked_candidates``, querying SQLite only
+            # for entries absent from ``page.attention_by_id`` (and skipping
+            # entries whose catalogue read already recorded attention
+            # degradation). In the common case this costs 0 extra SQLite calls.
+            attention_by_id = getattr(page, "attention_by_id", None) or {}
+            missing_identities: list[str] = []
+            for entry in all_entries:
+                cached_state = attention_by_id.get(entry.id)
+                if cached_state is not None:
+                    attention[f"session/{entry.id}"] = cached_state
+                elif DECORATION_ATTENTION not in entry.row.degraded:
+                    missing_identities.append(
+                        f"session/{entry.id}"  # i18n: ignore attention store identity key
+                    )
             attention_degraded = False
-            try:
-                attention = AttentionStore(self.root / "attention.db").state_many(
-                    f"session/{entry.id}" for entry in (*page_entries, *extra_entries)
-                )
-            except (sqlite3.Error, OSError):
-                logger.warning("desktop listing could not read attention state", exc_info=True)
-                attention_degraded = True
+            if missing_identities:
+                try:
+                    attention.update(
+                        AttentionStore(self.root / "attention.db").state_many(missing_identities)
+                    )
+                except (sqlite3.Error, OSError):
+                    logger.warning("desktop listing could not read attention state", exc_info=True)
+                    attention_degraded = True
             # ONE PROJECTION for both populations, keyed by id: a pinned row off
             # the page carries exactly the fields a page row carries -- the same
             # attention object, the same status stamps, the same binding and
@@ -10812,6 +12271,23 @@ class DesktopSessions:
                         row["status_epoch"] = epoch
                         row["status_revision"] = revision
                 projected[entry.id] = row
+            if rest_fence is not None and workspace_rest_epoch:
+                from local_operator.server.utils.workspace_rest import (
+                    decorate_workspace_rest,
+                )
+
+                # Probe only page rows: a caller-supplied id cannot widen the
+                # existing archive, draft, scope, pagination or peer policies.
+                decorate_workspace_rest(
+                    self.root,
+                    [
+                        projected[entry.id]
+                        for entry in page_entries
+                        if entry.id in workspace_rest_ids
+                    ],
+                    workspace_rest_epoch,
+                    rest_fence,
+                )
             return SessionPage(
                 rows=[projected[entry.id] for entry in page_entries],
                 off_page=[projected[entry.id] for entry in extra_entries],
@@ -10836,15 +12312,61 @@ class DesktopSessions:
                 remote=(remote_session_rows(self.root, pins=pins) if include_peers else []),
             )
 
-        page = await asyncio.to_thread(rows)
-        if page.remote:
-            # THE PRECACHE TRIGGER (remote files parity §4): the catalogue poll already
-            # holds every remote row; active ones that moved get their media prepared
-            # in the background (bounded, one pull per owner, never on this request).
-            from local_operator.remote_files import precache
+        # EPOCH-FENCED SINGLE-FLIGHT COALESCING: concurrent sidebar refreshes
+        # with identical parameters share one ``catalogue_page`` scan only when
+        # no desktop write has bumped ``_list_mutation_epoch`` since that scan
+        # started. A write after scan start forces the next read onto a fresh
+        # scan so write-then-read never observes pre-mutation rows.
+        loop = asyncio.get_running_loop()
+        start_epoch = self._list_mutation_epoch
+        list_key = (
+            limit,
+            (
+                (status_stamps[0], tuple(sorted(status_stamps[1].items())))
+                if status_stamps is not None
+                else None
+            ),
+            frozenset(workspace_rest_ids),
+            workspace_rest_epoch,
+            bool(include_archived),
+            bool(include_temporary),
+            bool(include_peers),
+            (scope.kind, scope.name) if scope is not None else None,
+            cursor,
+            bool(with_counts),
+            sort,
+            frozenset(excluded_drafts),
+        )
+        existing_flight = self._inflight_lists.get(list_key)
+        if existing_flight is not None:
+            flight_epoch, flight_loop, flight_task = existing_flight
+            if flight_epoch == start_epoch and flight_loop is loop and not flight_task.done():
+                return _copy_session_page(await asyncio.shield(flight_task))
 
-            precache.for_root(self.root).observe(page.remote)
-        return page
+        async def _compute() -> SessionPage:
+            computed = await run_interactive(self._executors, rows)
+            if computed.remote:
+                # THE PRECACHE TRIGGER (remote files parity §4): the catalogue poll already
+                # holds every remote row; active ones that moved get their media prepared
+                # in the background (bounded, one pull per owner, never on this request).
+                from local_operator.remote_files import precache
+
+                precache.for_root(self.root).observe(computed.remote)
+            return computed
+
+        task = loop.create_task(_compute())
+        self._inflight_lists[list_key] = (start_epoch, loop, task)
+
+        def _cleanup(done_task: asyncio.Task[SessionPage]) -> None:
+            current = self._inflight_lists.get(list_key)
+            if current is not None and current[2] is done_task:
+                self._inflight_lists.pop(list_key, None)
+            if not done_task.cancelled():
+                # Consume any unretrieved exception if every waiter cancelled.
+                done_task.exception()
+
+        task.add_done_callback(_cleanup)
+        return _copy_session_page(await asyncio.shield(task))
 
     async def search(
         self,
@@ -10940,7 +12462,7 @@ class DesktopSessions:
                 )
             return hits
 
-        return await asyncio.to_thread(rows)
+        return await run_interactive(self._executors, rows)
 
     def _take_handout(self, session_id: str) -> None:
         """Enter this session's eviction-protected window. Call under the pool lock."""
@@ -11319,6 +12841,90 @@ class DesktopSessions:
             dedupe_key=f"failed:{request_id}",
         )
 
+    def _idle_event(self) -> asyncio.Event:
+        loop = asyncio.get_running_loop()
+        held = self._interactive_idle
+        if held is None or held[0] is not loop:
+            event = asyncio.Event()
+            if self._interactive_opens == 0:
+                event.set()
+            held = self._interactive_idle = (loop, event)
+        return held[1]
+
+    def hold_interactive_open(self) -> Callable[[], None]:
+        """Mark one interactive ``/events`` open in flight; returns its idempotent release.
+
+        WHY (interactive-first admission, 2026-11-25). A sidebar click waited on
+        a DIFFERENT session's cold build. Trace on v0.113.1 (12 real opens,
+        median 643 ms, 6/12 under 500, max 2889): the worst opens overlapped a
+        background ``GET .../history?limit=100`` of a non-resident 218 MB / 11 MB
+        roster session -- the renderer's held-send sweep at app mount, most
+        likely -- whose cold build (roster ``json.load`` on the loop, then
+        ``install_prepare``'s GIL-holding copy in a thread) took 1.2-1.5 s. A
+        thread does not help: the build holds the GIL, so the click's loop work
+        stretches by the build's share. The paint hold
+        (``transcript_index.hold_paint``) only makes index SCANS give way; a
+        whole cold build started by another route did not.
+
+        THE RULE. While any hold taken here is live, a ``read=True`` acquire that
+        is not itself an ``/events`` open and whose bridge has no facade yet --
+        i.e. one that would cold-build -- waits (at most
+        :data:`INTERACTIVE_ADMISSION_WAIT_S`) before it builds. A resident read
+        is a dict lookup plus a page and is never delayed, an ``/events`` open
+        never waits on another, and writes are never delayed (a user action must
+        not queue behind a paint).
+
+        The caller (the ``/events`` route) takes this at entry and releases it
+        once the snapshot frame is written, and on every other exit (refusal,
+        error, disconnect, a body never iterated); the release is idempotent so
+        each exit may call it, and the bounded wait caps the cost of a leak.
+        """
+        self._interactive_opens += 1
+        self._idle_event().clear()
+        released = False
+
+        def release() -> None:
+            nonlocal released
+            if released:
+                return
+            released = True
+            self._interactive_opens = max(0, self._interactive_opens - 1)
+            held = self._interactive_idle
+            if self._interactive_opens == 0 and held is not None:
+                held[1].set()
+
+        return release
+
+    async def _yield_to_interactive_opens(self, session_id: str) -> None:
+        """Wait (bounded) for in-flight ``/events`` opens before a cold background build.
+
+        See :meth:`hold_interactive_open`. Asked before the pool lock, so a held
+        reader holds nothing anyone else needs. "Resident" means a bridge whose
+        facade is built (``remote``): a pooled bridge that detached at
+        ``users == 0`` rebuilds its facade on the next acquire, which is exactly
+        the cold cost this rule defers.
+        """
+        if self._interactive_opens <= 0:
+            return
+        bridge = self.bridges.get(session_id)
+        if bridge is not None and bridge.remote is not None:
+            return
+        started = time.monotonic()
+        opens = self._interactive_opens
+        timed_out = False
+        try:
+            await asyncio.wait_for(self._idle_event().wait(), INTERACTIVE_ADMISSION_WAIT_S)
+        except TimeoutError:
+            timed_out = True  # proceed regardless: delay, never starve
+        if open_trace.enabled():
+            open_trace.mark(
+                "a.admission.held",
+                (time.monotonic() - started) * 1000,
+                session=session_id,
+                opens=opens,
+                timed_out=timed_out,
+            )
+
     async def _resident_bridge(self, session_id: str) -> DesktopSessionBridge | None:
         """The bridge this session ALREADY has, or ``None`` — never a new one.
 
@@ -11335,9 +12941,21 @@ class DesktopSessions:
 
     @contextlib.asynccontextmanager
     async def session(
-        self, session_id: str, *, read: bool = False, allow_draft: bool = False
+        self,
+        session_id: str,
+        *,
+        read: bool = False,
+        allow_draft: bool = False,
+        control_only: bool = False,
+        join_warm: bool = False,
+        ingress_trace: open_trace.DesktopEventsIngressTrace | None = None,
+        interactive_open: bool = False,
     ) -> AsyncIterator[DesktopSessionBridge]:
         """Hand out this session's bridge — or refuse, once the daemon has LATCHED.
+
+        ``control_only`` skips only display attachment at acquisition, not
+        lookup, draft exclusion, retirement, or the bridge reference lifetime.
+        The durable ask transport authenticates separately against its owner.
 
         ``read`` says the caller is READING state (``snapshot``, ``history``,
         ``events``, the ``/watch`` presence beat), and it is threaded down to
@@ -11424,9 +13042,17 @@ class DesktopSessions:
         takes 2453 ms and **24** requests complete inside it (median 70 ms, worst
         308 ms). See ``docs/evidence/session-load-central-cache``.
         """
+        if ingress_trace is not None:
+            ingress_trace.mark("desktop.events.pool")
         if not SESSION_ID.fullmatch(session_id):
             raise KeyError("Unknown session")
         await self._refuse_deleted_temporary(session_id)
+        # INTERACTIVE-FIRST ADMISSION (``hold_interactive_open``): a background
+        # read that would cold-build yields to an /events open's first frame.
+        # Keyed on ``interactive_open`` -- the flag the /events route passes --
+        # never on ``ingress_trace``, which exists only when tracing is on.
+        if read and not interactive_open:
+            await self._yield_to_interactive_opens(session_id)
         bridge: DesktopSessionBridge | None = None
         flight: asyncio.Task[_LocatedSession] | None = None
         # ``taken`` rather than an unconditional release in the ``finally``: a
@@ -11532,6 +13158,7 @@ class DesktopSessions:
                         draft.cwd,
                         retiring=self.retiring_probe,
                         draft=draft,
+                        attention_coordinator=self.attention_coordinator,
                     )
                     self.bridges[session_id] = bridge
                 else:
@@ -11632,10 +13259,20 @@ class DesktopSessions:
                                 retiring=self.retiring_probe,
                                 cwd_unconfirmed=unconfirmed,
                                 remote_row=located.remote_row,
+                                attention_coordinator=self.attention_coordinator,
                             )
                             self.bridges[session_id] = bridge
             assert bridge is not None  # resolved above: either found or built
-            await bridge.acquire(read=read)
+            if ingress_trace is not None:
+                await bridge.acquire(
+                    read=read, control_only=control_only, ingress_trace=ingress_trace
+                )
+            elif control_only:
+                await bridge.acquire(read=read, control_only=True)
+            elif join_warm:
+                await bridge.acquire(read=read, join_warm=True)
+            else:
+                await bridge.acquire(read=read)
         finally:
             # The window closes when acquire() returns, success or failure: from
             # here on the bridge is an ordinary resident one, and ``users`` (which
@@ -11788,6 +13425,7 @@ class DesktopSessions:
         async with self.lock:
             bridge = self.bridges.pop(session_id, None)
             self._locate_flights.pop(session_id, None)
+        self.bump_list_epoch()
         if bridge is None:
             return False
         await bridge.close()
@@ -11818,8 +13456,15 @@ class DesktopSessions:
         raise TemporaryRefusal(CODE_DELETED, session_id, deleted_at=stamp)
 
     async def close(self) -> None:
+        inflight = [task for _, _, task in self._inflight_lists.values()]
+        self._inflight_lists.clear()
+        for task in inflight:
+            task.cancel()
+        if inflight:
+            await asyncio.gather(*inflight, return_exceptions=True)
         await asyncio.gather(*(bridge.close() for bridge in self.bridges.values()))
         self.bridges.clear()
+        await self.attention_coordinator.close()
         # Every bridge is gone, so no open can await a build any more; drop the
         # queued ones rather than let the interpreter's exit join run them.
         shutdown_snapshot_pool()

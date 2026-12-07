@@ -3,5 +3,11 @@
   "cli.install_help.prune": "Xóa các thế hệ cài đặt mà không có gì đang chạy từ đó",
   "cli.install_help.keep": "Số thế hệ không được tham chiếu cần giữ lại (mặc định: %(default)s; 0 trở lên). Thế hệ được một phiên đang chạy hoặc đã lưu nêu tên, và thế hệ mà `current` trỏ tới, không bao giờ bị xóa",
   "cli.install_help.migrate": "Sao chép bản cài này vào bố cục thế hệ và trỏ `current` tới nó",
-  "cli.install_help.status": "Hiển thị bố cục cài đặt: con trỏ, các thế hệ và thứ mà một `lop` mới sẽ nạp"
+  "cli.install_help.status": "Hiển thị bố cục cài đặt: con trỏ, các thế hệ và thứ mà một `lop` mới sẽ nạp",
+  "cli.install_help.check": "Xác minh tính nhất quán của các gói phụ thuộc và chạy kiểm tra `/health` của máy chủ ngay trong tiến trình trên bản cài hiện tại",
+  "cli.install_help.repair": "Dựng lại hoặc cài đặt lại sạch sẽ các gói phụ thuộc khi bản cài hiện tại bị hỏng, hoàn nguyên về một thế hệ hoạt động tốt nếu dựng lại thất bại",
+  "cli.install_help.rollback": "Trỏ `current` trở lại một thế hệ cài đặt trước đó đã được xác minh hoạt động tốt mà không xóa thế hệ nào",
+  "cli.install_help.force": "Chạy bước cài đặt lại để sửa chữa ngay cả khi bản cài hiện tại đã vượt qua các kiểm tra tình trạng",
+  "cli.install_help.generation": "Tên thư mục thế hệ tùy chọn để hoàn nguyên về (mặc định: thế hệ trước đó mới nhất đã được xác minh hoạt động tốt)",
+  "cli.install_help.no_services": "Không làm mới các daemon `lop serve` đang chạy hoặc các dịch vụ được giám sát sau khi sửa chữa hoặc hoàn nguyên"
 }

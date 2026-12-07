@@ -35,6 +35,12 @@ _logger = logging.getLogger(__name__)
 #: dot-prefix whose file CONTAINS the code: a nested namespace
 #: (`wire.errors.auth`) addresses its own file, while a key living in the
 #: shallower file is not shadowed by a deeper file that does not define it.
+def _catalogue_view(locale: str, namespace: str) -> Mapping[str, str]:
+    if catalogues.load_catalogue is catalogues._DEFAULT_LOAD_CATALOGUE:
+        return catalogues._load_catalogue_view(locale, namespace)
+    return catalogues.load_catalogue(locale, namespace)
+
+
 @functools.lru_cache(maxsize=4096)
 def _namespace_for(root: str, code: str) -> str | None:
     """The namespace whose catalogue defines ``code``, or ``None``.
@@ -52,7 +58,7 @@ def _namespace_for(root: str, code: str) -> str | None:
     for cut in range(len(segments) - 1, 0, -1):
         namespace = ".".join(segments[:cut])
         try:
-            messages = catalogues.load_catalogue("en", namespace)
+            messages = _catalogue_view("en", namespace)
         except (catalogues.CatalogueNotFound, catalogues.CatalogueInvalid):
             continue
         if code in messages:
@@ -156,6 +162,10 @@ class RenderedMessage:
 
     text: str
     source_locale: str | None
+    # Simple interpolation owners, in rendered order; plain/wire clients ignore
+    # these. Nested paint messages retain their own source instead of acquiring
+    # the enclosing sentence's language or losing technical-token ownership.
+    parts: tuple[tuple[str, str | None], ...] = ()
 
 
 def render(code: str, params: Mapping[str, Any], *, locale: str | None = None) -> str:
@@ -204,7 +214,7 @@ def render_record(
 
 def _lookup(locale: str, namespace: str, code: str) -> str | None:
     try:
-        messages = catalogues.load_catalogue(locale, namespace)
+        messages = _catalogue_view(locale, namespace)
     except (catalogues.CatalogueNotFound, catalogues.CatalogueInvalid):
         return None
     return messages.get(code)

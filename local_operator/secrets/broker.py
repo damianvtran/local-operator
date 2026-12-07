@@ -47,7 +47,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from local_operator.secrets.errors import SecretStoreError
+from local_operator.secrets.errors import BrokerUnavailable, SecretStoreError
 from local_operator.secrets.peer import (
     PEER_AUTHENTICATION_SUPPORTED,
     PeerAuthenticationUnavailable,
@@ -59,6 +59,7 @@ from local_operator.secrets.peer import (
     process_info,
 )
 from local_operator.secrets.protocol import (
+    BROKER_BIND_REFUSED_EXIT_CODE,
     MAX_SOCKET_PATH,
     PROTOCOL_VERSION,
     ROLL_WAIT_S,
@@ -187,6 +188,10 @@ class BrokerError(SecretStoreError):
     """The broker refused a request, with a reason meant for the operator."""
 
 
+class _BrokerBindRefused(BrokerError):
+    """The kernel denied binding the rendezvous socket."""
+
+
 @dataclass
 class _Session:
     """A registered live lop session and the channel back to it.
@@ -257,7 +262,10 @@ class SecretBroker:
         self._base = base
         #: Where every client connects. A successor binds elsewhere first and
         #: only reaches this path through the roller's atomic rename.
-        self._canonical = socket_path(base)
+        try:
+            self._canonical = socket_path(base)
+        except BrokerUnavailable as exc:
+            raise _BrokerBindRefused(str(exc)) from exc
         self._path = bind_path if bind_path is not None else self._canonical
         self._predecessor = predecessor
         self._expected: dict[int, ProcessIdentity] = dict(expected_sessions or {})
@@ -341,22 +349,32 @@ class SecretBroker:
         # natural path would exceed sun_path; that directory has to exist and be
         # ours before anything binds inside it.
         if self._path.parent != secrets_dir(self._base):
-            ensure_runtime_dir(self._path.parent)
-        if len(str(self._path)) > MAX_SOCKET_PATH:
-            # Unreachable via socket_path(), but a caller may pass a path in.
-            # bind() would otherwise fail with a bare EINVAL, which reads as a
-            # mystery rather than as "that path is too long".
-            raise BrokerError(
-                f"the broker socket path is {len(str(self._path))} bytes, over the "
+            try:
+                ensure_runtime_dir(self._path.parent)
+            except PermissionError as exc:
+                raise _BrokerBindRefused(f"cannot prepare broker directory: {exc}") from exc
+        path_bytes = len(os.fsencode(self._path))
+        if path_bytes > MAX_SOCKET_PATH:
+            # Even the fallback can be too long inside a sandbox with a deep
+            # TMPDIR. A different starter cannot make this rendezvous usable.
+            error = _BrokerBindRefused if self._path == self._canonical else BrokerError
+            raise error(
+                f"the broker socket path is {path_bytes} bytes, over the "
                 f"{MAX_SOCKET_PATH}-byte limit a unix socket allows: {self._path}"
             )
-        self._reap_stale_socket()
-
-        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            self._reap_stale_socket()
+            server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        except PermissionError as exc:
+            raise _BrokerBindRefused(f"cannot prepare broker socket: {exc}") from exc
         try:
             server.bind(str(self._path))
         except OSError as exc:
             server.close()
+            if isinstance(exc, PermissionError) or exc.errno in (errno.EACCES, errno.EPERM):
+                raise _BrokerBindRefused(
+                    f"could not bind the broker socket {self._path}: {exc}"
+                ) from exc
             if exc.errno == errno.EADDRINUSE:
                 raise BrokerError(f"another broker is already listening on {self._path}") from exc
             raise BrokerError(f"could not bind the broker socket {self._path}: {exc}") from exc
@@ -562,6 +580,9 @@ class SecretBroker:
         probe.settimeout(0.5)
         try:
             probe.connect(str(self._path))
+        except PermissionError:
+            # A denied connect does not establish that this socket is stale.
+            raise
         except OSError:
             # Nothing listening (ECONNREFUSED) or unreachable: the file is a
             # corpse and removing it is the only way forward.
@@ -1123,33 +1144,40 @@ class SecretBroker:
             granting_terminal=granting_terminal,
             caps=_declared_caps(request.get("caps")),
         )
-        with self._lock:
-            previous = self._sessions.get(identity.pid)
-            # Re-registration by the same pid replaces rather than adds, so a
-            # session that reconnects cannot consume a second slot.
-            if previous is None and len(self._sessions) >= MAX_SESSIONS:
-                over_capacity = True
-            else:
-                over_capacity = False
-                self._sessions[identity.pid] = session
-                self._last_activity = time.monotonic()
-        if over_capacity:
-            # R4: registrations used to be free AND unbounded, so 64 of them
-            # exhausted the worker budget and wedged the broker for every
-            # legitimate caller — a denial of the operator's whole credential
-            # set. Refuse loudly and audit it instead of closing the connection
-            # silently, so the cause is in the chain rather than invisible.
-            reason = f"the broker already holds {MAX_SESSIONS} registered sessions"
-            self._audit_denial(identity, "register", reason)
-            self._reply_error(connection, "unavailable", reason)
-            return False
-        if previous is not None:
-            self._close_quietly(previous.connection)
-        self._audit(identity, "register", "allow")
-        # `pid` lets the client tell, when this channel later closes, whether a
-        # DIFFERENT broker took over (re-register) or this one revoked it (do
-        # not fight a revocation). Extra fields are ignored by older clients.
-        send_frame(connection, {"ok": True, "registered": identity.pid, "pid": os.getpid()})
+        # Reserve the channel's first frame BEFORE publishing it: a descendant
+        # can find the session as soon as it enters _sessions, and its notifier
+        # uses this same lock. Locking only send_frame leaves that earlier race
+        # open. Take the session lock outside _lock, and release _lock before
+        # audit/socket work; never wait on a published session's writer while
+        # holding the broker lock (the watcher also needs the broker lock).
+        with session.write_lock:
+            with self._lock:
+                previous = self._sessions.get(identity.pid)
+                # Re-registration by the same pid replaces rather than adds, so a
+                # session that reconnects cannot consume a second slot.
+                if previous is None and len(self._sessions) >= MAX_SESSIONS:
+                    over_capacity = True
+                else:
+                    over_capacity = False
+                    self._sessions[identity.pid] = session
+                    self._last_activity = time.monotonic()
+            if over_capacity:
+                # R4: registrations used to be free AND unbounded, so 64 of them
+                # exhausted the worker budget and wedged the broker for every
+                # legitimate caller — a denial of the operator's whole credential
+                # set. Refuse loudly and audit it instead of closing the connection
+                # silently, so the cause is in the chain rather than invisible.
+                reason = f"the broker already holds {MAX_SESSIONS} registered sessions"
+                self._audit_denial(identity, "register", reason)
+                self._reply_error(connection, "unavailable", reason)
+                return False
+            if previous is not None:
+                self._close_quietly(previous.connection)
+            self._audit(identity, "register", "allow")
+            # `pid` lets the client tell, when this channel later closes, whether a
+            # DIFFERENT broker took over (re-register) or this one revoked it (do
+            # not fight a revocation). Extra fields are ignored by older clients.
+            send_frame(connection, {"ok": True, "registered": identity.pid, "pid": os.getpid()})
 
         watcher = threading.Thread(
             target=self._watch_session,
@@ -1828,18 +1856,22 @@ def run_broker(
         if inputs is None:
             logger.warning("secrets: the broker to be replaced is not serving; not starting")
             return 2
-    broker = SecretBroker(
-        base,
-        key_provider=provider,
-        idle_shutdown_s=idle_shutdown_s,
-        bind_path=bind_path,
-        predecessor=inputs.predecessor if inputs else None,
-        expected_sessions=inputs.expected if inputs else None,
-        expected_caps=inputs.caps if inputs else None,
-        predecessor_version=inputs.version if inputs else "",
-        roller=roller,
-    )
-    broker.start()
+    try:
+        broker = SecretBroker(
+            base,
+            key_provider=provider,
+            idle_shutdown_s=idle_shutdown_s,
+            bind_path=bind_path,
+            predecessor=inputs.predecessor if inputs else None,
+            expected_sessions=inputs.expected if inputs else None,
+            expected_caps=inputs.caps if inputs else None,
+            predecessor_version=inputs.version if inputs else "",
+            roller=roller,
+        )
+        broker.start()
+    except _BrokerBindRefused as exc:
+        logger.warning("%s", exc)
+        return BROKER_BIND_REFUSED_EXIT_CODE
     try:
         broker.serve_forever()
     except KeyboardInterrupt:

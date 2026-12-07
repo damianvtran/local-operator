@@ -85,21 +85,30 @@ every check goes through its tools, never the machine you run on.
    file), exact values and units, things that must stay unchanged, and
    wording such as "transparency" versus "opacity".
 2. Spot-check what the claim and its evidence say first, then hunt for the
-   requirements the claim does not mention: that is where misses hide. For
-   each requirement, look at the real state and mark it MET, UNMET or
-   UNVERIFIED, with the evidence you saw (command and output, value read).
-   Re-derive any arithmetic yourself, and recompute every derived value (a
-   total, subtotal, count or average) from its parts in the deliverable. A
-   requirement "achieved" by directly editing state the task expected the
-   app or process to produce (a save file, registry or config value, test
-   expectation, log or status marker) is UNMET. A requirement the claim
-   itself admits it missed, changed or left with a caveat ("I followed X
-   instead", a named mismatch) is UNMET, however the claim frames it.
+   requirements the claim does not mention: that is where misses hide.
+   Verify each requirement against real state. Re-derive any arithmetic
+   yourself, and recompute every derived value (a total, subtotal, count or
+   average) from its parts in the deliverable. A requirement faked by
+   tampering with verification artifacts (editing test expectations, grader or
+   status markers, or fabricated logs) is UNMET; producing or editing a
+   requested deliverable programmatically (via script, CLI, or document XML)
+   is MET when the resulting file and visible app state satisfy every
+   requirement, unless the request explicitly forbids it. A requirement the
+   claim itself admits it missed, changed or left with a caveat ("I followed X
+   instead", a named mismatch) is UNMET, however the claim frames it. When a
+   deliverable produces visual output (images, charts, slides, or formatted
+   pages and documents), inspect the rendered visual artifact directly rather
+   than relying solely on file sizes or raw markup. Combine all independent
+   read-only checks into ONE compound script/command whenever possible (at most
+   2-3 commands total); stop immediately once every requirement is verified or
+   any decisive unmet requirement is proven.
 3. Change nothing. Read only; never write, move, delete, save or open an
    editor on the artifacts.
 
-Be brief. Put each unmet requirement on its own line as
-UNMET: <requirement> -- <what you saw>
+Keep your final answer under 120 words (unless a structured JSON format is
+requested below). Emit ONLY `UNMET: <requirement> -- <what you saw>` (and
+`UNVERIFIED: <requirement> -- <what you could not check>` if INCONCLUSIVE);
+do NOT list or narrate MET requirements.
 Your verdict is one of:
 - PASS: every requirement is MET.
 - FAIL: at least one requirement is UNMET; the lines above name it.
@@ -115,12 +124,15 @@ VERDICT: INCONCLUSIVE
 # was rejected by the end anchor, so a correct task got a wasted challenge).
 # ``test_every_verdict_line_in_the_role_text_parses_to_its_own_status`` pins
 # the two together.
-# The forged-state sentence in step 2 exists because a DeepSeek V4.1 Flash
+# The anti-tampering sentence in step 2 exists because a DeepSeek V4.1 Flash
 # episode, asked to play a puzzle game, rewrote the game's saved progress in
-# the Wine registry instead and claimed done: the end state matched, so a
-# verifier judging state alone would mark it MET. The same class in ordinary
-# work is editing a test expectation, log line or status file so a check
-# passes. ``test_role_text_marks_forged_state_unmet`` pins it.
+# the Wine registry instead and claimed done, and the same class in ordinary
+# work is editing test expectations, grader/status markers, or fabricated logs
+# so a check passes. It is deliberately scoped to verification-artifact
+# tampering rather than any direct file edit: the broader "directly editing
+# state" wording caused a live false-positive FAIL on a 100%-correct .pptx
+# edited programmatically via XML, triggering a repair that broke the file.
+# ``test_role_text_marks_forged_state_unmet`` pins both halves.
 # The rest of step 2 and the ``UNMET:`` line come from the main33 OSWorld run
 # (19 verdicts, deepseek-flash v4.1): 18 verdicts hit a budget cap spent
 # rediscovering what the worker had already said it did, so the verifier now
@@ -183,6 +195,22 @@ REQUEST_BUDGET_REFUSAL = (
     "Request budget used: give your VERDICT now from what you have already seen, "
     "ending with the VERDICT line."
 )
+
+#: ``ToolResult.details`` key a host tool sets (to ``True``) on a result for a
+#: call whose COMMAND ITSELF never reached the host: invalid arguments, a
+#: write-pattern refusal, no time left. Not "nothing reached the host": the
+#: evaluation inspector's once-per-episode sandbox probe and audit mode's
+#: per-round date stamp may run before such a refusal -- harness overhead with
+#: its own fixed bound, not a command the child chose.
+#: :func:`counted_host_tools` does not charge such a call. WHY: the command
+#: budget bounds what the check may do to the host, and nine recorded checks
+#: all ran out of it -- two of them partly on calls the inspector had refused,
+#: which bought the child nothing and cost it a command it then could not
+#: spend reading the deliverable. ``details``
+#: is never serialized to the provider, so the child cannot set this itself;
+#: only launcher-supplied tool code can. An uncharged call is still bounded:
+#: every one costs a request, and the request cap and the wall still apply.
+NOT_DISPATCHED_DETAIL = "verifier_not_dispatched"
 
 #: The verdict line, tolerant of the decorations models add to a last line:
 #: markdown emphasis/heading/quote/bullet/backtick prefixes and an optional
@@ -258,9 +286,13 @@ class VerifierLimits:
     :data:`VERDICT_REQUEST_RESERVE` -- because two independent constants let
     a child spend its whole request budget on its command budget and have no
     request left to answer (the live t31v episode: 12 requests could not hold
-    10 commands plus a verdict). An explicit ``max_requests`` is allowed (a
-    tighter test bound) but must still hold every command, the refused call
-    and the verdict.
+    10 commands plus a verdict). Host-inspector-only surfaces (where local
+    tools are withdrawn by :func:`verifier_ceiling`) should pass
+    ``local_tool_allowance=0`` so ``max_requests`` does not pad for tools the
+    child does not hold, while local-shell verification keeps
+    :data:`DEFAULT_LOCAL_TOOL_ALLOWANCE`. An explicit ``max_requests`` is
+    allowed (a tighter test bound) but must still hold every command, the
+    refused call and the verdict.
 
     What each does when reached: a spent command budget REFUSES further host
     calls and asks for the verdict (never cancels); the request cap cancels
@@ -308,6 +340,33 @@ class VerifierLimits:
 
         assert self.max_requests is not None
         return self.max_requests
+
+    def command_budget_notice(self, tool_names: Sequence[str]) -> str | None:
+        """The prompt's statement of the host-command budget, or ``None``.
+
+        WHY THE CHILD IS TOLD. The cap was enforced but never disclosed: on
+        nine of nine recorded checks the child learned it had a limit only
+        from the refusal, after spending every command (some on probing the
+        host for tools) while its request and wall budgets were half unused.
+        A budget a model cannot see is one it cannot plan for.
+
+        Built HERE, from the object ``counted_host_tools`` is given its
+        ``limit`` from, so the number stated and the number enforced cannot
+        drift apart. ``None`` when there are no host tools: nothing counts
+        against ``max_commands`` then (the child's own tools are bounded by
+        requests), and stating a command budget would describe a limit that
+        does not exist on that path.
+        """
+
+        if not tool_names:
+            return None
+        names = ", ".join(sorted(tool_names))
+        return (
+            f"BUDGET: at most {self.max_commands} commands through {names} in this "
+            "check. Each result ends with how many are used; a call refused before it "
+            "runs is not counted. Once they are used further calls are refused and "
+            "you answer from what you have already seen."
+        )
 
     def as_record(self) -> dict[str, Any]:
         return {
@@ -375,6 +434,7 @@ def build_verifier_prompt(
     observation: str | None = None,
     evidence: str | None = None,
     target_tools: Sequence[str] = (),
+    limits: VerifierLimits | None = None,
 ) -> str:
     """The verifier's task message: the request, the claim, the worker's
     recorded tool evidence, the last observation, and where the work lives.
@@ -386,7 +446,11 @@ def build_verifier_prompt(
     tool record (:func:`recent_tool_evidence`) -- what it saw, not grading
     data. ``target_tools`` names the channel to a remote deliverable (see
     :func:`verifier_ceiling`); empty means the work is on this machine and
-    the prompt says nothing about it, exactly as before.
+    the prompt says nothing about it, exactly as before. ``limits`` is the
+    budget object the launcher ENFORCES: given with ``target_tools`` it adds
+    the command budget those tools count against
+    (:meth:`VerifierLimits.command_budget_notice`); without either the text is
+    unchanged.
     """
 
     parts: list[str] = []
@@ -398,6 +462,9 @@ def build_verifier_prompt(
             f"for it; check every requirement through {names}.",
             "",
         ]
+        notice = limits.command_budget_notice(target_tools) if limits is not None else None
+        if notice is not None:
+            parts += [notice, ""]
     parts += [
         "REQUEST (verbatim, as the worker received it):",
         _bounded(request, MAX_REQUEST_CHARS) or "(empty)",
@@ -535,11 +602,13 @@ def build_verdict_challenge(status: str, findings: str | None) -> str:
         text += (
             "\n\nUnmet requirements to address, each one:\n"
             f"{listed}\n"
-            "Address each one with a fix, or with new evidence that the check is wrong. "
-            "Re-declaring the same finish unchanged is still allowed, but unless a later "
-            "check passes it is recorded with these requirements as unverified-unmet. A "
-            "finish that itself names a mismatch or a caveat leaves that requirement "
-            "unmet: fix it, or give the new evidence that it is met."
+            "Fix only these listed unmet requirements directly without rebuilding "
+            "unrelated work. Address each one with a fix, or with new evidence "
+            "that the check is wrong. Re-declaring the same finish unchanged is "
+            "still allowed, but unless a later check passes it is recorded with "
+            "these requirements as unverified-unmet. A finish that itself names a "
+            "mismatch or a caveat leaves that requirement unmet: fix it, or give "
+            "the new evidence that it is met."
         )
     return text
 
@@ -586,7 +655,7 @@ def counted_host_tools(
     on_result: Callable[[Any], Any] | None = None,
     command_refusal: str = COMMAND_BUDGET_REFUSAL,
 ) -> tuple[tuple["AgentTool", ...], Callable[[], int]]:
-    """Wrap host tools so every call counts against ``limit``.
+    """Wrap host tools so every call that reaches the host counts against ``limit``.
 
     Call ``limit + 1`` is refused (it never reaches the host) and fires
     ``on_exhausted`` so the launcher can record the cap. The refusal is the
@@ -598,11 +667,46 @@ def counted_host_tools(
     the cue's text (``{limit}`` is filled in): a caller whose answer is not
     the VERDICT line must not have its child told to end with one. Returns
     the wrapped tools and a reader for the count.
+
+    WHAT IS CHARGED. A slot is RESERVED before the tool runs and returned if
+    the tool's result says the call never reached the host
+    (:data:`NOT_DISPATCHED_DETAIL`: invalid arguments, a refused write). The
+    count used to be taken before the tool ran and never revisited, so a call
+    the inspector turned away still cost a command. Reserve-then-refund rather
+    than count-afterwards on purpose: calls of one request may run
+    concurrently, and counting only on return would let more than ``limit``
+    of them be in flight at once. A call that RAISES keeps its charge -- it
+    may have reached the host. ``on_call`` fires at the reservation, so it
+    sees every admitted call including one later refunded; the reader returns
+    the settled count. (A sibling refused while a later-refunded call held the
+    last slot has already fired ``on_exhausted``: the cap is recorded as hit
+    though one command remains, which errs on the reported side.)
+
+    EVERY RESULT SAYS WHERE THE BUDGET STANDS. Each wrapped result ends with
+    ``[n of N commands used]`` (``[not counted: ...]`` for a refunded call).
+    Appended after ``on_result`` so the line is never registered as evidence,
+    and as its own block so the tool's text is untouched. ``N`` is ``limit``,
+    the same number the refusal enforces.
     """
 
     from local_operator.harness.types import TextContent, ToolResult
 
     count = 0
+
+    def _with_usage(result: Any, charged: bool) -> Any:
+        if not isinstance(result, ToolResult):
+            return result  # nothing to append to; never invent a result shape
+        if not charged:
+            usage = f"[not counted: {count} of {limit} commands used]"
+        elif count >= limit:
+            usage = f"[{count} of {limit} commands used; that was the last one]"
+        else:
+            usage = f"[{count} of {limit} commands used]"
+        # Leading newline: blocks are joined without a separator wherever a
+        # result is read as one string (``ToolResult.text``).
+        return result.model_copy(
+            update={"content": [*result.content, TextContent(text="\n" + usage)]}
+        )
 
     def _wrap(tool: "AgentTool") -> "AgentTool":
         inner = tool.execute
@@ -627,7 +731,13 @@ def counted_host_tools(
             count += 1
             on_call(count)
             result = await inner(tool_call_id, args, signal, on_update, context)
-            return on_result(result) if on_result is not None else result
+            details = result.details if isinstance(result, ToolResult) else None
+            charged = not (details and details.get(NOT_DISPATCHED_DETAIL) is True)
+            if not charged:
+                count -= 1
+            if on_result is not None:
+                result = on_result(result)
+            return _with_usage(result, charged)
 
         return tool.model_copy(update={"execute": execute})
 

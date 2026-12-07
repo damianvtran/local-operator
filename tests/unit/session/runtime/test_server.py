@@ -5887,9 +5887,10 @@ async def test_a_model_switch_is_not_queued_behind_a_parked_prompt(
 async def test_an_op_after_a_switch_still_waits_for_the_parked_op_the_switch_overtook() -> None:
     """The chain stays TRANSITIVE across the switch lane.
 
-    A switch overtakes a parked ``prompt``; a ``steer`` sent after the switch must
-    still wait for that prompt as well as for the switch, or the lane would have
-    reordered two mutations that never asked to be (the reason the chain exists).
+    A switch overtakes a parked ``prompt``; a non-switch ``op_chain`` op
+    (``slash_result`` for ``/status``) sent after the switch must still wait
+    for that prompt as well as for the switch, or the lane would have reordered
+    two mutations that never asked to be (the reason the chain exists).
     """
     handle = _BusyTurnHandle()
     runtime = RuntimeServer(handle, kind="tui")
@@ -5903,23 +5904,155 @@ async def test_an_op_after_a_switch_still_waits_for_the_parked_op_the_switch_ove
         assert await asyncio.to_thread(handle.prompt_entered.wait, 5), "the prompt never parked"
 
         writer.write(json.dumps({"op": "set_effort", "effort": "high", "req": 2}).encode() + b"\n")
-        writer.write(json.dumps({"op": "steer", "text": "after", "req": 3}).encode() + b"\n")
+        writer.write(
+            json.dumps(
+                {
+                    "op": "slash_result",
+                    "command": "status",
+                    "args": "",
+                    "images": [],
+                    "req": 3,
+                }
+            ).encode()
+            + b"\n"
+        )
         await writer.drain()
         await _until(reader, "ack", 2)
-        await asyncio.sleep(0.2)  # a window in which an unchained steer would have run
-        assert "steer" not in [
+        await asyncio.sleep(0.2)  # a window in which an unchained op would have run
+        assert "run_slash_authoritative" not in [
             call[0] for call in handle.calls
-        ], "the steer overtook the parked prompt through the switch lane"
+        ], "the op overtook the parked prompt through the switch lane"
 
         handle.turn_a_over.set()
         assert (await _until(reader, "ack", 1))["detail"] == "prompt ok"
-        await _until(reader, "ack", 3)
-        assert "steer" in [call[0] for call in handle.calls]
+        await _until(reader, "result", 3)
+        assert "run_slash_authoritative" in [call[0] for call in handle.calls]
     finally:
         handle.turn_a_over.set()
         if handle.tool.poll() is None:
             handle.tool.kill()
         handle.tool.wait()
+        if writer is not None:
+            writer.close()
+        runtime.close()
+
+
+class _ParkedOpAndSwitchHandle(FakeHandle):
+    """Handle that can park a prompt, a non-switch slash command, or a switch."""
+
+    def __init__(self, *, park_switch: bool = False) -> None:
+        super().__init__()
+        self.op_entered = threading.Event()
+        self.release_op = threading.Event()
+        self.switch_entered = threading.Event()
+        self.release_switch = threading.Event()
+        self.park_switch = park_switch
+
+    async def prompt(self, text: str, images: Any = None, command_id: str | None = None) -> str:
+        self.calls.append(("prompt", (text,), {}))
+        self.op_entered.set()
+        await asyncio.to_thread(self.release_op.wait, 10.0)
+        return "prompt ok"
+
+    async def run_slash_authoritative(self, command: str, args: str, images: Any) -> dict[str, Any]:
+        self.calls.append(("run_slash_authoritative", (command, args, images), {}))
+        self.op_entered.set()
+        await asyncio.to_thread(self.release_op.wait, 10.0)
+        return {"kind": "notice", "text": f"ran /{command}", "style": "info"}
+
+    async def set_effort(self, effort: str) -> str:
+        self.calls.append(("set_effort", (effort,), {}))
+        self.switch_entered.set()
+        if self.park_switch:
+            await asyncio.to_thread(self.release_switch.wait, 10.0)
+        return f"effort {effort}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("parked_frame", "parked_reply_op"),
+    [
+        ({"op": "prompt", "req": 1, "text": "hold turn"}, "ack"),
+        (
+            {"op": "slash_result", "command": "status", "args": "", "images": [], "req": 1},
+            "result",
+        ),
+    ],
+    ids=["parked-prompt", "parked-command"],
+)
+async def test_a_steer_is_not_queued_behind_a_parked_prompt_or_command(
+    parked_frame: dict[str, Any], parked_reply_op: str
+) -> None:
+    """``conn.steer_chain`` decouples ``steer`` from parked ``op_chain`` work."""
+    handle = _ParkedOpAndSwitchHandle()
+    runtime = RuntimeServer(handle, kind="tui")
+    runtime.start()
+    writer = None
+    try:
+        record = await _wait_record()
+        reader, writer = await _dial(record, client="daemon")
+        writer.write(json.dumps(parked_frame).encode() + b"\n")
+        await writer.drain()
+        assert await asyncio.to_thread(handle.op_entered.wait, 5.0), "op_chain frame never parked"
+
+        writer.write(
+            json.dumps({"op": "steer", "req": 2, "text": "urgent follow-up"}).encode() + b"\n"
+        )
+        await writer.drain()
+        ack = await asyncio.wait_for(_until(reader, "ack", 2), timeout=5.0)
+        assert ack["detail"] == "steer ok"
+        assert not handle.release_op.is_set(), "steer must ACK while op_chain is still parked"
+
+        handle.release_op.set()
+        await asyncio.wait_for(_until(reader, parked_reply_op, 1), timeout=5.0)
+    finally:
+        handle.release_op.set()
+        if writer is not None:
+            writer.close()
+        runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_a_steer_after_a_parked_switch_still_waits_for_that_switch() -> None:
+    """``steer`` waits for ``switch_chain`` while still bypassing parked ``op_chain``."""
+    handle = _ParkedOpAndSwitchHandle(park_switch=True)
+    runtime = RuntimeServer(handle, kind="tui")
+    runtime.start()
+    writer = None
+    try:
+        record = await _wait_record()
+        reader, writer = await _dial(record, client="daemon")
+
+        # Park a prompt on op_chain AND a switch on switch_chain.
+        writer.write(json.dumps({"op": "prompt", "req": 1, "text": "hold"}).encode() + b"\n")
+        await writer.drain()
+        assert await asyncio.to_thread(handle.op_entered.wait, 5.0)
+
+        writer.write(json.dumps({"op": "set_effort", "effort": "high", "req": 2}).encode() + b"\n")
+        await writer.drain()
+        assert await asyncio.to_thread(handle.switch_entered.wait, 5.0)
+
+        writer.write(json.dumps({"op": "steer", "req": 3, "text": "after switch"}).encode() + b"\n")
+        await writer.drain()
+        await asyncio.sleep(0.15)
+        assert "steer" not in [
+            call[0] for call in handle.calls
+        ], "steer must wait for an earlier in-flight switch"
+
+        # Release ONLY the switch (keep prompt parked on op_chain): steer must run now!
+        handle.release_switch.set()
+        await asyncio.wait_for(_until(reader, "ack", 2), timeout=5.0)
+        ack_steer = await asyncio.wait_for(_until(reader, "ack", 3), timeout=5.0)
+        assert ack_steer["detail"] == "steer ok"
+        assert not handle.release_op.is_set(), "steer must NOT wait on the parked prompt"
+        names = [call[0] for call in handle.calls]
+        assert names.index("set_effort") < names.index("steer")
+
+        handle.release_op.set()
+        await asyncio.wait_for(_until(reader, "ack", 1), timeout=5.0)
+    finally:
+        handle.release_switch.set()
+        handle.release_op.set()
         if writer is not None:
             writer.close()
         runtime.close()

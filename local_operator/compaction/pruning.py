@@ -78,6 +78,8 @@ Prompt-cache guards (the whole point of doing this carefully):
 
 from __future__ import annotations
 
+import logging
+import math
 from dataclasses import dataclass
 from typing import Any, Collection, Sequence
 
@@ -90,15 +92,45 @@ from local_operator.harness.types import (
 )
 
 from .marker import marker_exists
-from .tokens import estimate_tokens, estimate_wire_bytes, invalidate_message_cache
+from .tokens import (
+    IMAGE_TOKEN_ESTIMATE,
+    estimate_tokens,
+    estimate_wire_bytes,
+    invalidate_message_cache,
+)
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
+    "GEMINI_4_DURABLE_IDLE_FLUSH_MS",
+    "GEMINI_4_STALE_FLUSH_MAX_FRAMES",
+    "GEMINI_4_STALE_FLUSH_MAX_TEXT_BYTES",
+    "GEMINI_4_VERTEX_DURABLE_IDLE_FLUSH_MS",
     "IDLE_FLUSH_MS",
     "CaptureElision",
     "CapturePartition",
     "MIN_PRUNE_TOKENS",
+    "PROVIDER_IMAGE_LIMIT_OPENAI",
     "SESSION_KEEP_RECENT_FRAMES",
+    "STALE_FLUSH_ECONOMIC_MAX_BREAKEVEN_TURNS",
+    "STALE_FLUSH_ECONOMIC_MIN_FRAMES",
+    "STALE_FLUSH_ECONOMIC_MIN_FREED_TOKENS",
+    "STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_FRAMES",
+    "STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_REQUEST_IMAGES",
+    "STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_TEXT_BYTES",
+    "STALE_FLUSH_HIGH_DISCOUNT_LARGE_WIRE_TRIGGER_SHARE",
+    "STALE_FLUSH_HIGH_DISCOUNT_MAX_FRAMES",
+    "STALE_FLUSH_HIGH_DISCOUNT_MAX_REQUEST_IMAGES",
+    "STALE_FLUSH_HIGH_DISCOUNT_MIN_WINDOW",
+    "STALE_FLUSH_HIGH_DISCOUNT_RATIO",
+    "STALE_FLUSH_MAX_FRAMES",
+    "STALE_FLUSH_MAX_REQUEST_IMAGES",
+    "STALE_FLUSH_MAX_TEXT_BYTES",
+    "STALE_FLUSH_OPENAI_LARGE_WINDOW_MIN",
+    "STALE_FLUSH_WIRE_TRIGGER_SHARE",
     "STALE_FRAME_NOTICE",
+    "STALE_TOOL_READ_IMAGES_KEEP",
+    "STALE_TOOL_READ_IMAGES_TRIGGER",
     "SUPERSEDED_NOTICE",
     "USELESS_NOTICE",
     "apply_capture_elisions",
@@ -107,7 +139,9 @@ __all__ = [
     "count_stale_observations",
     "downscale_stale_frames",
     "fit_frames_to_wire_budget",
+    "idle_flush_ms_for_model",
     "partition_captures",
+    "provider_image_limit",
     "prune_stale_frames",
     "prune_stale_frames_in_place",
     "prune_tool_outputs",
@@ -115,7 +149,11 @@ __all__ = [
     "shed_frames_to_wire_budget",
     "shed_stale_frames",
     "StaleSet",
+    "stale_flush_ceilings_for_model",
+    "stale_flush_ceilings_for_route",
     "stale_flush_due",
+    "stale_flush_reason",
+    "stale_flush_wire_trigger_share_for_route",
     "stale_set",
 ]
 
@@ -166,6 +204,16 @@ SESSION_KEEP_RECENT_FRAMES = 2
 #: The session's pre-run sweep reads it too, so the two cannot disagree.
 IDLE_FLUSH_MS = 5_400_000
 
+#: Idle flush window for Gemini 4+ on Gemini API / AI Studio and general
+#: Gemini 4 routes (OpenRouter, Radient, future Google OAuth): 12 hours matches
+#: Google's Dec 4, 2026 durable SSD implicit caching rollout on AI Studio so a
+#: multi-hour gap does not flush a still-warm prefix.
+GEMINI_4_DURABLE_IDLE_FLUSH_MS = 12 * 3_600_000
+
+#: Idle flush window for Gemini 4+ on Vertex AI: 24 hours matches Vertex AI's
+#: documented 24 h durable SSD implicit caching window.
+GEMINI_4_VERTEX_DURABLE_IDLE_FLUSH_MS = 24 * 3_600_000
+
 #: Batch-flush ceilings (see :func:`stale_flush_due`). The sent-prefix guard
 #: keeps stale frames and superseded reads resident while the cache is warm;
 #: these decide when carrying them costs more than the ONE prefix break that
@@ -177,11 +225,15 @@ IDLE_FLUSH_MS = 5_400_000
 #: summary compactions mid-task) and, on the replayed 0d598f9ee38e, at 338
 #: images per request.
 #:
-#: Stale-frame count. Eight frames at ~1.6k tokens each is ~13k tokens re-read
-#: per call; one break on a ~150k context costs ~150k at the write premium, so
-#: eight keeps breaks rare (one per ~6 new frames after the first flush)
-#: while bounding the dead weight to a few percent of a typical context.
-STALE_FLUSH_MAX_FRAMES = 8
+#: Stale-frame count. On 90-95% prompt-cache discounts (12.5x-25x write-to-read
+#: cost ratio), carrying 8 stale frames costs <$0.001/turn in cache reads while
+#: a single full-prefix break rewrites the entire conversation at the write
+#: rate ($0.04-$0.06, requiring 50+ turns to break even). Raising the frame
+#: ceiling to 24 eliminates mid-task full-prefix invalidations in typical
+#: 20-30 turn visual sessions while keeping ``STALE_FLUSH_MAX_REQUEST_IMAGES``
+#: (50), ``PROVIDER_IMAGE_LIMIT_SMALL_WINDOW`` (100 - margin 10), and
+#: ``STALE_FLUSH_WIRE_TRIGGER_SHARE`` (0.65) as hard guardrails.
+STALE_FLUSH_MAX_FRAMES = 24
 
 #: Absolute cap on images in one request, below every provider's limit. The
 #: per-model limit below is lower for small-window models.
@@ -196,16 +248,39 @@ PROVIDER_IMAGE_LIMIT_SMALL_WINDOW = 100
 PROVIDER_IMAGE_LIMIT_LARGE_WINDOW = 600
 PROVIDER_IMAGE_LIMIT_LARGE_WINDOW_MIN = 1_000_000
 
+#: OpenAI's documented per-request image limit (500 images per request) on
+#: large-window OpenAI models (e.g. ``gpt-6.2-sol``'s 872k/1.05M context).
+PROVIDER_IMAGE_LIMIT_OPENAI = 500
+
+#: Minimum context window for OpenAI routes to qualify for the large-window
+#: high-discount tier and :data:`PROVIDER_IMAGE_LIMIT_OPENAI`. Covers modern
+#: >=400k OpenAI models (including ``gpt-6.2-sol``'s 872k effective window)
+#: while keeping small-window or unknown routes on the conservative 100-image
+#: cap.
+STALE_FLUSH_OPENAI_LARGE_WINDOW_MIN = 400_000
+
 #: Headroom under the provider's image limit: the request about to be sent
 #: adds the frames of the batch that just landed (a parallel read batch can
 #: add several), so flushing exactly AT the limit would still 400.
 PROVIDER_IMAGE_LIMIT_MARGIN = 10
 
-#: Stale bytes as a share of the wire-byte compaction trigger. At 25% the
-#: flush lands well before the 16 MB trigger summarizes the session (which
-#: is what happened at ~58 frames in the review's probe), so a frame-heavy
-#: run sheds its dead weight by flushing instead of by a summary pass.
-STALE_FLUSH_WIRE_TRIGGER_SHARE = 0.25
+#: Stale bytes as a share of the wire-byte compaction trigger. At 65%
+#: (10.4 MB of the default 16 MB wire trigger) the flush still lands with
+#: 5.6 MB of headroom before wire-byte compaction summarizes the session,
+#: while preventing premature every-few-screenshots prefix cache wipes when
+#: large transparent or non-JPEG frames are carried (at the previous 25% /
+#: 4 MB share, four ~1 MB screenshots triggered a full-prefix invalidation
+#: before :data:`STALE_FLUSH_MAX_FRAMES` was even reached).
+STALE_FLUSH_WIRE_TRIGGER_SHARE = 0.65
+
+#: Stale-byte share of the wire-byte compaction trigger on verified >=10x
+#: cache-discount large-window routes (``context_window >= 1_000_000``, or
+#: first-party OpenAI ``context_window >= 400_000``). Pairs with the 20 MB
+#: non-OpenAI trigger (17.0 MB stale ceiling, 15 MB under Anthropic's 32 MB
+#: cap) and the 28 MB OpenAI trigger (23.8 MB stale ceiling, 26 MB under
+#: OpenAI's 50 MB cap) so high-discount visual sessions do not wipe their
+#: prompt cache every ~35 frames while ``max_frames = 180`` sits unreachable.
+STALE_FLUSH_HIGH_DISCOUNT_LARGE_WIRE_TRIGGER_SHARE = 0.85
 
 #: Stale TEXT bytes (superseded reads) that force a flush. Text has no image
 #: limit and rarely approaches the wire trigger, so without its own ceiling a
@@ -217,6 +292,265 @@ STALE_FLUSH_WIRE_TRIGGER_SHARE = 0.25
 #: for ~60 calls. The measured break-heavy subagents ran 100-370 calls, and
 #: the ceiling also caps the dead weight at ~16% of a 200k window.
 STALE_FLUSH_MAX_TEXT_BYTES = 128_000
+
+#: Gemini 4+ stale-frame batch-flush ceiling (currently equal to
+#: :data:`STALE_FLUSH_MAX_FRAMES`, kept separate so Gemini 4+ retains its own
+#: independent knob if the default ceiling changes). Hard caps
+#: (:data:`STALE_FLUSH_MAX_REQUEST_IMAGES`, :func:`provider_image_limit`, and
+#: :data:`STALE_FLUSH_WIRE_TRIGGER_SHARE`) stay unchanged.
+GEMINI_4_STALE_FLUSH_MAX_FRAMES = 24
+
+#: Gemini 4+ stale text-byte batch-flush ceiling (~128k tokens ≈ 12.2% of a 1M
+#: context window). Matches Anthropic's carry-vs-rewrite break-even at
+#: Gemini 4's 0.05x (95% discount) cache-read rate and 1M context window.
+GEMINI_4_STALE_FLUSH_MAX_TEXT_BYTES = 512_000
+
+#: Maximum verified ``cache_read / cache_write`` rate ratio (>=10x write-to-read
+#: discount) that qualifies a serving route for extended stale-frame ceilings.
+#: Covers Anthropic Opus/Sonnet 5.x (0.04-0.08), OpenAI GPT-6.x (0.04-0.10),
+#: Gemini 4.x (0.05), and DeepSeek V4.x (0.02-0.10).
+STALE_FLUSH_HIGH_DISCOUNT_RATIO = 0.10
+
+# Tight IEEE-754 double-precision tolerance at the exact 0.10 boundary so
+# exact-10x float divisions (e.g. 0.10000000000000002) qualify while any real
+# >10% ratio (e.g. 0.1001) stays strictly rejected.
+_STALE_FLUSH_RATIO_EPSILON = 1e-9
+
+#: Minimum context window required before raising stale-frame ceilings on
+#: high-discount prompt-cache routes. Smaller or unknown windows retain the
+#: conservative legacy ceilings.
+STALE_FLUSH_HIGH_DISCOUNT_MIN_WINDOW = 200_000
+
+#: Extended stale-frame batch-flush ceiling on verified >=10x cache-discount
+#: routes with a >=200k context window. On 90-96% prompt-cache discounts,
+#: carrying superseded screenshots at the cache-read rate is ~10-25x cheaper
+#: than invalidating the entire cached conversation prefix mid-task; 80 frames
+#: covers long visual episodes without premature prefix breaks while remaining
+#: strictly under the 90-image safe provider cap.
+STALE_FLUSH_HIGH_DISCOUNT_MAX_FRAMES = 80
+
+#: Extended per-request image cap on verified >=10x cache-discount routes.
+#: Strictly under Anthropic's 100-image 200k limit (with 10-image batch
+#: headroom) and 600-image 1M limit.
+STALE_FLUSH_HIGH_DISCOUNT_MAX_REQUEST_IMAGES = 90
+
+#: Large-window stale-frame batch-flush ceiling on verified >=10x
+#: cache-discount routes with >=1M context (Anthropic/Gemini/etc., 600-image
+#: provider cap) or >=400k OpenAI context (500-image provider cap). Avoids
+#: avoidable mid-task full-prefix cache wipes on 90-180 frame visual episodes
+#: while staying strictly under the 200-image request cap and provider limit.
+STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_FRAMES = 180
+
+#: Large-window per-request image cap on verified >=10x cache-discount routes.
+#: Strictly below OpenAI's 500-image limit and Anthropic's 600-image 1M limit
+#: (with headroom for parallel tool batches).
+STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_REQUEST_IMAGES = 200
+
+#: Large-window stale text-byte batch-flush ceiling (~128k tokens) on verified
+#: >=10x cache-discount large-window routes. Carrying 128 KB (~32k cached
+#: tokens) costs ~$0.003/turn at 0.04-0.10x cache-read pricing versus ~$0.25+
+#: for a full-prefix rewrite on large contexts.
+STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_TEXT_BYTES = 512_000
+
+#: Minimum stale image count before the economic breakeven flush check
+#: evaluates whether blanking stale images repays rewriting the uncached
+#: conversation history. Set to 64 so normal visual/inspection sessions stay
+#: prefix-stable without visual amnesia or repeated full-history rewrites,
+#: while extreme 70+ frame GUI sessions can still shed dead screenshots once.
+STALE_FLUSH_ECONOMIC_MIN_FRAMES = 64
+
+#: Minimum estimated image tokens freed (``stale_images * IMAGE_TOKEN_ESTIMATE``)
+#: before an economic stale-image flush may fire.
+STALE_FLUSH_ECONOMIC_MIN_FREED_TOKENS = 70_000
+
+#: Maximum payback horizon (in turns) for an economic stale-image flush:
+#: ``(surviving_rewrite_tokens / cache_read_to_write_ratio) / freed_image_tokens``.
+#: Blanking stale images deletes their ~1,200-token image payload BEFORE cache
+#: rewrite, while leaving all surviving uncached messages (and any server-side
+#: retained thinking tokens captured in ``measured_conversation_tokens``) to be
+#: rewritten at the cache-write rate.
+STALE_FLUSH_ECONOMIC_MAX_BREAKEVEN_TURNS = 10.0
+
+#: Number of unpruned, unstamped ``read`` image messages in history at which
+#: excess tool-read image reclamation activates, bounding extreme visual
+#: inspection loops that read many distinct image paths without ``captured_frame``
+#: annotations while keeping typical multi-image tasks intact. User-role images
+#: are never reclaimed.
+STALE_TOOL_READ_IMAGES_TRIGGER = 48
+
+#: Number of newest unpruned, unstamped ``read`` image messages retained when
+#: :data:`STALE_TOOL_READ_IMAGES_TRIGGER` is reached.
+STALE_TOOL_READ_IMAGES_KEEP = 8
+
+
+def _is_openai_provider(model: Any | None) -> bool:
+    """Whether ``model`` names a first-party OpenAI route without importing ``providers``.
+
+    Keeps :mod:`local_operator.compaction.pruning` import-isolated from
+    ``local_operator.model`` and ``local_operator.providers``.
+    """
+    if model is None:
+        return False
+    provider = str(getattr(model, "provider", "") or "").strip().casefold()
+    return provider in {"openai", "openai-device", "openai-api-key"}
+
+
+def _is_gemini_4_or_later_model(model: Any | None) -> bool:
+    """Whether ``model`` identifies a Gemini 4+ model, keeping ``model`` off import time.
+
+    Deferred import is load-bearing: this module sits on ``compaction.pass_``
+    and ``harness.render``'s import closure, both of which assert import
+    isolation from ``local_operator.model`` (``test_pass_module_is_import_isolated``
+    and ``tests/unit/evaluation/runner/test_isolation.py``). Short-circuiting
+    non-Gemini ids avoids touching ``local_operator.model`` at runtime on
+    Anthropic/OpenAI/mock models while delegating Gemini version parsing to the
+    single canonical recognizer in :mod:`local_operator.model.ids`.
+    """
+    if model is None:
+        return False
+    model_id = str(getattr(model, "model_id", "") or "")
+    if "gemini" not in model_id.casefold():
+        return False
+    from local_operator.model.ids import is_gemini_4_or_later
+
+    return is_gemini_4_or_later(model_id)
+
+
+def idle_flush_ms_for_model(model: Any | None) -> int:
+    """Idle flush threshold (ms) calibrated for ``model``'s prompt-cache retention.
+
+    Gemini 4+ on ``google-vertex`` uses :data:`GEMINI_4_VERTEX_DURABLE_IDLE_FLUSH_MS`
+    (24 h); Gemini 4+ on all other providers (AI Studio, OpenRouter, Radient,
+    future Google OAuth) uses :data:`GEMINI_4_DURABLE_IDLE_FLUSH_MS` (12 h).
+    Every other model — including Gemini 3 / 2.5, Anthropic, OpenAI, and
+    ``None`` — keeps :data:`IDLE_FLUSH_MS` (90 min).
+    """
+    if not _is_gemini_4_or_later_model(model):
+        return IDLE_FLUSH_MS
+    provider = str(getattr(model, "provider", "") or "").strip().casefold()
+    if provider == "google-vertex":
+        return GEMINI_4_VERTEX_DURABLE_IDLE_FLUSH_MS
+    return GEMINI_4_DURABLE_IDLE_FLUSH_MS
+
+
+def stale_flush_ceilings_for_model(model: Any | None) -> tuple[int, int]:
+    """Return ``(max_frames, max_text_bytes)`` batch-flush ceilings for ``model``.
+
+    Gemini 4+ models use ``(GEMINI_4_STALE_FLUSH_MAX_FRAMES,
+    GEMINI_4_STALE_FLUSH_MAX_TEXT_BYTES)`` to avoid premature mid-run prefix
+    breaks on 1M-window / 0.05x cache-read pricing; every other model keeps
+    ``(STALE_FLUSH_MAX_FRAMES, STALE_FLUSH_MAX_TEXT_BYTES)``.
+    """
+    if _is_gemini_4_or_later_model(model):
+        return (GEMINI_4_STALE_FLUSH_MAX_FRAMES, GEMINI_4_STALE_FLUSH_MAX_TEXT_BYTES)
+    return (STALE_FLUSH_MAX_FRAMES, STALE_FLUSH_MAX_TEXT_BYTES)
+
+
+def stale_flush_ceilings_for_route(
+    *,
+    model: Any | None = None,
+    context_window: int | None = None,
+    cache_read_to_write_ratio: float | None = None,
+) -> tuple[int, int, int]:
+    """Return ``(max_frames, max_text_bytes, max_request_images)`` for a route.
+
+    Starts from :func:`stale_flush_ceilings_for_model` and
+    :data:`STALE_FLUSH_MAX_REQUEST_IMAGES`. When BOTH ``context_window >=
+    200_000`` AND ``0.0 < cache_read_to_write_ratio <= 0.10`` (verified >=10x
+    cache write-to-read discount):
+
+    - Large-window high-cap routes (``context_window >= 1_000_000``, or
+      first-party OpenAI routes with ``context_window >= 400_000``) raise
+      ceilings to ``(180, 512_000, 200)``, strictly bounded by
+      :func:`provider_image_limit` less :data:`PROVIDER_IMAGE_LIMIT_MARGIN`.
+    - Smaller high-discount windows (``200_000 <= context_window < 1_000_000``
+      on Anthropic, OpenRouter, or unknown/``None`` models, or OpenAI
+      ``< 400_000``) stay capped at ``(80, base_max_text_bytes, 90)`` so
+      200k-window Anthropic and unknown routes never exceed 90 images.
+
+    :data:`STALE_FLUSH_WIRE_TRIGGER_SHARE` remains untouched. Unknown,
+    unpriced, non-positive, non-finite, or low-discount routes fail closed to
+    ``(base_max_frames, base_max_text_bytes, STALE_FLUSH_MAX_REQUEST_IMAGES)``
+    so unverified routes never drift above legacy bounds.
+    """
+    base_max_frames, base_max_text_bytes = stale_flush_ceilings_for_model(model)
+    if (
+        context_window is not None
+        and context_window >= STALE_FLUSH_HIGH_DISCOUNT_MIN_WINDOW
+        and cache_read_to_write_ratio is not None
+        and math.isfinite(cache_read_to_write_ratio)
+        and 0.0
+        < cache_read_to_write_ratio
+        <= STALE_FLUSH_HIGH_DISCOUNT_RATIO + _STALE_FLUSH_RATIO_EPSILON
+    ):
+        effective_provider_limit = provider_image_limit(context_window, model=model)
+        is_large_window = context_window >= PROVIDER_IMAGE_LIMIT_LARGE_WINDOW_MIN or (
+            context_window >= STALE_FLUSH_OPENAI_LARGE_WINDOW_MIN and _is_openai_provider(model)
+        )
+        if is_large_window:
+            safe_provider_cap = max(
+                STALE_FLUSH_MAX_REQUEST_IMAGES,
+                min(
+                    effective_provider_limit - PROVIDER_IMAGE_LIMIT_MARGIN,
+                    STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_REQUEST_IMAGES,
+                ),
+            )
+            max_frames = max(
+                base_max_frames,
+                min(STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_FRAMES, safe_provider_cap),
+            )
+            max_text_bytes = max(
+                base_max_text_bytes,
+                STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_TEXT_BYTES,
+            )
+            return (max_frames, max_text_bytes, safe_provider_cap)
+        safe_provider_cap = max(
+            STALE_FLUSH_MAX_REQUEST_IMAGES,
+            min(
+                effective_provider_limit - PROVIDER_IMAGE_LIMIT_MARGIN,
+                STALE_FLUSH_HIGH_DISCOUNT_MAX_REQUEST_IMAGES,
+            ),
+        )
+        max_frames = max(
+            base_max_frames,
+            min(STALE_FLUSH_HIGH_DISCOUNT_MAX_FRAMES, safe_provider_cap),
+        )
+        return (max_frames, base_max_text_bytes, safe_provider_cap)
+    return (base_max_frames, base_max_text_bytes, STALE_FLUSH_MAX_REQUEST_IMAGES)
+
+
+def stale_flush_wire_trigger_share_for_route(
+    *,
+    model: Any | None = None,
+    context_window: int | None = None,
+    cache_read_to_write_ratio: float | None = None,
+) -> float:
+    """Return the stale-flush wire-byte share of ``wire_bytes_trigger`` for a route.
+
+    Uses the exact same verified >=10x cache-discount + large-window gate as
+    :func:`stale_flush_ceilings_for_route`:
+
+    - ``0.85`` (:data:`STALE_FLUSH_HIGH_DISCOUNT_LARGE_WIRE_TRIGGER_SHARE`) on
+      verified high-discount large-window routes (``context_window >= 1_000_000``
+      or first-party OpenAI with ``context_window >= 400_000``);
+    - ``0.65`` (:data:`STALE_FLUSH_WIRE_TRIGGER_SHARE`) on every other route
+      (small windows, unverified/unpriced, non-finite, or low-discount routes).
+    """
+    if (
+        context_window is not None
+        and context_window >= STALE_FLUSH_HIGH_DISCOUNT_MIN_WINDOW
+        and cache_read_to_write_ratio is not None
+        and math.isfinite(cache_read_to_write_ratio)
+        and 0.0
+        < cache_read_to_write_ratio
+        <= STALE_FLUSH_HIGH_DISCOUNT_RATIO + _STALE_FLUSH_RATIO_EPSILON
+    ):
+        is_large_window = context_window >= PROVIDER_IMAGE_LIMIT_LARGE_WINDOW_MIN or (
+            context_window >= STALE_FLUSH_OPENAI_LARGE_WINDOW_MIN and _is_openai_provider(model)
+        )
+        if is_large_window:
+            return STALE_FLUSH_HIGH_DISCOUNT_LARGE_WIRE_TRIGGER_SHARE
+    return STALE_FLUSH_WIRE_TRIGGER_SHARE
 
 
 def count_frame_messages(messages: Sequence[Message]) -> int:
@@ -994,13 +1328,101 @@ def _sent_prefix_end(messages: Sequence[Message]) -> int:
     return 0
 
 
-def _frame_victims(messages: Sequence[Message], keep_recent_frames: int) -> list[int]:
+class _UnsetType:
+    """Sentinel distinguishing an omitted ``reclaimable`` arg from ``None``."""
+
+
+_UNSET = _UnsetType()
+
+
+def _excess_tool_read_image_positions(
+    messages: Sequence[Message],
+) -> frozenset[tuple[int, int]]:
+    """Reclaimable image coordinates when unstamped ``read`` images pile up.
+
+    Unstamped ``read`` images (``captured_frame is None``) stay protected below
+    :data:`STALE_TOOL_READ_IMAGES_TRIGGER` so reference images survive alongside
+    screen captures (or in sessions without browser/MCP capture). Once a history
+    accumulates at least :data:`STALE_TOOL_READ_IMAGES_TRIGGER` prunable,
+    non-pruned, non-marker ``role == "tool"``, ``tool_name == "read"`` messages
+    carrying unstamped images (each meeting :data:`MIN_PRUNE_TOKENS`), all but
+    the newest :data:`STALE_TOOL_READ_IMAGES_KEEP` such messages become
+    reclaimable. User-role images and non-``read`` tool images are never touched.
+    """
+    eligible: list[list[tuple[int, int]]] = []
+    for index, message in enumerate(messages):
+        if message.role != "tool" or message.tool_name != "read":
+            continue
+        if not _is_prunable(message) or _is_pruned(message) or marker_exists([message]):
+            continue
+        coords = [
+            (index, position)
+            for position, block in enumerate(message.content)
+            if isinstance(block, ImageContent) and block.captured_frame is None
+        ]
+        if not coords:
+            continue
+        if estimate_tokens(message) < MIN_PRUNE_TOKENS:
+            continue
+        eligible.append(coords)
+    if len(eligible) < STALE_TOOL_READ_IMAGES_TRIGGER:
+        return frozenset()
+    reclaim_messages = (
+        eligible[:-STALE_TOOL_READ_IMAGES_KEEP] if STALE_TOOL_READ_IMAGES_KEEP > 0 else eligible
+    )
+    return frozenset(coord for coords in reclaim_messages for coord in coords)
+
+
+def _reclaimable_frame_positions(
+    messages: Sequence[Message],
+) -> frozenset[tuple[int, int]] | None:
+    """Superseded capture coordinates in ``messages``, or ``None`` for legacy mode.
+
+    WHY THIS SPLIT EXISTS. Legacy browser-only sessions capture screenshots
+    through ``browser`` (writing a file) and load the pixels through ``read``
+    with ``captured_frame=None``; when NO image anywhere in ``messages`` carries
+    capture provenance, returning ``None`` preserves the exact legacy
+    every-image contract. The moment any image carries ``captured_frame``
+    provenance (e.g. MCP screen-capture streams), sweeping narrows to
+    :func:`partition_captures`'s ``reclaimable`` set plus any excess unstamped
+    ``read`` images above :data:`STALE_TOOL_READ_IMAGES_TRIGGER`: small counts
+    of unstamped tool/user images and every stream's latest capture remain
+    PROTECTED.
+    """
+    has_annotated = any(
+        isinstance(block, ImageContent) and block.captured_frame is not None
+        for message in messages
+        for block in message.content
+    )
+    if not has_annotated:
+        return None
+    partition = partition_captures(messages)
+    annotated = {
+        (capture.message_index, capture.content_index) for capture in partition.reclaimable
+    }
+    excess_reads = _excess_tool_read_image_positions(messages)
+    return frozenset(annotated | excess_reads)
+
+
+def _frame_victims(
+    messages: Sequence[Message],
+    keep_recent_frames: int,
+    *,
+    reclaimable: Collection[tuple[int, int]] | None | _UnsetType = _UNSET,
+) -> list[int]:
     """Indices :func:`prune_stale_frames_in_place` may blank, guards aside.
 
     One definition shared by the sweep and the batch-flush ceiling (through
     :func:`stale_set`), so the ceiling counts exactly what a flush would free.
     """
-    after, _ = prune_stale_frames(messages, keep_recent_frames=keep_recent_frames)
+    resolved_reclaimable: Collection[tuple[int, int]] | None = (
+        _reclaimable_frame_positions(messages)
+        if isinstance(reclaimable, _UnsetType)
+        else reclaimable
+    )
+    after, _ = prune_stale_frames(
+        messages, keep_recent_frames=keep_recent_frames, reclaimable=resolved_reclaimable
+    )
     victims: list[int] = []
     for index in range(len(messages)):
         if after[index] is messages[index]:
@@ -1031,12 +1453,16 @@ class StaleSet:
     R2-m3).
 
     ``frames`` are stale-frame candidates (empty unless the session captured
-    browser views: the sweep's own gate). ``reads`` are superseded tool
-    results, text or image, which every session can own.
+    browser/screen views: the sweep's own gate). ``reads`` are superseded tool
+    results, text or image, which every session can own. ``reclaimable_frames``
+    narrows which image coordinates in ``frames`` are reclaimable when the
+    history carries ``captured_frame`` provenance (``None`` in legacy
+    unannotated browser mode).
     """
 
     frames: tuple[int, ...] = ()
     reads: tuple[int, ...] = ()
+    reclaimable_frames: frozenset[tuple[int, int]] | None = None
 
     def indices(self) -> list[int]:
         """Every candidate once, in history order."""
@@ -1051,30 +1477,243 @@ def stale_set(
 ) -> StaleSet:
     """The stale candidates in ``messages``, guards aside (see :class:`StaleSet`).
 
-    ``frames=False`` skips the frame walk: a session that never captured a
-    browser view has no frame sweep, so its stale frames are not candidates.
-    Superseded reads use the same predicate :func:`prune_tool_outputs`
-    blanks by, and the same token floor.
+    ``frames=False`` skips the legacy browser/capture frame walk, except when
+    unstamped ``read`` images have crossed :data:`STALE_TOOL_READ_IMAGES_TRIGGER`
+    — in which case only those excess ``read`` image coordinates are marked
+    reclaimable so distinct-path image inspection loops stay bounded even
+    without browser/MCP capture. Superseded reads use the same predicate
+    :func:`prune_tool_outputs` blanks by, and the same token floor.
     """
-    frame_victims = _frame_victims(messages, keep_recent_frames) if frames else []
+    if frames:
+        reclaimable = _reclaimable_frame_positions(messages)
+        frame_victims = _frame_victims(messages, keep_recent_frames, reclaimable=reclaimable)
+    else:
+        excess_reads = _excess_tool_read_image_positions(messages)
+        if excess_reads:
+            reclaimable = excess_reads
+            frame_victims = _frame_victims(messages, keep_recent_frames, reclaimable=reclaimable)
+        else:
+            reclaimable = None
+            frame_victims = []
     reads = [
         index
         for index in _superseded_indices(messages)
         if estimate_tokens(messages[index]) >= MIN_PRUNE_TOKENS
     ]
-    return StaleSet(frames=tuple(frame_victims), reads=tuple(reads))
+    return StaleSet(
+        frames=tuple(frame_victims),
+        reads=tuple(reads),
+        reclaimable_frames=reclaimable,
+    )
 
 
-def provider_image_limit(context_window: int | None) -> int:
+def provider_image_limit(context_window: int | None, model: Any | None = None) -> int:
     """The per-request image limit the batch flush keeps under.
 
-    Keyed on the context window because that is what Anthropic's limit follows
-    (100 on 200k-window models, 600 on larger ones) and what every
-    :class:`ModelSpec` carries. Unknown (0/None) is treated as small.
+    Keyed on the context window (100 on 200k-window models, 600 on >=1M
+    Anthropic/Gemini/other large-window models) and OpenAI's documented
+    500-image per-request cap on >=400k OpenAI routes (e.g. ``gpt-6.2-sol``'s
+    872k/1.05M windows). Unknown (0/None) or unrecognized small windows fail
+    closed to the small 100-image limit.
     """
+    if (
+        context_window
+        and context_window >= STALE_FLUSH_OPENAI_LARGE_WINDOW_MIN
+        and _is_openai_provider(model)
+    ):
+        return PROVIDER_IMAGE_LIMIT_OPENAI
     if context_window and context_window >= PROVIDER_IMAGE_LIMIT_LARGE_WINDOW_MIN:
         return PROVIDER_IMAGE_LIMIT_LARGE_WINDOW
     return PROVIDER_IMAGE_LIMIT_SMALL_WINDOW
+
+
+def _stale_flush_diagnosis(
+    messages: Sequence[Message],
+    *,
+    context_window: int | None = None,
+    wire_bytes_trigger: int = 0,
+    keep_recent_frames: int = SESSION_KEEP_RECENT_FRAMES,
+    stale: StaleSet | None = None,
+    max_frames: int = STALE_FLUSH_MAX_FRAMES,
+    max_text_bytes: int = STALE_FLUSH_MAX_TEXT_BYTES,
+    max_request_images: int = STALE_FLUSH_MAX_REQUEST_IMAGES,
+    wire_trigger_share: float = STALE_FLUSH_WIRE_TRIGGER_SHARE,
+    model: Any | None = None,
+    cache_read_to_write_ratio: float | None = None,
+    measured_conversation_tokens: int | None = None,
+) -> tuple[str | None, dict[str, int]]:
+    """Return ``(reason, metrics)`` for the first crossed batch-flush ceiling."""
+    if stale is None:
+        stale = stale_set(messages, keep_recent_frames=keep_recent_frames)
+    victim_indices = stale.indices()
+    if not victim_indices:
+        return None, {}
+    victims = [messages[index] for index in victim_indices]
+    read_indices = set(stale.reads)
+    reclaimable = stale.reclaimable_frames
+    stale_images = 0
+    stale_image_counts: dict[int, int] = {}
+    for index in victim_indices:
+        message = messages[index]
+        msg_stale_images = 0
+        for position, block in enumerate(message.content):
+            if not isinstance(block, ImageContent):
+                continue
+            if index in read_indices or reclaimable is None or (index, position) in reclaimable:
+                msg_stale_images += 1
+        if msg_stale_images:
+            stale_images += msg_stale_images
+            stale_image_counts[index] = msg_stale_images
+    if stale_images >= max_frames:
+        return "stale_frames", {
+            "stale_frames": stale_images,
+            "max_frames": max_frames,
+        }
+    if (
+        cache_read_to_write_ratio is not None
+        and math.isfinite(cache_read_to_write_ratio)
+        and 0.0 < cache_read_to_write_ratio <= 1.0
+        and stale_images >= STALE_FLUSH_ECONOMIC_MIN_FRAMES
+        and stale_image_counts
+    ):
+        # A batch flush lifts the sent-prefix guard for BOTH superseded reads
+        # and stale frames. Because providers without a frozen cache breakpoint
+        # immediately before ``earliest_victim`` re-write the entire uncached
+        # message list back to the system prefix (measured live on both
+        # Anthropic and OpenAI/OpenRouter routes), charge ALL surviving tokens
+        # in ``messages[0:]`` rather than only ``messages[earliest_victim:]``.
+        # When ``measured_conversation_tokens`` (actual wire prompt growth above
+        # the static turn-1 prefix) is supplied, floor surviving rewrite tokens
+        # with it so hidden server-retained thinking tokens (e.g. Anthropic
+        # ``clear_thinking_20251015`` with ``keep="all"``) are not ignored.
+        earliest_victim = victim_indices[0]
+        freed_image_tokens = stale_images * IMAGE_TOKEN_ESTIMATE
+        if freed_image_tokens >= STALE_FLUSH_ECONOMIC_MIN_FREED_TOKENS:
+            surviving_rewrite_tokens = 0
+            freed_read_text_tokens = 0
+            for idx in range(len(messages)):
+                msg_tokens = estimate_tokens(messages[idx])
+                freed_img_here = stale_image_counts.get(idx, 0) * IMAGE_TOKEN_ESTIMATE
+                if idx in read_indices:
+                    # Superseded reads are completely blanked to
+                    # ``SUPERSEDED_NOTICE`` (both images and text removed).
+                    freed_read_text_tokens += max(0, msg_tokens - freed_img_here)
+                    continue
+                surviving_rewrite_tokens += max(0, msg_tokens - freed_img_here)
+            if (
+                isinstance(measured_conversation_tokens, int)
+                and not isinstance(measured_conversation_tokens, bool)
+                and measured_conversation_tokens > 0
+            ):
+                wire_surviving_floor = max(
+                    0,
+                    measured_conversation_tokens - freed_image_tokens - freed_read_text_tokens,
+                )
+                surviving_rewrite_tokens = max(surviving_rewrite_tokens, wire_surviving_floor)
+            write_to_read = 1.0 / cache_read_to_write_ratio
+            breakeven_turns = (surviving_rewrite_tokens * write_to_read) / freed_image_tokens
+            if breakeven_turns <= STALE_FLUSH_ECONOMIC_MAX_BREAKEVEN_TURNS:
+                return "stale_frames_economic", {
+                    "stale_frames": stale_images,
+                    "freed_image_tokens": freed_image_tokens,
+                    "surviving_rewrite_tokens": surviving_rewrite_tokens,
+                    "breakeven_turns_x100": int(round(breakeven_turns * 100)),
+                    "earliest_victim": earliest_victim,
+                }
+    if stale_images:
+        images = sum(
+            1
+            for message in messages
+            for block in message.content
+            if isinstance(block, ImageContent)
+        )
+        # Always cap caller-supplied ``max_request_images`` by the provider's
+        # hard image limit minus batch headroom so no caller can exceed it.
+        image_ceiling = min(
+            provider_image_limit(context_window, model=model) - PROVIDER_IMAGE_LIMIT_MARGIN,
+            max_request_images,
+        )
+        if images >= image_ceiling:
+            return "request_images", {
+                "request_images": images,
+                "image_ceiling": image_ceiling,
+                "stale_frames": stale_images,
+            }
+    if wire_bytes_trigger > 0:
+        if reclaimable is None:
+            wire_victims = victims
+        else:
+            wire_victims = []
+            for index in victim_indices:
+                message = messages[index]
+                if index in read_indices:
+                    wire_victims.append(message)
+                else:
+                    reclaimable_blocks: list[Content] = [
+                        block
+                        for position, block in enumerate(message.content)
+                        if isinstance(block, ImageContent) and (index, position) in reclaimable
+                    ]
+                    if reclaimable_blocks:
+                        wire_victims.append(
+                            message.model_copy(update={"content": reclaimable_blocks})
+                        )
+        wire_bytes = estimate_wire_bytes(wire_victims)
+        if wire_bytes >= wire_trigger_share * wire_bytes_trigger:
+            return "wire_bytes", {
+                "wire_bytes": wire_bytes,
+                "wire_bytes_trigger": wire_bytes_trigger,
+                "stale_frames": stale_images,
+            }
+    text_bytes = sum(
+        len(block.text.encode("utf-8"))
+        for message in victims
+        for block in message.content
+        if isinstance(block, TextContent)
+    )
+    if text_bytes >= max_text_bytes:
+        return "text_bytes", {
+            "text_bytes": text_bytes,
+            "max_text_bytes": max_text_bytes,
+        }
+    return None, {}
+
+
+def stale_flush_reason(
+    messages: Sequence[Message],
+    *,
+    context_window: int | None = None,
+    wire_bytes_trigger: int = 0,
+    keep_recent_frames: int = SESSION_KEEP_RECENT_FRAMES,
+    stale: StaleSet | None = None,
+    max_frames: int = STALE_FLUSH_MAX_FRAMES,
+    max_text_bytes: int = STALE_FLUSH_MAX_TEXT_BYTES,
+    max_request_images: int = STALE_FLUSH_MAX_REQUEST_IMAGES,
+    wire_trigger_share: float = STALE_FLUSH_WIRE_TRIGGER_SHARE,
+    model: Any | None = None,
+    cache_read_to_write_ratio: float | None = None,
+    measured_conversation_tokens: int | None = None,
+) -> str | None:
+    """Name the first batch-flush ceiling crossed, or ``None`` if below all.
+
+    Returns one of ``"stale_frames"``, ``"stale_frames_economic"``,
+    ``"request_images"``, ``"wire_bytes"``, ``"text_bytes"``, or ``None``.
+    """
+    reason, _metrics = _stale_flush_diagnosis(
+        messages,
+        context_window=context_window,
+        wire_bytes_trigger=wire_bytes_trigger,
+        keep_recent_frames=keep_recent_frames,
+        stale=stale,
+        max_frames=max_frames,
+        max_text_bytes=max_text_bytes,
+        max_request_images=max_request_images,
+        wire_trigger_share=wire_trigger_share,
+        model=model,
+        cache_read_to_write_ratio=cache_read_to_write_ratio,
+        measured_conversation_tokens=measured_conversation_tokens,
+    )
+    return reason
 
 
 def stale_flush_due(
@@ -1084,6 +1723,13 @@ def stale_flush_due(
     wire_bytes_trigger: int = 0,
     keep_recent_frames: int = SESSION_KEEP_RECENT_FRAMES,
     stale: StaleSet | None = None,
+    max_frames: int = STALE_FLUSH_MAX_FRAMES,
+    max_text_bytes: int = STALE_FLUSH_MAX_TEXT_BYTES,
+    max_request_images: int = STALE_FLUSH_MAX_REQUEST_IMAGES,
+    wire_trigger_share: float = STALE_FLUSH_WIRE_TRIGGER_SHARE,
+    model: Any | None = None,
+    cache_read_to_write_ratio: float | None = None,
+    measured_conversation_tokens: int | None = None,
 ) -> bool:
     """Whether the retained stale set has crossed a batch-flush ceiling.
 
@@ -1093,54 +1739,56 @@ def stale_flush_due(
     with ``flush=True``: everything stale goes in ONE batch, costing one break
     instead of one per item. Ceilings, first hit wins (constants above):
 
-    (a) stale images >= :data:`STALE_FLUSH_MAX_FRAMES`;
-    (b) images in the request >= min(provider limit - margin,
-        :data:`STALE_FLUSH_MAX_REQUEST_IMAGES`), where the provider limit is
-        :func:`provider_image_limit` of ``context_window``;
-    (c) stale wire bytes >= :data:`STALE_FLUSH_WIRE_TRIGGER_SHARE` of
-        ``wire_bytes_trigger`` (skipped when the trigger is 0, i.e. disabled);
-    (d) stale text bytes >= :data:`STALE_FLUSH_MAX_TEXT_BYTES`.
+    (a) stale images >= ``max_frames`` (defaults to :data:`STALE_FLUSH_MAX_FRAMES`,
+        reason ``"stale_frames"``);
+    (b) economic breakeven (reason ``"stale_frames_economic"``): when
+        ``cache_read_to_write_ratio`` is in ``(0.0, 1.0]``, stale images >=
+        :data:`STALE_FLUSH_ECONOMIC_MIN_FRAMES`, freed image tokens >=
+        :data:`STALE_FLUSH_ECONOMIC_MIN_FREED_TOKENS`, and rewriting all
+        surviving uncached conversation tokens (floored by
+        ``measured_conversation_tokens`` minus freed tokens when supplied)
+        repays within :data:`STALE_FLUSH_ECONOMIC_MAX_BREAKEVEN_TURNS` turns;
+    (c) images in the request >= min(provider limit - margin,
+        ``max_request_images``), where the provider limit is
+        :func:`provider_image_limit` of ``(context_window, model)`` and
+        ``max_request_images`` defaults to :data:`STALE_FLUSH_MAX_REQUEST_IMAGES`
+        (reason ``"request_images"``);
+    (d) stale wire bytes >= :data:`STALE_FLUSH_WIRE_TRIGGER_SHARE` of
+        ``wire_bytes_trigger`` (skipped when the trigger is 0, i.e. disabled,
+        reason ``"wire_bytes"``);
+    (e) stale text bytes >= ``max_text_bytes`` (defaults to
+        :data:`STALE_FLUSH_MAX_TEXT_BYTES`, reason ``"text_bytes"``).
 
-    (b) counts every image, stale or not, because the provider's limit does,
+    (c) counts every image, stale or not, because the provider's limit does,
     but it only fires when a flush can free an image: a request whose images
     are all recent or user-authored has nothing to batch.
 
     ``stale`` is the boundary's precomputed :func:`stale_set`; omitted, it is
     computed here with the frame walk on.
     """
-    if stale is None:
-        stale = stale_set(messages, keep_recent_frames=keep_recent_frames)
-    victims = [messages[index] for index in stale.indices()]
-    if not victims:
-        return False
-    stale_images = sum(
-        1 for message in victims for block in message.content if isinstance(block, ImageContent)
+    reason, metrics = _stale_flush_diagnosis(
+        messages,
+        context_window=context_window,
+        wire_bytes_trigger=wire_bytes_trigger,
+        keep_recent_frames=keep_recent_frames,
+        stale=stale,
+        max_frames=max_frames,
+        max_text_bytes=max_text_bytes,
+        max_request_images=max_request_images,
+        wire_trigger_share=wire_trigger_share,
+        model=model,
+        cache_read_to_write_ratio=cache_read_to_write_ratio,
+        measured_conversation_tokens=measured_conversation_tokens,
     )
-    if stale_images >= STALE_FLUSH_MAX_FRAMES:
+    if reason is not None:
+        logger.debug(
+            "stale flush due: reason=%s context_window=%s metrics=%s",
+            reason,
+            context_window,
+            metrics,
+        )
         return True
-    if stale_images:
-        images = sum(
-            1
-            for message in messages
-            for block in message.content
-            if isinstance(block, ImageContent)
-        )
-        image_ceiling = min(
-            provider_image_limit(context_window) - PROVIDER_IMAGE_LIMIT_MARGIN,
-            STALE_FLUSH_MAX_REQUEST_IMAGES,
-        )
-        if images >= image_ceiling:
-            return True
-    if wire_bytes_trigger > 0:
-        if estimate_wire_bytes(victims) >= STALE_FLUSH_WIRE_TRIGGER_SHARE * wire_bytes_trigger:
-            return True
-    text_bytes = sum(
-        len(block.text.encode("utf-8"))
-        for message in victims
-        for block in message.content
-        if isinstance(block, TextContent)
-    )
-    return text_bytes >= STALE_FLUSH_MAX_TEXT_BYTES
+    return False
 
 
 def _payload_of(message: Message) -> dict[str, Any]:
@@ -1466,8 +2114,13 @@ def prune_tool_outputs(
     return list(messages), changed
 
 
-def _blank_frames(message: Message) -> int:
-    """Fold ``message``'s image blocks into :data:`STALE_FRAME_NOTICE`.
+def _blank_frames(
+    message: Message,
+    *,
+    index: int = 0,
+    reclaimable: Collection[tuple[int, int]] | None = None,
+) -> int:
+    """Fold ``message``'s reclaimable image blocks into :data:`STALE_FRAME_NOTICE`.
 
     In place, like :func:`prune_tool_outputs` blanks tool outputs — the session
     owns its messages, and its prune journal persists the blanking by the
@@ -1475,19 +2128,55 @@ def _blank_frames(message: Message) -> int:
     file it came from, so the model can re-read pixels that are gone), and
     images fold to ONE notice: a message that carried three views of a surface
     reads as "a screenshot was here", not as three lines of the same
-    boilerplate. The whole content collapses to a single text block because
-    the journal replays ``message.text`` as one block (``append_prune`` →
-    ``_pruned_entry``); keeping the original text blocks and appending a notice
-    would make a resumed context differ in block structure from the live one.
+    boilerplate. When every image in ``message`` is reclaimable (the universal
+    single-frame and legacy browser cases), the whole content collapses to a
+    single text block because the journal replays ``message.text`` as one block
+    (``append_prune`` → ``_pruned_entry``); keeping the original text blocks and
+    appending a notice would make a resumed context differ in block structure
+    from the live one.
+
+    When ``reclaimable`` is given and ``message`` ALSO contains protected image
+    blocks (unstamped images or a stream's latest capture), ONLY the reclaimable
+    image blocks are replaced via :func:`_without_frames`, protected images stay
+    untouched, and ``pruned: True`` is NOT stamped (a text-only prune journal
+    row would drop surviving protected images on resume, and keeping it unmarked
+    lets a surviving latest-stream capture become reclaimable once superseded).
     Returns the number of image blocks replaced.
     """
-    dropped = sum(1 for block in message.content if isinstance(block, ImageContent))
-    text = "".join(
-        block.text for block in message.content if isinstance(block, TextContent)
-    ).strip()
-    folded = f"{text}\n{STALE_FRAME_NOTICE}" if text else STALE_FRAME_NOTICE
-    message.content = [TextContent(text=folded)]
-    message.provider_payload = {**_payload_of(message), "pruned": True}
+    if reclaimable is None:
+        dropped = sum(1 for block in message.content if isinstance(block, ImageContent))
+        if dropped == 0:
+            return 0
+        text = "".join(
+            block.text for block in message.content if isinstance(block, TextContent)
+        ).strip()
+        folded = f"{text}\n{STALE_FRAME_NOTICE}" if text else STALE_FRAME_NOTICE
+        message.content = [TextContent(text=folded)]
+        message.provider_payload = {**_payload_of(message), "pruned": True}
+        invalidate_message_cache(message)
+        return dropped
+
+    dropped = 0
+    protected_images = 0
+    for position, block in enumerate(message.content):
+        if isinstance(block, ImageContent):
+            if (index, position) in reclaimable:
+                dropped += 1
+            else:
+                protected_images += 1
+    if dropped == 0:
+        return 0
+    if protected_images == 0:
+        text = "".join(
+            block.text for block in message.content if isinstance(block, TextContent)
+        ).strip()
+        folded = f"{text}\n{STALE_FRAME_NOTICE}" if text else STALE_FRAME_NOTICE
+        message.content = [TextContent(text=folded)]
+        message.provider_payload = {**_payload_of(message), "pruned": True}
+        invalidate_message_cache(message)
+        return dropped
+
+    message.content = _without_frames(message.content, index=index, reclaimable=reclaimable)
     invalidate_message_cache(message)
     return dropped
 
@@ -1501,6 +2190,7 @@ def prune_stale_frames_in_place(
     idle_flush_ms: int = IDLE_FLUSH_MS,
     flush: bool = False,
     victims: Sequence[int] | None = None,
+    reclaimable: Collection[tuple[int, int]] | None | _UnsetType = _UNSET,
 ) -> int:
     """Blank stale frames in place — the session-side sibling of
     :func:`prune_stale_frames`.
@@ -1522,6 +2212,12 @@ def prune_stale_frames_in_place(
       supersedes one, it has usually been sent, so frames leave in batches:
       at an idle flush, at a batch flush, or by compaction.
 
+    When ``messages`` carries ``captured_frame`` provenance on any image (e.g.
+    MCP screen captures), victim selection and blanking narrow automatically to
+    :func:`partition_captures`'s ``reclaimable`` set so unstamped images (such
+    as ``read`` on a PNG) and each stream's latest capture remain protected.
+    Legacy unannotated browser histories keep the exact pre-existing contract.
+
     Two deliberate narrowings vs the runner's primitive, each the reason this
     sibling exists. Only TOOL-result frames are candidates: the runner's
     history has no user-authored frames, while a session does, and blanking a
@@ -1541,11 +2237,16 @@ def prune_stale_frames_in_place(
     """
     if not messages:
         return 0
+    resolved_reclaimable: Collection[tuple[int, int]] | None = (
+        _reclaimable_frame_positions(messages)
+        if isinstance(reclaimable, _UnsetType)
+        else reclaimable
+    )
     # Victim selection IS the module's retention rule, read off the primitive
     # so "recent" has one definition, and shared with the batch-flush ceiling
     # so the ceiling counts exactly what a flush frees.
     if victims is None:
-        victims = _frame_victims(messages, keep_recent_frames)
+        victims = _frame_victims(messages, keep_recent_frames, reclaimable=resolved_reclaimable)
     if not victims:
         return 0
     idle = flush or (now_ms - last_activity_ms) >= idle_flush_ms
@@ -1553,11 +2254,13 @@ def prune_stale_frames_in_place(
     dropped = 0
     for index in victims:
         message = messages[index]
+        if _is_pruned(message):
+            continue
         if not idle and index < sent_end:
             # Already sent: a live cache entry may cover it. Leave the frame
             # for the idle flush, the batch flush, or compaction.
             continue
-        dropped += _blank_frames(message)
+        dropped += _blank_frames(message, index=index, reclaimable=resolved_reclaimable)
     return dropped
 
 

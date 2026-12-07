@@ -76,6 +76,9 @@ def resolve_owner(root: Path, session_id: str) -> SessionRow | None:
 
 
 READ_CAPABILITY = "mobile-session-read-v1"
+#: An explicit purpose on the existing, view-authorized history carrier. No
+#: handshake change: a render-only owner cannot satisfy this request by echo.
+JOURNAL_HISTORY = "journal_history"
 #: Turn-supplement bytes on the same carrier (``wire.MOBILE_SESSION_SUPPLEMENTS_V1``).
 #: Spelled as a literal like ``READ_CAPABILITY`` so this module stays import-light;
 #: ``test_credentials_lifecycle_recipient`` pins both against ``wire``'s tuple.
@@ -104,7 +107,7 @@ def validate_read(frame: dict[str, Any]) -> None:
     from local_operator.network.types import MeshRefusal
 
     purpose = frame.get("mobile_session_read")
-    if purpose not in ("history", "projection", "media", "supplement"):
+    if purpose not in ("history", JOURNAL_HISTORY, "projection", "media", "supplement"):
         raise MeshRefusal("protocol_error", "invalid mobile_session_read")
     allowed = {"op", "req", "peer", "locality", "session_id", "mobile_session_read", "limit"}
     if purpose == "media":
@@ -113,6 +116,10 @@ def validate_read(frame: dict[str, Any]) -> None:
         allowed.update({"kind", "ref", "index", "offset", "length", "expected_media_id"})
     elif purpose == "history":
         allowed.update({"before_id", "after_id"})
+    elif purpose == JOURNAL_HISTORY:
+        allowed.add("before_id")
+        if frame.get("before_id") == "":
+            raise MeshRefusal("protocol_error", "invalid journal cursor")
     if set(frame) - allowed:
         raise MeshRefusal("protocol_error", "mixed mobile read fields")
     if purpose == "media":
@@ -274,7 +281,8 @@ def owner_read(root: Path, session_id: str, frame: dict[str, Any]) -> dict[str, 
     directory = root / "sessions" / session_id
     if not directory.is_dir() or not is_user_session(directory):
         raise MeshRefusal("unknown_session", "unknown user session")
-    if not has_transcript(directory):
+    journal = frame["mobile_session_read"] == JOURNAL_HISTORY
+    if not journal and not has_transcript(directory):
         # An actual owner-created user directory can be empty before its first
         # turn. Reading it is an empty OWNER frame, never a local materialize or
         # an engage. Corrupt existing transcripts do not take this branch.
@@ -326,8 +334,13 @@ def owner_read(root: Path, session_id: str, frame: dict[str, Any]) -> dict[str, 
         validate_history_limit(frame.get("limit")),
         after=frame.get("after_id"),
         root=root,
+        journal=journal,
     )
-    result = {"mobile_session_read": 1, "session_id": session_id, **_history_response(page, more)}
+    result = {
+        "mobile_session_read": 1,
+        "session_id": session_id,
+        **_history_response(page, more, journal=journal),
+    }
     if getattr(page, "reset", ""):
         result.update(reset=True, code="remote_cursor_missing")
     # The existing authenticated reply budget bounds transport. Its fitter
@@ -341,7 +354,22 @@ def owner_read(root: Path, session_id: str, frame: dict[str, Any]) -> dict[str, 
         )
         result["entries"].reverse()
         return result
-    return fit_session_history_reply(frame.get("req"), result, entry_bounder=_bound_history_entry)
+    cuts = getattr(page, "cuts", ()) if result.get("journal_v1") and result["entries"] else None
+    try:
+        return fit_session_history_reply(
+            frame.get("req"), result, entry_bounder=_bound_history_entry, backed_cuts=cuts
+        )
+    except MeshRefusal as error:
+        if cuts is None or error.code != "page_too_large":
+            raise
+        # Nothing fully representable fits, not EOF and not legacy truncation.
+        return {
+            "mobile_session_read": 1,
+            "session_id": session_id,
+            "entries": [],
+            "has_more": False,
+            "unavailable": "journal_group_too_large",
+        }
 
 
 def _bound_history_entry(entry: dict[str, Any], cap_bytes: int) -> dict[str, Any]:
@@ -374,7 +402,7 @@ def mesh_read(root: Path, row: SessionRow, purpose: str, **fields: Any) -> dict[
         mobile_session_read=purpose,
         **fields,
     )
-    return _read_detail(reply, session_id=row.id)
+    return _read_detail(reply, session_id=row.id, journal=purpose == JOURNAL_HISTORY)
 
 
 async def async_mesh_read(
@@ -394,15 +422,23 @@ async def async_mesh_read(
         mobile_session_read=purpose,
         **fields,
     )
-    return _read_detail(reply, session_id=row.id)
+    return _read_detail(reply, session_id=row.id, journal=purpose == JOURNAL_HISTORY)
 
 
-def _read_detail(reply: dict[str, Any] | None, *, session_id: str) -> dict[str, Any]:
+def _read_detail(
+    reply: dict[str, Any] | None, *, session_id: str, journal: bool = False
+) -> dict[str, Any]:
     if reply is None:
         raise RemoteSessionError("remote_unreachable")
     if reply.get("op") == "error":
         code = str(reply.get("code", ""))
-        if code in ("unsupported", "unknown_op"):
+        if code in ("unsupported", "unknown_op") or (
+            journal
+            and code == "protocol_error"
+            and reply.get("message") == "invalid mobile_session_read"
+        ):
+            # Older couriers/owners recognize the carrier but not this purpose.
+            # Don't relabel other protocol failures or view denials as unsupported.
             raise RemoteSessionError("remote_unsupported", 409)
         if code == "unknown_session":
             raise RemoteSessionError("remote_session_missing", 404)
@@ -434,6 +470,31 @@ def _read_detail(reply: dict[str, Any] | None, *, session_id: str) -> dict[str, 
     projection = detail.get("projection")
     if isinstance(projection, dict) and projection.get("session_id") != session_id:
         raise RemoteSessionError("remote_owner_unresolved")
+    if journal:
+        proof = detail.get("journal_v1")
+        entries, more = detail.get("entries"), detail.get("has_more")
+        reset, unavailable = detail.get("reset"), detail.get("unavailable")
+        # Keep typed failures but never pass on legacy render rows, even from
+        # an owner which already supports other mobile history reads.
+        verified = (
+            proof is True
+            and reset is None
+            and unavailable is None
+            and isinstance(entries, list)
+            and type(more) is bool
+            and (bool(entries) or not more)
+        )
+        typed_failure = (
+            proof is None
+            and entries == []
+            and more is False
+            and (
+                (reset is True and detail.get("code") == "remote_cursor_missing")
+                or (reset is None and isinstance(unavailable, str) and bool(unavailable))
+            )
+        )
+        if not (verified or typed_failure):
+            raise RemoteSessionError("remote_unsupported", 409)
     return detail
 
 

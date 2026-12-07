@@ -343,3 +343,268 @@ def test_consume_never_touches_a_missing_record(isolated_root: Path) -> None:
     out = proactive.consume_triggers([], config_dir=root, session_id=SESSION_ID, now_ms=NOW_MS)
     assert out.changed is False and out.settle is None and out.schedules == []
     assert wake_store.read_entry(root, SESSION_ID) is None  # nothing engaged, nothing written
+
+
+def test_trigger_project_still_stale_respects_refresh_and_created_at_grace(
+    isolated_root: Path,
+) -> None:
+    """Authoritative consume re-check mirrors project_staleness._is_stale."""
+    root = _root_with_row(isolated_root)
+    now = time.time()
+    (root / "projects" / "refreshed.json").write_text(
+        json.dumps(
+            {
+                "id": "refreshed",
+                "name": "refreshed-proj",
+                "status": "active",
+                "progress": "waiting on review",
+                "progress_updated_at": now - 10 * 3600,
+                "progress_refreshed_at": now - 30 * 60,
+                "created_at": now - 20 * 3600,
+                "sessions": [],
+            }
+        )
+    )
+    (root / "projects" / "newempty.json").write_text(
+        json.dumps(
+            {
+                "id": "newempty",
+                "name": "new-empty",
+                "status": "planning",
+                "progress": "",
+                "progress_updated_at": None,
+                "created_at": now - 120,
+                "sessions": [],
+            }
+        )
+    )
+    (root / "projects" / "oldempty.json").write_text(
+        json.dumps(
+            {
+                "id": "oldempty",
+                "name": "old-empty",
+                "status": "planning",
+                "progress": "",
+                "progress_updated_at": None,
+                "created_at": now - 5 * 3600,
+                "sessions": [],
+            }
+        )
+    )
+
+    assert proactive._trigger_project_still_stale(root, "refreshed") is False
+    assert proactive._trigger_project_still_stale(root, "newempty") is False
+    assert proactive._trigger_project_still_stale(root, "oldempty") is True
+
+
+def test_compose_trigger_message_renders_enriched_fields_and_legacy_fallback() -> None:
+    """Enriched triage payloads render compactly; legacy payloads degrade cleanly."""
+    enriched = {
+        "source": "project_staleness",
+        "key": "atlas",
+        "fingerprint": ["atlas", "validation", 1],
+        "age_s": 21600,
+        "payload": {
+            "name": "atlas-migration",
+            "display_name": "Atlas migration",
+            "status": "validation",
+            "progress_age_s": 21600,
+            "milestones_done": 3,
+            "milestones_total": 3,
+            "progress_snippet": "2026-11-30: PR merged and shipped in v0.113.33",
+            "refreshed_age_s": 18000,
+            "sessions": [
+                {"id": "ab12cd34ef56", "live": "live", "busy": True, "last_activity_age_s": 120},
+                {"id": "deadbeef0001", "live": "wedged", "last_activity_age_s": None},
+            ],
+        },
+    }
+    legacy = _instance_entry(key="legacy-id")
+    message = proactive.compose_trigger_message([enriched, legacy])
+
+    assert "atlas-migration (Atlas migration)" in message
+    assert "M 3/3" in message
+    assert "PR merged and shipped in v0.113.33" in message
+    assert "refreshed 5h" in message
+    assert "ab12cd34ef56 (live, busy, idle 2m)" in message
+    assert "deadbeef0001 (wedged)" in message
+    assert "legacy-id" in message
+    assert "message each linked session" in message
+    assert "do not update the records yourself" in message
+    assert "without expanding scope" in message
+    assert "Actively unblock" in message
+
+
+@pytest.mark.asyncio
+async def test_tick_aida_triggers_drains_live_idle_and_latches_declined_file(
+    isolated_root: Path,
+) -> None:
+    """Real ``is_busy`` + ``_background_tasks``: no self-deadlock, idle drains, paused latches."""
+    import asyncio
+    from collections import deque
+
+    from local_operator.session.runtime.serving import ServingSessionHandle
+
+    root = _root_with_row(isolated_root)
+    loop = asyncio.get_running_loop()
+
+    class _FakeSession:
+        def __init__(
+            self,
+            *,
+            aida_duty: bool,
+            settle_on_reconcile: bool,
+            streaming: bool = False,
+            reconcile_returns: list[bool] | None = None,
+        ) -> None:
+            self._aida_duty = aida_duty
+            self._config_dir = root
+            self.session_id = SESSION_ID
+            self._settle = settle_on_reconcile
+            self.is_streaming = streaming
+            self._compacting = False
+            self._holding_job_results = 0
+            self._turn_lock = asyncio.Lock()
+            self._parked_wakes: list[Any] = []
+            self.jobs = None
+            self._returns = list(reconcile_returns or [])
+            self.calls = 0
+
+        def running_subagents(self) -> int:
+            return 0
+
+        async def _aida_reconcile_now(self) -> bool:
+            self.calls += 1
+            if self._returns:
+                ok = self._returns.pop(0)
+                if not ok:
+                    return False
+            if self._settle:
+                triggers.pending_path(root, SESSION_ID).unlink(missing_ok=True)
+            return True
+
+    def _make_real_handle(
+        session: _FakeSession, *, disposing: bool = False
+    ) -> ServingSessionHandle:
+        handle = object.__new__(ServingSessionHandle)
+        handle._session = cast("Any", session)
+        handle._loop = loop
+        handle._config_dir = root
+        handle._disposing = disposing
+        handle._goal_loop = None
+        handle._mcp_grant_tasks = set()
+        handle._mcp_reload_tasks = set()
+        handle._prompt_queue = deque()
+        handle._prompt_drain_task = None
+        handle._pending_futures = {}
+        handle._background_tasks = set()
+        handle._aida_trigger_drain_queued = False
+        handle._aida_trigger_seen_stat = None
+        return handle
+
+    # 1. Non-Aida session: zero I/O, never calls reconcile.
+    _record(root, [_instance_entry()])
+    non_aida = _FakeSession(aida_duty=False, settle_on_reconcile=True)
+    _make_real_handle(non_aida).tick_aida_triggers()
+    await asyncio.sleep(0.05)
+    assert non_aida.calls == 0
+
+    # 2. Busy Aida session (real is_busy via streaming OR another background task): skips.
+    busy_aida = _FakeSession(aida_duty=True, settle_on_reconcile=True, streaming=True)
+    _make_real_handle(busy_aida).tick_aida_triggers()
+    await asyncio.sleep(0.05)
+    assert busy_aida.calls == 0
+
+    bg_blocker = asyncio.Event()
+    other_task = asyncio.create_task(bg_blocker.wait())
+    try:
+        bg_aida = _FakeSession(aida_duty=True, settle_on_reconcile=True)
+        bg_handle = _make_real_handle(bg_aida)
+        bg_handle._background_tasks.add(other_task)
+        bg_handle.tick_aida_triggers()
+        await asyncio.sleep(0.05)
+        assert bg_aida.calls == 0
+    finally:
+        bg_blocker.set()
+        await other_task
+
+    # 3. Disposing Aida handle: skips without running reconcile.
+    disposing_aida = _FakeSession(aida_duty=True, settle_on_reconcile=True)
+    _make_real_handle(disposing_aida, disposing=True).tick_aida_triggers()
+    await asyncio.sleep(0.05)
+    assert disposing_aida.calls == 0
+
+    # 4. Live-idle Aida session with paused/declined file (stays on disk):
+    # uses REAL is_busy + _background_tasks without self-deadlock, drains ONCE,
+    # and latches stat_key so repeated beats do not loop.
+    declined_aida = _FakeSession(aida_duty=True, settle_on_reconcile=False)
+    declined_handle = _make_real_handle(declined_aida)
+    declined_handle.tick_aida_triggers()
+    await asyncio.sleep(0.05)
+    assert declined_aida.calls == 1
+    assert declined_handle._aida_trigger_seen_stat is not None
+    assert declined_handle._aida_trigger_drain_queued is False
+
+    declined_handle.tick_aida_triggers()
+    await asyncio.sleep(0.05)
+    assert declined_aida.calls == 1  # latched!
+
+    # A new merge replaces the pending file (new size/mtime) -> unlatches and drains.
+    _record(root, [_instance_entry(), _instance_entry(key="beta")], updated_at=NOW_MS + 1000)
+    declined_handle.tick_aida_triggers()
+    await asyncio.sleep(0.05)
+    assert declined_aida.calls == 2
+
+    # 5. Transient reconcile failure (returns False) leaves stat unlatched for retry.
+    flaky_aida = _FakeSession(
+        aida_duty=True, settle_on_reconcile=True, reconcile_returns=[False, True]
+    )
+    flaky_handle = _make_real_handle(flaky_aida)
+    flaky_handle.tick_aida_triggers()
+    await asyncio.sleep(0.05)
+    assert flaky_aida.calls == 1
+    assert flaky_handle._aida_trigger_seen_stat is None
+    assert triggers.pending_path(root, SESSION_ID).exists()
+
+    # Next heartbeat retries and settles the record cleanly.
+    flaky_handle.tick_aida_triggers()
+    await asyncio.sleep(0.05)
+    assert flaky_aida.calls == 2
+    assert flaky_handle._aida_trigger_seen_stat is None
+    assert not triggers.pending_path(root, SESSION_ID).exists()
+
+
+@pytest.mark.asyncio
+async def test_aida_reconcile_now_returns_false_on_persist_failure_and_true_on_success(
+    isolated_root: Path,
+) -> None:
+    """``Session._aida_reconcile_now`` reports False on persist failure so heartbeat retries."""
+    from local_operator.session.session import Session
+
+    class _WakeStub:
+        def __init__(self) -> None:
+            self.schedules: list[WakeSchedule] = []
+
+    class _SessionStub:
+        def __init__(self, *, fail_persist: bool) -> None:
+            self._aida_duty = False
+            self._wake = _WakeStub()
+            self._fail_persist = fail_persist
+            self._settled = False
+
+        async def _aida_reconcile_rows(self, schedules: list[WakeSchedule]) -> list[WakeSchedule]:
+            return [WakeSchedule(id="aida-trigger-1", message="m", next_due_at=1, created_at=1)]
+
+        async def set_wake_schedules(self, schedules: list[WakeSchedule]) -> None:
+            if self._fail_persist:
+                raise OSError("disk full")
+            self._wake.schedules = list(schedules)
+
+        async def _aida_settle_triggers_after_persist(self) -> None:
+            self._settled = True
+
+    failing = _SessionStub(fail_persist=True)
+    assert await Session._aida_reconcile_now(cast("Any", failing)) is False
+
+    succeeding = _SessionStub(fail_persist=False)
+    assert await Session._aida_reconcile_now(cast("Any", succeeding)) is True

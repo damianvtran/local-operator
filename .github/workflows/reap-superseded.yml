@@ -44,11 +44,8 @@ name: Reap superseded runs
 
 on:
   schedule:
-    # Every 20 minutes. The sweep is one API listing plus one read per queued
-    # run, so it costs far less than the queue depth it prevents -- and the
-    # grace period in the script (5 minutes) means it can never race a head
-    # move that is still in flight.
-    - cron: "*/20 * * * *"
+    # Hourly sweep (relaxed from */20 now that concurrency saturation is fixed).
+    - cron: "23 * * * *"
   workflow_dispatch:
     inputs:
       dry_run:

@@ -68,7 +68,10 @@ def _sized_tool_row(id_: str, ts: float, total: int) -> TranscriptEntry:
     """A tool message whose journal line is exactly ``total`` bytes."""
     row = _message(id_, ts, "tool", "")
     pad = total - len(row.to_json().encode())
-    row = _message(id_, ts, "tool", "".join(chr(ord("a") + n % 26) for n in range(pad)))
+    # Repeat the 26-char alphabet via C-level string multiplication rather than
+    # a 12.6M-iteration Python generator comprehension (byte-identical output).
+    alphabet = "abcdefghijklmnopqrstuvwxyz"
+    row = _message(id_, ts, "tool", (alphabet * (pad // len(alphabet) + 1))[:pad])
     assert len(row.to_json().encode()) == total
     return row
 

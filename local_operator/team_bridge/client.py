@@ -75,6 +75,7 @@ import unicodedata
 import urllib.parse
 from dataclasses import dataclass, replace
 from pathlib import Path
+from types import EllipsisType
 from typing import Any, Callable, Iterable, Literal, Mapping, Sequence, TypedDict
 
 import httpx
@@ -84,7 +85,11 @@ from local_operator.env import (
     DEFAULT_RADIENT_API_BASE_URL,
     resolve_radient_api_base_url,
 )
-from local_operator.providers.auth_store import AuthStoreError, OAuthAccess
+from local_operator.providers.auth_store import (
+    AuthStoreError,
+    OAuthAccess,
+    StoredCredential,
+)
 from local_operator.providers.radient_credentials import (
     org_destination_refused_sentence,
     org_oauth_destination_allowed,
@@ -119,10 +124,12 @@ from local_operator.team_bridge.settings import (
 )
 from local_operator.team_bridge.types import (
     ATTACHMENT_ID_PATTERN,
+    OwnerSnapshot,
     ScreeningObservation,
     reply_window_params,
     validate_member_mention,
     validate_send_recipient,
+    validate_vault_items,
 )
 
 logger = logging.getLogger(__name__)
@@ -920,6 +927,7 @@ class BridgeRefusal(Exception):
         http_status: int | None = None,
         details: Mapping[str, Any] | None = None,
         retry_after_seconds: int | None = None,
+        server_code_present: bool | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
@@ -927,6 +935,9 @@ class BridgeRefusal(Exception):
         self.http_status = http_status
         self.details: dict[str, Any] = dict(details or {})
         self.retry_after_seconds = retry_after_seconds
+        # Preserve parser provenance: an uncoded old-route 404 is not a typed
+        # missing-message/join-floor refusal, even if both normalize to a fallback code.
+        self.server_code_present = server_code_present
 
     @property
     def advice(self) -> str | None:
@@ -1541,6 +1552,18 @@ def attachments_capability(payload: Any) -> dict[str, Any] | None:
     return out
 
 
+def _path_id(value: str) -> str:
+    """One opaque id as ONE path segment.
+
+    The responder routes take ids that originate in hub feed rows and a local
+    policy file; percent-encoding with no safe characters means neither can ever
+    contribute a ``/``, ``?`` or ``..`` to the upstream path (same rule as the
+    reaction emoji segment).
+    """
+
+    return urllib.parse.quote(str(value), safe="")
+
+
 def _envelope_result(response: httpx.Response) -> dict[str, Any]:
     """The ``result`` object from the house ``{msg, result}`` envelope.
 
@@ -1960,6 +1983,7 @@ def _refusal(response: httpx.Response) -> BridgeRefusal:
         http_status=status,
         details=details,
         retry_after_seconds=retry_after,
+        server_code_present=("code" in body) if body is not None else None,
     )
 
 
@@ -2087,6 +2111,18 @@ DIRECTORY_CACHE_MAX_ENTRIES = 64
 #: Process-wide on purpose: the tool and the desktop routes build a fresh
 #: client per call, so a per-instance cache would never be hit. Memory only.
 _DIRECTORY_CACHE: dict[tuple[str, str, str], tuple[float, dict[str, Any]]] = {}
+
+
+@dataclass(frozen=True)
+class RosterReadBinding:
+    """The enrollment and live local authority for a roster-certified human GET.
+
+    Only roster detail, its CoS discovery and that discovery's admission retry
+    use this binding. Ordinary calls keep their account and refresh semantics.
+    """
+
+    owner: OwnerSnapshot
+    check_authority: Callable[[], None]
 
 
 class TeamBridgeClient:
@@ -2286,8 +2322,66 @@ class TeamBridgeClient:
                 return str(section["text"])
         return ""
 
+    def require_roster_destination(self, owner: OwnerSnapshot) -> None:
+        # An allowed alternate hub is not proof of enrollment there. Compare
+        # the complete API base used by _dispatch (including its path), not an
+        # env value or just the host. Enrollment records this same client URL.
+        if self._base_url != owner.canonical_base_url:
+            raise BridgeRefusal(
+                "bridge_destination_refused",
+                "the configured Team Bridge hub does not match this enrollment",
+            )
+        self._require_destination()
+
+    @staticmethod
+    def _check_roster_row(row: StoredCredential, owner: OwnerSnapshot) -> None:
+        if (
+            row.id != owner.credential_id
+            or row.provider != "radient"
+            or row.credential_type != "oauth"
+            or row.disabled_cause is not None
+        ):
+            raise BridgeSignInRequired(SIGN_IN_SENTENCE)
+        if not isinstance(row.data, Mapping) or row.data.get("account_id") != owner.account_id:
+            raise BridgeRefusal(ACCOUNT_MISMATCH_CODE, ACCOUNT_MISMATCH_SENTENCE, http_status=409)
+
+    def _roster_pinned_row(self, binding: RosterReadBinding) -> StoredCredential:
+        binding.check_authority()
+        self.require_roster_destination(binding.owner)
+        # No sole-row fallback: even a different row for the same account is
+        # not the login that committed this enrollment.
+        if self._pinned_credential_id != binding.owner.credential_id:
+            raise BridgeSignInRequired(SIGN_IN_SENTENCE)
+        row = self._pinned_row()
+        if row is None:
+            raise BridgeSignInRequired(SIGN_IN_SENTENCE)
+        self._check_roster_row(row, binding.owner)
+        return row
+
+    async def _fresh_roster_access(
+        self, binding: RosterReadBinding, *, force: bool = False
+    ) -> OAuthAccess:
+        row = self._roster_pinned_row(binding)
+
+        def check_refresh_row(current: StoredCredential) -> None:
+            binding.check_authority()
+            self.require_roster_destination(binding.owner)
+            self._check_roster_row(current, binding.owner)
+
+        return await self._fresh_pinned_access(
+            row.id,
+            expected_account_id=binding.owner.account_id,
+            force=force,
+            row_guard=check_refresh_row,
+        )
+
     async def _fresh_pinned_access(
-        self, credential_id: int, *, expected_account_id: str, force: bool = False
+        self,
+        credential_id: int,
+        *,
+        expected_account_id: str,
+        force: bool = False,
+        row_guard: Callable[[StoredCredential], None] | None = None,
     ) -> OAuthAccess:
         """Refresh-and-read the EXACT pinned row; any failure is terminal.
 
@@ -2313,7 +2407,9 @@ class TeamBridgeClient:
 
         store = self._auth_store()
         try:
-            data = await store.ensure_oauth_fresh_or_raise(credential_id, force=force)
+            data = await store.ensure_oauth_fresh_or_raise(
+                credential_id, force=force, **({"row_guard": row_guard} if row_guard else {})
+            )
         except AuthStoreError as failure:
             raise BridgeSignInRequired(SIGN_IN_SENTENCE) from failure
         if not isinstance(data, Mapping) or not data.get("access"):
@@ -2508,8 +2604,10 @@ class TeamBridgeClient:
         access: OAuthAccess | None = None,
         expected_account_id: str | None = None,
         empty_result: bool = False,
+        refresh_on_401: bool = True,
         content: bytes | None = None,
         pre_http_guard: Callable[[], None] | None = None,
+        roster_binding: RosterReadBinding | None = None,
     ) -> dict[str, Any]:
         """One authenticated request: resolve, send, refresh-once-on-401, map refusals.
 
@@ -2531,6 +2629,8 @@ class TeamBridgeClient:
             content=content,
             expected_account_id=expected_account_id,
             pre_http_guard=pre_http_guard,
+            refresh_on_401=refresh_on_401,
+            roster_binding=roster_binding,
         )
         if response.status_code >= 400:
             if response.status_code == 400 and body is not None and _observation.WIRE_KEY in body:
@@ -2541,6 +2641,10 @@ class TeamBridgeClient:
                 # decides whether the request is resent without the block.
                 _observation.note_hub_refused(self.base_url)
             raise _refusal(response)
+        if empty_result and response.status_code == 204:
+            # The responder Stop and claim release answer 204 with no body (agent-server
+            # #451); opt-in only, so every other route keeps refusing an empty 2xx.
+            return {}
         if empty_result:
             # Cancellation acknowledges a CAS with {msg} and no result. Opt in
             # only for that wire contract; malformed read replies still fail.
@@ -2616,6 +2720,8 @@ class TeamBridgeClient:
         extra_headers: Mapping[str, str] | None = None,
         oversize_code: str = "attachment_too_large",
         oversize_sentence: str = _OVERSIZE_ATTACHMENT_SENTENCE,
+        refresh_on_401: bool = True,
+        roster_binding: RosterReadBinding | None = None,
     ) -> httpx.Response:
         """Resolve, send, refresh-once-on-401: the response, refusals UNMAPPED.
 
@@ -2630,8 +2736,19 @@ class TeamBridgeClient:
         # including when an internal caller already resolved that snapshot; the
         # attachment byte read needs this exact discipline too, which is why the
         # guard lives in the shared helper rather than only in ``_send``.
-        guarded = await self._guarded_access(expected_account_id, access=access)
-        pinned = guarded if guarded is not None else await self.current_access()
+        if roster_binding is None:
+            guarded = await self._guarded_access(expected_account_id, access=access)
+            pinned = guarded if guarded is not None else await self.current_access()
+            dispatch_guard = pre_http_guard
+        else:
+            pinned = await self._fresh_roster_access(roster_binding)
+
+            def roster_dispatch_guard() -> None:
+                if pre_http_guard is not None:
+                    pre_http_guard()
+                self._roster_pinned_row(roster_binding)
+
+            dispatch_guard = roster_dispatch_guard
         try:
             response = await self._dispatch(
                 method,
@@ -2642,7 +2759,7 @@ class TeamBridgeClient:
                 content=content,
                 max_response_bytes=max_response_bytes,
                 accept=accept,
-                pre_http_guard=pre_http_guard,
+                pre_http_guard=dispatch_guard,
                 files=files,
                 extra_headers=extra_headers,
                 oversize_code=oversize_code,
@@ -2650,8 +2767,16 @@ class TeamBridgeClient:
             )
         except httpx.HTTPError as failure:
             raise BridgeUnreachable() from failure
-        if response.status_code == 401:
-            refreshed = await self._refreshed_access(pinned)
+        # An admission-bound display read must observe the first refusal;
+        # refreshing would erase that authority signal and replay the GET.
+        if response.status_code == 401 and refresh_on_401:
+            # A 401 says nothing about local consent or the identity now on
+            # disk. The strict path rechecks both *before* forced freshness.
+            refreshed = (
+                await self._fresh_roster_access(roster_binding, force=True)
+                if roster_binding is not None
+                else await self._refreshed_access(pinned)
+            )
             try:
                 response = await self._dispatch(
                     method,
@@ -2662,7 +2787,7 @@ class TeamBridgeClient:
                     content=content,
                     max_response_bytes=max_response_bytes,
                     accept=accept,
-                    pre_http_guard=pre_http_guard,
+                    pre_http_guard=dispatch_guard,
                     files=files,
                     extra_headers=extra_headers,
                     oversize_code=oversize_code,
@@ -2674,6 +2799,10 @@ class TeamBridgeClient:
                 # The second failure STOPS the bridge (no loop) and surfaces the
                 # sign-in state: retrying again cannot mint a working bearer.
                 raise BridgeSignInRequired(SIGN_IN_SENTENCE)
+        if roster_binding is not None:
+            # A valid response may arrive after the local grant was withdrawn.
+            # Do not pass even its envelope to the tool in that case.
+            self._roster_pinned_row(roster_binding)
         return response
 
     async def _refreshed_access(self, pinned: OAuthAccess) -> OAuthAccess:
@@ -2733,10 +2862,13 @@ class TeamBridgeClient:
         access: OAuthAccess | None = None,
         expected_account_id: str | None = None,
         pre_http_guard: Callable[[], None] | None = None,
+        roster_binding: RosterReadBinding | None = None,
     ) -> dict[str, Any]:
-        """Eligibility, optionally fenced to the owner commissioning a file send."""
+        """Eligibility; a CoS discovery retry uses the same binding as its list."""
 
         extra: dict[str, Any] = {}
+        if roster_binding is not None:
+            extra["roster_binding"] = roster_binding
         if expected_account_id is not None:
             extra["expected_account_id"] = expected_account_id
         if pre_http_guard is not None:
@@ -2937,7 +3069,7 @@ class TeamBridgeClient:
         *,
         tenant_id: str,
         state: str,
-        screening: Mapping[str, Any],
+        screening: Mapping[str, Any] | None,
         client_ref: str,
         access: OAuthAccess | None = None,
         screening_observation: ScreeningObservation | None = None,
@@ -2957,7 +3089,12 @@ class TeamBridgeClient:
         the block, so that 400 is about the body (``_send_observed``).
         """
 
-        body = {"state": state, "screening": dict(screening), "client_ref": client_ref}
+        # ``screening=None`` is the working/done progress ack: the key is OMITTED,
+        # not sent as null — the hub gates working on the verdict it stored at
+        # read, and an attached tuple may only repeat that record (§7.2).
+        body: dict[str, Any] = {"state": state, "client_ref": client_ref}
+        if screening is not None:
+            body["screening"] = dict(screening)
         _attach_observation(body, self.base_url, screening_observation)
         return await self._send(
             "POST",
@@ -4042,6 +4179,8 @@ class TeamBridgeClient:
         scope: Literal["account"] | None = None,
         status: Literal["open", "archived"] | None = None,
         access: OAuthAccess | None = None,
+        expected_account_id: str | None = None,
+        roster_binding: RosterReadBinding | None = None,
     ) -> dict[str, Any]:
         """One page of the caller's conversations, newest activity first.
 
@@ -4075,7 +4214,12 @@ class TeamBridgeClient:
         if status:
             params["status"] = status
         return await self._send(
-            "GET", "/messaging/conversations", params=params or None, access=access
+            "GET",
+            "/messaging/conversations",
+            params=params or None,
+            access=access,
+            expected_account_id=expected_account_id,
+            roster_binding=roster_binding,
         )
 
     async def conversation(
@@ -4084,12 +4228,21 @@ class TeamBridgeClient:
         *,
         tenant_id: str | None = None,
         access: OAuthAccess | None = None,
+        expected_account_id: str | None = None,
+        pre_http_guard: Callable[[], None] | None = None,
+        roster_binding: RosterReadBinding | None = None,
     ) -> dict[str, Any]:
         """One conversation with its members and the caller's read state."""
 
         params = {"tenant_id": tenant_id} if tenant_id else None
         return await self._send(
-            "GET", f"/messaging/conversations/{conversation_id}", params=params, access=access
+            "GET",
+            f"/messaging/conversations/{conversation_id}",
+            params=params,
+            access=access,
+            expected_account_id=expected_account_id,
+            pre_http_guard=pre_http_guard,
+            roster_binding=roster_binding,
         )
 
     async def create_conversation(
@@ -4159,6 +4312,7 @@ class TeamBridgeClient:
         tenant_id: str | None = None,
         access: OAuthAccess | None = None,
         expected_account_id: str | None = None,
+        pre_http_guard: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         """Rename a channel or group; answers the updated conversation.
 
@@ -4188,6 +4342,8 @@ class TeamBridgeClient:
         ignored and a multi-org caller is refused ``tenant_id required``.
         Human acts only: no ``actor_endpoint_id`` (an agent act is a server
         ``400 invalid_request`` with ``details.rule=not_allowed`` in v1).
+        ``pre_http_guard`` is host-only and runs before each POST, including
+        after a same-account refresh. Desktop callers use their own consent seam.
         """
 
         body: dict[str, Any] = {"name": name.strip(" \t")}
@@ -4196,6 +4352,40 @@ class TeamBridgeClient:
         return await self._send(
             "POST",
             f"/messaging/conversations/{conversation_id}/rename",
+            body=body,
+            access=access,
+            expected_account_id=expected_account_id,
+            pre_http_guard=pre_http_guard,
+        )
+
+    async def conversation_update(
+        self,
+        conversation_id: str,
+        *,
+        name: str | None | EllipsisType = ...,
+        topic: str | None | EllipsisType = ...,
+        tenant_id: str | None = None,
+        access: OAuthAccess | None = None,
+        expected_account_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Atomically edit supplied metadata, preserving omission and explicit clear.
+
+        Ellipsis is the absent sentinel: None is an explicit JSON null for the
+        upstream validator to refuse, and an empty topic must reach PATCH to
+        clear it. Do not normalize here: unchanged legacy values and canonical
+        name/topic validation belong to the server. The local owner receipt is
+        checked against the exact bearer by _send, never forwarded as metadata.
+        """
+        body: dict[str, Any] = {}
+        if name is not ...:
+            body["name"] = name
+        if topic is not ...:
+            body["topic"] = topic
+        if tenant_id is not None:
+            body["tenant_id"] = tenant_id
+        return await self._send(
+            "PATCH",
+            f"/messaging/conversations/{conversation_id}",
             body=body,
             access=access,
             expected_account_id=expected_account_id,
@@ -4458,10 +4648,12 @@ class TeamBridgeClient:
         agent_label: str | None = None,
         actor_endpoint_id: str | None = None,
         origin_session_id: str | None = None,
+        agent_session: Mapping[str, str] | None = None,
         thread_root_id: str | None = None,
         attachment_ids: Sequence[str] | None = None,
         mentions: Sequence[Mapping[str, Any]] | None = None,
         files: Sequence[str] | None = None,
+        vault_items: Sequence[Mapping[str, str]] | None = None,
         access: OAuthAccess | None = None,
         expected_account_id: str | None = None,
         pre_http_guard: Callable[[], None] | None = None,
@@ -4498,6 +4690,10 @@ class TeamBridgeClient:
         in display order. Sent only when non-empty, for the same reason as
         ``attachment_ids``: a hub predating S3b, or one with files off, must
         see the unchanged wire. Callers gate on :func:`files_capability`.
+
+        ``vault_items`` binds 1..10 shape-validated Radient Vault item refs
+        (``[{vault_id, item_id}]``); ``text`` may then be empty. Omitted from
+        JSON when empty for wire backward compatibility.
         """
 
         body: dict[str, Any] = {"client_ref": client_ref, "body": text}
@@ -4507,6 +4703,9 @@ class TeamBridgeClient:
         file_ids = _file_ids(files, ids)
         if file_ids:
             body["files"] = file_ids
+        validated_vault_items = validate_vault_items(vault_items)
+        if validated_vault_items:
+            body["vault_items"] = validated_vault_items
         if tenant_id:
             body["tenant_id"] = tenant_id
         if agent_label:
@@ -4515,6 +4714,13 @@ class TeamBridgeClient:
             body["actor_endpoint_id"] = actor_endpoint_id
         if origin_session_id:
             body["origin_session_id"] = origin_session_id
+        # Negotiated once by the host sender; retry must retain this envelope.
+        if agent_session is not None:
+            if set(agent_session) != {"display_label"} or not isinstance(
+                agent_session.get("display_label"), str
+            ):
+                raise ValueError("invalid agent session display")
+            body["agent_session"] = dict(agent_session)
         if thread_root_id:
             body["thread_root_id"] = thread_root_id
         if mentions:
@@ -4896,8 +5102,11 @@ class TeamBridgeClient:
         tenant_id: str | None = None,
         endpoint_id: str | None = None,
         access: OAuthAccess | None = None,
+        expected_account_id: str | None = None,
+        pre_http_guard: Callable[[], None] | None = None,
+        refresh_on_401: bool = True,
     ) -> dict[str, Any]:
-        """The classification fetch for an agent member: body + binding hash."""
+        """Fetch body + binding hash; post-allow display opts out of 401 replay."""
 
         params: dict[str, Any] = {}
         if tenant_id:
@@ -4908,7 +5117,10 @@ class TeamBridgeClient:
             "GET",
             f"/messaging/conversations/{conversation_id}/messages/{message_id}/body",
             params=params or None,
+            refresh_on_401=refresh_on_401,
             access=access,
+            expected_account_id=expected_account_id,
+            pre_http_guard=pre_http_guard,
         )
 
     async def conversation_admit(
@@ -4970,24 +5182,20 @@ class TeamBridgeClient:
         """
 
         has_grant = attachments_hash is not None or files_hash is not None
-        # A TEXT-ONLY admission may name its template only when that template is the
-        # pinned bridge-screen-v5: v5 is a text-only prompt, and the hub validates
-        # the template vocabulary on a text-only admit (agent-server
-        # ``admitAttachmentGrant`` accepts a known template with no grant; it does not
-        # record it, code review round 2, N1). Any other
-        # template without a grant is still a caller bug: v3/v4 hashes exist to bind
-        # image/file grants, and presenting one with no grant would claim a vision
-        # screen nobody can check. (QA round 1 Q1: this used to raise for every v5
-        # text allow, so none could ever be admitted.)
-        text_only_v5 = not has_grant and template_sha256 == SCREENING_TEMPLATE_V5_PIN
-        if has_grant != (template_sha256 is not None) and not text_only_v5:
+        # Addressed-aware v5/v6 are text-only. Match the connector's exact pins so
+        # an allow can carry the template it rendered without implying an image/file
+        # grant. Other named templates still require a grant on this client path.
+        text_only_template = not has_grant and template_sha256 in (
+            SCREENING_TEMPLATE_V5_PIN,
+            SCREENING_TEMPLATE_V6_PIN,
+        )
+        if has_grant != (template_sha256 is not None) and not text_only_template:
             # ONE template presented whatever content was screened, so either grant and
             # the template travel together. A file-only admission is therefore legal:
             # v4 keeps the image slot, and a message may carry files and no images.
             raise ValueError("a grant and template_sha256 travel together")
-        if text_only_v5 and verdict != "allow":
-            # The template rides only the allow the v5 screen produced; a reject
-            # carries its refusal_class instead, exactly as before v5.
+        if text_only_template and verdict != "allow":
+            # A reject carries its refusal_class instead of template evidence.
             raise ValueError("only an allow names a text-only template")
         if attachments_hash is not None and verdict != "allow":
             raise ValueError("only an allow binds an attachments_hash")
@@ -6003,6 +6211,141 @@ class TeamBridgeClient:
             params=fields or None,
             access=access,
             expected_account_id=expected_account_id,
+        )
+
+    # -- alert responders and the claim lease (Team Integrations RFC §7.3, §9.3) --
+    #
+    # agent-server #451 (PR 2c). Registered on the hub ONLY while
+    # ``TEAM_INTEGRATIONS_ENABLED`` is on: a dark hub answers an uncoded 404 for
+    # every path here, which ``_refusal`` reads as ``bridge_error`` and the
+    # responder runtime treats as "stand down" (fail closed, zero tokens).
+    #
+    # Every rule is the hub's (owner device, consent hash, active membership,
+    # autonomy kill switch read uncached on claim AND heartbeat); these methods
+    # carry bytes and nothing else, so ``team_bridge.responders.lease`` is the one
+    # place that interprets the coded refusals (``already_claimed``,
+    # ``lease_fenced``, ``autonomy_disabled``, ``responder_not_enabled``,
+    # ``alert_resolved``). Every route runs as the runtime's own pinned identity —
+    # never a desktop-captured one — because a responder acts as the owner's AGENT
+    # endpoint, which the hub verifies belongs to the calling account.
+
+    async def responder_consent(self) -> dict[str, Any]:
+        """The served ``responder_consent_v1`` text: ``{version, text, sha256}``."""
+
+        return await self._send("GET", "/integrations/responder-consent")
+
+    async def responder_publish(
+        self,
+        conversation_id: str,
+        endpoint_id: str,
+        *,
+        tenant_id: str,
+        enabled: bool,
+        autonomy_tier: str,
+        consent_version: str,
+        consent_sha256: str,
+        policy_sha256: str,
+        paused_until: str | None = None,
+    ) -> dict[str, Any]:
+        """PUT the non-sensitive projection of one channel's local responder policy.
+
+        The hub never sees the policy itself (repos, credentials, budgets stay on
+        this device, RFC §7.1) — only the enable bit, the tier, the pause, the
+        consent the owner accepted (by hash) and the policy's own hash.
+        """
+
+        body: dict[str, Any] = {
+            "tenant_id": tenant_id,
+            "responder_enabled": bool(enabled),
+            "autonomy_tier": autonomy_tier,
+            "consent_version": consent_version,
+            "consent_sha256": consent_sha256,
+            "policy_sha256": policy_sha256,
+        }
+        if paused_until:
+            body["paused_until"] = paused_until
+        return await self._send(
+            "PUT",
+            f"/messaging/conversations/{_path_id(conversation_id)}"
+            f"/responders/{_path_id(endpoint_id)}",
+            body=body,
+        )
+
+    async def responder_stop(
+        self, conversation_id: str, endpoint_id: str, *, tenant_id: str
+    ) -> None:
+        """DELETE the responder registration ("Stop"); the hub answers 204."""
+
+        await self._send(
+            "DELETE",
+            f"/messaging/conversations/{_path_id(conversation_id)}"
+            f"/responders/{_path_id(endpoint_id)}",
+            body={"tenant_id": tenant_id},
+            empty_result=True,
+        )
+
+    async def alert_claim(
+        self, conversation_id: str, root_message_id: str, *, tenant_id: str, actor_endpoint_id: str
+    ) -> dict[str, Any]:
+        """Claim an alert root as the agent endpoint: 201 + ``lease_epoch``, or a coded 409/403."""
+
+        return await self._send(
+            "POST",
+            f"/messaging/conversations/{_path_id(conversation_id)}"
+            f"/messages/{_path_id(root_message_id)}/claim",
+            body={"tenant_id": tenant_id, "actor_endpoint_id": actor_endpoint_id},
+        )
+
+    async def alert_claim_heartbeat(
+        self,
+        conversation_id: str,
+        root_message_id: str,
+        *,
+        tenant_id: str,
+        actor_endpoint_id: str,
+        lease_epoch: int,
+        status_line: str | None = None,
+        waiting_approval_for: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Renew the lease AT ``lease_epoch`` (409 ``lease_fenced`` on any mismatch)."""
+
+        body: dict[str, Any] = {
+            "tenant_id": tenant_id,
+            "actor_endpoint_id": actor_endpoint_id,
+            "lease_epoch": int(lease_epoch),
+        }
+        if status_line is not None:
+            body["status_line"] = status_line
+        if waiting_approval_for is not None:
+            body["waiting_approval_for"] = dict(waiting_approval_for)
+        return await self._send(
+            "POST",
+            f"/messaging/conversations/{_path_id(conversation_id)}"
+            f"/messages/{_path_id(root_message_id)}/claim/heartbeat",
+            body=body,
+        )
+
+    async def alert_claim_release(
+        self,
+        conversation_id: str,
+        root_message_id: str,
+        *,
+        tenant_id: str,
+        actor_endpoint_id: str,
+        lease_epoch: int,
+    ) -> None:
+        """Release the claim AT ``lease_epoch``. Never refused by a kill switch (hub rule)."""
+
+        await self._send(
+            "DELETE",
+            f"/messaging/conversations/{_path_id(conversation_id)}"
+            f"/messages/{_path_id(root_message_id)}/claim",
+            body={
+                "tenant_id": tenant_id,
+                "actor_endpoint_id": actor_endpoint_id,
+                "lease_epoch": int(lease_epoch),
+            },
+            empty_result=True,
         )
 
     # -- typing indicators (agent-server §18; lop design §5) -------------------

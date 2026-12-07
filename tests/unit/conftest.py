@@ -2,7 +2,8 @@
 
 import sys
 from collections.abc import Iterator
-from typing import Callable
+from contextlib import nullcontext
+from typing import Any, Callable
 
 import pytest
 import requests
@@ -58,9 +59,16 @@ def _no_borrower_github_revoke_outlives_its_cell() -> Iterator[None]:
     yield
     if "local_operator.network.credentials.github" not in sys.modules:
         return
-    from tests.unit.network.self_revoke_guard import stop_every_borrower_revoke
+    cache_mod: Any = sys.modules.get("tests.ci_test_cache")
+    guard_ctx = (
+        cache_mod.suspend_recording("local_operator.network.credentials.github")
+        if cache_mod is not None
+        else nullcontext()
+    )
+    with guard_ctx:
+        from tests.unit.network.self_revoke_guard import stop_every_borrower_revoke
 
-    stop_every_borrower_revoke()
+        stop_every_borrower_revoke()
 
 
 @pytest.fixture(autouse=True)
@@ -124,3 +132,24 @@ def _connector_never_reaches_launchd(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(install, "_schtasks", forbidden_schtasks, raising=False)
     monkeypatch.setattr(install, "_enable_linger", forbidden_linger, raising=False)
     monkeypatch.setattr(install, "_linger_enabled", lambda: False, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _vpn_never_reaches_supervisor(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No unit test may reach live launchd or systemd through ``vpn.install``."""
+    from local_operator.vpn import install as vpn_install
+
+    def forbidden_launchctl(*args: str):
+        raise AssertionError(
+            "a unit test reached vpn.install._launchctl; inject vpn_install._launchctl "
+            "or leave the shared-label guard closed"
+        )
+
+    def forbidden_systemctl(*args: str):
+        raise AssertionError(
+            "a unit test reached vpn.install._systemctl; inject vpn_install._systemctl "
+            "or leave the shared-label guard closed"
+        )
+
+    monkeypatch.setattr(vpn_install, "_launchctl", forbidden_launchctl, raising=False)
+    monkeypatch.setattr(vpn_install, "_systemctl", forbidden_systemctl, raising=False)

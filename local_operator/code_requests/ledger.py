@@ -58,6 +58,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping
 
+from local_operator.atomic_files import atomic_write_text
 from local_operator.code_requests.refs import EMPTY_CONTEXT, HostContext, Ref
 from local_operator.code_requests.scan import (
     EVENT_CUSTOM_TYPE,
@@ -256,21 +257,54 @@ def _read_json(path: Path) -> dict[str, Any] | None:
 
 
 def _write_json(path: Path, payload: Mapping[str, Any]) -> bool:
-    """Atomic write (pid-suffixed temp + replace). False when it could not land.
+    """Atomic write (per-write temp + replace). False when it could not land.
 
-    The PID in the temp name is ``session/transcript_index.py``'s measured remedy:
-    two processes building one session wrote the same fixed temp path and produced
-    torn documents.
+    A per-write temp (:mod:`local_operator.atomic_files`), not a fixed or pid-only
+    one: two processes -- or two threads of one -- building one session wrote the
+    same temp path and produced torn documents.
     """
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(f".{os.getpid()}.tmp")
-        tmp.write_text(json.dumps(payload, separators=(",", ":"), sort_keys=True), encoding="utf-8")
-        tmp.replace(path)
+        atomic_write_text(path, json.dumps(payload, separators=(",", ":"), sort_keys=True))
         return True
     except OSError:
         logger.warning("code-request store: could not write %s", path, exc_info=True)
         return False
+
+
+_JSON_CACHE_MAX = 512
+_JSON_CACHE: dict[str, tuple[tuple[int, int, int], dict[str, Any]]] = {}
+_JSON_CACHE_LOCK = threading.Lock()
+
+
+def _read_json_cached(path: Path) -> dict[str, Any] | None:
+    """Stat-keyed ``(st_ino, st_size, st_mtime_ns)`` LRU cache for derived JSON files.
+
+    Stdlib-only. Safe across cross-process atomic writes because atomic replace
+    rotates inode/mtime_ns.
+    """
+    try:
+        st = path.stat()
+    except OSError:
+        with _JSON_CACHE_LOCK:
+            _JSON_CACHE.pop(str(path), None)
+        return None
+    stamp = (st.st_ino, st.st_size, st.st_mtime_ns)
+    key = str(path)
+    with _JSON_CACHE_LOCK:
+        hit = _JSON_CACHE.get(key)
+        if hit is not None and hit[0] == stamp:
+            # Refresh insertion order for LRU eviction.
+            _JSON_CACHE[key] = _JSON_CACHE.pop(key)
+            return hit[1]
+    data = _read_json(path)
+    if data is None:
+        return None
+    with _JSON_CACHE_LOCK:
+        if len(_JSON_CACHE) >= _JSON_CACHE_MAX and key not in _JSON_CACHE:
+            _JSON_CACHE.pop(next(iter(_JSON_CACHE)))
+        _JSON_CACHE[key] = (stamp, data)
+    return data
 
 
 def read_index(config_dir: str | Path, session_id: str) -> dict[str, Any] | None:
@@ -282,7 +316,7 @@ def read_index(config_dir: str | Path, session_id: str) -> dict[str, Any] | None
         # callers are readers, and a read has no honest way to fail loudly about someone
         # else's naming.
         return None
-    data = _read_json(path)
+    data = _read_json_cached(path)
     if data is None or data.get("schema") != INDEX_SCHEMA:
         return None
     return data
@@ -382,7 +416,7 @@ def read_cache(config_dir: str | Path, session_id: str) -> dict[str, Any] | None
         path = cache_path(config_dir, session_id)
     except ValueError:
         return None
-    data = _read_json(path)
+    data = _read_json_cached(path)
     if data is None or data.get("schema") != CACHE_SCHEMA:
         return None
     return data

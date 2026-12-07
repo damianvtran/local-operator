@@ -184,6 +184,40 @@ def test_sdk_spec_refusals_render_without_the_eager_bundle() -> None:
     assert sdk.SessionSpecError is SessionSpecError
 
 
+def test_team_integration_consent_renders_without_the_eager_bundle() -> None:
+    """Consent cards carry finished strings, not deferred keys a client needs.
+
+    Keep the safety-critical approve/cancel labels in the same locale as the
+    question after deferral, without changing the audited catalogue bytes.
+    """
+    from local_operator.i18n import text
+    from local_operator.team_bridge.integrations import AskCopy, ask_question
+
+    namespace = "wire.team_integrations"
+    assert namespace in catalogues.DEFERRED_NAMESPACES
+    for locale in ("en", "hi"):
+        bundle = catalogues.wire_bundle(locale)
+        assert namespace not in bundle["namespaces"]
+        assert namespace in {entry["namespace"] for entry in bundle["deferred"]}
+        messages = catalogues.load_catalogue(locale, namespace)
+        text.set_active_locale(locale)
+        try:
+            question, affirm, decline = ask_question(
+                AskCopy(op="mint_token", app_name="Review app", org_name="Review org")
+            )
+        finally:
+            text.set_active_locale("en")
+        assert question["question"].startswith(
+            messages[f"{namespace}.ask.mint_token.question"]
+            .replace("{app_name}", "Review app")
+            .replace("{org_name}", "Review org")
+        )
+        assert affirm == messages[f"{namespace}.option.approve"]
+        assert decline == messages[f"{namespace}.option.cancel"]
+        assert [option["label"] for option in question["options"]] == [decline, affirm]
+        assert namespace not in json.dumps(question)
+
+
 def test_the_census_catches_one_added_reference(
     i18n_deferred_watch: ModuleType, tmp_path: Path
 ) -> None:
@@ -318,3 +352,38 @@ def test_the_wrapper_check_catches_an_envelope_edit(
     assert len(problems) == 1, problems
     assert problems[0].startswith("bad.py:"), problems
     assert "is not inside a render wrapper (envelope)" in problems[0], problems
+
+
+def test_key_module_counting_requires_identifier_word_boundaries(
+    i18n_deferred_watch: ModuleType, tmp_path: Path
+) -> None:
+    """Unrelated identifiers containing a key module name as a substring do not count.
+
+    Regression for ``wire_settings_default`` in ``session/session.py`` and
+    ``test_wire_slash.py`` in comments: raw substring counting mischarged
+    ``wire.settings`` and ``wire.slash`` on identifiers that merely contained
+    ``wire_settings`` / ``wire_slash`` as a prefix or suffix.
+    """
+    package = tmp_path / "local_operator"
+    package.mkdir()
+    unrelated = package / "unrelated.py"
+    unrelated.write_text(
+        "# see tests/unit/i18n/test_wire_slash.py\n"
+        "def check() -> bool:\n"
+        "    wire_settings_default = True\n"
+        "    return wire_settings_default\n",
+        encoding="utf-8",
+    )
+    real = package / "real.py"
+    real.write_text(
+        "from local_operator.i18n.keys import wire_settings\n\n"
+        "def label() -> str:\n"
+        "    return wire_settings.title()\n",
+        encoding="utf-8",
+    )
+    namespaces = ("wire.settings", "wire.slash")
+    counts = i18n_deferred_watch.census(package, namespaces)
+    assert counts["wire.slash"] == {}, "substring in test_wire_slash.py must not count"
+    assert counts["wire.settings"] == {
+        "real.py": 2
+    }, "only exact wire_settings identifiers count, not wire_settings_default"

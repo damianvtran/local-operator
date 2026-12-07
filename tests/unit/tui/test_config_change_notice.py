@@ -17,15 +17,15 @@ from unittest import mock
 import pytest
 
 from local_operator import settings_io
-from local_operator.config import ConfigManager
+from local_operator.config import CONFIG_FILE_NAME, ConfigManager
 from local_operator.config_watch import _reset_for_tests, process_watcher
 from local_operator.harness.approval import LOOSENING_REFUSED_NOTICE
 from local_operator.session.protocol import RuntimeLocality
 from local_operator.tui import theme as theme_mod
 from local_operator.tui.app import OperatorApp
 from local_operator.tui.widgets.settings_view import (
-    _GATE_KEPT_ALERT_RUNGS,
     SettingsView,
+    _gate_kept_alert_rungs,
 )
 from local_operator.tui.widgets.transcript import NoticeBlock
 from tests.unit.tui.test_app_pilot import FakeSession, _factory
@@ -123,10 +123,12 @@ async def test_an_unattributed_loosening_is_named_and_dropped_from_applied(
     land, and the value clause is the refusal rather than "now auto".
     """
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
-    ConfigManager(tmp_path).set_config_value("hosting", "")
+    # Pre-existing config with no approval key, not a newly generated config.
+    (tmp_path / CONFIG_FILE_NAME).write_text("values: {hosting: ''}\n", encoding="utf-8")
     app = OperatorApp(lambda: _factory(FakeSession()))
     async with app.run_test(size=(100, 24)) as pilot:
         await _adopted(app, pilot)
+        assert app._approve_all is False, "a legacy config without the key must boot in Ask"
         _write_elsewhere(tmp_path, "tool_approval_mode", "auto")
         _write_elsewhere(tmp_path, "compaction.enabled", False)
         process_watcher(tmp_path).poll_now()
@@ -187,6 +189,7 @@ async def test_a_lone_approval_mode_change_from_another_pane_is_refused_and_says
     """
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
     ConfigManager(tmp_path).set_config_value("hosting", "")
+    _write_elsewhere(tmp_path, "tool_approval_mode", "ask")
     app = OperatorApp(lambda: _factory(FakeSession()))
     async with app.run_test(size=(100, 24)) as pilot:
         await _adopted(app, pilot)
@@ -423,6 +426,7 @@ async def test_the_refused_loosening_notice_names_both_sides(monkeypatch, tmp_pa
     """
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
     ConfigManager(tmp_path).set_config_value("hosting", "")
+    _write_elsewhere(tmp_path, "tool_approval_mode", "ask")
     app = OperatorApp(lambda: _factory(FakeSession()))
     async with app.run_test(size=(100, 24)) as pilot:
         await _adopted(app, pilot)
@@ -1191,11 +1195,11 @@ async def test_the_page_reports_a_loosening_it_could_not_make(monkeypatch, tmp_p
         await pilot.pause()
 
         assert (
-            view.render_lines_for_test()[-1] == _GATE_KEPT_ALERT_RUNGS[0]
+            view.render_lines_for_test()[-1] == _gate_kept_alert_rungs()[0]
         ), view.render_lines_for_test()
         # Kept as well: the slot is what a future caller reads, and the two
         # cannot drift apart without one of these failing.
-        assert view.notice_text == _GATE_KEPT_ALERT_RUNGS[0], view.notice_text
+        assert view.notice_text == _gate_kept_alert_rungs()[0], view.notice_text
         # The write really landed in the file (that half is not a failure, and
         # the sentence says so), while the engine's gate did not move.
         assert ConfigManager(tmp_path).get_config_value("tool_approval_mode") == "auto"
@@ -1245,7 +1249,7 @@ async def test_the_refusal_alert_sheds_the_fact_before_the_remedy(
         await pilot.pause()
 
         painted = view.render_lines_for_test()[-1]
-        assert painted == _GATE_KEPT_ALERT_RUNGS[expected], (size, painted)
+        assert painted == _gate_kept_alert_rungs()[expected], (size, painted)
         # The route the line exists to deliver survives every width the page
         # renders at, including the narrowest.
         assert "/approvals auto loosens it" in painted, (size, painted)

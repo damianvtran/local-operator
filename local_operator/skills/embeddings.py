@@ -57,6 +57,16 @@ class EmbeddingError(RuntimeError):
     """Raised by backends when embedding fails; index degrades gracefully."""
 
 
+class EmbeddingTimeoutError(EmbeddingError):
+    """Raised when an embedding request exceeds its interactive time budget.
+
+    Subclass of :class:`EmbeddingError` so existing error handlers keep catching
+    it, while :class:`~local_operator.skills.index.SkillIndex` can fall back to
+    :class:`LocalEmbedder` for a single slow query without permanently disabling
+    the API backend for the rest of the session.
+    """
+
+
 @runtime_checkable
 class EmbeddingBackend(Protocol):
     """Anything that can turn texts into L2-normalized vectors.
@@ -227,8 +237,20 @@ class LocalEmbedder:
             return [0.0] * self.dim
         return _normalize(mixed)
 
+    def _embed_batch(self, texts: list[str]) -> list[list[float]]:
+        """Embed a batch of texts synchronously (run off-loop for multi-text builds)."""
+        return [self.embed_one(text) for text in texts]
+
     async def embed(self, texts: list[str]) -> list[list[float]]:
-        """Never fails — the whole point of the local backend."""
+        """Never fails — the whole point of the local backend.
+
+        Multi-text batches (such as a cold ``SkillIndex.build()`` over dozens of
+        skills or agent hints) run off the event loop via ``asyncio.to_thread``
+        so ~100 ms of synchronous hashing never blocks turn-1 admission; single
+        query embeddings stay inline to pay zero thread-hop overhead.
+        """
+        if len(texts) > 1:
+            return await asyncio.to_thread(self._embed_batch, list(texts))
         return [self.embed_one(text) for text in texts]
 
 
@@ -266,10 +288,16 @@ class ApiEmbedder:
         self._client = client or httpx.AsyncClient()
         self._owns_client = client is None
 
-    async def embed(self, texts: list[str]) -> list[list[float]]:
+    async def embed(
+        self,
+        texts: list[str],
+        *,
+        timeout_s: float | None = None,
+        max_attempts: int | None = None,
+    ) -> list[list[float]]:
         if not texts:
             return []
-        vectors = await self._fetch(texts)
+        vectors = await self._fetch(texts, timeout_s=timeout_s, max_attempts=max_attempts)
         if len(vectors) != len(texts):
             raise EmbeddingError(
                 f"Embedding API returned {len(vectors)} vectors for {len(texts)} inputs"
@@ -293,7 +321,13 @@ class ApiEmbedder:
         # < 1 (nothing ever matches). Normalize here, once.
         return [_normalize(vector) for vector in vectors]
 
-    async def _fetch(self, texts: list[str]) -> list[Any]:
+    async def _fetch(
+        self,
+        texts: list[str],
+        *,
+        timeout_s: float | None = None,
+        max_attempts: int | None = None,
+    ) -> list[Any]:
         """POST once, retrying only what a retry can fix.
 
         Before this, ONE dropped connection or 503 ended the API backend for the
@@ -311,24 +345,45 @@ class ApiEmbedder:
         Not retried, and each for its own reason: a rate limit needs a wait
         longer than a boot-path budget, a rejected key gives the same answer
         forever, and a malformed payload is a defect rather than weather.
+
+        Interactive query callers pass a tight ``timeout_s`` and
+        ``max_attempts=1`` so a stalled remote endpoint cannot block turn 1 for
+        minutes; timeouts raise :class:`EmbeddingTimeoutError`.
         """
-        for attempt in range(1, EMBED_MAX_ATTEMPTS + 1):
-            last = attempt >= EMBED_MAX_ATTEMPTS
+        attempts = EMBED_MAX_ATTEMPTS if max_attempts is None else max(1, int(max_attempts))
+        request_timeout = 60.0 if timeout_s is None else max(0.01, float(timeout_s))
+        for attempt in range(1, attempts + 1):
+            last = attempt >= attempts
             headers: dict[str, str] = {"Authorization": f"Bearer {self.api_key}"}
             # When proxying embedding calls through OpenRouter, provide app
             # attribution headers so requests are properly identified and ranked.
             if "openrouter.ai" in self.base_url:
                 headers.update(openrouter_attribution_headers())
             try:
-                response = await self._client.post(
+                post_coro = self._client.post(
                     f"{self.base_url}/embeddings",
                     headers=headers,
                     json={"model": self.model, "input": texts},
-                    timeout=60.0,
+                    timeout=request_timeout,
+                )
+                response = (
+                    await asyncio.wait_for(post_coro, timeout=request_timeout)
+                    if timeout_s is not None
+                    else await post_coro
                 )
                 raise_for_status(response)
                 payload = response.json()
                 return [item["embedding"] for item in payload["data"]]
+            except asyncio.TimeoutError as exc:
+                if last:
+                    raise EmbeddingTimeoutError(
+                        f"Embedding request timed out after {request_timeout:.2f}s"
+                    ) from exc
+            except httpx.TimeoutException as exc:
+                if last:
+                    raise EmbeddingTimeoutError(
+                        f"Embedding request timed out: {wrap_transport_error(exc)}"
+                    ) from exc
             except ProviderError as exc:
                 if last or not is_transient_error(exc):
                     raise EmbeddingError(f"Embedding request failed: {exc}") from exc
@@ -347,7 +402,7 @@ class ApiEmbedder:
                 raise EmbeddingError(f"Embedding request failed: {exc}") from exc
             await asyncio.sleep(backoff_delay_ms(EMBED_BASE_DELAY_MS, attempt) / 1000)
         raise EmbeddingError(  # unreachable: the last attempt always raises above
-            f"Embedding request failed after {EMBED_MAX_ATTEMPTS} attempts"
+            f"Embedding request failed after {attempts} attempts"
         )
 
     async def aclose(self) -> None:

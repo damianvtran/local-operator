@@ -1,3 +1,4 @@
+import type { InlineUiMessages } from "./inline-ui-parts";
 import type { SettingsResultWire } from "./lib/settings-defer";
 import type { SupplementBeat } from "./lib/supplement";
 
@@ -80,12 +81,18 @@ export interface TranscriptEntryDetails {
 	   conversation_name / model_label / session_id / cwd, all advisory. Rides
 	   through the fold's `details` so the card can label who reached in. */
 	sender?: PeerSender;
+	/* Validated display receipt projected onto an inbound `team_bridge_message`
+	   notice (`projected_display_receipt`). */
+	bridge_receipt?: BridgeDisplayReceipt;
+	/* Material family discriminator (e.g. `"music"` on music job receipts). */
+	material?: string;
 	/* Optional hub receipt facts. A requested agent reply is not operator
 	   attention and cannot establish an outstanding-reply state. */
 	body?: string;
 	direction?: string;
 	label?: string;
 	job_id?: string;
+	actor?: string;
 	expects_reply?: boolean;
 	steer?: boolean;
 	/* Severity ink for a `notice` row, mirroring the TUI's NoticeBlock kind.
@@ -99,6 +106,8 @@ export interface TranscriptEntryDetails {
 	   the phone can tell a wake receipt from an arbitrary notice rather
 	   than flattening both into the same grey line. */
 	notice_kind?: "wake";
+	/** Length of the Wake headline in Unicode code points in the legacy notice text. */
+	wake_headline_chars?: number;
 	/* Bang-mode (`! cmd`): the user ran this command themselves, so its card
 	   opens EXPANDED — they are waiting to read the output, not to be told a
 	   command they typed has finished. Mirrors the TUI's ToolCard user_run. */
@@ -109,7 +118,9 @@ export interface TranscriptEntryDetails {
 	   holds a secret answer as the KEY the runtime stored, never a value. */
 	ask_id?: string;
 	status?: "answered" | "late" | "declined" | "timed_out";
-	questions?: AskQuestion[];
+	/* A timeout needs only display-safe prose; a response still carries the
+	   full question for answer pairing. PendingAsk has its own full contract. */
+	questions?: (Pick<AskQuestion, "question"> & Partial<AskQuestion>)[];
 	answers?: Record<string, string[]>;
 	at?: number;
 	/* The row's own text, as the producer wrote it. For an `ask_timeout` this is
@@ -117,11 +128,13 @@ export interface TranscriptEntryDetails {
 	   ask's key and never its prompt); for an `ask_response` it is the injected
 	   response text. The phone shows it as such rather than paraphrasing it. */
 	text?: string;
-	/* The `ask_timeout` row's own facts: how long the ask waited, and whether it
+	/* The `ask_timeout` row's own facts: how long the ask waited, whether it
 	   was urgent (which changes what the model was told to do, not what the user
-	   reads). `text` is the notice verbatim for both kinds. */
+	   reads), and whether the deadline elapsed while the runtime was stopped.
+	   `text` is the notice verbatim for both kinds. */
 	waited_s?: number;
 	urgent?: boolean;
+	lapsed_while_stopped?: boolean;
 	/* A `bridge` (Team Bridge) tool row's facts, composed server-side by the
 	   shared `harness/rows.py::bridge_row` so the phone, desktop and TUI say the
 	   same thing about one call. Absent on a frame whose details were shed;
@@ -161,12 +174,27 @@ export interface BridgeRowFacts {
 	code?: string | null;
 }
 
+export interface BridgeDisplayReceipt {
+	v?: number;
+	sender?: {
+		name?: string;
+		kind?: string;
+		organization?: string;
+	};
+	conversation?: {
+		kind?: string;
+		label?: string;
+	};
+	attachment_count?: number;
+}
+
 export interface PeerSender {
 	pid?: number;
 	session_id?: string;
 	conversation_name?: string;
 	model_label?: string;
 	cwd?: string;
+	name?: string;
 }
 
 export interface TranscriptEntry {
@@ -181,6 +209,8 @@ export interface TranscriptEntry {
 	tool_state: ToolState;
 	/** The one-line args summary (compacted path etc.). */
 	summary: string;
+	/** Ask caption classified by Core before arguments were compacted. */
+	ask_caption_safe?: boolean;
 	/** The model's own narration, when it gave one. */
 	intent: string;
 	diff_added: number;
@@ -603,6 +633,14 @@ export interface SessionProjection {
 	queued_count: number;
 	/** Process gone; history still resumable. */
 	ended: boolean;
+	/** Set ONLY on the terminal frame the relay publishes when a cold prompt's
+	    wake failed after it was answered `waking` (`daemon._publish_failed_wake`):
+	    the failed command's id. The composer's ONE failure signal for that
+	    pending send (agent review round 2, R2-1) — a cold session's health reads
+	    `ended` from its pid-0 disk rebuild before, during and after a wake, so
+	    health cannot say which boot failed. Absent on every other frame and from
+	    an older relay. */
+	wake_failed?: string;
 	/** Record fresh but socket unreachable. */
 	degraded: boolean;
 	/** The relay's "owner has gone quiet" verdict (`SessionProjection.
@@ -619,7 +657,15 @@ export interface SessionProjection {
 	    projection, both of which mean false. Length is not a proxy — the frame
 	    cap can publish a pinned tail of 16 rows. */
 	transcript_head_pinned?: boolean;
+	/** Rows OLDER than this transcript's oldest row exist in the journal
+	    (`SessionProjection.transcript_has_older`): the render opens at a
+	    compaction marker, or a cap trimmed its head. Independent of the pin —
+	    a short compacted seed has older rows and no opener. OPTIONAL and
+	    sparse: absent on an older daemon and on a complete transcript. */
+	transcript_has_older?: boolean;
 	transcript: TranscriptEntry[];
+	/** Decoded from the negotiated sidecar, only for this snapshot's assistant rows. */
+	inline_ui?: InlineUiMessages;
 	/** Todos grouped into phases. One implicit `"Todos"` phase carries a flat
 	    list and renders without a header. */
 	todos: TodoPhase[];
@@ -993,6 +1039,12 @@ export interface PromptImage {
     `mixed`. */
 export type InputMode = "typed" | "dictated" | "mixed";
 
+/** The busy-send delivery mode (busy-delivery-v1). Mirrors
+    `DELIVERY_MODES` in `local_operator/mobile/types.py`: `steer` is today's
+    urgent behaviour, `queue` waits without interrupting, `both` waits and
+    escalates. Absent on the wire reads as `steer` (the legacy frame). */
+export type DeliveryMode = "steer" | "queue" | "both";
+
 /** The daemon's voice-input answer on the list payload (`capabilities.stt`).
     Absent (an older daemon) reads the same as `available: false`: hide the
     mic. `reason` is diagnostics for the operator, not copy for the screen. */
@@ -1044,6 +1096,13 @@ export type CommandOp =
 			/** The reserved annotation (input-mode-v1), omitted when absent. */
 			input_mode?: InputMode;
 			input_path?: string;
+			/** The busy-send delivery mode (busy-delivery-v1). Omitted when
+			    absent or `steer`, so a legacy send stays byte-identical on the
+			    wire; a `queue`/`both` only ever rides when the relay advertised
+			    `features.busy_delivery` (the refusal is the relay's 400, shown
+			    to the reader, never silently downgraded). Part of the retry
+			    envelope's identity: a retry replays the pinned mode. */
+			delivery?: DeliveryMode;
 			/** Ask the relay to expand `$name` mentions before delivery (SKM-D1).
 			    Set only when this client saw `capabilities.skill_invocation` and
 			    the text carries `$`; an older relay drops it silently, which is
@@ -1051,6 +1110,11 @@ export type CommandOp =
 			    exists. Part of the retry envelope's bytes: a replay asks for the
 			    same expansion the first attempt asked for. */
 			expand_skills?: boolean;
+			/** The prompt-wake opt-in (capability `prompt_wake.request_flag`):
+			    "answer a cold prompt `waking` once a runtime is booting; I keep
+			    my retry envelope until the stream carries this id or `ended`".
+			    A transport flag the relay pops, NOT part of the envelope. */
+			accept_waking?: boolean;
 		}
 	| { op: "abort" }
 	/* `defer_ok` + `request_id` (both optional): a busy session answers

@@ -86,14 +86,16 @@ def _session_probe(tmp_path: Path, *, enrolled: bool, enabled: bool = True) -> A
     return runtime, tool, (lambda: Session._team_bridge_available(fake))  # type: ignore[arg-type]
 
 
-def _hooks(probe: Any, *, guide: bool = True) -> _KnowledgeHooks:
+def _hooks(
+    probe: Any, *, guide: bool = True, include_resources_catalog: bool = True
+) -> _KnowledgeHooks:
     """Hooks as a session build leaves them: the probe PLUS the catalogue.
 
     The recommendation keys on both, because the guide it names has a
     ``requires:`` gate — a session with the bridge runtime but no ``team-bridge``
     in ``guides_by_name`` cannot open the guide, so recommending it is a dead end.
     """
-    hooks = _KnowledgeHooks()
+    hooks = _KnowledgeHooks(include_resources_catalog=include_resources_catalog)
     hooks.team_bridge_available = probe
     if guide:
         as_guide = SimpleNamespace(name="team-bridge")
@@ -428,27 +430,66 @@ async def test_the_prompt_clause_and_the_bridge_guide_are_one_unit(tmp_path: Pat
     (``_make_system_blocks_provider``), on a tool and a catalogue both built from
     the real persisted path, never a hand-set flag.
     """
+    from local_operator.harness.types import AgentTool, TextContent, ToolResult
     from local_operator.session.transcript import Transcript
     from local_operator.session_factory import _make_system_blocks_provider
 
     _runtime, tool, _probe = _session_probe(tmp_path, enrolled=True)
     assert tool is not None
 
-    async def _head(tools: list[Any], *, guide: bool) -> str:
+    async def _noop_read(
+        tool_call_id: str,
+        args: dict[str, Any],
+        signal: Any,
+        on_update: Any,
+        context: ToolContext,
+    ) -> ToolResult:
+        return ToolResult(
+            tool_call_id=tool_call_id, tool_name="read", content=[TextContent(text="")]
+        )
+
+    # Interactive sessions carry `read`, which enables `has_resources_catalog`
+    # so `guide://team-bridge` is readable and rendered alongside the bridge clause.
+    read_tool = AgentTool(
+        name="read",
+        description="Read files and resource URIs.",
+        parameters={"type": "object", "properties": {}},
+        execute=_noop_read,
+    )
+
+    async def _head(
+        tools: list[AgentTool],
+        *,
+        guide: bool,
+        include_resources_catalog: bool = True,
+    ) -> str:
         provider = _make_system_blocks_provider(
-            tools, Transcript(tmp_path / "prompt"), _hooks(None, guide=guide)
+            tools,
+            Transcript(tmp_path / "prompt"),
+            _hooks(None, guide=guide, include_resources_catalog=include_resources_catalog),
         )
         return (await provider())[0]
 
-    # tool + guide: the common case (enrolled, fresh cache) is unchanged.
-    both = await _head([tool], guide=True)
+    # tool + read + guide: the common interactive case (enrolled, fresh cache).
+    both = await _head([read_tool, tool], guide=True)
+    assert "Coordination with another person's agent" in both, both
     assert both.count("guide://team-bridge") == 1, both
-    # tool, no guide: the defect. No clause, so no pointer into an unreadable guide.
-    tool_only = await _head([tool], guide=False)
+    # tool + read, no guide: the defect. No clause, so no pointer into an unreadable guide.
+    tool_only = await _head([read_tool, tool], guide=False)
+    assert "Coordination with another person's agent" not in tool_only, tool_only
     assert "guide://team-bridge" not in tool_only, tool_only
-    # no tool: the guide half cannot conjure the clause on its own...
-    guide_only = await _head([], guide=True)
+    # no bridge tool: the guide half cannot conjure the clause on its own...
+    guide_only = await _head([read_tool], guide=True)
+    assert "Coordination with another person's agent" not in guide_only, guide_only
     assert "guide://team-bridge" not in guide_only, guide_only
     # ...and adds nothing of its own, so a solo or signed-out session stays
     # byte-identical to a prompt that never knew the clause existed.
-    assert guide_only == await _head([], guide=False)
+    assert guide_only == await _head([read_tool], guide=False)
+    # Without `read` (or with `include_resources_catalog=False`), the bridge clause
+    # still renders while the `guide://team-bridge` pointer is withheld (#4880).
+    no_read = await _head([tool], guide=True)
+    assert "Coordination with another person's agent" in no_read, no_read
+    assert "guide://team-bridge" not in no_read, no_read
+    headless = await _head([read_tool, tool], guide=True, include_resources_catalog=False)
+    assert "Coordination with another person's agent" in headless, headless
+    assert "guide://team-bridge" not in headless, headless

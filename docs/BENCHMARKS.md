@@ -3,10 +3,26 @@
 Measurable evidence for the harness's fixed cost and its per-task workload.
 Run these with a real provider key; they hit the live API.
 
-This document measures the *harness*. For the external computer-use benchmark
-— the OSWorld 2.0 apparatus, its sandbox, its evidence rules, and what has and
-has not been measured there — see
-[`docs/benchmarks/osworld_2/README.md`](benchmarks/osworld_2/README.md).
+This document measures the *harness*. For the external computer-use benchmark,
+see the [OSWorld 2.1 results catalog](../benchmarks/osworld_2_1/README.md): the
+completed pre-registered [`K = 2` full offline-82 same-model matched confirmation](../benchmarks/osworld_2_1/v2.1/matched-offline82/README.md)
+(`656` episodes vs. Claude Code and Codex CLI), the archived 20-task exploratory
+pilot, and a separate 82-task multi-model descriptive baseline. The [OSWorld apparatus documentation](benchmarks/osworld_2/README.md)
+covers the sandbox, methods, and historical 2.0 work.
+
+## Automation pipeline cost (`benchmarks/automation_pipeline`)
+
+On a 36-record warm catalog batch, local-operator cost less on every paired extraction. The measured cost ratio was **0.4864×** (one-sided 95% upper bounds: Fieller **0.4969×**; bootstrap **0.4960×**).
+
+![Paired catalog extraction: cost composition and ratio bounds.](../benchmarks/automation_pipeline/figures/cost-overview.svg)
+
+| Warmup excluded | local-operator 0.117.5 | Claude Code 2.1.329 |
+|---|---:|---:|
+| Repriced model-token cost | $0.80597 | $1.65697 |
+| Accuracy / grounded fill | 100% / 100% | 100% / 100% |
+| Median wall time | 9.33 s | 7.33 s |
+
+Both ran `ca.anthropic.claude-sonnet-5-5` on Bedrock in `ca-central-1` at medium effort, with the same two tools and no native structured output. The [benchmark kit](../benchmarks/automation_pipeline/README.md) contains the checksummed receipts, scope and caveats, and a zero-spend verification command.
 
 ## Complex-task cost (`scripts/bench_task_cost.py`)
 

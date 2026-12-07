@@ -331,6 +331,24 @@ async def _run_child(
     semaphore: asyncio.Semaphore,
 ) -> ResumeOutcome:
     """Spawn ONE resume child, bounded, and read its receipt."""
+    # Sealed Guard work sessions are durably one-way read-only: never spawn a
+    # resume child for them.
+    try:
+        from local_operator.guard.session_scope import is_session_sealed
+        from local_operator.paths import config_dir as _resolve_config_dir
+
+        cfg_override = env.get("LOCAL_OPERATOR_CONFIG_DIR")
+        cfg_root = Path(cfg_override) if cfg_override else _resolve_config_dir()
+        if is_session_sealed(cfg_root, session_id):
+            return ResumeOutcome(
+                session_id=session_id,
+                name=name,
+                ok=False,
+                status="failed",
+                detail="work session is finished and read-only (session_guard_sealed)",
+            )
+    except Exception:  # noqa: BLE001 -- do not break bulk resume on path resolution edge
+        pass
     async with semaphore:
         started = time.perf_counter()
         argv = python_argv(*resume_child_argv(session_id, message))

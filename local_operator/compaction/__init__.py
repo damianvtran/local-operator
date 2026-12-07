@@ -23,7 +23,12 @@ from .api import (
 from .pass_ import CompactionPassResult, run_compaction_pass
 from .pruning import (
     SESSION_KEEP_RECENT_FRAMES,
+    STALE_FLUSH_ECONOMIC_MAX_BREAKEVEN_TURNS,
+    STALE_FLUSH_ECONOMIC_MIN_FRAMES,
+    STALE_FLUSH_ECONOMIC_MIN_FREED_TOKENS,
     STALE_FRAME_NOTICE,
+    STALE_TOOL_READ_IMAGES_KEEP,
+    STALE_TOOL_READ_IMAGES_TRIGGER,
     prune_stale_frames,
     prune_stale_frames_in_place,
 )
@@ -33,7 +38,12 @@ __all__ = [
     "CompactionResult",
     "CompactionSettings",
     "SESSION_KEEP_RECENT_FRAMES",
+    "STALE_FLUSH_ECONOMIC_MAX_BREAKEVEN_TURNS",
+    "STALE_FLUSH_ECONOMIC_MIN_FRAMES",
+    "STALE_FLUSH_ECONOMIC_MIN_FREED_TOKENS",
     "STALE_FRAME_NOTICE",
+    "STALE_TOOL_READ_IMAGES_KEEP",
+    "STALE_TOOL_READ_IMAGES_TRIGGER",
     "build_compaction_prompt",
     "find_cut_point",
     "prune_stale_frames",

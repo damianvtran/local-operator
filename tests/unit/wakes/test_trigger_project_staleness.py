@@ -269,3 +269,100 @@ def test_the_tail_count_is_pluralised(tmp_path: Path, monkeypatch, caplog) -> No
         assert [instance.key for instance in _evaluate(root)] == ["ccc"]
 
     assert "leaving 2 quiet rows unevaluated" in caplog.text
+
+
+# -- created_at grace, progress_refreshed_at, enriched payload -------------------
+
+
+def test_new_empty_progress_project_gets_created_at_grace_period(tmp_path: Path) -> None:
+    """Brand-new empty-progress projects wait out stale_after_hours from created_at."""
+    root = _root(tmp_path)
+    _row(root, "brand-new", progress="", progress_updated_at=None, created_at=NOW_S - 120)
+    _row(root, "old-empty", progress="", progress_updated_at=None, created_at=NOW_S - 5 * 3600)
+    _row(root, "unstamped-new", progress="draft", progress_updated_at=None, created_at=NOW_S - 60)
+
+    keys = sorted(instance.key for instance in _evaluate(root))
+    assert keys == ["old-empty"]
+
+
+def test_progress_refreshed_at_suppresses_within_window_and_retriggers_after(
+    tmp_path: Path,
+) -> None:
+    """An honest op='refresh' suppresses the trigger for one window, then re-triggers."""
+    root = _root(tmp_path)
+    _row(
+        root,
+        "freshly-refreshed",
+        progress_updated_at=NOW_S - 10 * 3600,
+        progress_refreshed_at=NOW_S - 2 * 3600,
+    )
+    _row(
+        root,
+        "expired-refresh",
+        progress_updated_at=NOW_S - 10 * 3600,
+        progress_refreshed_at=NOW_S - 5 * 3600,
+    )
+
+    instances = _evaluate(root)
+    assert [instance.key for instance in instances] == ["expired-refresh"]
+    payload = instances[0].payload
+    assert payload["refreshed_at_s"] == NOW_S - 5 * 3600
+    assert payload["refreshed_age_s"] == 5 * 3600
+
+
+def test_enriched_payload_carries_name_milestones_snippet_and_busy_bit(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Additive triage fields ride the payload while keeping the 3-tuple fingerprint."""
+    root = _root(tmp_path)
+    for sid in ("ab12cd34ef56", "ab12cd34ef57", "ab12cd34ef58"):
+        directory = root / "sessions" / sid
+        directory.mkdir(parents=True)
+        (directory / "transcript.jsonl").write_text("")
+    stamp = NOW_S - 6 * 3600
+    _row(
+        root,
+        "atlas",
+        name="atlas-migration",
+        title="Atlas migration",
+        status="validation",
+        progress="2026-11-30:\n  " + "x" * 120,
+        progress_updated_at=stamp,
+        milestones=[
+            {"name": "m1", "completed_at": "2026-11-28"},
+            {"name": "m2", "completed_at": "2026-11-29"},
+            {"name": "m3", "completed_at": None},
+        ],
+        sessions=["ab12cd34ef56", "ab12cd34ef57", "ab12cd34ef58"],
+    )
+
+    class _Record:
+        def __init__(self, sid: str, busy: bool) -> None:
+            self.session_id = sid
+            self.busy = busy
+
+    import local_operator.session.runtime.registry as registry_mod
+
+    monkeypatch.setattr(
+        registry_mod,
+        "scan",
+        lambda config_dir: [
+            (_Record("ab12cd34ef56", True), "live"),
+            (_Record("ab12cd34ef57", False), "live"),
+        ],
+    )
+
+    instance = _evaluate(root)[0]
+    assert instance.fingerprint == ("atlas", "validation", int(stamp))
+    payload = instance.payload
+    assert payload["name"] == "atlas-migration"
+    assert payload["display_name"] == "Atlas migration"
+    assert payload["milestones_done"] == 2
+    assert payload["milestones_total"] == 3
+    assert len(payload["progress_snippet"]) <= 100
+    assert "\n" not in payload["progress_snippet"]
+    assert payload["progress_snippet"].endswith("…")
+    by_id = {entry["id"]: entry for entry in payload["sessions"]}
+    assert by_id["ab12cd34ef56"]["busy"] is True
+    assert by_id["ab12cd34ef57"]["busy"] is False
+    assert "busy" not in by_id["ab12cd34ef58"]

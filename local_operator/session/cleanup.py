@@ -1261,7 +1261,7 @@ def remove_session_dir(
     # fallback walk and the module's single ``rmtree`` call site — lives in
     # ``_bounded_rmtree``, shared with the scratchpad-content pass.
     try:
-        _bounded_rmtree(target)
+        _audited_rmtree(target, config_dir or target.parent.parent)
     except BaseException as exc:
         # THE RECEIPT ABOVE ALREADY EXISTS, and a removal that did not happen must
         # not be described by it as one that did. The log is append-only, so the
@@ -1361,12 +1361,15 @@ def _drop_session_sidecars(config_dir: Path, session_id: str) -> None:
 
     Called once the directory is GONE, by both removers that take an established
     session out of the store: :func:`remove_session_dir` and the source half of a
-    committed mesh move (:func:`hand_off_session_dir`). Three files, each keyed by
+    committed mesh move (:func:`hand_off_session_dir`). Four files, each keyed by
     session id and each recreated from scratch if a session with that id is ever
     built again:
 
     * ``<config>/cache/session_files/<id>.json`` — a cache of what the directory's
       transcript contained; past the directory it caches a scan of nothing;
+    * ``<config>/cache/prewarm_settled/<id>.json`` — the boot prewarm's "this
+      journal needs no tail anchor" pin (``index_prewarm.SETTLED_DIRNAME``); it
+      pins an inode that no longer exists;
     * ``<config>/wakes/spooled/<id>.json`` — an obligation to deliver a spooled
       turn to a conversation nobody can open any more;
     * ``<config>/wakes/spooled/.<id>.lock`` — the mutex around writing that row.
@@ -1397,6 +1400,29 @@ def _drop_session_sidecars(config_dir: Path, session_id: str) -> None:
         pass
     except Exception:  # noqa: BLE001 — best effort, see the docstring
         logger.debug("session cleanup: could not drop the file-scan cache entry", exc_info=True)
+    try:
+        from local_operator.session import index_prewarm
+
+        settled = index_prewarm.settled_record_path(config_dir, session_id)
+        if settled is not None:
+            settled.unlink()
+    except FileNotFoundError:
+        pass
+    except Exception:  # noqa: BLE001 — best effort, see the docstring
+        logger.debug("session cleanup: could not drop the prewarm settlement", exc_info=True)
+    try:
+        from local_operator.code_requests import cache as code_requests_cache
+        from local_operator.code_requests import ledger as code_requests_ledger
+
+        code_requests_ledger.drop_session(config_dir, session_id)
+        # Validate the stem via ``cache_path`` before touching ``.dirty/<id>.json``
+        # so an unsafe session id cannot escape the cache directory.
+        code_requests_ledger.cache_path(config_dir, session_id)
+        code_requests_cache.dirty_path(config_dir, session_id).unlink()
+    except (FileNotFoundError, ValueError):
+        pass
+    except Exception:  # noqa: BLE001 — best effort, see the docstring
+        logger.debug("session cleanup: could not drop code-request sidecars", exc_info=True)
     try:
         from local_operator.wakes import spooled as spooled_store
         from local_operator.wakes.lock import (
@@ -1529,6 +1555,9 @@ def hand_off_session_dir(
         return HandOffOutcome(False, "its receipt could not be written")
     quarantine_root = Path(config_dir) / "network" / HANDED_AWAY_DIRNAME
     quarantine = quarantine_root / f"{target.name}.{time.time_ns()}.{os.urandom(4).hex()}"
+    from local_operator.guardrails.removals import observe
+
+    removal = observe(target, state_root=Path(config_dir), session_directory=True)
     try:
         quarantine_root.mkdir(parents=True, exist_ok=True)
         # 0700: the tree it holds is a whole conversation on its way out — same user
@@ -1560,7 +1589,7 @@ def hand_off_session_dir(
         target.parent / CLEANUP_LOG_NAME,
     )
     try:
-        _bounded_rmtree(quarantine)
+        _audited_rmtree(quarantine, Path(config_dir), moved_from=removal)
     except OSError:
         logger.warning(
             "session cleanup: %s was quarantined but could not be deleted; "
@@ -1569,11 +1598,8 @@ def hand_off_session_dir(
             exc_info=True,
         )
     else:
-        # The session has LEFT this store, so its outside sidecars would be exactly
-        # as orphaned here as after a plain removal (see
-        # :func:`_drop_session_sidecars`). Only on success: a quarantined tree that
-        # could not be deleted is still this device's copy, and its cache entry is
-        # still the right answer for a recovery by hand.
+        # A surviving quarantine is still this device's copy; the sidecars
+        # remain useful for recovery until physical removal succeeds.
         _drop_session_sidecars(Path(config_dir), target.name)
     return HandOffOutcome(True, "")
 
@@ -1620,7 +1646,7 @@ def sweep_handed_away(config_dir: Path, *, max_age_s: float = HANDED_AWAY_MAX_AG
         except OSError:
             continue
         try:
-            _bounded_rmtree(child)
+            _audited_rmtree(child, config_dir)
         except OSError:
             logger.debug("session cleanup: could not sweep %s", child, exc_info=True)
             continue
@@ -1629,7 +1655,7 @@ def sweep_handed_away(config_dir: Path, *, max_age_s: float = HANDED_AWAY_MAX_AG
 
 
 #: Where a REFUSED mesh recovery's partial copy is parked
-#: (``<config>/network/quarantine/``) by :func:`quarantine_claimed_session_dir`.
+#: (``<config>/network/quarantine/``) by :func:`quarantine_staged_recovery`.
 #: Kept, never swept: the tree is evidence of what a peer sent. Spelled here AND
 #: as ``network.sync.QUARANTINE_DIRNAME`` (sync's readers predate this helper);
 #: ``test_mesh_origin_relay`` asserts the two agree.
@@ -1695,7 +1721,11 @@ def quarantine_claimed_session_dir(
 ) -> Path | None:
     """Rename a session directory THIS CALL created, and still claims, out of the store.
 
-    WHY THIS EXISTS. ``sync.promote_replica`` creates and claims
+    HISTORY: since security review #4403 r2 (S2) ``sync.promote_replica`` builds
+    its copy off the store and refuses through :func:`quarantine_staged_recovery`
+    instead; this guard stays for any claimed in-store tree and keeps its tests.
+
+    WHY THIS EXISTS. ``sync.promote_replica`` created and claimed
     ``sessions/<new_id>``, then copies a peer's replica into it. When the import
     door refuses that copy (origin-stamp downgrade failure, a mismatched content
     digest), the partial tree must leave ``sessions/``: it may still hold stamps
@@ -1819,6 +1849,133 @@ def quarantine_claimed_session_dir(
         (landing / LIVE_MARKER_NAME).unlink()
     except OSError:
         pass
+    return landing
+
+
+#: Where ``sync.promote_replica`` builds a recovered copy before publishing it:
+#: ``<config>/network/staging/<new_id>``, the same off-store root a move stages into.
+_RECOVERY_STAGING_PARTS: tuple[str, ...] = ("network", "staging")
+
+
+def _verified_recovery_staging(staging: Path, config_root: Path, created: Any) -> None:
+    """Raise ``OSError`` unless ``staging`` is the recovery's own staged directory.
+
+    The same identity proof :func:`quarantine_claimed_session_dir` uses — a name alone
+    proves nothing — applied to the off-store staging root: a real directory (not a
+    link), whose ``(st_dev, st_ino)`` is the one the caller recorded when it created
+    it, and a direct child of ``<config>/network/staging`` resolved without detours.
+    """
+    if created is None:
+        raise OSError("no creation identity was recorded")
+    st = os.lstat(staging)
+    if not stat.S_ISDIR(st.st_mode):
+        raise OSError("not a real directory")
+    if (st.st_dev, st.st_ino) != tuple(created):
+        raise OSError("not the directory this call created (inode mismatch)")
+    expected = config_root.resolve(strict=True).joinpath(*_RECOVERY_STAGING_PARTS)
+    if staging.resolve(strict=True).parent != expected:
+        raise OSError("not a direct child of the network staging root")
+
+
+def _rename_proven(src: Path, dst: Path, created: Any) -> None:
+    """No-replace rename, then prove the landing is the inode that was checked.
+
+    A swap between the checks and the rename is renamed back (no-replace, so
+    nothing is clobbered) and raised, exactly as the quarantine does.
+    """
+    _rename_noreplace(src, dst)
+    try:
+        moved = os.lstat(dst)
+        swapped = (moved.st_dev, moved.st_ino) != tuple(created)
+    except OSError:
+        swapped = True
+    if swapped:
+        try:
+            _rename_noreplace(dst, src)
+        except OSError:
+            logger.exception("session cleanup: could not restore %s after a swap", src)
+        raise OSError(f"{src} changed during the rename")
+
+
+def publish_staged_recovery(
+    staging: Path, *, config_dir: Path, created: Any, session_id: str
+) -> Path:
+    """Make a recovered replica visible as ``sessions/<session_id>`` in ONE rename.
+
+    WHY (security review #4403 r2, S2). ``sync.promote_replica`` used to copy a
+    replica straight into its final ``sessions/<new_id>`` and only then lower the
+    stamps, contain the peer-authored ``cwd.json`` and write the import stamp. For
+    that whole window a reader saw a local-looking session: an unremapped owner path
+    as its cwd, and checkpoint rows with no stamp saying they came from elsewhere.
+    The recovery now builds the copy in ``<config>/network/staging/<new_id>`` (off
+    the store, like a move's staging) with all of that already in place, and this
+    publishes it whole.
+
+    The bar is :func:`quarantine_claimed_session_dir`'s, adapted to the direction:
+    a rename only, never a replace (an id that now exists refuses); the source is
+    proved by inode to be the directory the caller created, a direct child of the
+    staging root; the landing is re-proved after the rename. Raises ``OSError`` on
+    any refusal, leaving the staged copy where it is for the caller to quarantine.
+    """
+    config_root = Path(config_dir)
+    staging = Path(staging)
+    _verified_recovery_staging(staging, config_root, created)
+    if not session_id or os.sep in session_id or session_id in (".", ".."):
+        raise OSError(f"unsafe session id {session_id!r}")
+    store = config_root / SESSIONS_DIRNAME
+    store.mkdir(parents=True, exist_ok=True)
+    if store.is_symlink() or store.resolve(strict=True) != (
+        config_root.resolve(strict=True) / SESSIONS_DIRNAME
+    ):
+        raise OSError("the session store is not where it should be")
+    landing = store / session_id
+    _rename_proven(staging, landing, created)
+    logger.info("session cleanup: published recovered session %s", session_id)
+    return landing
+
+
+def quarantine_staged_recovery(
+    staging: Path, *, config_dir: Path, created: Any, reason: str, actor: str
+) -> Path | None:
+    """Move a REFUSED recovery's staged copy to ``<config>/network/quarantine/<name>``.
+
+    The staged copy never reached ``sessions/`` (:func:`publish_staged_recovery`),
+    so it is no hazard to listings; it is moved anyway because it is evidence of
+    what a peer sent and the staging sweep (``mobility.sweep_staging``) would
+    eventually delete it — the mesh layer keeps a refused recovery, as before S2.
+    A rename only, the source proved by inode; never raises. Returns the landing,
+    ``staging`` itself when nothing is there, or ``None`` on refusal (logged; the
+    copy then stays off-store in staging).
+    """
+    staging = Path(staging)
+    if not os.path.lexists(staging):
+        return staging
+    config_root = Path(config_dir)
+    holding = config_root / "network" / QUARANTINE_DIRNAME
+    landing = holding / staging.name
+    try:
+        _verified_recovery_staging(staging, config_root, created)
+        holding.mkdir(parents=True, exist_ok=True)
+        expected_holding = config_root.resolve(strict=True) / "network" / QUARANTINE_DIRNAME
+        if holding.is_symlink() or holding.resolve(strict=True) != expected_holding:
+            raise OSError("the quarantine directory is not where it should be")
+        _rename_proven(staging, landing, created)
+    except OSError as exc:
+        logger.warning(
+            "session cleanup: REFUSED to quarantine staged %s (%s); reason=%s actor=%s",
+            staging,
+            exc,
+            reason,
+            actor,
+        )
+        return None
+    logger.warning(
+        "session cleanup: quarantined %s to %s; reason=%s actor=%s",
+        staging.name,
+        landing,
+        reason,
+        actor,
+    )
     return landing
 
 
@@ -1960,7 +2117,7 @@ def remove_fresh_session_dir(
         contents.get("entries", "?"),
         sessions_dir / CLEANUP_LOG_NAME,
     )
-    _bounded_rmtree(resolved)
+    _audited_rmtree(resolved, config_dir)
     return True
 
 
@@ -2055,6 +2212,19 @@ def _widen_for_removal(root: Path) -> int:
                     exc_info=True,
                 )
     return widened
+
+
+def _audited_rmtree(target: Path, state_root: Path, *, moved_from: Any = None) -> None:
+    from local_operator.guardrails.removals import audited_removal
+
+    with audited_removal(
+        target,
+        source="session_cleanup",
+        state_root=state_root,
+        session_directory=True,
+        moved_from=moved_from,
+    ):
+        _bounded_rmtree(target)
 
 
 def _bounded_rmtree(target: Path) -> None:
@@ -2243,7 +2413,7 @@ def remove_scratchpad_entry(
         return False
     mode = os.lstat(target).st_mode
     if stat.S_ISDIR(mode):
-        _bounded_rmtree(target)
+        _audited_rmtree(target, config_dir or sessions_dir.parent)
     else:
         os.unlink(target)
     return True
@@ -2369,6 +2539,12 @@ _GUARD_REFUSAL_FALLBACK = (
 #: removed and the caller must not report success, so it is a refusal rather
 #: than an empty answer.
 _DELETE_REFUSAL_FALLBACK = "That conversation could not be deleted, so nothing was removed."
+
+#: ``_guard``'s reason for a session holding a still-answerable ask. Named once
+#: because ``delete_session`` treats it differently from every other guard (it
+#: withdraws the asks rather than refusing); the policy passes still keep it.
+_OPEN_ASK_GUARD = "has an open ask"
+_ARMED_WAKE_GUARD = "has an armed wake"
 
 
 @dataclass(frozen=True)
@@ -2557,6 +2733,7 @@ def delete_session(
 
     children = _subagent_child_count(directory)
     clock = time.time() if now is None else now
+    rehearsed_owner_gone = False
     reason = _guard(directory, config_dir, clock)
     if reason is not None and reason in _KEEP_ALIVE_PREEMPTABLE_GUARDS:
         from local_operator.session.runtime import registry
@@ -2596,6 +2773,7 @@ def delete_session(
         resident = _keep_alive_resident(directory, config_dir)
         if resident is not None:
             if dry_run:
+                rehearsed_owner_gone = True
                 reason = _guard(directory, config_dir, clock, live_owner_gone=True)
             elif _ask_keep_alive_to_leave(resident, directory, actor=actor):
                 reason = _guard(directory, config_dir, clock)
@@ -2609,6 +2787,64 @@ def delete_session(
                     # request's own freshness window, and still not a thing to
                     # leave behind (see ``registry.EXIT_REQUEST_NAME``).
                     registry.remove_exit_request(directory)
+    if reason in (_ARMED_WAKE_GUARD, _OPEN_ASK_GUARD):
+        # SETTLE THE ASKS ONLY WHEN THE DELETE WILL PROCEED (review round 1,
+        # R1/Q1). ``_guard`` stops at its FIRST refusal, and the armed-wake probe
+        # sits before the monitor and spooled-mail probes, so "has an armed wake"
+        # (the asks' own deadline rows) or "has an open ask" says nothing about
+        # the guards behind it. Withdrawing on that alone wrote withdrawals for a
+        # delete that then refused on unread mail -- a kept conversation whose
+        # live question was gone. So every guard EXCEPT the asks' own is
+        # evaluated first (``settling_asks``), with the same owner-gone premise
+        # the rehearsal used above, and a remaining obstacle is the refusal --
+        # for the rehearsal too, so both report one verdict.
+        remaining = _guard(
+            directory,
+            config_dir,
+            clock,
+            live_owner_gone=rehearsed_owner_gone,
+            settling_asks=True,
+        )
+        reason = remaining if remaining is not None else _OPEN_ASK_GUARD
+    if reason == _OPEN_ASK_GUARD:
+        # AN EXPLICIT DELETE SETTLES ITS OWN OPEN QUESTIONS (operator report
+        # 2026-11-24). The guard exists so an AUTOMATIC pass never destroys a
+        # question the user can still answer -- and the policy keeps it. A person
+        # who names this conversation and confirms the delete has decided about
+        # the question too, and refusing them left only a misleading fallback
+        # sentence ("whether that conversation is in use could not be checked":
+        # this reason has no entry in ``_GUARD_REFUSALS``) and a conversation
+        # that could never be removed until the agent's deadline lapsed. So the
+        # asks are WITHDRAWN first (``reason: conversation_deleted`` in the
+        # session's own log, the same event the queue's withdraw writes) and the
+        # guard is re-evaluated: only a withdrawal that did not land keeps the
+        # refusal. A rehearsal writes nothing and reports the delete it would do.
+        if dry_run:
+            reason = None
+        else:
+            from local_operator.asks.orphans import (
+                drop_ask_deadline_wakes,
+                withdraw_open_asks,
+            )
+
+            # THE LAST MOMENT A RUNTIME COULD HAVE CLAIMED IT (review round 1,
+            # R3). A runtime engaging between the guard read above and the
+            # appends below (a phone answer, a wake firing) would otherwise get
+            # withdrawals written behind it and the delete refused afterwards.
+            # There is no engage lock to take from here, so the claim and lease
+            # probes are read once more as close to the write as possible; this
+            # narrows the window to the appends themselves.
+            if _claimed(directory, clock):
+                reason = "claimed by a live process"
+            elif _lease_runtime_alive(directory):
+                reason = "leased by a live process"
+            else:
+                try:
+                    withdraw_open_asks(directory, by=actor or "delete")
+                    drop_ask_deadline_wakes(config_dir, session_id)
+                except Exception:  # noqa: BLE001 -- the re-check below decides
+                    logger.warning("session delete: could not withdraw open asks", exc_info=True)
+                reason = _guard(directory, config_dir, clock)
     if reason is not None:
         return DeleteOutcome(
             session_id=session_id,
@@ -2884,6 +3120,21 @@ def _lease_runtime_alive(directory: Path) -> bool | None:
     return _process_alive(pid)
 
 
+def _only_ask_deadline_wakes(config_dir: Path, session: str) -> bool:
+    """Whether the armed wake is nothing but open asks' deadline rows.
+
+    Imported lazily because ``asks.orphans`` sits above this module; any failure
+    answers ``False`` so the armed-wake refusal stands (unprovable keeps).
+    """
+    from local_operator.asks.orphans import only_ask_deadline_wakes
+
+    try:
+        return only_ask_deadline_wakes(config_dir, session)
+    except Exception:  # noqa: BLE001 -- unprovable keeps the refusal
+        logger.debug("session delete: wake probe failed", exc_info=True)
+        return False
+
+
 def _has_armed_wake(config_dir: Path, session: str) -> bool:
     """Whether a wake for this session can still FIRE (U2).
 
@@ -3042,7 +3293,12 @@ def _has_open_asks(directory: Path) -> bool:
 
 
 def _transcript_write_guard(
-    directory: Path, config_dir: Path, now: float, *, live_owner_gone: bool = False
+    directory: Path,
+    config_dir: Path,
+    now: float,
+    *,
+    live_owner_gone: bool = False,
+    settling_asks: bool = False,
 ) -> str | None:
     """The hazards that make REWRITING this session's transcript unsafe.
     Returns the hazard's name, ``None`` when a writer may proceed.
@@ -3092,7 +3348,9 @@ def _transcript_write_guard(
                 return "claimed by a live process"
             if _lease_runtime_alive(directory):
                 return "leased by a live process"
-        if _has_armed_wake(config_dir, directory.name):
+        if _has_armed_wake(config_dir, directory.name) and not (
+            settling_asks and _only_ask_deadline_wakes(config_dir, directory.name)
+        ):
             return "has an armed wake"
         if _has_armed_monitor(config_dir, directory.name):
             return "has an armed monitor"
@@ -3103,7 +3361,12 @@ def _transcript_write_guard(
 
 
 def _guard(
-    directory: Path, config_dir: Path, now: float, *, live_owner_gone: bool = False
+    directory: Path,
+    config_dir: Path,
+    now: float,
+    *,
+    live_owner_gone: bool = False,
+    settling_asks: bool = False,
 ) -> str | None:
     """The hard guards for DELETION, in one place. Returns the guard's name
     when the directory must be kept, ``None`` when the policy may consider it.
@@ -3126,15 +3389,27 @@ def _guard(
     Everything above the content probes is :func:`_transcript_write_guard`; the
     composition keeps one definition per probe and keeps ``live_owner_gone``
     meaning the same thing to both callers.
+
+    ``settling_asks`` answers "what ELSE refuses?" for the one caller about to
+    withdraw this session's asks itself (``delete_session``'s explicit delete):
+    it skips the open-ask probe and an armed wake made only of those asks'
+    hidden deadline rows, and reads every other guard as it stands. No policy
+    pass passes it; they keep a session with an answerable question.
     """
-    reason = _transcript_write_guard(directory, config_dir, now, live_owner_gone=live_owner_gone)
+    reason = _transcript_write_guard(
+        directory,
+        config_dir,
+        now,
+        live_owner_gone=live_owner_gone,
+        settling_asks=settling_asks,
+    )
     if reason is not None:
         return reason
     try:
         if _has_spooled_mail(directory):
             return "has unread spooled mail"
-        if _has_open_asks(directory):
-            return "has an open ask"
+        if not settling_asks and _has_open_asks(directory):
+            return _OPEN_ASK_GUARD
     except Exception as exc:  # noqa: BLE001 — a guard that cannot answer keeps
         logger.warning("session cleanup: guard failed for %s (%r); keeping it", directory.name, exc)
         return f"guard failed: {type(exc).__name__}"

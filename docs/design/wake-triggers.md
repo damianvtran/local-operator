@@ -66,17 +66,25 @@ imports inside the functions that need them.
   pending/<session_id>.json   ONE record per target — the owed check-ins
 ```
 
-- **Dedupe**: one wake per condition instance, identity
-  `(source, key, fingerprint)`. The project source's fingerprint is the same
-  `(id, status, int(progress_updated_at))` shape the completion-time check
-  latches on, so "what counts as a new episode" cannot mean two things. No
-  re-nudge for an unchanged stale record (the daily cadence backstops).
+- **Dedupe & re-check backoff**: identity is `(source, key, fingerprint)` — the
+  project source's fingerprint is `(id, status, int(progress_updated_at))`,
+  stored as a bare list under `state["instances"]` (`STATE_SCHEMA = 1`) with
+  additive per-key notification metadata (`at_ms`, `count`) in
+  `state["notified"]`. An instance already sitting in the target's pending file
+  with the same fingerprint is skipped; an unchanged settled condition re-checks
+  with bounded exponential backoff starting from `projects.stale_after_hours`
+  (4 h → 8 h → 16 h → 24 h cap, `RENOTIFY_CAP_S = 24 h`). An honest
+  `op='refresh'` newer than `at_ms` resets the backoff as a fresh episode once
+  another staleness window elapses; legacy entries lacking `notified` metadata
+  unfreeze once and enter the normal ramp.
 - **Bounds**: `wakes.triggers.max_per_day` (default 6, `0` disables) as a
   per-target rolling-24 h window, and `wakes.triggers.min_gap_minutes`
-  (default 60) measured from the last fire. Blocked instances stay candidates
-  and are not marked notified until a record is actually written. Internal
-  constants: `RECORD_TTL_S = 72 h`, retry walk 15 s → ×2 → 1 h cap, per-record
-  instance cap 20 (older-first; extras render as "and N more").
+  (default 60) measured from the last fire. Blocked instances AND instances
+  trimmed past `INSTANCE_CAP` (20, older-first; extras render as "and N more")
+  stay unmarked in `state.json` until they actually land in the kept slice of a
+  written pending record, so large backlogs drain in bounded 20-project batches
+  instead of silently dropping overflow rows. Internal constants:
+  `RECORD_TTL_S = 72 h`, retry walk 15 s → ×2 → 1 h cap.
 - **Snapshots**: the supervisor cannot read `config.yml` (no YAML), so
   config-aware writers publish `settings.json`
   (`triggers.publish_settings` — settings write/reset, Aida's boot, ensure and
@@ -168,36 +176,51 @@ imports inside the functions that need them.
 
 ## 7. The project-staleness source
 
-The rule mirrors the store's `progress_is_stale` — status in
-`planning`/`active`/`qa`/`validation` and (no progress text, or no
-`progress_updated_at`, or older than the window) — and reads the SAME threshold
-every rendered reader does: `projects.stale_after_hours` (int hours, default
-4, bounds 1–168), resolved by `projects.stale_after_s()` and, on the trigger
-side, through the published snapshot. Payload per instance:
-`{display_name, status, progress_age_s, sessions: [{id, last_activity_age_s,
-live}]}` where `live` is `live|wedged` from the runtime registry when it
-answers, else `cold`/`missing` — a floor, not a verdict; "stalled" is the
-engine's call.
+The trigger staleness rule checks status in
+`planning`/`active`/`qa`/`validation`, honors `progress_refreshed_at` within
+`projects.stale_after_hours` (int hours, default 4, bounds 1–168, read from the
+published snapshot), and applies a `created_at` grace window for brand-new
+empty-progress / unstamped rows when `created_at > 0` (rows without `created_at`
+remain stale by construction). `proactive._trigger_project_still_stale` mirrors
+the exact same eligibility check at consume time while `projects.progress_is_stale`
+keeps its immediate-stale semantics for UI badges and the in-session guardrail.
+Payload per instance:
+`{name, display_name, status, progress_age_s, milestones_done, milestones_total,
+progress_snippet, refreshed_at_s, refreshed_age_s, sessions: [{id,
+last_activity_age_s, live, busy?}]}` where `live` is `live|wedged` from the
+runtime registry when it answers (`busy` included when `live == "live"`), else
+`cold`/`missing` — a floor, not a verdict; "stalled" is the engine's call.
 
 ## 8. The behaviour contract (Aida)
 
-On a project-staleness wake she: messages the linked sessions (or the
-project's manager) for a status update and a `project` progress refresh —
-**never doing the update work herself**; makes ONE bounded resume attempt
-(`lop exec --resume`) for a dead/stalled session, never force-stopping a
-wedged runtime; surfaces a sessionless project to the operator instead of
-spawning unbounded work; skips settled projects; and reports briefly. The
-consume path arms ONE `aida-trigger-<8hex>` row (id over the sorted
+On a project-staleness wake she triages in order using the compact payload
+fields (without redundant `op='list'`/`op='show'` loops):
+1. **Close-out check first (anti-scope-creep)**: when milestones (`M N/N`) or
+   progress notes indicate agreed scope is already finished, message the linked
+   session(s) to verify and record final milestones/evidence + `status='done'`
+   (or `'paused'`) without expanding scope or unraveling operator-agreed bounds.
+2. **Active unblocking**: for stalled or circularly-blocked sessions, diagnose
+   what they wait on, check whether blockers cleared, resolve cross-session
+   dependencies/routing, or make ONE bounded resume attempt (`lop exec --resume`)
+   without force-stopping a wedged runtime — **never doing the project record
+   updates herself**.
+3. **Sessionless projects**: surface to the operator with a close-vs-resume
+   recommendation instead of spawning unbounded work.
+4. Reply briefly with what she unblocked, what closed, and what needs the
+   operator.
+
+The consume path arms ONE `aida-trigger-<8hex>` row (id over the sorted
 fingerprints, idempotent), journals an `aida_trigger` receipt, and settles the
 record only after the persist — the crash windows hang off that ordering.
 
 ## 9. Known residuals (accepted, watch-listed)
 
-- **Live-target latency**: a record written while the target's runtime is
-  live-idle waits for her next in-session seam (after-turn runs only when
-  something wants the engine; the serving-start drain covers boot). Follow-ups
-  if it bites: hand the record to the live runtime as a peer errand, or a
-  cheap stat in the runtime's beat loop.
+- **Live-target latency (closed)**: `ServingSessionHandle.tick_aida_triggers()`
+  runs on `RuntimeServer._heartbeat_loop` (every 15 s) with zero I/O for
+  non-Aida sessions, single `stat()` for idle Aida runtimes, and a `stat_key`
+  anti-spam latch for declined or schedule-cap-full pending records. A live-idle
+  Aida runtime therefore consumes newly written trigger records within one
+  heartbeat instead of waiting for a restart or unrelated turn.
 - **Disable/pause with leftovers**: a pending record is INERT until a lever
   lifts or the 72 h TTL drops it (the single decline gate); her own leftover
   INDEX rows still cost at most one boot, whose load-time filter drops them

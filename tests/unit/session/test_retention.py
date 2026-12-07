@@ -273,9 +273,13 @@ def test_sidecar_list_names_every_bookkeeping_file_the_harness_writes() -> None:
     start counting as activity again."""
     from local_operator import resume
     from local_operator.asks import store
+    from local_operator.guard.session_scope import (
+        GUARD_SEALED_FILENAME,
+        WORK_SCOPE_FILENAME,
+    )
     from local_operator.session import compression, temporary
     from local_operator.session.auto_tag import AUTO_TAG_FILENAME
-    from local_operator.session.creation import CREATED_AT_NAME
+    from local_operator.session.creation import CREATED_AT_NAME, CWD_RECORD_NAME
     from local_operator.session.runtime import registry
     from local_operator.session.session import SUBAGENT_ROSTER_SIDECAR
     from local_operator.session_lease import LEASE_NAME, MIRROR_NAME, RECOVERY_LOCK_NAME
@@ -292,6 +296,7 @@ def test_sidecar_list_names_every_bookkeeping_file_the_harness_writes() -> None:
         resume.ORIGIN_CACHE_NAME,
         SUBAGENT_ROSTER_SIDECAR,
         CREATED_AT_NAME,
+        CWD_RECORD_NAME,
         # The durable stop marker a killer stages before an irreversible step:
         # evidence ABOUT the run, not content BY it, so it must not count as
         # activity (its canonical name lives in the registry module, which owns
@@ -335,6 +340,12 @@ def test_sidecar_list_names_every_bookkeeping_file_the_harness_writes() -> None:
         # The temporary-chat mark: bookkeeping about retention, written with the
         # directory mtime restored, never activity or content.
         temporary.MARK_NAME,
+        # Radient Guard C4 work-only host-local bookkeeping markers: irreversible
+        # private veto, one-way read-only finish seal, and work-scope binding.
+        # Never user content or activity.
+        temporary._GUARD_PRIVATE_MARK_NAME,
+        GUARD_SEALED_FILENAME,
+        WORK_SCOPE_FILENAME,
     }
     assert retention._SIDECAR_NAMES == frozenset(expected)
 

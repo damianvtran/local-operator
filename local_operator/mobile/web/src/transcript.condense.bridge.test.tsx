@@ -60,7 +60,7 @@ describe("bridge calls in the fold count line", () => {
 });
 
 describe("bridge rows inside a condensed tool group", () => {
-	it("folds with its send neighbours as ONE group, read through the row's own op", () => {
+	it("condenses bridge and send neighbours into ONE single-tier bar and expands all 4 bridge rows flat", () => {
 		const view = render(
 			<Transcript
 				pid="s"
@@ -74,13 +74,10 @@ describe("bridge rows inside a condensed tool group", () => {
 				streaming
 			/>,
 		);
-		const groups = view.container.querySelectorAll("[data-condense-fold]");
+		const groups = view.container.querySelectorAll("[data-condensed-turn]");
 		expect(groups.length).toBe(1);
-		const header = groups[0].textContent ?? "";
-		expect(header).toContain("2 team messages");
-		expect(header).toContain("2 team actions");
-		expect(header).toContain("1 message");
-		fireEvent.click(groups[0].querySelector("button")!);
+		expect(view.container.querySelector("[data-condense-fold]")).toBeNull();
+		fireEvent.click(groups[0].querySelector("[data-condense-header]")!);
 		expect(view.container.querySelectorAll('svg[data-icon="messages-square"]').length).toBe(4);
 	});
 });

@@ -116,6 +116,40 @@ def _own_session_with_wake_index_cwd(server: Any, cwd: str, *, session_id: str =
     return directory
 
 
+def _recall_after_approving_cwd_disclosure(
+    pair: Devices, monkeypatch: pytest.MonkeyPatch
+) -> dict[str, Any]:
+    """Approve the preview without turning a legacy wire cwd into discovery authority."""
+    server_a, server_b, _host, _port = pair
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(server_b.root))
+    preview: dict[str, Any] = dict(
+        mobility.request_move(SESSION, root=server_b.root, to="local", dry_run=True)
+    )
+    assert preview["ok"] is True and preview["confirmation_required"] is True, preview
+    scope = preview["working_set"]
+    # These legacy cwd values still reach the arrival mapper, but discovery can
+    # only report the rejection reason; it cannot use the paths to plan file carry.
+    assert scope["cwd_unknown_reason"] == "rejected", scope
+    dispositions = [(row["state"], row["reason"]) for row in scope["worktrees"]]
+    assert dispositions == [("left_behind", "outside_home")], scope
+    assert scope["carries_files"] is False, scope
+    source = server_a.root / "sessions" / SESSION
+    destination = server_b.root / "sessions" / SESSION
+    assert _holders(server_a.root, server_b.root, SESSION) == [source]
+
+    moved: dict[str, Any] = dict(
+        mobility.request_move(
+            SESSION, root=server_b.root, to="local", confirm_working_set=scope["scope_digest"]
+        )
+    )
+
+    assert moved["ok"] is True and moved["state"] == "completed", moved
+    assert moved["working_set"]["transferred"] is False, moved
+    assert _holders(server_a.root, server_b.root, SESSION) == [destination]
+    assert not source.exists()
+    return moved
+
+
 def _losing_ready_ask(
     monkeypatch: pytest.MonkeyPatch,
     *,
@@ -403,10 +437,8 @@ def test_a_moved_session_rewrites_a_cwd_that_does_not_exist_here(
     mapped = Path(os.path.expanduser("~")) / Path(remote_cwd).name
     mapped.mkdir(parents=True, exist_ok=True)
 
-    result = _move(server_b, SESSION, monkeypatch=monkeypatch)
+    result = _recall_after_approving_cwd_disclosure(pair, monkeypatch)
 
-    assert result["ok"] is True, result
-    assert result["state"] == "completed", result
     landed = server_b.root / "sessions" / SESSION
     marker = json.loads((landed / "desktop.json").read_text(encoding="utf-8"))
     assert marker["cwd"] == str(mapped), marker
@@ -428,9 +460,8 @@ def test_a_moved_session_keeps_a_cwd_that_exists_here(
     here = str(tmp_path)
     _own_session_with_wake_and_cwd(server_a, here)
 
-    result = _move(server_b, SESSION, monkeypatch=monkeypatch)
+    result = _recall_after_approving_cwd_disclosure(pair, monkeypatch)
 
-    assert result["ok"] is True, result
     landed = server_b.root / "sessions" / SESSION
     marker = json.loads((landed / "desktop.json").read_text(encoding="utf-8"))
     assert marker["cwd"] == here, marker
@@ -879,10 +910,8 @@ def test_a_marker_less_session_carries_the_cwd_its_wake_index_records(
     mapped = Path(os.path.expanduser("~")) / Path(remote_cwd).name
     mapped.mkdir(parents=True, exist_ok=True)
 
-    result = _move(server_b, SESSION, monkeypatch=monkeypatch)
+    result = _recall_after_approving_cwd_disclosure(pair, monkeypatch)
 
-    assert result["ok"] is True, result
-    assert result["state"] == "completed", result
     landed = server_b.root / "sessions" / SESSION
     # THE MARKER IS INVENTED FROM THE SOURCE'S RECORD, at the mapped local path.
     marker = json.loads((landed / "desktop.json").read_text(encoding="utf-8"))

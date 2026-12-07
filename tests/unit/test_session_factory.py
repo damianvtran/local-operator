@@ -44,6 +44,7 @@ from local_operator.harness.types import (
     TextContent,
     ToolResult,
 )
+from local_operator.session.model_selection import StoredModelSelection
 from local_operator.session.session import Session
 from local_operator.session_factory import (
     _latest_user_query,
@@ -337,7 +338,8 @@ def test_a_saved_selection_outranks_a_team_suggestion(monkeypatch, tmp_path) -> 
     """A resume keeps its journalled identity; the team never rewrites it."""
     from local_operator import session_factory as session_factory_module
 
-    saved = SimpleNamespace(provider="savedhost", model_id="savedmodel")
+    # Use the reader's concrete result so this covers the unmarked legacy default.
+    saved = StoredModelSelection(provider="savedhost", model_id="savedmodel")
     monkeypatch.setattr(
         session_factory_module, "resume_dir", lambda config_dir, resume_id: tmp_path
     )
@@ -2368,6 +2370,58 @@ async def test_approval_gate_still_prompts_without_a_fullscreen_app(
 
     gate = session_factory._make_request_approval(False)
     assert await gate("bash", "run: ls") is True
+
+
+@pytest.mark.asyncio
+async def test_headless_implicit_auto_keeps_person_only_approval_and_tightens(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.harness.approval import (
+        GUARD_CONSENT_GATE,
+        VAULT_SHARE_GATE,
+        ApprovalUnavailableError,
+        ask_approval,
+    )
+
+    monkeypatch.setattr(session_factory.sys, "stdin", None)
+    eligible = True
+    foreground = False
+    monkeypatch.setattr(session_factory, "may_inherit_local_auto", lambda *_: eligible)
+    scope = (tmp_path, "local-fixture")
+    implicit = session_factory._make_request_approval(
+        True, implicit_local_scope=scope, has_local_foreground_input=lambda: foreground
+    )
+    explicit = session_factory._make_request_approval(True)
+    unbound = session_factory._make_request_approval(True, implicit_local_scope=scope)
+    with pytest.raises(ApprovalUnavailableError):
+        await unbound("probe", "no owner bound")
+    with pytest.raises(ApprovalUnavailableError):
+        await implicit("probe", "not a local foreground turn")
+
+    # Missing foreground proof is a per-call refusal, not mesh revocation.
+    foreground = True
+    # The upstream adapter must still deliver these new person-only gates to
+    # Ask, even while the same callback can automatically answer ordinary work.
+    for gate in (implicit, explicit):
+        assert await gate("probe", "ordinary fixture")
+        for gate_name in (GUARD_CONSENT_GATE, VAULT_SHARE_GATE):
+            with pytest.raises(ApprovalUnavailableError) as refused:
+                await gate(gate_name, "synthetic prompt", taint_raised=True, bridge_latched=True)
+            assert refused.value.tool_name == gate_name
+
+    with pytest.raises(ApprovalUnavailableError):
+        await ask_approval(implicit, "read", "fixture", sensitive_reference=True)
+    assert await ask_approval(explicit, "read", "fixture", sensitive_reference=True)
+
+    eligible = False
+    foreground = False
+    with pytest.raises(ApprovalUnavailableError):
+        await implicit("probe", "after synthetic enrollment", bridge_latched=True)
+    eligible = True
+    foreground = True
+    with pytest.raises(ApprovalUnavailableError):
+        await implicit("probe", "after synthetic disconnect")
+    assert await explicit("probe", "explicit mode is unaffected")
 
 
 def test_fullscreen_probe_is_false_without_a_running_app() -> None:
@@ -7213,6 +7267,152 @@ async def _composition_root_session(
 
 
 @pytest.mark.asyncio
+async def test_resource_cues_and_read_results_across_wait_and_steer(
+    tmp_config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Use the real session, virtual reader, wait, and chat wire; script only decisions."""
+    import httpx
+
+    from local_operator.harness.types import AgentEndEvent, ToolExecutionUpdateEvent
+    from local_operator.providers.clients import OpenAICompatClient
+    from local_operator.skills.discovery import Skill
+
+    guide_body = "The fixture guide body: check the blue dial."
+    skill_body = "The fixture skill body: check the green dial."
+    nested_status = "Nested read finished (status only)."
+    guide_path = tmp_config_dir / "GUIDE.md"
+    skill_path = tmp_config_dir / "SKILL.md"
+    guide_path.write_text(guide_body, encoding="utf-8")
+    skill_path.write_text(skill_body, encoding="utf-8")
+    guide = Skill(
+        name="dial-procedure",
+        description="Procedures for dials",
+        file_path=guide_path,
+        base_dir=tmp_config_dir,
+        source="fixture",
+        resource_type="guide",
+    )
+    skill = Skill(
+        name="dial-workflow",
+        description="Workflows for dials",
+        file_path=skill_path,
+        base_dir=tmp_config_dir,
+        source="fixture",
+    )
+
+    class Index:
+        async def select(self, query: str, **kwargs: Any) -> list[Skill]:
+            return [guide, skill]
+
+    async def setup_knowledge(*args: Any, **kwargs: Any) -> Any:
+        return session_factory._KnowledgeHooks(
+            index=cast(Any, Index()),
+            guides_by_name={guide.name: guide},
+            skills_by_name={skill.name: skill},
+        )
+
+    monkeypatch.setattr(session_factory, "_setup_knowledge", setup_knowledge)
+    monkeypatch.setattr(session_factory, "_attach_classification", lambda *a, **kw: None)
+
+    def call(name: str, call_id: str, **args: Any) -> list[Any]:
+        return [
+            StreamToolCallDelta(index=0, id=call_id, name=name, argument_delta=json.dumps(args)),
+            StreamEndEvent(stop_reason="tool_use"),
+        ]
+
+    def answer() -> list[Any]:
+        return [StreamTextDelta(delta="Done."), StreamEndEvent(stop_reason="stop")]
+
+    async def status_only(call_id, args, signal, on_update, context):
+        # Models an outer tool reporting success without forwarding the nested body.
+        return ToolResult(
+            tool_call_id=call_id, tool_name="status_only", content=[TextContent(text=nested_status)]
+        )
+
+    stream = _ScriptedChatStream([])
+    session = await _composition_root_session(tmp_config_dir, monkeypatch, stream)
+    parked, release, idle_wake_done = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    ends = 0
+
+    def on_event(event):
+        nonlocal ends
+        if isinstance(event, ToolExecutionUpdateEvent) and event.tool_name == "wait":
+            if (event.partial_result.details or {}).get("waiting_on"):
+                parked.set()
+        if isinstance(event, AgentEndEvent):
+            ends += 1
+            if ends == 2:
+                idle_wake_done.set()
+
+    async def runner(job_id, signal, report_progress):
+        await release.wait()
+        return "Dial job settled."
+
+    session.subscribe(on_event)
+    try:
+        assert session.refresh_tools(
+            [
+                *session._tools,
+                AgentTool(name="status_only", parameters={"type": "object"}, execute=status_only),
+            ]
+        )
+        job_id = session.jobs.register("bash", "dial-job", runner)
+        stream.turns.extend(
+            [
+                call("status_only", "status"),
+                call("read", "guide", path="guide://dial-procedure"),
+                call("read", "skill", path="skill://dial-workflow"),
+                call("wait", "wait", job_id=job_id, wait_ms=30_000),
+                answer(),
+                answer(),
+            ]
+        )
+        async with asyncio.TaskGroup() as group:
+            group.create_task(session.prompt("Use the dial procedures and workflows."))
+            await asyncio.wait_for(parked.wait(), timeout=5)
+            session.steer("Continue after the in-flight wait.")
+            release.set()
+        session.steer("Resume the dial task from idle.")
+        await asyncio.wait_for(idle_wake_done.wait(), timeout=5)
+
+        # Test the serialized payload, not just the model message objects. No network
+        # is permitted; the HTTP client isn't used to send anything.
+        async with httpx.AsyncClient() as http:
+            client = OpenAICompatClient("https://fixture.invalid", http_client=http)
+            wire = [client._build_body(request)["messages"] for request in stream.requests]
+        assert len(wire) == 6
+
+        def copies(messages, text):
+            return sum(json.dumps(message, ensure_ascii=False).count(text) for message in messages)
+
+        for messages in wire:
+            assert copies(messages, "<guides>") == 2  # base protocol mention + one listing
+            assert copies(messages, "- dial-procedure: Procedures for dials") == 1
+            assert copies(messages, "- dial-workflow: Workflows for dials") == 1
+
+        assert copies(wire[1], nested_status) == 1
+        assert copies(wire[1], guide_body) == copies(wire[1], skill_body) == 0
+        assert [copies(messages, guide_body) for messages in wire] == [0, 0, 1, 1, 1, 1]
+        assert [copies(messages, skill_body) for messages in wire] == [0, 0, 0, 1, 1, 1]
+        assert copies(wire[4], "Continue after the in-flight wait.") == 1
+        assert copies(wire[5], "Resume the dial task from idle.") == 1
+
+        # Keep these checks after the shape checks: restoring the old copy must
+        # fail on the cue, not on a difference in how the loop carries history.
+        for messages in wire:
+            assert copies(messages, "unless its current, relevant ") == 1
+            assert copies(messages, "unless their current, ") == 1
+            assert copies(messages, "Use direct `read` to bring instructions into context.") == 1
+            assert copies(messages, "nested call's status alone does not supply omitted") == 1
+            assert (
+                copies(messages, "use the indicated range or spill handle for needed sections") == 1
+            )
+    finally:
+        release.set()
+        await session.dispose()
+
+
+@pytest.mark.asyncio
 async def test_a_tool_enabled_mid_turn_waits_for_the_next_turn_in_the_array(
     tmp_config_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -7525,32 +7725,28 @@ async def test_the_projects_registry_reaches_the_session_and_its_tools(
 # ---------------------------------------------------------------------------
 
 
-def test_approval_mode_is_auto_reads_the_key_and_degrades_to_ask() -> None:
-    """The one reader behind the headless gate's config arm.
+def test_tool_approval_decision_keeps_mode_and_local_provenance_together(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.config import ConfigManager
+    from local_operator.session import approval_policy
 
-    ``auto`` (any case/whitespace) approves; ``ask``, a missing key and an
-    unreadable config all fall back to asking — the failure direction matters:
-    a broken config must never approve by accident.
-    """
-    from local_operator.session_factory import _approval_mode_is_auto
+    scopes = iter([True, False])
+    checks = []
 
-    class _Cfg:
-        def __init__(self, value: object) -> None:
-            self.value = value
+    def scope_check(root: Path, session_id: str) -> bool:
+        checks.append((root, session_id))
+        return next(scopes)
 
-        def get_config_value(self, key: str, default: object = None) -> object:
-            return default if self.value is None else self.value
-
-    assert _approval_mode_is_auto(_Cfg("auto")) is True
-    assert _approval_mode_is_auto(_Cfg(" Auto ")) is True
-    assert _approval_mode_is_auto(_Cfg("ask")) is False
-    assert _approval_mode_is_auto(_Cfg(None)) is False, "missing key means ask"
-
-    class _Boom:
-        def get_config_value(self, key: str, default: object = None) -> object:
-            raise RuntimeError("config unreadable")
-
-    assert _approval_mode_is_auto(_Boom()) is False, "an unreadable config must not approve"
+    monkeypatch.setattr(approval_policy, "may_inherit_local_auto", scope_check)
+    manager = ConfigManager(tmp_path)
+    assert manager.tool_approval_decision("local-fixture") == (True, True)
+    assert checks == [(tmp_path, "local-fixture")], "startup must sample scope once"
+    assert manager.tool_approval_decision("local-fixture") == (False, True)
+    manager.set_config_value("tool_approval_mode", " Auto ")
+    assert manager.tool_approval_decision("local-fixture") == (True, False)
+    manager.set_config_value("tool_approval_mode", "ask")
+    assert manager.tool_approval_decision("local-fixture") == (False, False)
 
 
 def test_saved_tool_approval_is_auto_answers_without_materialising_a_root(tmp_path: Path) -> None:
@@ -7560,7 +7756,7 @@ def test_saved_tool_approval_is_auto_answers_without_materialising_a_root(tmp_pa
     file answers False WITHOUT being constructed (constructing ``ConfigManager``
     creates ``config.yml`` — a mesh request-path check has no business writing, and
     a later test of "no saved mode" must not be the thing that creates one); the
-    key is read through ``_approval_mode_is_auto`` (so ``auto`` rounds-trips and a
+    key is read as an explicitly saved policy (so ``auto`` rounds-trips and a
     missing key means ask); a MALFORMED file ALSO answers False WITHOUT being
     constructed — and without the rename ``ConfigManager`` performs
     (``config.yml.bad.<stamp>``), because a create must not move the operator's
@@ -7629,9 +7825,9 @@ async def test_config_auto_reaches_the_headless_gate(tmp_config_dir: Path, monke
     gates: list[Callable[[str, str], Awaitable[bool]]] = []
     real = sf._make_request_approval
 
-    def spy(auto: bool):
+    def spy(auto: bool, **kwargs):
         seen.append(auto)
-        gate = real(auto)
+        gate = real(auto, **kwargs)
         gates.append(gate)
         return gate
 
@@ -7653,11 +7849,9 @@ async def test_config_auto_reaches_the_headless_gate(tmp_config_dir: Path, monke
 async def test_without_the_key_the_headless_gate_still_asks(
     tmp_config_dir: Path, monkeypatch
 ) -> None:
-    """The default preserves tonight's failure mode ON PURPOSE, loud and typed.
+    """A legacy config without the key preserves the loud and typed refusal.
 
-    No key (or ``ask``) keeps the gate denying non-tty callers with the CL-04
-    notice and the typed refusal — the semantics every existing headless user
-    has, and the reason the fix above is an OR rather than a new default.
+    The new-install default must not loosen the posture of a pre-existing file.
     """
     import local_operator.session_factory as sf
     from local_operator.agents import AgentRegistry
@@ -7670,9 +7864,9 @@ async def test_without_the_key_the_headless_gate_still_asks(
     gates: list[Callable[[str, str], Awaitable[bool]]] = []
     real = sf._make_request_approval
 
-    def spy(auto: bool):
+    def spy(auto: bool, **kwargs):
         seen.append(auto)
-        gate = real(auto)
+        gate = real(auto, **kwargs)
         gates.append(gate)
         return gate
 
@@ -7732,9 +7926,9 @@ async def test_a_resumed_conversations_approval_choice_reaches_the_headless_gate
     seen: list[bool] = []
     real = sf._make_request_approval
 
-    def spy(auto: bool):
+    def spy(auto: bool, **kwargs):
         seen.append(auto)
-        return real(auto)
+        return real(auto, **kwargs)
 
     monkeypatch.setattr(sf, "_make_request_approval", spy)
     session = await create_session(
@@ -8452,3 +8646,105 @@ def test_is_config_run_dir_reads_either_witness(tmp_path: Path) -> None:
     plain.mkdir(parents=True)
     assert is_config_run_dir(plain) is False
     assert is_config_run_dir(tmp_path / "sessions" / "missing") is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", [None, "Resolved host agent"])
+async def test_bridge_factory_uses_resolved_agent_name_for_host_context(
+    tmp_config_dir, monkeypatch, name
+):
+    """Birth composition uses the resolved record, not a transcript/model label."""
+    from local_operator.agents import AgentRegistry
+    from local_operator.config import ConfigManager
+    from local_operator.team_bridge import host
+    from local_operator.tools import registry as tools_registry
+
+    manager = ConfigManager(tmp_config_dir)
+    registry = AgentRegistry(tmp_config_dir)
+    if name is not None:
+        registry.create_agent(_agent_fields(name))
+    captured = {}
+
+    def runtime_for_session(**kwargs):
+        captured["host"] = kwargs["session_agent_display"]
+        return None  # feature-disabled birth: never creates a live/network runtime
+
+    def create_tools(context):
+        captured["dispatch"] = context.bridge_session_agent_display
+        return []
+
+    monkeypatch.setattr(host, "bridge_runtime_for_session", runtime_for_session)
+    monkeypatch.setattr(tools_registry, "create_tools", create_tools)
+    plan = await session_factory._prepare(
+        _args(hosting="test", model="test", agent_name=name), manager, registry, has_ui=False
+    )
+    try:
+        assert captured == {"host": name, "dispatch": name}
+    finally:
+        if plan.auth_store is not None:
+            plan.auth_store.close()
+        if plan.session_lease is not None:
+            plan.session_lease.release()
+
+
+@pytest.mark.asyncio
+async def test_goal_wake_refuses_hold_landed_at_lease_admission(
+    tmp_config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator import session_lease
+    from local_operator.resume import TRANSCRIPT_NAME, write_goal_record
+    from local_operator.session.runtime.control import _mark_wakes_dormant
+    from local_operator.session.runtime.launch import RuntimeStartupError, _runtime_env
+    from local_operator.session.runtime.types import SessionRecord
+    from local_operator.wakes.goals import permits_wake, retry_at
+    from local_operator.wakes.store import is_held, read_entry
+
+    root = tmp_config_dir
+    monkeypatch.setenv("LOP_RUNTIME_ADOPT_SESSION", "1")
+    sid = "feed0000ba11"
+    directory = root / "sessions" / sid
+    directory.mkdir(parents=True)
+    (directory / TRANSCRIPT_NAME).touch()
+    write_goal_record(
+        directory,
+        {
+            "status": "active",
+            "goal": "Finish fixture",
+            "token": "goal-1",
+            "judge": {"state": "waiting"},
+        },
+    )
+    due = retry_at(directory)
+    assert due is not None and permits_wake(directory, due)
+    env = _runtime_env(sid, str(root), defer_materialise=False, goal_wake_due=due)
+    monkeypatch.setenv("LOP_RUNTIME_GOAL_WAKE_DUE", str(due))
+    assert "LOP_RUNTIME_GOAL_WAKE_DUE" not in _runtime_env(sid, str(root), defer_materialise=False)
+    original_acquire = session_lease.acquire_session_lease
+
+    def acquire(path: Path):
+        lease = original_acquire(path)
+        record = SessionRecord(
+            pid=123,
+            kind="tui",
+            session_id=sid,
+            cwd=str(root),
+            conversation_name="test",
+            model_label="m",
+            control_port=0,
+            control_key="",
+        )
+        assert _mark_wakes_dormant(record, root) == 0
+        assert is_held(read_entry(root, sid))
+        return lease
+
+    monkeypatch.setattr(session_lease, "acquire_session_lease", acquire)
+    config_manager = FakeConfigManager({"hosting": "anthropic", "model_name": "claude-opus-5"})
+    with pytest.raises(RuntimeStartupError, match="automatic goal wake is no longer eligible"):
+        await _prepare_effort_plan(
+            config_manager,
+            tmp_config_dir,
+            resume=sid,
+            goal_wake_due=int(env["LOP_RUNTIME_GOAL_WAKE_DUE"]),
+        )
+    assert session_lease.lease_holder(directory) == (None, "none")
+    assert is_held(read_entry(root, sid))

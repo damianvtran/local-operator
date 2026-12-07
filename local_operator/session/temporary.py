@@ -35,12 +35,15 @@ Stdlib-only at import, like ``archived.py``: the listing scan calls
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import math
 import os
+import stat
 import tempfile
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -51,6 +54,10 @@ logger = logging.getLogger(__name__)
 #: of the mesh copy set in ``network.sync``, as NOT copied by ``fork``, and as
 #: evidence in ``guardrails.classify`` (a shell write of it ranks CRITICAL).
 MARK_NAME = "temporary.json"
+
+# Guard-only veto: the name is the entire record. Unlike the temporary mark,
+# there is no mutable state, payload, or "Keep" transition.
+_GUARD_PRIVATE_MARK_NAME = ".guard-private"
 
 MARK_VERSION = 1
 
@@ -212,6 +219,167 @@ def _plain_id(session_id: object) -> bool:
         and session_id not in {".", ".."}
         and not any(ch in "/\\" or ord(ch) < 32 or ord(ch) == 127 for ch in session_id)
     )
+
+
+_GuardDirChain = list[tuple[int, str, int]]
+
+
+def _open_guard_root(
+    opened: ExitStack, config_dir: Path, session_id: str, expected_session_dir: Path | None
+) -> tuple[int, _GuardDirChain] | None:
+    if not _plain_id(session_id) or config_dir.anchor != os.sep or ".." in config_dir.parts:
+        return None
+    directory = config_dir / "sessions" / session_id
+    if expected_session_dir != directory:
+        return None
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    directory_only = getattr(os, "O_DIRECTORY", 0)
+    if not (
+        nofollow
+        and directory_only
+        and {os.open, os.stat} <= os.supports_dir_fd
+        and os.stat in os.supports_follow_symlinks
+    ):
+        return None
+
+    # Walk from the filesystem root so even aliases above config cannot redirect
+    # the lookup. O_RDONLY requires directory read access, not just search access.
+    flags = os.O_RDONLY | directory_only | nofollow
+    fd = os.open(directory.anchor, flags)
+    opened.callback(os.close, fd)
+    chain: _GuardDirChain = []
+    for name in directory.parts[1:]:
+        child_fd = os.open(name, flags, dir_fd=fd)
+        opened.callback(os.close, child_fd)
+        chain.append((fd, name, child_fd))
+        fd = child_fd
+    return fd, chain
+
+
+def _guard_root_still_bound(chain: _GuardDirChain) -> bool:
+    # Neither absence nor a write in a detached directory says anything about
+    # the expected path. Recheck bottom-up while all directory fds are held.
+    for parent_fd, name, child_fd in reversed(chain):
+        current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        if not stat.S_ISDIR(current.st_mode) or not os.path.samestat(current, os.fstat(child_fd)):
+            return False
+    return True
+
+
+def _guard_markers_absent(
+    config_dir: Path, session_id: str, expected_session_dir: Path | None, names: tuple[str, ...]
+) -> bool:
+    try:
+        with ExitStack() as opened:
+            root = _open_guard_root(opened, config_dir, session_id, expected_session_dir)
+            if root is None:
+                return False
+            fd, chain = root
+            for name in names:
+                try:
+                    os.stat(name, dir_fd=fd, follow_symlinks=False)
+                except OSError as exc:
+                    if exc.errno != errno.ENOENT:
+                        return False
+                else:
+                    return False
+            return _guard_root_still_bound(chain)
+    except (OSError, NotImplementedError, ValueError):
+        return False
+
+
+def guard_temporary_marker_absent(
+    config_dir: Path, session_id: str, *, expected_session_dir: Path | None
+) -> bool:
+    """Observe confirmed temporary-marker absence for an authorized Guard root.
+
+    Any sidecar entry (including Keep) vetoes Guard, independent of the retention
+    reader. This is not a seal: the caller must validate continuous authority
+    and recheck at promotion and transport.
+    """
+    return _guard_markers_absent(config_dir, session_id, expected_session_dir, (MARK_NAME,))
+
+
+def guard_privacy_markers_absent(
+    config_dir: Path, session_id: str, *, expected_session_dir: Path | None
+) -> bool:
+    """Confirm both veto entries absent at the trusted host's expected work root.
+
+    This is read-only metadata, not an authorization or a lease. The host must
+    prove continuous authority and recheck at capture, seal/check, promotion,
+    and through the future transport fence; a precheck cannot authorize a send.
+    """
+    return _guard_markers_absent(
+        config_dir, session_id, expected_session_dir, (MARK_NAME, _GUARD_PRIVATE_MARK_NAME)
+    )
+
+
+def _valid_guard_private_marker(info: os.stat_result) -> bool:
+    geteuid = getattr(os, "geteuid", None)
+    return (
+        geteuid is not None
+        and stat.S_ISREG(info.st_mode)
+        and stat.S_IMODE(info.st_mode) == 0o600
+        and info.st_uid == geteuid()
+        and info.st_nlink == 1
+        and info.st_size == 0
+    )
+
+
+def mark_guard_private(
+    config_dir: Path, session_id: str, *, expected_session_dir: Path | None
+) -> bool:
+    """Durably veto Guard for a root already authorized by the trusted host.
+
+    Accepting the gesture must invalidate the live root *before* doing marker
+    I/O, serialized with the future transport fence. Failure must not restore
+    live eligibility: an ambiguous write can leave a marker, and is never undone.
+    True requires a verified name and successful file and directory syncs, even
+    on retry. This neither admits roots nor proves lineage across reopen or moves.
+    """
+    nonblocking = getattr(os, "O_NONBLOCK", 0)
+    if not (nonblocking and hasattr(os, "fsync") and hasattr(os, "geteuid")):
+        return False
+    try:
+        with ExitStack() as opened:
+            root = _open_guard_root(opened, config_dir, session_id, expected_session_dir)
+            if root is None:
+                return False
+            fd, chain = root
+            if not _guard_root_still_bound(chain):
+                return False
+            flags = os.O_WRONLY | os.O_NOFOLLOW | nonblocking
+            existing = None
+            try:
+                marker_fd = os.open(
+                    _GUARD_PRIVATE_MARK_NAME, flags | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd
+                )
+            except FileExistsError:
+                # An arbitrary entry is a veto, not a successful mark. Only
+                # reopen the expected shape, without truncating or reading it;
+                # a retry must sync it too, since the first sync may have failed.
+                existing = os.stat(_GUARD_PRIVATE_MARK_NAME, dir_fd=fd, follow_symlinks=False)
+                if not _valid_guard_private_marker(existing):
+                    return False
+                marker_fd = os.open(_GUARD_PRIVATE_MARK_NAME, flags, dir_fd=fd)
+            opened.callback(os.close, marker_fd)
+            held_marker = os.fstat(marker_fd)
+            if not _valid_guard_private_marker(held_marker) or (
+                existing is not None and not os.path.samestat(existing, held_marker)
+            ):
+                return False
+            os.fsync(marker_fd)
+            os.fsync(fd)
+            current = os.stat(_GUARD_PRIVATE_MARK_NAME, dir_fd=fd, follow_symlinks=False)
+            return (
+                _valid_guard_private_marker(current)
+                and os.path.samestat(current, held_marker)
+                and _guard_root_still_bound(chain)
+            )
+    except (OSError, NotImplementedError, ValueError):
+        # Never roll back by removing an entry: that would erase the veto, and
+        # after a race the name might not even refer to the inode we opened.
+        return False
 
 
 # ---------------------------------------------------------------------------

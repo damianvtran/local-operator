@@ -50,9 +50,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterable, cast
 
 from local_operator.asks.surfaces import UNVERIFIED as UNVERIFIED_SURFACE
-from local_operator.harness.wire import bound_agent_end_for_wire
 from local_operator.mobile.command_reservation import CommandReservations
-from local_operator.mobile.projection import ProjectionFold
+from local_operator.mobile.projection import (
+    ProjectionFold,
+    bind_owner_identity,
+    effective_owner_identity,
+)
 from local_operator.mobile.types import (
     PendingRequest,
     SessionProjection,
@@ -198,6 +201,7 @@ class TuiSessionHandle(SessionHandle):
             model_selector=_selector(session),
             effort=_current_effort(session),
             effort_ladder=_ladder(session),
+            effective_identity=effective_owner_identity(session),
         )
         # THE ASK GATE's mode (design docs/design/ask-gate.md §3 row 8): this
         # handle owns the session, so the fold is told once — see
@@ -206,14 +210,15 @@ class TuiSessionHandle(SessionHandle):
 
         self._fold = ProjectionFold(self._projection, queued_engine=queued_ask_engine_live(session))
         self._on_projection: Callable[[], None] | None = None
+        self._dispose_projection_subscription: Callable[[], None] | None = None
         self._unsubscribe: Callable[[], None] | None = None
         # v4 raw-event relay subscription, separate from the projection fold:
         # the registrant serializes/fans events to full-TUI followers while
         # the phone continues receiving only projections. Rebound beside the
         # projection subscription on session swaps.
         self._on_event: Callable[[dict[str, Any]], None] | None = None
+        self._inline_ui_sidecars = False
         self._unsubscribe_events: Callable[[], None] | None = None
-        self._unsubscribe_detail_changes: Callable[[], None] | None = None
         # Mutated only on Textual's loop, making admission atomic even though
         # several registrant coroutines may cross from its socket thread.
         self._command_reservations = CommandReservations(session)
@@ -305,21 +310,13 @@ class TuiSessionHandle(SessionHandle):
         or /reload: re-subscribe the fold and reset the projection so no row
         of the old conversation leaks into the new one's phone view."""
         session = self._session()
-        if self._unsubscribe is not None:
-            try:
-                self._unsubscribe()
-            except Exception:  # noqa: BLE001
-                logger.debug("mobile unsubscribe failed", exc_info=True)
-            self._unsubscribe = None
+        self._detach_projection()
         if self._unsubscribe_events is not None:
             try:
                 self._unsubscribe_events()
             except Exception:  # noqa: BLE001
                 logger.debug("mobile event unsubscribe failed", exc_info=True)
             self._unsubscribe_events = None
-        if self._unsubscribe_detail_changes is not None:
-            self._unsubscribe_detail_changes()
-            self._unsubscribe_detail_changes = None
         self._projection.session_id = session.session_id
         # The whole identity follows the swap, not just the id. ``_refresh_state``
         # skips an EMPTY title (``or None``), so a ``/new`` after a named
@@ -328,6 +325,7 @@ class TuiSessionHandle(SessionHandle):
         # rebinds without the projection subscription that would refresh it.
         self._projection.conversation_name = getattr(session, "conversation_name", "") or ""
         self._projection.model_label = _effective_label(session)
+        self._projection.effective_identity = effective_owner_identity(session)
         self._projection.transcript.clear()
         self._projection.todos.clear()
         self._projection.subagents.clear()
@@ -348,10 +346,10 @@ class TuiSessionHandle(SessionHandle):
         self._command_reservations.clear()
         self._command_reservations = CommandReservations(session)
         self._unsubscribe_admitted_commands = self._command_reservations.subscribe_durable()
-        if self._on_projection is not None:
-            self.subscribe(self._on_projection)
+        if (on_projection := self._on_projection) is not None:
+            self._attach_projection(on_projection)
         if self._on_event is not None:
-            self.subscribe_events(self._on_event)
+            self.subscribe_events(self._on_event, inline_ui_sidecars=self._inline_ui_sidecars)
         # The registrant outlives the session object, so two pieces of
         # per-session state must follow the swap. First, the started hook:
         # the NEW session object must get it or (on a TUI-owned record) it
@@ -429,7 +427,31 @@ class TuiSessionHandle(SessionHandle):
         self._fold.redate_from_phase()
 
     def subscribe(self, on_projection: Callable[[], None]) -> Callable[[], None]:
+        if self._dispose_projection_subscription is not None:
+            self._dispose_projection_subscription()
+
+        def dispose() -> None:
+            # RuntimeServer keeps this disposer for its entire lifetime. A
+            # session swap changes the physical observers, not the subscription.
+            if self._dispose_projection_subscription is dispose:
+                self._dispose_projection_subscription = None
+                self._on_projection = None
+                self._detach_projection()
+
+        self._dispose_projection_subscription = dispose
         self._on_projection = on_projection
+        self._attach_projection(on_projection)
+        return dispose
+
+    def _detach_projection(self) -> None:
+        unsubscribe, self._unsubscribe = self._unsubscribe, None
+        if unsubscribe is not None:
+            try:
+                unsubscribe()
+            except Exception:  # noqa: BLE001 — the TUI can still rebind or close
+                logger.debug("mobile unsubscribe failed", exc_info=True)
+
+    def _attach_projection(self, on_projection: Callable[[], None]) -> None:
         session = self._session()
         # The queue's own change path publishes through the session, and the
         # phone projection is this host's to repaint -- so the sink is installed
@@ -461,18 +483,24 @@ class TuiSessionHandle(SessionHandle):
         unsubscribe_peer_source = bind_owner_peer_cycles(
             self._fold, session, on_projection, getattr(self._app, "_loop", None)
         )
+        unsubscribe_identity = bind_owner_identity(self._fold, session, on_projection)
         unsubscribe_events = session.subscribe(handler)
+
+        unsubscribe_details: Callable[[], None] | None = None
 
         def unsubscribe() -> None:
             unsubscribe_peer_source()
+            unsubscribe_identity()
             unsubscribe_events()
+            if unsubscribe_details is not None:
+                unsubscribe_details()
 
         comms = getattr(session, "_subagent_comms", None)
         subscribe_details = getattr(comms, "subscribe_detail_changes", None)
         if callable(subscribe_details):
-            unsubscribe_details = subscribe_details(self._invalidate_subagent_detail)
-            if callable(unsubscribe_details):
-                self._unsubscribe_detail_changes = cast(Callable[[], None], unsubscribe_details)
+            release_details = subscribe_details(self._invalidate_subagent_detail)
+            if callable(release_details):
+                unsubscribe_details = cast(Callable[[], None], release_details)
         try:
             self._fold.fold_history(session.history())
         except Exception:  # noqa: BLE001
@@ -493,7 +521,10 @@ class TuiSessionHandle(SessionHandle):
         self._refresh_state()
         self._warm_subagent_details()
         self._unsubscribe = unsubscribe
-        return unsubscribe
+        # The registrant can close from another thread while this binding is
+        # being installed. Don't leave a new observer behind in that case.
+        if self._on_projection is None:
+            self._detach_projection()
 
     async def refresh_attention(self) -> dict[str, Any]:
         state = await self._on_app(lambda: self._session().refresh_attention())
@@ -511,7 +542,7 @@ class TuiSessionHandle(SessionHandle):
         return self._session().frontend_state
 
     async def subscribe_frontend(
-        self, on_update, *, display_window=False
+        self, on_update, *, display_window=False, inline_ui_sidecars: bool = False
     ):  # type: ignore[no-untyped-def]
         """Capture snapshot+subscription atomically on Textual's owner loop.
 
@@ -533,18 +564,26 @@ class TuiSessionHandle(SessionHandle):
         a 25 s freeze, so bounding it was a regression in this PR's own case.
         The budget protects callers who are waiting; nobody waits for this.
         """
+        options = {"display_window": display_window}
+        if inline_ui_sidecars:
+            options["inline_ui_sidecars"] = True
         return await self._on_app(
-            lambda: self._session().subscribe_frontend(on_update, display_window=display_window),
+            lambda: self._session().subscribe_frontend(on_update, **options),
             budget=None,
         )
 
     async def record_shell(self, command: str, result: Any) -> None:
         await self._on_app(lambda: self._session().record_shell(command, result))
 
-    async def history_page(self, before: str, anchor: str = "") -> dict[str, Any]:
-        return await self._on_app(lambda: self._session().history_page(before, anchor))
+    async def history_page(
+        self, before: str, anchor: str = "", *, inline_ui_sidecars: bool = False
+    ) -> dict[str, Any]:
+        options = {"inline_ui_sidecars": True} if inline_ui_sidecars else {}
+        return await self._on_app(lambda: self._session().history_page(before, anchor, **options))
 
-    def subscribe_events(self, on_event: Callable[[dict[str, Any]], None]) -> Callable[[], None]:
+    def subscribe_events(
+        self, on_event: Callable[[dict[str, Any]], None], *, inline_ui_sidecars: bool = False
+    ) -> Callable[[], None]:
         """Feed serialized AgentEvents to the registrant's v4 relay.
 
         Serialization happens on the Textual/session loop where the event is
@@ -552,7 +591,17 @@ class TuiSessionHandle(SessionHandle):
         only schedules onto its own loop), so this preserves producer order
         without moving pydantic objects across threads.
         """
+        from local_operator.session.runtime.inline_ui_egress import (
+            InlineUiEvents,
+            bound_event_with_inline_ui,
+        )
+
         self._on_event = on_event
+        self._inline_ui_sidecars = inline_ui_sidecars
+        # Marked output must remain safe on an old attached viewer. Sanitize
+        # at the same owner-loop seam as the serving handle even without a
+        # sidecar consumer; the runtime filters sidecars per connection.
+        projection = InlineUiEvents(sidecars=inline_ui_sidecars)
 
         def handler(event: Any) -> None:
             try:
@@ -564,8 +613,8 @@ class TuiSessionHandle(SessionHandle):
                 # turn, so leaving it unbounded here would leave the bound
                 # bypassable by whichever host happens to own the session.
                 on_event(
-                    bound_agent_end_for_wire(
-                        event.model_dump(mode="json"),
+                    bound_event_with_inline_ui(
+                        projection.dump(event),
                         session_id=getattr(self._session(), "session_id", None),
                     )
                 )
@@ -583,7 +632,24 @@ class TuiSessionHandle(SessionHandle):
         text: str,
         images: list[dict[str, str]] | None = None,
         command_id: str | None = None,
+        delivery: str | None = None,
+        *,
+        input_surface: str = "",
+        inline_ui: bool = False,
     ) -> str:
+        # ``delivery`` is the busy-send mode (``steer``/``queue``/``both``).
+        # An IDLE prompt opens its own turn and the mode is ignored there.
+        # This handle has NO busy fallback — a prompt to a busy TUI session
+        # fails after admission (see ServingSessionHandle.prompt's docstring
+        # for the seam) — so there is no path here for the mode to downgrade
+        # along, and the parameter exists to keep the record's
+        # ``busy-delivery-v1`` claim honest (``_takes_delivery`` probes both
+        # ops): the client refused ``queue``/``both`` before dispatching
+        # them, and the dispatch passes the keyword only because it is a
+        # literal parameter. Accepting and ignoring an idle prompt is the
+        # honest reading; refusing it would turn a delivery mode into an
+        # admission error on the common case.
+        _ = delivery
         if not command_id:
             raise ValueError("command_id is required")
         image_blocks = await _image_blocks_async(images)
@@ -601,8 +667,17 @@ class TuiSessionHandle(SessionHandle):
                         "message_id": command_id,
                         "admitted": admitted,
                     }
-                    if "producer_command_id" in inspect.signature(session.prompt).parameters:
+                    parameters = inspect.signature(session.prompt).parameters
+                    if "producer_command_id" in parameters:
                         fields["producer_command_id"] = command_id
+                    # The registrant derives the surface from authenticated
+                    # connection facts. Forward it with the declaration;
+                    # otherwise the in-process default mistakes a phone send
+                    # for typed TUI input and bypasses viewer negotiation.
+                    if input_surface and "input_surface" in parameters:
+                        fields["input_surface"] = input_surface
+                    if inline_ui and "inline_ui" in parameters:
+                        fields["inline_ui"] = True
                     await session.prompt(text, image_blocks, **fields)
                 except BaseException as exc:
                     if not admitted.done():
@@ -636,6 +711,10 @@ class TuiSessionHandle(SessionHandle):
         text: str,
         images: list[dict[str, str]] | None = None,
         command_id: str | None = None,
+        delivery: str | None = None,
+        *,
+        input_surface: str = "",
+        inline_ui: bool = False,
     ) -> str:
         if not command_id:
             raise ValueError("command_id is required")
@@ -647,8 +726,15 @@ class TuiSessionHandle(SessionHandle):
                 return False
             try:
                 fields: dict[str, Any] = {"message_id": command_id}
-                if "producer_command_id" in inspect.signature(session.steer).parameters:
+                parameters = inspect.signature(session.steer).parameters
+                if "producer_command_id" in parameters:
                     fields["producer_command_id"] = command_id
+                if delivery is not None and "delivery" in parameters:
+                    fields["delivery"] = delivery
+                if input_surface and "input_surface" in parameters:
+                    fields["input_surface"] = input_surface
+                if inline_ui and "inline_ui" in parameters:
+                    fields["inline_ui"] = True
                 session.steer(text, image_blocks, **fields)
             except Exception:
                 self._command_reservations.reject(command_id)
@@ -2130,6 +2216,7 @@ class TuiSessionHandle(SessionHandle):
 
     def _refresh_state(self, *, roster: bool = True) -> None:
         session = self._session()
+        self._fold.set_effective_identity(effective_owner_identity(session))
         self._fold.set_state(
             model_label=_effective_label(session),
             model_selector=_selector(session),

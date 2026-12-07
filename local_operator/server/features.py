@@ -61,6 +61,17 @@ DESKTOP_ONLY_FEATURES = frozenset(
         # The relay answers asks on its own route, which carries no
         # `consent_bearing` receipt (a phone answer is stamped `remote` anyway).
         "ask_consent_bearing",
+        # Same class: the relay serves no
+        # `/v1/desktop/sessions/{id}/notification-avatar`; it is the desktop main
+        # process's OS-banner image, and a phone told it may ask would 404.
+        "desktop_session_notification_avatar",
+        # The phone relay does not yet serve `condensed=1` or `/history/span`
+        # (Phase 3); advertising it there would mislead mobile clients into
+        # calling a desktop-only endpoint.
+        "condensed_history",
+        # The phone relay does not expose `POST /v1/desktop/attachments`, so
+        # digest-staged image uploads on `PromptImage` are desktop-only.
+        "image_refs",
     }
 )
 
@@ -94,6 +105,9 @@ def static_feature_flags() -> dict[str, Any]:
     """
     return {
         "auth": 1,
+        # Multipart image staging via `POST /v1/desktop/attachments` (`kind="image"`)
+        # paired with digest-only `PromptImage` references on `POST /messages`.
+        "image_refs": 1,
         # Amazon Bedrock's AWS panel routes (``routes/auth.py``: context,
         # connection, sso-login, check; bedrock design §7). The desktop shows
         # the AWS panel only when this is present; older backends answer the
@@ -276,17 +290,26 @@ def static_feature_flags() -> dict[str, Any]:
         "session_catalogue_page": 1,
         # An ORDER the chats list can be read in, named by the `sort`
         # parameter on GET /v1/desktop/sessions: `sort=activity` is the
-        # sidebar's own head order (rows that need the reader first, then
-        # everything else newest-activity-first), which keeps a reader's
-        # recent conversations inside the first page on a store whose cold
+        # sidebar's own head order (running rows first, then everything
+        # else newest-activity-first), which keeps a reader's recent
+        # conversations inside the first page on a store whose cold
         # population a wake band would otherwise fill.
+        #
+        # v2: only RUNNING rows lead; unread completions and attached
+        # terminals sort by their activity clock (v1 led with every
+        # "active" row, so >limit unread completions filled page 1 and
+        # today's idle chats arrived on page 2 ABOVE already-drawn rows --
+        # local-operator-ui#2069 Q3). The wire shape is unchanged, so a
+        # client gating on `>= 1` keeps working; the bump lets a client
+        # that wants the chronological guarantee require `>= 2`. Stale
+        # activity cursors from v1 daemons answer `cursor_missing`.
         #
         # ITS OWN KEY, the same rule `session_catalogue_page` states above:
         # a client that does not see it sends no `sort` and reads the rank
         # order byte-for-byte as today, and a backend that lacks it refuses
         # the parameter BY NAME (`sort must be one of activity.`) rather
         # than silently answering a different ordering.
-        "session_catalogue_sort": 1,
+        "session_catalogue_sort": 2,
         # Searching past conversations by their CONTENT (name, id, exact
         # body, bounded soft match) rather than by the page a client
         # already holds. Its own key rather than a bump of
@@ -507,6 +530,10 @@ def static_feature_flags() -> dict[str, Any]:
         # (`conversation_name_taken` with `details`, `conversation_archived`,
         # `invalid_transition` with `rule`, 403, 404, 503) pass through as-is.
         "team_bridge_conversation_rename": 1,
+        # Atomic metadata PATCH, including explicit empty-topic clear. This is
+        # a daemon-route capability, not upstream version negotiation: deploy
+        # and verify the additive hub endpoint BEFORE releasing this runtime.
+        "team_bridge_conversation_update": 1,
         # TYPING INDICATORS (typing-indicators design §5): `GET|PUT|DELETE
         # .../conversations/{id}/typing` for the signed-in HUMAN only (no actor
         # endpoint on this plane). Both writes REQUIRE the captured-owner
@@ -624,6 +651,16 @@ def static_feature_flags() -> dict[str, Any]:
         # `job_trajectory_appends`/`job_trajectory_replacements` field
         # pair those ops turn on for that job.
         "subagent_trajectory": 1,
+        # The child reader's COMPOSER (docs/SUBAGENT_COMPOSER.md §3.4 item
+        # 6): the `child_input`/`child_set_model`/`child_recall`/
+        # `child_pause`/`child_status` control ops and their desktop routes
+        # (`POST …/children/{job}/{messages,model,recall,pause}`,
+        # `GET …/children/{job}/status`). A NEW KEY for the reason the two
+        # above are: absent ⇒ the reader stays read-only and shows its
+        # "unsupported" footer; present ⇒ it mounts the parent's composer
+        # against the child. The mobile relay republishes this map through
+        # `_feature_flags()`, so the phone keys on the same fact.
+        "subagent_messaging": 1,
         # Moving a live session's working directory
         # (POST /v1/desktop/sessions/{id}/working-directory).
         #
@@ -686,6 +723,8 @@ def static_feature_flags() -> dict[str, Any]:
         "entry_ts": 1,
         # Viewer opt-in: journal-index ordinals/domain, not publication seq.
         "journal_order": 1,
+        # Same v1 envelope on negotiated history, snapshots and live SSE.
+        "inline_ui": 1,
         # THE COMPLETE PEER-SOURCE CONTRACT, and a NEW key rather than a bump of
         # `journal_order` for the rule this whole map is written to: a renderer
         # that only knows the LOCAL journal-order negotiation must keep working
@@ -717,6 +756,12 @@ def static_feature_flags() -> dict[str, Any]:
         # the same strip belongs), so a renderer must treat `unsupported` and an
         # absent `runs` alike.
         "open_frame": 1,
+        # Condensed transcript loading (`condensed=1`, `display_mode`,
+        # `hide_cross_session`) on `/v1/desktop/sessions/{id}`, `/history`, and
+        # `/events`, plus `GET /v1/desktop/sessions/{id}/history/span` for O(1)
+        # lazy bar expansion. Additive: legacy clients sending `condensed=0`
+        # (or omitting it) receive byte-identical responses with no new keys.
+        "condensed_history": 1,
         # ``/info``'s host read and ``/session``'s one-snapshot ledger
         # report. A NEW key rather than a bump of `catalogues`, and the
         # rule is the one `session_search` states above: a renderer
@@ -1065,6 +1110,20 @@ def static_feature_flags() -> dict[str, Any]:
         # POST would 404 on a backend without it. Absent, the tab simply has no
         # approval affordance, which is the pre-onboarding state.
         "approvals": 1,
+        # RADIENT GUARD ON THE DESKTOP PLANE: `GET /v1/desktop/guard` and its writes
+        # (`routes/desktop_guard.py`, contract `docs/design/guard-desktop-routes.md`).
+        # ITS OWN KEY, not a bump of `approvals`: the pending `guard_consent` card
+        # already rides `approvals`, and a renderer must be able to ask whether the
+        # status/revoke/share-again routes exist before it draws a Guard panel whose
+        # calls would 404 on an older backend. It says the ROUTES exist, not that
+        # Guard applies to this account (that is the status route's `mode`).
+        # ALSO REPUBLISHED BY THE PHONE RELAY (deliberately NOT in DESKTOP_ONLY_FEATURES): the
+        # relay serves the same engine at `/api/guard*` (`mobile/guard_relay.py`, slice L2d), so
+        # the same key tells a phone those routes exist. The relay still withholds it unless it
+        # actually mounted them (`mobile/daemon._GUARD_TWIN_MOUNTED`), so a relay that failed to
+        # load the twin never points a phone at a 404. The base path differs per plane
+        # (`/v1/desktop/guard` vs `/api/guard`); the key means "this plane's Guard routes".
+        "guard": 1,
         # Existing signed SSH onboarding, surfaced without a new trust engine.
         "mesh_onboard": 1,
         # TYPED CREDENTIAL APPROVAL: `POST /v1/desktop/approvals/{id}/approve-credential`
@@ -1151,6 +1210,20 @@ def static_feature_flags() -> dict[str, Any]:
         # renderer reads this key). Two faces, deliberately separate: they
         # gate two different wires, and neither implies the other.
         "input_mode": 1,
+        # THE BUSY-SEND DELIVERY MODES: the optional ``delivery`` enum on a
+        # message body (`POST /v1/desktop/sessions/{id}/messages`,
+        # ``Prompt.delivery``) -- ``steer`` (today's urgent behaviour),
+        # ``queue`` (never cancels a running tool), ``both`` (``queue`` until it
+        # has waited, then urgent). WHY A KEY -- the `input_mode` argument
+        # verbatim: `Prompt` is `extra="forbid"`, so an ungated send to an older
+        # backend would 422 the user's own message. Gated, the composer omits
+        # the field and steers exactly as today; absence is the legacy path.
+        #
+        # THE ATTACH-WIRE HALF is `busy-delivery-v1` in the owner record (the
+        # mobile stream reads that string; the desktop renderer reads this
+        # key). Two faces, deliberately separate: they gate two different
+        # wires, and neither implies the other.
+        "busy_delivery": 1,
         # IMAGES ON A QUEUED-ASK ANSWER: the optional ``images`` list on
         # ``POST /v1/desktop/sessions/{id}/answers`` (``Answer.images``, the
         # Other door's attachments), plus the ``attachments`` refs the folded ask
@@ -1261,6 +1334,12 @@ def static_feature_flags() -> dict[str, Any]:
         # ignores an unknown query and would silently serve the original, which is
         # harmless, but a client must know to expect the sized ETag/body.
         "agent_avatar_sizes": 1,
+        # `GET /v1/desktop/sessions/{id}/notification-avatar?size=64|256&theme=light|dark`:
+        # the OS-banner image for a session bound to an agent with its own stored
+        # picture (picture + LO corner badge, no agent marker). Own key so a
+        # desktop facing an older core posts today's banner instead of 404-probing
+        # every notification; a 404 from a newer core means "no picture" only.
+        "desktop_session_notification_avatar": 1,
         # THE PER-SESSION FILE INDEX: `GET /v1/desktop/sessions/{id}/files` (the files this
         # conversation and its subagents produced: written, edited, command outputs,
         # screenshots, downloads, generated images/videos and Highlights callouts, derived

@@ -46,7 +46,14 @@ from local_operator.session.transcript import Transcript
 MODEL = ModelSpec(provider="test", model_id="m", context_window=100_000)
 
 
-async def wait_for(predicate, timeout: float = 5.0) -> None:
+async def wait_for(predicate, timeout: float = 15.0) -> None:
+    """Poll ``predicate`` every 5 ms until true; ``timeout`` is a deadlock guard.
+
+    Calibrated to 15 s (up from 5 s) because ``asyncio.to_thread`` transcript
+    commits during background child startup exceeded 5 s under 4-worker CI CPU
+    contention (witness run 47665820532 / job 146133593354). Passing runs still
+    return immediately once ``predicate()`` holds.
+    """
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
     while not predicate():
@@ -85,6 +92,13 @@ class OneShotStream:
 
 def make_session(tmp_path, stream, **kwargs) -> Session:
     transcript = Transcript(tmp_path / "sess")
+    # Default cwd to tmp_path (including explicit cwd=None, which Session
+    # coerces to ".") so WipCheckpointer does not run `git add -A` against the
+    # host 19k-file repository or write refs/lop/wip/* commits into the shared
+    # .git store on every subagent launch (also eliminated the 15 s git timeout
+    # / 5 s wait_for flake in job 146133593354).
+    if not kwargs.get("cwd"):
+        kwargs["cwd"] = str(tmp_path)
     return Session(
         model=MODEL,
         stream_fn=stream,
@@ -1091,6 +1105,44 @@ async def test_settled_row_does_not_retain_disposed_child_session(tmp_path, monk
     gc.collect()
     assert captured[0]() is None, _referrer_report(captured[0]())
     assert parent.jobs.get(job_id) is not None
+    await parent.dispose()
+
+
+@pytest.mark.asyncio
+async def test_disposed_child_transcript_does_not_retain_its_session(tmp_path, monkeypatch):
+    """A surviving reference to a disposed child's Transcript must not pin the Session.
+
+    Regression for the intermittent failure of the test above on CI shard 0:
+    a default-executor worker that has delivered a ``Transcript._commit``
+    write's result but has not yet reached ``del work_item`` (a thread
+    descheduled under load) still holds the write closure, hence the
+    Transcript. Either bound taint observer (Team Bridge or Community) would
+    let that Transcript pin the Session. Holding the transcript here makes
+    the executor's lingering reference deterministic without keeping the child.
+    """
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "config"))
+    parent = make_session(tmp_path, OneShotStream())
+    captured: list[weakref.ReferenceType[Session]] = []
+    transcripts: list[object] = []
+
+    def remember_child(event):
+        if isinstance(event, SubagentStartEvent):
+            child = parent.subagent_comms._records[event.job_id].child
+            assert child is not None
+            captured.append(weakref.ref(child))
+            transcripts.append(child._transcript)
+
+    parent.subscribe(remember_child)
+    job_id = parent._launch_subagent(label="collectible", prompt="finish")
+    await wait_for(
+        lambda: (row := parent.jobs.get(job_id)) is not None and row.status == "completed"
+    )
+    await wait_for(lambda: bool(captured))
+    for _ in range(3):
+        gc.collect()
+        await asyncio.sleep(0)
+    assert transcripts, "the child's transcript was never captured"
+    assert captured[0]() is None
     await parent.dispose()
 
 
@@ -2545,15 +2597,17 @@ async def test_a_childs_approval_reaches_the_host_tagged_with_its_job(tmp_path, 
             return gen()
 
     parent = make_session(tmp_path, WriteOnce(), request_approval=gate)
-    job_id = parent._launch_subagent(label="writer", prompt="write the file")
-    await wait_for(
-        lambda: (job := parent.jobs.get(job_id)) is not None
-        and job.status in ("completed", "failed")
-    )
+    try:
+        job_id = parent._launch_subagent(label="writer", prompt="write the file")
+        await wait_for(
+            lambda: (job := parent.jobs.get(job_id)) is not None
+            and job.status in ("completed", "failed")
+        )
 
-    assert asks == [("write", job_id)], f"the host saw {asks}"
-    assert not target.exists(), "a denied write must not have run"
-    await parent.dispose()
+        assert asks == [("write", job_id)], f"the host saw {asks}"
+        assert not target.exists(), "a denied write must not have run"
+    finally:
+        await parent.dispose()
 
 
 @pytest.mark.asyncio
@@ -2886,6 +2940,7 @@ async def test_a_launched_subagent_stays_out_of_the_resume_picker(tmp_path, monk
         stream_fn=OneShotStream(),
         tools=[],
         transcript=transcript,
+        cwd=str(tmp_path),
         system_blocks_provider=lambda: ["stable", "env"],
     )
 
@@ -3681,6 +3736,7 @@ def _session_with_bash(
         stream_fn=OneShotStream(),
         tools=[ordinary, builtin.build_read_tool()] if holds_bash else [builtin.build_read_tool()],
         transcript=Transcript(config / "sessions" / "scout-top-level"),
+        cwd=str(config),
         system_blocks_provider=lambda: [],
         agent_registry=agents,
     )

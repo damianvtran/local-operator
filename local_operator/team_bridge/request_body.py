@@ -150,6 +150,7 @@ class PendingBody:
     #: frame byte-for-byte, so a single-body turn renders exactly as before.
     with_rules: bool = True
     participation: bool | None = None
+    app_only: bool | None = None
     delivery: str | None = None
     omitted_ambient: int = 0
 
@@ -345,6 +346,7 @@ def assemble_injection(
         body=pending.body,
         with_rules=pending.with_rules,
         participation=pending.participation,
+        app_only=pending.app_only,
         delivery=pending.delivery,
         omitted_ambient=pending.omitted_ambient,
     )

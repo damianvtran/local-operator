@@ -25,6 +25,7 @@ import random
 import sqlite3
 import threading
 import time
+from contextlib import closing
 from dataclasses import asdict, replace
 from datetime import datetime
 from typing import Any
@@ -281,12 +282,12 @@ def test_a_null_combine_would_lose_a_real_parent_edge(tmp_path):
     plus a live check that the trap still exists so this test fails loudly if a
     future SQLite changes the semantics it documents.
     """
-    conn = sqlite3.connect(":memory:")
-    assert conn.execute("SELECT MAX(?, NULL)", ("aa",)).fetchone()[0] is None
-    assert conn.execute("SELECT MAX(NULL, ?)", ("aa",)).fetchone()[0] is None
-    aggregated = conn.execute(
-        "SELECT MAX(x) FROM (SELECT ? AS x UNION ALL SELECT NULL)", ("aa",)
-    ).fetchone()[0]
+    with closing(sqlite3.connect(":memory:")) as conn:
+        assert conn.execute("SELECT MAX(?, NULL)", ("aa",)).fetchone()[0] is None
+        assert conn.execute("SELECT MAX(NULL, ?)", ("aa",)).fetchone()[0] is None
+        aggregated = conn.execute(
+            "SELECT MAX(x) FROM (SELECT ? AS x UNION ALL SELECT NULL)", ("aa",)
+        ).fetchone()[0]
     assert aggregated == "aa"
 
     for first_has_edge in (True, False):
@@ -300,7 +301,7 @@ def test_a_null_combine_would_lose_a_real_parent_edge(tmp_path):
         plain = _call(session_id=CHILD, ts_ms=_at(day, 10))
         store.record_batch([edge, plain] if first_has_edge else [plain, edge])
         store.close()
-        with sqlite3.connect(path) as inspect:
+        with closing(sqlite3.connect(path)) as inspect, inspect:
             stored = inspect.execute(
                 "SELECT MAX(parent_session_id) FROM session_daily WHERE session_id = ?", (CHILD,)
             ).fetchone()[0]
@@ -338,11 +339,11 @@ def test_parent_rule_combines_the_same_way_the_ledger_aggregates(tmp_path):
         # best-effort and returns 0 on a failed attempt, so a fixture value the
         # schema rejects (a NULL parent in a NOT NULL column) would silently
         # empty the property test instead of failing it.
-        with sqlite3.connect(path) as conn:
+        with closing(sqlite3.connect(path)) as conn, conn:
             written = conn.execute("SELECT COUNT(*) FROM calls").fetchone()[0]
         assert written == len(rows), (trial, written, rows)
 
-        with sqlite3.connect(path) as conn:
+        with closing(sqlite3.connect(path)) as conn, conn:
             ledger = {
                 str(sid): parent
                 for sid, parent in conn.execute(
@@ -435,25 +436,25 @@ def test_the_gate_refuses_and_the_ledger_answers(tmp_path, monkeypatch, reason, 
         # is 04:00 local: a row at ``now + 60 s`` before 04:00 is OLDER than the
         # fixture itself and the tail check then legitimately passes, which is
         # what made this case pass locally and fail on a UTC runner at 03:19.
-        with sqlite3.connect(tmp_path / "analytics.db") as conn:
+        with closing(sqlite3.connect(tmp_path / "analytics.db")) as conn, conn:
             newest = conn.execute("SELECT MAX(ts_ms) FROM calls").fetchone()[0]
             conn.execute(
                 "INSERT INTO calls (ts_ms, session_id, provider, model_id) VALUES (?, ?, ?, ?)",
                 (max(int(newest), int(time.time() * 1000)) + 1, PARENT, "anthropic", "claude"),
             )
     elif perturb == "drop-table":
-        with sqlite3.connect(tmp_path / "analytics.db") as conn:
+        with closing(sqlite3.connect(tmp_path / "analytics.db")) as conn, conn:
             conn.execute("DROP TABLE session_daily")
         store = AnalyticsStore(tmp_path / "analytics.db")
     elif perturb == "no-table-flag":
-        with sqlite3.connect(tmp_path / "analytics.db") as conn:
+        with closing(sqlite3.connect(tmp_path / "analytics.db")) as conn, conn:
             conn.execute("DROP TABLE session_daily")
         store._has_session_daily = False
     elif perturb == "drop-meta-table":
         # The gate's own meta read raises, with the store still believing the
         # table is there: the migrate-time shape check below normally catches a
         # schema that lost its tail, so this forces the read-time failure too.
-        with sqlite3.connect(tmp_path / "analytics.db") as conn:
+        with closing(sqlite3.connect(tmp_path / "analytics.db")) as conn, conn:
             conn.execute("DROP TABLE session_daily_meta")
         store._has_session_daily = True
     elif perturb == "no-rows":
@@ -550,7 +551,7 @@ def test_a_pruned_bottom_is_recorded_and_the_gate_refuses_windows_reaching_it(tm
 
     span = store.ledger_day_span()
     assert span is not None and span[0] < whole_from
-    with sqlite3.connect(tmp_path / "analytics.db") as conn:
+    with closing(sqlite3.connect(tmp_path / "analytics.db")) as conn, conn:
         surviving = {str(row[0]) for row in conn.execute("SELECT DISTINCT day FROM session_daily")}
     # The rollup keeps the LEDGER's reach now (``retention_days``), so it never
     # holds a day older than the ledger's oldest — the old, longer reach was
@@ -600,7 +601,7 @@ def test_the_sweep_records_the_bucketing_zone_and_refuses_another(tmp_path, monk
     named one.
     """
     store = _seeded_store(tmp_path)
-    with sqlite3.connect(tmp_path / "analytics.db") as conn:
+    with closing(sqlite3.connect(tmp_path / "analytics.db")) as conn, conn:
         conn.execute("DELETE FROM session_daily_meta WHERE key = 'zone'")
     store = AnalyticsStore(tmp_path / "analytics.db")
     assert backfill_analytics_session_daily(tmp_path, store=store) >= 1
@@ -672,7 +673,7 @@ def test_four_connections_on_one_bucket_lose_nothing(tmp_path):
     expected = 4 * batches * size
     store = AnalyticsStore(path)
     assert store.aggregate().calls == expected
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn, conn:
         assert conn.execute("SELECT COUNT(*) FROM calls").fetchone()[0] == expected
         assert conn.execute("SELECT SUM(calls) FROM session_daily").fetchone()[0] == expected
         # One bucket, not four: the accumulate merged every writer's rows.
@@ -682,7 +683,7 @@ def test_four_connections_on_one_bucket_lose_nothing(tmp_path):
 def test_recording_survives_a_missing_rollup_table(tmp_path):
     """A ledger that lost the table keeps recording, and reads use the ledger."""
     _seeded_store(tmp_path)
-    with sqlite3.connect(tmp_path / "analytics.db") as conn:
+    with closing(sqlite3.connect(tmp_path / "analytics.db")) as conn, conn:
         conn.execute("DROP TABLE session_daily")
     reopened = AnalyticsStore(tmp_path / "analytics.db")
     assert reopened.record_batch([_call(session_id=PARENT, ts_ms=_at(_today(), 9))]) == 1
@@ -702,7 +703,7 @@ def test_the_write_path_adds_buckets_without_disturbing_the_ledger_or_the_charts
     store = AnalyticsStore(tmp_path / "analytics.db")
     calls = _fixture_calls()
     store.record_batch(calls)
-    with sqlite3.connect(tmp_path / "analytics.db") as conn:
+    with closing(sqlite3.connect(tmp_path / "analytics.db")) as conn, conn:
         ledger = conn.execute("SELECT COUNT(*) FROM calls").fetchone()[0]
         daily = conn.execute("SELECT SUM(calls) FROM usage_daily").fetchone()[0]
         session_daily = conn.execute("SELECT SUM(calls) FROM session_daily").fetchone()[0]
@@ -726,7 +727,7 @@ def test_an_unrelated_write_error_rolls_the_rollup_back_with_the_ledger(tmp_path
         "INSERT INTO session_daily (nope) VALUES (?)",
     )
     assert store.record_batch([_call(session_id=PARENT, ts_ms=_at(_today(), 9))]) == 0
-    with sqlite3.connect(tmp_path / "analytics.db") as conn:
+    with closing(sqlite3.connect(tmp_path / "analytics.db")) as conn, conn:
         assert conn.execute("SELECT COUNT(*) FROM calls").fetchone()[0] == 0
 
 
@@ -770,7 +771,7 @@ def test_recording_survives_a_rollup_table_missing_a_measure_column(tmp_path):
     assertion that matters is that the row is still written.
     """
     _seeded_store(tmp_path)
-    with sqlite3.connect(tmp_path / "analytics.db") as conn:
+    with closing(sqlite3.connect(tmp_path / "analytics.db")) as conn, conn:
         conn.execute("ALTER TABLE session_daily DROP COLUMN c_images")
     reopened = AnalyticsStore(tmp_path / "analytics.db")
     # The batch comes first on purpose: it is what used to be lost, and it is
@@ -780,7 +781,7 @@ def test_recording_survives_a_rollup_table_missing_a_measure_column(tmp_path):
     assert reopened.record_batch([_call(session_id=PARENT, ts_ms=_at(_today(), 9))]) == 1
     assert reopened._has_session_daily is False, "a short table must read as 'no rollup'"
 
-    with sqlite3.connect(tmp_path / "analytics.db") as conn:
+    with closing(sqlite3.connect(tmp_path / "analytics.db")) as conn, conn:
         assert conn.execute("SELECT COUNT(*) FROM calls").fetchone()[0] == len(_fixture_calls()) + 1
     assert reopened.aggregate().calls == len(_fixture_calls()) + 1
     assert reopened.last_aggregate_source == "ledger"
@@ -803,7 +804,7 @@ def test_a_stale_writers_mid_history_rows_refuse_then_heal(tmp_path):
 
     # A row the rollup never saw, on a day the previous pass had already swept.
     hole_day = _day_shift(_today(), -2)
-    with sqlite3.connect(tmp_path / "analytics.db") as conn:
+    with closing(sqlite3.connect(tmp_path / "analytics.db")) as conn, conn:
         conn.execute(
             "INSERT INTO calls (ts_ms, session_id, provider, model_id) VALUES (?, ?, ?, ?)",
             (_at(hole_day, 20), PARENT, "anthropic", "claude"),
@@ -889,9 +890,14 @@ def test_a_zone_change_is_recovered_by_the_rebucket_pass(tmp_path, monkeypatch):
         # through SQLite's backup API rather than ``cp`` because the file is in
         # WAL mode and its newest commits live in the -wal sidecar.
         ledger_only = tmp_path / "ledger-only.db"
-        with sqlite3.connect(tmp_path / "analytics.db") as src, sqlite3.connect(ledger_only) as dst:
+        with (
+            closing(sqlite3.connect(tmp_path / "analytics.db")) as src,
+            src,
+            closing(sqlite3.connect(ledger_only)) as dst,
+            dst,
+        ):
             src.backup(dst)
-        with sqlite3.connect(ledger_only) as conn:
+        with closing(sqlite3.connect(ledger_only)) as conn, conn:
             conn.execute("DROP TABLE session_daily")
             conn.execute("DROP TABLE session_daily_meta")
         plain = AnalyticsStore(ledger_only)
@@ -968,7 +974,7 @@ def test_an_upgrade_launch_refuses_for_coverage_not_for_a_zone_it_never_set(
     honest reason is that no day is covered yet.
     """
     _seeded_store(tmp_path)
-    with sqlite3.connect(tmp_path / "analytics.db") as conn:
+    with closing(sqlite3.connect(tmp_path / "analytics.db")) as conn, conn:
         conn.execute("DELETE FROM session_daily")
         conn.execute("DELETE FROM session_daily_meta")
     store = AnalyticsStore(tmp_path / "analytics.db")

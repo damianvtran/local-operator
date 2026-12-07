@@ -1,0 +1,4 @@
+$ ledger.py append --dry-run (expected history dc8232badea0d477c9b890014a730ffbd10e0655a6316c94b92454e365061449)
+i18n/audit-history/ru/cli.install_help.json
+
+exit 0

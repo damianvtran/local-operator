@@ -13,6 +13,7 @@ import itertools
 import json
 import logging
 import os
+import re
 import threading
 import time
 import uuid
@@ -48,7 +49,11 @@ from pydantic import (
     model_serializer,
     model_validator,
 )
-from pydantic_core import PydanticSerializationError, to_jsonable_python
+from pydantic_core import (
+    PydanticSerializationError,
+    PydanticUndefined,
+    to_jsonable_python,
+)
 
 from local_operator.harness.intent import ACTIVITY_RESPONDING, ACTIVITY_THINKING
 from local_operator.harness.jobs import TRAJECTORY_SEQ_KEY as _TRAJECTORY_SEQ_KEY
@@ -84,6 +89,7 @@ from local_operator.session.channel_spend import (
     combine,
 )
 from local_operator.session.history_window import DisplayHistoryWindow
+from local_operator.session.runtime.inline_ui_egress import InlineUiEvents
 from local_operator.session.runtime.types import RUNNING_SUBAGENT_STATUSES
 from local_operator.session.spend import (
     SessionSpend,
@@ -1162,6 +1168,15 @@ _FRONTEND_LOCAL_SLASHES = {
     # on the runtime's host where nobody is sitting.
     "fork",
     "theme",
+    # The transcript layout is a standing preference written to THIS machine's
+    # config.yml (`display.transcript_display`) and painted by THIS terminal, so
+    # it is `/theme`'s rule exactly: routed to a runtime it would persist a
+    # default governing a host the user is not sitting at, and the fold it
+    # changes is drawn here. (Slice 1 registered the command and the setting but
+    # left the scope at the default, which advertised it as authoritative and
+    # made the runtime's dispatcher the one thing expected to answer it —
+    # `test_the_runtime_dispatches_every_slash_command_it_advertises` caught it.)
+    "transcript",
     # The settings page reads and writes THIS machine's config.yml, exactly
     # like `/theme` and `/search` above it. Routed to the runtime it would open
     # against the runtime's config and persist a default governing a machine the
@@ -1177,6 +1192,14 @@ _FRONTEND_LOCAL_SLASHES = {
     # list the runtime host's PR ledger while the user is looking at this
     # screen — `/import`'s wrong-machine answer, with nothing written.
     "review",
+    # `/ask` moves the ask list THIS terminal is drawing — it puts that list's
+    # cursor on a row, drops the fleet scope for this conversation's, switches
+    # the All filter, and paints the receipt beside it. There is no equivalent
+    # on the runtime: routed there it would move a cursor in a list nobody is
+    # looking at and answer with a notice on a screen that has no terminal
+    # under it. Same argument `/keys` and `/view` make — the surface is here,
+    # so the command is here.
+    "ask",
     # Reads and WRITES THIS process's live wake scheduler: the rows are the
     # ones this terminal's runtime armed, and `set_wake_schedules` re-arms them
     # here. Routed to a follower's runtime it would list and rewrite wakes on
@@ -1373,6 +1396,19 @@ _FRONTEND_LOCAL_SLASHES = {
     # also what keeps it out of `serving.py::_slash_result`, exactly as the
     # `/notifications` clause above states the rule.
     "aida",
+    # FRONTEND-LOCAL because `/guard` is a MODAL SCREEN this terminal draws and
+    # answers (consent prompt, draft-report send/discard, the Team card), and
+    # every fact on it is read from THIS machine's config root
+    # (`guard.surface.org_states(config_dir())`, `GuardReports(root)`). Routed to
+    # a runtime there is no screen to open, and it would describe the runtime
+    # host's consent state while the badge beside the composer paints this one.
+    # The BACKEND enforces consent regardless of surface; the desktop and phone
+    # reach the same state through the settings API (the desktop's entry is the
+    # approvals panel), so withholding the command from the phone's sheet loses
+    # no capability. Also what keeps it out of `serving.py::_slash_result`: an
+    # entry not in this set is advertised `authoritative_session`, which
+    # `test_capability_surface.py` fails unless the runtime dispatches it.
+    "guard",
 }
 # Bare ``/mcp`` renders the canonical server list locally, but its grant
 # subcommands mutate OAuth state that lives on the authoritative runtime — the
@@ -1962,8 +1998,40 @@ class _FrozenMapping(tuple[tuple[str, Any], ...]):
 Mapping.register(_FrozenMapping)  # type: ignore[attr-defined]
 
 
+# Fast-path exact-type sets for recursive freezing/thawing/detaching. Checking
+# `type(v) in ...` avoids expensive `abc.__subclasscheck__` walks on every
+# primitive/dict/list inside busy 200-job / 5,000-row attach frames.
+_ATOMIC_FREEZE_TYPES: Final[frozenset[type[Any]]] = frozenset({str, int, float, bool, bytes})
+_LIVE_ROW_COST_ENCODER = json.JSONEncoder(default=str).encode
+_ASCII_JSON_ESCAPE_RE = re.compile(r'[\x00-\x1f\x7f"\\]')
+
+
 def _freeze_value(value: Any) -> Any:
-    if value is None or isinstance(value, (str, int, float, bool, bytes)):
+    value_type = type(value)
+    if value is None or value_type in _ATOMIC_FREEZE_TYPES:
+        return value
+    if (
+        value_type is _FrozenSequence
+        or value_type is _FrozenMapping
+        or value_type is _FrozenUsage
+        or value_type is _FrozenFrontendUsage
+    ):
+        return value
+    if value_type is dict:
+        if all(type(key) is str for key in value):
+            return tuple.__new__(
+                _FrozenMapping, tuple((key, _freeze_value(item)) for key, item in value.items())
+            )
+        return _FrozenMapping({str(key): _freeze_value(item) for key, item in value.items()})
+    if value_type is list:
+        return tuple.__new__(_FrozenSequence, tuple(_freeze_value(item) for item in value))
+    if value_type is tuple:
+        return tuple(_freeze_value(item) for item in value)
+    if value_type is FrontendUsage:
+        return _freeze_frontend_usage(value)
+    if value_type is Usage:
+        return _freeze_usage(value)
+    if isinstance(value, (str, int, float, bool, bytes)):
         return value
     if isinstance(value, (_FrozenSequence, _FrozenMapping)):
         return value
@@ -2009,6 +2077,71 @@ def _freeze_value(value: Any) -> Any:
     if serialized is value:
         raise TypeError(f"unsupported canonical frontend value: {type(value).__qualname__}")
     return _freeze_value(serialized)
+
+
+def _freeze_detached_value(value: Any) -> Any:
+    """Like :func:`_freeze_value`, but always clones owning Pydantic usage shells.
+
+    Kept separate from :func:`_freeze_value` so the module-global 1-arg
+    ``_freeze_value`` / ``_freeze_usage`` contracts (and their test spies) stay
+    unchanged.
+    """
+    value_type = type(value)
+    if (
+        value is None
+        or value_type in _ATOMIC_FREEZE_TYPES
+        or value_type is _FrozenSequence
+        or value_type is _FrozenMapping
+    ):
+        return value
+    if value_type is _FrozenUsage:
+        return _clone_frozen_usage(value, _FrozenUsage, detach=True, preserve_private=True)
+    if value_type is _FrozenFrontendUsage:
+        return _clone_frozen_usage(value, _FrozenFrontendUsage, detach=True, preserve_private=True)
+    if value_type is dict:
+        if all(type(key) is str for key in value):
+            return tuple.__new__(
+                _FrozenMapping,
+                tuple((key, _freeze_detached_value(item)) for key, item in value.items()),
+            )
+        return _FrozenMapping(
+            {str(key): _freeze_detached_value(item) for key, item in value.items()}
+        )
+    if value_type is list:
+        return tuple.__new__(_FrozenSequence, tuple(_freeze_detached_value(item) for item in value))
+    if value_type is tuple:
+        return tuple(_freeze_detached_value(item) for item in value)
+    if value_type is FrontendUsage:
+        return _freeze_detached_frontend_usage(value)
+    if value_type is Usage:
+        return _freeze_detached_usage(value)
+    if isinstance(value, (str, int, float, bool, bytes)):
+        return value
+    if isinstance(value, (_FrozenSequence, _FrozenMapping)):
+        return value
+    if isinstance(value, FrontendUsage):
+        return _freeze_detached_frontend_usage(value)
+    if isinstance(value, Usage):
+        return _freeze_detached_usage(value)
+    if isinstance(value, BaseModel):
+        return _freeze_detached_value(value.model_dump(mode="python"))
+    if isinstance(value, MutableMapping):
+        return _FrozenMapping(
+            {str(key): _freeze_detached_value(item) for key, item in value.items()}
+        )
+    if isinstance(value, bytearray):
+        return bytes(value)
+    if isinstance(value, memoryview):
+        return bytes(value)
+    if isinstance(value, (MutableSequence, deque)):
+        return _FrozenSequence(_freeze_detached_value(item) for item in value)
+    if isinstance(value, MutableSet):
+        return frozenset(_freeze_detached_value(item) for item in value)
+    if isinstance(value, tuple):
+        return tuple(_freeze_detached_value(item) for item in value)
+    if isinstance(value, frozenset):
+        return frozenset(_freeze_detached_value(item) for item in value)
+    return _freeze_value(value)
 
 
 def _is_frozen_value(value: Any) -> bool:
@@ -2143,6 +2276,15 @@ def _freeze_rows(rows: Iterable[Any]) -> _FrozenSequence:
 
 def _wire_value(value: Any) -> Any:
     """Return ordinary JSON containers at the serialization boundary only."""
+    value_type = type(value)
+    if value is None or value_type in _ATOMIC_FREEZE_TYPES:
+        return value
+    if value_type is _FrozenSequence:
+        return [_wire_value(item) for item in value]
+    if value_type is _FrozenMapping:
+        return {key: _wire_value(item) for key, item in tuple.__iter__(value)}
+    if value_type is tuple:
+        return [_wire_value(item) for item in value]
     if isinstance(value, _FrozenSequence):
         return [_wire_value(item) for item in value]
     if isinstance(value, _FrozenMapping):
@@ -3099,6 +3241,36 @@ def _freeze_job(job: "JobState") -> "JobState":
     return frozen
 
 
+def _freeze_detached_job(job: "JobState") -> "JobState":
+    """Freeze ``job`` into canonical form while guaranteeing brand-new Pydantic shells.
+
+    Used by :func:`freeze_new_store_state` (and ``FrontendStateStore._freeze_for_install``)
+    so installing a caller-owned state — including one derived from ``store.state`` or
+    carrying already-frozen ``JobState`` / ``_FrozenUsage`` shells — never shares an
+    owning Pydantic instance with the caller, while still sharing immutable retained
+    trajectory wrappers.
+    """
+    if _is_frozen_job(job):
+        detached = _public_job(job)
+        _mark_frozen_job(detached)
+        return detached
+    values = {
+        name: _freeze_detached_value(value)
+        for name, value in job.__dict__.items()
+        if name not in {"usage", "descendant_usage"}
+    }
+    values["usage"] = _freeze_detached_usage(job.usage) if job.usage is not None else None
+    values["descendant_usage"] = tuple.__new__(
+        _FrozenSequence,
+        tuple(_freeze_detached_frontend_usage(component) for component in job.descendant_usage),
+    )
+    for name, value in (job.model_extra or {}).items():
+        values[name] = _freeze_detached_value(value)
+    frozen = job.model_copy(update=values)
+    _mark_frozen_job(frozen)
+    return frozen
+
+
 #: Context key for the sync-frame dump, read by
 #: :meth:`JobState._serialize_frozen_values`: its presence serves the retained
 #: trajectory as an empty list instead of thawing it. A serialization context is
@@ -3289,6 +3461,18 @@ class JobState(BaseModel):
     # Child plans are detail payloads, not roster metadata. None is unavailable;
     # an empty list is an authoritative clear and must never restore a stale plan.
     todos: list[dict[str, Any]] | None = None
+    #: The subagent composer's live facts (docs/SUBAGENT_COMPOSER.md §3.5):
+    #: whether the child is mid-provider-call, how many operator/parent steers
+    #: sit on its queue, whether a send lands WITHOUT ``resume`` (live or
+    #: pending), and whether it is paused (resumable). Three booleans and one
+    #: int per row — measured +3,850 B for 50 rows (77 B/row; the whole 50-row
+    #: roster is 41.5 kB, 3.96% of the 1 MiB socket line).
+    #: Stamped by ``_with_lineage`` from comms; a runtime that predates them
+    #: leaves the defaults, which read as "not accepting input".
+    streaming: bool = False
+    queued_steers: int = 0
+    input_ready: bool = False
+    paused: bool = False
 
     @model_validator(mode="before")
     @classmethod
@@ -3579,19 +3763,152 @@ class _FrozenFrontendUsage(FrontendUsage):
 
 
 def _thaw_model(value: BaseModel) -> BaseModel:
-    mutable = value.model_copy(
-        update={name: _wire_value(item) for name, item in value.__dict__.items()}
-    )
-    if value.model_extra:
-        mutable.__pydantic_extra__ = {
-            name: _wire_value(item) for name, item in value.model_extra.items()
-        }
+    updates: dict[str, Any] = {}
+    for name, item in value.__dict__.items():
+        wired = _wire_value(item)
+        if wired is not item:
+            updates[name] = wired
+    extra = value.model_extra
+    new_extra: dict[str, Any] | None = None
+    if extra:
+        changed_extra = False
+        candidate_extra: dict[str, Any] = {}
+        for name, item in extra.items():
+            wired = _wire_value(item)
+            if wired is not item:
+                changed_extra = True
+            candidate_extra[name] = wired
+        if changed_extra:
+            new_extra = candidate_extra
+    if not updates and new_extra is None:
+        return value
+    mutable = value.model_copy(update=updates)
+    if new_extra is not None:
+        mutable.__pydantic_extra__ = new_extra
     return mutable
+
+
+_EMPTY_FROZEN_SEQUENCE: Final[_FrozenSequence] = _FrozenSequence(())
+_FROZEN_USAGE_ALL_ATOMIC_PRIVATES: Final[bool] = all(
+    attr.default_factory is None
+    and (attr.default is None or type(attr.default) in _ATOMIC_FREEZE_TYPES)
+    for cls in (_FrozenUsage, _FrozenFrontendUsage)
+    for attr in cls.__private_attributes__.values()
+)
+_FROZEN_USAGE_PRIVATE_DEFAULTS: Final[
+    dict[type[_FrozenUsage] | type[_FrozenFrontendUsage], dict[str, Any]]
+] = (
+    {
+        cls: {name: attr.default for name, attr in cls.__private_attributes__.items()}
+        for cls in (_FrozenUsage, _FrozenFrontendUsage)
+    }
+    if _FROZEN_USAGE_ALL_ATOMIC_PRIVATES
+    else {}
+)
+
+
+def _clone_frozen_usage(
+    value: Usage,
+    target_cls: type[_FrozenUsage] | type[_FrozenFrontendUsage],
+    *,
+    detach: bool = False,
+    preserve_private: bool = False,
+) -> Any:
+    """Fast exact-type constructor for ``_FrozenUsage`` / ``_FrozenFrontendUsage``.
+
+    Avoids Pydantic's ``model_validate`` / ``model_construct`` +
+    ``init_private_attributes`` overhead across tens of thousands of receipt
+    components while freezing every non-atomic field and preserving
+    ``model_fields_set`` and private-attribute defaults identically.
+    """
+    obj = object.__new__(target_cls)
+    src_dict = value.__dict__
+    new_dict = src_dict.copy()
+    freeze_item = _freeze_detached_value if detach else _freeze_value
+    for name, item in src_dict.items():
+        if item is not None and type(item) not in _ATOMIC_FREEZE_TYPES:
+            if name == "cost_components":
+                if not item:
+                    new_dict[name] = _EMPTY_FROZEN_SEQUENCE
+                elif detach:
+                    new_dict[name] = tuple.__new__(
+                        _FrozenSequence,
+                        tuple(_freeze_detached_value(component) for component in item),
+                    )
+                else:
+                    new_dict[name] = _freeze_value(item)
+            else:
+                new_dict[name] = freeze_item(item)
+    object.__setattr__(obj, "__dict__", new_dict)
+    extras = value.__pydantic_extra__
+    object.__setattr__(
+        obj,
+        "__pydantic_extra__",
+        {name: freeze_item(item) for name, item in extras.items()} if extras else {},
+    )
+    object.__setattr__(obj, "__pydantic_fields_set__", set(value.__pydantic_fields_set__))
+    if preserve_private:
+        priv = value.__pydantic_private__
+        object.__setattr__(
+            obj,
+            "__pydantic_private__",
+            {name: _detach_safe(item) for name, item in priv.items()} if priv is not None else None,
+        )
+    elif _FROZEN_USAGE_ALL_ATOMIC_PRIVATES:
+        object.__setattr__(
+            obj, "__pydantic_private__", _FROZEN_USAGE_PRIVATE_DEFAULTS[target_cls].copy()
+        )
+    else:  # pragma: no cover — fallback if a future PrivateAttr uses default_factory/no default
+        priv_defaults: dict[str, Any] = {}
+        for name, attr in target_cls.__private_attributes__.items():
+            if attr.default_factory is not None:
+                priv_defaults[name] = attr.default_factory()  # type: ignore[call-arg]
+            elif attr.default is not PydanticUndefined:
+                priv_defaults[name] = copy.deepcopy(attr.default)
+        object.__setattr__(obj, "__pydantic_private__", priv_defaults)
+    return obj
+
+
+def _clone_frozen_usage_shell(value: _FrozenUsage | _FrozenFrontendUsage) -> Any:
+    """Clone an already-frozen usage shell without sharing owning models or mutable values."""
+    obj = object.__new__(type(value))
+    new_dict: dict[str, Any] = {}
+    for name, item in value.__dict__.items():
+        item_type = type(item)
+        if item is None or item_type in _ATOMIC_FREEZE_TYPES or item_type is _FrozenMapping:
+            new_dict[name] = item
+        elif item_type is _FrozenSequence:
+            if name == "cost_components" and item:
+                new_dict[name] = tuple.__new__(
+                    _FrozenSequence,
+                    tuple(_detach_value(component) for component in item),
+                )
+            else:
+                new_dict[name] = item
+        else:
+            new_dict[name] = _detach_value(item)
+    object.__setattr__(obj, "__dict__", new_dict)
+    extras = value.__pydantic_extra__
+    object.__setattr__(
+        obj,
+        "__pydantic_extra__",
+        {name: _detach_value(item) for name, item in extras.items()} if extras else {},
+    )
+    object.__setattr__(obj, "__pydantic_fields_set__", set(value.__pydantic_fields_set__))
+    priv = value.__pydantic_private__
+    object.__setattr__(
+        obj,
+        "__pydantic_private__",
+        {name: _detach_value(item) for name, item in priv.items()} if priv is not None else None,
+    )
+    return obj
 
 
 def _freeze_usage(value: Usage) -> _FrozenUsage:
     if isinstance(value, _FrozenUsage):
         return value
+    if type(value) is Usage:
+        return _clone_frozen_usage(value, _FrozenUsage)
     frozen = _FrozenUsage.model_validate(value.model_dump(mode="python"))
     updates = {name: _freeze_value(item) for name, item in frozen.__dict__.items()}
     for name, item in (frozen.model_extra or {}).items():
@@ -3599,13 +3916,43 @@ def _freeze_usage(value: Usage) -> _FrozenUsage:
     return frozen.model_copy(update=updates)
 
 
+def _freeze_detached_usage(value: Usage) -> _FrozenUsage:
+    if type(value) is _FrozenUsage:
+        return _clone_frozen_usage(value, _FrozenUsage, detach=True, preserve_private=True)
+    if isinstance(value, _FrozenUsage):
+        return copy.deepcopy(value)
+    if type(value) is Usage:
+        return _clone_frozen_usage(value, _FrozenUsage, detach=True)
+    frozen = _FrozenUsage.model_validate(value.model_dump(mode="python"))
+    updates = {name: _freeze_detached_value(item) for name, item in frozen.__dict__.items()}
+    for name, item in (frozen.model_extra or {}).items():
+        updates[name] = _freeze_detached_value(item)
+    return frozen.model_copy(update=updates)
+
+
 def _freeze_frontend_usage(value: FrontendUsage) -> _FrozenFrontendUsage:
     if isinstance(value, _FrozenFrontendUsage):
         return value
+    if type(value) is FrontendUsage:
+        return _clone_frozen_usage(value, _FrozenFrontendUsage)
     frozen = _FrozenFrontendUsage.model_validate(value.model_dump(mode="python"))
     updates = {name: _freeze_value(item) for name, item in frozen.__dict__.items()}
     for name, item in (frozen.model_extra or {}).items():
         updates[name] = _freeze_value(item)
+    return frozen.model_copy(update=updates)
+
+
+def _freeze_detached_frontend_usage(value: FrontendUsage) -> _FrozenFrontendUsage:
+    if type(value) is _FrozenFrontendUsage:
+        return _clone_frozen_usage(value, _FrozenFrontendUsage, detach=True, preserve_private=True)
+    if isinstance(value, _FrozenFrontendUsage):
+        return copy.deepcopy(value)
+    if type(value) is FrontendUsage:
+        return _clone_frozen_usage(value, _FrozenFrontendUsage, detach=True)
+    frozen = _FrozenFrontendUsage.model_validate(value.model_dump(mode="python"))
+    updates = {name: _freeze_detached_value(item) for name, item in frozen.__dict__.items()}
+    for name, item in (frozen.model_extra or {}).items():
+        updates[name] = _freeze_detached_value(item)
     return frozen.model_copy(update=updates)
 
 
@@ -3775,6 +4122,9 @@ class FrontendSessionState(BaseModel):
 
     model_config = ConfigDict(extra="allow")
 
+    # Owned by the same immutable cut as live_events; never in a generic dump.
+    _live_inline_ui: dict[str, Any] | None = PrivateAttr(default=None)
+
     state_version: int = FRONTEND_STATE_VERSION
     session_id: str
     epoch: str
@@ -3874,6 +4224,16 @@ class FrontendSessionState(BaseModel):
     #: refused and OFF for one it served (review M3 / UX U3), so the field now
     #: carries the setting the user sees, from ``command.saver_state``.
     saver_on: bool = False
+    #: The LIVE tool-approval gate of the owning runtime: ``"auto"``, ``"ask"``,
+    #: or ``""`` when no runtime gate has stated one (a facade with no serving
+    #: handle, an old owner). Canonical rather than derived because the gate
+    #: (``ServingSessionHandle._auto_approve``) lives in the owner process: the
+    #: desktop's ``/approvals`` picker and composer mode chip read it through
+    #: ``command-entities?command=approvals`` and had nothing to show (PR #4558
+    #: review X1). Published from the handle's ``_notify`` seam, which follows
+    #: every gate mutation, so it cannot lag a switch. Empty means UNKNOWN —
+    #: never read it as ``ask``.
+    approval_mode: str = ""
     #: The session's own tri-state override (``None`` follows the global setting
     #: and the agent's pin), so a surface can say WHY Saver is on or off.
     last_usage: FrontendUsage | None = None
@@ -4183,6 +4543,99 @@ def _freeze_state_jobs(
     return state.model_copy(update={"jobs": _FrozenSequence(jobs)})
 
 
+def _detach_value(value: Any) -> Any:
+    """Fast deep-copy for JSON-like containers and Usage models without memo overhead.
+
+    Preserves exact caller-mutation isolation (identical to ``copy.deepcopy``)
+    while avoiding Python's generic memo/``id()``/``_keep_alive`` bookkeeping
+    across thousands of primitives, catalogue dicts, and ``FrontendUsage`` rows.
+    """
+    value_type = type(value)
+    if (
+        value is None
+        or value_type in _ATOMIC_FREEZE_TYPES
+        or value_type is _FrozenSequence
+        or value_type is _FrozenMapping
+    ):
+        return value
+    if value_type is _FrozenUsage or value_type is _FrozenFrontendUsage:
+        return _clone_frozen_usage_shell(value)
+    if value_type is dict:
+        return {
+            (key if type(key) is str else _detach_value(key)): _detach_value(item)
+            for key, item in value.items()
+        }
+    if value_type is list:
+        return [_detach_value(item) for item in value]
+    if value_type is tuple:
+        return tuple(_detach_value(item) for item in value)
+    if value_type is FrontendUsage or value_type is Usage:
+        copied = object.__new__(value_type)
+        object.__setattr__(
+            copied,
+            "__dict__",
+            {name: _detach_value(item) for name, item in value.__dict__.items()},
+        )
+        extras = value.__pydantic_extra__
+        object.__setattr__(
+            copied,
+            "__pydantic_extra__",
+            _detach_value(extras) if extras is not None else None,
+        )
+        object.__setattr__(copied, "__pydantic_fields_set__", set(value.__pydantic_fields_set__))
+        priv = value.__pydantic_private__
+        object.__setattr__(
+            copied,
+            "__pydantic_private__",
+            _detach_value(priv) if priv is not None else None,
+        )
+        return copied
+    return copy.deepcopy(value)
+
+
+def _detach_safe(value: Any) -> Any:
+    """Detach ``value`` fast, falling back to ``copy.deepcopy`` on cyclic graphs."""
+    try:
+        return _detach_value(value)
+    except RecursionError:
+        return copy.deepcopy(value)
+
+
+def _detach_state_with_jobs(
+    state: FrontendSessionState, *, jobs: _FrozenSequence
+) -> FrontendSessionState:
+    """Deep-copy all non-``jobs`` fields of ``state`` and install ``jobs`` in one pass.
+
+    Preserves ``state.__pydantic_fields_set__`` (plus ``"jobs"``, matching
+    ``state.model_copy(deep=True).model_copy(update={"jobs": jobs})``) so
+    ``model_dump(exclude_unset=True)`` stays identical.
+    """
+    detached_fields: dict[str, Any] = {}
+    for name, item in state.__dict__.items():
+        if name == "jobs":
+            detached_fields["jobs"] = jobs
+        else:
+            detached_fields[name] = _detach_safe(item)
+    copied = object.__new__(type(state))
+    object.__setattr__(copied, "__dict__", detached_fields)
+    extras = state.__pydantic_extra__
+    object.__setattr__(
+        copied,
+        "__pydantic_extra__",
+        _detach_safe(extras) if extras is not None else None,
+    )
+    object.__setattr__(
+        copied, "__pydantic_fields_set__", set(state.__pydantic_fields_set__) | {"jobs"}
+    )
+    priv = state.__pydantic_private__
+    object.__setattr__(
+        copied,
+        "__pydantic_private__",
+        _detach_safe(priv) if priv is not None else None,
+    )
+    return copied
+
+
 def freeze_new_store_state(state: FrontendSessionState) -> FrontendSessionState:
     """The canonical object a NEW :class:`FrontendStateStore` holds for ``state``.
 
@@ -4191,8 +4644,15 @@ def freeze_new_store_state(state: FrontendSessionState) -> FrontendSessionState:
     result to ``FrontendStateStore(state, frozen=...)``, provided nothing else
     holds ``state`` while the worker reads it (the desktop's cold open builds
     ``state`` locally and publishes nothing until the store exists).
+
+    ``jobs`` is frozen and detached in a single pass rather than deep-copied
+    first and re-frozen immediately afterward, and JSON/``Usage`` collections
+    use fast type-dispatched detaching rather than generic ``copy.deepcopy``.
     """
-    return _freeze_state_jobs(state.model_copy(deep=True))
+    return _detach_state_with_jobs(
+        state,
+        jobs=tuple.__new__(_FrozenSequence, tuple(_freeze_detached_job(job) for job in state.jobs)),
+    )
 
 
 def _freeze_retained_rows(rows: Iterable[Any]) -> _FrozenSequence:
@@ -4385,21 +4845,29 @@ class _FollowerTrajectoryWindows:
         self._by_job[job_id] = _FollowerRowWindow(rows, rows[-1])
 
 
+def _clone_public_model(value: Any) -> Any:
+    value_type = type(value)
+    if value_type is _FrozenUsage or value_type is _FrozenFrontendUsage:
+        return _detach_safe(value)
+    if isinstance(value, BaseModel):
+        return copy.deepcopy(value)
+    return value
+
+
 def _public_job(job: JobState) -> JobState:
     """Detach every owning model while sharing immutable retained payloads."""
     values = {
-        name: copy.deepcopy(value) if isinstance(value, BaseModel) else value
+        name: _clone_public_model(value)
         for name, value in job.__dict__.items()
         if name != "descendant_usage"
     }
-    values["descendant_usage"] = _FrozenSequence(
-        copy.deepcopy(component) for component in job.descendant_usage
+    values["descendant_usage"] = tuple.__new__(
+        _FrozenSequence, tuple(_clone_public_model(component) for component in job.descendant_usage)
     )
     detached = job.model_copy(update=values)
     if job.model_extra:
         detached.__pydantic_extra__ = {
-            name: copy.deepcopy(value) if isinstance(value, BaseModel) else value
-            for name, value in job.model_extra.items()
+            name: _clone_public_model(value) for name, value in job.model_extra.items()
         }
     return detached
 
@@ -4608,7 +5076,7 @@ def job_trajectory_wire_value(rows: Any) -> list[dict[str, Any]]:
     return [_wire_value(row) for row in (rows or ())]
 
 
-def sync_wire_payload(sync: FrontendSync) -> dict[str, Any]:
+def sync_wire_payload(sync: FrontendSync, *, inline_ui_capable: bool = False) -> dict[str, Any]:
     """Serialize one attach snapshot with job trajectories left OUT.
 
     The runtime's socket refuses a line over ``server._MAX_LINE_BYTES`` (1 MiB),
@@ -4715,8 +5183,38 @@ def sync_wire_payload(sync: FrontendSync) -> dict[str, Any]:
         _bound_model_catalogue_in_place(payload, snapshot)
         _bound_peer_cycle_display_in_place(snapshot, payload=payload)
         _yield_spend_channels_when_the_frame_has_no_room(payload, snapshot)
-        _yield_asks_when_the_frame_has_no_room(snapshot, payload)
+        # The diagnostic receipt tail gives way BEFORE the ask list, never
+        # after it: the receipts are a capped newest-wins diagnostic copy whose
+        # authoritative totals live elsewhere, while an ask is the one thing on
+        # this frame the user must act on. The trim was appended after the ask
+        # yield when it was added (#3251) and that order dropped a ~1.5 KB ask
+        # to save bytes the receipt tail then gave up anyway: a busy owner's
+        # frame (315 jobs, a 257 KB display page, a 58 KB in-flight seed)
+        # shipped with `asks`/`asks_open` yielded beside the ask-kind
+        # `pending_gate` mirror, so the desktop drew the legacy dock for a
+        # remote ask instead of the Asks panel.
         _bound_usage_diagnostics_in_place(payload, snapshot)
+        _yield_asks_when_the_frame_has_no_room(snapshot, payload)
+        # The inline UI sidecar attaches LAST, after every yield above: it is
+        # an optional enrichment of a live row whose prose already rides the
+        # frame, so it may only spend the room the frame has left. Attaching it
+        # before the ask yield would let a widget payload push an ask the user
+        # must answer off the frame. If it does not fit, it is dropped and the
+        # client renders the prose fallback until the final message carries it.
+        sidecar = sync.snapshot._live_inline_ui if inline_ui_capable else None
+        if sidecar:
+            for event in snapshot.get("live_events", []):
+                if (
+                    isinstance(event, dict)
+                    and event.get("type") == "message_update"
+                    and isinstance(message := event.get("message"), dict)
+                    and isinstance(message_id := message.get("id"), str)
+                    and message_id in sidecar["messages"]
+                ):
+                    event["inline_ui"] = copy.deepcopy(sidecar)
+                    if _frame_line_bytes(payload) > _MODEL_CATALOGUE_LINE_LIMIT:
+                        event.pop("inline_ui")
+                    break
     return payload
 
 
@@ -4747,7 +5245,8 @@ def _bound_usage_diagnostics_in_place(payload: dict[str, Any], snapshot: dict[st
 def _yield_asks_when_the_frame_has_no_room(
     snapshot: dict[str, Any], payload: dict[str, Any]
 ) -> None:
-    """Drop the ask list entirely when the frame it rides is already full.
+    """Drop ask rows — tails, then the head — when the frame it rides is already
+    full, and the ``asks_open`` tally only if even that cannot pay.
 
     THE LAST-RESORT YIELD, and the reason it is needed rather than a smaller
     constant: the attach frame has essentially no slack at the all-maximum shape
@@ -4770,27 +5269,66 @@ def _yield_asks_when_the_frame_has_no_room(
     everything available, and this is the last field to give way — the same
     ordering rule the goal record follows, one step further down.
 
-    THE ONE PLACE THE TALLY YIELDS WITH THE ROWS (the WIRE FIX's documented
-    residual): every earlier bound keeps ``asks_open`` even when it drops every
-    row (``_bound_asks_in_place``), and this site is reserved for the frame that
-    cannot afford even the ~30 B tally — the all-maximum shape the line cap
-    refuses. A client losing the capability signal HERE loses it to a frame
-    that cannot carry anything (a re-sync restores it), which is why the yield
-    pops all three keys together: the frame must not claim a clip it cannot
-    describe (``asks_truncated`` goes with the rows), and it is NOT a claim
-    about the FEATURE: ``N2``'s gate is the publisher's (the flag and a host
-    that can show an ask), and the cross-session aggregate route carries the
-    view that a frame this full cannot.
+    IT YIELDS IN STEPS, SMALLEST LOSS FIRST, re-measuring after each, because
+    the ask the user must answer is worth more than any byte the frame could
+    otherwise keep and an all-or-nothing yield threw the head ask away to save
+    the tail's bytes:
+
+    1. the TAIL goes and the HEAD row stays whole (``asks_truncated`` says the
+       list is a prefix) — the rule :func:`bound_ask_rows` applies to the
+       text budget, extended to the frame. Unlike that bound, the head does
+       NOT always survive here: a lone head that cannot fit goes at step 2
+       (with one row, step 1 has no tail to drop). While a row rides, an
+       ask-kind ``pending_gate`` mirror is suppressed by the client in
+       favour of the Asks panel, which is the surface that can answer a
+       remote ask;
+    2. the rows go and the TALLY stays — the same absence form
+       :func:`_bound_asks_in_place` ships (``asks_open`` is the capability
+       signal; ``asks_truncated`` goes with the rows it describes).
+       RESIDUAL BAND, not covered by this step: ``asks_open`` is core's
+       capability signal, but the shipped desktop client suppresses the
+       ask-kind ``pending_gate`` mirror on the ROWS only (local-operator-ui
+       ``ask-queue.ts`` ``sessionAsks`` returns null unless ``asks`` is an
+       array), so a frame that lands here still draws the legacy dock, which
+       cannot answer a remote ask. Because the receipt tail is trimmed first,
+       this band is only a frame over the line by MORE than the whole tail
+       can pay (~60 KB at the 200-row ``USAGE_COMPONENT_CAP``). Core cannot
+       close it alone — popping the mirror with the rows would leave the ask
+       with no answering surface — so the fix is UI-side: suppress on rows OR
+       tally and render from the aggregate ``GET /v1/desktop/asks``;
+    3. only then the tally goes too.
+
+    STEP 3 IS THE ONE PLACE THE TALLY YIELDS WITH THE ROWS (the WIRE FIX's
+    documented residual): every earlier bound keeps ``asks_open`` even when it
+    drops every row, and this step is reserved for the frame that cannot
+    afford even the ~20 B tally — the all-maximum shape the line cap refuses.
+    A client losing the capability signal HERE loses it to a frame that cannot
+    carry anything (a re-sync restores it), and it is NOT a claim about the
+    FEATURE: ``N2``'s gate is the publisher's (the flag and a host that can
+    show an ask), and the cross-session aggregate route carries the view that a
+    frame this full cannot.
     """
-    if not snapshot.get("asks"):
+    rows = snapshot.get("asks")
+    if not rows:
         return
     if _frame_line_bytes(payload) <= _MODEL_CATALOGUE_LINE_LIMIT:
         return
+    if isinstance(rows, list) and len(rows) > 1:
+        # Step 1. Rows arrive in the fold's order (open first), so the head is
+        # the ask the surface must answer; it is never cut inside (a partial
+        # row is one the queue refuses to accept an answer for).
+        snapshot["asks"] = rows[:1]
+        snapshot["asks_truncated"] = True
+        if _frame_line_bytes(payload) <= _MODEL_CATALOGUE_LINE_LIMIT:
+            return
+    # Step 2. The flag goes with the rows it describes: a frame carrying no list
+    # must not claim one was clipped.
     snapshot.pop("asks", None)
-    snapshot.pop("asks_open", None)
-    # The flag goes with the rows it describes: a frame carrying neither list nor
-    # tally must not claim one was clipped.
     snapshot.pop("asks_truncated", None)
+    if _frame_line_bytes(payload) <= _MODEL_CATALOGUE_LINE_LIMIT:
+        return
+    # Step 3, the documented residual.
+    snapshot.pop("asks_open", None)
 
 
 def _bound_model_catalogue_in_place(payload: dict[str, Any], snapshot: dict[str, Any]) -> None:
@@ -5039,11 +5577,12 @@ def _bound_goal_record_in_place(payload: dict[str, Any], snapshot: dict[str, Any
 #: ``asks_truncated``, and the aggregate routes carry the rest); a partial row
 #: is not. What bounds the BYTES of one huge head row is the frame, not this
 #: function, and each route has its own backstop. On the attach snapshot,
-#: ``_yield_asks_when_the_frame_has_no_room`` drops the asks field (with
-#: ``asks_open``) and says so. On the delta route nothing yields the field
-#: alone: ``fit_frame_for_wire`` → ``relay_frame_or_degraded`` sheds the WHOLE
-#: ``frontend_update`` body — every other change in that delta with it — as a
-#: sequenced ``degraded`` placeholder, and the viewer re-syncs. Either way the
+#: ``_yield_asks_when_the_frame_has_no_room`` yields in steps (tail rows, then
+#: the head row, and the ``asks_open`` tally only last) and says so. On the
+#: delta route nothing yields the field alone: ``fit_frame_for_wire`` →
+#: ``relay_frame_or_degraded`` sheds the WHOLE ``frontend_update`` body —
+#: every other change in that delta with it — as a sequenced ``degraded``
+#: placeholder, and the viewer re-syncs. Either way the
 #: ask stays answerable through the aggregate ``GET /v1/desktop/asks``.
 #:
 #: The ask field's text budget, and the allowance for the TAIL only. Spent in the
@@ -5053,8 +5592,8 @@ def _bound_goal_record_in_place(payload: dict[str, Any], snapshot: dict[str, Any
 #: as from the drop — the surface must have the head ask to answer, and its
 #: bytes must not spend the allowance the tail answers with (see
 #: :func:`bound_ask_rows`). A frame that genuinely cannot carry the list at all
-#: is handled by ``_yield_asks_when_the_frame_has_no_room``, which drops the
-#: whole field and says so rather than shipping something corrupt.
+#: is handled by ``_yield_asks_when_the_frame_has_no_room``, which drops whole
+#: rows (the head last) and says so rather than shipping something corrupt.
 ASK_WIRE_TEXT_BUDGET_CHARS = 6_000
 
 
@@ -5376,6 +5915,70 @@ def _bound_live_events_in_place(snapshot: dict[str, Any]) -> None:
         _bound_live_result_in_place(result, share=share)
 
 
+def _lower_bound_serialized_exceeds(value: Any, limit: int) -> bool:
+    """Return True only when ``len(json.dumps(value, default=str)) > limit`` is certain.
+
+    A pure lower bound: JSON serialization can never shorten a ``str`` (quotes
+    plus any escapes add >= 2 chars), a ``dict`` (braces + keys + colons +
+    separators), or a ``list`` (brackets + elements). Returning True short-
+    circuits serializing multi-hundred-KB payloads whose size already exceeds
+    the target budget; returning False always falls through to exact
+    :func:`_live_row_cost`.
+    """
+    if limit < 0:
+        return True
+    total = 0
+    stack: list[Any] = [value]
+    while stack:
+        cur = stack.pop()
+        cur_type = type(cur)
+        if cur_type is str:
+            total += len(cur) + 2
+        elif cur_type is dict:
+            total += 2
+            n_items = len(cur)
+            if n_items > 1:
+                total += (n_items - 1) * 2
+            for key, item in cur.items():
+                if type(key) is str:
+                    total += len(key) + 4
+                else:
+                    total += 4
+                if total > limit:
+                    return True
+                stack.append(item)
+        elif cur_type is list or cur_type is tuple:
+            total += 2
+            n_items = len(cur)
+            if n_items > 1:
+                total += (n_items - 1) * 2
+            if total > limit:
+                return True
+            stack.extend(cur)
+        elif cur is None or cur is True:
+            total += 4
+        elif cur is False:
+            total += 5
+        elif cur_type is int or cur_type is float:
+            total += 1
+        if total > limit:
+            return True
+    return False
+
+
+def _live_row_cost_exact(value: Any) -> int | None:
+    """Return exact ``len(json.dumps(value, default=str))`` or ``None`` on failure."""
+    try:
+        return len(json.dumps(value))
+    except TypeError:
+        try:
+            return len(_LIVE_ROW_COST_ENCODER(value))
+        except Exception:  # noqa: BLE001 - see _live_row_cost contract
+            return None
+    except Exception:  # noqa: BLE001 - see _live_row_cost contract
+        return None
+
+
 def _live_row_cost(value: Any) -> int:
     """Serialized size of one payload, which is the only honest unit here.
 
@@ -5383,24 +5986,42 @@ def _live_row_cost(value: Any) -> int:
     thought to look at, so a payload under a different key was not "small", it
     was UNMEASURED. Serializing is what makes the budget total.
     """
-    try:
-        return len(json.dumps(value, default=str))
-    except Exception:  # noqa: BLE001 — see below; narrowing this reopens the hole
-        # A payload that will not serialize cannot be sized, so it is treated
-        # as too big to keep rather than waved through unmeasured — the exact
-        # mistake this function exists to stop making.
-        #
-        # Deliberately EVERY exception, not the `TypeError`/`ValueError` that
-        # `json.dumps` documents. `default=str` calls `str()` on whatever it
-        # does not recognise, so the failure mode is the payload's own
-        # `__str__`, which may raise anything at all; a narrower clause lets
-        # that propagate out of `sync_wire_payload` and fail the whole attach
-        # over one unmeasurable block. Unreachable today — rows are built from
-        # `event.model_dump(mode="json")` and are JSON-safe by construction —
-        # but this function's entire contract is that nothing passes it
-        # unmeasured, and a contract with a gap for "raised something
-        # unexpected" is not that contract (round-4 MINOR-1).
+    exact = _live_row_cost_exact(value)
+    if exact is not None:
+        return exact
+    # A payload that will not serialize cannot be sized, so it is treated
+    # as too big to keep rather than waved through unmeasured — the exact
+    # mistake this function exists to stop making.
+    #
+    # Deliberately EVERY exception, not the `TypeError`/`ValueError` that
+    # `json.dumps` documents. `default=str` calls `str()` on whatever it
+    # does not recognise, so the failure mode is the payload's own
+    # `__str__`, which may raise anything at all; a narrower clause lets
+    # that propagate out of `sync_wire_payload` and fail the whole attach
+    # over one unmeasurable block. Unreachable today — rows are built from
+    # `event.model_dump(mode="json")` and are JSON-safe by construction —
+    # but this function's entire contract is that nothing passes it
+    # unmeasured, and a contract with a gap for "raised something
+    # unexpected" is not that contract (round-4 MINOR-1).
+    return LIVE_EVENT_TEXT_FRAME_BUDGET_CHARS + 1
+
+
+def _live_block_cost(block: dict[str, Any]) -> int:
+    """Exact ``_live_row_cost(block)``, avoiding JSON-encoding long plain ASCII text."""
+    text = block.get("text")
+    if (
+        type(text) is str
+        and len(text) > 128
+        and text.isascii()
+        and _ASCII_JSON_ESCAPE_RE.search(text) is None
+    ):
+        probe = dict(block)
+        probe["text"] = ""
+        base_cost = _live_row_cost_exact(probe)
+        if base_cost is not None:
+            return base_cost + len(text)
         return LIVE_EVENT_TEXT_FRAME_BUDGET_CHARS + 1
+    return _live_row_cost(block)
 
 
 def _bound_live_result_in_place(
@@ -5433,14 +6054,18 @@ def _bound_live_result_in_place(
     dropping the row would strand the card live and re-open the
     ``⊘ interrupted`` artefact this retention exists to close.
     """
-    if _live_row_cost(result) <= share:
+    if not _lower_bound_serialized_exceeds(result, share) and _live_row_cost(result) <= share:
         return
     # ``details`` is not rendered on the card at all (``on_tool_ended`` reads
     # it only for the write/edit counters), so an oversized one is pure weight
     # on a frame that must fit. The MCP bridge's ``server_result`` dump reached
     # 2.6 MB across 50 calls.
     details = result.get("details")
-    if details is not None and _live_row_cost(details) > share // 4:
+    details_cap = share // 4
+    if details is not None and (
+        _lower_bound_serialized_exceeds(details, details_cap)
+        or _live_row_cost(details) > details_cap
+    ):
         result["details"] = None
     blocks = [block for block in (result.get("content") or []) if isinstance(block, dict)]
     remaining = share
@@ -5461,7 +6086,11 @@ def _bound_live_result_in_place(
     # needs to know to separate itself from it.
     emitted_text = False
     for block in blocks:
-        cost = _live_row_cost(block)
+        text = block.get("text")
+        if not isinstance(text, str) and _lower_bound_serialized_exceeds(block, remaining):
+            cost = remaining + 1
+        else:
+            cost = _live_block_cost(block)
         if cost <= remaining:
             remaining -= cost
             # Tracked on the UNCLIPPED path too: the common shape is a small
@@ -5469,7 +6098,6 @@ def _bound_live_result_in_place(
             # exactly that caption a marker must separate itself from.
             emitted_text = emitted_text or bool(block.get("text"))
             continue
-        text = block.get("text")
         if isinstance(text, str):
             # Clip in CHARACTERS against the remaining budget, less the fixed
             # overhead of the block's own envelope, so a clipped block lands
@@ -5499,7 +6127,7 @@ def _bound_live_result_in_place(
                 LIVE_EVENT_BLOCK_ELIDED_SEPARATOR + placeholder if emitted_text else placeholder
             )
         emitted_text = emitted_text or bool(block.get("text"))
-        remaining = max(0, remaining - _live_row_cost(block))
+        remaining = max(0, remaining - _live_block_cost(block))
 
 
 def _bound_job_text_in_place(job: dict[str, Any], *, share: int) -> None:
@@ -6906,6 +7534,7 @@ class FrontendStateStore:
         # of a large session, where this copy-and-freeze of a 2,000-job roster
         # was ~0.5 s held on the serving loop (PR #4012, QA round 1, Q1).
         self._state = frozen if frozen is not None else freeze_new_store_state(state)
+        self._inline_ui_seed = InlineUiEvents(sidecars=True)
         self._peer_display_fold: Any = None
         self._peer_display_pending: list[dict[str, Any]] = []
         self._subscribers: list[Callable[[FrontendUpdate], None]] = []
@@ -7077,9 +7706,9 @@ class FrontendStateStore:
         Never share an owning Pydantic instance. Clone the small state/job/usage
         shells while immutable retained payload wrappers remain shared.
         """
-        snapshot = state.model_copy(deep=True)
-        return snapshot.model_copy(
-            update={"jobs": _FrozenSequence(_public_job(job) for job in state.jobs)}
+        return _detach_state_with_jobs(
+            state,
+            jobs=tuple.__new__(_FrozenSequence, tuple(_public_job(job) for job in state.jobs)),
         )
 
     def read_field(self, name: str) -> Any:
@@ -7333,7 +7962,7 @@ class FrontendStateStore:
         sequence-only arms) do not come through here: their whole point is to
         share the frozen sub-objects rather than re-clone them per delta.
         """
-        return _freeze_state_jobs(state.model_copy(deep=True))
+        return freeze_new_store_state(state)
 
     def _install(self, state: FrontendSessionState) -> list[Callable[[FrontendUpdate], None]]:
         """Make a FROZEN state canonical and take its audience: the only lock.
@@ -7517,8 +8146,18 @@ class FrontendStateStore:
         "fan-out" is the per-subscriber copy and callback loop.
         """
         fanout_started = time.perf_counter()
-        for subscriber in subscribers:
-            subscriber(update.model_copy(deep=True))
+        # Share the freshly built update object across read-only subscribers
+        # when frozen/single-subscriber instead of running deep model_copy per
+        # listener on every streamed delta.
+        count = len(subscribers)
+        for idx, subscriber in enumerate(subscribers):
+            if count == 1 or getattr(update.model_config, "get", lambda *_: False)("frozen"):
+                subscriber(update)
+            else:
+                # Preserve isolation only if FrontendUpdate is mutable and has
+                # multiple subscribers — currently subscribers are read-only,
+                # so avoid copying the final subscriber at minimum.
+                subscriber(update if idx == count - 1 else update.model_copy(deep=False))
         finished = time.perf_counter()
         if finished - started > self._SLOW_APPLY_THRESHOLD_S:
             self._log_slow_apply(
@@ -7997,16 +8636,33 @@ class FrontendStateStore:
         job_deltas: dict[str, Any] = {}
         for key, value in changes.items():
             if key == "jobs":
-                # JobState equality walks the bounded trajectories without first
-                # cloning them into JSON. On a 100-child roster at the 500-event
-                # cap this is ~20x cheaper for the common unchanged refresh.
-                candidate_jobs = [
-                    _freeze_job(
-                        item if isinstance(item, JobState) else JobState.model_validate(item)
-                    )
-                    for item in value
-                ]
-                if not _jobs_equal(self._state.jobs, candidate_jobs):
+                prev_jobs = self._state.jobs
+                if value is prev_jobs:
+                    continue
+                # Fast-path per-item identity before calling _freeze_job so
+                # unchanged frozen JobState instances pay zero copy/validation.
+                prev_len = len(prev_jobs)
+                prev_by_id: dict[str, JobState] | None = None
+                candidate_jobs: list[JobState] = []
+                all_identical = True
+                for idx, item in enumerate(value):
+                    if idx < prev_len and item is prev_jobs[idx]:
+                        candidate_jobs.append(item)
+                        continue
+                    all_identical = False
+                    if isinstance(item, JobState):
+                        if prev_by_id is None:
+                            prev_by_id = {job.id: job for job in prev_jobs}
+                        prior = prev_by_id.get(item.id)
+                        if prior is item:
+                            candidate_jobs.append(item)
+                            continue
+                        candidate_jobs.append(_freeze_job(item))
+                    else:
+                        candidate_jobs.append(_freeze_job(JobState.model_validate(item)))
+                if all_identical and len(candidate_jobs) == prev_len:
+                    continue
+                if not _jobs_equal(prev_jobs, candidate_jobs):
                     normalized[key] = candidate_jobs
                     wire_changes[key] = candidate_jobs
                 continue
@@ -8225,7 +8881,9 @@ class FrontendStateStore:
         """
         return self._join(callback, internal=True)
 
-    def subscribe_updates(self, callback: Callable[[FrontendUpdate], None]) -> Callable[[], None]:
+    def subscribe_updates(
+        self, callback: Callable[[FrontendUpdate], None], *, internal: bool = False
+    ) -> Callable[[], None]:
         """``subscribe`` for a caller that never reads the joining snapshot.
 
         Returns only the unsubscribe. The desktop bridge subscribes to relay
@@ -8234,9 +8892,10 @@ class FrontendStateStore:
         builds for ``sync`` was thrown away -- ~0.28 s on the serving loop for
         a 2,000-job roster on every cold open (PR #4012, QA round 1, Q1).
         Same admit step under ``_publish_lock``, so delivery is unchanged: every
-        update installed after registration, exactly once, in order.
+        update installed after registration, exactly once, in order. Internal
+        observers, like the phone's projection fold, are not counted as viewers.
         """
-        _state_ref, unsubscribe = self._register(callback, internal=False)
+        _state_ref, unsubscribe = self._register(callback, internal=internal)
         return unsubscribe
 
     def _join(
@@ -8530,7 +9189,10 @@ class FrontendStateStore:
         transcript = getattr(session, "_transcript", None)
         if transcript is not None:
             try:
-                entries = transcript.entries()
+                from local_operator.session.transcript import resident_entries
+
+                # Only the newest id is read: never a full-history re-read.
+                entries = resident_entries(transcript)
                 history_cursor = entries[-1].id if entries else None
             except Exception:
                 pass
@@ -9073,6 +9735,18 @@ class FrontendStateStore:
         changes.update(self._channels_change(session))
         return self.mutate(**changes)
 
+    def refresh_observed_monitors(self, scheduler: Any) -> FrontendUpdate | None:
+        """Advance quiet check status only when a frontend is consuming it.
+
+        A later viewer takes a fresh session snapshot on attach; internal
+        transport observers alone do not justify projecting or serializing
+        every quiet check. For attached viewers, use the regular sequence
+        and field revision rather than silently editing the snapshot.
+        """
+        if not self.has_subscribers:
+            return None
+        return self.mutate(monitors=_monitor_state(scheduler))
+
     def refresh_jobs(self, session: Any) -> FrontendUpdate | None:
         """Publish the job roster without rescanning unrelated session state.
 
@@ -9533,7 +10207,8 @@ class FrontendStateStore:
         the accumulated assistant/tool state without flooding every peer with a
         second frame for every token.
         """
-        data = event.model_dump(mode="json")
+        data = self._inline_ui_seed.dump(event, reconnect_seed=True)
+        sidecar = data.pop("inline_ui", None)
         kind = str(data.get("type", ""))
         live = list(self._state.live_events)
         if kind in {"agent_start", "agent_end"}:
@@ -9634,7 +10309,10 @@ class FrontendStateStore:
         #
         # Silent replacement: no delta and no sequence move, so only the pointer
         # needs installing against a reader.
-        self._install(self._state.model_copy(update={"live_events": live}))
+        state = self._state.model_copy(update={"live_events": live})
+        if kind in {"agent_start", "agent_end", "message_start", "message_update", "message_end"}:
+            state._live_inline_ui = sidecar if kind == "message_update" else None
+        self._install(state)
 
     def _refuse_peer_cycle_display(
         self, error: Exception, stage: str, event_type: str = ""
@@ -10244,11 +10922,26 @@ def _with_lineage(job: JobState, comms: Any) -> JobState:
     # ``SnapshotSubagentComms`` turns it back into a ``Path``; the runtime-side
     # view never reads this field, it asks the live registry directly.
     session_dir = getattr(node, "session_dir", None)
+    # The composer facts ride the same stamp (§3.5): comms is the only reader
+    # of the live child's streaming flag and steering queue.
+    facts_of = getattr(comms, "composer_facts", None)
+    facts: dict[str, Any] = {}
+    if callable(facts_of):
+        try:
+            # The roster row IS the resolved job (``status`` is all the
+            # pending test reads), so no second ledger lookup per tick.
+            facts = dict(cast(Callable[..., dict[str, Any]], facts_of)(job.id, job=job) or {})
+        except Exception:  # noqa: BLE001 — a dead probe keeps the row's defaults
+            facts = {}
     return job.model_copy(
         update={
             "parent_job_id": getattr(node, "parent_job_id", None),
             "session_id": getattr(node, "session_id", None),
             "session_dir": str(session_dir) if session_dir is not None else None,
+            "streaming": bool(facts.get("streaming", False)),
+            "queued_steers": int(facts.get("queued_steers", 0) or 0),
+            "input_ready": bool(facts.get("input_ready", False)),
+            "paused": bool(facts.get("paused", False)),
             # Launch-row reconciliation identity. From the NODE, not the job
             # row: a live job knows only its own attempt, while the node
             # carries every attempt #314 collapsed into this record. The job's
@@ -10573,10 +11266,10 @@ def ask_wire(session: Any) -> tuple[list[dict[str, Any]] | None, int | None]:
     a runtime that cannot answer at all is ``(None, None)``; the split is the
     WIRE FIX's capability contract, spelled out below.
 
-    The single derivation every publisher uses (``Session.publish_ask_state``,
-    ``refresh_from_session``, the aggregate routes through the index), so the
-    frontend state, the projection and the list rows cannot disagree about which
-    asks are OUTSTANDING.
+    Both conversation publishers (``Session.publish_ask_state`` and the runtime
+    projection refresh) use the same fold. The durable index is a separate view:
+    native Team Bridge requests stay available to the Requests inbox without
+    becoming conversation cards or contributing to ``asks_open`` here.
 
     THE TALLY IS THE OUTSTANDING SET, which is ``open`` alone: an ask settles
     once the agent is told — by its deadline (``timed_out``, #2388) or by an
@@ -10637,16 +11330,20 @@ def ask_wire(session: Any) -> tuple[list[dict[str, Any]] | None, int | None]:
         # longer shows. Read off the queue, because the queue knows the config
         # directory its log lives under.
         window = getattr(queue, "lapsed_visible_ms", None)
+        options: dict[str, Any] = {"drafts": True}
+        if callable(window):
+            options["lapsed_visible_ms"] = window()
         try:
-            if callable(window):
-                rows = [
-                    dict(row)
-                    for row in cast("Any", folder(drafts=True, lapsed_visible_ms=window()))
-                ]
-            else:
-                rows = [dict(row) for row in cast("Any", folder(drafts=True))]
+            rows = [dict(row) for row in cast("Any", folder(**options, conversation_only=True))]
         except TypeError:
-            rows = [dict(row) for row in cast("Any", folder())]
+            # A pre-flag queue may still support drafts and the lapsed window.
+            # Its fold may already be capped, but never publish its native rows.
+            try:
+                legacy_rows = folder(**options)
+            except TypeError:
+                legacy_rows = folder()
+            rows = [dict(row) for row in cast("Any", legacy_rows)]
+            rows = [row for row in rows if not store.is_native_bridge_request(row)]
     except Exception:  # noqa: BLE001 — the same rule: absence, never a false zero
         logger.debug("ask: could not fold the queue for the wire", exc_info=True)
         return None, None

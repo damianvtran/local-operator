@@ -189,6 +189,12 @@ def test_a_promotion_must_name_its_origin(stacks) -> None:
 
 def test_the_account_row_is_a_verbatim_copy_with_its_own_identity(stacks) -> None:
     source = _session_role(stacks["agents"], "release-check", prompt="P\x00\n")
+    stacks["agents"].update_agent(
+        source.id,
+        AgentEditFields.model_validate(
+            {"suggested_model": "test/promoted", "suggested_effort": "high"}
+        ),
+    )
 
     result = stacks["agents"].promote("release-check", authorized_by=ORIGIN)
     account = stacks["global_agents"].get_agent_by_name("release-check")
@@ -201,6 +207,7 @@ def test_the_account_row_is_a_verbatim_copy_with_its_own_identity(stacks) -> Non
     assert account.description == source.description
     assert account.security_prompt == source.security_prompt
     assert account.model == source.model
+    assert (account.suggested_model, account.suggested_effort) == ("test/promoted", "high")
     assert (
         stacks["global_agents"].get_agent_system_prompt(account.id)
         == stacks["agents"].get_agent_system_prompt(source.id)

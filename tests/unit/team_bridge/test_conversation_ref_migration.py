@@ -7,6 +7,7 @@ aliases collapse even when their payloads match; true target conflicts roll back
 
 import hashlib
 import sqlite3
+from contextlib import closing
 
 import pytest
 
@@ -47,7 +48,7 @@ def legacy_store(root):
     ).validated()
     Store(root).commit_enrollment(owner, OwnerReceipt("bridge_consent_v1", "receipt"))
     # Fixture-only raw inserts model a v6 file before the new code is loaded.
-    with sqlite3.connect(state_db_path(root)) as conn:
+    with closing(sqlite3.connect(state_db_path(root))) as conn, conn:
         key = conn.execute("SELECT owner_key FROM enrollments").fetchone()[0]
         conn.execute("UPDATE schema_meta SET value='6' WHERE key='schema_version'")
         conn.execute("UPDATE sync SET feed_seq=17, pending_resync=1, inbox_checkpoint='checkpoint'")
@@ -73,7 +74,7 @@ def migrate(root):
 
 
 def snapshot(root):
-    with sqlite3.connect(state_db_path(root)) as conn:
+    with closing(sqlite3.connect(state_db_path(root))) as conn, conn:
         return {
             table: conn.execute(f"SELECT * FROM {table} ORDER BY 1, 2").fetchall()
             for table in (
@@ -111,7 +112,7 @@ def test_every_alias_preserves_its_own_pending_state(tmp_path, other_key, differ
     code = "policy_stale" if different_state else "provider_error"
     retry = None if different_state else 900
     created = 20 if different_state else 12
-    with sqlite3.connect(state_db_path(tmp_path)) as conn:
+    with closing(sqlite3.connect(state_db_path(tmp_path))) as conn, conn:
         conn.execute("INSERT INTO feed_refs VALUES (?,?,?)", (key, other_key, seq))
         conn.execute(
             "INSERT INTO screening_holds (owner_key, message_id, hold_code, "
@@ -132,7 +133,7 @@ def test_every_alias_preserves_its_own_pending_state(tmp_path, other_key, differ
 @pytest.mark.parametrize("table", ["feed_refs", "screening_holds"])
 def test_true_alias_target_collision_rolls_back_even_when_state_matches(tmp_path, table):
     _, key = legacy_store(tmp_path)
-    with sqlite3.connect(state_db_path(tmp_path)) as conn:
+    with closing(sqlite3.connect(state_db_path(tmp_path))) as conn, conn:
         if table == "feed_refs":
             conn.execute("INSERT INTO feed_refs VALUES (?,?,?)", (key, alias(LEGACY), 11))
         else:
@@ -151,7 +152,7 @@ def test_true_alias_target_collision_rolls_back_even_when_state_matches(tmp_path
 
 def test_rekey_failure_rolls_back_both_tables_and_version(tmp_path):
     legacy_store(tmp_path)
-    with sqlite3.connect(state_db_path(tmp_path)) as conn:
+    with closing(sqlite3.connect(state_db_path(tmp_path))) as conn, conn:
         conn.execute(
             "CREATE TRIGGER reject_hold_rekey BEFORE UPDATE OF message_id ON screening_holds "
             "BEGIN SELECT RAISE(ABORT, 'fixture failure'); END"
@@ -172,7 +173,7 @@ def test_readonly_access_never_runs_the_migration(tmp_path):
 
 def test_more_than_one_batch_and_other_owner_keys_survive(tmp_path):
     _, key = legacy_store(tmp_path)
-    with sqlite3.connect(state_db_path(tmp_path)) as conn:
+    with closing(sqlite3.connect(state_db_path(tmp_path))) as conn, conn:
         for number in range(260):
             raw = LEGACY.replace("bcmsg_abcdef01", f"bcmsg_{number:08d}")
             conn.execute("INSERT INTO feed_refs VALUES (?,?,?)", (key, raw, number))
@@ -190,7 +191,7 @@ def test_more_than_one_batch_and_other_owner_keys_survive(tmp_path):
 
 def test_malformed_legacy_key_refuses_without_claiming_clean_stamp(tmp_path):
     _, key = legacy_store(tmp_path)
-    with sqlite3.connect(state_db_path(tmp_path)) as conn:
+    with closing(sqlite3.connect(state_db_path(tmp_path))) as conn, conn:
         conn.execute("INSERT INTO feed_refs VALUES (?,?,?)", (key, LEGACY + "/extra", 12))
     before = snapshot(tmp_path)
     with pytest.raises(StoreRefused) as error:
@@ -212,7 +213,7 @@ def test_old_in_memory_keys_cannot_reintroduce_names_after_upgrade(tmp_path):
 
 def test_nonpositive_rowids_are_not_skipped(tmp_path):
     legacy_store(tmp_path)
-    with sqlite3.connect(state_db_path(tmp_path)) as conn:
+    with closing(sqlite3.connect(state_db_path(tmp_path))) as conn, conn:
         conn.execute("UPDATE feed_refs SET rowid=-1")
         conn.execute("UPDATE screening_holds SET rowid=0")
     migrate(tmp_path)
@@ -224,7 +225,7 @@ def test_nonpositive_rowids_are_not_skipped(tmp_path):
 def test_inflight_old_key_consumption_leaves_canonical_and_other_alias_untouched(tmp_path):
     owner, key = legacy_store(tmp_path)
     sibling = LEGACY.replace("PRIVATE-SENDER", "SIBLING-SENDER")
-    with sqlite3.connect(state_db_path(tmp_path)) as conn:
+    with closing(sqlite3.connect(state_db_path(tmp_path))) as conn, conn:
         for raw in (CANONICAL, sibling):
             conn.execute("INSERT INTO feed_refs VALUES (?,?,?)", (key, raw, 11))
             conn.execute(

@@ -270,13 +270,237 @@ def test_a_503_on_route_15_is_never_retried(config_dir, open_gate) -> None:
 # -- preconditions refuse before any HTTP ------------------------------------------
 
 
-def test_no_grant_refuses_before_any_call(config_dir, open_gate) -> None:
-    eligibility.clear_grant(config_dir)
+def test_no_seed_refuses_before_any_call(config_dir, open_gate, monkeypatch) -> None:
+    monkeypatch.setattr(keys, "load_seed", lambda endpoint, base=None: None)
     transport = Transport()
     with pytest.raises(VaultAgentRefusal) as info:
         _resolve(config_dir, transport)
     assert info.value.code == "not_connected"
     assert transport.calls == []
+
+
+def test_no_grant_refreshes_route_29_once_and_refuses_before_mint(config_dir, open_gate) -> None:
+    eligibility.clear_grant(config_dir)
+    transport = Transport(answers=[(200, {"delegations": [], "next_cursor": None})])
+    with pytest.raises(VaultAgentRefusal) as info:
+        _resolve(config_dir, transport)
+    assert info.value.code == "not_connected"
+    assert [c["method"] for c in transport.calls] == ["GET"]
+    assert transport.calls[0]["url"].endswith("/vault-delegations")
+
+
+def test_multi_grant_resolve_selects_matching_vault_grant_without_refresh(
+    config_dir, open_gate
+) -> None:
+    fp = keys.fingerprint_for_seed(SEED)
+    vlt_b = "vlt_b"
+    grant_a = eligibility.Grant(
+        delegation_id="vdl_a",
+        expires_at="2999-12-31T00:00:00Z",
+        tenant_id=TENANT,
+        endpoint_id=ENDPOINT,
+        key_fingerprint=fp,
+        vault_ids=(VAULT,),
+    )
+    grant_b = eligibility.Grant(
+        delegation_id="vdl_b",
+        expires_at="2999-06-01T00:00:00Z",
+        tenant_id=TENANT,
+        endpoint_id=ENDPOINT,
+        key_fingerprint=fp,
+        vault_ids=(vlt_b,),
+        write=True,
+        max_share_ttl_seconds=86_400,
+    )
+    # Primary cached grant is vdl_a (longer expiry), but resolving vlt_b MUST use vdl_b.
+    eligibility.write_grant(config_dir, grant_a, grants=[grant_a, grant_b])
+    transport = Transport(
+        answers=[(200, mint_answer()), (200, {"value": "secret-for-b", "expires_at": None})]
+    )
+    resolved = resolve_item(
+        config_dir,
+        vault_id=vlt_b,
+        item_id=ITEM,
+        client_factory=lambda _root: make_client(transport),
+        clock=lambda: NOW,
+    )
+    assert resolved.value == "secret-for-b"
+    assert [c["url"].rsplit("/", 1)[-1] for c in transport.calls] == ["challenges", "resolve"]
+    headers = transport.calls[1]["headers"]
+    assert headers["X-Vault-Delegation"] == "vdl_b"
+    commitment = wire.resolve_commitment(
+        tenant_id=TENANT,
+        vault_id=vlt_b,
+        item_id=ITEM,
+        authority_challenge_id=AUTHORITY_CHALLENGE,
+        ledger_version=(1 << 53) + 1,
+    )
+    message = wire.agent_proof_message(
+        commitment=commitment, delegation_id="vdl_b", endpoint_id=ENDPOINT, timestamp=NOW
+    )
+    proof = headers["X-Vault-Agent-Proof"]
+    signature = base64.urlsafe_b64decode(proof + "=" * (-len(proof) % 4))
+    Ed25519PublicKey.from_public_bytes(keys.public_key_from_seed(SEED)).verify(signature, message)
+
+
+def test_resolve_refreshes_route_29_on_cache_miss_and_legacy_cache(config_dir, open_gate) -> None:
+    fp = keys.fingerprint_for_seed(SEED)
+    vlt_b = "vlt_b"
+    # Cache only knows about VAULT (vdl_a); resolving vlt_b triggers a one-shot route-29 refresh.
+    transport = Transport(
+        answers=[
+            (
+                200,
+                {
+                    "delegations": [
+                        _row(
+                            delegation_id="vdl_a",
+                            expires_at="2999-12-31T00:00:00Z",
+                            vault_ids=[VAULT],
+                            tenant_wide=False,
+                        ),
+                        _row(
+                            delegation_id="vdl_b",
+                            expires_at="2999-06-01T00:00:00Z",
+                            vault_ids=[vlt_b],
+                            tenant_wide=False,
+                        ),
+                    ],
+                    "next_cursor": None,
+                },
+            ),
+            (200, mint_answer()),
+            (200, {"value": "refreshed-b", "expires_at": None}),
+        ]
+    )
+    resolved = resolve_item(
+        config_dir,
+        vault_id=vlt_b,
+        item_id=ITEM,
+        client_factory=lambda _root: make_client(transport),
+        clock=lambda: NOW,
+    )
+    assert resolved.value == "refreshed-b"
+    assert [c["method"] for c in transport.calls] == ["GET", "POST", "POST"]
+    assert transport.calls[2]["headers"]["X-Vault-Delegation"] == "vdl_b"
+    cached = eligibility.read_grants(
+        config_dir, tenant_id=TENANT, endpoint_id=ENDPOINT, fingerprint=fp
+    )
+    assert {g.delegation_id for g in cached} == {"vdl_a", "vdl_b"}
+
+    # Legacy cache without scope metadata also refreshes once before resolving.
+    eligibility._write_json(
+        eligibility.vault_dir(config_dir) / eligibility.GRANT_NAME,
+        {
+            "delegation_id": "vdl_legacy",
+            "expires_at": "2999-01-01T00:00:00Z",
+            "tenant_id": TENANT,
+            "endpoint_id": ENDPOINT,
+            "key_fingerprint": fp,
+        },
+    )
+    assert eligibility.has_cached_scope(config_dir) is False
+    transport_legacy = Transport(
+        answers=[
+            (
+                200,
+                {
+                    "delegations": [
+                        _row(
+                            delegation_id="vdl_tw",
+                            expires_at="2999-06-01T00:00:00Z",
+                            vault_ids=[],
+                            tenant_wide=True,
+                        )
+                    ],
+                    "next_cursor": None,
+                },
+            ),
+            (200, mint_answer()),
+            (200, {"value": "tenant-wide-val", "expires_at": None}),
+        ]
+    )
+    resolved_tw = resolve_item(
+        config_dir,
+        vault_id=vlt_b,
+        item_id=ITEM,
+        client_factory=lambda _root: make_client(transport_legacy),
+        clock=lambda: NOW,
+    )
+    assert resolved_tw.value == "tenant-wide-val"
+    assert transport_legacy.calls[2]["headers"]["X-Vault-Delegation"] == "vdl_tw"
+
+
+def test_resolve_refuses_no_access_after_refresh_without_clearing_other_grants(
+    config_dir, open_gate
+) -> None:
+    fp = keys.fingerprint_for_seed(SEED)
+    transport = Transport(
+        answers=[
+            (
+                200,
+                {
+                    "delegations": [
+                        _row(
+                            delegation_id="vdl_a",
+                            expires_at="2999-12-31T00:00:00Z",
+                            vault_ids=[VAULT],
+                            tenant_wide=False,
+                        )
+                    ],
+                    "next_cursor": None,
+                },
+            )
+        ]
+    )
+    with pytest.raises(VaultAgentRefusal) as info:
+        resolve_item(
+            config_dir,
+            vault_id="vlt_other",
+            item_id=ITEM,
+            client_factory=lambda _root: make_client(transport),
+            clock=lambda: NOW,
+        )
+    assert info.value.code == "no_access"
+    assert "vlt_other" in str(info.value)
+    assert "lop vault connect" in str(info.value)
+    assert [c["method"] for c in transport.calls] == ["GET"]
+    # Existing valid grant for VAULT stays cached.
+    remaining = eligibility.read_grants(
+        config_dir, tenant_id=TENANT, endpoint_id=ENDPOINT, fingerprint=fp
+    )
+    assert [g.delegation_id for g in remaining] == ["vdl_a"]
+
+
+def test_resolve_rejects_foreign_tenant_row_during_route_29_refresh(config_dir, open_gate) -> None:
+    """S-1 regression: a foreign-tenant row returned on route 29 is dropped and
+    cannot poison the cache or be used to resolve."""
+
+    eligibility.clear_grant(config_dir)
+    transport = Transport(
+        answers=[
+            (
+                200,
+                {
+                    "delegations": [
+                        _row(
+                            delegation_id="vdl_foreign",
+                            tenant_id="tnt_foreign",
+                            expires_at="2999-12-31T00:00:00Z",
+                            vault_ids=[VAULT],
+                            tenant_wide=False,
+                        )
+                    ],
+                    "next_cursor": None,
+                },
+            )
+        ]
+    )
+    with pytest.raises(VaultAgentRefusal) as info:
+        _resolve(config_dir, transport)
+    assert info.value.code == "not_connected"
+    assert [c["method"] for c in transport.calls] == ["GET"]
+    assert not (eligibility.vault_dir(config_dir) / eligibility.GRANT_NAME).exists()
 
 
 def test_a_closed_gate_refuses_before_any_call(config_dir, monkeypatch) -> None:

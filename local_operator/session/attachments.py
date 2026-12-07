@@ -187,34 +187,100 @@ class AttachmentStore:
 
     # -- paths -------------------------------------------------------------
 
-    def _content_path(self, digest: str) -> Path:
+    @staticmethod
+    def _is_valid_digest(digest: str) -> bool:
+        return len(digest) == _DIGEST_CHARS and all(c in "0123456789abcdef" for c in digest)
+
+    @staticmethod
+    def _shard_writes_enabled() -> bool:
+        return os.environ.get("LOP_SHARD_ATTACHMENTS") == "1"
+
+    def _flat_content_path(self, digest: str) -> Path:
         return self.root / f"{digest}.bin"
 
-    def _meta_path(self, digest: str) -> Path:
+    def _sharded_content_path(self, digest: str) -> Path:
+        return self.root / digest[:2] / f"{digest}.bin"
+
+    def _flat_meta_path(self, digest: str) -> Path:
         return self.root / f"{digest}.json"
 
-    def _peaks_path(self, digest: str) -> Path:
-        """The waveform sidecar's path: ``<root>/<digest>.peaks.json``.
+    def _sharded_meta_path(self, digest: str) -> Path:
+        return self.root / digest[:2] / f"{digest}.json"
 
-        ONE sidecar per digest, exactly like the meta JSON: peaks are a pure
-        function of the content the digest names (see
-        ``audiogen.peaks``), so two writers of the same digest write
-        identical payloads and the exists()-then-write race is a wasted write,
-        never a torn file.
-        """
+    def _flat_peaks_path(self, digest: str) -> Path:
         return self.root / f"{digest}.peaks.json"
 
+    def _sharded_peaks_path(self, digest: str) -> Path:
+        return self.root / digest[:2] / f"{digest}.peaks.json"
+
+    def _write_content_path(self, digest: str) -> Path:
+        """Writers stay flat in Release N so older live runtimes read safely.
+
+        Set ``LOP_SHARD_ATTACHMENTS=1`` in tests/benchmarks to exercise sharded
+        ``<root>/<digest[:2]>/<digest>.bin`` writes.
+        """
+        if self._shard_writes_enabled() and self._is_valid_digest(digest):
+            return self._sharded_content_path(digest)
+        return self._flat_content_path(digest)
+
+    def _write_meta_path(self, digest: str) -> Path:
+        if self._shard_writes_enabled() and self._is_valid_digest(digest):
+            return self._sharded_meta_path(digest)
+        return self._flat_meta_path(digest)
+
+    def _content_path(self, digest: str) -> Path:
+        """Read-side resolution: check ``<root>/<digest[:2]>/<digest>.bin`` first, then flat."""
+        if self._is_valid_digest(digest):
+            sharded = self._sharded_content_path(digest)
+            if sharded.is_file():
+                return sharded
+        return self._flat_content_path(digest)
+
+    def _meta_path(self, digest: str) -> Path:
+        if self._is_valid_digest(digest):
+            sharded = self._sharded_meta_path(digest)
+            if sharded.is_file():
+                return sharded
+        return self._flat_meta_path(digest)
+
+    def _peaks_path(self, digest: str) -> Path:
+        """Waveform sidecar path: sharded if present, else flat ``<root>/<digest>.peaks.json``."""
+        if self._is_valid_digest(digest):
+            sharded = self._sharded_peaks_path(digest)
+            if sharded.is_file():
+                return sharded
+        return self._flat_peaks_path(digest)
+
     def path_for(self, digest: str) -> Path:
-        """The content file ``digest`` names — ``<root>/<digest>.bin``.
+        """The content file ``digest`` names — sharded ``<ab>/<digest>.bin`` if present, else flat.
 
         The naming rule, exposed rather than re-spelled: callers that must
         NAME the file a digest addresses (the request-side attachment hints,
         ``session/attachment_hints.py``) should read it from here, so a second
         copy of the ``.bin`` convention cannot drift from this one. Does not
-        check existence — a caller that needs the bytes actually there reads
-        through :meth:`get` and degrades on ``None``.
+        require existence — when neither exists it returns the flat path, and
+        a caller that needs the bytes actually there reads through :meth:`get`
+        and degrades on ``None``.
         """
         return self._content_path(digest)
+
+    def has(self, digest: str) -> bool:
+        """Fast stat-only existence check for both content blob and metadata sidecar."""
+        if not self._is_valid_digest(digest):
+            return False
+        sharded_bin = self._sharded_content_path(digest)
+        if sharded_bin.is_file() and self._sharded_meta_path(digest).is_file():
+            return True
+        return self._flat_content_path(digest).is_file() and self._flat_meta_path(digest).is_file()
+
+    def size_for(self, digest: str) -> int | None:
+        """Return byte length of the stored blob for ``digest`` via ``stat``, or ``None``."""
+        if not self._is_valid_digest(digest):
+            return None
+        try:
+            return self._content_path(digest).stat().st_size
+        except OSError:
+            return None
 
     # -- write -------------------------------------------------------------
 
@@ -249,10 +315,12 @@ class AttachmentStore:
         if not raw:
             return None
         digest = hashlib.sha256(raw).hexdigest()[:_DIGEST_CHARS]
-        content = self._content_path(digest)
-        if not content.exists():
+        existing = self._content_path(digest)
+        if not existing.exists():
+            content = self._write_content_path(digest)
+            meta_path = self._write_meta_path(digest)
             try:
-                self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+                content.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
                 # Write content before the sidecar: a sidecar pointing at
                 # absent content would resolve to nothing on read, while
                 # content without a sidecar is merely unused disk. Two
@@ -264,7 +332,7 @@ class AttachmentStore:
                 # missing — the next ``put`` of the same image retries.
                 content.write_bytes(raw)
                 meta = {"digest": digest, "mime_type": mime_type, "bytes": len(raw)}
-                self._meta_path(digest).write_text(json.dumps(meta), encoding="utf-8")
+                meta_path.write_text(json.dumps(meta), encoding="utf-8")
             except OSError as exc:
                 logger.debug("attachment store: cannot write %s: %s", digest, exc)
                 return None
@@ -307,18 +375,24 @@ class AttachmentStore:
         if size == 0 or hexdigest != str(expected_sha256).removeprefix("sha256:"):
             return None
         digest = hexdigest[:_DIGEST_CHARS]
-        content = self._content_path(digest)
+        existing = self._content_path(digest)
+        content = existing if existing.exists() else self._write_content_path(digest)
+        # Keep the `.json` sidecar co-located with an already-present `.bin` so
+        # flat/sharded mixed layouts stay readable by ``has(digest)``.
+        meta_path = (
+            content.with_suffix(".json") if existing.exists() else self._write_meta_path(digest)
+        )
         try:
-            self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+            content.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             if content.exists():
                 # The digest IS the content: an existing file of this name already
                 # holds these bytes, so the staged copy is redundant, not a conflict.
                 Path(staged).unlink(missing_ok=True)
             else:
                 os.replace(staged, content)
-            if not self._meta_path(digest).exists():
+            if not meta_path.exists():
                 meta = {"digest": digest, "mime_type": mime_type, "bytes": size}
-                self._meta_path(digest).write_text(json.dumps(meta), encoding="utf-8")
+                meta_path.write_text(json.dumps(meta), encoding="utf-8")
         except OSError as exc:
             logger.debug("attachment store: cannot adopt %s: %s", digest, exc)
             return None
@@ -402,16 +476,20 @@ class AttachmentStore:
         like ``put_bytes``'s own failure contract. Returns whether the
         sidecar is now on disk.
         """
-        path = self._peaks_path(digest)
-        if path.exists():
+        if self._peaks_path(digest).exists():
             return True
+        path = (
+            self._sharded_peaks_path(digest)
+            if self._shard_writes_enabled() and self._is_valid_digest(digest)
+            else self._flat_peaks_path(digest)
+        )
         try:
             from local_operator.audiogen.peaks import (
                 peaks_payload,  # lazy: keep this module lean
             )
 
             payload = peaks_payload(list(peaks))
-            self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             # Same write order rule as ``put_bytes``: the sidecar is written
             # whole (one small JSON blob), so a crash leaves either the file
             # or nothing, never a truncated read worth guarding against.

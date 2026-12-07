@@ -6,15 +6,24 @@ reproduction references, not disposable local output.
 
 ## Self-contained kits
 
+- [Automation pipeline benchmark](automation_pipeline/README.md): 36 paired catalog extractions, citation-verified quality, model-token pricing, and a zero-spend replay.
+
 - [Harness-cost analysis](harness_cost/README.md): exploratory, single-run
   historical study of harness cost under a production-scale configuration,
   with corrections, an independent review and zero-spend regeneration. It leads
   with observed costs; its configuration differences are listed per harness,
   alongside its caveats. Its manifests, snapshots, licenses, checksums and
   validation outputs are part of the reproducible artifact.
-- [OSWorld adapter](osworld_v2_adapter/README.md): adapter implementation and
-  local validation. The [OSWorld apparatus documentation](../docs/benchmarks/osworld_2/README.md)
-  explains the external environment and what has actually been measured.
+- [OSWorld 2.1 results and replay](osworld_2_1/README.md): completed
+  pre-registered `K = 2` full offline-82 same-model matched confirmation
+  (`656` episodes vs. Claude Code and Codex CLI, official `claude-sonnet-4.6`
+  judge), archived 20-task exploratory pilot + cache ablation, and separate
+  82-task descriptive baseline.
+- [OSWorld adapter](osworld_v2_adapter/README.md): shared runnable package,
+  with a checked-in 2.0 default manifest (`osworld-v2-2026.08.08`) and explicit
+  2.1 release selection. See the
+  [OSWorld apparatus documentation](../docs/benchmarks/osworld_2/README.md)
+  for environment and methods.
 
 ## Runtime performance harnesses
 

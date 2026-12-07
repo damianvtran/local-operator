@@ -25,7 +25,9 @@ from unittest.mock import patch
 
 import pytest
 
+from local_operator.config import ConfigManager
 from local_operator.harness.types import Message, Usage
+from local_operator.paths import config_dir
 from local_operator.tui.app import RESIZE_REFIT_DELAY_S, OperatorApp
 from local_operator.tui.widgets import aside_panel as aside_panel_module
 from local_operator.tui.widgets.aside_panel import (
@@ -417,8 +419,9 @@ async def test_an_aside_over_a_live_turn_carries_the_sentence_on_screen() -> Non
         )
         assert panel.turns[-1].state == "done"
         # A mid-turn fork is queued for the turn's boundary (decision D5), so
-        # the card advertises ^f even while the agent works.
-        assert "^f" in panel.render_lines_for_test()[-1]
+        # the card advertises the fork key (its live spelling, `ctrl+f` by
+        # default) even while the agent works.
+        assert "ctrl+f" in panel.render_lines_for_test()[-1]
 
 
 @pytest.mark.asyncio
@@ -683,6 +686,9 @@ async def test_the_aside_yields_to_anything_that_acts_on_the_conversation(
     the composer the card is pointed at. Both are the general form of the
     ctrl+c case, and both already yield the full-page subagent view.
     """
+    if act == "approval":
+        # A mounted card, not an auto-resolved request, displaces the aside.
+        ConfigManager(config_dir()).set_config_value("tool_approval_mode", "ask")
     session = AsideSession()
     app = OperatorApp(lambda: _factory(session))
     async with app.run_test(size=(120, 40)) as pilot:
@@ -875,11 +881,11 @@ def test_the_fork_key_is_advertised_only_when_it_would_work() -> None:
     panel = AsidePanel()
     panel.display = True
     panel._turns = [AsideTurn(question="q?", state="running")]
-    assert "^f" not in panel.render_lines_for_test()[-1]
+    assert "ctrl+f" not in panel.render_lines_for_test()[-1]
 
     panel._turns = [AsideTurn(question="q?", answer="a.", state="done")]
     panel.set_fork_available(True)
-    assert "^f" in panel.render_lines_for_test()[-1]
+    assert "ctrl+f" in panel.render_lines_for_test()[-1]
 
 
 def test_a_failed_aside_is_never_forkable() -> None:
@@ -1239,12 +1245,12 @@ def test_the_footer_advertises_copy_beside_fork() -> None:
     panel.append_answer(generation, "still streaming")
     footer = panel.render_lines_for_test()[-1]
     assert f"{ASIDE_COPY_KEY} copy" in footer
-    assert "^f" not in footer
+    assert "ctrl+f" not in footer
 
     panel.settle_answer(generation, "settled")
     panel.set_fork_available(True)
     footer = panel.render_lines_for_test()[-1]
-    assert footer.index(ASIDE_COPY_KEY) < footer.index("^f")
+    assert footer.index(ASIDE_COPY_KEY) < footer.index("ctrl+f")
     assert footer.startswith("esc discard, back to the chat")
 
 

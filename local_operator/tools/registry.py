@@ -27,8 +27,10 @@ from local_operator.tools.audio_tool import (
     build_generate_voiceover_tool,
 )
 from local_operator.tools.eval import build_eval_tool
+from local_operator.tools.guard_tool import build_guard_tool
 from local_operator.tools.harness_import_tool import build_harness_import_tool
 from local_operator.tools.image_tool import build_generate_image_tool
+from local_operator.tools.integrations_tool import build_integrations_tool
 from local_operator.tools.library_tool import build_library_tool
 from local_operator.tools.lsp import build_lsp_tool
 from local_operator.tools.memory_tools import build_memory_tool
@@ -238,6 +240,18 @@ TOOL_BUILDERS: dict[str, Callable[[ToolContext], AgentTool | None]] = {
     "generate_music": build_generate_music_tool,
     "modify_music": build_modify_music_tool,
     "music_status": build_music_status_tool,
+    # createIf: rung 3 — Radient Team Integrations provisioning (RFC §8.1). Only
+    # where a person can answer (``ask_user``), the session bound its consent
+    # seam (never a child) and a Radient OAuth row exists; deferred, so even
+    # there it costs the inventory phrase until read. Appended at END: appending
+    # never shifts a provider-visible array prefix.
+    "integrations": lambda context: build_integrations_tool(context),
+    # createIf: rung 3 — Radient Guard (RFC v0.9 slice L2b). Only where the
+    # account is on Radient Team AND an org turned Guard on for this member
+    # (``guard.surface.guard_available``: cached, zero-network); everyone else
+    # pays no schema and is never told about Guard. Deferred. Appended at END:
+    # appending never shifts a provider-visible array prefix.
+    "guard": lambda context: build_guard_tool(context),
 }
 
 #: Tool set used when the session does not restrict the names. Kept explicit
@@ -306,6 +320,8 @@ DEFAULT_TOOL_NAMES: list[str] = [
     "generate_music",
     "modify_music",
     "music_status",
+    "integrations",
+    "guard",
 ]
 
 
@@ -409,7 +425,12 @@ def _collapse_one(prop: Any) -> tuple[Any, bool]:
     return {**kept[0], **collapsed}, True
 
 
-def create_tools(context: ToolContext, enabled: Sequence[str] | None = None) -> list[AgentTool]:
+def create_tools(
+    context: ToolContext,
+    enabled: Sequence[str] | None = None,
+    *,
+    include_intent: bool = True,
+) -> list[AgentTool]:
     """Build the tool list for one session.
 
     ``enabled=None`` builds the default set; an explicit sequence selects from
@@ -417,7 +438,9 @@ def create_tools(context: ToolContext, enabled: Sequence[str] | None = None) -> 
     in host config must not produce duplicate provider tools. Names absent
     from the table are skipped — unknown tool names in host config must not
     crash session startup (availability resolves at creation time, never
-    at dispatch time).
+    at dispatch time). ``include_intent=False`` omits the TUI-only ``i``
+    narration property while retaining title stripping and optional-null
+    collapsing.
     """
     if enabled is None:
         names: list[str] = list(DEFAULT_TOOL_NAMES)
@@ -441,7 +464,9 @@ def create_tools(context: ToolContext, enabled: Sequence[str] | None = None) -> 
             # The names stay on the tool and OFF the wire: the validator reads
             # them here, and ``exclude=True`` keeps them out of every dump.
             tool.optional_null_unions = collapsed.unchecked
-            tool.parameters = _without_model_docstring(apply_intent_schema(collapsed.parameters))
+            tool.parameters = _without_model_docstring(
+                apply_intent_schema(collapsed.parameters, include_intent=include_intent)
+            )
             tools.append(tool)
     return tools
 

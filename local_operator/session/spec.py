@@ -70,6 +70,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     # so this spec's schema vocabulary cannot drift from ``OutputContract``'s.
     from local_operator.i18n.messages import Msg
     from local_operator.output_contract import OutputSchemaValue
+    from local_operator.research_evidence import PublicResearchPolicy
 
 __all__ = [
     "ApprovalPolicy",
@@ -473,8 +474,9 @@ class SessionSpec:
     #: the stamp itself is written by ``session_factory._prepare``, the same
     #: place exec's stamp is written, so the SDK cannot drift from it.
     workstream: bool = False
-    #: Construction-time reasoning level (``spawn_owned_session``'s documented
-    #: extra; clamped by the factory rather than refused).
+    #: Explicit startup reasoning level, clamped by the factory rather than
+    #: refused. When set, the SDK uses that choice instead of the optional
+    #: automatic effort classifier. None leaves settings resolution unchanged.
     birth_effort: str | None = None
     #: Conversation-scoped Saver choice; None follows global/profile resolution.
     radient_saver: bool | None = None
@@ -484,6 +486,13 @@ class SessionSpec:
     #: declaration for the session's life. ``None`` leaves the session
     #: unrestricted. An empty sequence is refused at preflight, like exec.
     tools: tuple[str, ...] | None = None
+    #: When True, declaring ``tools`` narrows reach without pinning every listed
+    #: name into ``_deferral_pins``: built-in ``DEFERRED_TOOLS`` (such as
+    #: ``team``) stay on-demand (callable by name or via ``tool://<name>``)
+    #: instead of shipping their full JSON schemas on every turn. False
+    #: (default) preserves ``lop exec --tools console,bash`` semantics where an
+    #: explicit short tool list pins its members onto the wire.
+    respect_tool_deferral: bool = False
     approvals: ApprovalPolicy = field(default_factory=ApprovalPolicy.refuse)
     name: str | None = None
     goal: str | None = None
@@ -544,6 +553,24 @@ class SessionSpec:
     #: (``wait_for_tools`` remains the manual gate). ``open_session(mode="own")``
     #: only: attach and ``spawn_session`` refuse a non-default value.
     mcp_ready_timeout_s: float | None = 30.0
+    # None preserves the ordinary SDK/exec path. Only the in-process owner
+    # can authorize companion egress; never checkpoint or inherit this policy.
+    public_research: PublicResearchPolicy | None = None
+    #: Inject the TUI working-line narration ``i`` property into native and MCP
+    #: tool schemas (see :mod:`local_operator.harness.intent`). ``True``
+    #: (default) preserves interactive TUI/CLI behavior; ``False`` omits ``i``
+    #: for headless/SDK runs where nothing renders a working line, saving schema
+    #: prefix tokens, wasted output tokens, and dropping ``system.md``'s
+    #: ``has_intent`` prose automatically.
+    include_tool_intent: bool = True
+    #: Include automatic interactive ``<guides>`` / ``<skills>`` /
+    #: ``<resource_recommendations>`` catalogs and ``guide://`` / ``skill://``
+    #: prompt directives in the system prompt. ``True`` (default) preserves
+    #: interactive TUI/CLI behavior; ``False`` suppresses interactive catalogs
+    #: for headless/SDK workers while keeping ``read('spill://...')``,
+    #: ``read('scratchpad://...')``, ``read('tool://...')``, and deferred
+    #: ``<mcps>`` discovery functional.
+    include_resources_catalog: bool = True
 
     def __post_init__(self) -> None:
         if self.agent_name and self.agent_id:

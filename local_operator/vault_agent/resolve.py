@@ -25,15 +25,17 @@ one names the remedy, because the agent has to tell its person what to do and
 
 from __future__ import annotations
 
+import os
 import re
 import time
 import unicodedata
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 from urllib.parse import urlsplit
 
-from local_operator.vault_agent import eligibility, keys, wire
+from local_operator.vault_agent import crypto, eligibility, keys, trust, wire
 from local_operator.vault_agent.client import (
     AUTHORITY_CHALLENGE_RE,
     ITEM_ID_RE,
@@ -62,6 +64,10 @@ KEY_UNREADABLE = (
     "This machine's Radient Vault agent key could not be read. Ask the user to run "
     "`lop vault disconnect` and then `lop vault connect` to create a new one."
 )
+LOCAL_STOPPED = (
+    "This device has stopped sending Vault requests (local stop). Ask the user to "
+    "re-enable or re-enroll this device before retrying."
+)
 
 _CONSOLE_ITEM_PATH = re.compile(
     r"/dashboard/vaults/(vlt_[0-9A-Za-z_-]+)/items/(vit_[0-9A-Za-z_-]+)/?$"
@@ -81,6 +87,7 @@ class Resolved:
     value: str
     username: str | None
     expires_at: str | None
+    name: str | None = None
 
 
 def parse_reference(vault_id: str | None, item_id: str | None) -> tuple[str, str]:
@@ -128,16 +135,31 @@ def default_client_factory(config_dir: Path) -> VaultClient | None:
     return None if resolved is None else VaultClient.for_person(resolved[0])
 
 
+#: Closed snake_case identifier grammar for upstream error codes (S-2).
+_SAFE_ERROR_CODE_RE = re.compile(r"^[a-z0-9_]{1,64}$")
+
+
+def _sanitize_error_code(raw: Any) -> str | None:
+    if isinstance(raw, str) and _SAFE_ERROR_CODE_RE.fullmatch(raw):
+        return raw
+    return None
+
+
 def _code(exc: BaseException) -> tuple[int | None, str | None, dict[str, Any]]:
     details = getattr(exc, "details", None)
     return (
         getattr(exc, "status_code", None),
-        getattr(exc, "code", None),
+        _sanitize_error_code(getattr(exc, "code", None)),
         details if isinstance(details, dict) else {},
     )
 
 
-def refusal_for(config_dir: Path, exc: BaseException) -> VaultAgentRefusal:
+def refusal_for(
+    config_dir: Path,
+    exc: BaseException,
+    *,
+    operation: Literal["resolve", "share"] = "resolve",
+) -> VaultAgentRefusal:
     """Map an upstream refusal to its model message, applying its side effect.
 
     The side effects are the point of mapping here rather than in the tool:
@@ -148,6 +170,39 @@ def refusal_for(config_dir: Path, exc: BaseException) -> VaultAgentRefusal:
     """
 
     status, code, details = _code(exc)
+    if code == "endpoint_revoked":
+        # Clear cached grant only — never permanently overwrite enrollment.json
+        # to state="revoked" from an unsigned HTTP 409 without a signed
+        # endpoint_receipt (S-11).
+        eligibility.clear_grant(config_dir)
+        return VaultAgentRefusal(
+            "endpoint_revoked",
+            "This device's Radient Vault endpoint has been revoked at the Authority. "
+            "Ask the user to run `lop vault enroll` to enroll a new device key.",
+        )
+    if code == "endpoint_paused":
+        return VaultAgentRefusal(
+            "endpoint_paused",
+            "This device's Radient Vault endpoint is paused at the Authority. "
+            "Ask the user to resume it in the Console Devices page and grant fresh access.",
+        )
+    if code == "endpoint_limit":
+        return VaultAgentRefusal(
+            "endpoint_limit",
+            "This account has reached the maximum number of enrolled Vault endpoints. "
+            "Ask the user to revoke an unused device in the Console Devices page.",
+        )
+    if code == "floor_unavailable":
+        return VaultAgentRefusal(
+            "floor_unavailable",
+            "Radient Vault's generation floor verification is unavailable; refusing to "
+            "proceed or downgrade. Try again later.",
+        )
+    if code == "outcome_unknown":
+        return VaultAgentRefusal(
+            "outcome_unknown",
+            "Radient Vault operation outcome is unknown. Do not resubmit the same challenge.",
+        )
     if status == 503 or code == "vault_unavailable":
         return VaultAgentRefusal("unavailable", UNAVAILABLE)
     if code == "delegation_required":
@@ -161,6 +216,13 @@ def refusal_for(config_dir: Path, exc: BaseException) -> VaultAgentRefusal:
             "then try once more.",
         )
     if code == "vault_no_access":
+        if operation == "share":
+            return VaultAgentRefusal(
+                "vault_no_access",
+                "The user does not have write access to that vault, so their agent cannot "
+                "share items into it. Ask them to check their vault membership and "
+                "delegation permissions in the console.",
+            )
         return VaultAgentRefusal(
             "vault_no_access",
             "The user is no longer a member of that vault, so their agent cannot read "
@@ -187,6 +249,11 @@ def refusal_for(config_dir: Path, exc: BaseException) -> VaultAgentRefusal:
             code or "expired", "That Vault item has expired. Ask the user to share it again."
         )
     if status == 404:
+        if operation == "share":
+            return VaultAgentRefusal(
+                code or "not_found",
+                "No such Radient Vault for this user (check vault_id in the console).",
+            )
         return VaultAgentRefusal(
             code or "not_found",
             "No such Vault item for this user (check both ids, or ask the user for the "
@@ -194,9 +261,32 @@ def refusal_for(config_dir: Path, exc: BaseException) -> VaultAgentRefusal:
         )
     if code == "rate_limited" or status == 429:
         return VaultAgentRefusal(
-            "rate_limited", "Radient Vault is rate limiting reads; wait a minute."
+            "rate_limited", "Radient Vault is rate limiting requests; wait a minute."
+        )
+    if code == "vault_quota_exceeded" or status == 409:
+        return VaultAgentRefusal(
+            code or "vault_quota_exceeded",
+            "That Radient Vault has reached its item limit or conflicted with an existing "
+            "operation. Ask the user to clear old items or try a different vault.",
+        )
+    if code == "payload_too_large" or status == 413:
+        return VaultAgentRefusal(
+            "payload_too_large",
+            "That secret is too large for Radient Vault (max 16 KiB value, 1 KiB username).",
+        )
+    if code in ("vault_frozen", "vault_disabled"):
+        return VaultAgentRefusal(
+            code,
+            "That organization's Radient Vaults are currently frozen or disabled. "
+            "Ask the user to check their organization's Vault status in the console.",
         )
     label = code or (f"HTTP {status}" if status else "no response")
+    if operation == "share":
+        return VaultAgentRefusal(
+            code or "error",
+            f"Radient Vault did not accept the shared item ({label}); the outcome is unknown. "
+            "Do not retry in a loop.",
+        )
     return VaultAgentRefusal(
         code or "error",
         f"Radient Vault did not return the item ({label}); the outcome is unknown. "
@@ -232,6 +322,353 @@ def _validated_mint(answer: dict[str, Any], *, tenant_id: str) -> tuple[str, str
     return challenge_id, authority_id, ledger
 
 
+def is_ambiguous_transport_error(exc: BaseException) -> bool:
+    """True when an in-flight submit may have reached the Authority without a clear response."""
+
+    status, code, _ = _code(exc)
+    return status is None or status in (502, 504) or code == "outcome_unknown"
+
+
+def query_op_status(
+    client: VaultClient,
+    *,
+    anchor: trust.TrustAnchor,
+    bootstrap: trust.VerifiedBootstrap,
+    seed: bytes,
+    op_id: str,
+    eid: str,
+    config_dir: Path | None = None,
+    clock: Callable[[], float] = time.time,
+) -> trust.VerifiedOpStatus:
+    """Device-signed read-only ``op_status`` query (Spec §1.3 #4, Annex §A3.2)."""
+
+    ts = int(clock())
+    sig = keys.sign_proof(
+        seed,
+        wire.op_status_req_sig_message(op_id=op_id, eid=eid, ts_unix=ts),
+    )
+    body = client.agent_op_status({"op": op_id, "eid": eid, "ts": ts, "sig": sig})
+    active_bootstrap = bootstrap
+    if isinstance(body.get("bootstrap"), dict):
+        purpose = "share-op" if wire.OP_SHARE_ID_RE.fullmatch(op_id) else "resolve-op"
+        active_bootstrap = anchor.verify_bootstrap(
+            body["bootstrap"],
+            config_dir=config_dir,
+            now=clock(),
+            required_purposes=(purpose,),
+        )
+    return anchor.verify_op_status_response(
+        body,
+        bootstrap=active_bootstrap,
+        expected_op_id=op_id,
+        eid=eid,
+        config_dir=config_dir,
+        now=clock(),
+    )
+
+
+def refusal_for_ambiguous_op(
+    client: VaultClient,
+    *,
+    anchor: trust.TrustAnchor,
+    bootstrap: trust.VerifiedBootstrap,
+    seed: bytes,
+    op_id: str,
+    eid: str,
+    challenge_exp: int,
+    operation: Literal["resolve", "share"],
+    config_dir: Path | None = None,
+    clock: Callable[[], float] = time.time,
+) -> VaultAgentRefusal:
+    """Classify an ambiguous submit via read-only ``op_status`` (Annex §A3.3).
+
+    NEVER auto-resubmits the same challenge or starts a fresh operation.
+    Reports ``unknown`` as unknown, and expired ``started`` as "possibly released"
+    (resolve) / "possibly released/committed" (share).
+    """
+
+    try:
+        st = query_op_status(
+            client,
+            anchor=anchor,
+            bootstrap=bootstrap,
+            seed=seed,
+            op_id=op_id,
+            eid=eid,
+            config_dir=config_dir,
+            clock=clock,
+        )
+    except Exception:  # noqa: BLE001 - unreadable/unverified status stays unknown
+        return VaultAgentRefusal(
+            "outcome_unknown",
+            f"Radient Vault {operation} outcome is unknown (op_status unavailable). "
+            "Do not resubmit the same challenge.",
+        )
+
+    now_unix = int(clock())
+    if st.state == "released":
+        return VaultAgentRefusal(
+            "already_released",
+            "Radient Vault already released that resolve operation; values cannot be "
+            "re-fetched on the same operation. Do not resubmit the same challenge.",
+        )
+    if st.state == "committed":
+        return VaultAgentRefusal(
+            "already_committed",
+            "Radient Vault already committed that share operation. Do not resubmit.",
+        )
+    if st.state == "aborted":
+        return VaultAgentRefusal(
+            "op_aborted",
+            f"Radient Vault confirmed the {operation} operation aborted without completing.",
+        )
+    if st.state == "started":
+        if now_unix >= challenge_exp:
+            if operation == "resolve":
+                return VaultAgentRefusal(
+                    "possibly_released",
+                    "Radient Vault operation remained 'started' after challenge expiry — "
+                    "unconfirmed; treat as possibly released. Do not resubmit the same challenge.",
+                )
+            return VaultAgentRefusal(
+                "possibly_released",
+                "Radient Vault share remained 'started' after challenge expiry — "
+                "unconfirmed; treat as possibly released/committed. "
+                "Do not resubmit the same challenge.",
+            )
+        return VaultAgentRefusal(
+            "outcome_unknown",
+            f"Radient Vault {operation} operation is still in progress (unknown outcome). "
+            "Do not resubmit the same challenge.",
+        )
+    # st.state == "none"
+    if now_unix < challenge_exp:
+        return VaultAgentRefusal(
+            "outcome_unknown",
+            f"Radient Vault has not recorded the {operation} operation yet (outcome unknown). "
+            "Do not resubmit the same challenge.",
+        )
+    return VaultAgentRefusal(
+        "op_not_recorded",
+        f"Radient Vault confirmed the challenge expired without recording the "
+        f"{operation} operation.",
+    )
+
+
+def _format_unix_rfc3339(ts_unix: int) -> str | None:
+    if ts_unix <= 0:
+        return None
+    return datetime.fromtimestamp(ts_unix, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _resolve_item_v2(
+    config_dir: Path,
+    *,
+    gate: eligibility.Gate,
+    grant: eligibility.Grant,
+    seed: bytes,
+    client: VaultClient,
+    vault_id: str,
+    item_id: str,
+    trust_anchor: trust.TrustAnchor | None,
+    clock: Callable[[], float],
+    ephemeral_key_factory: Callable[[], tuple[Any, bytes]],
+    op_id_override: str | None,
+) -> Resolved:
+    """Gen 2 v2.1 blind resolve: device-signed challenge + ephemeral P-256 rk + sig-before-HPKE."""
+
+    if not gate.is_gen2 or not grant.is_gen2 or grant.tenant_wide or grant.ae != gate.ae:
+        raise VaultAgentRefusal("delegation_required", NOT_CONNECTED)
+    if vault_id not in grant.vault_ids:
+        raise VaultAgentRefusal(
+            "no_access",
+            f"This agent has no live Gen 2 Radient Vault grant covering vault {vault_id}.",
+        )
+
+    try:
+        anchor = trust_anchor if trust_anchor is not None else trust.TrustAnchor.default()
+    except trust.TrustError as exc:
+        raise VaultAgentRefusal(exc.code, str(exc)) from None
+
+    # 1. Fetch & verify trust bootstrap (KRL, Floor GF, resolve-op cert) + HWM check.
+    try:
+        raw_bootstrap = client.agent_bootstrap()
+    except Exception as exc:  # noqa: BLE001
+        raise refusal_for(config_dir, exc, operation="resolve") from None
+    try:
+        bootstrap = anchor.verify_bootstrap(
+            raw_bootstrap,
+            config_dir=config_dir,
+            now=clock(),
+            required_purposes=("resolve-op",),
+        )
+    except trust.TrustError as exc:
+        raise VaultAgentRefusal(exc.code, str(exc)) from None
+
+    # 2. Device-signed challenge request -> verify Authority-signed challenge.
+    ts_ch = int(clock())
+    ch_sig = keys.sign_proof(
+        seed,
+        wire.challenge_req_sig_message(
+            op_kind="resolve",
+            vault=vault_id,
+            delegation_id=grant.delegation_id,
+            eid=gate.endpoint_id,
+            ts_unix=ts_ch,
+        ),
+    )
+    try:
+        raw_chal = client.agent_challenge(
+            {
+                "op_kind": "resolve",
+                "vault": vault_id,
+                "delegation": grant.delegation_id,
+                "eid": gate.endpoint_id,
+                "ts": ts_ch,
+                "sig": ch_sig,
+            }
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise refusal_for(config_dir, exc, operation="resolve") from None
+
+    try:
+        chal = anchor.verify_challenge_response(
+            raw_chal,
+            bootstrap=bootstrap,
+            expected_op_kind="resolve",
+            expected_tenant=gate.tenant_id,
+            expected_vault=vault_id,
+            expected_eid=gate.endpoint_id,
+            expected_ae=gate.ae,
+            config_dir=config_dir,
+            now=clock(),
+        )
+    except trust.TrustError as exc:
+        raise VaultAgentRefusal(exc.code, str(exc)) from None
+
+    # 3. Fresh per-operation ephemeral P-256 key rk + signed resolve request.
+    rk_priv, rk_sec1 = ephemeral_key_factory()
+    op_id = op_id_override or f"vrv_{os.urandom(16).hex()}"
+    ts_op = int(clock())
+    try:
+        req_digest = wire.resolve_req_digest(
+            op_id=op_id,
+            challenge_id=chal.challenge_id,
+            ledger=chal.ledger,
+            vault=vault_id,
+            item=item_id,
+            delegation_id=grant.delegation_id,
+            eid=gate.endpoint_id,
+            ae=gate.ae,
+            rk_sec1=rk_sec1,
+            krl_epoch=chal.bootstrap.krl.krl_epoch,
+            floor_serial=chal.bootstrap.floor.serial,
+            ts_unix=ts_op,
+        )
+        ctx = wire.ctx_resolve(
+            tenant=gate.tenant_id,
+            vault=vault_id,
+            item=item_id,
+            eid=gate.endpoint_id,
+            ae=gate.ae,
+            delegation_id=grant.delegation_id,
+            challenge_id=chal.challenge_id,
+            ledger=chal.ledger,
+            rk_sec1=rk_sec1,
+            de_epoch=chal.de_epoch,
+            dg_epoch=chal.dg_epoch,
+            generation=chal.generation,
+            floor_serial=chal.bootstrap.floor.serial,
+            krl_epoch=chal.bootstrap.krl.krl_epoch,
+            challenge_exp=chal.exp_unix,
+            req_digest=req_digest,
+        )
+        info = wire.info_resolve(ctx)
+        proof_msg = wire.resolve_proof_message_v2(ctx=ctx, req_digest=req_digest, ts_unix=ts_op)
+    except ValueError:
+        raise VaultAgentRefusal("invalid_id", INVALID_ID) from None
+
+    sig = keys.sign_proof(seed, proof_msg)
+    req_payload = {
+        "op": op_id,
+        "challenge": chal.challenge_id,
+        "ledger": str(chal.ledger),
+        "vault": vault_id,
+        "item": item_id,
+        "delegation": grant.delegation_id,
+        "eid": gate.endpoint_id,
+        "ae": gate.ae,
+        "rk": crypto.b64url_encode(rk_sec1),
+        "krl_epoch": chal.bootstrap.krl.krl_epoch,
+        "floor_serial": chal.bootstrap.floor.serial,
+        "ts": ts_op,
+        "sig": sig,
+    }
+
+    try:
+        body = client.agent_resolve(req_payload)
+    except Exception as exc:  # noqa: BLE001 - never auto-resubmit; check op_status if ambiguous
+        if is_ambiguous_transport_error(exc):
+            raise refusal_for_ambiguous_op(
+                client,
+                anchor=anchor,
+                bootstrap=chal.bootstrap,
+                seed=seed,
+                op_id=op_id,
+                eid=gate.endpoint_id,
+                challenge_exp=chal.exp_unix,
+                operation="resolve",
+                config_dir=config_dir,
+                clock=clock,
+            ) from None
+        raise refusal_for(config_dir, exc, operation="resolve") from None
+
+    # 4. CRITICAL (Spec §1.3 #3): Verify Authority Ed25519 signature over
+    #    ctx || result_digest BEFORE calling HPKE decrypt!
+    try:
+        header, sealed = anchor.verify_resolve_response_signature(
+            body,
+            bootstrap=chal.bootstrap,
+            ctx=ctx,
+            expected_op_id=op_id,
+            expected_item_id=item_id,
+            expected_krl_epoch=chal.bootstrap.krl.krl_epoch,
+            expected_floor_serial=chal.bootstrap.floor.serial,
+            expected_generation=chal.generation,
+            config_dir=config_dir,
+            now=clock(),
+        )
+    except trust.TrustError as exc:
+        raise VaultAgentRefusal(exc.code, str(exc)) from None
+
+    # 5. HPKE-open response with ephemeral rk_priv and strictly parse resolve_inner.
+    try:
+        plaintext = crypto.hpke_open(sealed, rk_priv, info=info)
+        inner = wire.decode_resolve_inner(plaintext)
+    except Exception:  # noqa: BLE001 - never leak ciphertext/plaintext details
+        raise VaultAgentRefusal(
+            "protocol_error",
+            "Radient Vault returned a sealed resolve response that failed decryption or framing.",
+        ) from None
+
+    if inner.kind != header.kind:
+        raise VaultAgentRefusal(
+            "protocol_error",
+            "Radient Vault sealed resolve kind did not match the signed envelope.",
+        )
+    if not inner.value.strip():
+        raise VaultAgentRefusal("protocol_error", "Radient Vault returned no value for that item.")
+    # Trust ONLY authenticated inner.expires_at_unix (0 => durable item, None);
+    # never fall back to unsigned outer header.expires_at (S-4 / MINOR-1).
+    expires_at = _format_unix_rfc3339(inner.expires_at_unix)
+    return Resolved(
+        value=inner.value,
+        username=inner.username if inner.username else None,
+        expires_at=expires_at,
+        name=inner.name,
+    )
+
+
 def resolve_item(
     config_dir: Path,
     *,
@@ -239,10 +676,16 @@ def resolve_item(
     item_id: str,
     client_factory: Callable[[Path], VaultClient | None] = default_client_factory,
     clock: Callable[[], float] = time.time,
+    trust_anchor: trust.TrustAnchor | None = None,
+    ephemeral_key_factory: Callable[[], tuple[Any, bytes]] = crypto.generate_ephemeral_p256_keypair,
+    op_id_override: str | None = None,
 ) -> Resolved:
     """Resolve one item as this machine's agent. Raises :class:`VaultAgentRefusal`."""
 
     config_dir = Path(config_dir)
+    if eligibility.is_locally_stopped(config_dir):
+        raise VaultAgentRefusal("locally_stopped", LOCAL_STOPPED)
+
     gate = eligibility.gate(config_dir)
     if gate is None:
         # Defence in depth: the verb is not on the schema when the gate is
@@ -250,8 +693,15 @@ def resolve_item(
         raise VaultAgentRefusal(
             "not_available",
             "Radient Vault agent access is not available on this machine (it needs a "
-            "signed-in Radient Team plan and Team Bridge). Use the local secret store.",
+            "signed-in Radient Team plan and enrolled Vault device). Use the local secret store.",
         )
+    if not gate.is_gen2 and eligibility.is_floor_pinned_gen2(config_dir):
+        raise VaultAgentRefusal(
+            "floor_unavailable",
+            "This device is pinned to Vault Generation 2; refusing Gen 1 fallback. "
+            "Ask the user to run `lop vault enroll`.",
+        )
+
     try:
         seed = keys.load_seed(gate.endpoint_id, config_dir)
     except Exception:  # noqa: BLE001 - a damaged row or a store/broker failure
@@ -260,30 +710,119 @@ def resolve_item(
         raise VaultAgentRefusal("key_unreadable", KEY_UNREADABLE) from None
     if seed is None:
         raise VaultAgentRefusal("not_connected", NOT_CONNECTED)
-    fingerprint = keys.fingerprint_for_seed(seed)
-    grant = eligibility.read_grant(
-        config_dir, tenant_id=gate.tenant_id, endpoint_id=gate.endpoint_id, fingerprint=fingerprint
-    )
-    if grant is None:
-        raise VaultAgentRefusal("not_connected", NOT_CONNECTED)
-    try:
-        client = client_factory(config_dir)
-    except Exception:  # noqa: BLE001 - an unreadable sign-in record reads as signed out
-        client = None
-    if client is None:
-        raise VaultAgentRefusal(
-            "identity_required",
-            "The user is not signed in to Radient on this machine. Ask them to run "
-            "`lop login radient`.",
-        )
 
-    # Every id that reaches the signed bytes is checked BEFORE the mint: a
-    # non-NFC id could never verify (wire.s refuses it), and finding that out
-    # after route 27 would spend a single-use challenge and a rate-limit slot.
-    ids = (gate.tenant_id, gate.endpoint_id, grant.delegation_id, vault_id, item_id)
-    if any(unicodedata.normalize("NFC", value) != value for value in ids):
+    # Check known identifiers for NFC BEFORE any network call (including a
+    # route-29 refresh): a non-NFC id could never verify (wire.s refuses it).
+    if any(
+        unicodedata.normalize("NFC", value) != value
+        for value in (gate.tenant_id, gate.endpoint_id, vault_id, item_id)
+    ):
         raise VaultAgentRefusal("invalid_id", INVALID_ID)
 
+    fingerprint = keys.fingerprint_for_seed(seed)
+    expected_ae = gate.ae if gate.is_gen2 else None
+    min_gen = 2 if gate.is_gen2 else 1
+    cached = eligibility.read_grants(
+        config_dir,
+        tenant_id=gate.tenant_id,
+        endpoint_id=gate.endpoint_id,
+        fingerprint=fingerprint,
+        expected_ae=expected_ae,
+        min_generation=min_gen,
+    )
+    grant: eligibility.Grant | None = None
+    if eligibility.has_cached_scope(config_dir):
+        grant = eligibility.select_read_grant(
+            cached,
+            vault_id=vault_id,
+            tenant_id=gate.tenant_id,
+            endpoint_id=gate.endpoint_id,
+            fingerprint=fingerprint,
+            expected_ae=expected_ae,
+            min_generation=min_gen,
+        )
+
+    client: VaultClient | None = None
+    if grant is None:
+        # Refresh route-29 delegations once when the cache predates multi-grant
+        # scope caching or does not yet carry a grant covering ``vault_id``.
+        try:
+            client = client_factory(config_dir)
+        except Exception:  # noqa: BLE001 - an unreadable sign-in record reads as signed out
+            client = None
+        if client is None:
+            raise VaultAgentRefusal(
+                "identity_required",
+                "The user is not signed in to Radient on this machine. Ask them to run "
+                "`lop login radient`.",
+            )
+        try:
+            refreshed = pick_up_all(
+                client,
+                tenant_id=gate.tenant_id,
+                endpoint_id=gate.endpoint_id,
+                fingerprint=fingerprint,
+                expected_ae=expected_ae,
+                min_generation=min_gen,
+            )
+        except Exception as exc:  # noqa: BLE001 - classified
+            raise refusal_for(config_dir, exc) from None
+        if refreshed:
+            eligibility.write_grant(config_dir, refreshed[0], grants=refreshed)
+        else:
+            eligibility.clear_grant(config_dir)
+            raise VaultAgentRefusal("not_connected", NOT_CONNECTED)
+        grant = eligibility.select_read_grant(
+            refreshed,
+            vault_id=vault_id,
+            tenant_id=gate.tenant_id,
+            endpoint_id=gate.endpoint_id,
+            fingerprint=fingerprint,
+            expected_ae=expected_ae,
+            min_generation=min_gen,
+        )
+        if grant is None:
+            raise VaultAgentRefusal(
+                "no_access",
+                f"This agent has no live Radient Vault grant covering vault {vault_id}. "
+                "Ask the user to run `lop vault connect` to approve access to that vault, "
+                "then try again.",
+            )
+
+    if client is None:
+        try:
+            client = client_factory(config_dir)
+        except Exception:  # noqa: BLE001 - an unreadable sign-in record reads as signed out
+            client = None
+        if client is None:
+            raise VaultAgentRefusal(
+                "identity_required",
+                "The user is not signed in to Radient on this machine. Ask them to run "
+                "`lop login radient`.",
+            )
+
+    # Also check the selected delegation_id for NFC before spending a single-use
+    # challenge.
+    if unicodedata.normalize("NFC", grant.delegation_id) != grant.delegation_id:
+        raise VaultAgentRefusal("invalid_id", INVALID_ID)
+
+    # Gen 2 v2.1 blind resolve path (never silently downgrades to Gen 1).
+    if gate.is_gen2:
+        return _resolve_item_v2(
+            config_dir,
+            gate=gate,
+            grant=grant,
+            seed=seed,
+            client=client,
+            vault_id=vault_id,
+            item_id=item_id,
+            trust_anchor=trust_anchor,
+            clock=clock,
+            ephemeral_key_factory=ephemeral_key_factory,
+            op_id_override=op_id_override,
+        )
+
+    # Explicit Gen 1 fallback path (only when gate.generation == 1 and not floor-pinned).
     try:
         answer = client.mint_resolve(vault_id=vault_id, item_id=item_id)
     except VaultAgentRefusal:
@@ -336,12 +875,45 @@ def resolve_item(
     )
 
 
+def pick_up_all(
+    client: VaultClient,
+    *,
+    tenant_id: str,
+    endpoint_id: str,
+    fingerprint: str,
+    expected_ae: int | None = None,
+    min_generation: int = 1,
+) -> list[eligibility.Grant]:
+    """One route-29 read (every page) returning all matching live grants."""
+
+    rows = client.list_delegations(tenant_id)
+    return eligibility.select_grants(
+        rows,
+        tenant_id=tenant_id,
+        endpoint_id=endpoint_id,
+        fingerprint=fingerprint,
+        expected_ae=expected_ae,
+        min_generation=min_generation,
+    )
+
+
 def pick_up(
-    client: VaultClient, *, tenant_id: str, endpoint_id: str, fingerprint: str
+    client: VaultClient,
+    *,
+    tenant_id: str,
+    endpoint_id: str,
+    fingerprint: str,
+    expected_ae: int | None = None,
+    min_generation: int = 1,
 ) -> eligibility.Grant | None:
     """One route-29 read (every page) and the §6.20 selection."""
 
-    rows = client.list_delegations(tenant_id)
-    return eligibility.select_grant(
-        rows, tenant_id=tenant_id, endpoint_id=endpoint_id, fingerprint=fingerprint
+    grants = pick_up_all(
+        client,
+        tenant_id=tenant_id,
+        endpoint_id=endpoint_id,
+        fingerprint=fingerprint,
+        expected_ae=expected_ae,
+        min_generation=min_generation,
     )
+    return grants[0] if grants else None

@@ -1,0 +1,175 @@
+"""Tests for 1x pre-encoded SSE serialization across DesktopSessionBridge and DesktopFeed.
+
+Covers Workstream 5c:
+- Publishing 1 frame to 10 subscribers on ``DesktopSessionBridge`` invokes ``wire_json``
+  exactly once across publish + all 10 ``_sse_data`` emissions (not 11x).
+- Publishing 1 frame to 10 subscribers on ``DesktopFeed`` invokes ``wire_json``
+  exactly once across publish + all 10 ``_sse_data`` emissions (not 11x).
+- ``PreEncodedFrame`` stays 100% dict-compatible and emits byte-identical SSE output.
+- ``PreEncodedFrame.without_inline_ui()`` memoizes the stripped SSE variant across
+  subscribers (at most 1 extra ``wire_json`` when stripping applies, 0 when it does not).
+"""
+
+from __future__ import annotations
+
+import copy
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from local_operator.server.routes import desktop_sessions as routes_mod
+from local_operator.server.utils.desktop_feed import DesktopFeed
+from local_operator.server.utils.desktop_sessions import (
+    DesktopSessionBridge,
+    PreEncodedFrame,
+)
+from local_operator.session import row_clip
+
+
+@pytest.mark.asyncio
+async def test_bridge_publish_fans_out_to_ten_subscribers_with_single_wire_json_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """10 subscribers on DesktopSessionBridge share 1 wire_json call per published frame."""
+    real_wire_json = row_clip.wire_json
+    calls = 0
+
+    def spy_wire_json(value: Any) -> str:
+        nonlocal calls
+        calls += 1
+        return real_wire_json(value)
+
+    monkeypatch.setattr(row_clip, "wire_json", spy_wire_json)
+    monkeypatch.setattr(routes_mod, "wire_json", spy_wire_json)
+
+    bridge = DesktopSessionBridge(tmp_path, "a" * 12, str(tmp_path))
+    subs = [bridge.subscribe() for _ in range(10)]
+    payload = {"type": "text_delta", "delta": "hello — unicode ✓", "count": 42}
+
+    bridge.publish("event", payload)
+
+    emitted: list[str] = []
+    for sub in subs:
+        item = sub.queue.get_nowait()
+        assert item is not None
+        frame, _size = item
+        assert isinstance(frame, PreEncodedFrame)
+        assert isinstance(frame, dict)
+        assert frame["type"] == "event"
+        emitted.append(routes_mod._sse_data(frame))
+
+    assert calls == 1
+    expected_plain = {
+        "session_id": bridge.session_id,
+        "epoch": bridge.epoch,
+        "seq": 1,
+        "type": "event",
+        "payload": payload,
+    }
+    expected_sse = "data: " + real_wire_json(expected_plain) + "\n\n"
+    assert emitted == [expected_sse] * 10
+    assert emitted[0].encode("utf-8") == expected_sse.encode("utf-8")
+
+
+@pytest.mark.asyncio
+async def test_feed_publish_fans_out_to_ten_subscribers_with_single_wire_json_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """10 subscribers on DesktopFeed share 1 wire_json serialization per published frame."""
+    real_wire_json = row_clip.wire_json
+    calls = 0
+
+    def spy_wire_json(value: Any) -> str:
+        nonlocal calls
+        calls += 1
+        return real_wire_json(value)
+
+    monkeypatch.setattr(row_clip, "wire_json", spy_wire_json)
+    monkeypatch.setattr(routes_mod, "wire_json", spy_wire_json)
+
+    feed = DesktopFeed(tmp_path)
+    try:
+        subs = [feed.subscribe() for _ in range(10)]
+        payload = {"session_id": "b" * 12, "code": "running", "note": "café"}
+        feed._publish("status", payload)
+
+        emitted: list[str] = []
+        for sub in subs:
+            frame = sub.queue.get_nowait()
+            assert frame is not None
+            assert isinstance(frame, PreEncodedFrame)
+            assert isinstance(frame, dict)
+            assert frame["type"] == "status"
+            emitted.append(routes_mod._sse_data(frame))
+
+        assert calls == 1
+        expected_plain = {
+            "epoch": feed.epoch,
+            "seq": 1,
+            "type": "status",
+            "payload": payload,
+        }
+        expected_sse = "data: " + real_wire_json(expected_plain) + "\n\n"
+        assert emitted == [expected_sse] * 10
+    finally:
+        await feed.close()
+
+
+def test_pre_encoded_frame_dict_compatibility_and_without_inline_ui_memoization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PreEncodedFrame stays dict-compatible and caches its stripped without_inline_ui variant."""
+    real_wire_json = row_clip.wire_json
+    calls = 0
+
+    def spy_wire_json(value: Any) -> str:
+        nonlocal calls
+        calls += 1
+        return real_wire_json(value)
+
+    monkeypatch.setattr(row_clip, "wire_json", spy_wire_json)
+    monkeypatch.setattr(routes_mod, "wire_json", spy_wire_json)
+
+    # Frame WITHOUT inline_ui: without_inline_ui() returns self with 0 extra serializations.
+    plain_raw = {
+        "session_id": "c" * 12,
+        "epoch": "e1",
+        "seq": 1,
+        "type": "event",
+        "payload": {"type": "text_delta", "delta": "Ω"},
+    }
+    plain_frame = PreEncodedFrame(plain_raw)
+    assert calls == 1
+    assert plain_frame == plain_raw
+    assert plain_frame.byte_len == len(plain_frame.encoded_json.encode("utf-8"))
+    assert type(copy.copy(plain_frame)) is dict
+    assert type(copy.deepcopy(plain_frame)) is dict
+
+    for _ in range(10):
+        filtered = plain_frame.without_inline_ui()
+        assert filtered is plain_frame
+        assert routes_mod._sse_data(filtered) == "data: " + real_wire_json(plain_raw) + "\n\n"
+    assert calls == 1
+
+    # Frame WITH inline_ui: stripped variant is serialized ONCE across 10 non-inline-ui readers.
+    calls = 0
+    ui_raw = {
+        "session_id": "c" * 12,
+        "epoch": "e1",
+        "seq": 2,
+        "type": "event",
+        "payload": {
+            "type": "message_end",
+            "text": "done",
+            "inline_ui": {"widget_id": "w1", "kind": "card"},
+        },
+    }
+    ui_frame = PreEncodedFrame(ui_raw)
+    assert calls == 1
+
+    stripped_chunks = [routes_mod._sse_data(ui_frame.without_inline_ui()) for _ in range(10)]
+    assert calls == 2  # 1 for original + 1 memoized stripped variant, NOT 11
+    assert len(set(stripped_chunks)) == 1
+    assert "inline_ui" not in stripped_chunks[0]
+    assert '"text":"done"' in stripped_chunks[0]

@@ -22,6 +22,8 @@ import base64
 import csv
 import hashlib
 import io
+import os
+import stat
 import sys
 import zipfile
 from pathlib import Path
@@ -243,3 +245,77 @@ def test_an_unsigned_launcher_is_refused_rather_than_packaged(tmp_path: Path) ->
             tmp_path,
             launcher=_fake_launcher(tmp_path, signed=False),
         )
+
+
+def _pip_zip_item_is_executable(info: zipfile.ZipInfo) -> bool:
+    """pip's own rule (``pip._internal.utils.unpacking.zip_item_is_executable``).
+
+    Restated, not imported: the desktop updates its packaged core with ``pip install``,
+    and pip keeps an entry's execute bit ONLY for a regular file. A bare ``0o755``
+    with no ``S_IFREG`` installs as 0644 under pip (uv keeps it), which is how a
+    published wheel shipped a key agent that could not run.
+    """
+    mode = info.external_attr >> 16
+    return bool(mode and stat.S_ISREG(mode) and mode & 0o111)
+
+
+def _built_with_launcher(tmp_path: Path) -> Path:
+    return make_macos_wheel.retag(
+        _toy_wheel(tmp_path), _fake_app(tmp_path), tmp_path, launcher=_fake_launcher(tmp_path)
+    )
+
+
+def test_every_entry_is_a_regular_file_and_the_executables_survive_pip(tmp_path: Path) -> None:
+    from local_operator.operator.macos import keyagent
+
+    executables = {
+        (make_macos_wheel.BUNDLE_DEST / "Contents" / "MacOS" / keyagent.EXECUTABLE_NAME).as_posix(),
+        (make_macos_wheel.LAUNCHER_DEST / "Contents" / "MacOS" / "Local Operator").as_posix(),
+    }
+    with zipfile.ZipFile(_built_with_launcher(tmp_path)) as zf:
+        infos = zf.infolist()
+    assert executables <= {info.filename for info in infos}
+    for info in infos:
+        mode = info.external_attr >> 16
+        assert stat.S_ISREG(mode), f"{info.filename} has no file type ({mode:o})"
+        assert _pip_zip_item_is_executable(info) is (info.filename in executables), info.filename
+
+
+def test_a_pip_style_unpack_leaves_both_executables_runnable(tmp_path: Path) -> None:
+    """pip's unpack semantics, end to end: write the bytes, then chmod by its rule."""
+
+    wheel = _built_with_launcher(tmp_path)
+    site = tmp_path / "site-packages"
+    with zipfile.ZipFile(wheel) as zf:
+        for info in zf.infolist():
+            target = site / info.filename
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(zf.read(info))
+            if _pip_zip_item_is_executable(info):
+                target.chmod(target.stat().st_mode | 0o111)
+    for executable in (
+        make_macos_wheel.BUNDLE_DEST / "Contents" / "MacOS" / "lop-keyagent",
+        make_macos_wheel.LAUNCHER_DEST / "Contents" / "MacOS" / "Local Operator",
+    ):
+        assert os.access(site / executable, os.X_OK), f"{executable} installs non-executable"
+    profile = make_macos_wheel.BUNDLE_DEST / "Contents" / "embedded.provisionprofile"
+    assert not os.access(site / profile, os.X_OK)
+
+
+def test_source_entries_keep_their_type_and_gain_one_only_when_typeless(tmp_path: Path) -> None:
+    pure = _toy_wheel(tmp_path)
+    # Rewrite the toy wheel with one symlink-typed entry beside the typeless ones
+    # ``writestr`` produces, to prove a source type is preserved rather than forced.
+    rewritten = tmp_path / "rewritten" / pure.name
+    rewritten.parent.mkdir()
+    with zipfile.ZipFile(pure) as src, zipfile.ZipFile(rewritten, "w") as dst:
+        for info in src.infolist():
+            dst.writestr(info, src.read(info))
+        link = zipfile.ZipInfo("toy_package/link")
+        link.external_attr = (stat.S_IFLNK | 0o777) << 16
+        dst.writestr(link, b"data.txt")
+    out = tmp_path / "out"
+    with zipfile.ZipFile(make_macos_wheel.retag(rewritten, _fake_app(tmp_path), out)) as zf:
+        infos = {info.filename: info.external_attr >> 16 for info in zf.infolist()}
+    assert stat.S_ISLNK(infos["toy_package/link"])
+    assert infos["toy_package/data.txt"] == stat.S_IFREG | 0o600

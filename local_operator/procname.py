@@ -288,6 +288,7 @@ from pathlib import Path
 # ``update`` — which reaches it through ``~`` and this module through the
 # passwd home (see :func:`runtime_root`). ``install_defaults`` is deliberately
 # stdlib-only so importing it costs this startup path nothing.
+from local_operator.atomic_files import atomic_symlink
 from local_operator.install_defaults import STABLE_ROOT_RELATIVE
 
 logger = logging.getLogger(__name__)
@@ -422,6 +423,8 @@ LABEL_TUNNEL = "{brand} [tunnel]"
 LABEL_SERVE = "{brand} [serve] port={port}"
 #: The Team Bridge connector LaunchAgent: one per user, no per-instance field.
 LABEL_BRIDGE_CONNECTOR = "{brand} [bridge connector]"
+#: The opt-in VPN keep-alive supervisor LaunchAgent: one per user.
+LABEL_VPN = "{brand} [vpn]"
 #: The secret broker, and the ONE field is a digest rather than the config dir
 #: itself. Which store a broker holds is exactly what an operator reading `ps`
 #: needs in order to tell a test's broker from their live one, but the config
@@ -1446,13 +1449,7 @@ def _plant_libpython(link: Path, real: Path, name: str) -> bool:
         #
         # Symlink via a temp name + replace, for the same concurrency reason as
         # the hardlink: sibling worktrees plant this at the same moment.
-        tmp = target.with_name(f".{name}.{os.getpid()}.tmp")
-        try:
-            os.unlink(tmp)
-        except FileNotFoundError:
-            pass
-        os.symlink(source, tmp)
-        os.replace(tmp, target)
+        atomic_symlink(target, source, hidden=True)
         return True
     except OSError as exc:
         logger.debug("libpython symlink not planted: %s", exc)

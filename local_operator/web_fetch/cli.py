@@ -10,7 +10,6 @@ whether markdownify or the stdlib fallback is actually in effect.
 from __future__ import annotations
 
 import argparse
-import asyncio
 from typing import TypeVar
 
 from local_operator.config import ConfigManager
@@ -184,6 +183,8 @@ def fetch_command(args: argparse.Namespace) -> int:
         print(format_fetch_status(_manager()))
         return 0
     if command == "test":
+        import asyncio
+
         return asyncio.run(_test_fetch(args))
     if command == "set":
         return _set_field(args)

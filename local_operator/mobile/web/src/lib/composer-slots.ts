@@ -1,17 +1,11 @@
 /**
- * The composer's two action slots as PURE decisions: which control the primary
- * slot draws, whether the dictation slot is drawn, and when a press on a
- * destructive control is a reflex rather than a decision.
+ * The composer's action slots as PURE decisions: what goes in the pinned
+ * primary and dictation slots, and whether a pointer press on a destructive
+ * control is a reflex rather than a deliberate activation.
  *
- * WHY THIS IS A MODULE. The right-hand cluster is two FIXED 44 px slots, [A: mic]
- * then [B: primary], and the hazard they exist to remove is positional: a tap
- * aimed at one control landing on another because the row reflowed under the
- * finger. The old cluster drew Stop BESIDE Steer, so the cluster's width changed
- * with the turn, and moving the mic into it would have made the mic slide left
- * every time a turn began. Send, Steer and Stop are therefore ONE slot with ONE
- * occupant: they are never drawn together, and nothing else moves when it
- * changes. The decision is a function of five booleans so it can be tested
- * without a browser; the component only draws what it returns.
+ * The primary slot has one occupant and keeps its position while that role
+ * changes. Any secondary Stop grows the cluster on the mic's leading side,
+ * leaving the two pinned targets in place under the user's finger.
  */
 import type { Capabilities } from "../types";
 
@@ -120,8 +114,8 @@ export function primaryRole(input: {
 	/* RECORDING: the disc at the Send spot sends the take. On the phone it used to
 	   stay a plain Send/Steer/Stop, which threw the take away ("Voice input
 	   discarded.") or stopped the agent: the desktop's recording row puts "Send
-	   recording" here and never an interrupt. Stop stays reachable on the working
-	   line. */
+	   recording" here and never an interrupt. The separate composer Stop remains
+	   available without acting on the recording. */
 	if (input.dictation === "recording") return "send-recording";
 	/* The send just cleared the box, so `alive && !hasPayload` is true for the
 	   instant before the request settles. Without this lock the disc flips from

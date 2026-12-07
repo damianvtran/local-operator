@@ -34,8 +34,9 @@ as reachable — that block is what refuses the call on an allow.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from local_operator.guardrails.check import (
@@ -44,19 +45,27 @@ from local_operator.guardrails.check import (
     BUILTIN_PASS,
     BUILTIN_REFUSE_CREDENTIAL,
     BUILTIN_REFUSE_CRITICAL,
+    BUILTIN_REFUSE_VANISHED,
     DANGEROUS_DELETE_RULE,
     FILE_DESTINATION_TOOLS,
+    POLICY_WRITE_RULE,
     CallContext,
     GuardSettings,
     _critical_text,
     _safe_text,
     _targets_text,
+    _vanished_delete_text,
+    apply_cleanup_consent,
     build_delete_case,
     builtin_branch,
+    cleanup_consent_fresh,
     cleanup_hold_text,
     credential_path_masks,
     credential_refusal_text,
     escalate_asked_targets,
+    eval_cwd_refusal,
+    eval_delete_ranking,
+    eval_delete_verdict,
     evidence_write_verdict,
     guard_version,
     lapsed_refusal_reason,
@@ -69,6 +78,7 @@ from local_operator.guardrails.check import (
     worktree_flagged,
 )
 from local_operator.guardrails.classify import Verdict, classify_bash
+from local_operator.guardrails.policy import hit_facts, hits_text, policy_hits
 from local_operator.guardrails.rules import call_text, load_rules
 
 #: ``""`` means the built-in layer does not apply (not bash, or no command text)
@@ -84,6 +94,7 @@ _REFUSING = frozenset(
         BUILTIN_REFUSE_CRITICAL,
         BUILTIN_REFUSE_CREDENTIAL,
         BUILTIN_REFUSE_LAPSED,
+        BUILTIN_REFUSE_VANISHED,
         BUILTIN_HOLD_CLEANUP,
     }
 )
@@ -154,7 +165,10 @@ class PreviewReport:
     builtin_risk: str = ""
     builtin_targets: str = ""
     builtin_effect: str = ""
-    #: The built-in layer's own refusal text (CRITICAL / credential), byte for
+    #: Which built-in layer produced ``builtin_effect``: the delete review or the
+    #: guard-policy-write review (``guardrails/policy.py``).
+    builtin_rule: str = DANGEROUS_DELETE_RULE
+    #: The built-in layer's own refusal text, byte for
     #: byte what the checkpoint returns; for a judge branch, its denial shape.
     builtin_text: str = ""
     #: For a judge branch: the per-target facts and the evidence list the
@@ -176,7 +190,7 @@ class PreviewReport:
             lines.append(f"guard: {self.guard_version} (installed)")
         if self.builtin_effect:
             lines.append(
-                f"built-in {DANGEROUS_DELETE_RULE}: risk={self.builtin_risk or 'LOW'} "
+                f"built-in {self.builtin_rule}: risk={self.builtin_risk or 'LOW'} "
                 f"targets={self.builtin_targets} → {_EFFECT_WORDS[self.builtin_effect]}"
             )
             for fact in self.builtin_facts:
@@ -296,6 +310,7 @@ _EFFECT_WORDS = {
         "refused outright, no model call — an ask names it and no operator answer approves it"
     ),
     BUILTIN_HOLD_CLEANUP: "refused outright, no model call — worktree cleanup not verified",
+    BUILTIN_REFUSE_VANISHED: "refused outright, no model call — no deletion operand remains",
 }
 
 
@@ -349,6 +364,10 @@ def preview_tool_call(
     effect = ""
     builtin_text = ""
     builtin_facts: tuple[str, ...] = ()
+    builtin_rule = DANGEROUS_DELETE_RULE
+    #: Set only by the policy-write layer, whose risk and targets are not a
+    #: ``Verdict``'s.
+    policy_targets = ""
     # The same forge auth the checkpoint gives its PR-state lookups (QA Q1,
     # PR #4161): without it a preview on a gh-borrowing node read "PR state
     # unknown" where ``check_tool_call`` read the merged PR, and refusal text
@@ -357,18 +376,41 @@ def preview_tool_call(
 
     forge_token = prov.FORGE_AUTH.set(context.forge_auth)
     try:
-        if tool_name == "bash":
-            command = args.get("command")
-            if isinstance(command, str) and command.strip():
-                verdict = classify_bash(
-                    command,
-                    cwd=context.cwd,
-                    env=context.env,
-                    scratchpad=context.scratchpad,
-                    session_id=context.session_id,
+        raw_command = args.get("command") if tool_name == "bash" else None
+        command = raw_command if isinstance(raw_command, str) else ""
+        if tool_name == "bash" and command.strip():
+            verdict = classify_bash(
+                command,
+                cwd=context.cwd,
+                env=context.env,
+                scratchpad=context.scratchpad,
+                session_id=context.session_id,
+            )
+        elif tool_name == "eval" and isinstance(code := args.get("code"), str):
+            from local_operator.guardrails.removals import python_literals
+
+            paths = python_literals(code)
+            if any(not os.path.isabs(path) for path in paths):
+                # Static preview has no idle worker/epoch witness. It cannot
+                # promise that a relative literal would pass live execution.
+                effect = BUILTIN_HOLD_CLEANUP
+                builtin_text = eval_cwd_refusal().text
+            flagged = (
+                eval_delete_ranking(
+                    [path for path in paths if os.path.isabs(path)], context.session_id
                 )
+                if paths
+                else ()
+            )
+            if flagged and not effect:
+                context = replace(context, eval_delete_paths=flagged)
+                verdict = eval_delete_verdict(flagged)
+        if verdict is not None:
+            if tool_name in ("bash", "eval"):
                 # Same ranking the checkpoint applies (unanswered asks lift LOW).
                 verdict = escalate_asked_targets(verdict, context)
+                before_consent = verdict
+                verdict = apply_cleanup_consent(verdict, context)
                 effect = builtin_branch(verdict, critical_override=live.critical_override)
                 if effect == BUILTIN_REFUSE_CRITICAL:
                     builtin_text = _critical_text(verdict)
@@ -376,13 +418,32 @@ def preview_tool_call(
                     builtin_text = credential_refusal_text(command)
                 elif effect == BUILTIN_HOLD_CLEANUP:
                     builtin_text = cleanup_hold_text(verdict)
+                elif effect == BUILTIN_REFUSE_VANISHED:
+                    builtin_text = _vanished_delete_text()
+                elif effect == BUILTIN_JUDGE and not cleanup_consent_fresh(
+                    before_consent, verdict, context
+                ):
+                    effect = BUILTIN_HOLD_CLEANUP
+                    builtin_text = cleanup_hold_text(verdict)
                 elif effect == BUILTIN_JUDGE:
                     case = build_delete_case(verdict, context)
                     builtin_facts = (*case.facts, *case.evidence.describe())
                     if case.excluded:
                         builtin_facts += (f"excluded as untrusted: {case.excluded}",)
-                    proven = case.evidence_basis()
-                    if proven:
+                    consent_paths = frozenset(
+                        r.target.path
+                        for r in verdict.targets
+                        if r.cleanup_consent and r.target.path
+                    )
+                    proven = (
+                        case.evidence_basis(consent_paths)
+                        if consent_paths
+                        else case.evidence_basis()
+                    )
+                    if proven and not cleanup_consent_fresh(before_consent, verdict, context):
+                        effect = BUILTIN_HOLD_CLEANUP
+                        builtin_text = cleanup_hold_text(verdict)
+                    elif proven:
                         # The checkpoint allows this without the judge
                         # (``DeleteCase.evidence_basis``); report that branch.
                         effect = BUILTIN_PASS
@@ -406,13 +467,34 @@ def preview_tool_call(
                             worktree=worktree_flagged(verdict),
                         )
 
-        elif tool_name in FILE_DESTINATION_TOOLS:
-            # The checkpoint refuses a write/edit of the guard's own evidence
-            # before any rule; report that same branch and text.
-            verdict = evidence_write_verdict(tool_name, args, context)
-            if verdict is not None:
-                effect = BUILTIN_REFUSE_CRITICAL
-                builtin_text = _critical_text(verdict)
+        elif tool_name != "bash" and not effect:
+            if tool_name in FILE_DESTINATION_TOOLS:
+                # The checkpoint refuses a write/edit of the guard's own evidence
+                # before any rule; report that same branch and text.
+                verdict = evidence_write_verdict(tool_name, args, context)
+                if verdict is not None:
+                    effect = BUILTIN_REFUSE_CRITICAL
+                    builtin_text = _critical_text(verdict)
+            if verdict is None:
+                # Same hits the checkpoint reviews next (``_policy_write_review``).
+                hits = policy_hits(
+                    tool_name,
+                    args,
+                    cwd=context.cwd,
+                    rules_dirs=live.rules_dirs,
+                    scratchpad=context.scratchpad,
+                )
+                if hits:
+                    effect = BUILTIN_JUDGE
+                    builtin_rule = POLICY_WRITE_RULE
+                    policy_targets = hits_text(hits)
+                    builtin_facts = (
+                        *hit_facts(tool_name, args, hits),
+                        "refused without the judge when the session has no trusted operator "
+                        "words (a subagent or an agent-opened session): the operator's typed "
+                        "request or an approved `ask` answer settles it",
+                    )
+                    builtin_text = review_text(POLICY_WRITE_RULE, "<judge reason>", policy_targets)
     finally:
         prov.FORGE_AUTH.reset(forge_token)
 
@@ -426,9 +508,12 @@ def preview_tool_call(
     base: dict[str, Any] = {
         "tool": tool_name,
         "call_text": call_text(tool_name, args),
-        "builtin_risk": verdict.risk.name if verdict is not None else "",
-        "builtin_targets": private(_ranked_targets(verdict)),
+        "builtin_risk": (
+            verdict.risk.name if verdict is not None else ("HIGH" if policy_targets else "")
+        ),
+        "builtin_targets": private(policy_targets or _ranked_targets(verdict)),
         "builtin_effect": effect,
+        "builtin_rule": builtin_rule,
         # Stamped like the checkpoint's result so the preview stays byte-equal.
         "builtin_text": stamp_guard_version(private(builtin_text)),
         "builtin_facts": tuple(private(f) for f in builtin_facts),
@@ -481,6 +566,16 @@ def preview_tool_call(
         blocked = entry
 
     first_review = next((entry for entry in matched if entry.action == "review"), None)
+    if tool_name == "eval" and effect == BUILTIN_JUDGE and verdict is not None:
+        # The concrete eval guard is the first decision the cell meets. Do
+        # not present a top-level allow while that gate still needs review.
+        return PreviewReport(
+            **base,
+            action="review",
+            rule=DANGEROUS_DELETE_RULE,
+            rules=tuple(matched),
+            not_evaluated=tuple(unreachable),
+        )
     if blocked is not None:
         # The checkpoint returns the refusal WITHOUT extending its warnings, so on
         # a call a block refuses no ``warn`` line reaches the agent — not even one

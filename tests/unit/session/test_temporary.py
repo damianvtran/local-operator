@@ -7,6 +7,7 @@ delete, so every reading that is not EXACTLY the shape it writes must come out
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import time
@@ -142,6 +143,237 @@ def test_a_write_that_cannot_land_fails(tmp_path: Path, monkeypatch: pytest.Monk
     _session(tmp_path)
     monkeypatch.setattr(temporary, "_write_mark_file", lambda *_a, **_k: False)
     assert write_mark(tmp_path, SID, True, by="cli").code == CODE_MARK_FAILED
+
+
+# -- Guard observation: only confirmed absence, not the retention verdict -------
+
+_requires_guard_metadata = pytest.mark.skipif(
+    not (
+        getattr(os, "O_DIRECTORY", 0)
+        and getattr(os, "O_NOFOLLOW", 0)
+        and {os.open, os.stat} <= os.supports_dir_fd
+        and os.stat in os.supports_follow_symlinks
+    ),
+    reason="requires no-follow directory-relative metadata",
+)
+
+
+def test_guard_veto_survives_a_real_keep(tmp_path: Path) -> None:
+    config_dir = tmp_path.resolve()
+    directory = _session(config_dir)
+
+    assert write_mark(config_dir, SID, True, by="desktop").ok
+    assert is_marked(config_dir, SID)
+    assert not temporary.guard_temporary_marker_absent(
+        config_dir, SID, expected_session_dir=directory
+    )
+
+    assert write_mark(config_dir, SID, False, by="desktop").ok
+    assert not is_marked(config_dir, SID)
+    payload = json.loads((directory / MARK_NAME).read_text(encoding="utf-8"))
+    assert payload["temporary"] is False and "kept_at" in payload
+    assert not temporary.guard_temporary_marker_absent(
+        config_dir, SID, expected_session_dir=directory
+    ), "Keep retains the chat but leaves the Guard veto in place"
+
+
+@_requires_guard_metadata
+def test_guard_confirms_absence_without_touching_the_store(tmp_path: Path) -> None:
+    config_dir = tmp_path.resolve()
+    directory = _session(config_dir)
+    paths = (config_dir, directory.parent, directory, directory / "transcript.jsonl")
+    before = [(path.stat().st_mtime_ns, path.stat().st_ctime_ns) for path in paths]
+    assert temporary.guard_temporary_marker_absent(config_dir, SID, expected_session_dir=directory)
+    assert [(path.stat().st_mtime_ns, path.stat().st_ctime_ns) for path in paths] == before
+    assert list(directory.parent.iterdir()) == [directory]
+    assert list(directory.iterdir()) == [directory / "transcript.jsonl"]
+
+
+@pytest.mark.parametrize(
+    "payload", [b"not JSON", b'{"v":1,"temporary":', b""], ids=["corrupt", "torn", "unreadable"]
+)
+def test_guard_vetoes_invalid_or_unreadable_markers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, payload: bytes
+) -> None:
+    config_dir = tmp_path.resolve()
+    directory = _session(config_dir)
+    marker = directory / MARK_NAME
+    marker.write_bytes(payload)
+    if not payload:
+        marker.chmod(0)
+    assert not is_marked(config_dir, SID)
+
+    def unexpected_open(*_args, **_kwargs):
+        pytest.fail("the observer must not open a marker for reading")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", unexpected_open)
+        assert not temporary.guard_temporary_marker_absent(
+            config_dir, SID, expected_session_dir=directory
+        )
+
+
+@_requires_guard_metadata
+@pytest.mark.parametrize("failure", [errno.EACCES, errno.EIO, errno.ENOTDIR])
+def test_guard_vetoes_ambiguous_marker_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: int
+) -> None:
+    config_dir = tmp_path.resolve()
+    directory = _session(config_dir)
+    stat = os.stat
+    observed = False
+
+    def unreliable_stat(path, *args, **kwargs):
+        nonlocal observed
+        if path == MARK_NAME:
+            assert kwargs.get("dir_fd") is not None and kwargs.get("follow_symlinks") is False
+            observed = True
+            raise OSError(failure, os.strerror(failure))
+        return stat(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "supports_dir_fd", os.supports_dir_fd | {unreliable_stat})
+        patch.setattr(
+            os, "supports_follow_symlinks", os.supports_follow_symlinks | {unreliable_stat}
+        )
+        patch.setattr(os, "stat", unreliable_stat)
+        assert not temporary.guard_temporary_marker_absent(
+            config_dir, SID, expected_session_dir=directory
+        )
+    assert observed
+
+
+@_requires_guard_metadata
+def test_guard_requires_read_access_to_the_session_directory(tmp_path: Path) -> None:
+    config_dir = tmp_path.resolve()
+    directory = _session(config_dir)
+    # A searchable directory can still be unreadable; lstat alone would grant it.
+    directory.chmod(0o100)
+    try:
+        if os.access(directory, os.R_OK):
+            pytest.skip("requires a non-privileged reader")
+        assert not temporary.guard_temporary_marker_absent(
+            config_dir, SID, expected_session_dir=directory
+        )
+    finally:
+        directory.chmod(0o700)
+
+
+@_requires_guard_metadata
+def test_guard_vetoes_a_directory_replaced_during_lookup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_dir = tmp_path.resolve()
+    directory = _session(config_dir)
+    stat = os.stat
+    replaced = False
+
+    def replace_at_lookup(path, *args, **kwargs):
+        nonlocal replaced
+        if path == MARK_NAME:
+            assert kwargs.get("dir_fd") is not None and kwargs.get("follow_symlinks") is False
+            directory.rename(config_dir / "detached")
+            _raw_mark(_session(config_dir), {"temporary": False})
+            replaced = True
+        return stat(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "supports_dir_fd", os.supports_dir_fd | {replace_at_lookup})
+        patch.setattr(
+            os, "supports_follow_symlinks", os.supports_follow_symlinks | {replace_at_lookup}
+        )
+        patch.setattr(os, "stat", replace_at_lookup)
+        assert not temporary.guard_temporary_marker_absent(
+            config_dir, SID, expected_session_dir=directory
+        )
+    assert replaced
+
+
+@_requires_guard_metadata
+@pytest.mark.parametrize("part", ["config", "sessions", "session"])
+@pytest.mark.parametrize("obstacle", ["missing", "file", "symlink", "dangling"])
+def test_guard_vetoes_bad_directory_components(tmp_path: Path, part: str, obstacle: str) -> None:
+    root = tmp_path.resolve()
+    config_dir = root / "config"
+    directory = config_dir / "sessions" / SID
+    blocked = {"config": config_dir, "sessions": directory.parent, "session": directory}[part]
+    blocked.parent.mkdir(parents=True, exist_ok=True)
+    is_link = obstacle in {"symlink", "dangling"}
+    if obstacle == "file":
+        blocked.touch()
+    elif is_link:
+        target = root / "elsewhere"
+        if obstacle == "symlink":
+            (target / directory.relative_to(blocked)).mkdir(parents=True)
+        blocked.symlink_to(target, target_is_directory=True)
+    try:
+        assert not temporary.guard_temporary_marker_absent(
+            config_dir, SID, expected_session_dir=directory
+        )
+    finally:
+        # Only the synthetic link needs to go before the broker-free teardown audit.
+        if is_link:
+            blocked.unlink()
+
+
+@_requires_guard_metadata
+@pytest.mark.parametrize("dangling", [False, True])
+def test_guard_vetoes_marker_symlinks(tmp_path: Path, dangling: bool) -> None:
+    config_dir = tmp_path.resolve()
+    directory = _session(config_dir)
+    target = directory / "transcript.jsonl" if not dangling else directory / "absent"
+    marker = directory / MARK_NAME
+    marker.symlink_to(target)
+    try:
+        assert not temporary.guard_temporary_marker_absent(
+            config_dir, SID, expected_session_dir=directory
+        )
+    finally:
+        marker.unlink()
+
+
+@_requires_guard_metadata
+def test_guard_requires_the_authoritative_path(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    actual = _session(root / "config")
+    assert not temporary.guard_temporary_marker_absent(
+        root / "config", SID, expected_session_dir=None
+    )
+    other = _session(root / "other")
+    # Even a marker-free ordinary directory with the right leaf is not the expected one.
+    assert not temporary.guard_temporary_marker_absent(
+        root / "config", SID, expected_session_dir=other
+    )
+    _session(root / "config" / "nested")
+    alias = root / "alias"
+    alias.symlink_to(root / "config", target_is_directory=True)
+    try:
+        # The supplied config and session paths agree, but a symlink above config redirects them.
+        assert not temporary.guard_temporary_marker_absent(
+            alias / "nested", SID, expected_session_dir=alias / "nested" / "sessions" / SID
+        )
+    finally:
+        alias.unlink()
+    for session_id in ("", ".", "..", "../" + SID, "/" + SID, "x\\" + SID, "\x00"):
+        assert not temporary.guard_temporary_marker_absent(
+            root / "config", session_id, expected_session_dir=actual.parent / session_id
+        )
+    walked = root / "other" / ".." / "config"
+    assert not temporary.guard_temporary_marker_absent(
+        walked, SID, expected_session_dir=walked / "sessions" / SID
+    )
+
+
+def test_guard_vetoes_an_unsupported_metadata_platform(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_dir = tmp_path.resolve()
+    directory = _session(config_dir)
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "supports_follow_symlinks", set())
+        assert not temporary.guard_temporary_marker_absent(
+            config_dir, SID, expected_session_dir=directory
+        )
 
 
 # -- admission ----------------------------------------------------------------

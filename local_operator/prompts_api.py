@@ -249,6 +249,7 @@ TOOL_GATED_PROSE_FLAGS: dict[str, frozenset[str]] = {
     "has_no_reply": frozenset({"no_reply"}),
     "has_eval": frozenset({"eval"}),
     "has_todo": frozenset({"todo"}),
+    "has_jobs": frozenset({"jobs", "wait"}),
     "has_subagents": frozenset({"task", "hub"}),
     "has_sessions": frozenset({"sessions", "send"}),
     "has_tags": frozenset({"tags"}),
@@ -339,10 +340,15 @@ def tool_gated_prose_flags(tool_names: Collection[str]) -> dict[str, bool]:
     """``TOOL_GATED_PROSE_FLAGS`` and ``CAPABILITY_CLASS_FLAGS`` against one
     session's tool names."""
     held = set(tool_names)
-    return {
+    flags = {
         flag: bool(names & held)
         for flag, names in (TOOL_GATED_PROSE_FLAGS | CAPABILITY_CLASS_FLAGS).items()
     }
+    # Synchronous-bash vs backgrounding guidance applies only when the session
+    # holds BOTH ``bash`` and a background-job observer (``jobs`` or ``wait``),
+    # never on ``eval``-only or ``bash``-without-``jobs``/``wait`` surfaces.
+    flags["has_bash_jobs"] = "bash" in held and flags["has_jobs"]
+    return flags
 
 
 def _capability_layout_flags(seed: dict[str, Any]) -> dict[str, Any]:
@@ -405,8 +411,34 @@ def _capability_layout_flags(seed: dict[str, Any]) -> dict[str, Any]:
     seed.setdefault("no_reply_joins", bool(seed["wake_joins"] or seed["has_wake_monitor"]))
     seed.setdefault("notify_joins", bool(seed["no_reply_joins"] or seed["has_no_reply"]))
     seed.setdefault("has_tools_lead", bool(seed["notify_joins"] or seed.get("has_notify")))
-    seed.setdefault("has_spill_line", bool(seed["has_eval"] or seed["has_resources"]))
+    seed.setdefault("has_bash_jobs", bool(seed["has_shell"] and seed.get("has_jobs", True)))
+    seed.setdefault("spill_joins", bool(seed["has_bash_jobs"] or seed["has_eval"]))
+    seed.setdefault(
+        "has_spill_line",
+        bool(seed["has_bash_jobs"] or seed["has_eval"] or seed["has_resources"]),
+    )
     seed.setdefault("has_scratch_line", bool(seed["has_files"] or seed["has_resources"]))
+    # Interactive resource catalog prose (`guide://`, `skill://`, `<guides>`,
+    # `<skills>`). Follows `has_resources` when omitted so existing callers and
+    # tests keep byte-identical output; callers opting out via
+    # `include_resources_catalog=False` suppress interactive catalogs while
+    # keeping `has_resources` True for `spill://`, `scratchpad://`, and `tool://`.
+    if "has_resources_catalog" not in seed:
+        seed["has_resources_catalog"] = bool(seed["has_resources"])
+    else:
+        seed["has_resources_catalog"] = bool(
+            seed["has_resources_catalog"] and seed["has_resources"]
+        )
+    has_deferred_mcps = bool(seed.get("has_deferred_mcps", False) and seed["has_resources"])
+    seed["has_deferred_mcps"] = has_deferred_mcps
+    seed.setdefault(
+        "has_resources_section",
+        bool(seed["has_resources_catalog"] or has_deferred_mcps),
+    )
+    seed.setdefault(
+        "has_mcps_line",
+        bool(seed["has_resources_catalog"] or has_deferred_mcps),
+    )
     return seed
 
 
@@ -612,6 +644,7 @@ def render_tool_inventory_block(
     host_has_browser: bool | None = None,
     host_has_console: bool | None = None,
     deferred: Collection[str] = (),
+    include_absence_notes: bool = True,
 ) -> str:
     """The complete "## Available tools" block for ``tools``.
 
@@ -649,7 +682,9 @@ def render_tool_inventory_block(
     block (and costs no ``[session-state]`` delta).
     """
     block = f"{TOOL_INVENTORY_HEADING}\n\n{_render_tool_inventory(tools, deferred)}"
-    if not (CAPABILITY_CLASS_FLAGS["has_shell"] & {tool.name for tool in tools}):
+    if not include_absence_notes or not (
+        CAPABILITY_CLASS_FLAGS["has_shell"] & {tool.name for tool in tools}
+    ):
         # Every absence note below forbids SUBSTITUTING a browser engine or a
         # terminal emulator — an install only a command runner can attempt — and
         # redirects to `bash`. A session with no shell can do neither, so the
@@ -1009,7 +1044,7 @@ arrives later as a turn of its own.
 - A receipt is not consent: until the answer arrives, do not run anything the
   ask was meant to authorise.
 - Do not idle on it. Continue with work that does not depend on the answer; if
-  nothing else remains, end the turn saying what is queued.
+  nothing else remains, end the turn without repeating the visible ask.
 - The question is presented even if nobody is looking at this exact moment. It
   waits; it is not lost. A slow answer is not a refusal, and it is not a reason
   to decide on the operator's behalf.
@@ -1048,8 +1083,8 @@ An interface is attached to the session this run belongs to, but this run has no
 way to put a question in front of the operator: no ask hook is wired into this
 session, and it holds no channel to one that is.
 
-- Say what you would have asked in your report — the question and the fact that
-  would change your answer — and proceed on the best reading you have.
+- For a new question, say what you would have asked in your report — the question
+  and the fact that would change your answer — and proceed on the best reading you have.
 - Stating the question is not losing it: the operator reads this conversation
   when they return.
 - Write for a reader who may answer minutes later: say what you need and what
@@ -1066,6 +1101,9 @@ may block for hours.
 
 - Prefer to PROCEED with what you have, or finish the turn with a clear
   statement of what you would have asked, over calling `ask`.
+  Except an authorization or decision only the operator can give: that is
+  either an open `ask` or an open question stated in your closing — never an
+  unstated hold.
 - That statement is a decision you already took and the fact that would change
   it, not a question left hanging.
 - Do not take an irreversible or destructive action to avoid asking; when the
@@ -1092,6 +1130,9 @@ blocks this turn.
 
 - Prefer to PROCEED with what you have, or finish the turn with a clear
   statement of what you would have asked, over calling `ask`.
+  Except an authorization or decision only the operator can give: that is
+  either an open `ask` or an open question stated in your closing — never an
+  unstated hold.
 - That statement is a decision you already took and the fact that would change
   it, not a question left hanging.
 - Do not take an irreversible or destructive action to avoid asking; when the
@@ -1114,6 +1155,9 @@ surface attaches: it waits, unread.
 
 - Prefer to PROCEED with what you have, or finish the turn with a clear
   statement of what you would have asked, over stalling on a question.
+  Except an authorization or decision only the operator can give: if you have
+  not surfaced it, state it in your closing as an open question (what you need,
+  what you did meanwhile) — never an unstated hold.
 - That statement is a decision you already took and the fact that would change
   it, not a question left hanging.
 - Do not take an irreversible or destructive action to avoid asking; when the
@@ -1131,6 +1175,9 @@ run has no way to put a question in front of the operator.
 
 - Prefer to PROCEED with what you have, or finish the turn with a clear
   statement of what you would have asked, over stalling on a question.
+  Except an authorization or decision only the operator can give: if you have
+  not surfaced it, state it in your closing as an open question (what you need,
+  what you did meanwhile) — never an unstated hold.
 - That statement is a decision you already took and the fact that would change
   it, not a question left hanging.
 - Do not take an irreversible or destructive action to avoid asking; when the
@@ -1335,6 +1382,8 @@ def build_system_blocks(
     has_bridge: bool | None = None,
     identity_name: str = "",
     renamed_to: str = "",
+    include_resources_catalog: bool = True,
+    has_deferred_mcps: bool | None = None,
 ) -> list[str]:
     """Build the system prompt blocks; see the module docstring.
 
@@ -1516,6 +1565,21 @@ def build_system_blocks(
     # child's detach/attach/detach. So the "No `ask` tool" line rides
     # ``no_ask`` (derived from membership) even where the tail's proceed body
     # says much the same; the overlap costs far less than one cold prefix.
+    has_resources = bool(CAPABILITY_CLASS_FLAGS["has_resources"] & {t.name for t in tools})
+    has_resources_catalog = bool(has_resources and include_resources_catalog)
+    if not has_resources:
+        effective_skills_block = ""
+    elif include_resources_catalog:
+        effective_skills_block = skills_block or "<skills/>"
+    else:
+        # Suppress automatic interactive <guides>/<skills>/<resource_recommendations>
+        # catalogs while preserving deferred <mcps> discovery when present.
+        effective_skills_block = split_tail_sections(skills_block or "").get("mcps", "")
+    effective_has_deferred_mcps = (
+        bool(has_resources and "<mcps>" in effective_skills_block)
+        if has_deferred_mcps is None
+        else bool(has_resources and has_deferred_mcps)
+    )
     instructions = render_template(
         "system.md",
         # The setup playbook is gated on the HOST, never on this role's list.
@@ -1561,6 +1625,8 @@ def build_system_blocks(
             # Prose about one tool ships only with that tool (deferred counts);
             # see ``TOOL_GATED_PROSE_FLAGS`` for the why and the constraints.
             **tool_gated_prose_flags([tool.name for tool in tools]),
+            "has_resources_catalog": has_resources_catalog,
+            "has_deferred_mcps": effective_has_deferred_mcps,
             # The ``i`` narration rule is about a PROPERTY of the schemas, so
             # it is derived from the schemas the session declares rather than a
             # name list: ``apply_intent_schema`` injects it into every builtin
@@ -1667,12 +1733,13 @@ def build_system_blocks(
     # The knowledge piece (selected ``<guides>``/``<skills>``, the ``<mcps>``
     # hint, ``<resource_recommendations>``) is a list of ``guide://`` /
     # ``skill://`` / ``mcp://`` / ``tool://`` URLs; only ``read`` opens them, so
-    # a session without it gets none (see CAPABILITY_CLASS_FLAGS). The block
-    # list stays fixed-arity (bd19aafbcbd3): the leading separator the first
-    # later section adds is dropped below, and an otherwise-empty tail keeps the
-    # historical placeholder.
-    has_resources = bool(CAPABILITY_CLASS_FLAGS["has_resources"] & {t.name for t in tools})
-    tail = (skills_block or "<skills/>") if has_resources else ""
+    # a session without it gets none (see CAPABILITY_CLASS_FLAGS). When
+    # ``include_resources_catalog=False``, interactive catalogs are withheld and
+    # only deferred ``<mcps>`` discovery survives. The block list stays
+    # fixed-arity (bd19aafbcbd3): the leading separator the first later section
+    # adds is dropped below, and an otherwise-empty tail keeps the historical
+    # placeholder.
+    tail = effective_skills_block
     if goal and goal_status != "done":
         # Phrased as a standing objective so the model carries it as context
         # for every turn instead of re-acknowledging a fresh instruction. A
@@ -1781,10 +1848,53 @@ def build_system_blocks(
             f"{listed}\n"
             "</session-credentials>"
         )
-    if not has_resources:
+    if not effective_skills_block:
         tail = tail.removeprefix("\n\n") or "<skills/>"
 
+    # Order is load-bearing; see ``STABLE_HEAD_BLOCK_COUNT`` for why the env
+    # block stays at index 2 rather than moving after the tail.
     return [instructions, inventory, env_block, tail]
+
+
+#: How many LEADING blocks of :func:`build_system_blocks` carry no date or
+#: working directory: the persona/standing instructions (0) and the tool
+#: inventory (1). Block 2, the env block, carries ``Today is <date>`` and the
+#: working directory, so it differs between any two sessions started in
+#: another cwd or on another day.
+#:
+#: "Session-agnostic" is narrower than it sounds. Block 0 also folds in the
+#: per-cwd repo guidance (AGENTS.md), the operator's custom instructions, the
+#: preferred-language line and the configured identity name, and block 1 is
+#: rendered from the session's tool set. So the head is shared only between
+#: sessions with the same tools AND the same guidance, instructions, language
+#: and identity — e.g. two sessions in one repo, not sessions in two repos
+#: with different AGENTS.md files. Subagents get a different tool set from
+#: their parent (``wake``/``monitor`` are pruned, see ``subagent.py``), so
+#: subagents share a head with each other but not with the parent session.
+#:
+#: WHY IT EXISTS: the Anthropic wire caches ``tools + system`` only up to a
+#: ``cache_control`` marker, and the frozen-epoch policy used to place its one
+#: system marker on the LAST block — after the env block — so no new session
+#: or subagent could reuse the identical tools+persona prefix another session
+#: had just written (a zero-spend wire capture read 0 cached tokens on every
+#: first call, where Claude Code reads its shared head). Providers stamp this
+#: count onto themselves (``stable_head_blocks``) so ``Session`` can tell the
+#: wire where the volatile boundary is STRUCTURALLY, rather than the client
+#: sniffing for "Today is".
+#:
+#: WHY THE ENV BLOCK IS NOT MOVED after the tail instead (which would let one
+#: marker cover the guides too): the block indices are a persisted protocol.
+#: ``split_system_block_sections`` / ``_BLOCK_SECTION_ORDER`` address blocks
+#: by index (1 inventory, 2 env, 3 tail) and every transcript's
+#: ``system_prefix`` record stores the four-block list in this order, so a
+#: resumed session would diff a reordered render index-by-index against its
+#: old epoch and journal bogus deltas. The tail also carries per-session state
+#: (goal, team/agent brief, interactivity) that is rarely identical across
+#: sessions, so it would add little shared prefix for that risk.
+#:
+#: CONSTRAINT: blocks ``[:STABLE_HEAD_BLOCK_COUNT]`` must never gain per-session
+#: or per-day content; anything volatile belongs in the env block or the tail.
+STABLE_HEAD_BLOCK_COUNT = 2
 
 
 # ---------------------------------------------------------------------------
@@ -1849,6 +1959,11 @@ _TAIL_SECTION_MARKERS: tuple[tuple[str, str], ...] = (
     # for a change that has nothing to do with it.
     ("open_asks", "<open-asks>"),
     ("credentials", "<session-credentials>"),
+    # A stored team/agent this runtime REFUSED to restore (``Session.
+    # _attachment_state_notice``). Appended by the session after the provider's
+    # tail and before the memory tail, so it sits here in composition order.
+    # Added 2026-11: no older record contains the marker at a piece start.
+    ("attachment", "<attachment-notice>"),
     ("memory_suggestions", "<memory_suggestions>"),
     ("memory_hint", "<memory_hint"),
 )
@@ -1914,6 +2029,7 @@ STATE_SECTION_HEADINGS: dict[str, str] = {
     "interactivity": "Interactivity",
     "open_asks": "Open asks",
     "credentials": "Session credentials",
+    "attachment": "Attachment",
     "memory_suggestions": "Memory suggestions (untrusted)",
     "memory_hint": "Compaction memory",
     "session": "Session state",

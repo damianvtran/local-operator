@@ -106,6 +106,56 @@ class FakeSession:
             store = self._variables = VariableStore(cwd="/tmp", env={})
         return store
 
+    # -- operator -> subagent composer family (docs/SUBAGENT_COMPOSER.md §3) --
+    # ``SessionProtocol`` declares these five on BOTH session kinds, so a double
+    # without them no longer types as a session at all: every boot against it
+    # becomes a pyright error, which is the drift the declaration exists to
+    # catch. Mirror the owner (``Session._child_comms``) rather than invent an
+    # ack: delegate to ``_subagent_comms`` when a test installed one, otherwise
+    # refuse with ``unknown_job`` exactly as a session that never delegated does.
+
+    def _child_comms(self) -> Any:
+        from local_operator.session.errors import ChildInputRefused
+
+        comms = getattr(self, "_subagent_comms", None)
+        if comms is None or not callable(getattr(comms, "operator_input", None)):
+            raise ChildInputRefused("unknown_job", job_id="")
+        return comms
+
+    async def child_input(
+        self,
+        job_id: str,
+        message: Any,
+        *,
+        delivery: str | None = None,
+        resume: bool = False,
+        model: str | None = None,
+    ) -> dict[str, Any]:
+        return await self._child_comms().operator_input(
+            job_id, message, delivery=delivery, resume=resume, model=model
+        )
+
+    async def child_set_model(
+        self,
+        job_id: str,
+        *,
+        provider: str | None = None,
+        model_id: str | None = None,
+        effort: str | None = None,
+    ) -> dict[str, Any]:
+        return await self._child_comms().operator_set_model(
+            job_id, provider=provider, model_id=model_id, effort=effort
+        )
+
+    async def child_recall(self, job_id: str, command_id: str) -> bool:
+        return bool(self._child_comms().recall_steer(job_id, command_id))
+
+    async def child_pause(self, job_id: str, *, reason: str = "") -> dict[str, Any]:
+        return await self._child_comms().operator_pause(job_id, reason=reason)
+
+    async def child_status(self, job_id: str) -> dict[str, Any]:
+        return self._child_comms().child_status(job_id)
+
     async def variables_op(
         self, action: str, key: str = "", value: str = "", value_type: str = ""
     ) -> dict[str, Any]:
@@ -332,11 +382,8 @@ async def test_yolo_outranks_a_resumed_conversations_recorded_ask(
 
 @pytest.mark.asyncio
 async def test_ask_mode_still_parks_a_card(isolated_config: Path) -> None:
-    """Default (ask): the seed changes the BOOT VALUE, not the asking.
-
-    With no saved mode the gate must keep parking for a supervisor and settle
-    on their answer — the behaviour ``--control`` exists for.
-    """
+    """A legacy file without an approval choice still parks for the supervisor."""
+    (isolated_config / "config.yml").write_text("values: {conversation_length: 12}\n")
     control = await start_exec_control(FakeSession(), cwd="/tmp")
     try:
         assert control.handle._auto_approve is False
@@ -381,7 +428,7 @@ async def test_an_unsupervised_run_reports_the_gate_its_decisions_use(
     session's ORIGINAL headless gate was built from ``--yolo`` alone, so a
     config-``auto`` run with no ``--yolo`` had to report "non-TTY requests
     deny" — and did, while the deciding gate denied with it. The gate now
-    honours the file (``session_factory._approval_mode_is_auto``; the
+    honours the file (``ConfigManager.tool_approval_decision``; the
     2026-09-28 incident's addendum), so the report and the decisions agree on
     ONE value: the saved ``auto``. Reporting "--yolo is active" here would be
     the M1 false posture in a new costume — pinned by the negative assertion.
@@ -400,15 +447,13 @@ async def test_an_unsupervised_run_reports_the_gate_its_decisions_use(
 
 
 @pytest.mark.asyncio
-async def test_an_unsupervised_run_without_the_key_still_denies(isolated_config: Path) -> None:
-    """The default — no saved mode — keeps the flag-only posture exactly.
-
-    The positive control for the cell above: nothing seeds an unsupervised
-    handle from an ABSENT key, and the report still says what the gate does.
-    """
+async def test_a_detached_run_without_the_key_still_denies(isolated_config: Path) -> None:
+    """A fresh local default cannot grant authority to a detached worker."""
     from local_operator.session.frontend_state import SlashResult
 
-    control = await start_exec_control(FakeSession(), cwd="/tmp", supervised=False)
+    control = await start_exec_control(
+        FakeSession(), cwd="/tmp", supervised=False, require_saved_approval=True
+    )
     try:
         assert control.handle._auto_approve is False
         notice = control.handle._approvals_slash(FakeSession(), "", SlashResult)

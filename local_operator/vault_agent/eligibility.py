@@ -45,17 +45,25 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from local_operator.vault_agent import wire
+from local_operator.vault_agent.client import VAULT_ID_RE
+
 logger = logging.getLogger(__name__)
 
 SCHEMA = 1
 ELIGIBILITY_NAME = "eligibility.json"
 GRANT_NAME = "agent_access.json"
+ENROLLMENT_NAME = "enrollment.json"
+LOCAL_STOP_NAME = "local_stop.json"
+
+_VALID_ENDPOINT_STATES = frozenset({"active", "paused", "revoked"})
 
 #: Same horizon as the hub record: a plan lapse cannot keep the verb offered
 #: indefinitely on a machine that never reaches a refresh boundary.
@@ -63,25 +71,82 @@ MAX_AGE_SECONDS = 7 * 24 * 3600
 REFRESH_TTL_SECONDS = 6 * 3600
 ERROR_BACKOFF_SECONDS = 30 * 60
 
+#: Closed TTL bounds for expiring Vault items (matching UA MinItemTTL/MaxItemTTL).
+MIN_ITEM_TTL_SECONDS = 60
+MAX_ITEM_TTL_SECONDS = 30 * 24 * 3600
+
+
+@dataclass(frozen=True)
+class Enrollment:
+    """Gen 2 Authority-owned endpoint enrolment record, keyed by ``eid`` (``vep_...``).
+
+    Team Bridge's ``bep_...`` is demoted to ``claimed_bridge_hint`` (unverified
+    metadata only — never an authorizing identifier).
+    """
+
+    eid: str
+    tenant_id: str
+    ae: int
+    row_rev: int
+    tm_inc: int
+    generation: int
+    key_fingerprint: str
+    state: str = "active"
+    label: str = ""
+    claimed_bridge_hint: str = ""
+    authority_time: int = 0
+    krl_epoch: int = 0
+    floor_serial: int = 0
+
 
 @dataclass(frozen=True)
 class Gate:
-    """An OPEN gate: the owner endpoint the agent proves as. Not secret."""
+    """An OPEN gate: the endpoint the agent proves as. Not secret.
+
+    In Gen 2 v2.1, ``endpoint_id`` is the Authority-minted ``eid`` (``vep_...``),
+    ``generation >= 2``, and ``ae``/``row_rev`` carry the Authority-signed epochs.
+    In explicit Gen 1 mode, ``generation == 1`` and ``endpoint_id`` is ``bep_...``.
+    """
 
     tenant_id: str
     endpoint_id: str
     tenant_name: str
+    generation: int = 1
+    ae: int = 0
+    row_rev: int = 0
+    claimed_bridge_hint: str = ""
+
+    @property
+    def is_gen2(self) -> bool:
+        return self.generation >= 2 and bool(wire.ENDPOINT_ID_V2_RE.fullmatch(self.endpoint_id))
 
 
 @dataclass(frozen=True)
 class Grant:
-    """The selected route-29 row, cached. Not secret."""
+    """The selected delegation grant, cached. Not secret.
+
+    Gen 2 grants bind to ``{eid, ae}``, carry ``generation >= 2``, and NEVER
+    accept ``tenant_wide=True``. Additive fields default to Gen 1 values so
+    pre-existing Gen 1 ``agent_access.json`` files continue to load in explicit
+    Gen 1 mode.
+    """
 
     delegation_id: str
     expires_at: str
     tenant_id: str
     endpoint_id: str
     key_fingerprint: str
+    vault_ids: tuple[str, ...] = ()
+    tenant_wide: bool = False
+    write: bool = False
+    max_share_ttl_seconds: int = 0
+    ae: int = 0
+    tm_inc: int = 0
+    generation: int = 1
+
+    @property
+    def is_gen2(self) -> bool:
+        return self.generation >= 2 or bool(wire.ENDPOINT_ID_V2_RE.fullmatch(self.endpoint_id))
 
 
 def vault_dir(config_dir: Path) -> Path:
@@ -116,6 +181,174 @@ def _owner(config_dir: Path) -> Any | None:
     from local_operator.team_bridge.store import Store
 
     return Store(Path(config_dir)).active_owner_readonly()
+
+
+def read_claimed_bridge_hint(config_dir: Path) -> str:
+    """Best-effort Team Bridge ``bep_`` read, demoted to unverified hint only."""
+
+    try:
+        owner = _owner(config_dir)
+    except Exception:  # noqa: BLE001 - hint is purely advisory
+        return ""
+    raw = getattr(owner, "endpoint_id", None) if owner is not None else None
+    if isinstance(raw, str) and wire.BRIDGE_HINT_RE.fullmatch(raw):
+        return raw
+    return ""
+
+
+# -- local device stop (Annex §A6.1: device-only, zero Authority writes) --------
+
+
+def is_locally_stopped(config_dir: Path) -> bool:
+    """True when the operator ran ``lop vault stop`` / ``lop vault pause --local``."""
+
+    path = vault_dir(Path(config_dir)) / LOCAL_STOP_NAME
+    if not path.exists():
+        return False
+    data = _read_json(path)
+    # Fail closed if the local-stop marker file exists but is unreadable/corrupt.
+    if data is None:
+        return True
+    return bool(data.get("stopped", True))
+
+
+def set_local_stop(config_dir: Path, stopped: bool) -> None:
+    """Persist or clear the local-only stop state (never writes to Authority)."""
+
+    path = vault_dir(Path(config_dir)) / LOCAL_STOP_NAME
+    if stopped:
+        _write_json(path, {"stopped": True, "stopped_at": int(time.time())})
+    else:
+        with contextlib.suppress(OSError):
+            path.unlink()
+
+
+# -- Gen 2 Authority enrolment record (keyed by ``eid`` = ``vep_...``) ----------
+
+
+def _enrollment_from_mapping(data: Mapping[str, Any]) -> Enrollment | None:
+    eid = data.get("eid")
+    tenant_id = data.get("tenant_id")
+    key_fingerprint = data.get("key_fingerprint")
+    state = data.get("state")
+    if not isinstance(eid, str) or not wire.ENDPOINT_ID_V2_RE.fullmatch(eid):
+        return None
+    if not isinstance(tenant_id, str) or not tenant_id:
+        return None
+    if not isinstance(key_fingerprint, str) or not re.fullmatch(r"[0-9a-f]{64}", key_fingerprint):
+        return None
+    if not isinstance(state, str) or state not in _VALID_ENDPOINT_STATES:
+        return None
+    ae = data.get("ae")
+    row_rev = data.get("row_rev")
+    tm_inc = data.get("tm_inc", 0)
+    generation = data.get("generation", 2)
+    authority_time = data.get("authority_time", 0)
+    krl_epoch = data.get("krl_epoch", 0)
+    floor_serial = data.get("floor_serial", 0)
+    for num in (ae, row_rev, tm_inc, generation, authority_time, krl_epoch, floor_serial):
+        if isinstance(num, bool) or not isinstance(num, int) or num < 0:
+            return None
+    assert isinstance(ae, int) and isinstance(row_rev, int) and isinstance(generation, int)
+    assert isinstance(tm_inc, int) and isinstance(authority_time, int)
+    assert isinstance(krl_epoch, int) and isinstance(floor_serial, int)
+    if ae < 1 or row_rev < 1 or generation < 2:
+        return None
+    label = data.get("label", "")
+    hint = data.get("claimed_bridge_hint", "")
+    if not isinstance(label, str) or not isinstance(hint, str):
+        return None
+    return Enrollment(
+        eid=eid,
+        tenant_id=tenant_id,
+        ae=ae,
+        row_rev=row_rev,
+        tm_inc=tm_inc,
+        generation=generation,
+        key_fingerprint=key_fingerprint,
+        state=state,
+        label=label,
+        claimed_bridge_hint=hint,
+        authority_time=authority_time,
+        krl_epoch=krl_epoch,
+        floor_serial=floor_serial,
+    )
+
+
+def read_enrollment(config_dir: Path, *, check_hwm: bool = True) -> Enrollment | None:
+    """Read the persisted Gen 2 Authority enrolment, rejecting stale ``row_rev``/``ae``/floor."""
+
+    path = vault_dir(Path(config_dir)) / ENROLLMENT_NAME
+    data = _read_json(path)
+    if data is None:
+        return None
+    enr = _enrollment_from_mapping(data)
+    if enr is None:
+        return None
+    if check_hwm:
+        from local_operator.vault_agent import trust
+
+        try:
+            hwm = trust.read_hwm(config_dir)
+        except trust.TrustError:
+            return None
+        if hwm.generation > enr.generation:
+            return None
+        if hwm.endpoint_row_revs.get(enr.eid, 0) > enr.row_rev:
+            return None
+        if hwm.endpoint_ae.get(enr.eid, 0) > enr.ae:
+            return None
+    return enr
+
+
+def write_enrollment(config_dir: Path, enrollment: Enrollment) -> None:
+    if not wire.ENDPOINT_ID_V2_RE.fullmatch(enrollment.eid):
+        raise ValueError("enrollment eid must be an Authority vep_<32 hex> id")
+    _write_json(
+        vault_dir(Path(config_dir)) / ENROLLMENT_NAME,
+        {
+            "eid": enrollment.eid,
+            "tenant_id": enrollment.tenant_id,
+            "ae": enrollment.ae,
+            "row_rev": enrollment.row_rev,
+            "tm_inc": enrollment.tm_inc,
+            "generation": enrollment.generation,
+            "key_fingerprint": enrollment.key_fingerprint,
+            "state": enrollment.state,
+            "label": enrollment.label,
+            "claimed_bridge_hint": enrollment.claimed_bridge_hint,
+            "authority_time": enrollment.authority_time,
+            "krl_epoch": enrollment.krl_epoch,
+            "floor_serial": enrollment.floor_serial,
+        },
+    )
+
+
+def clear_enrollment(config_dir: Path) -> None:
+    with contextlib.suppress(OSError):
+        (vault_dir(Path(config_dir)) / ENROLLMENT_NAME).unlink()
+
+
+def clear_eligibility(config_dir: Path) -> None:
+    """Remove cached ``eligibility.json`` so a fresh enrolment is not masked by stale state."""
+
+    with contextlib.suppress(OSError):
+        (vault_dir(Path(config_dir)) / ELIGIBILITY_NAME).unlink()
+
+
+def is_floor_pinned_gen2(config_dir: Path) -> bool:
+    """True when persisted HWMs or enrolment pin this device to Generation >= 2."""
+
+    if (vault_dir(Path(config_dir)) / ENROLLMENT_NAME).exists():
+        return True
+    from local_operator.vault_agent import trust
+
+    try:
+        hwm = trust.read_hwm(config_dir)
+    except trust.TrustError:
+        # Fail closed: corrupt HWM never permits Gen 1 fallback.
+        return True
+    return hwm.generation >= 2
 
 
 # -- the gate -------------------------------------------------------------------
@@ -155,9 +388,46 @@ def gate(config_dir: Path | None) -> Gate | None:
 def _gate(config_dir: Path) -> Gate | None:
     from local_operator.hub_org.eligibility import eligible_orgs
 
+    if is_locally_stopped(config_dir):
+        return None
+
     orgs = {org.tenant_id: org for org in eligible_orgs(config_dir)}
     if not orgs:
         return None
+
+    # Gen 2 Authority-enrolled path: keyed strictly by Authority ``eid`` (vep_...),
+    # never by Team Bridge ``bep_...``, and never silently falls back to Gen 1.
+    enr_path = vault_dir(config_dir) / ENROLLMENT_NAME
+    if enr_path.exists():
+        enr = read_enrollment(config_dir, check_hwm=True)
+        if enr is None or enr.state != "active" or enr.tenant_id not in orgs:
+            return None
+        elig_path = vault_dir(config_dir) / ELIGIBILITY_NAME
+        if elig_path.exists():
+            # Fail closed if eligibility.json exists and is corrupt or closed (S-9).
+            data = _read_json(elig_path)
+            if data is None or not _record_open(
+                data,
+                tenant_id=enr.tenant_id,
+                endpoint_id=enr.eid,
+                base=_configured_base_url(config_dir),
+            ):
+                return None
+        return Gate(
+            tenant_id=enr.tenant_id,
+            endpoint_id=enr.eid,
+            tenant_name=orgs[enr.tenant_id].tenant_name,
+            generation=enr.generation,
+            ae=enr.ae,
+            row_rev=enr.row_rev,
+            claimed_bridge_hint=enr.claimed_bridge_hint,
+        )
+
+    # Never silently fall back to Gen 1 once trust HWMs pin generation >= 2.
+    if is_floor_pinned_gen2(config_dir):
+        return None
+
+    # Explicit Gen 1 fallback path (legacy Team Bridge owner + eligibility.json).
     # The record before the owner: a JSON read is cheaper than opening SQLite,
     # and the record is absent on every machine that never ran a refresh.
     data = _read_json(vault_dir(config_dir) / ELIGIBILITY_NAME)
@@ -234,15 +504,23 @@ def _refresh(config_dir: Path, *, boundary: str, force: bool) -> Observation:
     from local_operator.hub_org import eligibility as hub
 
     path = vault_dir(config_dir) / ELIGIBILITY_NAME
+    enr_now = read_enrollment(config_dir, check_hwm=True)
     if not force:
         data = _read_json(path)
         if data is not None:
+            # Never skip refresh when a newly enrolled Gen 2 endpoint (or revised
+            # row_rev) disagrees with a pre-enrolment cached eligibility.json (MAJOR-3).
+            enr_changed = enr_now is not None and (
+                data.get("endpoint_id") != enr_now.eid
+                or data.get("tenant_id") != enr_now.tenant_id
+                or data.get("enrollment_row_rev") != enr_now.row_rev
+            )
             now = time.time()
             checked = data.get("checked_at")
             failed = data.get("last_error_at")
             fresh = isinstance(checked, (int, float)) and now - checked < REFRESH_TTL_SECONDS
             backing_off = isinstance(failed, (int, float)) and now - failed < ERROR_BACKOFF_SECONDS
-            if fresh or backing_off:
+            if not enr_changed and (fresh or backing_off):
                 current = gate(config_dir)
                 return Observation(state="open" if current else "cached")
 
@@ -255,15 +533,27 @@ def _refresh(config_dir: Path, *, boundary: str, force: bool) -> Observation:
     if not orgs:
         _write_closed(config_dir)
         return Observation(state="not_team")
-    owner = _owner(config_dir)
-    if owner is None or owner.tenant_id not in orgs:
+    enr = read_enrollment(config_dir, check_hwm=True)
+    if enr is not None:
+        if enr.state != "active" or enr.tenant_id not in orgs:
+            _write_closed(config_dir, tenant_id=enr.tenant_id, endpoint_id=enr.eid)
+            return Observation(state="no_endpoint", tenant_id=enr.tenant_id, endpoint_id=enr.eid)
+        tenant = enr.tenant_id
+        endpoint_id = enr.eid
+    elif is_floor_pinned_gen2(config_dir):
         _write_closed(config_dir)
         return Observation(state="no_endpoint")
+    else:
+        owner = _owner(config_dir)
+        if owner is None or owner.tenant_id not in orgs:
+            _write_closed(config_dir)
+            return Observation(state="no_endpoint")
+        tenant = owner.tenant_id
+        endpoint_id = owner.endpoint_id
 
     from local_operator.vault_agent.client import VaultClient
 
     client = VaultClient.for_person(resolved[0])
-    tenant = owner.tenant_id
     try:
         body = client.status(tenant)
     except Exception as exc:  # noqa: BLE001 - classified below
@@ -271,10 +561,10 @@ def _refresh(config_dir: Path, *, boundary: str, force: bool) -> Observation:
         if status == 404:
             # VAULT_ENABLED off: route 1 is not registered at all (VAULT.md
             # §6.12), which is the dark gate, not an outage.
-            _write_closed(config_dir, tenant_id=tenant, endpoint_id=owner.endpoint_id)
+            _write_closed(config_dir, tenant_id=tenant, endpoint_id=endpoint_id)
             return Observation(state="unavailable", tenant_id=tenant)
         if status in (401, 403):
-            _write_closed(config_dir, tenant_id=tenant, endpoint_id=owner.endpoint_id)
+            _write_closed(config_dir, tenant_id=tenant, endpoint_id=endpoint_id)
             return Observation(state="signed_out" if status == 401 else "not_eligible")
         data = _read_json(path) or {}
         data["last_error_at"] = time.time()
@@ -295,16 +585,18 @@ def _refresh(config_dir: Path, *, boundary: str, force: bool) -> Observation:
         "base_url": base,
         "checked_at": time.time(),
         "tenant_id": tenant,
-        "endpoint_id": owner.endpoint_id,
+        "endpoint_id": endpoint_id,
         "delegations_available": body.get("delegations_available") is True,
         "eligible": bool(org) and org.get("eligible") is True,
         "tenant_state": (org or {}).get("tenant_state"),
         "principal_state": principal.get("state") if isinstance(principal, Mapping) else None,
         "last_error_at": None,
     }
+    if enr is not None:
+        record["enrollment_row_rev"] = enr.row_rev
     _write_json(path, record)
     name = orgs[tenant].tenant_name
-    base_obs = {"tenant_id": tenant, "endpoint_id": owner.endpoint_id, "tenant_name": name}
+    base_obs = {"tenant_id": tenant, "endpoint_id": endpoint_id, "tenant_name": name}
     # Frozen and disabled first: route 1 answers a frozen tenant with
     # ``eligible:false`` too (VAULT.md §14), and "frozen" is the true reason.
     if record["tenant_state"] in ("frozen", "disabled"):
@@ -321,23 +613,156 @@ def _refresh(config_dir: Path, *, boundary: str, force: bool) -> Observation:
 # -- the grant cache ------------------------------------------------------------
 
 
-def read_grant(
-    config_dir: Path, *, tenant_id: str, endpoint_id: str, fingerprint: str
+_ASCII_NONNEG_INT_RE = re.compile(r"^(?:0|[1-9][0-9]*)$")
+
+
+def _parse_max_share_ttl(raw: Any) -> int:
+    """Parse ``max_share_ttl_seconds`` from cache or route-29 row. Fail closed on bad types."""
+
+    if raw is None:
+        return 0
+    if isinstance(raw, bool):
+        raise ValueError("max_share_ttl_seconds must be an integer")
+    if isinstance(raw, int):
+        if raw < 0:
+            raise ValueError("max_share_ttl_seconds must be non-negative")
+        return raw
+    if isinstance(raw, str) and _ASCII_NONNEG_INT_RE.fullmatch(raw):
+        return int(raw)
+    raise ValueError("max_share_ttl_seconds must be a non-negative integer")
+
+
+def _parse_vault_ids(raw: Any) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if isinstance(raw, (list, tuple)) and all(
+        isinstance(v, str) and bool(VAULT_ID_RE.fullmatch(v)) for v in raw
+    ):
+        return tuple(raw)
+    raise ValueError("vault_ids must be a list of valid vault IDs")
+
+
+def _parse_nonneg_int(raw: Any, *, default: int = 0) -> int:
+    if raw is None:
+        return default
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        raise ValueError("expected non-negative int")
+    return raw
+
+
+def _grant_from_mapping(
+    data: Mapping[str, Any], *, default_tenant_id: str | None = None
 ) -> Grant | None:
-    """The cached grant for EXACTLY this (tenant, endpoint, key), else ``None``."""
+    delegation_id = data.get("delegation_id") or data.get("id")
+    expires_at = data.get("expires_at")
+    tenant_id = data.get("tenant_id") or default_tenant_id
+    eid_raw = data.get("eid")
+    endpoint_id = eid_raw if isinstance(eid_raw, str) and eid_raw else data.get("endpoint_id")
+    key_fingerprint = data.get("key_fingerprint") or data.get("fingerprint")
+    if not all(
+        isinstance(field, str) and field
+        for field in (delegation_id, expires_at, tenant_id, endpoint_id, key_fingerprint)
+    ):
+        return None
+    tenant_wide_raw = data.get("tenant_wide", False)
+    write_raw = data.get("write", False)
+    if not isinstance(tenant_wide_raw, bool) or not isinstance(write_raw, bool):
+        return None
+    vaults_raw = data.get("vault_ids") if "vault_ids" in data else data.get("vaults")
+    max_ttl_raw = (
+        data.get("max_share_ttl_seconds")
+        if "max_share_ttl_seconds" in data
+        else data.get("max_ttl")
+    )
+    try:
+        vault_ids = _parse_vault_ids(vaults_raw)
+        max_share_ttl = _parse_max_share_ttl(max_ttl_raw)
+        ae = _parse_nonneg_int(data.get("ae"), default=0)
+        tm_inc = _parse_nonneg_int(data.get("tm_inc"), default=0)
+        generation = _parse_nonneg_int(data.get("generation"), default=1)
+    except ValueError:
+        return None
+    assert isinstance(delegation_id, str)
+    assert isinstance(expires_at, str)
+    assert isinstance(tenant_id, str)
+    assert isinstance(endpoint_id, str)
+    assert isinstance(key_fingerprint, str)
+
+    is_v2_endpoint = bool(wire.ENDPOINT_ID_V2_RE.fullmatch(endpoint_id))
+    if is_v2_endpoint or generation >= 2:
+        generation = max(generation, 2)
+        # Gen 2 v2.1 drops tenant_wide acceptance completely and binds to {eid, ae}.
+        if not is_v2_endpoint or tenant_wide_raw or ae < 1:
+            return None
+
+    return Grant(
+        delegation_id=delegation_id,
+        expires_at=expires_at,
+        tenant_id=tenant_id,
+        endpoint_id=endpoint_id,
+        key_fingerprint=key_fingerprint,
+        vault_ids=vault_ids,
+        tenant_wide=tenant_wide_raw,
+        write=write_raw,
+        max_share_ttl_seconds=max_share_ttl,
+        ae=ae,
+        tm_inc=tm_inc,
+        generation=generation,
+    )
+
+
+def _grant_to_dict(grant: Grant) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "delegation_id": grant.delegation_id,
+        "expires_at": grant.expires_at,
+        "tenant_id": grant.tenant_id,
+        "endpoint_id": grant.endpoint_id,
+        "key_fingerprint": grant.key_fingerprint,
+        "vault_ids": list(grant.vault_ids),
+        "tenant_wide": grant.tenant_wide,
+        "write": grant.write,
+        "max_share_ttl_seconds": grant.max_share_ttl_seconds,
+    }
+    if grant.generation >= 2 or grant.ae > 0 or grant.tm_inc > 0:
+        out["eid"] = grant.endpoint_id
+        out["ae"] = grant.ae
+        out["tm_inc"] = grant.tm_inc
+        out["generation"] = grant.generation
+    return out
+
+
+def _grant_passes_hwm(config_dir: Path, grant: Grant) -> bool:
+    if not grant.is_gen2:
+        return True
+    from local_operator.vault_agent import trust
+
+    try:
+        hwm = trust.read_hwm(config_dir)
+    except trust.TrustError:
+        return False
+    if hwm.generation > grant.generation:
+        return False
+    if hwm.endpoint_ae.get(grant.endpoint_id, 0) > grant.ae:
+        return False
+    return True
+
+
+def read_grant(
+    config_dir: Path,
+    *,
+    tenant_id: str,
+    endpoint_id: str,
+    fingerprint: str,
+    expected_ae: int | None = None,
+    min_generation: int = 1,
+) -> Grant | None:
+    """The cached grant for EXACTLY this ``(tenant, endpoint, key[, ae])``, else ``None``."""
 
     data = _read_json(vault_dir(config_dir) / GRANT_NAME)
     if data is None:
         return None
-    try:
-        grant = Grant(
-            delegation_id=str(data["delegation_id"]),
-            expires_at=str(data["expires_at"]),
-            tenant_id=str(data["tenant_id"]),
-            endpoint_id=str(data["endpoint_id"]),
-            key_fingerprint=str(data["key_fingerprint"]),
-        )
-    except KeyError:
+    grant = _grant_from_mapping(data)
+    if grant is None:
         return None
     if (grant.tenant_id, grant.endpoint_id, grant.key_fingerprint) != (
         tenant_id,
@@ -345,9 +770,79 @@ def read_grant(
         fingerprint,
     ):
         return None
+    if grant.generation < min_generation:
+        return None
+    if expected_ae is not None and grant.ae != expected_ae:
+        return None
+    if not _grant_passes_hwm(config_dir, grant):
+        return None
     if grant_expired(grant):
         return None
     return grant
+
+
+def read_grants(
+    config_dir: Path,
+    *,
+    tenant_id: str,
+    endpoint_id: str,
+    fingerprint: str,
+    expected_ae: int | None = None,
+    min_generation: int = 1,
+) -> list[Grant]:
+    """All unexpired cached grants for EXACTLY this ``(tenant, endpoint, key[, ae])``.
+
+    Falls back to the single primary grant when reading an older
+    ``agent_access.json`` that has no ``grants`` list.
+    """
+
+    data = _read_json(vault_dir(config_dir) / GRANT_NAME)
+    if data is None:
+        return []
+    raw_list = data.get("grants")
+    if isinstance(raw_list, list):
+        found: list[Grant] = []
+        seen: set[str] = set()
+        for entry in raw_list:
+            if not isinstance(entry, Mapping):
+                continue
+            grant = _grant_from_mapping(entry)
+            if grant is None:
+                continue
+            if (grant.tenant_id, grant.endpoint_id, grant.key_fingerprint) != (
+                tenant_id,
+                endpoint_id,
+                fingerprint,
+            ):
+                continue
+            if grant.generation < min_generation:
+                continue
+            if expected_ae is not None and grant.ae != expected_ae:
+                continue
+            if not _grant_passes_hwm(config_dir, grant):
+                continue
+            if grant_expired(grant) or grant.delegation_id in seen:
+                continue
+            seen.add(grant.delegation_id)
+            found.append(grant)
+        if found:
+            return found
+    primary = read_grant(
+        config_dir,
+        tenant_id=tenant_id,
+        endpoint_id=endpoint_id,
+        fingerprint=fingerprint,
+        expected_ae=expected_ae,
+        min_generation=min_generation,
+    )
+    return [primary] if primary is not None else []
+
+
+def has_cached_scope(config_dir: Path) -> bool:
+    """Whether ``agent_access.json`` carries the S-10 scope metadata fields."""
+
+    data = _read_json(vault_dir(config_dir) / GRANT_NAME)
+    return data is not None and isinstance(data.get("write"), bool)
 
 
 def parse_instant(stamp: str) -> datetime | None:
@@ -378,17 +873,11 @@ def grant_expired(grant: Grant, now: float | None = None) -> bool:
     return (time.time() if now is None else now) >= when.timestamp()
 
 
-def write_grant(config_dir: Path, grant: Grant) -> None:
-    _write_json(
-        vault_dir(config_dir) / GRANT_NAME,
-        {
-            "delegation_id": grant.delegation_id,
-            "expires_at": grant.expires_at,
-            "tenant_id": grant.tenant_id,
-            "endpoint_id": grant.endpoint_id,
-            "key_fingerprint": grant.key_fingerprint,
-        },
-    )
+def write_grant(config_dir: Path, grant: Grant, *, grants: Sequence[Grant] | None = None) -> None:
+    payload = _grant_to_dict(grant)
+    if grants is not None:
+        payload["grants"] = [_grant_to_dict(item) for item in grants]
+    _write_json(vault_dir(config_dir) / GRANT_NAME, payload)
 
 
 def clear_grant(config_dir: Path) -> None:
@@ -396,34 +885,319 @@ def clear_grant(config_dir: Path) -> None:
         (vault_dir(config_dir) / GRANT_NAME).unlink()
 
 
-def select_grant(
-    rows: Sequence[Mapping[str, Any]], *, tenant_id: str, endpoint_id: str, fingerprint: str
-) -> Grant | None:
-    """VAULT.md §6.20's pickup: the ``live`` row whose ``endpoint_id`` AND
-    ``key_fingerprint`` equal ours byte for byte; with several, the latest
-    ``expires_at``. Selection, not verification (the authority verifies)."""
+def select_grants(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    tenant_id: str,
+    endpoint_id: str,
+    fingerprint: str,
+    expected_ae: int | None = None,
+    min_generation: int = 1,
+) -> list[Grant]:
+    """Every ``live``/``active`` grant row whose ``tenant_id``, ``endpoint_id``/``eid``,
+    ``key_fingerprint``/``fingerprint``, and (for Gen 2) ``ae`` equal ours byte for byte,
+    ordered latest ``expires_at`` first."""
 
-    best: tuple[float, Grant] | None = None
+    ranked: list[tuple[float, Grant]] = []
     for row in rows:
-        if row.get("state") != "live":
+        state = row.get("state")
+        if state not in ("live", "active"):
             continue
-        if row.get("endpoint_id") != endpoint_id or row.get("key_fingerprint") != fingerprint:
+        row_ep = (
+            row.get("eid")
+            if isinstance(row.get("eid"), str) and row.get("eid")
+            else row.get("endpoint_id")
+        )
+        row_fp = row.get("key_fingerprint") or row.get("fingerprint")
+        if row_ep != endpoint_id or row_fp != fingerprint:
             continue
-        delegation_id = row.get("delegation_id")
-        expires_at = row.get("expires_at")
-        if not isinstance(delegation_id, str) or not isinstance(expires_at, str):
+        grant = _grant_from_mapping(row, default_tenant_id=tenant_id)
+        if grant is None:
             continue
-        when = parse_instant(expires_at)
+        # Reject foreign-tenant rows even if they somehow share endpoint_id + fingerprint.
+        if grant.tenant_id != tenant_id:
+            continue
+        if grant.generation < min_generation:
+            continue
+        if expected_ae is not None and grant.ae != expected_ae:
+            continue
+        when = parse_instant(grant.expires_at)
         if when is None:
             continue
-        stamp = when.timestamp()
-        grant = Grant(
-            delegation_id=delegation_id,
-            expires_at=expires_at,
-            tenant_id=str(row.get("tenant_id") or tenant_id),
+        ranked.append((when.timestamp(), grant))
+    ranked.sort(key=lambda pair: pair[0], reverse=True)
+    return [grant for _, grant in ranked]
+
+
+def select_grant(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    tenant_id: str,
+    endpoint_id: str,
+    fingerprint: str,
+    expected_ae: int | None = None,
+    min_generation: int = 1,
+) -> Grant | None:
+    """VAULT.md §6.20's pickup: the matching live row with the latest ``expires_at``."""
+
+    grants = select_grants(
+        rows,
+        tenant_id=tenant_id,
+        endpoint_id=endpoint_id,
+        fingerprint=fingerprint,
+        expected_ae=expected_ae,
+        min_generation=min_generation,
+    )
+    return grants[0] if grants else None
+
+
+def grant_allows_read(
+    grant: Grant,
+    *,
+    vault_id: str,
+    tenant_id: str | None = None,
+    endpoint_id: str | None = None,
+    fingerprint: str | None = None,
+    expected_ae: int | None = None,
+    min_generation: int = 1,
+    now: float | None = None,
+) -> bool:
+    """Whether ``grant`` permits an agent-delegated ``resolve`` for ``vault_id``.
+
+    Gen 2 grants (``generation >= 2`` or ``vep_...``) strictly forbid
+    ``tenant_wide=True`` and require explicit ``vault_id in grant.vault_ids``
+    plus ``{eid, ae}`` binding (``grant.ae >= 1`` and matching ``expected_ae``).
+    """
+
+    if not isinstance(vault_id, str) or not VAULT_ID_RE.fullmatch(vault_id):
+        return False
+    if not isinstance(grant.delegation_id, str) or not grant.delegation_id:
+        return False
+    if grant.generation < min_generation:
+        return False
+    if tenant_id is not None and grant.tenant_id != tenant_id:
+        return False
+    if endpoint_id is not None and grant.endpoint_id != endpoint_id:
+        return False
+    if fingerprint is not None and grant.key_fingerprint != fingerprint:
+        return False
+    if expected_ae is not None and grant.ae != expected_ae:
+        return False
+    if grant_expired(grant, now=now):
+        return False
+    if grant.is_gen2:
+        if grant.tenant_wide or grant.ae < 1:
+            return False
+        return vault_id in grant.vault_ids
+    return vault_id in grant.vault_ids or grant.tenant_wide
+
+
+def select_read_grant(
+    grants: Sequence[Grant],
+    *,
+    vault_id: str,
+    tenant_id: str | None = None,
+    endpoint_id: str | None = None,
+    fingerprint: str | None = None,
+    expected_ae: int | None = None,
+    min_generation: int = 1,
+    now: float | None = None,
+) -> Grant | None:
+    """Select the best live grant covering ``vault_id`` for reads."""
+
+    best_key: tuple[int, float, str] | None = None
+    best_grant: Grant | None = None
+    for grant in grants:
+        if not grant_allows_read(
+            grant,
+            vault_id=vault_id,
+            tenant_id=tenant_id,
             endpoint_id=endpoint_id,
-            key_fingerprint=fingerprint,
-        )
-        if best is None or stamp > best[0]:
-            best = (stamp, grant)
-    return best[1] if best else None
+            fingerprint=fingerprint,
+            expected_ae=expected_ae,
+            min_generation=min_generation,
+            now=now,
+        ):
+            continue
+        when = parse_instant(grant.expires_at)
+        if when is None:
+            continue
+        exact = 1 if vault_id in grant.vault_ids else 0
+        rank = (exact, when.timestamp(), grant.delegation_id)
+        if best_key is None or rank > best_key:
+            best_key = rank
+            best_grant = grant
+    return best_grant
+
+
+def live_write_vault_ids(
+    grants: Sequence[Grant],
+    *,
+    expected_ae: int | None = None,
+    min_generation: int = 1,
+    now: float | None = None,
+) -> tuple[str, ...]:
+    """Sorted unique vault IDs covered by live, explicit-vault write grants."""
+
+    seen: set[str] = set()
+    for grant in grants:
+        if grant_expired(grant, now=now):
+            continue
+        if grant.generation < min_generation:
+            continue
+        if expected_ae is not None and grant.ae != expected_ae:
+            continue
+        if grant.is_gen2 and grant.ae < 1:
+            continue
+        if not grant.write or grant.tenant_wide:
+            continue
+        for vid in grant.vault_ids:
+            if isinstance(vid, str) and VAULT_ID_RE.fullmatch(vid):
+                seen.add(vid)
+    return tuple(sorted(seen))
+
+
+def default_share_ttl(grant: Grant) -> int | None:
+    """Default ``ttl_seconds`` for ``grant`` when the caller omits ``ttl_seconds``."""
+
+    if grant.max_share_ttl_seconds == 0:
+        return 0
+    if grant.max_share_ttl_seconds < MIN_ITEM_TTL_SECONDS:
+        return None
+    return min(grant.max_share_ttl_seconds, MAX_ITEM_TTL_SECONDS)
+
+
+def grant_allows_share(
+    grant: Grant,
+    *,
+    vault_id: str,
+    ttl_seconds: int,
+    expected_ae: int | None = None,
+    min_generation: int = 1,
+    now: float | None = None,
+) -> bool:
+    """Whether ``grant`` permits an agent-delegated share for ``(vault_id, ttl_seconds)``."""
+
+    if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, int):
+        return False
+    if not isinstance(vault_id, str) or not VAULT_ID_RE.fullmatch(vault_id):
+        return False
+    if not isinstance(grant.delegation_id, str) or not grant.delegation_id:
+        return False
+    if grant.generation < min_generation:
+        return False
+    if expected_ae is not None and grant.ae != expected_ae:
+        return False
+    if grant.is_gen2 and grant.ae < 1:
+        return False
+    if grant_expired(grant, now=now):
+        return False
+    if not grant.write or grant.tenant_wide:
+        return False
+    if vault_id not in grant.vault_ids:
+        return False
+    if ttl_seconds != 0 and not (MIN_ITEM_TTL_SECONDS <= ttl_seconds <= MAX_ITEM_TTL_SECONDS):
+        return False
+    if grant.max_share_ttl_seconds == 0:
+        return True
+    return MIN_ITEM_TTL_SECONDS <= ttl_seconds <= grant.max_share_ttl_seconds
+
+
+def select_write_grant(
+    grants: Sequence[Grant],
+    *,
+    vault_id: str,
+    ttl_seconds: int,
+    expected_ae: int | None = None,
+    min_generation: int = 1,
+    now: float | None = None,
+) -> Grant | None:
+    """Select the live write-capable grant matching ``(vault_id, ttl_seconds)``."""
+
+    best_key: tuple[float, str] | None = None
+    best_grant: Grant | None = None
+    for grant in grants:
+        if not grant_allows_share(
+            grant,
+            vault_id=vault_id,
+            ttl_seconds=ttl_seconds,
+            expected_ae=expected_ae,
+            min_generation=min_generation,
+            now=now,
+        ):
+            continue
+        when = parse_instant(grant.expires_at)
+        if when is None:
+            continue
+        rank = (when.timestamp(), grant.delegation_id)
+        if best_key is None or rank > best_key:
+            best_key = rank
+            best_grant = grant
+    return best_grant
+
+
+def select_default_write_grant(
+    grants: Sequence[Grant],
+    *,
+    vault_id: str,
+    expected_ae: int | None = None,
+    min_generation: int = 1,
+    now: float | None = None,
+) -> tuple[Grant, int] | None:
+    """Select the live write grant for ``vault_id`` with the latest ``expires_at``."""
+
+    best_key: tuple[float, str] | None = None
+    best_pair: tuple[Grant, int] | None = None
+    for grant in grants:
+        ttl = default_share_ttl(grant)
+        if ttl is None:
+            continue
+        if not grant_allows_share(
+            grant,
+            vault_id=vault_id,
+            ttl_seconds=ttl,
+            expected_ae=expected_ae,
+            min_generation=min_generation,
+            now=now,
+        ):
+            continue
+        when = parse_instant(grant.expires_at)
+        if when is None:
+            continue
+        rank = (when.timestamp(), grant.delegation_id)
+        if best_key is None or rank > best_key:
+            best_key = rank
+            best_pair = (grant, ttl)
+    return best_pair
+
+
+def select_write_grant_from_rows(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    tenant_id: str,
+    endpoint_id: str,
+    fingerprint: str,
+    vault_id: str,
+    ttl_seconds: int,
+    expected_ae: int | None = None,
+    min_generation: int = 1,
+    now: float | None = None,
+) -> Grant | None:
+    """Select the best matching live write grant directly from delegation rows."""
+
+    grants = select_grants(
+        rows,
+        tenant_id=tenant_id,
+        endpoint_id=endpoint_id,
+        fingerprint=fingerprint,
+        expected_ae=expected_ae,
+        min_generation=min_generation,
+    )
+    return select_write_grant(
+        grants,
+        vault_id=vault_id,
+        ttl_seconds=ttl_seconds,
+        expected_ae=expected_ae,
+        min_generation=min_generation,
+        now=now,
+    )

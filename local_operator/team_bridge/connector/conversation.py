@@ -45,17 +45,22 @@ from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 from typing import Any, Mapping
 
-from local_operator.harness.message_types import BRIDGE_UNTRUSTED_CLAUSE
+from local_operator.harness.message_types import (
+    BRIDGE_APP_TRIAGE_RULE,
+    BRIDGE_APP_UNTRUSTED_CLAUSE,
+    BRIDGE_UNTRUSTED_CLAUSE,
+)
 
 from ..agent_file_reads import (
+    FILE_PROJECTION_BLOCKED,
     FILE_READ_MAX_BYTES_PER_FILE,
     FILE_READ_MAX_BYTES_TOTAL,
     FILE_SERVED_MIME,
     FileDescriptor,
     FileRejected,
     FileText,
-    digest_file,
     files_admission_hash,
+    model_file_text,
     parse_file_descriptors,
     screen_listing,
 )
@@ -80,11 +85,18 @@ from ..client import (
     screening_template_v4_usable,
 )
 from ..hold_release import REVIEW_HOLD_CODES, WORK_SCOPE_HOLD
-from ..types import ConversationFeedRef, sender_class
+from ..types import (
+    ConversationFeedRef,
+    VaultItemPill,
+    format_vault_item_hints,
+    parse_vault_item_pills,
+    sender_class,
+)
 from .batch_screen import (
     allocation_for,
     came_from_void_batch,
     take_fetched,
+    take_prior_hold,
     take_result,
 )
 from .coalesce import CARD_COALESCED, card_is_buffered
@@ -100,6 +112,60 @@ from .wake import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _log_conversation_failure(failure: Exception, phase: str, reference: str) -> None:
+    """Observe a hold without retaining inbound content in a log record.
+
+    Exact types, never dynamic names/codes/text: even a refusal can carry a
+    remote body, URL or provider echo. Phases come from local control flow.
+    Hash the complete reference to correlate a row without logging its
+    attacker-controlled identifiers. This observer never changes hold policy.
+    """
+    phases = {
+        "setup",
+        "body_fetch",
+        "attachments",
+        "recovery",
+        "screening",
+        "hub_admission",
+        "routing",
+        "wake_decision",
+        "reservation",
+        "card_handoff",
+    }
+    # Unknown exception metaclasses may override hash/equality (or be
+    # unhashable). Only identity comparisons keep this observer from invoking
+    # their hooks and accidentally changing the durable retry hold.
+    failure_class = "unknown"
+    for known_type, label in (
+        (BridgeRefusal, "bridge_refusal"),
+        (RuntimeError, "runtime_error"),
+        (ValueError, "value_error"),
+        (TypeError, "type_error"),
+        (OSError, "os_error"),
+        (TimeoutError, "timeout"),
+        (ConnectionError, "connection_error"),
+    ):
+        if type(failure) is known_type:
+            failure_class = label
+            break
+    status = failure.http_status if type(failure) is BridgeRefusal else None
+    safe_status = (
+        status
+        if type(status) is int
+        and status in {400, 401, 403, 404, 408, 409, 422, 429, 500, 502, 503, 504}
+        else "unknown"
+    )
+    logger.warning(
+        "bridge: conversation delivery held code=conversation_failed "
+        "phase=%s failure_class=%s http_status=%s row_ref=%s",
+        phase if type(phase) is str and phase in phases else "unknown",
+        failure_class,
+        safe_status,
+        hashlib.sha256(reference.encode("utf-8")).hexdigest(),
+    )
+
 
 #: The served guidance version the card names. Triage rules (inform /
 #: course-correct / ask, no new work, scope) live in that served text; the card
@@ -145,6 +211,10 @@ class ConversationCardMetadata:
     #: The explicit line when those files were NOT admitted, so the agent is told
     #: files exist (and why it cannot read them) rather than silently missing them.
     files_note: str | None = None
+    #: Vault item reference pills attached to the message (closed-grammar ids
+    #: only — never secret values). Omitted from ``_card_record`` when empty for
+    #: rollback safety, and rehydrated via ``parse_vault_item_pills`` on replay.
+    vault_items: tuple[VaultItemPill, ...] = ()
     #: WAKE-ON-EVERY-MESSAGE (wake contract): every message one coalesced card
     #: names, oldest → newest; empty for a single-message card. ``message_id`` is
     #: always the NEWEST of them, so reply routing keeps binding to one id.
@@ -162,6 +232,13 @@ class ConversationCardMetadata:
     #: B4b: the screener HELD this message and the owner chose to let the agent
     #: read it (``hold_release.py``). Drives ONE provenance line; never persisted.
     owner_released: bool = False
+    #: Seconds this message sat in a screening hold before THIS delivery, set only
+    #: when the delivery came out of a ``write_once_conflict`` hold (a stale allow
+    #: superseded by a live one) or an owner Deliver; ``0`` says nothing. Derived
+    #: locally (hold ``created_at`` -> now). Recorded in the card record only when
+    #: nonzero (see :func:`_card_record`), so every ordinary card's record is
+    #: byte-identical to an older build's. See :func:`delayed_delivery_line`.
+    held_for_s: int = 0
     #: Messages in this conversation that were NOT delivered to the receiving
     #: session since the last one that was, other than its own posts (see
     #: :func:`_messages_since_last_delivery`). Zero = say nothing.
@@ -178,6 +255,76 @@ class ConversationCardMetadata:
     #: local sessions that posted in this DM recently, ``(session_id,
     #: minutes_ago, ref or None)``, newest first. Names only; never a body.
     route_candidates: tuple[tuple[str, int, str | None], ...] = ()
+    # Appended for positional compatibility. Ephemeral post-allow display only,
+    # never a routing/allocation identity or a durable card-record field.
+    session_agent_display: str | None = None
+
+
+#: Below this a hold is ordinary screening latency, not a delay worth a billed line.
+DELAYED_DELIVERY_MIN_S = 60
+
+
+def _held_duration(seconds: int) -> str:
+    minutes = seconds // 60
+    if minutes < 60:
+        return f"{minutes} min"
+    hours = minutes // 60
+    if hours < 48:
+        return f"{hours} h {minutes % 60} min" if minutes % 60 else f"{hours} h"
+    return f"{hours // 24} days"
+
+
+def delayed_delivery_line(held_for_s: int) -> str | None:
+    """The ONE quiet card line for a message delivered long after it was sent.
+
+    WHY (operator via Aida, 2026-11-24, write-once fix PR-2). Messages screening
+    allowed sat for days in ``write_once_conflict`` holds; when they finally go
+    out, an agent reading "Ok can you send that…" with no context would treat a
+    days-old request as fresh. The SENT time is already the hub's own: the card
+    carries no timestamp and ``channel_history`` rows are the hub's rows
+    unchanged (only ``body_hash``/``sender_delivery_summary`` are dropped), so
+    the original time is what the agent reads there. This line only says the
+    delivery itself was late and why, in closed words: no hold code, no
+    screener detail. ``None`` below :data:`DELAYED_DELIVERY_MIN_S`.
+    """
+
+    if held_for_s < DELAYED_DELIVERY_MIN_S:
+        return None
+    return (
+        f"delivered late — held {_held_duration(held_for_s)} by screening; "
+        "its sent time in channel_history is the original"
+    )
+
+
+def prior_delay_hold(store: Any, owner: Any, message_id: str) -> tuple[float, bool] | None:
+    """``(earliest created_at, was_write_once_conflict)`` of this message's holds, or ``None``.
+
+    Read BEFORE screening, because a committed receipt deletes the hold rows.
+    Both key spellings count (the screener's bare id and the connector's
+    composite feed ref). Read-only and best-effort: a failure means no marker.
+    """
+
+    from ..store import screening_hold_message_id
+
+    try:
+        rows = store.screening_hold_rows(owner)
+    except Exception:  # noqa: BLE001 — a marker never blocks a delivery
+        return None
+    earliest: float | None = None
+    conflict = False
+    for row in rows or ():
+        stored = str(row.get("message_id") or "")
+        try:
+            bare = screening_hold_message_id(stored)
+        except Exception:  # noqa: BLE001 — a malformed key matches its raw spelling only
+            bare = stored
+        if message_id not in (stored, bare):
+            continue
+        created = row.get("created_at")
+        if isinstance(created, (int, float)) and not isinstance(created, bool):
+            earliest = float(created) if earliest is None else min(earliest, float(created))
+        conflict = conflict or row.get("hold_code") == "write_once_conflict"
+    return None if earliest is None else (earliest, conflict)
 
 
 def card_directed(metadata: ConversationCardMetadata) -> str:
@@ -270,13 +417,30 @@ def build_conversation_card(metadata: ConversationCardMetadata) -> str:
         header = f"{kind} · Direct message · from {sender} ({metadata.sender_kind}, same tenant)"
     else:
         header = f"{kind} · {label} · from {sender} ({metadata.sender_kind}, same tenant)"
+    # ONE home for the untrusted clause: the shipped constant, verbatim.
+    # Installed organization integration apps carry the dedicated app clause so
+    # an alert/webhook is never mislabelled as a colleague's agent while
+    # preserving the untrusted-data boundary.
+    untrusted_clause = (
+        BRIDGE_APP_UNTRUSTED_CLAUSE if metadata.sender_kind == "app" else BRIDGE_UNTRUSTED_CLAUSE
+    )
     lines = [
         header,
-        # ONE home for the untrusted clause: the shipped constant, verbatim.
-        BRIDGE_UNTRUSTED_CLAUSE,
+        untrusted_clause,
         "",
         mention_line,
     ]
+    if metadata.sender_kind == "agent":
+        # Endpoint provenance stays separate; missing display is not evidence
+        # that the configured chief-of-staff authored this particular message.
+        lines.append(
+            "session agent (untrusted display): "
+            + (
+                json.dumps(_one_line(metadata.session_agent_display), ensure_ascii=True)
+                if metadata.session_agent_display
+                else "unspecified"
+            )
+        )
     if directed == "thread":
         # The ONE case the card cannot already say: this endpoint is woken for a
         # reply it did not get named in (it follows the thread). `mention` and
@@ -334,6 +498,9 @@ def build_conversation_card(metadata: ConversationCardMetadata) -> str:
         # the line names disclosure as well as action. Billed only on a wake
         # for a released message.
         lines.append(OWNER_RELEASED_CARD_LINE)
+    delayed = delayed_delivery_line(metadata.held_for_s)
+    if delayed:
+        lines.append(delayed)
     if len(metadata.coalesced_message_ids) > 1:
         # One card for several messages that landed inside the coalescing
         # window: each was screened and admitted on its own, and the agent
@@ -368,6 +535,12 @@ def build_conversation_card(metadata: ConversationCardMetadata) -> str:
             # unaddressed group/channel posts — a DM or @-mention loop is
             # unbounded by operator decision (#3377 round 3, S-8).
             lines.append("expect: weigh relevance; no_reply unless it asks you directly")
+        elif metadata.sender_kind == "app":
+            # Integration alerts/posts are ambient by construction (apps do not
+            # @-mention a specific responder) and are not peer chatter: tell the
+            # agent to check history/thread and triage active, unclaimed alerts
+            # under its alert rules instead of defaulting to passive no_reply.
+            lines.append(BRIDGE_APP_TRIAGE_RULE)
         else:
             lines.append("expect: weigh relevance; no_reply if nothing is needed")
     if metadata.attachments:
@@ -395,6 +568,10 @@ def build_conversation_card(metadata: ConversationCardMetadata) -> str:
             lines.append("view: bridge channel_thread with this thread_root_id returns the files")
         else:
             lines.append("view: bridge channel_history returns the admitted files")
+    if metadata.vault_items:
+        # Closed-grammar Vault item references only (never secret values): tell
+        # the agent how to resolve each attached pill via secret(op="vault_resolve").
+        lines.extend(format_vault_item_hints(metadata.vault_items).splitlines())
     # ONE style line, on the card rather than the tool description for the
     # same budget reason as the route lines below (operator, 2026-11-17,
     # #general seq 94: channel replies in threads; no sign-off lines in agent
@@ -697,6 +874,17 @@ class _Fetched:
     attachments_hash: str | None = None
     files: tuple[FileDescriptor, ...] | None = ()
     files_hash: str | None = None
+    vault_items: tuple[VaultItemPill, ...] = ()
+
+    @property
+    def file_count(self) -> int:
+        return _int_field(self.display.get("file_count")) or 0
+
+    @property
+    def body_only(self) -> bool:
+        # An empty parsed set can still hide files when the classification
+        # response supplies only a count. None is a malformed set, not empty.
+        return self.attachments == () and self.files == () and self.file_count == 0
 
 
 async def _body_from_history(
@@ -730,7 +918,12 @@ async def _body_from_history(
         return None
     # The legacy fallback never screens images: a history row reaching here is
     # from a hub without the classification route, which predates attachments.
-    return _Fetched(body=body, body_hash=body_hash, display=message)
+    return _Fetched(
+        body=body,
+        body_hash=body_hash,
+        display=message,
+        vault_items=parse_vault_item_pills(message.get("vault_items")),
+    )
 
 
 async def _fetch_body(
@@ -767,6 +960,12 @@ async def _fetch_body(
     # message is text-only exactly as before. ``display`` carries main's
     # transient label mapping alongside the image binding: both are facts of
     # the SAME authorized read, so one carrier keeps them from drifting apart.
+    # Classification metadata is never session display provenance, even when
+    # a broken/malicious hub supplies it before recorded allow.
+    fetched = dict(fetched)
+    fetched.pop("agent_session", None)
+    if isinstance(fetched.get("sender"), Mapping):
+        fetched["sender"] = {k: v for k, v in fetched["sender"].items() if k != "agent_session"}
     served_attachments_hash = fetched.get("attachments_hash")
     served_files_hash = fetched.get("files_hash")
     return _Fetched(
@@ -779,7 +978,117 @@ async def _fetch_body(
         ),
         files=parse_file_descriptors(fetched.get("files")),
         files_hash=served_files_hash if isinstance(served_files_hash, str) else None,
+        vault_items=parse_vault_item_pills(fetched.get("vault_items")),
     )
+
+
+async def _post_allow_session_display(
+    client: Any,
+    owner: Any,
+    access: Any,
+    ref: ConversationFeedRef,
+    expected_body_hash: str,
+    *,
+    store: Any,
+    settings: Any,
+) -> str | None:
+    """One exact, post-allow presentation read; never replace screened facts.
+
+    Missing old routes and display-only transport failures degrade to the
+    owner-bound endpoint. Authority denials or changed message bytes hold.
+    """
+    from ..store import StoreRefused
+
+    base = getattr(client, "base_url", None)
+    source = getattr(client, "_store", None)
+    credential = getattr(client, "_pinned_credential_id", None)
+
+    def guard() -> None:
+        code = _producer_fence(store, owner, access, settings)
+        if code:
+            raise StoreRefused(code, "post-allow display fence")
+        row_reader = getattr(client, "_pinned_row", None)
+        row = row_reader() if row_reader is not None else None
+        if (
+            (
+                row_reader is not None
+                and (
+                    row is None
+                    or row.id != owner.credential_id
+                    or not isinstance(row.data, Mapping)
+                    or row.data.get("account_id") != owner.account_id
+                )
+            )
+            or getattr(client, "base_url", None) != base
+            or getattr(client, "_store", None) is not source
+            or getattr(client, "_pinned_credential_id", None) != credential
+        ):
+            raise StoreRefused("owner_changed", "post-allow display source")
+
+    guard()
+    try:
+        fetched = await client.conversation_body(
+            ref.conversation_id,
+            ref.message_id,
+            tenant_id=owner.tenant_id,
+            endpoint_id=owner.endpoint_id,
+            access=access,
+            expected_account_id=owner.account_id,
+            pre_http_guard=guard,
+            refresh_on_401=False,
+        )
+    except BridgeRefusal as failure:
+        guard()
+        # Only untyped old-route absence is optional. Typed 404s (deleted,
+        # revoked, membership/join-floor) are current authority refusals.
+        unsupported = failure.http_status in (404, 405) and failure.server_code_present is False
+        transient = (
+            failure.http_status in (408, 429)
+            or (failure.http_status is not None and failure.http_status >= 500)
+            or failure.code == "bridge_unreachable"
+        )
+        if unsupported or transient:
+            return None
+        raise StoreRefused("display_authority_refused", "post-allow display denied") from failure
+    except (TimeoutError, OSError):
+        guard()
+        return None
+    guard()
+    if (
+        not isinstance(fetched, Mapping)
+        or fetched.get("message_id") != ref.message_id
+        or fetched.get("body_hash") != expected_body_hash
+        or not isinstance(fetched.get("body"), str)
+    ):
+        raise StoreRefused("body_hash_mismatch", "post-allow display binding")
+    try:
+        digest = hashlib.sha256(fetched["body"].encode("utf-8")).hexdigest()
+    except UnicodeEncodeError as failure:
+        raise StoreRefused("body_hash_mismatch", "post-allow display binding") from failure
+    if digest != expected_body_hash:
+        raise StoreRefused("body_hash_mismatch", "post-allow display binding")
+    if fetched.get("sender_kind") != "agent":
+        return None
+    session = fetched.get("agent_session")
+    if not isinstance(session, Mapping) or not isinstance(session.get("display_label"), str):
+        return None
+    from ..display_receipt import SESSION_DISPLAY_BIDI_CONTROLS
+
+    # Keep only the closed leaf. Directional controls can spoof downstream
+    # plain-text presentation even though the model-facing card quotes JSON.
+    label = " ".join(
+        "".join(
+            (
+                c
+                if ord(c) >= 32
+                and not 127 <= ord(c) <= 159
+                and c not in SESSION_DISPLAY_BIDI_CONTROLS
+                else " "
+            )
+            for c in session["display_label"]
+        ).split()
+    )[:200]
+    return label or None
 
 
 def _card_metadata(
@@ -1700,7 +2009,7 @@ async def _deliver_card(
 #: ``test_admission_records_exactly_one_contentless_reservation``, which scans
 #: every column for the conversation subject and sender label). A rebuilt card
 #: takes them from the live metadata of the members re-driven now instead.
-_CARD_RECORD_LABELS = ("conversation_label", "sender_label")
+_CARD_RECORD_LABELS = ("conversation_label", "sender_label", "session_agent_display")
 #: The ROUTING fields (#4258) are not presentation of the original card but
 #: the current DELIVERY decision: the caller re-reads the stored route on every
 #: replay and passes the matching ``session_id`` (the routed target, or the
@@ -1717,7 +2026,7 @@ def _card_record(metadata: ConversationCardMetadata) -> str:
     """The write-once, CONTENTLESS record of a card, stored at mint time.
 
     The fields of :class:`ConversationCardMetadata` (a type that by
-    construction cannot carry a body) minus its two free-text labels: ids,
+    construction cannot carry a body) minus its free-text presentation labels: ids,
     seq, closed-vocabulary kinds, flags, counts and the fixed-template withheld
     notes. ``sender_several`` keeps the one fact about the labels the rebuild
     needs: whether the card named one sender or ``several members``. Output-
@@ -1729,6 +2038,17 @@ def _card_record(metadata: ConversationCardMetadata) -> str:
     for name in (*_CARD_RECORD_LABELS, *_CARD_RECORD_LIVE):
         raw.pop(name, None)
     raw["sender_several"] = metadata.sender_label == _SEVERAL_SENDERS
+    if not raw.get("held_for_s"):
+        # Absent unless a delayed-delivery line rides this card: an older build
+        # refuses a record with a key it does not know (rollback safety), and
+        # the replay of a delayed card must render the same line it minted.
+        raw.pop("held_for_s", None)
+    if metadata.vault_items:
+        raw["vault_items"] = [pill.to_dict() for pill in metadata.vault_items]
+    else:
+        # Absent unless Vault item pills ride this card (rollback safety: an
+        # older build refuses unknown keys in handoff records).
+        raw.pop("vault_items", None)
     return json.dumps(raw, sort_keys=True, separators=(",", ":"))
 
 
@@ -1760,10 +2080,19 @@ def _card_from_record(
         if not isinstance(several, bool) or not set(raw) <= known:
             raise ValueError("record shape")
         raw["coalesced_message_ids"] = tuple(raw.get("coalesced_message_ids") or ())
+        if "vault_items" in raw:
+            raw_vault_items = raw.pop("vault_items")
+            if not isinstance(raw_vault_items, list):
+                raise ValueError("record shape")
+            rehydrated = parse_vault_item_pills(raw_vault_items)
+            if len(rehydrated) != len(raw_vault_items):
+                raise ValueError("record shape")
+            raw["vault_items"] = rehydrated
         rebuilt = ConversationCardMetadata(
             **raw,
             conversation_label=live.conversation_label,
             sender_label=_SEVERAL_SENDERS if several else live.sender_label,
+            session_agent_display=None if several else live.session_agent_display,
             **{name: getattr(live, name) for name in _CARD_RECORD_LIVE},
         )
     except (KeyError, ValueError, TypeError) as exc:
@@ -1771,6 +2100,9 @@ def _card_from_record(
     recorded = set(rebuilt.coalesced_message_ids or (rebuilt.message_id,))
     if rebuilt.conversation_id != live.conversation_id or not set(members) <= recorded:
         raise StoreRefused("card_binding_mismatch", "handoff record")
+    if len(recorded) > 1 and set(live.coalesced_message_ids or (live.message_id,)) != recorded:
+        # A subset replay cannot attest a session name for the original burst.
+        rebuilt = replace(rebuilt, session_agent_display=None)
     return rebuilt
 
 
@@ -1949,12 +2281,24 @@ async def _deliver_card_to(
         **extra,
         sender_display={
             "sender_name": metadata.sender_label,
+            # Trusted local app-sender classification so Session._peer_custom_message
+            # wraps integration wakes with BRIDGE_APP_UNTRUSTED_CLAUSE without
+            # parsing untrusted card text. Omitted for non-app senders so member,
+            # unknown, and mixed payloads remain byte-identical.
+            **({"sender_kind": "app"} if metadata.sender_kind == "app" else {}),
             # Display-only facts come from this card's typed producer, never
             # by parsing its model-facing envelope. Coalesced mixed identity
             # is intentionally unnamed rather than attributed to the newest.
             "bridge_receipt": {
                 "v": 1,
                 "sender": {
+                    **(
+                        {"agent_session": {"display_label": metadata.session_agent_display}}
+                        if metadata.sender_kind == "agent"
+                        and metadata.session_agent_display
+                        and len(metadata.coalesced_message_ids) <= 1
+                        else {}
+                    ),
                     **(
                         {"name": metadata.sender_label}
                         if metadata.sender_label and len(metadata.coalesced_message_ids) <= 1
@@ -2216,9 +2560,9 @@ async def _screen_files(
             data = await _fetch_file(
                 client, ref, owner, descriptor, purpose="screen", access=access
             )
-            texts[descriptor.id] = digest_file(descriptor, data)
-        except FileRejected:
-            return None, "unverified"
+            texts[descriptor.id] = model_file_text(descriptor, data)
+        except FileRejected as failure:
+            return None, "file_policy" if failure.code == FILE_PROJECTION_BLOCKED else "unverified"
         except BridgeRefusal as failure:
             if not _is_not_found(failure):
                 raise
@@ -2742,6 +3086,13 @@ async def _deliver_recovered(
         # second membership test: the two are complements, and pyright cannot
         # prove that, leaving ``recovered`` possibly unbound below.
         recovered = _stored_route(store, owner, ref, config_dir)
+    if recovery in ("images_admitted", "text_admitted") and metadata.sender_kind == "agent":
+        metadata = replace(
+            metadata,
+            session_agent_display=await _post_allow_session_display(
+                client, owner, access, ref, served_digest, store=store, settings=settings
+            ),
+        )
     if recovered.target is not None:
         metadata = replace(
             metadata,
@@ -2846,6 +3197,8 @@ async def handle_conversation_available(
         }
 
     terminal = False
+    # Closed local identifiers: exception data never chooses a diagnostic stage.
+    failure_phase = "setup"
     client: Any = None
 
     async def held(code: str) -> dict[str, Any]:
@@ -2890,12 +3243,20 @@ async def handle_conversation_available(
 
         # The iteration's batch pass may already hold this message's body
         # read (connector/batch_screen.py); reuse it rather than a second GET.
+        failure_phase = "body_fetch"
         fetched = take_fetched(ref) or await _fetch_body(client, ref, owner, access)
         if fetched is None:
             # Missing/old classification route or an unbound response: keep
             # the hold rather than treating a weaker history read as authority.
             return await held("body_unavailable")
-        body_text, body_hash, display = fetched.body, fetched.body_hash, fetched.display
+        # A broken hub must not inject pre-allow presentation into screening,
+        # allocation or a first card, including batch-classification responses.
+        display = dict(fetched.display)
+        display.pop("agent_session", None)
+        if isinstance(display.get("sender"), Mapping):
+            display["sender"] = {k: v for k, v in display["sender"].items() if k != "agent_session"}
+        fetched = replace(fetched, display=display)
+        body_text, body_hash = fetched.body, fetched.body_hash
         # ONLY this gated classification read supplies allocation identity.
         # An older server omits it: keep unknown provenance (conservative
         # budget), never recover it from a durable ref or a display label.
@@ -2924,10 +3285,14 @@ async def handle_conversation_available(
             # authorized fetch can recover; this is not terminal consumption.
             return await held("body_hash_mismatch")
 
+        if fetched.vault_items:
+            metadata = replace(metadata, vault_items=fetched.vault_items)
+
         # IMAGES. Screened WITH the text only when every image is verified
         # and the screening model can see them; otherwise the text is
         # screened alone and the images stay withheld (no attachments_hash
         # is ever admitted for them), with an explicit line on the card.
+        failure_phase = "attachments"
         descriptors = fetched.attachments
         screened_images: Any = None
         attachments_note: str | None = None
@@ -3024,15 +3389,14 @@ async def handle_conversation_available(
         # grant, and an older hub would 404 the purpose=screen fetch itself.
         screened_files: Any = None
         files_descriptors = fetched.files
-        if files_descriptors is None:
-            # Malformed descriptor set: state the count, admit nothing.
-            malformed_count = int(fetched.display.get("file_count") or 0)
+        if not files_descriptors and fetched.file_count:
+            # Count-only evidence cannot authorize a fetch. A malformed set
+            # failed verification; an absent one does not tell us why.
+            reason = "unverified" if files_descriptors is None else "unavailable"
             metadata = replace(
                 metadata,
-                files=malformed_count,
-                files_note=(
-                    file_withheld_marker(malformed_count, "unverified") if malformed_count else None
-                ),
+                files=fetched.file_count,
+                files_note=file_withheld_marker(fetched.file_count, reason),
             )
         elif files_descriptors:
             files_capable = await _agent_file_reads_enabled(client, owner, access)
@@ -3040,7 +3404,11 @@ async def handle_conversation_available(
                 # Either this client's v4 bytes are not the server's (a grant would be
                 # refused 409) or the hub serves no agent file reads at all. State the
                 # files, admit none: the message text still goes through.
-                metadata = replace(metadata, files=len(files_descriptors))
+                metadata = replace(
+                    metadata,
+                    files=len(files_descriptors),
+                    files_note=file_withheld_marker(len(files_descriptors), "unavailable"),
+                )
             else:
                 screened_files, files_withheld = await _screen_files(
                     client, ref, owner, access, files_descriptors, fetched.files_hash
@@ -3053,6 +3421,7 @@ async def handle_conversation_available(
                     )
 
         if recovery is not None:
+            failure_phase = "recovery"
             # The branch always returns; its terminal bookkeeping has to be back
             # in this frame before the ``finally`` retires the durable retry row.
             recovered_delivery = await _deliver_recovered(
@@ -3081,6 +3450,7 @@ async def handle_conversation_available(
             terminal = recovered_delivery.terminal
             return recovered_delivery.result
 
+        failure_phase = "screening"
         item = _screening_item(
             owner=owner,
             conversation_id=ref.conversation_id,
@@ -3101,12 +3471,18 @@ async def handle_conversation_available(
         # reserve. One allocation source for both paths.
         allocation = allocation_for(ref, display)
         item["allocation"] = allocation
-        # A batch screen of THIS body hash in this pass is this message's own
-        # verdict (one call, one verdict per message); anything else screens
-        # here, unchanged.
-        result = take_result(ref, body_hash) or await screen_item(
-            owner, item, config_dir=config_dir, auth_store=auth_store, settings=settings
-        )
+        # A batch result binds only the body. Recheck eligibility at consumption
+        # so even a matching body hash cannot substitute for a single screen of
+        # a message with attachment evidence.
+        # A batch pass may already have committed this message's receipt and
+        # deleted its hold (M1), so its pre-batch capture wins; otherwise the
+        # hold rows are still here to read.
+        prior_hold = take_prior_hold(ref) or prior_delay_hold(store, owner, message_id)
+        result = take_result(ref, body_hash) if fetched.body_only else None
+        if result is None:
+            result = await screen_item(
+                owner, item, config_dir=config_dir, auth_store=auth_store, settings=settings
+            )
         if result is None:
             return await held("screening_unavailable")
         disposition = getattr(result, "disposition", None)
@@ -3145,6 +3521,7 @@ async def handle_conversation_available(
 
             # The ONE coarse class may leave this machine with the verdict;
             # the receipt's raw categories never do (contract v1).
+            failure_phase = "hub_admission"
             admitted = await client.conversation_admit(
                 ref.conversation_id,
                 message_id,
@@ -3210,6 +3587,15 @@ async def handle_conversation_available(
             # Nothing is granted: ``admitted_files_hash`` stays ``None``, so the hub
             # keeps the files withheld from this endpoint.
             metadata = replace(metadata, owner_released=True)
+            if screened_files is not None:
+                metadata = replace(
+                    metadata, files_note=file_withheld_marker(metadata.files, "unavailable")
+                )
+        if prior_hold is not None and (released or prior_hold[1]):
+            # Delayed delivery marker: only after an owner Deliver or a
+            # write-once supersession, the two paths that can release a message
+            # days after it was sent.
+            metadata = replace(metadata, held_for_s=max(0, int(time.time() - prior_hold[0])))
 
         async def _admit(*, files_hash: str | None, template: str | None) -> None:
             await client.conversation_admit(
@@ -3240,6 +3626,7 @@ async def handle_conversation_available(
             if admitted_files_hash is not None
             else SCREENING_TEMPLATE_V3_SHA256 if admitted_hash else _text_admit_template(result)
         )
+        failure_phase = "hub_admission"
         try:
             await _admit(files_hash=admitted_files_hash, template=admit_template)
         except BridgeRefusal as refusal:
@@ -3257,6 +3644,11 @@ async def handle_conversation_available(
                 files_hash=None,
                 template=SCREENING_TEMPLATE_V4_SHA256 if admitted_hash else None,
             )
+            # This endpoint got the body without a file grant. Do not infer
+            # that screening refused it or expose the hub error on the card.
+            metadata = replace(
+                metadata, files_note=file_withheld_marker(metadata.files, "unavailable")
+            )
         # THE ADMISSION POINT (seam design, Revision 5): the hub has accepted
         # this message for this endpoint/member/consent tuple, so one
         # designated session now owes it a body. Recorded BEFORE the card —
@@ -3266,6 +3658,7 @@ async def handle_conversation_available(
         # stored ON the reservation: a replay (a hub re-delivery, a re-driven
         # hold) takes the target from the stored row and never recomputes it, so
         # a message cannot be routed twice or to two sessions.
+        failure_phase = "routing"
         plan = plan_route(
             config_dir=config_dir,
             endpoint_id=str(getattr(owner, "endpoint_id", "") or ""),
@@ -3277,6 +3670,7 @@ async def handle_conversation_available(
             sender_account_id=str(sender.get("account_id") or ""),
             thread_root_id=ref.thread_root_id,
         )
+        failure_phase = "wake_decision"
         wake: WakeDecision | None = await decide_wake(
             owner,
             ref,
@@ -3287,6 +3681,7 @@ async def handle_conversation_available(
             body_text=body_text,
             sender_account_id=str(sender.get("account_id") or ""),
         )
+        failure_phase = "reservation"
         recorded = _record_body_reservation(
             store,
             owner,
@@ -3347,6 +3742,17 @@ async def handle_conversation_available(
             logger.warning("bridge: card re-posted code=card_unrecorded")
         if recorded not in (RESERVATION_RECORDED, RESERVATION_ALREADY_RECORDED):
             return {"action": "hold", "message_id": message_id, "code": recorded}
+        failure_phase = "card_handoff"
+        metadata = replace(
+            metadata,
+            session_agent_display=(
+                await _post_allow_session_display(
+                    client, owner, access, ref, served_digest, store=store, settings=settings
+                )
+                if metadata.sender_kind == "agent"
+                else None
+            ),
+        )
         if metadata.owner_released:
             # The hub admitted it and the body is reserved: the release is
             # ``admitted`` whatever the card hand-off does next.
@@ -3406,11 +3812,8 @@ async def handle_conversation_available(
         }
     except StoreRefused as failure:
         return {"action": "hold", "message_id": message_id, "code": failure.code}
-    except Exception:  # noqa: BLE001 — a connector turn must not die on one item
-        # This is the first connector error sink: an exception or traceback
-        # can retain fetched body/provider echoes even when its message is not
-        # explicitly interpolated. Emit only a closed structural code here.
-        logger.warning("bridge: conversation delivery held code=conversation_failed")
+    except Exception as failure:  # noqa: BLE001 — a connector turn must not die on one item
+        _log_conversation_failure(failure, failure_phase, ref.encode())
         # R2: an unexpected failure is a hold the sender should see too, and it
         # goes through the ONE guarded publish path (``held``), never a bare
         # call inside this handler's own except clause.

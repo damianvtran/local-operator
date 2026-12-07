@@ -31,11 +31,17 @@ from PIL import Image
 from rich.cells import cell_len
 
 from local_operator import imaging, procstate
+from local_operator.harness.replay_bound import (
+    READ_REPLAY_BOUND_CHARS,
+    REPLAY_RESULT_HEADROOM_CHARS,
+    bound_replay_payloads,
+)
 from local_operator.harness.types import (
     FAULT_KEY,
     AbortSignal,
     AgentTool,
     ImageContent,
+    Message,
     TextContent,
     ToolContext,
     ToolResult,
@@ -117,6 +123,192 @@ async def test_bash_echo_and_streams(tools, context) -> None:
     assert "hello" in result.text
     assert "bad" in result.text
     assert "exit code: 0" in result.text
+
+
+#: BSD sed's real stderr for GNU's ``sed -i 's/a/b/' f``, captured on macOS:
+#: the quoted script carries sed's appended newline, so it spans two lines.
+_BSD_SED_STDERR = 'sed: 1: "f\n": invalid command code f\n'
+
+
+_GNU_SED = "sed -i 's/a/b/' f"
+
+
+@pytest.mark.parametrize(
+    ("platform", "command", "stderr", "expected"),
+    [
+        ("darwin", _GNU_SED, _BSD_SED_STDERR, builtin.BSD_SED_INPLACE_HINT),
+        (
+            "darwin",
+            _GNU_SED,
+            'sed: 1: "x\n": extra characters at the end of x command\n',
+            builtin.BSD_SED_INPLACE_HINT,
+        ),
+        ("darwin", _GNU_SED, 'sed: 1: "f": invalid command code f\n', builtin.BSD_SED_INPLACE_HINT),
+        ("darwin", "sed -Ei 's/a/b/' f", _BSD_SED_STDERR, builtin.BSD_SED_INPLACE_HINT),
+        # GNU sed words it differently; Linux never gets BSD advice.
+        ("darwin", _GNU_SED, "sed: -e expression #1, char 1: unknown command: `f'\n", None),
+        ("darwin", _GNU_SED, "grep: invalid command code\n", None),
+        ("darwin", _GNU_SED, "", None),
+        ("linux", _GNU_SED, _BSD_SED_STDERR, None),
+        # The same BSD complaint without a GNU-form -i is a different mistake
+        # (round 1, m2): no -i at all, an empty suffix, or an attached suffix.
+        ("darwin", "echo a | sed 'foo'", 'sed: 1: "foo\n": invalid command code f\n', None),
+        ("darwin", "sed -i '' 's/a' f", 'sed: 1: "s/a\n": unterminated substitute pattern\n', None),
+        (
+            "darwin",
+            "sed -i.bak 's/a' f",
+            'sed: 1: "s/a\n": unterminated substitute pattern\n',
+            None,
+        ),
+        (
+            "darwin",
+            "sed 's/a' f; grep -i x y",
+            'sed: 1: "s/a\n": unterminated substitute pattern\n',
+            None,
+        ),
+        # A ` -i ` inside the script text is not a flag: BSD getopt stops at
+        # the first operand (round 2, n1).
+        (
+            "darwin",
+            "sed 's/a -i b' f",
+            'sed: 1: "s/a -i b\n": unterminated substitute pattern\n',
+            None,
+        ),
+        (
+            "darwin",
+            "sed -e 's/a -i b' f",
+            'sed: 1: "s/a -i b\n": unterminated substitute pattern\n',
+            None,
+        ),
+        # `-i` here is `-e`'s script, so BSD complains about the script `-`,
+        # not about in-place (round 3, M1).
+        ("darwin", "sed -e -i f", 'sed: 1: "-i\n": invalid command code -\n', None),
+        # Flags around `-i` that must keep hinting under the M1 lookahead.
+        ("darwin", "sed -E -i 's/a/b/' f", _BSD_SED_STDERR, builtin.BSD_SED_INPLACE_HINT),
+        ("darwin", "sed -n -e p -i f", _BSD_SED_STDERR, builtin.BSD_SED_INPLACE_HINT),
+        ("darwin", "sed -f s.sed -i f", _BSD_SED_STDERR, builtin.BSD_SED_INPLACE_HINT),
+        # Past the length cap the hint is skipped rather than risk the loop.
+        ("darwin", _GNU_SED + " " * builtin._SED_HINT_MAX_COMMAND, _BSD_SED_STDERR, None),
+    ],
+)
+def test_bsd_sed_hint_matches_only_bsd_sed_on_darwin(
+    monkeypatch, platform, command, stderr, expected
+) -> None:
+    monkeypatch.setattr(builtin.sys, "platform", platform)
+    assert builtin._bsd_sed_hint(command, stderr) == expected
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # Round 3 (M1): overlapping option branches made these 2^n -- >1 s,
+        # >20 s and >100 s respectively -- synchronously on the event loop.
+        "sed" + " -e" * 30 + " x",
+        "sed" + " -e -n" * 24 + " x",
+        "sed" + " -e" * 3333,
+        "sed" + " -e -n" * 1600 + " x",
+    ],
+    ids=["e-x30", "e-n-x24", "e-10KB", "e-n-x1600"],
+)
+def test_gnu_sed_inplace_regex_is_linear_on_option_runs(monkeypatch, command) -> None:
+    # The regex itself, not via _bsd_sed_hint: the hint's length cap would
+    # short-circuit the 10 KB rows and hide a regressed regex.
+    started = time.perf_counter()
+    matched = builtin._GNU_SED_INPLACE_CMD_RE.search(command)
+    elapsed = time.perf_counter() - started
+    assert matched is None
+    assert elapsed < 0.05, f"{elapsed * 1000:.1f} ms on a {len(command)}-char command"
+    monkeypatch.setattr(builtin.sys, "platform", "darwin")
+    started = time.perf_counter()
+    hint = builtin._bsd_sed_hint(command, 'sed: 1: "-e\n": invalid command code -\n')
+    assert hint is None
+    assert time.perf_counter() - started < 0.05
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="needs the real BSD sed")
+@pytest.mark.parametrize(
+    "name",
+    # One file per distinct BSD message: BSD parses FILE as the script, so its
+    # first character picks the complaint (round 1, m1).
+    [
+        "f",
+        "x.py",
+        "src/main.py",
+        "app.py",
+        "config.py",
+        "index.ts",
+        "tests/x.py",
+        "yarn.lock",
+        "README.md",
+        "./x.py",
+        "lib/a.py",
+        "requirements.txt",
+        ":x.py",
+    ],
+)
+def test_bsd_sed_hint_matches_real_failures_for_every_first_letter(tmp_path, name) -> None:
+    target = tmp_path / name
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("a\n")
+    command = f"sed -i 's/a/b/' {name}"
+    ran = subprocess.run(
+        ["/bin/sh", "-c", command], cwd=tmp_path, capture_output=True, text=True, check=False
+    )
+    assert ran.returncode != 0, ran
+    assert builtin._bsd_sed_hint(command, ran.stderr) == builtin.BSD_SED_INPLACE_HINT, ran.stderr
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="needs the real BSD sed")
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        # GNU-form spellings the first prefix missed (round 2, m2): the shell
+        # drops `''`/`""`, so `-i''` reaches sed as a bare `-i`; a path-qualified
+        # sed; a sed inside a nested shell's quoted script; `-i` after `-e SCRIPT`.
+        ("sed -i'' 's/a/b/' f", builtin.BSD_SED_INPLACE_HINT),
+        ("sed -i\"\" 's/a/b/' f", builtin.BSD_SED_INPLACE_HINT),
+        ("/usr/bin/sed -i 's/a/b/' f", builtin.BSD_SED_INPLACE_HINT),
+        ("bash -c \"sed -i 's/a/b/' f\"", builtin.BSD_SED_INPLACE_HINT),
+        ("sed -e 's/a/b/' -i f", builtin.BSD_SED_INPLACE_HINT),
+        # ` -i ` only inside the script text: a bad script, not GNU's -i (n1).
+        ("sed 's/a -i b' f", None),
+        ("sed -i '' 's/a -i b' f", None),
+    ],
+)
+def test_bsd_sed_hint_on_real_sed_spellings(tmp_path, command, expected) -> None:
+    (tmp_path / "f").write_text("a\n")
+    ran = subprocess.run(
+        ["/bin/sh", "-c", command],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+        stdin=subprocess.DEVNULL,
+    )
+    assert ran.returncode != 0, ran
+    assert builtin._bsd_sed_hint(command, ran.stderr) == expected, ran.stderr
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="the hint is Darwin-only by design")
+@pytest.mark.asyncio
+async def test_bash_result_carries_the_bsd_sed_hint_once(tools, context, tmp_path) -> None:
+    # The REAL failure, not a fabricated stderr: the fabricated one-line form
+    # once passed while macOS's two-line rendering never matched.
+    (tmp_path / "f").write_text("a\n")
+    command = "echo out; sed -i 's/a/b/' f"
+    result = await _call(tools, "bash", {"command": command}, context)
+    assert "invalid command code f" in result.text
+    assert result.text.count(builtin.BSD_SED_INPLACE_HINT) == 1
+    # Its own line under the exit code; both stream bodies untouched.
+    assert result.text.splitlines()[1] == builtin.BSD_SED_INPLACE_HINT
+    assert "--- stdout ---\nout\n" in result.text
+    assert f"--- stderr ---\n{_BSD_SED_STDERR}" in result.text
+
+
+@pytest.mark.asyncio
+async def test_bash_result_without_sed_failure_has_no_hint(tools, context) -> None:
+    result = await _call(tools, "bash", {"command": "echo 'sed: fine' >&2; exit 1"}, context)
+    assert builtin.BSD_SED_INPLACE_HINT not in result.text
 
 
 @pytest.mark.asyncio
@@ -834,6 +1026,30 @@ async def test_read_line_range(tools, context) -> None:
     assert "a\n" not in result.text
 
 
+@pytest.mark.parametrize(
+    ("spec", "expected"),
+    [("76", (76, None)), (" 76 ", (76, None)), ("76-", (76, None)), ("2-3", (2, 3))],
+)
+def test_parse_line_range_accepts_a_bare_start(spec, expected) -> None:
+    # A bare start is "start-": the superset reading, so it never costs the
+    # model a retry call the way the old rejection did.
+    assert builtin._parse_line_range(spec) == expected
+
+
+@pytest.mark.parametrize("spec", ["0", "0-5", '"270-330"', "abc", "5-3", "-5", ""])
+def test_parse_line_range_still_rejects_malformed_specs(spec) -> None:
+    with pytest.raises(builtin.InvalidToolArgumentsError):
+        builtin._parse_line_range(spec)
+
+
+@pytest.mark.asyncio
+async def test_read_bare_start_line_reads_to_the_end(tools, context) -> None:
+    await _call(tools, "write", {"path": "r.txt", "content": "a\nb\nc\n"}, context)
+    result = await _call(tools, "read", {"path": "r.txt", "range": "2"}, context)
+    assert result.is_error is False
+    assert result.text.splitlines() == ["2| b", "3| c"]
+
+
 @pytest.mark.asyncio
 async def test_read_range_beyond_eof_is_useless(tools, context) -> None:
     # RT-32: a range past the last line is useless, not an error.
@@ -865,6 +1081,88 @@ async def test_read_large_file_capped_with_footer(tools, context, tmp_path) -> N
     # The range genuinely continues past wherever the cap landed.
     more = await _call(tools, "read", {"path": "big.txt", "range": "2001-2500"}, context)
     assert "line 2500" in more.text
+
+
+def _source_lines(count: int) -> list[str]:
+    """~60-char source-like lines, so a span's rendered size is predictable."""
+    return [
+        f"    value_{i:05d} = compute(alpha, beta, gamma)  # note {i:05d}"
+        for i in range(1, count + 1)
+    ]
+
+
+def _on_the_wire(result: ToolResult) -> str:
+    """``result`` as the model receives it: through the replay bound that
+    ``harness/loop.py`` applies to every request, the current turn included."""
+    row = Message(
+        role="tool",
+        content=[TextContent(text=result.text)],
+        tool_call_id="c1",
+        tool_name="read",
+    )
+    (sent,) = bound_replay_payloads([row])
+    block = sent.content[0]
+    assert isinstance(block, TextContent)
+    return block.text
+
+
+def test_the_ranged_read_budget_fits_the_read_replay_bound() -> None:
+    # harness must not import tools, so the two literals are pinned here: a
+    # ranged result (body + clamp footer) larger than the read replay bound is
+    # middle-elided before the model sees it (PR #4566 round 1, M1).
+    assert (
+        builtin.READ_RANGE_OUTPUT_LIMIT_CHARS + REPLAY_RESULT_HEADROOM_CHARS
+        <= READ_REPLAY_BOUND_CHARS
+    )
+
+
+@pytest.mark.asyncio
+async def test_read_explicit_range_returns_a_15k_span_whole(tools, context, tmp_path) -> None:
+    # An explicit range is an explicit request: a span over the 8 KiB whole-
+    # file clamp but under READ_RANGE_OUTPUT_LIMIT_CHARS comes back whole, with
+    # no continuation footer to page on, and reaches the model uncut.
+    lines = _source_lines(2000)
+    (tmp_path / "mod.txt").write_text("\n".join(lines))
+    result = await _call(tools, "read", {"path": "mod.txt", "range": "1-230"}, context)
+    assert result.is_error is False
+    assert 14 * 1024 < len(result.text) < builtin.READ_RANGE_OUTPUT_LIMIT_CHARS
+    assert "truncated at" not in result.text
+    wire = _on_the_wire(result)
+    assert wire == result.text
+    assert "elided on replay" not in wire
+    assert wire.splitlines()[-1].endswith(lines[229])
+
+
+@pytest.mark.asyncio
+async def test_read_explicit_range_clamps_a_40k_span_consistently(tools, context, tmp_path) -> None:
+    # The ~40 KiB case was worse than base at 32 KiB: the replay bound cut a
+    # gap mid-body while the footer pointed past it. Now the tool clamp is the
+    # only cut, so the delivered lines run contiguously from the start and the
+    # footer resumes at exactly the next undelivered line.
+    lines = _source_lines(2000)
+    (tmp_path / "mod.txt").write_text("\n".join(lines))
+    result = await _call(tools, "read", {"path": "mod.txt", "range": "1-620"}, context)
+    assert result.is_error is False
+    wire = _on_the_wire(result)
+    assert wire == result.text
+    assert "elided on replay" not in wire
+    body, _, footer = wire.partition("\n\n[truncated at ")
+    assert footer.startswith(f"{builtin.READ_RANGE_OUTPUT_LIMIT_CHARS} chars;")
+    assert 8 * 1024 < len(body) <= builtin.READ_RANGE_OUTPUT_LIMIT_CHARS
+    numbers = [int(line.split("|", 1)[0]) for line in body.splitlines()]
+    assert numbers == list(range(1, len(numbers) + 1))
+    next_line = numbers[-1] + 1
+    assert f'range="{next_line}-{next_line + 200}"' in footer
+    assert f"{2000 - next_line + 1} of 2000 lines not shown" in footer
+
+
+@pytest.mark.asyncio
+async def test_read_without_range_keeps_the_8k_clamp(tools, context, tmp_path) -> None:
+    # The ranged budget is range-only; a whole-file read is still 8 KiB.
+    (tmp_path / "mod.txt").write_text("\n".join(_source_lines(2000)))
+    result = await _call(tools, "read", {"path": "mod.txt"}, context)
+    assert f"[truncated at {builtin.READ_OUTPUT_LIMIT_CHARS} chars;" in result.text
+    assert builtin.READ_OUTPUT_LIMIT_CHARS == builtin.BASH_OUTPUT_LIMIT_CHARS == 8 * 1024
 
 
 @pytest.mark.asyncio
@@ -1164,6 +1462,115 @@ async def test_read_image_reports_that_range_was_ignored(tools, context, tmp_pat
     assert result.is_error is False
     assert len(_image_blocks(result)) == 1
     assert "'range' does not apply" in result.text
+
+
+@pytest.mark.asyncio
+async def test_read_opaque_png_at_or_above_64kib_compresses_to_jpeg_with_honest_caption(
+    tools, context, tmp_path
+) -> None:
+    """In-bounds and resized opaque PNGs >= 64 KiB compress to quality-88 JPEG
+    on the ``read`` wire path while preserving dimensions and reporting honest
+    wire MIME, byte size, and on-disk source metadata."""
+    from PIL import ImageFilter
+
+    def make_screenshot_png(dest: Path, width: int, height: int) -> bytes:
+        rng = random.Random(42)
+        canvas = Image.new("RGB", (width, height), (245, 246, 248))
+        patch_w, patch_h = min(800, width), min(480, height)
+        small = Image.frombytes(
+            "RGB",
+            (max(1, patch_w // 4), max(1, patch_h // 4)),
+            rng.randbytes(max(1, patch_w // 4) * max(1, patch_h // 4) * 3),
+        )
+        patch = small.resize((patch_w, patch_h), Image.Resampling.BICUBIC).filter(
+            ImageFilter.GaussianBlur(radius=2.0)
+        )
+        canvas.paste(patch, ((width - patch_w) // 2, (height - patch_h) // 2))
+        canvas.save(dest, format="PNG")
+        return dest.read_bytes()
+
+    # Case 1: In-bounds 800x500 opaque PNG (>= 64 KiB, < 1 MiB) -> JPEG at 800x500.
+    in_bounds = tmp_path / "screen.png"
+    raw_in_bounds = make_screenshot_png(in_bounds, 800, 500)
+    assert imaging.PNG_WIRE_COMPRESS_MIN_BYTES <= len(raw_in_bounds) <= imaging.IMAGE_MAX_BYTES
+
+    res = await _call(tools, "read", {"path": "screen.png"}, context)
+    assert res.is_error is False
+    (img_block,) = _image_blocks(res)
+    assert img_block.mime_type == "image/jpeg"
+    assert res.details is not None
+    assert res.details["mime_type"] == "image/jpeg"
+    jpeg_bytes = base64.b64decode(img_block.data)
+    assert len(jpeg_bytes) * 2 <= len(raw_in_bounds)
+    with Image.open(io.BytesIO(jpeg_bytes)) as delivered:
+        assert delivered.format == "JPEG"
+        assert delivered.size == (800, 500)
+    assert f"image/jpeg, 800x500, {len(jpeg_bytes)} bytes; source 800x500 image/png" in res.text
+
+    # Case 2: Oversize 2048x1152 opaque PNG -> resized to 1024x576 AND compressed
+    # to JPEG without duplicating the "; source ..." clause.
+    large = tmp_path / "large.png"
+    make_screenshot_png(large, 2048, 1152)
+    res_large = await _call(tools, "read", {"path": "large.png"}, context)
+    assert res_large.is_error is False
+    (large_block,) = _image_blocks(res_large)
+    assert large_block.mime_type == "image/jpeg"
+    large_jpeg = base64.b64decode(large_block.data)
+    with Image.open(io.BytesIO(large_jpeg)) as delivered:
+        assert delivered.format == "JPEG"
+        assert delivered.size == (1024, 576)
+    assert (
+        f"image/jpeg, 1024x576, {len(large_jpeg)} bytes; source 2048x1152 image/png"
+        in res_large.text
+    )
+    assert res_large.text.count("source ") == 1
+
+
+@pytest.mark.asyncio
+async def test_read_transparent_and_rgb_line_art_pngs_stay_lossless_png(
+    tools, context, tmp_path
+) -> None:
+    """Transparent RGBA PNGs and RGB-expanded low-color line art stay lossless PNG
+    even when >= 64 KiB."""
+    from PIL import ImageDraw, ImageFilter
+
+    # Transparent RGBA >= 64 KiB stays verbatim PNG.
+    rng = random.Random(42)
+    canvas = Image.new("RGB", (640, 360), (245, 246, 248))
+    small = Image.frombytes("RGB", (160, 90), rng.randbytes(160 * 90 * 3))
+    patch = small.resize((640, 360), Image.Resampling.BICUBIC).filter(
+        ImageFilter.GaussianBlur(radius=2.0)
+    )
+    canvas.paste(patch, (0, 0))
+    rgba = canvas.convert("RGBA")
+    rgba.putpixel((0, 0), (10, 20, 30, 128))
+    trans_path = tmp_path / "transparent.png"
+    rgba.save(trans_path, format="PNG")
+    assert trans_path.stat().st_size >= imaging.PNG_WIRE_COMPRESS_MIN_BYTES
+
+    res_trans = await _call(tools, "read", {"path": "transparent.png"}, context)
+    assert res_trans.is_error is False
+    (trans_block,) = _image_blocks(res_trans)
+    assert trans_block.mime_type == "image/png"
+    assert base64.b64decode(trans_block.data) == trans_path.read_bytes()
+
+    # RGB-expanded low-color line art (>= 64 KiB uncompressed PNG) stays lossless PNG.
+    cad = Image.new("RGB", (600, 450), (255, 255, 255))
+    draw = ImageDraw.Draw(cad)
+    for y in range(16, 434, 18):
+        draw.line([(16, y), (584, y)], fill=(220, 225, 230), width=1)
+    for i in range(0, 360, 40):
+        draw.rectangle([24 + i, 24 + i // 2, 120 + i, 80 + i // 2], outline=(0, 0, 0), width=2)
+        draw.line([(24 + i, 24 + i // 2), (120 + i, 80 + i // 2)], fill=(180, 20, 20), width=1)
+    cad_path = tmp_path / "diagram.png"
+    cad.save(cad_path, format="PNG", compress_level=0)
+    assert cad_path.stat().st_size >= imaging.PNG_WIRE_COMPRESS_MIN_BYTES
+
+    res_cad = await _call(tools, "read", {"path": "diagram.png"}, context)
+    assert res_cad.is_error is False
+    (cad_block,) = _image_blocks(res_cad)
+    assert cad_block.mime_type == "image/png"
+    assert base64.b64decode(cad_block.data) == cad_path.read_bytes()
 
 
 @pytest.mark.asyncio
@@ -9801,3 +10208,207 @@ async def test_grep_with_every_match_on_screen_writes_no_spill_footer(
     assert "a.txt:1:needle one" in result.text and "b.txt:1:needle two" in result.text
     assert "SAVED at" not in result.text and "range=" not in result.text
     assert not (result.details or {}).get("spill")
+
+
+@pytest.mark.asyncio
+async def test_bash_foreground_auto_backgrounds_after_threshold(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A long foreground bash command auto-detaches to a background job past
+    ``BASH_AUTO_BACKGROUND_SECONDS`` and still finishes cleanly."""
+    from local_operator.harness.jobs import AsyncJobManager
+
+    assert builtin.BASH_AUTO_BACKGROUND_SECONDS == 90.0
+    monkeypatch.setattr(builtin, "BASH_AUTO_BACKGROUND_SECONDS", 0.2)
+    delivered: list[tuple[str, str]] = []
+    manager = AsyncJobManager(on_job_complete=lambda jid, text, _job: delivered.append((jid, text)))
+    ctx = ToolContext(cwd=str(tmp_path), session_id="autobg", jobs=manager)
+    tool = builtin.build_bash_tool()
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    result = await tool.execute(  # type: ignore[operator]
+        "c-autobg",
+        {"command": "echo boot; sleep 0.6; echo finished"},
+        None,
+        None,
+        ctx,
+    )
+    elapsed = loop.time() - started
+    assert result.is_error is False
+    assert elapsed < 3.0, f"auto-background bash blocked for {elapsed:.1f}s"
+    details = result.details or {}
+    assert details.get("backgrounded") is True
+    job_id = str(details["job_id"])
+    assert "moved to background" in result.text
+
+    # Wait for the detached job to complete and auto-deliver its full output.
+    deadline = loop.time() + 10.0
+    record = manager.get(job_id)
+    while loop.time() < deadline and (record is None or record.status == "running"):
+        await asyncio.sleep(0.05)
+        record = manager.get(job_id)
+    assert record is not None and record.status == "completed"
+    assert any(jid == job_id and "finished" in text for jid, text in delivered), delivered
+    await manager.dispose()
+
+
+@pytest.mark.asyncio
+async def test_bash_auto_background_disabled_when_zero_or_monitor_check(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Setting ``bash.auto_background_seconds`` to 0 or running a monitor check
+    keeps foreground commands attached until completion."""
+    from local_operator.harness.jobs import AsyncJobManager
+
+    monkeypatch.setattr(builtin, "BASH_AUTO_BACKGROUND_SECONDS", 0.0)
+    manager = AsyncJobManager()
+    ctx = ToolContext(cwd=str(tmp_path), session_id="autobg-off", jobs=manager)
+    tool = builtin.build_bash_tool()
+    res = await tool.execute(  # type: ignore[operator]
+        "c-off",
+        {"command": "sleep 0.3; echo done"},
+        None,
+        None,
+        ctx,
+    )
+    assert res.is_error is False
+    assert not (res.details or {}).get("backgrounded")
+    assert "done" in res.text
+
+    monkeypatch.setattr(builtin, "BASH_AUTO_BACKGROUND_SECONDS", 0.1)
+    mon_ctx = ToolContext(
+        cwd=str(tmp_path), session_id="autobg-mon", jobs=manager, monitor_check=True
+    )
+    res_mon = await tool.execute(  # type: ignore[operator]
+        "c-mon",
+        {"command": "sleep 0.3; echo monitored"},
+        None,
+        None,
+        mon_ctx,
+    )
+    assert res_mon.is_error is False
+    assert not (res_mon.details or {}).get("backgrounded")
+    assert "monitored" in res_mon.text
+    await manager.dispose()
+
+
+@pytest.mark.asyncio
+async def test_bash_auto_background_explicit_timeout_reports_caller_timeout(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R1-M4 + R1-m3: an explicit caller timeout that auto-backgrounds reports
+    the exact caller timeout (not the remaining fraction) and formats sub-second
+    auto-background thresholds cleanly with ``:g``."""
+    from local_operator.harness.jobs import AsyncJobManager
+
+    monkeypatch.setattr(builtin, "BASH_AUTO_BACKGROUND_SECONDS", 0.2)
+    delivered: list[tuple[str, str]] = []
+    manager = AsyncJobManager(on_job_complete=lambda jid, text, _job: delivered.append((jid, text)))
+    ctx = ToolContext(cwd=str(tmp_path), session_id="autobg-timeout", jobs=manager)
+    tool = builtin.build_bash_tool()
+    result = await tool.execute(  # type: ignore[operator]
+        "c-autobg-to",
+        {"command": "sleep 5", "timeout": 0.6},
+        None,
+        None,
+        ctx,
+    )
+    assert result.is_error is False
+    details = result.details or {}
+    assert details.get("backgrounded") is True
+    assert "still running after 0.2s;" in result.text
+    job_id = str(details["job_id"])
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 10.0
+    record = manager.get(job_id)
+    while loop.time() < deadline and (record is None or record.status == "running"):
+        await asyncio.sleep(0.05)
+        record = manager.get(job_id)
+    assert record is not None and record.status == "completed"
+    assert any(
+        jid == job_id and "TIMEOUT after 0.6s (process killed)" in text for jid, text in delivered
+    ), delivered
+    await manager.dispose()
+
+
+@pytest.mark.asyncio
+async def test_bash_without_background_jobs_omits_schema_disables_auto_background_and_refuses_flag(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When ``allow_background_jobs=False`` (sessions without ``jobs``):
+    1. ``build_bash_tool`` omits ``background`` from its exposed JSON schema;
+    2. ``execute_bash`` disables ``auto_background_seconds`` and runs commands
+       synchronously to completion without registering any job;
+    3. Explicit ``background=True`` returns a clear error without spawning a job;
+    4. Control: ``allow_background_jobs=True`` keeps ``background`` in schema
+       and still auto-backgrounds."""
+    from local_operator.harness.jobs import AsyncJobManager
+
+    default_tool = builtin.build_bash_tool()
+    assert "background" in default_tool.parameters["properties"]
+
+    sync_tool = builtin.build_bash_tool(ToolContext(allow_background_jobs=False))
+    assert "background" not in sync_tool.parameters["properties"]
+    assert "background" in default_tool.parameters["properties"]  # original unmutated
+
+    monkeypatch.setattr(builtin, "BASH_AUTO_BACKGROUND_SECONDS", 0.1)
+    manager = AsyncJobManager()
+    try:
+        sync_ctx = ToolContext(
+            cwd=str(tmp_path),
+            session_id="sync-only",
+            jobs=manager,
+            allow_background_jobs=False,
+        )
+        # Foreground command exceeding auto_background_seconds stays synchronous.
+        res_sync = await sync_tool.execute(  # type: ignore[operator]
+            "c-sync",
+            {"command": "sleep 0.3; echo sync-finished", "timeout": 5},
+            None,
+            None,
+            sync_ctx,
+        )
+        assert res_sync.is_error is False
+        assert not (res_sync.details or {}).get("backgrounded")
+        assert "sync-finished" in res_sync.text
+        assert manager.list() == []
+
+        # Explicit background=True is refused cleanly without registering a job.
+        res_bg_refused = await sync_tool.execute(  # type: ignore[operator]
+            "c-bg-refused",
+            {"command": "echo should-not-run", "background": True},
+            None,
+            None,
+            sync_ctx,
+        )
+        assert res_bg_refused.is_error is True
+        assert "jobs" in res_bg_refused.text
+        assert manager.list() == []
+
+        # Control: allow_background_jobs=True still auto-backgrounds as before.
+        bg_ctx = ToolContext(
+            cwd=str(tmp_path),
+            session_id="bg-allowed",
+            jobs=manager,
+            allow_background_jobs=True,
+        )
+        res_bg = await default_tool.execute(  # type: ignore[operator]
+            "c-bg-ok",
+            {"command": "sleep 0.4; echo bg-finished", "timeout": 5},
+            None,
+            None,
+            bg_ctx,
+        )
+        assert res_bg.is_error is False
+        assert (res_bg.details or {}).get("backgrounded") is True
+        job_id = str((res_bg.details or {})["job_id"])
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 10.0
+        record = manager.get(job_id)
+        while loop.time() < deadline and (record is None or record.status == "running"):
+            await asyncio.sleep(0.05)
+            record = manager.get(job_id)
+        assert record is not None and record.status == "completed"
+    finally:
+        await manager.dispose()

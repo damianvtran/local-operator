@@ -455,7 +455,7 @@ async def test_modern_ui_delayed_timeout_after_delivery_never_replays(
     delay past the budget: exactly ONE dispatch, no replay.
 
     Distinct from the immediate-transport-failure test above: here the POST is
-    accepted (a 200 arrives) but the response is DELAYED past the outer budget,
+    accepted by the transport but its response is DELAYED past the outer budget,
     and the record rotates before the retry branch could run. The outer
     `asyncio.timeout` must fire first and land as `BridgeUnreachable` with the
     transport never sending a second request — the pre-delivery retry branch is
@@ -464,6 +464,20 @@ async def test_modern_ui_delayed_timeout_after_delivery_never_replays(
     """
     publish(tmp_path, instance_id="instance-a")
     posts = 0
+    operation_timeout: asyncio.Timeout | None = None
+    real_timeout = asyncio.timeout
+
+    def timeout_after_delivery(delay: float | None) -> asyncio.Timeout:
+        nonlocal operation_timeout
+        if operation_timeout is None:
+            # Capture the operation's outer context, but arm it only after POST
+            # arrives. A tiny wall-clock budget can expire during healthy preflight
+            # on a busy runner, never reaching the delivered-action state we test.
+            operation_timeout = real_timeout(None)
+            return operation_timeout
+        # Health probes retain their real contexts; only the operation's expiry
+        # is driven by the delivery handshake rather than runner scheduling.
+        return real_timeout(delay)
 
     async def handler(request: httpx.Request) -> httpx.Response:
         nonlocal posts
@@ -474,13 +488,18 @@ async def test_modern_ui_delayed_timeout_after_delivery_never_replays(
         posts += 1
         # A second incarnation is advertised while our request is in flight.
         publish(tmp_path, instance_id="instance-b")
-        await asyncio.sleep(2.0)  # outlives the tiny budget below
-        return httpx.Response(200, json={"ok": True})
+        assert operation_timeout is not None
+        operation_timeout.reschedule(asyncio.get_running_loop().time())
+        # Withhold the response until the real outer timeout cancels this POST.
+        # No sleep or enlarged budget can accidentally buy a pre-delivery pass.
+        await asyncio.Event().wait()
+        raise AssertionError("the delivered POST must be cancelled by the outer timeout")
 
     client = _client_with_transport(tmp_path, monkeypatch, handler)
-    client.timeout_for = lambda method, params: 0.1  # type: ignore[assignment]
+    monkeypatch.setattr(asyncio, "timeout", timeout_after_delivery)
     with pytest.raises(BridgeUnreachable):
         await client.call("open", {"url": "https://example.test"})
+    assert operation_timeout is not None and operation_timeout.expired()
     assert posts == 1, "a possibly-delivered action is never replayed after a record rotation"
 
 
@@ -810,9 +829,8 @@ def test_opens_on_approval_is_ignored_on_the_extension_host() -> None:
 
 
 def test_shared_codes_keep_one_spelling_for_every_host() -> None:
-    """Codes whose copy names no process must not fork, or the two drift."""
+    """Codes with the same recovery on both hosts must not drift."""
     for code, data in (
-        (ErrorCode.TAB_CLOSED, {}),
         (ErrorCode.NAV_FAILED, {}),
         (ErrorCode.ELEMENT_NOT_FOUND, {}),
         (ErrorCode.TAB_LIMIT, {}),
@@ -823,6 +841,24 @@ def test_shared_codes_keep_one_spelling_for_every_host() -> None:
         assert format_error(_error(code, data), action="read", host="ui") == format_error(
             _error(code, data), action="read", host="extension"
         ), code
+
+
+def test_tab_closed_reports_the_host_specific_stale_handle_contract() -> None:
+    # The extension can invalidate a capability without closing the physical tab.
+    opaque_handle = "opaque-extension-capability"
+    extension_error = BridgeError(ErrorCode.TAB_CLOSED, f"stale tab {opaque_handle}", {})
+    rendered = format_error(extension_error, action="read", surface=opaque_handle, host="extension")
+    assert opaque_handle not in rendered
+    assert rendered == (
+        "This browser tab handle is no longer usable. The tab may still be open. "
+        "Use 'open' with a URL to get a new tab."
+    )
+    desktop_error = _error(ErrorCode.TAB_CLOSED)
+    for surface, label in (("ui-tab", "ui-tab"), ("", "(unknown)")):
+        assert format_error(desktop_error, action="read", surface=surface, host="ui") == (
+            f"browser tab {label} is gone; dropped the handle. "
+            "Use 'open' with a URL to get a new tab."
+        )
 
 
 def test_the_extension_host_copy_is_unchanged_by_this_seam() -> None:

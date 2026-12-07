@@ -104,7 +104,7 @@ def proto_supported(
 #: 0.1.28 is the first tree that re-checks the tab's CURRENT origin against the
 #: site grants before every page-touching command (`src/surface-origin.ts`), so
 #: a page that navigates itself off an approved site is not read unasked.
-EXPECTED_EXTENSION_VERSION = "0.1.28"
+EXPECTED_EXTENSION_VERSION = "0.1.29"
 
 #: The first extension version that opens its pairing tab on `show_pairing`.
 #: An older install ignores the event, so `lop browser pair` tells its user to
@@ -251,6 +251,20 @@ CAPABILITY_GATED_METHODS: frozenset[str] = frozenset(
 #: is also advertised. Not in ``CAPABILITY_GATED_METHODS`` (that set is keyed by
 #: request method); the tool checks it in ``_press_chord_problem``.
 PRESS_CHORD_CAPABILITY = "press_chord"
+
+#: The capability token a desktop host advertises when it implements agent
+#: presence and cooperation (docs/design/ui-browser-tab.md §11.10): it reads
+#: ``params.intent`` / ``params.turn``, may answer ``busy`` with
+#: ``data.reason`` ``human_active`` / ``user_takeover``, and may add
+#: ``human_activity`` / ``control`` to a result.
+#:
+#: DIAGNOSTIC ONLY, and deliberately gates nothing. Every part of the contract
+#: is additive in both directions: a host that predates it reads params by name
+#: and ignores the two new ones, and a harness that predates it ignores the new
+#: result keys and renders the generic ``busy`` copy. So there is no request the
+#: harness must withhold from an older host, which is what a gate is for. Not
+#: in ``CAPABILITY_GATED_METHODS`` (that set is keyed by request method).
+AGENT_PRESENCE_CAPABILITY = "agent_presence"
 
 #: The capability token a desktop host advertises when ``record_start`` accepts
 #: ``quality: "high"`` (H.264 in an MP4, a separate encoder from the default AV1

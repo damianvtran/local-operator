@@ -27,8 +27,8 @@ would put those on their path. So: stdlib only, pins in
 
 **Divergence from ``wakes/store.py``, deliberate (§10.2)**: this index is NOT
 rewritten on every quiet tick — a 30 s monitor would rewrite it 2,880×/day for
-no reader's benefit; the counters file alone moves, and a cold reader's
-``next_due_at`` is best-effort between change events.
+no reader's benefit; the counters file alone moves. Readers that need live
+status opt into ``effective_rows`` rather than making every scan read counters.
 """
 
 from __future__ import annotations
@@ -37,11 +37,35 @@ import json
 import logging
 import os
 import tempfile
+import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping, Sequence
+
+if TYPE_CHECKING:
+    from local_operator.stat_cache import StatDirCache
 
 logger = logging.getLogger(__name__)
+
+# Lazily constructed so importing ``monitors.store`` keeps its exact module-scope
+# import closure pinned by ``tests/unit/test_import_graph.py``.
+_DIR_CACHE: "StatDirCache[dict[str, Any]] | None" = None
+_DIR_CACHE_LOCK = threading.Lock()
+
+
+def _dir_cache() -> "StatDirCache[dict[str, Any]]":
+    global _DIR_CACHE
+    cache = _DIR_CACHE
+    if cache is None:
+        with _DIR_CACHE_LOCK:
+            cache = _DIR_CACHE
+            if cache is None:
+                from local_operator.stat_cache import StatDirCache
+
+                cache = StatDirCache(maxsize=1024)
+                _DIR_CACHE = cache
+    return cache
+
 
 #: Subdirectory of the config dir holding one ``<session_id>.json`` per
 #: monitor-carrying session. Flat: see the module docstring.
@@ -134,13 +158,7 @@ def next_due_at(entry: Mapping[str, Any]) -> int | None:
     return earliest
 
 
-def read_entry(config_dir: Path, session_id: str) -> dict[str, Any] | None:
-    """One session's entry, or ``None`` when absent or unreadable.
-
-    Unreadable is treated exactly like absent — the transcript is the truth
-    and the next open rewrites the file.
-    """
-    path = entry_path(config_dir, session_id)
+def _parse_entry_file(path: Path) -> dict[str, Any] | None:
     try:
         with path.open("r", encoding="utf-8") as handle:
             data = json.load(handle)
@@ -153,6 +171,15 @@ def read_entry(config_dir: Path, session_id: str) -> dict[str, Any] | None:
         logger.warning("monitor index: skipping entry %s with unknown schema", path)
         return None
     return data
+
+
+def read_entry(config_dir: Path, session_id: str) -> dict[str, Any] | None:
+    """One session's entry, or ``None`` when absent or unreadable.
+
+    Unreadable is treated exactly like absent — the transcript is the truth
+    and the next open rewrites the file.
+    """
+    return _dir_cache().get_entry(entry_path(config_dir, session_id), _parse_entry_file)
 
 
 def read_index(config_dir: Path) -> dict[str, dict[str, Any]]:
@@ -168,26 +195,95 @@ def read_index_report(config_dir: Path) -> tuple[dict[str, dict[str, Any]], bool
     """
     directory = monitors_dir(config_dir)
     try:
-        names = sorted(os.listdir(directory))
-    except FileNotFoundError:
-        return {}, False
+        scanned = _dir_cache().scan_entries(
+            directory,
+            _parse_entry_file,
+            suffix=".json",
+            skip_dotfiles=True,
+            raise_on_error=True,
+        )
     except OSError:
         logger.warning("monitor index: cannot list %s", directory)
         return {}, True
     index: dict[str, dict[str, Any]] = {}
-    for name in names:
-        if not name.endswith(".json") or name.startswith("."):
-            continue  # staged temp files, stray dotfiles and state/ are never entries
+    for name, entry in scanned:
         session_id = name[: -len(".json")]
-        entry = read_entry(config_dir, session_id)
-        if entry is None:
-            continue
         # The filename is the lookup key; a body whose session_id disagrees is
         # a copied file, and the filename wins because that is what the owning
         # session will overwrite.
         entry["session_id"] = session_id
         index[session_id] = entry
     return index, False
+
+
+# Only fields already exposed by the index belong in the status overlay.
+# Counters also contain dedupe hashes, rate-limit internals and notice latches;
+# spreading the counters dict would give those a new public surface in CLI JSON.
+_STATUS_COUNTER_FIELDS = (
+    "last_check_at",
+    "checks",
+    "deliveries",
+    "consecutive_failures",
+    "unavailable_since",
+    "last_error",
+    "suppressed",
+    "blind",
+    "blind_reason",
+    "failing",
+    "failing_notice_checks",
+    "failure_limit",
+    "empty_checks",
+)
+
+
+def effective_rows(
+    config_dir: Path,
+    session_id: str,
+    entry: Mapping[str, Any],
+    *,
+    include_health: bool = True,
+) -> Iterator[dict[str, Any]]:
+    """Read one entry's configured rows with current counters when available.
+
+    Membership, configuration (including ``until_at``) and the stop marker
+    belong to the index. Counters advance even on quiet ticks and own the due
+    time, including an explicit null; a missing/unreadable file falls back to
+    the index. A disable observed in either file remains a disable, matching
+    the supervisor's fail-closed rule across the two independent writes.
+    The supervisor needs only those scheduling fields, not the health overlay.
+    """
+    from local_operator.monitors.state import read_counters
+
+    for raw in entry.get("monitors") or ():
+        if not isinstance(raw, Mapping):
+            continue
+        row = dict(raw)
+        monitor_id = row.get("id")
+        # Index data should only name a file within this owner's state dir.
+        if (
+            isinstance(monitor_id, str)
+            and monitor_id
+            and not any(char in monitor_id for char in ("/", "\\", "\0"))
+        ):
+            try:
+                counters = read_counters(config_dir, session_id, monitor_id)
+            except Exception:  # noqa: BLE001 — a bad counter must not stop the wake pass
+                logger.debug("could not overlay monitor counters", exc_info=True)
+                counters = None
+            if counters is not None:
+                row["next_due_at"] = counters.get("next_due_at")
+                counter_disabled = bool(counters.get("disabled"))
+                index_disabled = bool(row.get("disabled"))
+                row["disabled"] = index_disabled or counter_disabled
+                if include_health:
+                    row.update(
+                        (key, counters[key]) for key in _STATUS_COUNTER_FIELDS if key in counters
+                    )
+                    if "failing_ticks" in counters:
+                        row["failing_checks"] = counters["failing_ticks"]
+                    if "disabled_reason" in counters and (counter_disabled or not index_disabled):
+                        row["disabled_reason"] = counters["disabled_reason"]
+        yield row
 
 
 def write_entry(
@@ -647,5 +743,9 @@ def remove_entry(config_dir: Path, session_id: str) -> bool:
     try:
         path.unlink()
     except FileNotFoundError:
+        if _DIR_CACHE is not None:
+            _DIR_CACHE.invalidate(path)
         return False
+    if _DIR_CACHE is not None:
+        _DIR_CACHE.invalidate(path)
     return True

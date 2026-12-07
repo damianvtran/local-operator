@@ -1,0 +1,2104 @@
+"""Cross-surface parity tests for `local_operator.session.condensed_projection`.
+
+Replays 100% of:
+1. `local_operator/mobile/web/src/lib/condense.parity.json` (all cases × all 5
+   permutations, INCLUDING `Z`/`R` quiet `no_reply` cases, plus the latch
+   sequence) — 0 skips, 0 mismatches.
+2. `local_operator/mobile/web/src/lib/quiet-groups.parity.json` (all cases,
+   INCLUDING monitor-only and job-only `custom` rows, plus `clauseFacts`) —
+   0 skips, 0 mismatches.
+3. Positive-collapse fail-safe, legacy inline-base64 media pinning, leading
+   empty tool-call-only assistant span inclusion, `by-turn` vs `by-response`,
+   and `hide_cross_session` invariants.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from local_operator.session.condensed_projection import (
+    FOLD_MIN_ACTIONS,
+    SEGMENT_INTENT_MAX_CHARS,
+    SEGMENT_MAX_INTENTS,
+    CondensedSegmentSummary,
+    CondenseRecord,
+    HubReceipt,
+    PeerSender,
+    RawRunRow,
+    SegmentSpan,
+    build_rows,
+    collapse_plan,
+    durable_record_from_entry,
+    fold_runs,
+    latch_folded_runs,
+    normalize_intent,
+    owns_material_artifact,
+    project_run,
+    quiet_group_clause_facts,
+    quiet_group_of_segment,
+    quiet_groups_of,
+    stays_visible_while_collapsed,
+    tool_op,
+    visible_records,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+MOBILE_LIB = REPO_ROOT / "local_operator" / "mobile" / "web" / "src" / "lib"
+CONDENSE_FIXTURE = json.loads((MOBILE_LIB / "condense.parity.json").read_text(encoding="utf-8"))
+QUIET_GROUPS_FIXTURE = json.loads(
+    (MOBILE_LIB / "quiet-groups.parity.json").read_text(encoding="utf-8")
+)
+
+_TS = 1_000_000
+
+
+def _fold_tool(
+    rec_id: str,
+    idx: int,
+    tool_name: str,
+    *,
+    is_error: bool = False,
+    duration_s: float | None = None,
+    op: str = "",
+    phase: str = "done",
+) -> CondenseRecord:
+    return CondenseRecord(
+        kind="tool",
+        id=rec_id,
+        ts=float(_TS + idx),
+        tool_name=tool_name,
+        tool_op=op,
+        phase=phase,
+        is_error=is_error,
+        duration_s=duration_s,
+    )
+
+
+def _custom(rec_id: str, idx: int, custom_type: str, level: str = "info") -> CondenseRecord:
+    return CondenseRecord(
+        kind="custom",
+        id=rec_id,
+        ts=float(_TS + idx),
+        text="t",
+        custom_type=custom_type,
+        level=level,
+    )
+
+
+def _token_record(token: str, rec_id: str, idx: int) -> CondenseRecord:
+    """Exact Python mirror of desktop `scripts/fixtures/record-tokens.mjs`."""
+    ts = float(_TS + idx)
+    if token == "U":
+        return CondenseRecord(kind="user", id=rec_id, ts=ts, text="hi")
+    if token == "T":
+        return _fold_tool(rec_id, idx, "bash")
+    if token == "N":
+        return CondenseRecord(
+            kind="assistant", id=rec_id, ts=ts, text="text", streaming=False, calls_tools=True
+        )
+    if token == "F":
+        return CondenseRecord(kind="assistant", id=rec_id, ts=ts, text="text", streaming=False)
+    if token == "A":
+        return CondenseRecord(
+            kind="assistant", id=rec_id, ts=ts, text="text", streaming=False, stop_reason="stop"
+        )
+    if token == "L":
+        return CondenseRecord(
+            kind="assistant",
+            id=rec_id,
+            ts=ts,
+            text="text",
+            streaming=False,
+            stop_reason="toolUse",
+            calls_tools=True,
+        )
+    if token == "S":
+        return CondenseRecord(kind="assistant", id=rec_id, ts=ts, text="text", streaming=True)
+    if token == "E":
+        return CondenseRecord(
+            kind="assistant", id=rec_id, ts=ts, text="", streaming=False, calls_tools=True
+        )
+    if token == "W":
+        return CondenseRecord(kind="wake", id=rec_id, ts=ts, text="wake")
+    if token == "P":
+        return CondenseRecord(kind="peer", id=rec_id, ts=ts, body="peer", sender=PeerSender())
+    if token == "J":
+        return _custom(rec_id, idx, "job_result")
+    if token == "H":
+        return _custom(rec_id, idx, "hub_message")
+    if token == "Bi":
+        return _custom(rec_id, idx, "team_bridge_message")
+    if token == "X":
+        return _custom(rec_id, idx, "monitor_prompt")
+    if token == "Q":
+        return _custom(rec_id, idx, "session_mcp_unavailable")
+    if token == "I":
+        return _custom(rec_id, idx, "session_incident", "error")
+    if token == "Z":
+        return _fold_tool(rec_id, idx, "no_reply", phase="done")
+    if token == "R":
+        return _fold_tool(rec_id, idx, "no_reply", phase="running")
+    if token == "M":
+        return CondenseRecord(
+            kind="notice",
+            id=rec_id,
+            ts=ts,
+            text="Stopped with an error",
+            level="error",
+            complete=True,
+        )
+    if token == "K":
+        return CondenseRecord(
+            kind="notice", id=rec_id, ts=ts, text="Completed", level="info", complete=True
+        )
+    if token == "O":
+        return CondenseRecord(
+            kind="notice", id=rec_id, ts=ts, text="n", level="info", complete=False
+        )
+    if token == "C":
+        return CondenseRecord(kind="compaction", id=rec_id, ts=ts, text="Context")
+    if token == "Rd":
+        return _fold_tool(rec_id, idx, "read")
+    if token == "Wr":
+        return _fold_tool(rec_id, idx, "write")
+    if token == "Sr":
+        return _fold_tool(rec_id, idx, "web_fetch")
+    if token == "Wb":
+        return _fold_tool(rec_id, idx, "web_search")
+    if token == "Mc":
+        return _fold_tool(rec_id, idx, "mcp__datadog_search_datadog_metrics")
+    if token == "Ag":
+        return _fold_tool(rec_id, idx, "task")
+    if token == "Py":
+        return _fold_tool(rec_id, idx, "eval")
+    if token == "Ak":
+        return _fold_tool(rec_id, idx, "agent")
+    if token == "Td":
+        return _fold_tool(rec_id, idx, "todo")
+    if token == "Fa":
+        return _fold_tool(rec_id, idx, "bash", is_error=True)
+    if token == "Du":
+        return _fold_tool(rec_id, idx, "bash", duration_s=7.0)
+    if token == "Bp":
+        return _fold_tool(
+            rec_id,
+            idx,
+            "bridge",
+            op=tool_op({"op": "channel_post", "channel_id": "bcv_1", "body": "b"}),
+        )
+    if token == "Ba":
+        return _fold_tool(
+            rec_id,
+            idx,
+            "bridge",
+            op=tool_op({"op": "channel_history", "channel_id": "bcv_1"}),
+        )
+    raise KeyError(f"Unknown parity token: {token!r}")
+
+
+def _seq(spec: str) -> list[CondenseRecord]:
+    tokens = spec.strip().split()
+    return [_token_record(tok, f"{tok}{idx}", idx) for idx, tok in enumerate(tokens)]
+
+
+def _parse_options(option_token: str) -> tuple[str, bool, bool]:
+    parts = option_token.split("|")
+    mode = parts[0]
+    flags = set(parts[1:])
+    return mode, ("live" in flags), ("older" in flags)
+
+
+def _label_token(label_kind: dict[str, str] | None) -> str | None:
+    if label_kind is None:
+        return None
+    if label_kind["kind"] == "group":
+        return f"group:{label_kind['family']}"
+    return label_kind["kind"]
+
+
+def _norm_duration(val: float | None) -> int | float | None:
+    if val is None:
+        return None
+    return int(val) if float(val).is_integer() else val
+
+
+def _decide(records: list[CondenseRecord], option_token: str) -> dict[str, Any]:
+    mode, live, older = _parse_options(option_token)
+    rows = build_rows(records)
+    groups = fold_runs(rows, live_turn=False, latched_fold_ids=set())
+    plan = collapse_plan(
+        rows,
+        live=live,
+        mode="by-response" if mode == "by-response" else "by-turn",
+        older_rows_exist=older,
+    )
+    hidden = {
+        row.record.id
+        for run in plan.runs
+        for seg in run.segments
+        if seg.collapsed
+        for row in seg.rows
+    }
+    return {
+        "visibleIds": [r.record.id for r in rows if r.record.id not in hidden],
+        "groups": [
+            {
+                "id": g.id,
+                "rowIds": [r.record.id for r in g.rows],
+                "countUnits": [{"key": u.key, "count": u.count} for u in g.count_units],
+                "failedCount": g.failed_count,
+                "live": g.live,
+            }
+            for g in groups
+            if g.kind == "run"
+        ],
+        "runs": [
+            {
+                "key": run.key,
+                "answerId": run.answer_id,
+                "collapses": run.collapses,
+                "recordIds": list(run.record_ids),
+                "facts": {
+                    "actions": run.facts.actions,
+                    "partial": run.facts.partial,
+                    "durationS": _norm_duration(run.facts.duration_s),
+                    "failed": run.facts.failed,
+                    "firstFailedId": run.facts.first_failed_id,
+                    "countUnits": [{"key": u.key, "count": u.count} for u in run.facts.count_units],
+                },
+                "segments": [
+                    {
+                        "key": seg.key,
+                        "rowIds": [r.record.id for r in seg.rows],
+                        "labelKind": _label_token(seg.label_kind),
+                        "collapsed": seg.collapsed,
+                        "completed": seg.completed,
+                        "afterAnswer": seg.after_answer,
+                        "group": seg.facts.group.family if seg.facts.group is not None else None,
+                        "groupCount": (
+                            seg.facts.group.count if seg.facts.group is not None else None
+                        ),
+                        "facts": {
+                            "actions": seg.facts.actions,
+                            "partial": seg.facts.partial,
+                            "durationS": _norm_duration(seg.facts.duration_s),
+                            "failed": seg.facts.failed,
+                            "countUnits": [
+                                {"key": u.key, "count": u.count} for u in seg.facts.count_units
+                            ],
+                        },
+                    }
+                    for seg in run.segments
+                ],
+            }
+            for run in plan.runs
+        ],
+    }
+
+
+def test_condense_parity_all_cases_zero_skips() -> None:
+    """Assert 0 mismatches across 100% of condense.parity.json (every case & permutation)."""
+    assert FOLD_MIN_ACTIONS == 3
+    cases = CONDENSE_FIXTURE["cases"]
+    assert len(cases) >= 600  # 120 property cases * 5 permutations + curated cases
+    mismatches: list[str] = []
+    for case in cases:
+        actual = _decide(_seq(case["tokens"]), case["options"])
+        if actual != case["expected"]:
+            mismatches.append(
+                f"{case['tokens']} [{case['options']}]:\n"
+                f"  actual:   {json.dumps(actual, sort_keys=True)}\n"
+                f"  expected: {json.dumps(case['expected'], sort_keys=True)}"
+            )
+            if len(mismatches) >= 5:
+                break
+    assert not mismatches, "Condense parity mismatches:\n" + "\n".join(mismatches)
+
+
+def test_condense_parity_latch_sequence() -> None:
+    """Assert exact match with the fixture's multi-pass live fold latch."""
+    latched: set[str] = set()
+    for step in CONDENSE_FIXTURE["latch"]["passes"]:
+        rows = build_rows(_seq(step["tokens"]))
+        groups = fold_runs(rows, live_turn=True, latched_fold_ids=latched)
+        folded_ids = [g.id for g in groups if g.kind == "run"]
+        assert folded_ids == step["foldedIds"]
+        held = {r.record.id for r in rows}
+        latched = latch_folded_runs(latched, held, groups)
+        assert sorted(latched) == sorted(step["latched"])
+
+
+def _quiet_group_record_from_fixture(row: dict[str, Any]) -> CondenseRecord:
+    kind = row["kind"]
+    rec_id = row["id"]
+    ts = float(row.get("ts", 0))
+    if kind == "peer":
+        raw_s = row.get("sender") or {}
+        sender = PeerSender(
+            pid=str(raw_s.get("pid", "")),
+            conversation_name=str(raw_s.get("conversationName", "")),
+            cwd=str(raw_s.get("cwd", "")),
+            session_id=str(raw_s.get("sessionId", "")),
+            model_label=str(raw_s.get("modelLabel", "")),
+        )
+        return CondenseRecord(
+            kind="peer", id=rec_id, ts=ts, body=row.get("body", ""), sender=sender
+        )
+    if kind == "wake":
+        return CondenseRecord(kind="wake", id=rec_id, ts=ts, text=row.get("text", "wake"))
+    if kind == "tool":
+        return CondenseRecord(
+            kind="tool",
+            id=rec_id,
+            ts=ts,
+            tool_name=row.get("toolName", ""),
+            phase=row.get("phase", "done"),
+            is_error=bool(row.get("isError", False)),
+            duration_s=row.get("durationS"),
+        )
+    if kind == "user":
+        return CondenseRecord(kind="user", id=rec_id, ts=ts, text=row.get("text", "hi"))
+    if kind == "assistant":
+        return CondenseRecord(kind="assistant", id=rec_id, ts=ts, text=row.get("text", ""))
+    if kind == "notice":
+        return CondenseRecord(
+            kind="notice",
+            id=rec_id,
+            ts=ts,
+            text=row.get("text", ""),
+            level=row.get("level", "info"),
+            complete=bool(row.get("complete", False)),
+        )
+    if kind == "compaction":
+        return CondenseRecord(kind="compaction", id=rec_id, ts=ts, text=row.get("text", "Context"))
+    if kind == "custom":
+        raw_rcpt = row.get("receipt")
+        receipt = None
+        if isinstance(raw_rcpt, dict):
+            receipt = HubReceipt(
+                direction=str(raw_rcpt.get("direction", "")),
+                expects_reply=raw_rcpt.get("expectsReply"),
+                steer=raw_rcpt.get("steer"),
+            )
+        return CondenseRecord(
+            kind="custom",
+            id=rec_id,
+            ts=ts,
+            text=row.get("text", ""),
+            custom_type=row.get("customType", ""),
+            level=row.get("level", "info"),
+            receipt=receipt,
+        )
+    raise KeyError(f"Unsupported quiet-groups fixture kind: {kind!r}")
+
+
+def _strip_clause_facts(value: Any) -> Any:
+    if isinstance(value, list):
+        return [_strip_clause_facts(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _strip_clause_facts(v) for k, v in value.items() if k != "clauseFacts"}
+    return value
+
+
+@pytest.mark.parametrize(
+    "case",
+    QUIET_GROUPS_FIXTURE["cases"],
+    ids=[c["name"] for c in QUIET_GROUPS_FIXTURE["cases"]],
+)
+def test_quiet_groups_parity_all_cases_zero_skips(case: dict[str, Any]) -> None:
+    """Assert 0 mismatches across 100% of quiet-groups.parity.json (incl. monitor/job)."""
+    records = [_quiet_group_record_from_fixture(r) for r in case["rows"]]
+    if "span" in case:
+        span_from, span_to = case["span"]
+        actual = quiet_group_of_segment(
+            records,
+            SegmentSpan(span_from, span_to),
+            span_head_loaded=case.get("spanHeadLoaded", True),
+            open_tail=case.get("open"),
+        )
+        actual_json = actual.to_parity_dict() if actual is not None else None
+        actual_groups = [actual] if actual is not None else []
+        want_clauses = [] if case["expected"] is None else [case["expected"]["clauseFacts"]]
+    else:
+        actual_groups = quiet_groups_of(records)
+        actual_json = [g.to_parity_dict() for g in actual_groups]
+        want_clauses = [g["clauseFacts"] for g in case["expected"]]
+
+    assert actual_json == _strip_clause_facts(case["expected"])
+    partial = case.get("spanHeadLoaded") is False
+    got_clauses = [quiet_group_clause_facts(g, partial=partial) for g in actual_groups]
+    assert got_clauses == want_clauses
+
+
+def test_project_run_positive_collapse_failsafe_and_empty_assistant_span() -> None:
+    """Verify:
+    1. Leading empty tool-call-only assistant row is included in `[span_start_id..span_end_id]`
+       while `first_id` remains the first painting row (`tool:c1`).
+    2. Unknown future entry types stay visible verbatim (never collapsed).
+    3. Legacy non-attachment inline base64 media rows stay visible verbatim.
+    4. Active/unsettled tail runs remain completely raw.
+    """
+    entries = [
+        {
+            "id": "u1",
+            "ts": 1000.0,
+            "type": "message",
+            "payload": {"role": "user", "content": [{"text": "do work"}]},
+        },
+        {
+            "id": "a_call",
+            "ts": 1001.0,
+            "type": "message",
+            "payload": {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [{"id": "c1", "name": "bash", "arguments": {"command": "ls"}}],
+                "stop_reason": "toolUse",
+            },
+        },
+        {
+            "id": "t1",
+            "ts": 1002.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c1",
+                "tool_name": "bash",
+                "content": [{"text": "ok"}],
+                "provider_payload": {"duration_s": 2.5},
+            },
+        },
+        {
+            "id": "unk1",
+            "ts": 1003.0,
+            "type": "future_widget_v99",
+            "payload": {"foo": "bar"},
+        },
+        {
+            "id": "t_inline",
+            "ts": 1004.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c2",
+                "tool_name": "read",
+                "content": [{"data": "iVBORw0KGgo=", "mime_type": "image/png"}],
+            },
+        },
+        {
+            "id": "a_final",
+            "ts": 1005.0,
+            "type": "message",
+            "payload": {
+                "role": "assistant",
+                "content": [{"text": "All done!"}],
+                "stop_reason": "stop",
+            },
+        },
+    ]
+
+    raw_rows: list[RawRunRow] = []
+    for seq, entry in enumerate(entries):
+        rec = durable_record_from_entry(entry, seq=seq)
+        declared: tuple[str, ...] = ()
+        if entry["type"] == "message" and entry["payload"].get("role") == "assistant":
+            declared = tuple(
+                str(tc.get("id") or "")
+                for tc in (entry["payload"].get("tool_calls") or ())
+                if isinstance(tc, dict) and tc.get("id")
+            )
+        raw_rows.append(
+            RawRunRow(
+                seq=seq,
+                entry_id=entry["id"],
+                ts_s=entry["ts"],
+                record=rec,
+                declared_call_ids=declared,
+            )
+        )
+
+    summary = project_run(raw_rows, settled=True)
+    assert summary is not None
+    # u1 (0), unk1 (3), t_inline (4), a_final (5) must all stay visible
+    assert set(summary.visible_seqs_by_turn) == {0, 3, 4, 5}
+    assert len(summary.segments_by_turn) == 1
+    seg = summary.segments_by_turn[0]
+    # `first_id` is the painting tool row (`tool:c1`), while `span_start_id` includes `a_call`!
+    assert seg.first_id == "tool:c1"
+    assert seg.span_start_id == "a_call"
+    assert seg.span_end_id == "t1"
+    assert seg.first_seq == 1
+    assert seg.last_seq == 2
+    assert seg.row_count == 2
+    assert seg.paintable_count == 1
+    assert seg.action_count == 1
+    assert seg.worked_seconds == 2.5
+
+    # Active / unsettled tail run stays completely raw (zero collapsed segments)
+    unsettled = project_run(raw_rows, settled=False, is_tail_run=True)
+    assert unsettled is not None
+    assert unsettled.settled is False
+    assert unsettled.segments_by_turn == ()
+    assert set(unsettled.visible_seqs_by_turn) == {0, 1, 2, 3, 4, 5}
+
+
+def test_project_run_by_turn_vs_by_response_and_hide_cross_session() -> None:
+    """Verify narration split (`has_narration_rows`) and `all_cross_session` tracking."""
+    entries = [
+        {
+            "id": "u1",
+            "ts": 100.0,
+            "type": "message",
+            "payload": {"role": "user", "content": [{"text": "check"}]},
+        },
+        {
+            "id": "a_narr",
+            "ts": 101.0,
+            "type": "message",
+            "payload": {
+                "role": "assistant",
+                "content": [{"text": "Checking files..."}],
+                "tool_calls": [{"id": "c1", "name": "send", "arguments": {}}],
+                "stop_reason": "toolUse",
+            },
+        },
+        {
+            "id": "t_send",
+            "ts": 102.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c1",
+                "tool_name": "send",
+                "content": [{"text": "sent"}],
+                "provider_payload": {"duration_s": 1.25},
+            },
+        },
+        {
+            "id": "a_done",
+            "ts": 103.0,
+            "type": "message",
+            "payload": {
+                "role": "assistant",
+                "content": [{"text": "Done"}],
+                "stop_reason": "stop",
+            },
+        },
+    ]
+    raw_rows = [
+        RawRunRow(
+            seq=i,
+            entry_id=e["id"],
+            ts_s=e["ts"],
+            record=durable_record_from_entry(e, seq=i),
+        )
+        for i, e in enumerate(entries)
+    ]
+    summary = project_run(raw_rows, settled=True)
+    assert summary is not None
+    # Paintable between-call assistant narration stays visible in both by-turn
+    # and by-response modes, splitting tool groups around it rather than being
+    # swallowed, so only `t_send` collapses and IS all_cross_session in both.
+    assert summary.has_narration_rows is False
+    assert summary.narration_seqs == ()
+    assert len(summary.segments_by_turn) == 1
+    seg_turn = summary.segments_by_turn[0]
+    assert seg_turn.has_narration_rows is False
+    assert seg_turn.all_cross_session is True
+    assert seg_turn.cross_session_action_count == 1
+    assert seg_turn.cross_session_worked_seconds == 1.25
+    assert summary.segments_by_response is None
+
+    # Cross-session filter helper drops peer + send
+    recs = [r.record for r in raw_rows if r.record is not None]
+    assert [r.id for r in visible_records(recs, True)] == ["u1", "a_narr", "a_done"]
+
+
+def test_all_cross_session_excludes_quiet_close_no_reply() -> None:
+    """B3(a): pure cross-session quiet turn sets ``all_cross_session`` despite ``no_reply``."""
+    entries = [
+        {
+            "id": "p1",
+            "ts": 100.0,
+            "type": "message",
+            "payload": {
+                "kind": "custom",
+                "custom_type": "peer_message",
+                "details": {
+                    "body": "ping from peer",
+                    "sender": {"conversation_name": "PeerA"},
+                },
+            },
+        },
+        {
+            "id": "a_send",
+            "ts": 101.0,
+            "type": "message",
+            "payload": {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [{"id": "c_send", "name": "send", "arguments": {}}],
+                "stop_reason": "toolUse",
+            },
+        },
+        {
+            "id": "t_send",
+            "ts": 102.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c_send",
+                "tool_name": "send",
+                "content": [{"text": "ok"}],
+                "provider_payload": {"duration_s": 0.6},
+            },
+        },
+        {
+            "id": "a_nr",
+            "ts": 103.0,
+            "type": "message",
+            "payload": {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [{"id": "c_nr", "name": "no_reply", "arguments": {}}],
+                "stop_reason": "toolUse",
+            },
+        },
+        {
+            "id": "t_nr",
+            "ts": 104.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c_nr",
+                "tool_name": "no_reply",
+                "content": [{"text": ""}],
+            },
+        },
+    ]
+    raw_rows = [
+        RawRunRow(
+            seq=i,
+            entry_id=e["id"],
+            ts_s=e["ts"],
+            record=durable_record_from_entry(e, seq=i),
+            declared_call_ids=(
+                tuple(tc["id"] for tc in e["payload"].get("tool_calls", []))
+                if e["payload"].get("role") == "assistant"
+                else ()
+            ),
+        )
+        for i, e in enumerate(entries)
+    ]
+    summary = project_run(raw_rows, settled=True)
+    assert summary is not None
+    assert len(summary.segments_by_turn) == 1
+    seg = summary.segments_by_turn[0]
+    assert seg.closes_quietly is True
+    assert seg.all_cross_session is True
+    assert seg.has_cross_session is True
+    assert seg.cross_session_action_count == 1
+    assert seg.cross_session_worked_seconds == pytest.approx(0.6)
+
+
+def test_project_run_preserves_unclamped_sub_second_worked_seconds() -> None:
+    """B5: multi-segment run with 0.4s + 2.7s emits unclamped worked_seconds summing to 3.1s."""
+    entries = [
+        {
+            "id": "u1",
+            "ts": 100.0,
+            "type": "message",
+            "payload": {"role": "user", "content": [{"text": "two steps"}]},
+        },
+        {
+            "id": "t_fast",
+            "ts": 101.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c1",
+                "tool_name": "read",
+                "content": [{"text": "a"}],
+                "provider_payload": {"duration_s": 0.4},
+            },
+        },
+        {
+            "id": "a_mid",
+            "ts": 102.0,
+            "type": "message",
+            "payload": {
+                "role": "assistant",
+                "content": [{"text": "Mid narration"}],
+                "tool_calls": [{"id": "c2", "name": "bash", "arguments": {}}],
+                "stop_reason": "toolUse",
+            },
+        },
+        {
+            "id": "t_slow",
+            "ts": 103.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c2",
+                "tool_name": "bash",
+                "content": [{"text": "b"}],
+                "provider_payload": {"duration_s": 2.7},
+            },
+        },
+        {
+            "id": "a_done",
+            "ts": 104.0,
+            "type": "message",
+            "payload": {
+                "role": "assistant",
+                "content": [{"text": "Done"}],
+                "stop_reason": "stop",
+            },
+        },
+    ]
+    raw_rows = [
+        RawRunRow(
+            seq=i,
+            entry_id=e["id"],
+            ts_s=e["ts"],
+            record=durable_record_from_entry(e, seq=i),
+        )
+        for i, e in enumerate(entries)
+    ]
+    summary = project_run(raw_rows, settled=True)
+    assert summary is not None
+    # `a_mid` stays visible in both modes, splitting `t_fast` and `t_slow` into
+    # two segments in `segments_by_turn` (making `segments_by_response` identical).
+    assert summary.segments_by_response is None
+    assert len(summary.segments_by_turn) == 2
+    s0, s1 = summary.segments_by_turn
+    assert s0.worked_seconds == pytest.approx(0.4)
+    assert s1.worked_seconds == pytest.approx(2.7)
+    assert (s0.worked_seconds or 0.0) + (s1.worked_seconds or 0.0) == pytest.approx(3.1)
+
+
+def test_owns_detached_music_job_requires_progress_details_discriminator() -> None:
+    """M1: align detached music job pinning with UI ``progressDetailsFrom`` discriminator keys."""
+    no_disc = durable_record_from_entry(
+        {
+            "id": "m0",
+            "ts": 100.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "mc0",
+                "tool_name": "generate_music",
+                "content": [{"text": "started"}],
+                "provider_payload": {"details": {"material": "music", "job_id": "job-plain"}},
+            },
+        },
+        seq=1,
+    )
+    assert no_disc is not None
+    assert no_disc.is_music_job is False
+
+    with_stage = durable_record_from_entry(
+        {
+            "id": "m1",
+            "ts": 101.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "mc1",
+                "tool_name": "generate_music",
+                "content": [{"text": "queued"}],
+                "provider_payload": {
+                    "details": {"material": "music", "job_id": "job-stage", "stage": "queued"}
+                },
+            },
+        },
+        seq=2,
+    )
+    assert with_stage is not None
+    assert with_stage.is_music_job is True
+
+    with_total_item = durable_record_from_entry(
+        {
+            "id": "m2",
+            "ts": 102.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "mc2",
+                "tool_name": "modify_music",
+                "content": [{"text": "running"}],
+                "provider_payload": {
+                    "details": {
+                        "material": "music",
+                        "job_id": "job-batch",
+                        "total": 2,
+                        "item": 1,
+                    }
+                },
+            },
+        },
+        seq=3,
+    )
+    assert with_total_item is not None
+    assert with_total_item.is_music_job is True
+
+
+def test_segment_internal_origin_and_receipt_context_flags_when_internal_is_none() -> None:
+    """B2-residual: emit internal-origin and receipt-context flags even when internal is None."""
+    from local_operator.session.condensed_projection import CondensedSegmentSummary
+
+    # 1. Single-receipt peer turn (no prior answer): peer -> bash -> send -> gen_image -> no_reply
+    peer_img_entries = [
+        {
+            "id": "p0",
+            "ts": 100.0,
+            "type": "message",
+            "payload": {
+                "kind": "custom",
+                "custom_type": "peer_message",
+                "details": {"body": "make an image", "sender": {"conversation_name": "PeerA"}},
+            },
+        },
+        {
+            "id": "t_bash",
+            "ts": 101.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c_bash",
+                "tool_name": "bash",
+                "content": [{"text": "prep"}],
+                "provider_payload": {"duration_s": 0.7},
+            },
+        },
+        {
+            "id": "t_send",
+            "ts": 102.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c_send",
+                "tool_name": "send",
+                "content": [{"text": "ack"}],
+                "provider_payload": {"duration_s": 0.4},
+            },
+        },
+        {
+            "id": "t_img",
+            "ts": 103.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c_img",
+                "tool_name": "generate_image",
+                "content": [{"text": "generated"}],
+                "provider_payload": {"duration_s": 2.0},
+            },
+        },
+        {
+            "id": "t_nr",
+            "ts": 104.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c_nr",
+                "tool_name": "no_reply",
+                "content": [{"text": ""}],
+            },
+        },
+    ]
+    raw_peer_img = [
+        RawRunRow(
+            seq=i,
+            entry_id=e["id"],
+            ts_s=e["ts"],
+            record=durable_record_from_entry(e, seq=i),
+        )
+        for i, e in enumerate(peer_img_entries)
+    ]
+    summary1 = project_run(raw_peer_img, settled=True)
+    assert summary1 is not None
+    # generate_image (seq 3) stays pinned visible
+    assert 3 in summary1.visible_seqs_by_turn
+    assert len(summary1.segments_by_turn) == 2
+    seg_lead, seg_tail = summary1.segments_by_turn
+    assert seg_lead.internal is None
+    assert seg_lead.has_internal_origin is True
+    assert seg_lead.exits_receipt_context is True
+    assert seg_tail.has_internal_origin is False
+    assert seg_tail.exits_receipt_context is False
+
+    # Backwards-compat deserialization when older SQLite companions omit the new keys
+    legacy_dict = seg_lead.to_dict()
+    legacy_dict.pop("has_internal_origin")
+    legacy_dict.pop("exits_receipt_context")
+    restored_legacy = CondensedSegmentSummary.from_dict(legacy_dict)
+    assert restored_legacy.has_internal_origin is False
+    assert restored_legacy.exits_receipt_context is False
+    restored_full = CondensedSegmentSummary.from_dict(seg_lead.to_dict())
+    assert restored_full.has_internal_origin is True
+    assert restored_full.exits_receipt_context is True
+
+    # 2. Chained peer episode after no_reply: no_reply -> peer -> bash -> failed bash -> answer
+    chained_entries = [
+        {
+            "id": "t_nr0",
+            "ts": 200.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c_nr0",
+                "tool_name": "no_reply",
+                "content": [{"text": ""}],
+            },
+        },
+        {
+            "id": "p1",
+            "ts": 201.0,
+            "type": "message",
+            "payload": {
+                "kind": "custom",
+                "custom_type": "peer_message",
+                "details": {"body": "follow-up", "sender": {"conversation_name": "PeerB"}},
+            },
+        },
+        {
+            "id": "t_ok",
+            "ts": 202.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c_ok",
+                "tool_name": "bash",
+                "content": [{"text": "ok"}],
+                "provider_payload": {"duration_s": 0.8},
+            },
+        },
+        {
+            "id": "t_fail",
+            "ts": 203.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c_fail",
+                "tool_name": "bash",
+                "is_error": True,
+                "content": [{"text": "boom"}],
+                "provider_payload": {"duration_s": 0.5},
+            },
+        },
+        {
+            "id": "a_done",
+            "ts": 204.0,
+            "type": "message",
+            "payload": {
+                "role": "assistant",
+                "content": [{"text": "handled error"}],
+                "stop_reason": "stop",
+            },
+        },
+    ]
+    raw_chained = [
+        RawRunRow(
+            seq=i,
+            entry_id=e["id"],
+            ts_s=e["ts"],
+            record=durable_record_from_entry(e, seq=i),
+        )
+        for i, e in enumerate(chained_entries)
+    ]
+    summary2 = project_run(raw_chained, settled=True)
+    assert summary2 is not None
+    # Failed bash (seq 3) rolls up cleanly inside the tool group instead of splitting it;
+    # only the settled answer (seq 4) stays pinned visible.
+    assert 3 not in summary2.visible_seqs_by_turn
+    assert 4 in summary2.visible_seqs_by_turn
+    assert len(summary2.segments_by_turn) == 1
+    seg_chain = summary2.segments_by_turn[0]
+    assert seg_chain.action_count == 2
+    assert seg_chain.failed_count == 1
+    assert seg_chain.internal is None
+    assert seg_chain.has_internal_origin is True
+    assert seg_chain.exits_receipt_context is True
+
+
+def test_normalize_intent_and_segment_intent_extraction_bounds_and_compat() -> None:
+    """Intent normalization, dedupe, bounds, cross-session split, and legacy dict compat."""
+    # 1. Pure normalization matching Desktop's normalizeIntent.
+    assert normalize_intent("  Checking\tbuild\nstatus...  ") == "Checking build status"
+    assert normalize_intent("Inspecting routes : … . ") == "Inspecting routes"
+    assert normalize_intent("Checking foo.bar:8080.") == "Checking foo.bar:8080"
+    assert normalize_intent("\x1b[32mReading logs\x1b[0m…") == "Reading logs"
+    assert normalize_intent("   ... : …  ") is None
+    assert normalize_intent("") is None
+    assert normalize_intent(None) is None
+    assert normalize_intent(42) is None
+    assert normalize_intent({"i": "nested"}) is None
+
+    # Max 120 chars, stripping any trailing whitespace/punctuation exposed by truncation.
+    long_text = "x" * 150
+    assert normalize_intent(long_text) == "x" * SEGMENT_INTENT_MAX_CHARS
+    boundary_space = ("a" * 119) + " extra words"
+    assert normalize_intent(boundary_space) == "a" * 119
+    boundary_punct = ("b" * 119) + ".extra"
+    assert normalize_intent(boundary_punct) == "b" * 119
+
+    # 2. durable_record_from_entry: call_intents wins over direct payload["intent"],
+    # and details.args["i"] is NEVER mistaken for an injected intent.
+    tool_with_direct = {
+        "id": "t_direct",
+        "ts": 10.0,
+        "type": "message",
+        "payload": {
+            "role": "tool",
+            "tool_call_id": "c_direct",
+            "tool_name": "bash",
+            "intent": "Direct tool intent:",
+            "content": [{"text": "ok"}],
+            "provider_payload": {"duration_s": 0.4, "details": {"args": {"i": "foreign_arg"}}},
+        },
+    }
+    rec_override = durable_record_from_entry(
+        tool_with_direct, seq=1, call_intents={"c_direct": "Assistant intent..."}
+    )
+    assert rec_override is not None and rec_override.intent == "Assistant intent..."
+
+    rec_direct = durable_record_from_entry(tool_with_direct, seq=1)
+    assert rec_direct is not None and rec_direct.intent == "Direct tool intent:"
+
+    tool_with_foreign_i_only = {
+        "id": "t_foreign",
+        "ts": 11.0,
+        "type": "message",
+        "payload": {
+            "role": "tool",
+            "tool_call_id": "c_foreign",
+            "tool_name": "custom_math",
+            "content": [{"text": "ok"}],
+            "provider_payload": {"duration_s": 0.2, "details": {"args": {"i": "not-an-intent"}}},
+        },
+    }
+    rec_foreign = durable_record_from_entry(tool_with_foreign_i_only, seq=2)
+    assert rec_foreign is not None and rec_foreign.intent is None
+
+    # 3. project_run collects case-insensitively deduplicated intents in chronological order,
+    # capped at 8, skipping quiet no_reply tools, and splits non_cross_session_intents.
+    raw_intents_in = [
+        ("send", "Messaging peer session..."),
+        ("bash", "  Reading   config.py:  "),
+        ("read", "reading config.py"),  # case-insensitive duplicate
+        ("bash", "Step 2…"),
+        ("bash", "Step 3"),
+        ("bash", "Step 4"),
+        ("bash", "Step 5"),
+        ("bash", "Step 6"),
+        ("bash", "Step 7"),
+        ("bash", "Step 8"),
+        ("bash", "Step 9"),  # exceeds SEGMENT_MAX_INTENTS=8 in both full and non-cross lists
+        ("no_reply", "Should never appear"),
+    ]
+    entries: list[dict[str, Any]] = [
+        {
+            "id": "u0",
+            "ts": 100.0,
+            "type": "message",
+            "payload": {"role": "user", "content": [{"type": "text", "text": "go"}]},
+        }
+    ]
+    call_intents: dict[str, str] = {}
+    for idx, (tname, intent_val) in enumerate(raw_intents_in):
+        cid = f"c-{idx}"
+        call_intents[cid] = intent_val
+        entries.append(
+            {
+                "id": f"ac-{idx}",
+                "ts": 101.0 + idx * 2,
+                "type": "message",
+                "payload": {
+                    "role": "assistant",
+                    "content": [],
+                    "tool_calls": [{"id": cid, "name": tname, "arguments": {"i": intent_val}}],
+                },
+            }
+        )
+        entries.append(
+            {
+                "id": f"tr-{idx}",
+                "ts": 102.0 + idx * 2,
+                "type": "message",
+                "payload": {
+                    "role": "tool",
+                    "tool_call_id": cid,
+                    "tool_name": tname,
+                    "content": [{"text": "ok"}],
+                    "provider_payload": {"duration_s": 0.5},
+                },
+            }
+        )
+    entries.append(
+        {
+            "id": "ans0",
+            "ts": 200.0,
+            "type": "message",
+            "payload": {"role": "assistant", "content": [{"text": "done"}], "stop_reason": "stop"},
+        }
+    )
+
+    raw_rows = [
+        RawRunRow(
+            seq=i,
+            entry_id=e["id"],
+            ts_s=e["ts"],
+            record=durable_record_from_entry(e, seq=i, call_intents=call_intents),
+            declared_call_ids=(
+                tuple(tc["id"] for tc in e["payload"].get("tool_calls", []))
+                if e["payload"].get("role") == "assistant"
+                else ()
+            ),
+        )
+        for i, e in enumerate(entries)
+    ]
+    summary = project_run(raw_rows, settled=True)
+    assert summary is not None and len(summary.segments_by_turn) == 1
+    seg = summary.segments_by_turn[0]
+    assert len(seg.intents) == SEGMENT_MAX_INTENTS == 8
+    assert seg.intents == (
+        "Messaging peer session",
+        "Reading config.py",
+        "Step 2",
+        "Step 3",
+        "Step 4",
+        "Step 5",
+        "Step 6",
+        "Step 7",
+    )
+    assert seg.non_cross_session_intents == (
+        "Reading config.py",
+        "Step 2",
+        "Step 3",
+        "Step 4",
+        "Step 5",
+        "Step 6",
+        "Step 7",
+        "Step 8",
+    )
+
+    # Round-trip serialization + backwards-compatible deserialization without "intents".
+    serialized = seg.to_dict()
+    assert serialized["intents"] == list(seg.intents)
+    assert seg.non_cross_session_intents is not None
+    assert serialized["non_cross_session_intents"] == list(seg.non_cross_session_intents)
+    restored = CondensedSegmentSummary.from_dict(serialized)
+    assert restored.intents == seg.intents
+    assert restored.non_cross_session_intents == seg.non_cross_session_intents
+
+    legacy_dict = dict(serialized)
+    legacy_dict.pop("intents")
+    legacy_dict.pop("non_cross_session_intents")
+    restored_legacy = CondensedSegmentSummary.from_dict(legacy_dict)
+    assert restored_legacy.intents == ()
+    assert restored_legacy.non_cross_session_intents is None
+
+    # 4. Legacy / no-intent tool calls produce empty intents and omit non_cross_session_intents.
+    legacy_entries = [
+        {
+            "id": "u-leg",
+            "ts": 300.0,
+            "type": "message",
+            "payload": {"role": "user", "content": [{"type": "text", "text": "legacy"}]},
+        },
+        {
+            "id": "t-leg",
+            "ts": 301.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c-leg",
+                "tool_name": "bash",
+                "content": [{"text": "ok"}],
+                "provider_payload": {"duration_s": 1.0},
+            },
+        },
+        {
+            "id": "a-leg",
+            "ts": 302.0,
+            "type": "message",
+            "payload": {"role": "assistant", "content": [{"text": "done"}], "stop_reason": "stop"},
+        },
+    ]
+    legacy_summary = project_run(
+        [
+            RawRunRow(
+                seq=i,
+                entry_id=e["id"],
+                ts_s=e["ts"],
+                record=durable_record_from_entry(e, seq=i),
+            )
+            for i, e in enumerate(legacy_entries)
+        ],
+        settled=True,
+    )
+    assert legacy_summary is not None and len(legacy_summary.segments_by_turn) == 1
+    leg_seg = legacy_summary.segments_by_turn[0]
+    assert leg_seg.intents == ()
+    assert leg_seg.non_cross_session_intents is None
+    assert "non_cross_session_intents" not in leg_seg.to_dict()
+
+
+def test_failed_and_stopped_tools_roll_up_without_splitting_tool_groups() -> None:
+    """Failed, stopped, and never-sent tools must roll up inside their tool group
+    without popping out and splitting the group, in both ordinary turns and
+    receipt-origin internal episodes — while interactive `ask` tools and material
+    artifacts still stay pinned.
+    """
+    # 1. Ordinary turn: [user, read(ok), bash(failed), bash(aborted), read(ok), answer]
+    ordinary_entries = [
+        {
+            "id": "u1",
+            "ts": 100.0,
+            "type": "message",
+            "payload": {"role": "user", "content": [{"type": "text", "text": "run checks"}]},
+        },
+        {
+            "id": "t1",
+            "ts": 101.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c1",
+                "tool_name": "read",
+                "content": [{"text": "ok"}],
+                "provider_payload": {"duration_s": 1.0},
+            },
+        },
+        {
+            "id": "t2",
+            "ts": 102.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c2",
+                "tool_name": "bash",
+                "is_error": True,
+                "content": [{"text": "exit 1"}],
+                "provider_payload": {"duration_s": 2.0},
+            },
+        },
+        {
+            "id": "t3",
+            "ts": 103.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c3",
+                "tool_name": "bash",
+                "is_error": True,
+                "content": [{"text": "aborted"}],
+                "provider_payload": {
+                    "details": {"__fault": "aborted"},
+                    "duration_s": 1.0,
+                },
+            },
+        },
+        {
+            "id": "t4",
+            "ts": 104.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c4",
+                "tool_name": "read",
+                "content": [{"text": "ok"}],
+                "provider_payload": {"duration_s": 1.0},
+            },
+        },
+        {
+            "id": "a1",
+            "ts": 105.0,
+            "type": "message",
+            "payload": {"role": "assistant", "content": [{"text": "done"}], "stop_reason": "stop"},
+        },
+    ]
+    ordinary_summary = project_run(
+        [
+            RawRunRow(
+                seq=i,
+                entry_id=e["id"],
+                ts_s=e["ts"],
+                record=durable_record_from_entry(e, seq=i),
+            )
+            for i, e in enumerate(ordinary_entries)
+        ],
+        settled=True,
+    )
+    assert ordinary_summary is not None
+    assert len(ordinary_summary.segments_by_turn) == 1
+    seg = ordinary_summary.segments_by_turn[0]
+    assert seg.action_count == 4
+    assert seg.failed_count == 1
+    assert seg.span_start_id == "t1"
+    assert seg.span_end_id == "t4"
+
+    # 2. Internal peer-receipt episode: [user, answer, peer, read(ok), bash(failed), read(ok)]
+    # Failed bash rolls up cleanly into the single post-answer receipt segment;
+    # an `ask` tool still splits as an interactive boundary.
+    internal_entries = [
+        {
+            "id": "u2",
+            "ts": 200.0,
+            "type": "message",
+            "payload": {"role": "user", "content": [{"type": "text", "text": "watch"}]},
+        },
+        {
+            "id": "a2",
+            "ts": 201.0,
+            "type": "message",
+            "payload": {
+                "role": "assistant",
+                "content": [{"text": "watching"}],
+                "stop_reason": "stop",
+            },
+        },
+        {
+            "id": "p2",
+            "ts": 202.0,
+            "type": "message",
+            "payload": {
+                "kind": "custom",
+                "custom_type": "peer_message",
+                "details": {
+                    "body": "ping",
+                    "sender": {"conversation_name": "Scout"},
+                },
+            },
+        },
+        {
+            "id": "t5",
+            "ts": 203.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c5",
+                "tool_name": "read",
+                "content": [{"text": "ok"}],
+            },
+        },
+        {
+            "id": "t6",
+            "ts": 204.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c6",
+                "tool_name": "bash",
+                "is_error": True,
+                "content": [{"text": "failed"}],
+            },
+        },
+        {
+            "id": "t7",
+            "ts": 205.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c7",
+                "tool_name": "read",
+                "content": [{"text": "ok"}],
+            },
+        },
+    ]
+    internal_summary = project_run(
+        [
+            RawRunRow(
+                seq=i,
+                entry_id=e["id"],
+                ts_s=e["ts"],
+                record=durable_record_from_entry(e, seq=i),
+            )
+            for i, e in enumerate(internal_entries)
+        ],
+        settled=True,
+    )
+    assert internal_summary is not None
+    assert len(internal_summary.segments_by_turn) == 1
+    iseg = internal_summary.segments_by_turn[0]
+    assert iseg.has_internal_origin is True
+    assert iseg.action_count == 3
+    assert iseg.failed_count == 1
+    assert iseg.span_start_id == "p2"
+    assert iseg.span_end_id == "t7"
+
+
+def test_between_call_prose_splits_groups_while_empty_assistant_and_image_read_roll_up() -> None:
+    """Verify:
+    1. Helpful between-call assistant text stays visible and splits tool groups,
+       while empty tool-call-only assistant rows coalesce consecutive tools into
+       ONE unified tool group.
+    2. Picture-only `read` tool calls roll cleanly into their tool group (with
+       `media_count` tracked for collapsed thumbnail previews) rather than
+       splitting the group, while `generate_image` and video tools stay pinned.
+    """
+    entries = [
+        {
+            "id": "u1",
+            "ts": 100.0,
+            "type": "message",
+            "payload": {"role": "user", "content": [{"type": "text", "text": "check screenshot"}]},
+        },
+        # Empty tool-call-only assistant + read(image) + bash -> ONE single group!
+        {
+            "id": "a_empty_1",
+            "ts": 101.0,
+            "type": "message",
+            "payload": {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [{"id": "c1", "name": "read", "arguments": {"path": "shot.png"}}],
+                "stop_reason": "toolUse",
+            },
+        },
+        {
+            "id": "t_img_read",
+            "ts": 102.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c1",
+                "tool_name": "read",
+                "content": [
+                    {"type": "image", "attachment": "att-shot-1", "mime_type": "image/png"}
+                ],
+                "provider_payload": {"duration_s": 1.0},
+            },
+        },
+        {
+            "id": "a_empty_2",
+            "ts": 103.0,
+            "type": "message",
+            "payload": {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [{"id": "c2", "name": "bash", "arguments": {"command": "ls"}}],
+                "stop_reason": "toolUse",
+            },
+        },
+        {
+            "id": "t_bash",
+            "ts": 104.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c2",
+                "tool_name": "bash",
+                "content": [{"text": "ok"}],
+                "provider_payload": {"duration_s": 1.5},
+            },
+        },
+        # Paintable between-call assistant text -> stays visible and splits!
+        {
+            "id": "a_mid_prose",
+            "ts": 105.0,
+            "type": "message",
+            "payload": {
+                "role": "assistant",
+                "content": [{"text": "I see the layout issue; running the fix now."}],
+                "tool_calls": [{"id": "c3", "name": "edit", "arguments": {}}],
+                "stop_reason": "toolUse",
+            },
+        },
+        {
+            "id": "t_edit",
+            "ts": 106.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c3",
+                "tool_name": "edit",
+                "content": [{"text": "edited"}],
+                "provider_payload": {"duration_s": 1.0},
+            },
+        },
+        {
+            "id": "a_final",
+            "ts": 107.0,
+            "type": "message",
+            "payload": {
+                "role": "assistant",
+                "content": [{"text": "All fixed."}],
+                "stop_reason": "stop",
+            },
+        },
+    ]
+    raw_rows = [
+        RawRunRow(
+            seq=i,
+            entry_id=e["id"],
+            ts_s=e["ts"],
+            record=durable_record_from_entry(e, seq=i),
+            declared_call_ids=(
+                tuple(tc["id"] for tc in e["payload"].get("tool_calls", []))
+                if e["payload"].get("role") == "assistant"
+                else ()
+            ),
+        )
+        for i, e in enumerate(entries)
+    ]
+    summary = project_run(raw_rows, settled=True)
+    assert summary is not None
+    # Two segments split around visible `a_mid_prose` (seq 5), NOT split by `t_img_read`!
+    assert len(summary.segments_by_turn) == 2
+    assert 5 in summary.visible_seqs_by_turn
+    first_seg, second_seg = summary.segments_by_turn
+    assert first_seg.action_count == 2
+    assert first_seg.media_count == 1
+    assert first_seg.media_seqs == (2,)
+    assert second_seg.action_count == 1
+
+    # Verify `owns_material_artifact`: picture-only `read` is False, while
+    # `generate_image` and video-bearing tool calls remain True.
+    read_pic = durable_record_from_entry(entries[2], seq=2)
+    assert read_pic is not None and owns_material_artifact(read_pic) is False
+
+    gen_img = durable_record_from_entry(
+        {
+            "id": "t_gen",
+            "ts": 108.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c_gen",
+                "tool_name": "generate_image",
+                "content": [{"type": "image", "attachment": "att-gen-1", "mime_type": "image/png"}],
+            },
+        },
+        seq=8,
+    )
+    assert gen_img is not None and owns_material_artifact(gen_img) is True
+
+    vid_tool = durable_record_from_entry(
+        {
+            "id": "t_vid",
+            "ts": 109.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c_vid",
+                "tool_name": "read",
+                "content": [
+                    {
+                        "type": "artifact",
+                        "kind": "video",
+                        "attachment": "att-vid-1",
+                        "content_type": "video/mp4",
+                    }
+                ],
+            },
+        },
+        seq=9,
+    )
+    assert vid_tool is not None and owns_material_artifact(vid_tool) is True
+
+
+def test_mid_turn_compaction_rolls_into_tool_group_without_splitting() -> None:
+    """Mid-turn context compaction rolls cleanly into its enclosing tool group
+    rather than splitting `[tool 1, compaction, tool 2]` into two bars, while
+    standalone post-answer compaction stays visible and quiet groups keep
+    compaction as a splitter.
+    """
+    entries = [
+        {
+            "id": "u1",
+            "ts": 100.0,
+            "type": "message",
+            "payload": {"role": "user", "content": [{"type": "text", "text": "long audit"}]},
+        },
+        {
+            "id": "t1",
+            "ts": 101.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c1",
+                "tool_name": "read",
+                "content": [{"text": "ok"}],
+                "provider_payload": {"duration_s": 1.0},
+            },
+        },
+        {
+            "id": "cx1",
+            "ts": 102.0,
+            "type": "compaction",
+            "payload": {"summary": "compacted", "tokens_before": 90000},
+        },
+        {
+            "id": "t2",
+            "ts": 103.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c2",
+                "tool_name": "bash",
+                "content": [{"text": "ok"}],
+                "provider_payload": {"duration_s": 2.0},
+            },
+        },
+        {
+            "id": "a1",
+            "ts": 104.0,
+            "type": "message",
+            "payload": {
+                "role": "assistant",
+                "content": [{"text": "Audit done."}],
+                "stop_reason": "stop",
+            },
+        },
+        {
+            "id": "cx_post",
+            "ts": 105.0,
+            "type": "compaction",
+            "payload": {"summary": "post-answer compaction", "tokens_before": 95000},
+        },
+    ]
+    raw_rows = [
+        RawRunRow(
+            seq=i,
+            entry_id=e["id"],
+            ts_s=e["ts"],
+            record=durable_record_from_entry(e, seq=i),
+        )
+        for i, e in enumerate(entries)
+    ]
+    summary = project_run(raw_rows, settled=True)
+    assert summary is not None
+    # One single tool group spanning t1..t2 (containing cx1); post-answer cx_post stays visible!
+    assert len(summary.segments_by_turn) == 1
+    seg = summary.segments_by_turn[0]
+    assert seg.action_count == 2
+    assert seg.span_start_id == "t1"
+    assert seg.span_end_id == "t2"
+    assert 5 in summary.visible_seqs_by_turn
+
+
+def test_non_error_hub_messages_roll_up_into_tool_group_while_incidents_stay_pinned() -> None:
+    """Non-error `hub_message` rows (`expects_reply=True`, `steer=True`, or
+    legacy rows without a receipt) must roll up cleanly inside their enclosing
+    tool group rather than splitting one continuous tool run into alternating
+    bars and hub notices, while error-level `session_incident` rows remain pinned.
+    """
+    entries = [
+        {
+            "id": "u1",
+            "ts": 100.0,
+            "type": "message",
+            "payload": {"role": "user", "content": [{"type": "text", "text": "coordinate"}]},
+        },
+        {
+            "id": "a1",
+            "ts": 101.0,
+            "type": "message",
+            "payload": {
+                "role": "assistant",
+                "content": [{"text": "Ready."}],
+                "stop_reason": "stop",
+            },
+        },
+        {
+            "id": "p1",
+            "ts": 102.0,
+            "type": "message",
+            "payload": {
+                "kind": "custom",
+                "custom_type": "peer_message",
+                "details": {"body": "start check", "sender": {"conversation_name": "Scout"}},
+            },
+        },
+        {
+            "id": "t1",
+            "ts": 103.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c1",
+                "tool_name": "read",
+                "content": [{"text": "ok"}],
+            },
+        },
+        {
+            "id": "hub_reply",
+            "ts": 104.0,
+            "type": "message",
+            "payload": {
+                "kind": "custom",
+                "custom_type": "hub_message",
+                "details": {
+                    "body": "report status",
+                    "direction": "to_child",
+                    "expects_reply": True,
+                    "steer": False,
+                },
+            },
+        },
+        {
+            "id": "hub_steer",
+            "ts": 105.0,
+            "type": "message",
+            "payload": {
+                "kind": "custom",
+                "custom_type": "hub_message",
+                "details": {
+                    "body": "focus on tests",
+                    "direction": "to_child",
+                    "expects_reply": False,
+                    "steer": True,
+                },
+            },
+        },
+        {
+            "id": "t2",
+            "ts": 106.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c2",
+                "tool_name": "bash",
+                "content": [{"text": "ok"}],
+            },
+        },
+        {
+            "id": "inc1",
+            "ts": 107.0,
+            "type": "message",
+            "payload": {
+                "kind": "custom",
+                "custom_type": "session_incident",
+                "details": {"text": "Fatal worker crash"},
+            },
+        },
+        {
+            "id": "t3",
+            "ts": 108.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c3",
+                "tool_name": "read",
+                "content": [{"text": "ok"}],
+            },
+        },
+    ]
+    raw_rows = [
+        RawRunRow(
+            seq=i,
+            entry_id=e["id"],
+            ts_s=e["ts"],
+            record=durable_record_from_entry(e, seq=i),
+        )
+        for i, e in enumerate(entries)
+    ]
+    summary = project_run(raw_rows, settled=True)
+    assert summary is not None
+    # Two segments: [p1..t2] (with hub_reply & hub_steer rolled up!) and [t3] after pinned inc1!
+    assert len(summary.segments_by_turn) == 2
+    first_seg, second_seg = summary.segments_by_turn
+    assert first_seg.span_start_id == "p1"
+    assert first_seg.span_end_id == "t2"
+    assert first_seg.action_count == 2
+    assert 7 in summary.visible_seqs_by_turn
+    assert second_seg.span_start_id == "t3"
+    assert second_seg.action_count == 1
+
+
+def test_single_receipt_sender_projection_and_round_trip() -> None:
+    """Single collapsed peer, hub_message, and team_bridge_message segments populate
+    ``receipt_sender`` cleanly; multi-receipt, tool-bearing, non-named, and other
+    receipt kinds return ``None`` and omit the key from serialized dicts."""
+    from local_operator.session.condensed_projection import (
+        HubReceipt,
+        PeerSender,
+        _single_receipt_sender_of,
+    )
+
+    # Direct helper checks for all sender extraction ladders and exclusions
+    assert (
+        _single_receipt_sender_of(
+            [CondenseRecord(kind="peer", id="p1", sender=PeerSender(conversation_name="Scout"))]
+        )
+        == "Scout"
+    )
+    assert (
+        _single_receipt_sender_of(
+            [CondenseRecord(kind="peer", id="p2", sender=PeerSender(model_label="claude-sonnet"))]
+        )
+        == "claude-sonnet"
+    )
+    assert (
+        _single_receipt_sender_of(
+            [CondenseRecord(kind="peer", id="p3", sender=PeerSender(pid="4210"))]
+        )
+        == "pid 4210"
+    )
+    for bad_pid in ("0", "-1", "-42", "abc", "12.5", ""):
+        assert (
+            _single_receipt_sender_of(
+                [CondenseRecord(kind="peer", id="p-bad", sender=PeerSender(pid=bad_pid))]
+            )
+            is None
+        )
+    assert _single_receipt_sender_of([CondenseRecord(kind="peer", id="p4")]) is None
+
+    assert (
+        _single_receipt_sender_of(
+            [
+                CondenseRecord(
+                    kind="custom",
+                    id="h-op",
+                    custom_type="hub_message",
+                    receipt=HubReceipt(
+                        direction="to_child",
+                        label="Parent",
+                        actor="operator",
+                    ),
+                )
+            ]
+        )
+        is None
+    )
+
+    assert (
+        _single_receipt_sender_of(
+            [
+                CondenseRecord(
+                    kind="custom",
+                    id="h1",
+                    custom_type="hub_message",
+                    receipt=HubReceipt(
+                        direction="to_parent",
+                        label="Coordinator",
+                        expects_reply=True,
+                        steer=True,
+                    ),
+                )
+            ]
+        )
+        == "Coordinator"
+    )
+    assert (
+        _single_receipt_sender_of(
+            [
+                CondenseRecord(
+                    kind="custom",
+                    id="h2",
+                    custom_type="hub_message",
+                    receipt=HubReceipt(
+                        direction="to_child",
+                        sender=PeerSender(conversation_name="Manager"),
+                    ),
+                )
+            ]
+        )
+        == "Manager"
+    )
+    assert (
+        _single_receipt_sender_of(
+            [
+                CondenseRecord(
+                    kind="custom",
+                    id="h3",
+                    custom_type="hub_message",
+                    receipt=HubReceipt(direction="to_parent", job_id="job-77"),
+                )
+            ]
+        )
+        == "job-77"
+    )
+    assert (
+        _single_receipt_sender_of(
+            [
+                CondenseRecord(
+                    kind="custom",
+                    id="b1",
+                    custom_type="team_bridge_message",
+                    bridge_sender="Aida (Damian)",
+                )
+            ]
+        )
+        == "Aida (Damian)"
+    )
+
+    # Non-named triggers (wake / job_result / monitor_prompt) and >1 receipts return None
+    assert _single_receipt_sender_of([CondenseRecord(kind="wake", id="w1", text="ping")]) is None
+    assert (
+        _single_receipt_sender_of(
+            [CondenseRecord(kind="custom", id="j1", custom_type="job_result", text="done")]
+        )
+        is None
+    )
+    assert (
+        _single_receipt_sender_of(
+            [CondenseRecord(kind="custom", id="m1", custom_type="monitor_prompt", text="tick")]
+        )
+        is None
+    )
+    assert (
+        _single_receipt_sender_of(
+            [
+                CondenseRecord(kind="peer", id="p1", sender=PeerSender(conversation_name="A")),
+                CondenseRecord(kind="peer", id="p2", sender=PeerSender(conversation_name="B")),
+            ]
+        )
+        is None
+    )
+
+    # Full journal entry projection: team_bridge_message via bridge_receipt AND details.sender.name
+    for idx, (details, expected) in enumerate(
+        [
+            (
+                {
+                    "text": "Thread reply",
+                    "bridge_receipt": {
+                        "v": 1,
+                        "sender": {"name": "Priya Shah", "kind": "human"},
+                        "conversation": {"kind": "dm"},
+                    },
+                },
+                "Priya Shah",
+            ),
+            (
+                {
+                    "text": "Direct bridge note",
+                    "sender": {"name": "Ops Bot"},
+                },
+                "Ops Bot",
+            ),
+            (
+                {
+                    "text": "Legacy pre-receipt bridge card",
+                    "sender": {"source": "team_bridge_message"},
+                },
+                None,
+            ),
+        ]
+    ):
+        entries = [
+            {
+                "id": f"u-{idx}",
+                "ts": 100.0,
+                "type": "message",
+                "payload": {"role": "user", "content": [{"type": "text", "text": "Hi"}]},
+            },
+            {
+                "id": f"a-{idx}",
+                "ts": 101.0,
+                "type": "message",
+                "payload": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "Ready."}],
+                    "stop_reason": "stop",
+                },
+            },
+            {
+                "id": f"b-{idx}",
+                "ts": 102.0,
+                "type": "message",
+                "payload": {
+                    "kind": "custom",
+                    "custom_type": "team_bridge_message",
+                    "details": details,
+                },
+            },
+            {
+                "id": f"nr-{idx}",
+                "ts": 103.0,
+                "type": "message",
+                "payload": {
+                    "role": "tool",
+                    "tool_call_id": f"cnr-{idx}",
+                    "tool_name": "no_reply",
+                    "content": [{"text": ""}],
+                },
+            },
+        ]
+        summary = project_run(
+            [
+                RawRunRow(
+                    seq=i,
+                    entry_id=e["id"],
+                    ts_s=e["ts"],
+                    record=durable_record_from_entry(e, seq=i),
+                )
+                for i, e in enumerate(entries)
+            ],
+            settled=True,
+        )
+        assert summary is not None and len(summary.segments_by_turn) == 1
+        seg = summary.segments_by_turn[0]
+        assert seg.receipt_sender == expected
+        serialized = seg.to_dict()
+        if expected is None:
+            assert "receipt_sender" not in serialized
+        else:
+            assert serialized["receipt_sender"] == expected
+        restored = CondensedSegmentSummary.from_dict(serialized)
+        assert restored.receipt_sender == expected
+
+
+def test_stays_visible_while_collapsed_pins_ask_response_and_ask_timeout() -> None:
+    """Ask answers and deadline notices stay visible outside collapsed groups."""
+    ask_timeout = CondenseRecord(
+        kind="ask_timeout",
+        id="at-1",
+        ts=float(_TS + 2),
+        text="Timed out after 10m",
+        level="warning",
+    )
+    ask_response = CondenseRecord(
+        kind="ask_response",
+        id="ar-1",
+        ts=float(_TS + 4),
+        text="Answered — the agent was told",
+        level="info",
+    )
+    assert stays_visible_while_collapsed(ask_timeout) is True
+    assert stays_visible_while_collapsed(ask_response) is True
+
+    records = [
+        CondenseRecord(kind="user", id="u-0", ts=float(_TS), text="Deploy"),
+        _fold_tool("t-1", 1, "read"),
+        ask_timeout,
+        _fold_tool("t-2", 3, "bash"),
+        ask_response,
+        _fold_tool("t-3", 5, "bash"),
+        CondenseRecord(
+            kind="assistant",
+            id="a-0",
+            ts=float(_TS + 6),
+            text="Done.",
+            streaming=False,
+            stop_reason="stop",
+        ),
+    ]
+    rows = build_rows(records)
+    plan = collapse_plan(rows, live=False, mode="by-turn")
+    hidden = {
+        row.record.id
+        for run in plan.runs
+        for seg in run.segments
+        if seg.collapsed
+        for row in seg.rows
+    }
+    visible = [r.record.id for r in rows if r.record.id not in hidden]
+    assert "at-1" in visible
+    assert "ar-1" in visible
+    assert "t-1" in hidden and "t-2" in hidden and "t-3" in hidden
+
+    # Quiet groups also split across ask_timeout / ask_response (never swallowing them).
+    peer_with_timeout = [
+        CondenseRecord(kind="peer", id="p-1", ts=float(_TS), body="hi", sender=PeerSender()),
+        ask_timeout,
+        CondenseRecord(kind="peer", id="p-2", ts=float(_TS + 3), body="hey", sender=PeerSender()),
+    ]
+    assert quiet_groups_of(peer_with_timeout) == []

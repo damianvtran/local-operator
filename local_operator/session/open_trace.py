@@ -24,12 +24,17 @@ set the variable, run the same drive, read the JSONL rows back.
 
 from __future__ import annotations
 
+import asyncio
+import atexit
 import json
 import os
+import stat
 import threading
 import time
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, suppress
+from enum import StrEnum
+from typing import ParamSpec, TypeVar
 from uuid import uuid4
 
 #: Reads the variable ONCE at import: the mark sites guard on :func:`enabled`,
@@ -40,6 +45,130 @@ from uuid import uuid4
 _PATH = os.environ.get("LOP_OPEN_TRACE") or None
 _LOCK = threading.Lock()
 
+#: Flush buffered trace rows once either threshold is met (200 ms or 64 rows).
+_FLUSH_INTERVAL_S = 0.2
+_FLUSH_MAX_ROWS = 64
+#: Cap trace file at 16 MiB, rotating to ``<path>.1`` (one backup retained).
+_ROTATE_MAX_BYTES = 16 * 1024 * 1024
+
+_OPEN_PATH: str | None = None
+_BUFFER_PATH: str | None = None
+_FD: int | None = None
+_OPEN_PID: int | None = None
+_BUFFER: list[bytes] = []
+_LAST_FLUSH_MONO: float = 0.0
+_TIMER: threading.Timer | None = None
+
+
+def _close_fd_locked() -> None:
+    global _FD, _OPEN_PATH, _OPEN_PID
+    fd = _FD
+    _FD = None
+    _OPEN_PATH = None
+    _OPEN_PID = None
+    if fd is not None:
+        with suppress(OSError):
+            os.close(fd)
+
+
+def _open_fd_locked(path: str) -> int:
+    global _FD, _OPEN_PATH, _OPEN_PID
+    pid = os.getpid()
+    if _FD is not None and _OPEN_PATH == path and _OPEN_PID == pid:
+        return _FD
+    _close_fd_locked()
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+    _FD = fd
+    _OPEN_PATH = path
+    _OPEN_PID = pid
+    return fd
+
+
+def _maybe_rotate_locked(path: str, pending_bytes: int) -> None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        # Path was unlinked or moved externally (e.g. rotated by a sibling
+        # process before creating the fresh file): drop any cached FD so the
+        # next open targets ``path`` rather than an orphaned/rotated inode.
+        _close_fd_locked()
+        return
+    if _FD is not None:
+        try:
+            fst = os.fstat(_FD)
+        except OSError:
+            _close_fd_locked()
+        else:
+            if (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino):
+                # Cross-process rotation replaced ``path`` with a new inode.
+                _close_fd_locked()
+    if not stat.S_ISREG(st.st_mode):
+        return
+    if st.st_size + pending_bytes <= _ROTATE_MAX_BYTES:
+        return
+    _close_fd_locked()
+    with suppress(OSError):
+        os.replace(path, f"{path}.1")
+
+
+def _flush_locked(target_path: str | None = None) -> None:
+    global _LAST_FLUSH_MONO, _TIMER, _BUFFER_PATH
+    timer = _TIMER
+    _TIMER = None
+    if timer is not None:
+        timer.cancel()
+    if not _BUFFER:
+        _BUFFER_PATH = None
+        return
+    path = target_path or _BUFFER_PATH or _OPEN_PATH or _PATH
+    payload = b"".join(_BUFFER)
+    _BUFFER.clear()
+    _BUFFER_PATH = None
+    _LAST_FLUSH_MONO = _real_monotonic()
+    if not path:
+        return
+    try:
+        _maybe_rotate_locked(path, len(payload))
+        fd = _open_fd_locked(path)
+        view = memoryview(payload)
+        written = 0
+        while written < len(view):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                break
+            written += n
+    except Exception:  # noqa: BLE001 — observability must never fail a read
+        _close_fd_locked()
+
+
+_real_monotonic = time.monotonic
+
+
+def flush() -> None:
+    """Flush any buffered trace rows to disk immediately. Never raises."""
+    with _LOCK:
+        _flush_locked()
+
+
+def close() -> None:
+    """Flush buffered rows and close the persistent append descriptor."""
+    with _LOCK:
+        _flush_locked()
+        _close_fd_locked()
+
+
+def _schedule_timer_locked() -> None:
+    global _TIMER
+    if _TIMER is not None:
+        return
+    timer = threading.Timer(_FLUSH_INTERVAL_S, flush)
+    timer.daemon = True
+    _TIMER = timer
+    timer.start()
+
+
+atexit.register(close)
+
 
 def enabled() -> bool:
     """Whether this process traces. Gates every mark site."""
@@ -47,30 +176,137 @@ def enabled() -> bool:
 
 
 def mark(stage: str, ms: float | None = None, **fields: object) -> None:
-    """Append one trace row. Never raises, never mutates ``fields``."""
-    if _PATH is None:
+    """Append one trace row via persistent append FD + bounded buffer. Never raises."""
+    path = _PATH
+    if path is None:
         return
-    # ``pid`` on EVERY row: session runtimes are children of ``lop serve`` and
-    # inherit ``LOP_OPEN_TRACE``, so one file interleaves serve rows with
-    # runtime rows. Without the pid a count such as ``index.refresh_start``
-    # cannot say whether serve or a runtime scanned (the transcript-index ADR
-    # could not settle its 14,483-row count for exactly that reason). Read per
-    # row, not cached at import: a forked child must stamp its own pid. Only
-    # reached when tracing is on, so the disabled path is unchanged.
     row: dict[str, object] = {"at": time.time() * 1000.0, "stage": stage, "pid": os.getpid()}
     if ms is not None:
         row["ms"] = round(ms, 3)
     row.update(fields)
     try:
-        line = json.dumps(row, separators=(",", ":"), default=str)
-        with _LOCK, open(_PATH, "a", encoding="utf-8") as handle:
-            handle.write(line + "\n")
+        line = (json.dumps(row, separators=(",", ":"), default=str) + "\n").encode("utf-8")
+        now_mono = _real_monotonic()
+        with _LOCK:
+            global _BUFFER_PATH
+            if _BUFFER_PATH is not None and _BUFFER_PATH != path:
+                _flush_locked(_BUFFER_PATH)
+                _close_fd_locked()
+            elif _OPEN_PATH is not None and _OPEN_PATH != path:
+                _flush_locked(_OPEN_PATH)
+                _close_fd_locked()
+            _BUFFER_PATH = path
+            _BUFFER.append(line)
+            if (
+                len(_BUFFER) >= _FLUSH_MAX_ROWS
+                or (now_mono - _LAST_FLUSH_MONO) >= _FLUSH_INTERVAL_S
+            ):
+                _flush_locked(path)
+            else:
+                _schedule_timer_locked()
     except Exception:  # noqa: BLE001 — see the module docstring: observability
         pass  # must never fail the read it observes.
 
 
+class DesktopEventsIngressTrace:
+    """Join one authenticated desktop first-paint request across ASGI stages.
+
+    The entry clock is sampled before middleware/auth awaits but written only
+    after the validated route is reached. This is ASGI dispatch, not arrival on
+    the socket. Epoch milliseconds join other processes' rows; monotonic
+    elapsed milliseconds measure this request even if wall time jumps.
+
+    On ``desktop.events.*`` rows, ``ms`` is always since ASGI entry, and
+    ``open_id`` joins the request without its URL or session id. The acquire
+    row's separate ``acquire_id`` joins to the existing ``a.acquire`` span
+    (whose ``ms`` remains its own duration), and to ``cold.summary.span`` only
+    when that acquire built the facade. A reused facade/shared cold work is
+    not a cold construction cost attributable to each waiter. A read attach's
+    ``a.attach.owner_lookup`` also joins by ``acquire_id``; it can arrive after
+    headers, so it must not backfill ``a.acquire.owner_lookup_result_at_acquire``.
+
+    The optional client stream ID appears only on ``asgi_entry``. Later phases
+    use the server's own ID so even repeated client IDs cannot conflate them.
+    """
+
+    def __init__(
+        self, entry_mono: float, entry_at: float, *, client_stream: str | None = None
+    ) -> None:
+        self._entry_mono = entry_mono
+        self._entry_at = entry_at
+        self._client_stream = client_stream
+        self.open_id = uuid4().hex
+        self.started = False
+
+    def start(self) -> None:
+        route_ms = (time.monotonic() - self._entry_mono) * 1000
+        route_at = time.time() * 1000
+        self.started = True
+        # Record both boundaries, not the writer's later emission times: the
+        # first row's write must not count as time spent in middleware.
+        client = {} if self._client_stream is None else {"client_stream": self._client_stream}
+        mark("desktop.events.asgi_entry", 0.0, at=self._entry_at, open_id=self.open_id, **client)
+        mark("desktop.events.route", route_ms, at=route_at, open_id=self.open_id)
+
+    def mark(self, stage: str, **fields: object) -> None:
+        mark(stage, (time.monotonic() - self._entry_mono) * 1000, open_id=self.open_id, **fields)
+
+
+class OwnerLookupResult(StrEnum):
+    """The initial locate tuple, not whether the owner bound or was reachable."""
+
+    UNKNOWN = "unknown"
+    NONE = "none"
+    RECORD = "record"
+    PID_ONLY = "pid_only"
+
+
+class ReadAttachOwnerLookupTrace:
+    """Only the request that starts a read-attach flight can observe its lookup.
+
+    ``acquire_id`` joins to ``desktop.events.acquire``, not to a session or
+    whichever request happens to be waiting when the result arrives. The
+    attempt can outlive that request's grace: still log the actual result,
+    but never backfill the acquisition's already-frozen observation.
+    """
+
+    def __init__(self, acquire_id: str) -> None:
+        self._acquire_id = acquire_id
+        self._during_acquire: OwnerLookupResult | None = OwnerLookupResult.UNKNOWN
+
+    def record(self, *, has_record: bool, has_pid: bool) -> None:
+        # ``none`` means the seam returned (None, None). On a peer, that
+        # answer can also reflect a failed relay; it is not proof of absence.
+        if has_record:
+            result = OwnerLookupResult.RECORD
+        elif has_pid:
+            result = OwnerLookupResult.PID_ONLY
+        else:
+            result = OwnerLookupResult.NONE
+        if self._during_acquire is not None:
+            self._during_acquire = result
+        mark("a.attach.owner_lookup", acquire_id=self._acquire_id, result=result)
+
+    def finish_acquire(self) -> OwnerLookupResult:
+        result = self._during_acquire
+        self._during_acquire = None
+        return result if result is not None else OwnerLookupResult.UNKNOWN
+
+
+class ColdWorkerPhase(StrEnum):
+    """The selected default-executor handoffs, never request-supplied labels."""
+
+    MODEL_SYNTHESIS = "model_synthesis"
+    ACCOUNT_CONTEXT = "account_context"
+    DURABLE_VALIDATE = "durable_validate"
+
+
+_P = ParamSpec("_P")
+_T = TypeVar("_T")
+
+
 class ColdOpenTrace:
-    """One bounded summary per cold call; never retain facade or journal data.
+    """A bounded summary per cold call, plus worker timing for desktop acquires.
 
     Phases include scheduling time in existing awaits. The final row also closes
     failed/cancelled calls, with no exception text or extra task/thread/timer.
@@ -87,6 +323,67 @@ class ColdOpenTrace:
             "started_at": time.time() * 1000.0,
         }
         self.started = time.monotonic()
+        self._acquire_id = span or None
+        # Non-acquire cold opens still have summaries but no existing acquire
+        # ID to join to. Worker samples live only on this acquire's trace.
+        self._workers: dict[ColdWorkerPhase, tuple[int, int, int, int, int]] | None = (
+            {} if self._acquire_id is not None else None
+        )
+
+    async def worker(
+        self, phase: ColdWorkerPhase, func: Callable[_P, _T], /, *args: _P.args, **kwargs: _P.kwargs
+    ) -> _T:
+        """Measure an existing ``to_thread`` call without moving or owning its work.
+
+        Submit→start includes handoff, executor queuing and worker scheduling;
+        end→resume includes future delivery and loop scheduling. Neither alone
+        proves saturation or a blocked loop. The CPU delta belongs to the same
+        worker thread; wall without CPU does not identify who held the GIL.
+        """
+        workers = self._workers
+        if workers is None:
+            return await asyncio.to_thread(func, *args, **kwargs)
+
+        sample: tuple[int, int, int] | None = None
+
+        def run() -> _T:
+            nonlocal sample
+            started = cpu_started = None
+            # Publish only a complete numeric tuple, without I/O or locks on
+            # the measured worker. The original to_thread Future delivers it.
+            with suppress(Exception):
+                started = time.monotonic_ns()
+                cpu_started = time.thread_time_ns()
+            try:
+                return func(*args, **kwargs)
+            finally:
+                if started is not None and cpu_started is not None:
+                    with suppress(Exception):
+                        cpu_ns = time.thread_time_ns() - cpu_started
+                        sample = (started, time.monotonic_ns(), cpu_ns)
+
+        try:
+            submitted = time.monotonic_ns()
+        except Exception:  # noqa: BLE001 — failed diagnostics are not failed work
+            submitted = None
+        if submitted is None:
+            return await asyncio.to_thread(func, *args, **kwargs)
+
+        cancelled = False
+        try:
+            return await asyncio.to_thread(run)
+        except asyncio.CancelledError:
+            # Don't join the original worker or read a sample that it may
+            # still be writing. Cancellation is not result delivery.
+            cancelled = True
+            raise
+        finally:
+            if not cancelled and sample is not None:
+                with suppress(Exception):
+                    resumed = time.monotonic_ns()
+                    started, ended, cpu_ns = sample
+                    if submitted <= started <= ended <= resumed and cpu_ns >= 0:
+                        workers[phase] = (submitted, started, ended, resumed, cpu_ns)
 
     @contextmanager
     def phase(self, name: str) -> Iterator[None]:
@@ -103,3 +400,22 @@ class ColdOpenTrace:
             outcome=outcome,
             **self.fields,
         )
+        # Bound output to one row per constant phase, after the existing
+        # state install and summary. The acquire ID is the only correlation
+        # value; no session, model, checkpoint or exception data enter here.
+        if self._workers is not None:
+            with suppress(Exception):
+                for phase in ColdWorkerPhase:
+                    sample = self._workers.get(phase)
+                    if sample is not None:
+                        submitted, started, ended, resumed, cpu_ns = sample
+                        mark(
+                            "cold.worker",
+                            acquire_id=self._acquire_id,
+                            phase=phase.value,
+                            submit_ns=submitted,
+                            worker_start_ns=started,
+                            worker_end_ns=ended,
+                            resume_ns=resumed,
+                            worker_cpu_ns=cpu_ns,
+                        )

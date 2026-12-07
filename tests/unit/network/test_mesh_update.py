@@ -1813,6 +1813,14 @@ def _serve_fleet(
         fleet.target = state["current"]
         fleet.kill(pid, sig)
 
+    # Step a fake monotonic clock in lockstep with ``sleep`` so tests whose
+    # daemon intentionally never moves (``answers=False``) exercise the full
+    # ``RELOAD_WAIT_S`` poll deadline without busy-spinning 45 real seconds.
+    clock = [0.0]
+
+    def _sleep(seconds: float) -> None:
+        clock[0] += max(seconds, 0.01)
+
     monkeypatch.setattr(services, "live_serve_daemons", fleet.scan)
     monkeypatch.setattr(services, "serve_daemon_reports", lambda: [])
     monkeypatch.setattr(
@@ -1823,7 +1831,8 @@ def _serve_fleet(
             scan=fleet.scan,
             kill=_kill,
             probe=lambda _record: None,
-            sleep=lambda _s: None,
+            sleep=_sleep,
+            monotonic=lambda: clock[0],
             stuck=lambda: [],
         ),
     )

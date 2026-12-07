@@ -26,8 +26,11 @@ import inspect
 import json
 import logging
 import os
+import posixpath
 import re
+import sys
 import time
+import unicodedata
 import uuid
 from collections import Counter, deque
 from collections.abc import (
@@ -35,12 +38,16 @@ from collections.abc import (
     Awaitable,
     Callable,
     Iterable,
+    Iterator,
     Mapping,
     Sequence,
 )
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Literal, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Literal, TypedDict, TypeVar, cast
+
+if TYPE_CHECKING:
+    from local_operator.guardrails.removals import Observation
 
 from pydantic import SecretStr, TypeAdapter, ValidationError
 
@@ -62,15 +69,21 @@ from local_operator.harness.guard_area import (
     resolves_to_exempt_source,
 )
 from local_operator.harness.intent import (
+    CURRENT_INPUT_EPOCH,
+    CURRENT_TOOL_INTENT,
     INTENT_FIELD,
     INTENT_SCAN_LIMIT,
+    InputEpoch,
+    ToolNarration,
     intent_is_injected,
     sanitize_intent,
     scan_streaming_intent,
+    synthesize_wait_intent,
 )
 from local_operator.harness.provider_empty import is_provider_empty
 from local_operator.harness.redaction import PUBLIC_COPY_TOOLS, tool_source
 from local_operator.harness.replay_bound import bound_replay_payloads
+from local_operator.harness.request_admission import RequestAdmissionRefused
 from local_operator.harness.tool_names import (
     near_miss_tool,
     normalise_replay_tool_names,
@@ -117,6 +130,7 @@ from local_operator.harness.types import (
     ReasoningDeltaEvent,
     RenderedStreamError,
     StaleAside,
+    StreamAttemptReceipt,
     StreamEndEvent,
     StreamEvent,
     StreamModelEvent,
@@ -140,6 +154,7 @@ from local_operator.harness.types import (
     one_turn_container_has_secret,
     one_turn_public_text,
     one_turn_secret_value_is_present,
+    stamp_cache_diagnosis,
 )
 from local_operator.i18n.keys import tui_notices as _nt
 from local_operator.i18n.messages import Msg
@@ -168,6 +183,10 @@ _ONE_TURN_SECRET_SCRUB_ERROR = "One-turn secret response could not be safely pub
 _ONE_TURN_SECRET_TOOL_ERROR = "Tool failed safely during a one-turn secret scope."
 
 
+class _PreDispatchAborted(RequestAdmissionRefused):
+    """Internal sentinel: abort landed while preparing blocks before dispatch."""
+
+
 def _notice(
     message: Msg,
     *,
@@ -193,6 +212,17 @@ def _notice(
         kind=kind,
         headline=headline,
     )
+
+
+class _SystemCacheLayout(TypedDict):
+    """``ChatRequest`` marker-placement kwargs splatted at the request site.
+
+    Typed so pyright still checks each key against ``ChatRequest``'s fields
+    through the ``**`` splat (a ``dict[str, Any]`` would hide a renamed field).
+    """
+
+    system_blocks_frozen: bool
+    system_stable_head_blocks: int
 
 
 class _ToolDone:
@@ -1388,6 +1418,14 @@ class LoopContext:
     # Sticky until the run boundary even if every lease expires earlier: the raw
     # executor-argument map must not become a subsequent-turn back channel.
     one_turn_secret_run_active: bool = False
+    # SDK-owned; never checkpointed, replayed or copied to a delegated child.
+    condition_public_evidence: (
+        Callable[
+            [ToolResult, list[Content], dict[str, Any], Callable[[str], str], AbortSignal | None],
+            Awaitable[list[Content]],
+        ]
+        | None
+    ) = None
     # Invocation-local dispatch evidence, NEVER reconstructed from eval repr,
     # persisted details or peer display certificates. Session owns acceptance.
     quiet_request_roots: set[str] = field(default_factory=set)
@@ -1411,11 +1449,19 @@ class _PlannedCall:
     args: dict[str, Any] = field(default_factory=dict)
     failure: ToolResult | None = None  # resolution/validation/approval failure
     intent: str | None = None
+    # The model's ``i`` exactly as it arrived, before ``intent``'s length cut.
+    # Kept ONLY for the copy that leaves the process (``ToolNarration``): that
+    # copy must be redacted whole before it is cut, or a secret straddling the
+    # cut keeps a readable head. Never rendered and never journaled.
+    intent_source: str | None = None
     quiet_root_id: str = ""
     quiet_final_root: bool = False
     # None means the tool has not declared independently lockable resources.
     # An empty tuple is a valid declaration of no exclusive resources.
     resources: tuple[str, ...] | None = None
+    removal_paths: dict[str, bool] = field(default_factory=dict, repr=False)
+    recursive_removals: set[str] = field(default_factory=set, repr=False)
+    eval_removal_cwd: tuple[str, str, float] | None = field(default=None, repr=False)
 
 
 #: Appended to a bash TIMEOUT whose command the guardrail classified as
@@ -1468,6 +1514,44 @@ def _commit_guard_creations(pending: Any, tool_context: Any) -> None:
         )
     except Exception:  # noqa: BLE001 — the ledger never fails a call
         logger.debug("guardrail creation record failed", exc_info=True)
+
+
+def _plan_guard_removals(item: _PlannedCall) -> tuple[Observation, ...]:
+    try:
+        from local_operator.guardrails.removals import snapshot
+
+        return snapshot(item.removal_paths, item.recursive_removals)
+    except Exception:  # noqa: BLE001 — audit failure does not change the guard's verdict
+        logger.warning("removal audit snapshot unavailable", exc_info=True)
+        return ()
+
+
+def _commit_guard_removals(
+    token: str | None,
+    pending: tuple[Observation, ...],
+    item: _PlannedCall,
+    ctx: ToolContext,
+    guard: Any,
+) -> None:
+    try:
+        from local_operator.guardrails.removals import commit
+        from local_operator.secrets.runtime import scrub
+
+        label = ctx.job_label
+        commit(
+            token,
+            pending,
+            source=item.call.name,
+            guard_decision=(
+                "allow:" + guard.risk
+                if guard is not None and guard.risk
+                else "allow" if guard is not None else "not_applicable"
+            ),
+            acting_session=ctx.session_id or None,
+            subagent_label=label if label and scrub(label) == label else None,
+        )
+    except Exception:  # noqa: BLE001 — do not turn an actual removal into a failed tool call
+        logger.warning("removal audit record unavailable", exc_info=True)
 
 
 def _annotate_guarded_result(result: ToolResult, guard: Any) -> ToolResult:
@@ -1553,6 +1637,295 @@ def _batches_shared(item: _PlannedCall) -> bool:
     )
 
 
+_WaveKind = Literal["read", "write", "exec", "orchestration", "mcp", "other"]
+
+# Pure read-only builtins whose execution never mutates workspace/external
+# state, so contiguous calls can always fan out in the same wave.
+_READ_ONLY_TOOL_NAMES: frozenset[str] = (
+    frozenset(
+        {
+            "read",
+            "glob",
+            "grep",
+            "read_variable",
+            "list_variables",
+            "jobs",
+            "lsp",
+            "web_search",
+            "web_fetch",
+            "web_read",
+            "public_copy",
+            "video_status",
+            "music_status",
+        }
+    )
+    | PUBLIC_COPY_TOOLS
+)
+_FILE_MUTATION_TOOL_NAMES: frozenset[str] = frozenset({"write", "edit"})
+_EXEC_TOOL_NAMES: frozenset[str] = frozenset({"bash", "eval"})
+_ORCHESTRATION_TOOL_NAMES: frozenset[str] = frozenset(
+    {
+        "task",
+        "todo",
+        "wait",
+        "hub",
+        "notify",
+        "ask",
+        "ask_withdraw",
+        "no_reply",
+        "wake",
+        "monitor",
+        "patience",
+        "send",
+    }
+)
+_WRITE_PATH_ARG_KEYS: tuple[str, ...] = ("path", "file_path", "target_path")
+
+
+@dataclass(frozen=True)
+class _ToolWaveClass:
+    """Dependency classification of one runnable call for intra-batch wave barriers."""
+
+    kind: _WaveKind
+    write_keys: frozenset[str] | None = None
+    mcp_server: str | None = None
+
+
+def _is_explicitly_read_only(tool: AgentTool | None) -> bool:
+    """Whether tool metadata explicitly declares read-only semantics.
+
+    Uses strict ``is True`` checks to match the MCP monitor read-only contract
+    (``annotations.readOnlyHint is True``) so truthy strings or absent hints
+    never bypass dependency barriers.
+    """
+    if tool is None:
+        return False
+    if getattr(tool, "read_only", False) is True:
+        return True
+    annotations = getattr(tool, "mcp_annotations", None)
+    if isinstance(annotations, Mapping):
+        if annotations.get("readOnlyHint") is True or annotations.get("read_only") is True:
+            return True
+    return False
+
+
+def _normalize_write_path(
+    raw: str,
+    *,
+    cwd: str | None = None,
+    scratchpad_dir: str | None = None,
+) -> str | None:
+    """Pure, I/O-free path normalization for WAW conflict detection.
+
+    Deliberately avoids ``Path.resolve()`` because wave partitioning runs on
+    the event loop and must remain pure/deterministic with zero filesystem
+    probes. Builtin ``write``/``edit`` calls that ran through ``_plan_call``
+    also carry off-thread canonical/inode keys in ``item.resources``. When
+    ``cwd`` / ``scratchpad_dir`` are provided, relative paths join against
+    ``cwd`` and ``scratchpad://<rel>`` resolves against ``scratchpad_dir`` so
+    mixed URI/literal or relative/absolute spellings collide cleanly.
+    """
+    text = raw.strip()
+    if not text:
+        return None
+    if "://" in text:
+        scheme, rest = text.split("://", 1)
+        scheme = scheme.strip().lower()
+        rest_clean = rest.strip().lstrip("/")
+        if not scheme or not rest_clean:
+            return None
+        norm_rest = posixpath.normpath(rest_clean)
+        if norm_rest in ("", "."):
+            return None
+        if scheme == "scratchpad" and scratchpad_dir and scratchpad_dir.strip():
+            pad_root = os.path.expanduser(scratchpad_dir.strip())
+            if not os.path.isabs(pad_root) and cwd and cwd.strip():
+                pad_root = os.path.join(os.path.expanduser(cwd.strip()), pad_root)
+            norm = os.path.normpath(os.path.join(pad_root, norm_rest))
+            return "path:" + unicodedata.normalize("NFC", norm.casefold())
+        return "uri:" + unicodedata.normalize("NFC", f"{scheme}://{norm_rest}".casefold())
+    expanded = os.path.expanduser(text)
+    if not os.path.isabs(expanded) and cwd and cwd.strip():
+        expanded = os.path.join(os.path.expanduser(cwd.strip()), expanded)
+    norm = os.path.normpath(expanded)
+    return "path:" + unicodedata.normalize("NFC", norm.casefold())
+
+
+def _extract_write_keys(
+    item: _PlannedCall,
+    *,
+    cwd: str | None = None,
+    scratchpad_dir: str | None = None,
+) -> frozenset[str] | None:
+    """Collect normalized conflict keys for a file-mutation call, or None if unkeyed."""
+    keys: set[str] = set()
+    if item.resources:
+        keys.update(item.resources)
+    raw_path: str | None = None
+    for mapping in (item.args, item.call.arguments):
+        if isinstance(mapping, Mapping):
+            for key in _WRITE_PATH_ARG_KEYS:
+                val = mapping.get(key)
+                if isinstance(val, str) and val.strip():
+                    raw_path = val
+                    break
+            if raw_path is not None:
+                break
+    if raw_path is not None:
+        normalized = _normalize_write_path(
+            raw_path,
+            cwd=cwd,
+            scratchpad_dir=scratchpad_dir,
+        )
+        if normalized is not None:
+            keys.add(normalized)
+    return frozenset(keys) if keys else None
+
+
+def _extract_mcp_server(name: str, tool: AgentTool | None) -> str:
+    """Identify the MCP server owning ``mcp__*`` so same-server writes serialize.
+
+    ``tool_bridge.py`` sets ``label="{server_name}/{raw_name}"``, which recovers
+    the exact server name even when it contains underscores (e.g.
+    ``desktop_actions/click``). When no slash label is present (e.g. synthetic
+    tools), split consistently on the first ``_`` after ``mcp__`` so tools on
+    the same unlabelled server never diverge when one tool name contains ``__``.
+    """
+    if tool is not None and isinstance(tool.label, str) and "/" in tool.label:
+        server = tool.label.split("/", 1)[0].strip().lower()
+        if server:
+            return server
+    rest = name[len("mcp__") :].strip().lower()
+    if "_" in rest:
+        server = rest.split("_", 1)[0]
+    else:
+        server = rest
+    return server or name.lower()
+
+
+def _classify_tool_for_wave(
+    item: _PlannedCall,
+    *,
+    cwd: str | None = None,
+    scratchpad_dir: str | None = None,
+) -> _ToolWaveClass:
+    """Classify a runnable tool call for intra-batch read/write/exec wave barriers."""
+    name = item.tool.name if item.tool is not None else item.call.name
+    if name in _READ_ONLY_TOOL_NAMES:
+        return _ToolWaveClass(kind="read")
+    if name in _FILE_MUTATION_TOOL_NAMES:
+        return _ToolWaveClass(
+            kind="write",
+            write_keys=_extract_write_keys(item, cwd=cwd, scratchpad_dir=scratchpad_dir),
+        )
+    if name in _EXEC_TOOL_NAMES:
+        return _ToolWaveClass(kind="exec")
+    if name in _ORCHESTRATION_TOOL_NAMES:
+        return _ToolWaveClass(kind="orchestration")
+    if _is_explicitly_read_only(item.tool):
+        return _ToolWaveClass(kind="read")
+    if name.startswith("mcp__"):
+        return _ToolWaveClass(kind="mcp", mcp_server=_extract_mcp_server(name, item.tool))
+    return _ToolWaveClass(kind="other")
+
+
+def _partition_tool_waves(
+    runnable: Sequence[tuple[int, _PlannedCall]],
+    *,
+    cwd: str | None = None,
+    scratchpad_dir: str | None = None,
+) -> list[list[tuple[int, _PlannedCall]]]:
+    """Partition runnable calls into sequential dependency-safe waves.
+
+    Preserves exact original slot order while keeping maximum safe concurrency:
+    - Contiguous pure read-only calls (including read-only MCP tools) share one wave.
+    - Contiguous orchestration calls (e.g. parallel ``task`` fan-out) share one wave.
+    - Contiguous ``bash`` / ``eval`` calls share one wave.
+    - Contiguous ``write`` / ``edit`` calls on distinct normalized paths share one
+      wave; duplicate or missing paths split into sequential waves (WAW barrier).
+    - Contiguous stateful ``mcp__*`` calls on distinct servers share one wave;
+      same-server calls split into sequential waves so GUI/stateful actions never
+      interleave.
+    - Transitions across read/write/exec/mcp/orchestration/other introduce a wave
+      barrier (enforcing RAW, WAR, exec-after-write, write-after-exec, and
+      MCP-vs-local hazards).
+    """
+    if not runnable:
+        return []
+
+    waves: list[list[tuple[int, _PlannedCall]]] = []
+    current_wave: list[tuple[int, _PlannedCall]] = []
+    wave_kind: _WaveKind | None = None
+    wave_write_keys: set[str] = set()
+    wave_has_unkeyed_write = False
+    wave_mcp_servers: set[str] = set()
+    wave_other_resources: set[str] = set()
+
+    def _start_wave(
+        entry: tuple[int, _PlannedCall],
+        cls: _ToolWaveClass,
+    ) -> None:
+        nonlocal current_wave, wave_kind, wave_write_keys, wave_has_unkeyed_write
+        nonlocal wave_mcp_servers, wave_other_resources
+        if current_wave:
+            waves.append(current_wave)
+        current_wave = [entry]
+        wave_kind = cls.kind
+        wave_write_keys = set(cls.write_keys) if cls.write_keys is not None else set()
+        wave_has_unkeyed_write = cls.kind == "write" and cls.write_keys is None
+        wave_mcp_servers = {cls.mcp_server} if cls.mcp_server is not None else set()
+        _, item = entry
+        wave_other_resources = (
+            set(item.resources) if cls.kind == "other" and item.resources else set()
+        )
+
+    for entry in runnable:
+        _, item = entry
+        cls = _classify_tool_for_wave(item, cwd=cwd, scratchpad_dir=scratchpad_dir)
+        if not current_wave:
+            _start_wave(entry, cls)
+            continue
+
+        if cls.kind != wave_kind:
+            _start_wave(entry, cls)
+            continue
+
+        if cls.kind == "write":
+            if (
+                wave_has_unkeyed_write
+                or cls.write_keys is None
+                or not wave_write_keys.isdisjoint(cls.write_keys)
+            ):
+                _start_wave(entry, cls)
+                continue
+            wave_write_keys.update(cls.write_keys)
+            current_wave.append(entry)
+            continue
+
+        if cls.kind == "mcp":
+            if cls.mcp_server is None or cls.mcp_server in wave_mcp_servers:
+                _start_wave(entry, cls)
+                continue
+            wave_mcp_servers.add(cls.mcp_server)
+            current_wave.append(entry)
+            continue
+
+        if cls.kind == "other" and item.resources:
+            if not wave_other_resources.isdisjoint(item.resources):
+                _start_wave(entry, cls)
+                continue
+            wave_other_resources.update(item.resources)
+            current_wave.append(entry)
+            continue
+
+        # "read", "exec", "orchestration", or non-conflicting "other".
+        current_wave.append(entry)
+
+    if current_wave:
+        waves.append(current_wave)
+    return waves
+
+
 def _limit_cut_arguments(call: ToolCall) -> bool:
     """Whether the OUTPUT LIMIT cut this call's arguments mid-dictation.
 
@@ -1612,79 +1985,118 @@ def _limit_cut_arguments(call: ToolCall) -> bool:
     return False
 
 
-def _error_batch_fingerprint(calls: list[ToolCall], results: list[ToolResult]) -> str | None:
-    """Recognize exact repeated failure without retaining tool output bodies.
+def _action_digest(call: ToolCall, injected_intent: bool) -> bytes:
+    # Only the execution schema can distinguish narration from a tool-owned i.
+    args = call.arguments
+    malformed = None
+    if not args and call.raw_arguments:
+        # Assembly leaves {} for both zero-argument calls and non-object/broken
+        # JSON. Preserve the latter verbatim rather than merging distinct faults.
+        try:
+            if not isinstance(json.loads(call.raw_arguments), dict):
+                malformed = call.raw_arguments
+        except json.JSONDecodeError:
+            malformed = call.raw_arguments
+    if injected_intent and INTENT_FIELD in args:
+        args = {key: value for key, value in args.items() if key != INTENT_FIELD}
+    return hashlib.sha256(
+        json.dumps([call.name, args, malformed], sort_keys=True, default=str).encode()
+    ).digest()
 
-    Calls and results are paired by position, since duplicate IDs are legal
-    input the executor diagnoses. Successful calls, skipped work, and changing
-    errors all break the streak. Intent narration is excluded: rewriting the
-    explanation while repeating the failed operation is still the same error.
-    """
-    if not calls or len(calls) != len(results) or any(not result.is_error for result in results):
-        return None
-    digest = hashlib.sha256()
-    for call, result in zip(calls, results):
-        # The two synthetic texts below are the loop's own statement that the
-        # call never ran, so they break the streak rather than counting as
-        # evidence of the model repeating itself. Both are minted by the
-        # EXECUTOR for calls it parks or skips, which is why they arrive here
-        # paired with the results they stand for.
-        #
-        # ``TRUNCATED_RESULT_TEXT`` is deliberately NOT in this tuple, although a
-        # model re-emitting a call the limit cut is no more floundering than
-        # those two. It cannot be exempted HERE: the length arm appends its
-        # placeholders to the context and never records them as results, so this
-        # function is handed that turn with calls and no results and has already
-        # returned ``None`` one guard above (``len(calls) != len(results)``)
-        # before the membership test is reachable. An entry here would therefore
-        # protect nothing while telling the next reader it was load-bearing
-        # (review round 1, F4). If the length arm ever begins pairing its
-        # placeholders with results, that ordering must be revisited with this
-        # line -- the exemption this tuple provides only works for texts the
-        # executor itself put in ``results``.
-        if result.text in (ABORTED_RESULT_TEXT, SKIPPED_RESULT_TEXT):
-            return None
-        args = {key: value for key, value in call.arguments.items() if key != INTENT_FIELD}
-        digest.update(
-            json.dumps(
-                [call.name, args, call.raw_arguments if not args else None],
-                sort_keys=True,
-                default=str,
-            ).encode()
-        )
-        # ``surrogatepass``: this digests MODEL-VISIBLE error text, and a lone
-        # surrogate reaches it whenever a malformed path argument is echoed back
-        # (``read {"path": "notes\ud800.txt"}`` returns an error result carrying
-        # that very string). A plain ``.encode()`` raises ``UnicodeEncodeError``
-        # out of the turn on the first such result — the identical class of
-        # turn-killing raise the guard-area matcher had, on an input an agent can
-        # produce by accident. The digest only has to DISCRIMINATE repeated error
-        # batches, so the surrogate's own bytes serve it; the alternative of
-        # skipping the update would make two distinct errors collide.
-        digest.update(result.text.encode("utf-8", "surrogatepass"))
-    return digest.hexdigest()
+
+@dataclass(frozen=True, slots=True)
+class _Observation:
+    action: bytes
+    result: bytes
+    # A partial/fault receipt is not evidence for finishing. It must still
+    # count toward the ordinary cycle guard, whose identity excludes metadata.
+    complete: bool = field(compare=False)
+
+
+@dataclass
+class _BatchProgress:
+    error_fingerprint: str | None = None
+    unchanged: bool = False
+    warn: bool = False
+    limit: tuple[int, int] | None = None
 
 
 @dataclass
 class _NoProgressGuard:
     """Bounded streaming detector for unchanged period-1/2/3 tool cycles.
 
-    Keep only the last three digests and three lag-match counts, never output
-    bodies. A changing result breaks that lag's streak; IDs and timing do not
-    count as progress. Work is one serialization/hash plus three comparisons
-    per call, independent of run length (hashing still scales with payload size).
+    Keep bounded digest history, never output bodies. Contract advisories can
+    look further back for the same action, but cycle detection always compares
+    only the last three lags. A changing result breaks that lag's streak; IDs
+    and timing do not count as progress.
     """
 
-    history: deque[bytes] = field(default_factory=lambda: deque(maxlen=NO_PROGRESS_MAX_PERIOD))
+    history: deque[_Observation]
     matches: list[int] = field(default_factory=lambda: [0] * NO_PROGRESS_MAX_PERIOD)
     warned: bool = False
 
-    def observe(self, call: ToolCall, result: ToolResult) -> tuple[int, int]:
-        if result.text in (ABORTED_RESULT_TEXT, SKIPPED_RESULT_TEXT):
+    def observe_batch(
+        self,
+        calls: list[ToolCall],
+        results: list[ToolResult],
+        injected_intents: list[bool],
+        *,
+        check_unchanged: bool,
+    ) -> _BatchProgress:
+        batch = _BatchProgress()
+        if len(calls) != len(results):
             self.reset()
-            return 1, 0
-        # Include all arguments, with canonical dictionary ordering. Content
-        # includes media content and its type, never capture provenance: a new
+            return batch
+        if not calls:
+            return batch
+        # Snapshot before observing ANY member. Repeated actions in this batch
+        # cannot support one another; the latest prior state wins over older matches.
+        previous = {obs.action: obs for obs in self.history} if check_unchanged else {}
+        batch.unchanged = bool(previous)
+        errors = hashlib.sha256() if all(r.is_error for r in results) else None
+        for call, result, injected in zip(calls, results, injected_intents, strict=True):
+            if result.text in (ABORTED_RESULT_TEXT, SKIPPED_RESULT_TEXT):
+                self.reset()
+                batch.unchanged = False
+                errors = None
+                continue
+            action = _action_digest(call, injected)
+            value = self._result_digest(result)
+            if errors is not None:
+                errors.update(action)
+                errors.update(value)
+            details = result.details or {}
+            observation = _Observation(
+                action,
+                value,
+                not (
+                    result.is_error
+                    or details.get(FAULT_KEY)
+                    or details.get(OUTPUT_LIMIT_KEY)
+                    or details.get("partial_result")
+                    or details.get("__synthetic")
+                ),
+            )
+            if batch.unchanged:
+                prior = previous.get(action)
+                batch.unchanged = (
+                    observation.complete
+                    and prior is not None
+                    and prior.complete
+                    and prior.result == value
+                )
+            period, repetitions = self._observe(observation)
+            if repetitions >= NO_PROGRESS_LIMIT and batch.limit is None:
+                batch.limit = period, repetitions
+            if repetitions >= NO_PROGRESS_WARNING and not self.warned:
+                self.warned = True
+                batch.warn = True
+        batch.error_fingerprint = errors.hexdigest() if errors is not None else None
+        return batch
+
+    @staticmethod
+    def _result_digest(result: ToolResult) -> bytes:
+        # Include media content and its type, never capture provenance: a new
         # revision can still show identical pixels. Whitelist the provider's
         # media fields so future capture IDs/timestamps cannot disguise a loop.
         # Hash the inline base64 content without retaining another payload copy;
@@ -1694,8 +2106,6 @@ class _NoProgressGuard:
         # unreadable to a type checker.
         payload = json.dumps(
             [
-                call.name,
-                call.arguments,
                 result.is_error,
                 [
                     (
@@ -1715,7 +2125,9 @@ class _NoProgressGuard:
             sort_keys=True,
             default=str,
         )
-        digest = hashlib.sha256(payload.encode("utf-8", "surrogatepass")).digest()
+        return hashlib.sha256(payload.encode("utf-8", "surrogatepass")).digest()
+
+    def _observe(self, digest: _Observation) -> tuple[int, int]:
         best = (1, 1)
         for index in range(NO_PROGRESS_MAX_PERIOD):
             period = index + 1
@@ -1736,6 +2148,44 @@ class _NoProgressGuard:
         self.history.clear()
         self.matches = [0] * NO_PROGRESS_MAX_PERIOD
         self.warned = False
+
+
+# ``AgentLoop._model_turn`` sits at pyright's code-flow complexity ceiling
+# (``reportGeneralTypeIssues``: "Code is too complex to analyze"). Every inline
+# conditional and short-circuit adds a flow branch inside its stream loop, and
+# once the function crosses the ceiling pyright stops type-checking it at all.
+# The two inline-UI decisions below were inlined there at first; together with
+# an unrelated ``except`` clause added on main they tipped it over. They live
+# here so the function's own branch count stays put. Prefer this pattern for any
+# new per-call decision in ``_model_turn`` rather than adding another branch.
+
+
+def _inline_ui_hint_for(config: LoopConfig, model: "ModelSpec") -> str | None:
+    """This call's request-only discovery hint, re-resolved per provider call.
+
+    Resolved per call, not per run: a folded steer can change the input
+    surface between requests (see ``LoopConfig.get_inline_ui_hint``). Resolved
+    for ``model``, the spec the request is built with, so head-row placement
+    (bound into signed thinking on Anthropic) cannot tear from the request.
+    """
+    return config.get_inline_ui_hint(model) if config.get_inline_ui_hint else None
+
+
+def _provider_turn_start(
+    request: ChatRequest, event: StreamStartEvent, model: ModelSpec
+) -> ProviderTurnStartEvent:
+    """The harness "on the wire" boundary for one provider stream start.
+
+    A native continuation names the selector it actually reached, which can
+    differ from the run's resolved model; fall back to that model otherwise.
+    Every field passes the one-turn-secret public-text boundary.
+    """
+    provider, model_id = event._native_selector or (model.provider, model.model_id)
+    return ProviderTurnStartEvent(
+        response_id=one_turn_public_text(request, event.response_id),
+        provider=one_turn_public_text(request, provider),
+        model_id=one_turn_public_text(request, model_id),
+    )
 
 
 async def _abortable_stream(
@@ -2468,6 +2918,32 @@ def _divergence_turn_index(messages: Sequence[AgentMessage]) -> int:
     return total
 
 
+class _StreamCacheDiag:
+    """Per-request cache-diagnosis accumulator (kept out of _model_turn for pyright CFG bounds)."""
+
+    __slots__ = ("miss_type", "missed_tokens")
+
+    def __init__(self) -> None:
+        self.miss_type: str | None = None
+        self.missed_tokens: int = 0
+
+    def record_start(self, event: StreamStartEvent) -> None:
+        # Capture Anthropic cache diagnosis from the start frame (authoritative over end).
+        if event.cache_miss_type:
+            self.miss_type = event.cache_miss_type
+            self.missed_tokens = max(0, int(event.cache_missed_tokens or 0))
+
+    def record_end(self, event: StreamEndEvent) -> None:
+        # Capture Google cache diagnosis from the end frame without overriding start.
+        if not self.miss_type and event.cache_miss_type:
+            self.miss_type = event.cache_miss_type
+            self.missed_tokens = max(0, int(event.cache_missed_tokens or 0))
+
+    def apply(self, usage: Usage | None) -> None:
+        if usage is not None and self.miss_type is not None:
+            stamp_cache_diagnosis(usage, self.miss_type, self.missed_tokens)
+
+
 class AgentLoop:
     """Runs turns: model streaming, tool execution, steering re-entry.
 
@@ -2671,7 +3147,16 @@ class AgentLoop:
         run_context_tokens: int | None = None
         last_error_batch: str | None = None
         repeated_error_batches = 0
-        no_progress = _NoProgressGuard()
+        no_progress = _NoProgressGuard(
+            history=deque(
+                maxlen=(
+                    NO_PROGRESS_LIMIT
+                    if config.final_response_gate is not None
+                    else NO_PROGRESS_MAX_PERIOD
+                )
+            )
+        )
+        contract_advised = False
         no_progress_recoveries = 0
         # Re-asks this run has spent on turns whose tool calls arrived with no
         # name; see ``MAX_NAMELESS_CALL_RECOVERIES``.
@@ -3647,6 +4132,7 @@ class AgentLoop:
                         empty_provider_retries = 0
 
                     tool_results: list[ToolResult] = []
+                    injected_intents: list[bool] = []
                     if stop_reason == "length":
                         # Whitespace-only prose counts as NOTHING, which is how
                         # ``rows.assistant_stop_notice`` reads the same turn:
@@ -3962,7 +4448,12 @@ class AgentLoop:
                         )
                     elif assistant.tool_calls:
                         async for event in self._execute_tool_calls(
-                            assistant.tool_calls, context, config, signal, tool_results
+                            assistant.tool_calls,
+                            context,
+                            config,
+                            signal,
+                            tool_results,
+                            injected_intents=injected_intents,
                         ):
                             yield event
                         await self._append_results(
@@ -3971,6 +4462,8 @@ class AgentLoop:
                             new_messages,
                             redact=config.redact_tool_result,
                             file_provenance=config.file_provenance,
+                            evidence_signal=signal,
+                            condition_evidence=True,
                         )
                     elif (
                         config.recover_wordless_stop
@@ -4123,7 +4616,14 @@ class AgentLoop:
                         message=public_turn_message,
                         tool_results=public_tool_results,
                     )
-                    fingerprint = _error_batch_fingerprint(assistant.tool_calls, tool_results)
+                    progress = no_progress.observe_batch(
+                        assistant.tool_calls,
+                        tool_results,
+                        injected_intents,
+                        check_unchanged=config.final_response_gate is not None
+                        and not contract_advised,
+                    )
+                    fingerprint = progress.error_fingerprint
                     repeated_error_batches = (
                         repeated_error_batches + 1
                         if fingerprint is not None and fingerprint == last_error_batch
@@ -4170,31 +4670,21 @@ class AgentLoop:
                         new_messages.append(recovery)
                         yield _notice(_nt.repeated_tool_errors(), kind="warning")
 
-                    # Inspect executed calls across batch boundaries: a model
-                    # may emit a cycle as one batch or as several turns.
-                    recovery_needed = False
-                    if len(assistant.tool_calls) != len(tool_results):
-                        no_progress.reset()
-                    else:
-                        for call, result in zip(assistant.tool_calls, tool_results):
-                            period, repetitions = no_progress.observe(call, result)
-                            if repetitions >= NO_PROGRESS_LIMIT:
-                                yield AgentEndEvent(
-                                    messages=new_messages,
-                                    error=(
-                                        "No progress: repeated tool action or short cycle "
-                                        f"(period {period}) produced unchanged arguments "
-                                        f"and results for {repetitions} repetitions. "
-                                        "The harness stopped this repetition; re-read the "
-                                        "current state and take a different approach."
-                                    ),
-                                    generation=generation,
-                                )
-                                return
-                            if repetitions >= NO_PROGRESS_WARNING and not no_progress.warned:
-                                no_progress.warned = True
-                                recovery_needed = True
-                    if recovery_needed and no_progress_recoveries < MAX_NO_PROGRESS_RECOVERIES:
+                    if progress.limit is not None:
+                        period, repetitions = progress.limit
+                        yield AgentEndEvent(
+                            messages=new_messages,
+                            error=(
+                                "No progress: repeated tool action or short cycle "
+                                f"(period {period}) produced unchanged arguments "
+                                f"and results for {repetitions} repetitions. "
+                                "The harness stopped this repetition; re-read the "
+                                "current state and take a different approach."
+                            ),
+                            generation=generation,
+                        )
+                        return
+                    if progress.warn and no_progress_recoveries < MAX_NO_PROGRESS_RECOVERIES:
                         no_progress_recoveries += 1
                         recovery = Message.user(NO_PROGRESS_RECOVERY_PROMPT)
                         context.messages.append(recovery)
@@ -4222,6 +4712,18 @@ class AgentLoop:
                         )
                     )
                     has_more_tool_calls = bool(assistant.tool_calls) and not context.quiet_candidate
+                    if has_more_tool_calls and progress.unchanged:
+                        from local_operator.compaction.cutpoint import (
+                            RENDERED_INJECTION_KEY,
+                        )
+
+                        contract_advised = True
+                        advisory = Message.user(
+                            _chrome_prompts.UNCHANGED_BATCH_OBSERVATION,
+                            provider_payload={RENDERED_INJECTION_KEY: True},
+                        )
+                        context.messages.append(advisory)
+                        new_messages.append(advisory)
                     if has_more_tool_calls and config.on_turn_end is not None:
                         # The boundary hook fires only when the loop will
                         # CONTINUE — a terminal boundary is the post-turn
@@ -4473,14 +4975,99 @@ class AgentLoop:
             # A durable host-state publication failed. Sending the old prompt
             # could ignore a newly tightened constraint; this call must stop
             # before reaching the provider instead of silently using stale
-            # authority. Generic accessor bugs retain the legacy fallback.
+            # authority. Generic accessor bugs retain the legacy fallback only
+            # when a non-empty prior snapshot exists (never dispatch ``[]`` on
+            # turn 1).
             raise
-        except Exception:  # host accessor bug — never fatal to a running turn
+        except Exception:  # host accessor bug — never fatal when a snapshot exists
+            if not context.system_blocks:
+                raise
             logger.exception("get_system_blocks resolver failed; using the run's snapshot")
             return list(context.system_blocks)
         return list(live) if live is not None else list(context.system_blocks)
 
+    @classmethod
+    async def _resolve_turn_system_blocks(
+        cls,
+        context: LoopContext,
+        config: LoopConfig,
+        model: "ModelSpec",
+    ) -> tuple[list[str], Exception | None]:
+        """Resolve system blocks ahead of ``_model_turn``'s stream ``try:`` block.
+
+        Fatal standing-instruction prefix ``OSError``s (tagged
+        ``_fatal_prefix_error``) and turn-1 empty-snapshot resolver failures
+        propagate straight out of ``_model_turn`` so the loop never appends a
+        synthetic error ``AssistantMessage`` or emits a misleading incident.
+        Non-fatal dynamic state-delta ``OSError``s (e.g. ``session_state``
+        append failure) are returned to be raised inside ``try:``, keeping the
+        provider-stopped error-event contract without adding branches to
+        ``_model_turn`` or ``run()``.
+        """
+        try:
+            return await cls._current_system_blocks(context, config, model), None
+        except OSError as exc:
+            if getattr(exc, "_fatal_prefix_error", False):
+                raise
+            return [], exc
+
+    @classmethod
+    def _resolve_turn_model(
+        cls,
+        config: LoopConfig,
+        recovery: "_InterruptedRecovery | None",
+    ) -> tuple["ModelSpec", bool]:
+        """Resolve the per-call model and apply any valid same-route recovery pin."""
+        model = cls._current_model(config)
+        same_route_retry = False
+        if recovery is not None and (
+            model.provider == recovery.requested.provider
+            and model.model_id == recovery.requested.model_id
+        ):
+            attempted = recovery.attempted
+            assert attempted is not None
+            model = attempted
+            same_route_retry = True
+        return model, same_route_retry
+
+    @staticmethod
+    def _check_pre_dispatch_state(signal: AbortSignal | None, prep_error: Exception | None) -> None:
+        """Surface non-fatal prep errors or pre-dispatch aborts inside ``try:``."""
+        if prep_error is not None:
+            raise prep_error
+        if signal is not None and signal.aborted:
+            raise _PreDispatchAborted("aborted before dispatch")
+
     # (``_abortable_stream`` is a module-level helper; see below the class.)
+
+    @staticmethod
+    def _host_system_blocks_frozen(config: LoopConfig) -> bool:
+        """Whether the host reports its resolved system blocks as epoch-frozen."""
+        reader = config.get_system_blocks_frozen
+        if reader is None:
+            return False
+        return bool(reader())
+
+    @staticmethod
+    def _host_system_stable_head_blocks(config: LoopConfig) -> int:
+        """Leading session-agnostic system blocks the host reports (0 = none)."""
+        reader = config.get_system_stable_head_blocks
+        if reader is None:
+            return 0
+        return max(0, int(reader()))
+
+    @classmethod
+    def _host_system_cache_layout(cls, config: LoopConfig) -> _SystemCacheLayout:
+        """The ``ChatRequest`` system marker-placement fields, read per call.
+
+        One splat at the request site rather than one kwarg per field: the
+        request builder already sits at pyright's flow-analysis complexity
+        limit, and each extra call expression there tipped it over.
+        """
+        return {
+            "system_blocks_frozen": cls._host_system_blocks_frozen(config),
+            "system_stable_head_blocks": cls._host_system_stable_head_blocks(config),
+        }
 
     @staticmethod
     def _host_context_tokens_hint(config: LoopConfig) -> int | None:
@@ -4738,6 +5325,7 @@ class AgentLoop:
         text_parts: list[str] = []
         tool_states: dict[int, dict[str, Any]] = {}
         usage: Usage | None = None
+        _stream_cache_diag = _StreamCacheDiag()
         provider_payload: dict[str, Any] | None = None
         stop_reason = "stop"
         error: str | None = None
@@ -4777,43 +5365,20 @@ class AgentLoop:
         yield TurnStartEvent()
         yield MessageStartEvent(message=assistant)
 
+        # Resolve every live session setting at the LAST safe point after
+        # step-start handlers have run, BEFORE ``try:`` so fatal standing-prefix
+        # ``OSError``s and turn-1 empty-snapshot resolver failures propagate
+        # cleanly without appending a synthetic error AssistantMessage or
+        # leaking an incident, while non-fatal ``session_state`` ``OSError``s
+        # are routed into ``try:`` via ``prep_error``.
+        preparing_at = time.monotonic()
+        model, same_route_retry = self._resolve_turn_model(config, recovery)
+        system_blocks, prep_error = await self._resolve_turn_system_blocks(context, config, model)
+
+        _guard_model_builder: Any = None
+        _guard_model_span: Any = None
         try:
-            # Resolve every live session setting at the LAST safe point after
-            # step-start handlers have run. The model snapshot is passed INTO the
-            # async block build so its env label and the request model cannot tear
-            # across that await. If /model changes during the build, the next call
-            # sees it; this call remains internally consistent, exactly like an
-            # already-open provider stream does.
-            preparing_at = time.monotonic()
-            model = self._current_model(config)
-            # Same-route recovery pin: re-ask the interrupted turn on the
-            # EFFECTIVE API selector of the failed attempt -- the fault-only
-            # selector the failover stamped onto the marked end
-            # (``attempted_selector``), which is the route that actually
-            # carried the failure. The gate armed this pin only when that
-            # selector exists, so an unknown route has already refused rather
-            # than guess. PINNED ONLY when the host's resolution still
-            # matches the failed turn's requested spec -- ``same_route_retry``
-            # would otherwise force a route the host (or the user) has since
-            # switched AWAY from, which is a rewrite the flag must never
-            # perform. A mismatch cancels the choice and the turn proceeds
-            # ordinary.
-            same_route_retry = False
-            if recovery is not None:
-                if (
-                    model.provider == recovery.requested.provider
-                    and model.model_id == recovery.requested.model_id
-                ):
-                    # The gate armed this recovery only with a KNOWN effective
-                    # selector (``attempted_selector is not None``); the
-                    # assertion re-proves that narrowing locally so the static
-                    # type follows the same fact the gate enforces -- no cast,
-                    # no suppression.
-                    attempted = recovery.attempted
-                    assert attempted is not None
-                    model = attempted
-                    same_route_retry = True
-            system_blocks = await self._current_system_blocks(context, config, model)
+            self._check_pre_dispatch_state(signal, prep_error)
             # Resolving the prompt can publish a durable host-state update
             # (new goal, credentials, knowledge) into the append-only history.
             # Snapshot AFTER that boundary so the request that prompted the
@@ -4893,6 +5458,7 @@ class AgentLoop:
             request = ChatRequest(
                 model=model,
                 system_blocks=system_blocks,
+                **self._host_system_cache_layout(config),
                 messages=list(converted),
                 tools=(
                     list(config.get_tools())
@@ -4903,6 +5469,7 @@ class AgentLoop:
                 context_tokens_hint=context_tokens_hint,
                 preparation_ms=(time.monotonic() - preparing_at) * 1000,
                 same_route_retry=same_route_retry,
+                inline_ui_hint=_inline_ui_hint_for(config, model),
             )
             request = self._arm_one_turn_secrets(context, request)
             secret_active = request.has_one_turn_secrets
@@ -4924,7 +5491,20 @@ class AgentLoop:
             # call's spend as an ESTIMATE rather than as unknown (review m3; see
             # ``ChatRequest._consumer_cut``).
             cut_receipt = request.arm_consumer_cut()
-            stream = _abortable_stream(config.stream_fn(request, signal), signal, degeneration_cut)
+            _guard_model_builder = None
+            _guard_model_span = None
+            if "local_operator.guard.work_runtime" in sys.modules:
+                from local_operator.guard import _trace_recorder as _guard_tr
+                from local_operator.guard import work_runtime as _guard_rt
+
+                _guard_model_builder = _guard_rt.current_active_trace()
+                _guard_model_span = (
+                    _guard_model_builder.start_span(_guard_tr._SpanKind.MODEL_CALL)
+                    if _guard_model_builder is not None
+                    else None
+                )
+            provider_stream = config.stream_fn(request, signal)
+            stream = _abortable_stream(provider_stream, signal, degeneration_cut)
             from local_operator.providers.failover import _one_turn_scrub_stream_event
 
             async for event in stream:
@@ -4945,17 +5525,19 @@ class AgentLoop:
                         context_metadata=True,
                         context_metadata_resolved=model.context_metadata_resolved,
                     )
+                elif isinstance(event, StreamAttemptReceipt):
+                    # Set before output without telling supervisors that this
+                    # private wire fact is provider acceptance. In particular a
+                    # retry with a hint-free body must clear the previous mark.
+                    assistant._inline_ui_source_version = event.inline_ui_source_version
                 elif isinstance(event, StreamStartEvent):
+                    _stream_cache_diag.record_start(event)
                     # The provider is generating for THIS request. Republish it
                     # as a harness event so supervisors get a boundary that
                     # means "on the wire" — ``MessageStartEvent`` above is
                     # yielded from a placeholder before the request is even
                     # built, so it cannot carry that meaning.
-                    yield ProviderTurnStartEvent(
-                        response_id=one_turn_public_text(request, event.response_id),
-                        provider=one_turn_public_text(request, model.provider),
-                        model_id=one_turn_public_text(request, model.model_id),
-                    )
+                    yield _provider_turn_start(request, event, model)
                 elif isinstance(event, StreamTextDelta):
                     text_parts.append(event.delta)
                     if not secret_active:
@@ -5239,6 +5821,7 @@ class AgentLoop:
                     stop_reason = event.stop_reason
                     if event.usage is not None:
                         usage = event.usage
+                    _stream_cache_diag.record_end(event)
                     provider_payload = event.provider_payload
                     error = event.error
                     retryable_interruption = bool(getattr(event, "retryable_interruption", False))
@@ -5321,6 +5904,11 @@ class AgentLoop:
                     list(request._one_turn_secrets.values()),
                 )
             raise
+        except RequestAdmissionRefused:
+            # The policy declined or an abort landed before dispatch. Use the
+            # existing aborted terminal path without rendering or retrying a
+            # provider failure.
+            stop_reason = "aborted"
         except Exception as exc:
             # `error` below is handed straight to the UI, which prints it as a
             # single "× HTTP 400: ..." line. Re-emitting the same failure as a
@@ -5366,6 +5954,9 @@ class AgentLoop:
             connectivity_loss = stop_reason == "error" and bool(
                 getattr(exc, "connectivity_loss", False)
             )
+        finally:
+            if _guard_model_span is not None and _guard_model_builder is not None:
+                _guard_model_builder.end_span(_guard_model_span)
 
         if degenerate is not None:
             # The guard cut this stream, so no ``StreamEndEvent`` set a reason
@@ -5490,6 +6081,7 @@ class AgentLoop:
             assembled_calls.append(self._assemble_tool_call(state))
         assistant.tool_calls = assembled_calls
         assistant.stop_reason = stop_reason
+        _stream_cache_diag.apply(usage)
         assistant.usage = usage
         if stop_reason == "refusal" and error:
             # The refusal message otherwise lives only in the run's AgentEndEvent
@@ -5693,6 +6285,7 @@ class AgentLoop:
         config: LoopConfig,
         signal: AbortSignal | None,
         results: list[ToolResult],
+        injected_intents: list[bool] | None = None,
     ) -> AsyncIterator[AgentEvent]:
         """Resolve, validate and schedule one batch of calls.
 
@@ -5748,6 +6341,12 @@ class AgentLoop:
             seen_ids.add(call.id)
             plan.append(await self._plan_call(call, context, config))
         for index, item in enumerate(plan):
+            if injected_intents is not None:
+                # Resolve once: fallback tools need not be in context.tools, and
+                # execution can change the tool menu before results are observed.
+                injected_intents.append(
+                    item.tool is not None and intent_is_injected(item.tool.parameters)
+                )
             item.quiet_root_id = item.call.id
             item.quiet_final_root = index == len(plan) - 1
         # Announce the batch's never-run verdicts BEFORE anything executes.
@@ -5971,8 +6570,11 @@ class AgentLoop:
             )
         args = dict(call.arguments)
         intent: str | None = None
+        intent_source: str | None = None
         if INTENT_FIELD in args and intent_is_injected(tool.parameters):
-            intent = sanitize_intent(args.pop(INTENT_FIELD))
+            lifted = args.pop(INTENT_FIELD)
+            intent = sanitize_intent(lifted)
+            intent_source = lifted if isinstance(lifted, str) else None
 
         errors = validate_tool_arguments(tool, args, call.raw_arguments)
         if errors:
@@ -6062,7 +6664,14 @@ class AgentLoop:
                     "" if context.one_turn_secret_leases else " (details attached)",
                     exc_info=not context.one_turn_secret_leases,
                 )
-        return _PlannedCall(call=call, tool=tool, args=args, intent=intent, resources=resources)
+        return _PlannedCall(
+            call=call,
+            tool=tool,
+            args=args,
+            intent=intent,
+            intent_source=intent_source,
+            resources=resources,
+        )
 
     @classmethod
     def _with_deferred_hint(cls, text: str, name: str, config: LoopConfig) -> str:
@@ -6188,14 +6797,23 @@ class AgentLoop:
     def _public_tool_start_event(
         self, item: _PlannedCall, context: LoopContext, config: LoopConfig
     ) -> ToolExecutionStartEvent:
+        tool_name = item.tool.name if item.tool is not None else item.call.name
+        intent = item.intent
+        if intent is None and tool_name == "wait":
+            tool_ctx = context.tool_context
+            intent = synthesize_wait_intent(
+                item.args,
+                getattr(tool_ctx, "jobs", None) if tool_ctx is not None else None,
+                getattr(tool_ctx, "subagent_comms", None) if tool_ctx is not None else None,
+            )
         redact = None
         if context.one_turn_secret_leases:
             redact = config.redact_tool_arguments or config.redact_tool_result
         return _tool_start_event(
             tool_call_id=item.call.id,
-            tool_name=item.tool.name if item.tool is not None else item.call.name,
+            tool_name=tool_name,
             args=item.args,
-            intent=item.intent,
+            intent=intent,
             redact=redact,
         )
 
@@ -6330,6 +6948,13 @@ class AgentLoop:
         forwarding_refusal = self._one_turn_forwarding_refusal(item, context, config)
         if forwarding_refusal is not None:
             return forwarding_refusal
+        if config.tool_gate is not None:
+            gate_refusal = config.tool_gate()
+            if gate_refusal is not None:
+                # Refuse BEFORE approvals, guardrails, file_provenance, and
+                # post-tool hooks so a budget-gated call never prompts the user
+                # or records an "executed" side effect for an unexecuted tool.
+                return self._synthetic_result(call, gate_refusal)
 
         tool_context = context.tool_context
         # A per-call tier override wins over the tool's static tier: a tool
@@ -6387,14 +7012,28 @@ class AgentLoop:
                         call, tool.name, text=_ONE_TURN_SECRET_TOOL_ERROR
                     )
             try:
-                approved = await ask_approval(
-                    tool_context.request_approval,
-                    sanitize_prompt_line(call.name, limit=120),
-                    summary,
-                    tool_context.job_id,
-                    taint_raised=egress.taint_raised,
-                    bridge_latched=egress.bridge_latched,
-                )
+                if "local_operator.guard.work_runtime" in sys.modules:
+                    from local_operator.guard import _trace_recorder as _guard_tr
+                    from local_operator.guard import work_runtime as _guard_rt
+
+                    with _guard_rt.trace_span(_guard_tr._SpanKind.APPROVAL_WAIT):
+                        approved = await ask_approval(
+                            tool_context.request_approval,
+                            sanitize_prompt_line(call.name, limit=120),
+                            summary,
+                            tool_context.job_id,
+                            taint_raised=egress.taint_raised,
+                            bridge_latched=egress.bridge_latched,
+                        )
+                else:
+                    approved = await ask_approval(
+                        tool_context.request_approval,
+                        sanitize_prompt_line(call.name, limit=120),
+                        summary,
+                        tool_context.job_id,
+                        taint_raised=egress.taint_raised,
+                        bridge_latched=egress.bridge_latched,
+                    )
             except asyncio.CancelledError:
                 raise
             except ApprovalUnavailableError as exc:
@@ -6717,8 +7356,9 @@ class AgentLoop:
                     }
                 )
             pending_creations = _plan_guard_creations(tool.name, item.args, execution_context)
-            from local_operator.session.file_provenance import EXECUTION_SOURCE
-
+            pending_removals = (
+                await asyncio.to_thread(_plan_guard_removals, item) if item.removal_paths else ()
+            )
             native_source = {
                 "tool": tool.name,
                 "call_id": call.id,
@@ -6727,19 +7367,101 @@ class AgentLoop:
                 # Cleared when this executor returns: see ``EXECUTION_SOURCE``.
                 "executing": True,
             }
+            execution_source_var = None
+            execution_token = None
             if config.file_provenance is not None:
+                from local_operator.session.file_provenance import EXECUTION_SOURCE
+
+                execution_source_var = EXECUTION_SOURCE
                 await config.file_provenance("executing", call, native_source)
-            execution_token = (
-                EXECUTION_SOURCE.set(native_source) if config.file_provenance is not None else None
-            )
-            try:
-                result = await tool.execute(
-                    call.id, item.args, signal, on_update, execution_context
+                execution_token = execution_source_var.set(native_source)
+            # The intent was lifted off the arguments in ``_plan_call`` and is
+            # not an argument (harness/intent.py rule 1), so a tool that needs
+            # the narration reads it here instead. Today that is ``browser``,
+            # which forwards it to the desktop host so the person watching the
+            # tab sees what the agent says it is doing. ALWAYS set, ``None``
+            # included: this site also serves a call nested under ``eval``, and
+            # a nested call with no intent of its own must not inherit the
+            # outer ``eval``'s. Published UNRESOLVED: redaction runs when a
+            # tool reads it, not here for every call of every tool, and it runs
+            # unconditionally then (not only under a one-turn lease, as the
+            # start event is) because that copy leaves the process.
+            narration_source = item.intent_source if item.intent_source is not None else item.intent
+            intent_token = CURRENT_TOOL_INTENT.set(
+                ToolNarration(
+                    narration_source, config.redact_tool_arguments or config.redact_tool_result
                 )
+                if narration_source is not None
+                else None
+            )
+            # Read NOW, per call, not once per loop run: a person's steer folded
+            # in at the previous tool boundary has already replaced it, and the
+            # next browser command is how the host learns of that.
+            # ONE read for token and start time together (``InputEpoch``).
+            epoch_token = CURRENT_INPUT_EPOCH.set(
+                config.input_epoch() if config.input_epoch is not None else InputEpoch()
+            )
+            # Claim only at the last host boundary, after approval and hooks.
+            # Avoid cold-importing ``guardrails.removals`` on the event loop when
+            # there are no pending removals and the module has never been loaded
+            # (an unloaded module's ``CURRENT_SETTLEMENT`` cannot hold an outer
+            # value that needs masking).
+            removal = None
+            settlement_var = None
+            removal_token = None
+            if pending_removals or "local_operator.guardrails.removals" in sys.modules:
+                from local_operator.guardrails.removals import (
+                    CURRENT_SETTLEMENT,
+                    Settlement,
+                    claim,
+                )
+
+                settlement_var = CURRENT_SETTLEMENT
+                if pending_removals and (receipt := claim(pending_removals)) is not None:
+                    removal = Settlement(
+                        lambda: _commit_guard_removals(
+                            receipt, pending_removals, item, execution_context, guard
+                        )
+                    )
+                removal_token = settlement_var.set(removal)
+            cwd_token = None
+            if item.eval_removal_cwd is not None:
+                from local_operator.tools.eval import REMOVAL_CWD
+
+                cwd_token = REMOVAL_CWD.set(item.eval_removal_cwd)
+            try:
+                if "local_operator.guard.work_runtime" in sys.modules:
+                    from local_operator.guard import _trace_recorder as _guard_tr
+                    from local_operator.guard import decisions as _guard_dec
+                    from local_operator.guard import work_runtime as _guard_rt
+
+                    with _guard_rt.trace_span(
+                        _guard_tr._SpanKind.TOOL_WORK,
+                        tool_class=_guard_dec.tool_class_of(tool.name),
+                    ):
+                        result = await tool.execute(
+                            call.id, item.args, signal, on_update, execution_context
+                        )
+                else:
+                    result = await tool.execute(
+                        call.id, item.args, signal, on_update, execution_context
+                    )
             finally:
+                if cwd_token is not None:
+                    from local_operator.tools.eval import REMOVAL_CWD
+
+                    REMOVAL_CWD.reset(cwd_token)
+                if settlement_var is not None and removal_token is not None:
+                    settlement_var.reset(removal_token)
+                # A nonzero exit can still remove some operands. An actual
+                # background job takes custody and settles after it stops.
+                if removal is not None and not removal.deferred:
+                    removal.finish()
                 native_source["executing"] = False
-                if execution_token is not None:
-                    EXECUTION_SOURCE.reset(execution_token)
+                CURRENT_INPUT_EPOCH.reset(epoch_token)
+                CURRENT_TOOL_INTENT.reset(intent_token)
+                if execution_source_var is not None and execution_token is not None:
+                    execution_source_var.reset(execution_token)
             if config.file_provenance is not None:
                 # The actual executor returned; synthetic/refused branches do
                 # not reach this boundary. Freeze before hooks/copies/queues.
@@ -7248,7 +7970,7 @@ class AgentLoop:
             # acknowledged it.
             aborted_at = time.monotonic()
             aborting = True
-            for task in tasks:
+            for task in list(tasks):
                 if not task.done():
                     task.cancel()
             # WAKE THE DRAIN. It is parked in ``queue.get()``, which the abort
@@ -7306,43 +8028,108 @@ class AgentLoop:
                     continue
                 runnable.append((slot, item))
 
-            pending = iter(enumerate(runnable))
+            from local_operator.scratchpad import scratchpad_dir_of
 
-            async def worker() -> None:
-                # A fixed number of workers refill immediately after completion.
-                # Batch waves would leave seven idle slots behind one slow read;
-                # one task per queued call would instead make memory unbounded.
-                # next() has no await, so each slot has exactly one owner.
-                for position, (slot, item) in pending:
-                    if signal is not None and signal.aborted:
+            tool_context = context.tool_context
+            batch_cwd = tool_context.cwd if tool_context is not None else None
+            batch_scratchpad = scratchpad_dir_of(tool_context)
+            waves = _partition_tool_waves(
+                runnable,
+                cwd=batch_cwd,
+                scratchpad_dir=batch_scratchpad,
+            )
+            coordinator_task: asyncio.Task[None] | None = None
+
+            def _skip_for_steering(skipped: Sequence[tuple[int, _PlannedCall]]) -> None:
+                skipped_calls: list[ToolCall] = []
+                for slot, item in skipped:
+                    park(
+                        slot,
+                        item,
+                        self._synthetic_result(
+                            item.call,
+                            SKIPPED_RESULT_TEXT,
+                            details={FAULT_KEY: FAULT_SKIPPED},
+                        ),
+                    )
+                    skipped_calls.append(item.call)
+                for frame in self._not_run_frames(
+                    skipped_calls,
+                    (
+                        _ONE_TURN_SECRET_SCRUB_ERROR
+                        if context.one_turn_secret_leases
+                        else SKIPPED_RESULT_TEXT
+                    ),
+                    kind=FAULT_SKIPPED,
+                    secret_active=bool(context.one_turn_secret_leases),
+                ):
+                    queue.put_nowait(frame)
+
+            async def run_waves() -> None:
+                # Execute dependency-ordered waves sequentially while preserving
+                # full bounded worker-pool concurrency inside each wave.
+                for wave_index, wave in enumerate(waves):
+                    if aborting or (signal is not None and signal.aborted):
                         break
                     if (
-                        position >= config.max_parallel_tools
+                        wave_index > 0
                         and config.interrupt_mode == "immediate"
                         and self._peek_steering(config)
                     ):
-                        park(
-                            slot,
-                            item,
-                            self._synthetic_result(
-                                item.call,
-                                SKIPPED_RESULT_TEXT,
-                                details={FAULT_KEY: FAULT_SKIPPED},
-                            ),
+                        _skip_for_steering(
+                            [entry for rem_wave in waves[wave_index:] for entry in rem_wave]
                         )
-                        continue
-                    if item.tool is not None and item.tool.interruptible and poll_interruptible:
-                        await interruptible_runner(slot, item)
-                    else:
-                        await runner(slot, item)
+                        break
 
-            tasks.extend(
-                asyncio.ensure_future(worker())
-                for _ in range(min(config.max_parallel_tools, len(runnable)))
-            )
-            # Started AFTER the runner tasks exist, so it can see all of them,
-            # and only when there is a signal to watch. An already-aborted
-            # signal is handled by the same path: ``wait()`` returns at once.
+                    pending: Iterator[tuple[int, tuple[int, _PlannedCall]]] = iter(enumerate(wave))
+
+                    async def worker(
+                        _pending: Iterator[tuple[int, tuple[int, _PlannedCall]]] = pending,
+                        _wave_index: int = wave_index,
+                    ) -> None:
+                        # A fixed number of workers refill immediately after completion
+                        # within a wave (no idle slots behind a slow read), while
+                        # inter-wave barriers wait for the preceding wave to settle.
+                        # next() has no await, so each slot has exactly one owner.
+                        for position, (slot, item) in _pending:
+                            if aborting or (signal is not None and signal.aborted):
+                                break
+                            if (
+                                (_wave_index > 0 or position >= config.max_parallel_tools)
+                                and config.interrupt_mode == "immediate"
+                                and self._peek_steering(config)
+                            ):
+                                _skip_for_steering([(slot, item)])
+                                continue
+                            if (
+                                item.tool is not None
+                                and item.tool.interruptible
+                                and poll_interruptible
+                            ):
+                                await interruptible_runner(slot, item)
+                            else:
+                                await runner(slot, item)
+
+                    wave_tasks = [
+                        asyncio.ensure_future(worker())
+                        for _ in range(min(config.max_parallel_tools, len(wave)))
+                    ]
+                    tasks.extend(wave_tasks)
+                    try:
+                        await asyncio.gather(*wave_tasks, return_exceptions=True)
+                    except asyncio.CancelledError:
+                        for wt in wave_tasks:
+                            if not wt.done():
+                                wt.cancel()
+                        raise
+
+            if waves:
+                coordinator_task = asyncio.ensure_future(run_waves())
+                tasks.append(coordinator_task)
+            # Started AFTER the coordinator task exists, so it can see it (and
+            # any active wave workers appended to ``tasks``), and only when
+            # there is a signal to watch. An already-aborted signal is handled
+            # by the same path: ``wait()`` returns at once.
             if signal is not None and tasks:
                 watcher = asyncio.ensure_future(abort_watcher())
 
@@ -7356,7 +8143,10 @@ class AgentLoop:
             # settled; the queue is FIFO, so everything the runners emitted is
             # already ahead of it and still drains in order.
             async def closer() -> None:
-                await asyncio.gather(*tasks, return_exceptions=True)
+                if coordinator_task is not None:
+                    await asyncio.gather(coordinator_task, return_exceptions=True)
+                if tasks:
+                    await asyncio.gather(*list(tasks), return_exceptions=True)
                 queue.put_nowait(_BATCH_DONE)
 
             close_task = asyncio.ensure_future(closer()) if tasks else None
@@ -7605,7 +8395,7 @@ class AgentLoop:
             if watcher is not None and not watcher.done():
                 watcher.cancel()
             # GeneratorExit / abort: never leave runner tasks behind.
-            for task in tasks:
+            for task in list(tasks):
                 if not task.done():
                     task.cancel()
             if aborting:
@@ -7619,13 +8409,13 @@ class AgentLoop:
                 # retrieves their exceptions so a raising cleanup cannot
                 # surface as an unobserved-task warning.
                 if tasks:
-                    detached = asyncio.gather(*tasks, return_exceptions=True)
+                    detached = asyncio.gather(*list(tasks), return_exceptions=True)
                     detached.add_done_callback(lambda task: task.exception())
                 if close_task is not None and not close_task.done():
                     close_task.cancel()
             else:
                 if tasks:
-                    await asyncio.gather(*tasks, return_exceptions=True)
+                    await asyncio.gather(*list(tasks), return_exceptions=True)
                 if close_task is not None:
                     if not close_task.done():
                         close_task.cancel()
@@ -7754,10 +8544,12 @@ class AgentLoop:
         """Run the guardrail checkpoint for one call; ``None`` means proceed.
 
         A fault INSIDE the guardrail fails closed for bash (the one tool whose
-        calls it classifies) and open for every other tool: refusing every
-        ``read`` because a user rule file is broken would be a harness outage,
-        while refusing a shell command the checkpoint could not vet is the
-        posture the incident asked for.
+        calls it classifies) and for a call that edits the guard's own policy
+        (``guardrails.policy.policy_hits``; also when that check itself raises),
+        and open for every other tool: refusing every ``read`` or ``write``
+        because a user rule file is broken would be a harness outage, while
+        refusing a shell command or a rule/hook edit the checkpoint could not
+        vet is the posture the incident asked for.
         """
         from local_operator.guardrails import check as guard_check
 
@@ -7765,7 +8557,21 @@ class AgentLoop:
         if tool is None:
             return None
         tool_context = context.tool_context
+        settings: Any = None
+        scratchpad: str | None = None
+        if tool.name in guard_check.FILE_DESTINATION_TOOLS:
+            # ``scratchpad://`` paths resolve through the pad, so the policy
+            # check needs the root the tool itself will use (set before the try:
+            # the fail-closed branch below reads it too).
+            from local_operator.scratchpad import scratchpad_dir_of
+
+            scratchpad = scratchpad_dir_of(tool_context)
+        eval_literals: list[str] = []
         try:
+            if tool.name == "eval" and isinstance(code := item.args.get("code"), str):
+                from local_operator.guardrails.removals import python_literals
+
+                eval_literals = python_literals(code)
             authorised = (
                 config.guard_override_authorised()
                 if config.guard_override_authorised is not None
@@ -7777,7 +8583,6 @@ class AgentLoop:
                 )
             settings = guard_check.read_settings(authorised=frozenset(authorised))
             env: Mapping[str, str] = {}
-            scratchpad: str | None = None
             forge_auth = None
             if tool.name == "bash":
                 from local_operator.tools.builtin import (
@@ -7790,8 +8595,43 @@ class AgentLoop:
                 # session's shell does (field report 2026-11-17, node-2).
                 forge_auth = bash_guard_forge_auth(tool_context)
             session_id = (tool_context.session_id if tool_context is not None else "") or ""
+            cwd = (tool_context.cwd if tool_context is not None else None) or os.getcwd()
+            hits: tuple[Any, ...] = ()
+            if tool.name != "bash":
+                hits = self._policy_hits(tool.name, item.args, cwd, settings, scratchpad)
+            eval_delete_paths: tuple[str, ...] = ()
+            eval_cwd_unverified = False
+            if eval_literals:
+                from local_operator.guardrails import provenance
+                from local_operator.tools.eval import removal_cwd
+
+                if any(not os.path.isabs(path) for path in eval_literals):
+                    item.eval_removal_cwd = await asyncio.to_thread(
+                        removal_cwd, tool_context, background=item.args.get("background") is True
+                    )
+                    eval_cwd_unverified = item.eval_removal_cwd is None or "chdir" in str(
+                        item.args.get("code", "")
+                    )
+                if not eval_cwd_unverified:
+                    eval_cwd = item.eval_removal_cwd[0] if item.eval_removal_cwd else cwd
+                    paths = [os.path.join(eval_cwd, path) for path in eval_literals]
+                    eval_delete_paths = await asyncio.to_thread(
+                        guard_check.eval_delete_ranking, paths, session_id
+                    )
+                    item.removal_paths.update(dict.fromkeys(paths, False))
+                    item.recursive_removals.update(paths)
+                    item.removal_paths.update(
+                        dict.fromkeys(
+                            await asyncio.to_thread(provenance.linked_worktrees_reached, paths)
+                            or (),
+                            True,
+                        )
+                    )
             operator = None
-            if tool.name == "bash":
+            # ``operator_brief`` scans up to 400 history rows: bash needs it for
+            # every call, a file/setting/eval call only when it touches the
+            # guard's own policy (the one judge that reads the operator's words).
+            if tool.name == "bash" or hits or eval_delete_paths:
                 from local_operator.guardrails.provenance import operator_brief
 
                 # Trusted operator rows only (direct messages, store-verified ask
@@ -7805,7 +8645,7 @@ class AgentLoop:
                     cited=(item.intent or "", command if isinstance(command, str) else ""),
                 )
             ctx = guard_check.CallContext(
-                cwd=(tool_context.cwd if tool_context is not None else None) or os.getcwd(),
+                cwd=cwd,
                 env=env,
                 scratchpad=scratchpad,
                 session_id=session_id,
@@ -7813,6 +8653,10 @@ class AgentLoop:
                 intent=item.intent or "",
                 operator=operator,
                 messages=context.messages if tool.name == "bash" else None,
+                eval_delete_paths=eval_delete_paths,
+                eval_cwd_unverified=eval_cwd_unverified,
+                removal_paths=item.removal_paths if tool.name == "bash" else None,
+                recursive_removals=item.recursive_removals if tool.name == "bash" else None,
                 forge_auth=forge_auth,
             )
             return await guard_check.check_tool_call(
@@ -7827,14 +8671,52 @@ class AgentLoop:
             raise
         except Exception:
             logger.error("guardrail checkpoint raised for %s", tool.name, exc_info=True)
-            if tool.name != "bash":
-                return None
+            if tool.name != "bash" and not eval_literals:
+                # Narrow on purpose: only a call that edits the guard's own
+                # policy, reaches for Radient Guard key material or a Guard
+                # consent route (guard-credential is pure and needs no setup,
+                # so a setup fault must not open it), or whose own check
+                # cannot be completed, closes.
+                try:
+                    cwd = (tool_context.cwd if tool_context is not None else None) or os.getcwd()
+                    if guard_check.guard_credential_hit(
+                        tool.name, item.args
+                    ) is None and not self._policy_hits(
+                        tool.name, item.args, cwd, settings, scratchpad
+                    ):
+                        return None
+                except Exception:  # noqa: BLE001 — an unanswerable check closes
+                    logger.error("guard-policy check raised for %s", tool.name, exc_info=True)
+            # The fail-closed refusal is a Guard decision too (L1 QA Q1, folded
+            # into L2a): record it as block/guard_error before returning it.
+            guard_check._record_decision(guard_check.GUARD_ERROR_RULE, "error", "block")
             return guard_check.GuardOutcome(
                 blocked=True,
                 text=f"{guard_check.BLOCK_MARKER} (error): the safety check failed, so this "
                 "command was not run. Ask the user how to proceed.",
                 rule="guardrail-error",
             )
+
+    @staticmethod
+    def _policy_hits(
+        tool_name: str, args: Any, cwd: str, settings: Any, scratchpad: str | None
+    ) -> tuple[Any, ...]:
+        """The guard-policy edits a non-bash call would make (``guardrails.policy``).
+
+        ``settings`` is ``None`` when ``read_settings`` itself raised: the rules
+        folder every install loads is then the only one this can name.
+        """
+        from local_operator.guardrails.policy import policy_hits
+        from local_operator.paths import config_dir
+
+        rules_dirs = settings.rules_dirs if settings is not None else (config_dir() / "rules",)
+        return policy_hits(
+            tool_name,
+            args if isinstance(args, Mapping) else {},
+            cwd=cwd,
+            rules_dirs=rules_dirs,
+            scratchpad=scratchpad,
+        )
 
     @staticmethod
     def _synthetic_result(
@@ -7863,6 +8745,9 @@ class AgentLoop:
         new_messages: list[AgentMessage],
         redact: Callable[[str], str] | None = None,
         file_provenance: Callable[[str, Any, Any], Awaitable[None]] | None = None,
+        *,
+        evidence_signal: AbortSignal | None = None,
+        condition_evidence: bool = False,
     ) -> None:
         for result in results:
             # Idempotent backstop for a path that skipped the runner's step:
@@ -7874,11 +8759,12 @@ class AgentLoop:
             # still text, so an image-only result is untouched and a genuinely
             # empty one still gets the placeholder it needs to serialize.
             if redact is not None:
+                args = _call_arguments(context, result.tool_call_id)
                 content = await self._redact_content(
                     content,
                     redact,
                     result.tool_name,
-                    _call_arguments(context, result.tool_call_id),
+                    args,
                     _session_cwd(context),
                     _exempt_source_verdict(context, result.tool_call_id),
                 )
@@ -7896,6 +8782,24 @@ class AgentLoop:
                     _session_cwd(context),
                     _exempt_source_verdict(context, result.tool_call_id),
                 )
+                if (
+                    condition_evidence
+                    and context.condition_public_evidence is not None
+                    and not context.one_turn_secret_run_active
+                    and not context.one_turn_secret_leases
+                    and not result.is_error
+                    # A result containing any newly masked value does not
+                    # belong to a public evidence scope, even after masking.
+                    and content == result.content
+                    and details == result.details
+                ):
+                    content = await context.condition_public_evidence(
+                        result.model_copy(update={"content": content, "details": details}),
+                        content,
+                        args,
+                        redact,
+                        evidence_signal,
+                    )
             # coerceToolResult: an empty tool result serializes as "" on
             # most wires and Anthropic REJECTS an empty ``is_error`` content
             # with a 400 — backfill one placeholder block. Image-only results

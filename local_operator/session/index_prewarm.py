@@ -60,8 +60,10 @@ rather than double-parsing. It is bounded by the replay cache's own entry bound
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
+import re
 import shutil
 import threading
 import time
@@ -69,6 +71,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 
+from local_operator.atomic_files import atomic_write_text
 from local_operator.session.cold_metadata import safe_metadata_path
 from local_operator.session.frontend_state import FRONTEND_CHECKPOINT_CUSTOM_TYPE
 from local_operator.session.replay_cache import (
@@ -80,14 +83,26 @@ from local_operator.session.replay_cache import (
 )
 from local_operator.session.spend import SESSION_SPEND_CUSTOM_TYPE
 from local_operator.session.tail_anchor import (
-    build_anchor,
+    NoAnchorPin,
+    build_anchor_settled,
+    pin_holds,
     preserve_selection_evidence,
     read_anchor,
     validate_anchor,
     write_anchor,
 )
 from local_operator.session.transcript import TRANSCRIPT_FILENAME
-from local_operator.session.transcript_index import probe_index, start_refresh
+from local_operator.session.transcript_index import (
+    _read_resume_head,
+    _sig_matches,
+    companion_first,
+    probe_index,
+    start_refresh,
+)
+
+#: Unpatched reference so :func:`sessions_needing_warm` uses the cheap head-only
+#: check in production while still honouring tests that monkeypatch ``probe_index``.
+_DEFAULT_PROBE_INDEX = probe_index
 
 if TYPE_CHECKING:
     # The return annotation of ``_cold_replay_key`` names it, so it must be BOUND for
@@ -124,6 +139,9 @@ PREWARM_MIN_FREE_BYTES = 2 * 1024**3
 #: threshold is a RATIO rather than an absolute number so the same rule reads the
 #: same on a 4-core laptop and a 14-core build host.
 PREWARM_MAX_LOAD_PER_CPU = 1.0
+#: Load per CPU at or above which even the single degraded-mode index warm slot
+#: is skipped so an already-saturated host does not hydrate a large journal.
+PREWARM_HARD_LOAD_PER_CPU = 4.0
 
 #: Journals whose anchor question was SETTLED in this process, as
 #: ``{session directory: (inode, size)}``.
@@ -142,6 +160,31 @@ PREWARM_MAX_LOAD_PER_CPU = 1.0
 #: the settlement — the write path appends or replaces, never rewrites in place, so
 #: this is a limit of the instrument rather than a case a writer reaches.
 _NO_ANCHOR_NEEDED: dict[str, tuple[int, int]] = {}
+
+#: Where the DURABLE half of that settlement lives:
+#: ``<config>/cache/prewarm_settled/<session>.json``, one small record per journal.
+#:
+#: WHY IT EXISTS (#4362 QA, observation O1). ``_NO_ANCHOR_NEEDED`` dies with the
+#: process, so after every serve start the selector re-picked the newest journals
+#: that carry a checkpoint row — and ``warm_index_cache`` then hydrated each one's
+#: whole transcript index (~1.2 ms of GIL-held CPU per journal MB; the operator's
+#: newest journals are 174-827 MB) exactly while the operator starts clicking. The
+#: record is keyed and validated like the cold-replay records beside it
+#: (``cold_metadata``: one file per session under ``cache/``, atomically replaced,
+#: any doubt is a miss): it holds a :class:`~local_operator.session.tail_anchor.
+#: NoAnchorPin` and is honoured only while ``tail_anchor.pin_holds`` accepts it.
+#:
+#: A CACHE DIRECTORY, NOT A SESSION SIDECAR, on purpose: session directories carry
+#: allow-lists (``network.sync``'s move manifest, ``retention``'s bookkeeping set)
+#: that every new file there must join, and this record is meaningless on another
+#: device anyway (it pins an inode). Losing it costs one re-scan, never an answer.
+SETTLED_DIRNAME = "prewarm_settled"
+
+#: Schema of a settled record; any other value is a miss.
+_SETTLED_SCHEMA = 1
+
+#: The id allow-list ``cold_metadata`` applies before an id becomes a path.
+_SETTLED_STEM = re.compile(r"[A-Za-z0-9_-]{1,128}")
 
 #: Single-flight guard for the anchor write, keyed by session directory.
 #:
@@ -219,6 +262,15 @@ def pace_reason(*, load: float | None = None) -> str | None:
     return None
 
 
+def _index_head_ready(root: str | Path, session_id: str, journal_stat: os.stat_result) -> bool:
+    """Head-only currency check (no full ``.snapshot`` JSON decode)."""
+    head = _read_resume_head(root, session_id)
+    if head is None:
+        return False
+    sig, _scan, _generation, _size = head
+    return _sig_matches(sig, journal_stat)
+
+
 def sessions_needing_warm(root: str | Path, *, limit: int = PREWARM_JOURNALS) -> list[str]:
     """The ``limit`` most recently modified journals that owe this job something.
 
@@ -243,28 +295,40 @@ def sessions_needing_warm(root: str | Path, *, limit: int = PREWARM_JOURNALS) ->
     A journal with no ``transcript.jsonl`` is not a candidate, and neither is a
     directory this process cannot read: both are skipped rather than reported.
     """
+    from local_operator.session import compression
+
     sessions_dir = Path(root) / "sessions"
+    journals: list[tuple[float, str, os.stat_result]] = []
     try:
-        entries = list(sessions_dir.iterdir())
+        with os.scandir(sessions_dir) as it:
+            for entry in it:
+                try:
+                    if not entry.is_dir():
+                        continue
+                    observed = compression.observe_transcript_source(
+                        Path(entry.path), plain_only=True
+                    )
+                except OSError:
+                    continue
+                if observed is None:
+                    continue
+                _name, st = observed
+                journals.append((st.st_mtime, entry.name, st))
     except OSError:
         return []
-    journals: list[tuple[float, str]] = []
-    for entry in entries:
-        if _is_archived(entry):
-            continue
-        try:
-            stat = (entry / TRANSCRIPT_FILENAME).stat()
-        except OSError:
-            continue
-        journals.append((stat.st_mtime, entry.name))
-    journals.sort(reverse=True)
+    journals.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    use_head_only = probe_index is _DEFAULT_PROBE_INDEX
     candidates: list[str] = []
-    for _mtime, session_id in journals:
+    for _mtime, session_id, st in journals:
         if len(candidates) >= limit:
             break
         needs = False
         try:
-            needs = probe_index(root, session_id).state != "ready"
+            needs = (
+                not _index_head_ready(root, session_id, st)
+                if use_head_only
+                else probe_index(root, session_id).state != "ready"
+            )
         except Exception:  # noqa: BLE001 — fall through to the anchor test
             logger.debug("index prewarm: probe failed for %s", session_id, exc_info=True)
         if not needs and not _anchor_current(sessions_dir / session_id):
@@ -296,31 +360,42 @@ def sessions_needing_replay(root: str | Path, *, limit: int = PREWARM_REPLAYS) -
     SYNCHRONOUS and it stats/keys every journal, so its caller runs it in a thread
     (``asyncio.to_thread``), for the reason :func:`sessions_needing_warm` states.
     """
-    sessions_dir = Path(root) / "sessions"
+    from local_operator.resume import is_user_session_origin, session_origin
+    from local_operator.session import compression
+
+    root_path = Path(root)
+    sessions_dir = root_path / "sessions"
+    service = _service_session_ids(root_path)
+    journals: list[tuple[float, str]] = []
     try:
-        entries = list(sessions_dir.iterdir())
+        with os.scandir(sessions_dir) as it:
+            for entry in it:
+                if entry.name in service:
+                    continue
+                try:
+                    if not entry.is_dir():
+                        continue
+                    observed = compression.observe_transcript_source(
+                        Path(entry.path), plain_only=True
+                    )
+                except OSError:
+                    continue
+                if observed is None:
+                    continue
+                journals.append((observed[1].st_mtime, entry.name))
     except OSError:
         return []
-    # THE SAME POPULATION AS THE MODEL WARM (PR #3009 review MAJOR-1), through
-    # the ONE predicate both selectors share. Without it the newest journal on a
-    # booted store is the daemon's own (Aida, the Librarian, written at boot), and
-    # a loaded host cuts this pass to one journal — so the one replay, and the cold
-    # record it files, went to a session nobody opens. Applied BEFORE the limit,
-    # and the RAM-cache skip below stays per entry: ``_newest_journals`` cuts to
-    # ``limit`` first, so reusing it would let journals this process already holds
-    # spend the budget.
-    service = _service_session_ids(Path(root))
-    journals: list[tuple[float, str]] = []
-    for entry in entries:
-        mtime = _user_journal_mtime(entry, service)
-        if mtime is not None:
-            journals.append((mtime, entry.name))
+    # Sort newest-first BEFORE reading origin.json so we only inspect origins
+    # until ``limit`` eligible uncached user conversations are collected.
     journals.sort(reverse=True)
     candidates: list[str] = []
     for _mtime, session_id in journals:
         if len(candidates) >= limit:
             break
-        key = _cold_replay_key(sessions_dir / session_id)
+        entry_dir = sessions_dir / session_id
+        if not is_user_session_origin(session_origin(entry_dir)):
+            continue
+        key = _cold_replay_key(entry_dir)
         if key is not None and cached_replay(key) is None:
             candidates.append(session_id)
     return candidates
@@ -441,12 +516,139 @@ def _anchor_current(directory: Path) -> bool:
         # Asked and answered in this process: this journal needs no sidecar (see
         # ``_NO_ANCHOR_NEEDED``). Without this the degraded pass spins on it forever.
         return True
+    if _settled_on_disk(directory) and _companion_answers(directory.parent.parent, directory.name):
+        # Asked and answered by an EARLIER process, and the pin still holds (see
+        # ``SETTLED_DIRNAME``): without this every serve start re-selected it and
+        # hydrated an index its open path no longer reads. COMPANION-FIRST ONLY,
+        # deliberately: a smaller journal's open reads the RESIDENT index first,
+        # so the per-start warm it gets by being re-selected is the warm the queue
+        # exists for, and it stays exactly as it was.
+        #
+        # AND ONLY WHILE THE COMPANION READS ``ready`` (PR #4398 QA, Q1). The
+        # record settles the ANCHOR question; it says nothing about the companion
+        # the open path actually reads. A companion that is missing or names
+        # another derivation (a read-model ``SCHEMA`` bump renames every one, a
+        # serve stopped before ``_publish_when_idle``, a pruned or failed publish)
+        # would otherwise never be rebuilt at boot, and the first click would pay
+        # the whole resident hydration. Falling through re-selects the journal, and
+        # ``warm_index_cache``'s own ``_companion_answers`` check then refreshes it.
+        # ``_companion_answers`` is itself size-gated (``companion_first``), and
+        # the selector runs on a worker thread, so its head read is allowed here.
+        return True
     if _rewritten_since_record(directory, stat):
         return False
     anchor = read_anchor(directory)
     if anchor is None:
         return False
     return anchor.checkpoint_absent and anchor.inode == stat.st_ino and anchor.size == stat.st_size
+
+
+def _settled_path(directory: Path) -> Path | None:
+    """The durable settlement record for the journal in ``directory``, or ``None``.
+
+    ``directory`` is ``<config>/sessions/<id>``, so the config dir is two levels up;
+    an id that cannot name a file has no record (and is simply re-asked).
+    """
+    if not _SETTLED_STEM.fullmatch(directory.name):
+        return None
+    return directory.parent.parent / "cache" / SETTLED_DIRNAME / f"{directory.name}.json"
+
+
+def settled_record_path(config_dir: str | Path, session_id: str) -> Path | None:
+    """The settlement record a session id names, for ``cleanup._drop_session_sidecars``.
+
+    The record lives under ``cache/``, outside the session directory, so removing
+    the directory never took it (PR #4398 review, m1); the remover clears it by
+    this name. ``None`` for an id the stem allow-list refuses, which never had one.
+    """
+    return _settled_path(Path(config_dir) / "sessions" / session_id)
+
+
+def _settled_on_disk(directory: Path) -> bool:
+    """Whether a persisted :class:`NoAnchorPin` still settles this journal.
+
+    A miss for every doubt — absent, unreadable, another schema, another reason, or
+    a pin ``tail_anchor.pin_holds`` refuses (replaced, shrunk, regrown over the
+    pinned row, or rewritten in place at the same size). A miss only means the
+    journal is asked again, which is the pre-record behaviour.
+    """
+    path = _settled_path(directory)
+    if path is None:
+        return False
+    try:
+        with path.open(encoding="utf-8") as handle:
+            recorded_ns = os.fstat(handle.fileno()).st_mtime_ns
+            raw = json.load(handle)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(raw, dict) or raw.get("schema") != _SETTLED_SCHEMA:
+        return False
+    inode, size, digest, reason = (raw.get(k) for k in ("inode", "size", "tail_digest", "reason"))
+    if type(inode) is not int or type(size) is not int:
+        return False
+    if not isinstance(digest, str) or not isinstance(reason, str):
+        return False
+    return pin_holds(directory, NoAnchorPin(inode, size, digest, reason), recorded_ns=recorded_ns)
+
+
+def _write_settled(directory: Path, pin: NoAnchorPin) -> bool:
+    """Persist ``pin`` atomically (PID-suffixed temp + ``os.replace``); never raises.
+
+    The same idiom ``cold_metadata.write_cold_metadata`` uses: two processes that
+    settle one journal each write a whole document, and the later one wins.
+    """
+    path = _settled_path(directory)
+    if path is None:
+        return False
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(
+            path,
+            json.dumps(
+                {
+                    "schema": _SETTLED_SCHEMA,
+                    "inode": pin.inode,
+                    "size": pin.size,
+                    "tail_digest": pin.tail_digest,
+                    "reason": pin.reason,
+                }
+            ),
+            hidden=True,
+        )
+        return True
+    except OSError:
+        # The writer has already removed its own temp.
+        logger.debug("prewarm settlement not written for %s", directory, exc_info=True)
+        return False
+
+
+def _companion_answers(root: str | Path, session_id: str) -> bool:
+    """Whether the open path answers this journal from its companion, unhydrated.
+
+    WHY THE WARM SKIPS THESE (#4362 QA, observation O1). Since #4362 a journal at
+    or above ``transcript_index.COMPANION_FIRST_MIN_BYTES`` opens from the
+    persisted read-model companion and no longer arms a resident hydration, so a
+    warm that hydrates it buys the open nothing and costs ~1.2 ms of GIL-held serve
+    CPU per journal MB plus the index's RSS — seconds on the operator's 174-827 MB
+    journals, at boot, beside the first sidebar clicks.
+
+    ONLY A ``ready`` COMPANION COUNTS: ``index_read_model.header`` reads the cached
+    index's head and one stat of the journal, and answers ``ready`` only when the
+    companion for THAT derivation exists and the journal has not moved since. A
+    missing or stale companion keeps the warm, because then the refresh is real
+    catch-up work that publishes the companion the next open (and the next start)
+    reads. Below the line nothing changes: small journals still warm resident.
+    WORKER-THREAD ONLY (a file read).
+    """
+    from local_operator.session import index_read_model
+
+    if not companion_first(root, session_id):
+        return False
+    try:
+        return index_read_model.header(root, session_id).state == "ready"
+    except Exception:  # noqa: BLE001 — an unreadable companion means "warm as before"
+        logger.debug("index prewarm: companion check failed for %s", session_id, exc_info=True)
+        return False
 
 
 def _rewritten_since_record(directory: Path, journal: os.stat_result) -> bool:
@@ -519,10 +721,19 @@ async def warm_index_cache(root: str | Path, *, limit: int = PREWARM_JOURNALS) -
     # DEGRADED MODE: a host that is already busy gets ONE journal this pass instead
     # of a refused queue, and the pass after it — the next core start, or a request
     # that asks for its own session (:func:`start_session_warm`) — can do one more.
-    already_busy = pace_reason()
-    if already_busy is not None:
-        candidates = candidates[:1]
-        logger.debug("index prewarm degraded (%s): one journal this pass", already_busy)
+    measured_load = load_per_cpu()
+    if measured_load is not None and measured_load >= PREWARM_HARD_LOAD_PER_CPU:
+        candidates = []
+        logger.debug(
+            "index prewarm skipped degraded slot (load: %.2f per CPU >= %.1f)",
+            measured_load,
+            PREWARM_HARD_LOAD_PER_CPU,
+        )
+    else:
+        already_busy = pace_reason(load=measured_load)
+        if already_busy is not None:
+            candidates = candidates[:1]
+            logger.debug("index prewarm degraded (%s): one journal this pass", already_busy)
     started = 0
     for position, session_id in enumerate(candidates):
         # AFTER the first, not before it: the degraded pass is allowed the one
@@ -535,6 +746,12 @@ async def warm_index_cache(root: str | Path, *, limit: int = PREWARM_JOURNALS) -
             await asyncio.to_thread(write_tail_anchor, root, session_id)
         except Exception:  # noqa: BLE001 — an unwritable anchor is a slower read, not a failure
             logger.debug("tail anchor not written for %s", session_id, exc_info=True)
+        if await asyncio.to_thread(_companion_answers, root, session_id):
+            # The anchor half above still ran (cheap, and persisted); only the
+            # whole-index hydration is skipped — see ``_companion_answers``.
+            logger.debug("index prewarm: %s served by its companion; no hydration", session_id)
+            await asyncio.sleep(0)
+            continue
         try:
             task, was_started = start_refresh(root, session_id)
             await task
@@ -699,6 +916,22 @@ def write_tail_anchor(root: str | Path, session_id: str) -> bool:
     whether a NEW record was written.
     """
     directory = Path(root) / "sessions" / session_id
+    # The durable record exists only for companion-first journals (PR #4398 review,
+    # m1/m2): below that line the selector never honours it, so writing one costs a
+    # file per checkpointed session for nothing, and reading one would skip the
+    # scan on a size the record does not describe. One stat; the same gate
+    # ``_anchor_current`` applies through ``_companion_answers``.
+    durable = companion_first(root, session_id)
+    if durable and _settled_on_disk(directory):
+        # Settled by an earlier pass and still pinned: nothing to prove, and the
+        # backward scan below is the cost the record exists to skip. Mirrored into
+        # the in-process record so the selector's F11 rule holds for this process.
+        try:
+            stat = (directory / TRANSCRIPT_FILENAME).stat()
+        except OSError:
+            return False
+        _NO_ANCHOR_NEEDED[str(directory)] = (stat.st_ino, stat.st_size)
+        return False
     if validate_anchor(directory, read_anchor(directory)) is not None:
         try:
             journal = (directory / TRANSCRIPT_FILENAME).stat()
@@ -719,8 +952,13 @@ def write_tail_anchor(root: str | Path, session_id: str) -> bool:
             return False
         _ANCHOR_IN_FLIGHT.add(key)
     try:
-        anchor = build_anchor(directory)
+        anchor, pin = build_anchor_settled(directory)
         if anchor is None:
+            if pin is not None and durable:
+                # DURABLE when the reason survives any append (``NoAnchorPin``):
+                # the next serve start reads this instead of re-selecting the
+                # journal. The in-process record below still covers the rest.
+                _write_settled(directory, pin)
             # SETTLE IT (F11): ``build_anchor`` returns None for a journal that
             # already carries the checkpoint row (nothing to prove) or cannot be
             # described at all. Either way there is nothing to write, and recording
@@ -828,23 +1066,42 @@ def _newest_journals(root: str | Path, *, limit: int) -> list[str]:
     Excluded: archived journals; any session whose ``origin.json`` is not a
     user origin (``resume.is_user_session_origin``, THE visibility rule the
     pickers use — subagents, agent shells, configuration runs); and the
-    service sessions named by their own state files — all through
-    :func:`_user_journal_mtime`, the predicate the replay warm shares.
+    service sessions named by their own state files — sorted by mtime BEFORE
+    reading ``origin.json`` so only the top user candidates are opened.
     """
-    root = Path(root)
-    sessions_dir = root / "sessions"
+    from local_operator.resume import is_user_session_origin, session_origin
+    from local_operator.session import compression
+
+    root_path = Path(root)
+    sessions_dir = root_path / "sessions"
+    service = _service_session_ids(root_path)
+    journals: list[tuple[float, str]] = []
     try:
-        entries = list(sessions_dir.iterdir())
+        with os.scandir(sessions_dir) as it:
+            for entry in it:
+                if entry.name in service:
+                    continue
+                try:
+                    if not entry.is_dir():
+                        continue
+                    observed = compression.observe_transcript_source(
+                        Path(entry.path), plain_only=True
+                    )
+                except OSError:
+                    continue
+                if observed is None:
+                    continue
+                journals.append((observed[1].st_mtime, entry.name))
     except OSError:
         return []
-    service = _service_session_ids(root)
-    journals: list[tuple[float, str]] = []
-    for entry in entries:
-        mtime = _user_journal_mtime(entry, service)
-        if mtime is not None:
-            journals.append((mtime, entry.name))
     journals.sort(reverse=True)
-    return [session_id for _mtime, session_id in journals[:limit]]
+    picked: list[str] = []
+    for _mtime, session_id in journals:
+        if len(picked) >= limit:
+            break
+        if is_user_session_origin(session_origin(sessions_dir / session_id)):
+            picked.append(session_id)
+    return picked
 
 
 def _resolve_model(root: str | Path, session_id: str) -> bool:

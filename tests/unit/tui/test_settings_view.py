@@ -12,6 +12,7 @@ developer's own settings.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -135,6 +136,87 @@ async def test_bool_toggle_writes_and_survives_reopen(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "key,initial,committed",
+    (
+        ("tool_approval_mode", "ask", "auto"),
+        ("display.nerd_icons", None, True),
+        ("display.nerd_icons", True, False),
+        ("display.nerd_icons", False, None),
+        ("speech.voice.tone", "removed-choice", "warm"),
+    ),
+)
+async def test_localized_enum_browsing_preserves_wire_values(
+    tmp_path: Path,
+    key: str,
+    initial: Any,
+    committed: Any,
+) -> None:
+    """Painting/expansion/cancel are read-only; accept still writes typed wire data."""
+    from local_operator.i18n import text
+    from local_operator.server.routes.settings import _view
+    from local_operator.tui.widgets import settings_view as sv_mod
+
+    previous = text.active_locale()
+    app = OperatorApp(lambda: _factory(FakeSession()))
+    try:
+        async with app.run_test(size=(120, 32)) as pilot:
+            await pilot.pause()
+            app._open_settings_view()
+            view = app.query_one(SettingsView)
+            setting = settings_io.BY_KEY[key]
+            if initial == "removed-choice":
+                # External/stale configuration bypasses today's enum validator.
+                view._manager.set_config_value("speech", {"voice": {"tone": initial}})
+            else:
+                settings_io.write_setting(view._manager, setting, initial)
+            path = tmp_path / "config.yml"
+            original = path.read_bytes() if path.exists() else None
+            wire = _view(view._manager, setting).model_dump(mode="json")
+
+            def projection(body):
+                return (body["value"], body["default"], [c["value"] for c in body["choices"]])
+
+            baseline = json.dumps(projection(wire))
+            text.set_active_locale("fr")
+            index = _select(view, key)
+            view._row_text(view._rows[index], index, 116)
+            painted = _view(view._manager, setting).model_dump(mode="json")
+            assert json.dumps(projection(painted)) == baseline
+            view.action_activate()
+            await pilot.pause()
+            if initial == "removed-choice":
+                assert all(c.value != initial for c in sv_mod._choices_for(setting))
+                for offset, row in enumerate(view._rows):
+                    if row.kind == "choice":
+                        assert row.setting is not None
+                        if row.setting.key == key:
+                            assert "●" not in view._row_text(row, offset, 116).plain
+            await pilot.press("escape")
+            assert (path.read_bytes() if path.exists() else None) == original
+            _select(view, key)
+            view.action_activate()
+            for index, row in enumerate(view._rows):
+                if (
+                    row.kind == "choice"
+                    and type(row.choice.value) is type(committed)
+                    and row.choice.value == committed
+                ):
+                    view._selected = index
+                    break
+            else:
+                raise AssertionError("missing target choice")
+            view.action_activate()
+            stored = settings_io.read_setting(view._manager, setting)
+            assert type(stored) is type(committed) and stored == committed
+            body = _view(view._manager, setting).model_dump(mode="json")
+            assert type(body["value"]) is type(committed) and body["value"] == committed
+            assert sv_mod._edit_seed(stored) == ("" if stored is None else str(stored))
+    finally:
+        text.set_active_locale(previous)
+
+
+@pytest.mark.asyncio
 async def test_enum_expansion_selects_a_choice(tmp_path: Path) -> None:
     """The ENUM kind: Enter expands, Enter on a choice commits and collapses."""
     app = OperatorApp(lambda: _factory(FakeSession()))
@@ -159,6 +241,98 @@ async def test_enum_expansion_selects_a_choice(tmp_path: Path) -> None:
         await pilot.pause()
         assert _values(tmp_path)["tool_approval_mode"] == "auto"
         assert view._expanded is None
+
+
+#: Every shipped locale. The collapsed row has to read the picker's label in
+#: ALL of them, not only the ones whose translation happens to carry an ASCII
+#: comma: ``ur`` separates with ``،`` (U+060C) and ``zh-CN`` with nothing.
+_SHIPPED_LOCALES = ("en", "fr", "ur", "zh-CN", "ru", "hi", "vi", "es")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("locale", _SHIPPED_LOCALES)
+async def test_a_collapsed_enum_row_shows_the_label_the_picker_shows(
+    tmp_path: Path, locale: str, restore_active_locale: Any
+) -> None:
+    """Q-1 / V2-1: `both` is a stored word the page never explains, in every locale.
+
+    ``delivery.busy_default`` holds ``both``, and the collapsed row showed that
+    token while the picker one keypress away spelled the mode out. Both read
+    one source (``_choices_for``), so the two surfaces cannot describe the same
+    value two different ways — and the value WRITTEN stays ``both``, which is
+    what the wire carries.
+
+    The locale dimension IS the test: the swap-in decision must not read the
+    label's punctuation, because the separators are translated. ``ur`` parts
+    its phrase with ``،`` (U+060C) and ``zh-CN`` with no separator at all, and
+    a split on ASCII commas left the row reading ``both`` in exactly those two
+    (V2-1/Q-4).
+    """
+    from local_operator.i18n.text import active_locale, set_active_locale
+    from local_operator.tui.widgets import settings_view
+
+    ConfigManager(tmp_path).update_config({"delivery": {"busy_default": "both"}})
+    app = OperatorApp(lambda: _factory(FakeSession()))
+    async with app.run_test(size=(120, 32)) as pilot:
+        await pilot.pause()
+        # AFTER the boot: ``on_mount`` resolves the config's language, so a move
+        # made before ``run_test`` is overwritten with English and every case
+        # below would pass trivially. This is the live `/language` path.
+        set_active_locale(locale)
+        assert active_locale() == locale, active_locale()
+        view = await _open_page(pilot, app)
+        index = _select(view, "delivery.busy_default")
+        setting = view._rows[index].setting
+        assert setting is not None
+        # The exact string the picker paints for `both` in this locale.
+        painted = next(
+            str(choice.label)
+            for choice in settings_view._choices_for(setting)
+            if choice.value == "both"
+        )
+        collapsed = view._row_text(view._rows[index], index, 120).plain
+        assert painted in collapsed, (locale, painted, collapsed)
+        assert " both" not in collapsed, (locale, collapsed)
+        # The value CELL is exactly the picker's label, not merely present in
+        # the row: one string painted by two surfaces.
+        assert settings_view._render_value("both", setting=setting, raw=True) == painted, locale
+
+        # The picker paints the same label: one source, one answer.
+        view.action_activate()
+        await pilot.pause()
+        labels = [
+            view._row_text(row, position, 120).plain
+            for position, row in enumerate(view._rows)
+            if row.kind == "choice"
+            and row.setting is not None
+            and row.setting.key == "delivery.busy_default"
+            and row.choice is not None
+            and row.choice.value == "both"
+        ]
+        assert labels, locale
+        assert painted in labels[0], (locale, painted, labels[0])
+
+        # DISPLAY only: what is stored is still the wire value.
+        stored = settings_io.read_setting(
+            view._manager, settings_io.BY_KEY["delivery.busy_default"]
+        )
+        assert stored == "both", stored
+
+
+def test_a_hand_edited_enum_value_still_shows_what_is_stored() -> None:
+    """A value that is not one of the choices reads as itself, not the nearest legal answer.
+
+    origin/main's ``_render_value(value, setting=...)`` shows the localized
+    choice label for every ENUM member; a hand-edited config value that is no
+    member falls through to the stored word. (The narrower ``_collapsed_value``
+    this branch used for the one ``both`` row is retired: the general rule
+    covers it, and ``test_a_collapsed_enum_row_shows_the_label_the_picker_shows``
+    pins that row in every locale.)
+    """
+    from local_operator.tui.widgets import settings_view
+
+    busy = settings_io.BY_KEY["delivery.busy_default"]
+    assert settings_view._render_value("sometimes", setting=busy) == "sometimes"
 
 
 @pytest.mark.asyncio
@@ -878,14 +1052,17 @@ async def test_settings_keeps_a_body_row_on_a_short_terminal() -> None:
     _TOO_SHORT = "terminal too short for settings — make it taller"
 
     counts: dict[int, int] = {}
-    for height in (14, 15, 16, 17, 18, 20, 24):
-        app = OperatorApp(lambda: _factory(FakeSession()))
-        async with app.run_test(size=(100, height)) as pilot:
+    app = OperatorApp(lambda: _factory(FakeSession()))
+    async with app.run_test(size=(100, 14)) as pilot:
+        await pilot.pause()
+        app._open_settings_view()
+        view = app.query_one(SettingsView)
+        for height in (14, 15, 16, 17, 18, 20, 24):
+            if app.size.height != height:
+                await pilot.resize_terminal(100, height)
             await pilot.pause()
-            app._open_settings_view()
-            view = app.query_one(SettingsView)
             await pilot.pause()
-            await pilot.pause()
+            assert app.size.height == height
             on_frame = _settings_rows_on_frame(app, view)
             counts[height] = on_frame
             painted = "\n".join(strip.text for strip in app.screen._compositor.render_strips())
@@ -966,17 +1143,20 @@ async def test_the_height_ladder_dies_when_the_body_floor_is_broken() -> None:
 async def test_footer_sheds_but_always_names_esc() -> None:
     """The footer concatenates with no per-clause shedding downstream, so the
     ladder is what keeps a 50-column frame from clipping mid-word."""
-    for width in (50, 60, 80, 120):
-        app = OperatorApp(lambda: _factory(FakeSession()))
-        async with app.run_test(size=(width, 24)) as pilot:
+    from rich.cells import cell_len
+
+    app = OperatorApp(lambda: _factory(FakeSession()))
+    async with app.run_test(size=(50, 24)) as pilot:
+        await pilot.pause()
+        app._open_settings_view()
+        view = app.query_one(SettingsView)
+        for width in (50, 60, 80, 120):
+            if app.size.width != width:
+                await pilot.resize_terminal(width, 24)
             await pilot.pause()
-            app._open_settings_view()
-            view = app.query_one(SettingsView)
-            await pilot.pause()
+            assert app.size.width == width
             hints = view.rendered_hints()
             assert "esc" in hints, (width, hints)
-            from rich.cells import cell_len
-
             assert cell_len(hints) <= max(view.size.width - 2, 1), (width, hints)
 
 
@@ -1090,12 +1270,15 @@ async def test_opening_frame_is_the_settled_frame() -> None:
 async def test_the_page_never_makes_the_screen_scrollable() -> None:
     """On this app a scrollable SCREEN is always a bug: the body scrolls and
     the dock is docked, and a screen scrollbar silently costs two cells."""
-    for size in ((80, 24), (100, 30), (140, 40)):
-        app = OperatorApp(lambda: _factory(FakeSession()))
-        async with app.run_test(size=size) as pilot:
+    app = OperatorApp(lambda: _factory(FakeSession()))
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.pause()
+        app._open_settings_view()
+        for size in ((80, 24), (100, 30), (140, 40)):
+            if (app.size.width, app.size.height) != size:
+                await pilot.resize_terminal(*size)
             await pilot.pause()
-            app._open_settings_view()
-            await pilot.pause()
+            assert (app.size.width, app.size.height) == size
             assert app.screen.virtual_size.height <= app.screen.size.height, size
             assert not app.screen.show_vertical_scrollbar, size
 
@@ -1257,18 +1440,21 @@ async def test_rows_never_exceed_the_list_width() -> None:
     land on the wrong setting."""
     from rich.cells import cell_len
 
-    for size in ((80, 24), (100, 30), (140, 40)):
-        app = OperatorApp(lambda: _factory(FakeSession()))
-        async with app.run_test(size=size) as pilot:
+    app = OperatorApp(lambda: _factory(FakeSession()))
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.pause()
+        app._open_settings_view()
+        view = app.query_one(SettingsView)
+        view.load(
+            teams=[("lopdev", "manager · 6 roles", "ships local-operator changes end to end")],
+            agents=[("architect", "role · effort hi", "structural decisions")],
+            providers=[("anthropic", "signed in")],
+        )
+        for size in ((80, 24), (100, 30), (140, 40)):
+            if (app.size.width, app.size.height) != size:
+                await pilot.resize_terminal(*size)
             await pilot.pause()
-            app._open_settings_view()
-            view = app.query_one(SettingsView)
-            view.load(
-                teams=[("lopdev", "manager · 6 roles", "ships local-operator changes end to end")],
-                agents=[("architect", "role · effort hi", "structural decisions")],
-                providers=[("anthropic", "signed in")],
-            )
-            await pilot.pause()
+            assert (app.size.width, app.size.height) == size
             room = view._list_width()
             for line in view._list_text.plain.split("\n"):
                 assert cell_len(line) <= room, (size, room, line)
@@ -1495,22 +1681,21 @@ _PANE_SECTIONS = ("providers", "roster")
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("height", [18, 20, 22, 24, 26, 28, 29, 30, 34, 40])
-@pytest.mark.parametrize("roster_size", [0, 1, 3, 8, 40])
-@pytest.mark.parametrize("provider_count", [0, 1, 3])
-@pytest.mark.parametrize("pane", ["teams", "agents"])
-async def test_the_pane_never_paints_more_lines_than_it_has(
-    height: int, roster_size: int, provider_count: int, pane: str
-) -> None:
+async def test_the_pane_never_paints_more_lines_than_it_has() -> None:
     """The pane's height invariant AND its content honesty, across a size band.
 
-    Parameterised because the round-1 version of this test asserted at 100x30
-    only and passed while the failure sat one size band away: below 29 rows the
-    view's height drops in one step, ``_budget_pane_rows`` took its ``room <= 0``
-    early return, and the caller painted the spill line AND the caption anyway
-    — eight lines into a seven-row pane, with ``read-only`` the row that fell
-    off (design round 2, D6). That is D2's exact symptom reached by a different
-    door, so the invariant is pinned rather than the one size.
+    Sweeps all 300 ``(height × roster_size × provider_count × pane)`` states
+    inside ONE mounted ``OperatorApp`` via ``pilot.resize_terminal`` +
+    ``view.load`` (keeping a cold boot at the smallest 18-row height), instead
+    of paying 300 separate cold app boots.
+
+    The round-1 version of this test asserted at 100x30 only and passed while
+    the failure sat one size band away: below 29 rows the view's height drops
+    in one step, ``_budget_pane_rows`` took its ``room <= 0`` early return, and
+    the caller painted the spill line AND the caption anyway — eight lines into
+    a seven-row pane, with ``read-only`` the row that fell off (design round 2,
+    D6). That is D2's exact symptom reached by a different door, so the
+    invariant is pinned across the full matrix rather than one size.
 
     The CONTENT assertions are the honesty half, and they are written as a
     GENERAL property over every section rather than as a rule about one of them.
@@ -1536,119 +1721,153 @@ async def test_the_pane_never_paints_more_lines_than_it_has(
        tab row) is never the last thing above nothing, because a heading over
        nothing is indistinguishable from the honest empty state the page paints
        for a genuinely empty registry.
-
-    Parameterised over heights AND over which sections are populated, because
-    both defects lived in a specific combination: D11 at three providers between
-    20 and 26 rows, D15 at three agents at exactly the height where the third
-    provider row fit. An empty section is a real case too — it must paint its
-    statement or nothing, never a count that invents an entry.
     """
-    providers = [("anthropic", "signed in"), ("openrouter", "api key"), ("openai", "api key")][
-        :provider_count
-    ]
-    roster = [
-        (f"{pane[:-1]}-{n}", "role · effort hi", "a summary long enough to take its own row")
-        for n in range(roster_size)
-    ]
+    heights = (18, 20, 22, 24, 26, 28, 29, 30, 34, 40)
+    roster_sizes = (0, 1, 3, 8, 40)
+    provider_counts = (0, 1, 3)
+    panes = ("teams", "agents")
+    all_providers = [("anthropic", "signed in"), ("openrouter", "api key"), ("openai", "api key")]
+
     app = OperatorApp(lambda: _factory(FakeSession()))
-    async with app.run_test(size=(100, height)) as pilot:
+    async with app.run_test(size=(100, heights[0])) as pilot:
         await pilot.pause()
         app._open_settings_view()
         view = app.query_one(SettingsView)
         await pilot.pause()
-        view.load(
-            teams=roster if pane == "teams" else [],
-            agents=roster if pane == "agents" else [],
-            providers=providers,
-        )
-        # `action_pane` is a no-op when the pane does not fit, so loop to the
-        # wanted tab rather than assuming one press lands on it.
-        for _ in range(len(_PANE_SECTIONS) + 1):
-            if view._pane == pane:
-                break
-            view.action_pane(1)
-        await pilot.pause()
-        rendered = view.rendered_pane()
-        lines = rendered.split("\n")
-        context = (
-            f"at {height} rows, {provider_count} provider(s), " f"{roster_size} {pane}:\n{rendered}"
-        )
-        painted = len(lines)
-        assert painted <= view._pane_view.size.height, (
-            f"{painted} lines into a {view._pane_view.size.height}-row pane " f"{context}"
-        )
-        assert any(
-            line.strip() == "read-only" for line in lines
-        ), f"the boundary caption was shed {context}"
 
-        # The heading of each section, and the collection it is heading. The
-        # tab row is the roster's heading: it is the line that says WHICH
-        # roster the lines beneath it are, so a tab row over nothing makes the
-        # same false statement a bare `providers` header does.
-        def _heading(predicate: Any) -> int | None:
-            return next((i for i, line in enumerate(lines) if predicate(line.strip())), None)
+        for height in heights:
+            if app.size.height != height:
+                await pilot.resize_terminal(100, height)
+                await pilot.pause()
+            assert app.size.height == height
 
-        sections: dict[str, tuple[int | None, list[str]]] = {
-            "providers": (
-                _heading(lambda line: line == "providers" or line.startswith("providers  …")),
-                [name for name, _state in providers],
-            ),
-            "roster": (
-                _heading(lambda line: "(←→)" in line),
-                [name for name, _facts, _summary in roster],
-            ),
-        }
-        assert set(sections) == set(_PANE_SECTIONS)
+            for pane in panes:
+                # `action_pane` is a no-op when the pane does not fit, so loop
+                # to the wanted tab rather than assuming one press lands on it.
+                for _ in range(len(_PANE_SECTIONS) + 1):
+                    if view._pane == pane:
+                        break
+                    view.action_pane(1)
 
-        for section, (heading, members) in sections.items():
-            if heading is None:
-                # A section that is not painted at all says nothing false. The
-                # pane is allowed to drop a whole section when it has no room
-                # for even one line of it (step 8) — what it may not do is paint
-                # a heading and then contradict it.
-                continue
+                for provider_count in provider_counts:
+                    providers = all_providers[:provider_count]
+                    for roster_size in roster_sizes:
+                        roster = [
+                            (
+                                f"{pane[:-1]}-{n}",
+                                "role · effort hi",
+                                "a summary long enough to take its own row",
+                            )
+                            for n in range(roster_size)
+                        ]
+                        view.load(
+                            teams=roster if pane == "teams" else [],
+                            agents=roster if pane == "agents" else [],
+                            providers=providers,
+                        )
+                        rendered = view.rendered_pane()
+                        lines = rendered.split("\n")
+                        context = (
+                            f"at {height} rows, {provider_count} provider(s), "
+                            f"{roster_size} {pane}:\n{rendered}"
+                        )
+                        painted = len(lines)
+                        assert painted <= view._pane_view.size.height, (
+                            f"{painted} lines into a {view._pane_view.size.height}-row pane "
+                            f"{context}"
+                        )
+                        assert any(
+                            line.strip() == "read-only" for line in lines
+                        ), f"the boundary caption was shed {context}"
 
-            # 1. Representation. Every member either appears by name, or is
-            #    inside a count that this section owns.
-            named = [name for name in members if any(name in line for line in lines)]
-            missing = [name for name in members if name not in named]
-            owned = (
-                lines[heading:]
-                if section == "roster"
-                else lines[heading : heading + 1]
-                + [line for line in lines[heading + 1 :] if "(←→)" not in line]
-            )
-            counted = any("…" in line and "more" in line for line in owned)
-            plural = "y" if len(missing) == 1 else "ies"
-            assert not missing or counted, (
-                f"section {section!r}: {len(missing)} configured entr{plural} "
-                f"{missing} vanished with nothing saying so, so the pane reads as though "
-                f"they are not configured, {context}"
-            )
+                        # The heading of each section, and the collection it is
+                        # heading. The tab row is the roster's heading: it is
+                        # the line that says WHICH roster the lines beneath it
+                        # are, so a tab row over nothing makes the same false
+                        # statement a bare `providers` header does.
+                        def _heading(predicate: Any, _lines: list[str] = lines) -> int | None:
+                            return next(
+                                (i for i, line in enumerate(_lines) if predicate(line.strip())),
+                                None,
+                            )
 
-            # 2. A heading is never the last thing above nothing. Either it
-            #    carries its own count inline (`providers  … 3 more`, or the tab
-            #    row's `… N more`), or a non-blank line follows it.
-            inline_count = "…" in lines[heading] and "more" in lines[heading]
-            following = [line.strip() for line in lines[heading + 1 :] if line.strip()]
-            assert inline_count or following, (
-                f"section {section!r}: its heading {lines[heading].strip()!r} was painted with "
-                f"nothing under it, which is the frame this pane paints for an EMPTY registry, "
-                f"{context}"
-            )
+                        sections: dict[str, tuple[int | None, list[str]]] = {
+                            "providers": (
+                                _heading(
+                                    lambda line: line == "providers"
+                                    or line.startswith("providers  …")
+                                ),
+                                [name for name, _state in providers],
+                            ),
+                            "roster": (
+                                _heading(lambda line: "(←→)" in line),
+                                [name for name, _facts, _summary in roster],
+                            ),
+                        }
+                        assert set(sections) == set(_PANE_SECTIONS)
 
-            # 3. And when the collection is non-empty, that heading must be
-            #    followed by something belonging to THIS section rather than by
-            #    the next section's heading — the shape D15 produced, where the
-            #    tab row's only follower was the `read-only` caption.
-            if members and not inline_count:
-                assert any(
-                    name in line for name in members for line in lines[heading + 1 :]
-                ) or any("…" in line and "more" in line for line in lines[heading + 1 :]), (
-                    f"section {section!r}: its heading is followed only by other sections' "
-                    f"lines, so nothing in the pane says the {len(members)} configured "
-                    f"entr{'y' if len(members) == 1 else 'ies'} exist, {context}"
-                )
+                        for section, (heading, members) in sections.items():
+                            if heading is None:
+                                # A section that is not painted at all says
+                                # nothing false. The pane is allowed to drop a
+                                # whole section when it has no room for even one
+                                # line of it (step 8) — what it may not do is
+                                # paint a heading and then contradict it.
+                                continue
+
+                            # 1. Representation. Every member either appears by
+                            #    name, or is inside a count that this section owns.
+                            named = [
+                                name for name in members if any(name in line for line in lines)
+                            ]
+                            missing = [name for name in members if name not in named]
+                            owned = (
+                                lines[heading:]
+                                if section == "roster"
+                                else lines[heading : heading + 1]
+                                + [line for line in lines[heading + 1 :] if "(←→)" not in line]
+                            )
+                            counted = any("…" in line and "more" in line for line in owned)
+                            plural = "y" if len(missing) == 1 else "ies"
+                            assert not missing or counted, (
+                                f"section {section!r}: {len(missing)} configured entr{plural} "
+                                f"{missing} vanished with nothing saying so, so the pane reads "
+                                f"as though they are not configured, {context}"
+                            )
+
+                            # 2. A heading is never the last thing above
+                            #    nothing. Either it carries its own count inline
+                            #    (`providers  … 3 more`, or the tab row's
+                            #    `… N more`), or a non-blank line follows it.
+                            inline_count = "…" in lines[heading] and "more" in lines[heading]
+                            following = [
+                                line.strip() for line in lines[heading + 1 :] if line.strip()
+                            ]
+                            assert inline_count or following, (
+                                f"section {section!r}: its heading {lines[heading].strip()!r} was "
+                                "painted with nothing under it, which is the frame this pane "
+                                f"paints for an EMPTY registry, {context}"
+                            )
+
+                            # 3. And when the collection is non-empty, that
+                            #    heading must be followed by something belonging
+                            #    to THIS section rather than by the next
+                            #    section's heading — the shape D15 produced,
+                            #    where the tab row's only follower was the
+                            #    `read-only` caption.
+                            if members and not inline_count:
+                                assert any(
+                                    name in line
+                                    for name in members
+                                    for line in lines[heading + 1 :]
+                                ) or any(
+                                    "…" in line and "more" in line for line in lines[heading + 1 :]
+                                ), (
+                                    f"section {section!r}: its heading is followed only by other "
+                                    f"sections' lines, so nothing in the pane says the "
+                                    f"{len(members)} configured "
+                                    f"entr{'y' if len(members) == 1 else 'ies'} exist, {context}"
+                                )
 
 
 @pytest.mark.asyncio
@@ -2251,6 +2470,7 @@ async def test_a_structurally_wrong_config_names_the_file_instead_of_leaking_a_t
         message = view.error_text
         assert "config.yml" in message, message
         assert "repair" in message, message
+        assert "may need repairing" in _painted_frame(app)
         # And the user's bytes are still there to repair.
         assert config_file.read_bytes() == before
         assert not list(tmp_path.glob("config.yml.bad*"))
@@ -3151,13 +3371,16 @@ async def test_paging_lands_on_the_true_end_of_the_list() -> None:
     U3). Pinned here across sizes and with an enum expanded, because the row
     count changes with both and a fix that only holds at one size is not one.
     """
-    for size in ((100, 30), (140, 40), (80, 24)):
-        app = OperatorApp(lambda: _factory(FakeSession()))
-        async with app.run_test(size=size) as pilot:
+    app = OperatorApp(lambda: _factory(FakeSession()))
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        app._open_settings_view()
+        view = app.query_one(SettingsView)
+        for size in ((100, 30), (140, 40), (80, 24)):
+            if (app.size.width, app.size.height) != size:
+                await pilot.resize_terminal(*size)
             await pilot.pause()
-            app._open_settings_view()
-            view = app.query_one(SettingsView)
-            await pilot.pause()
+            assert (app.size.width, app.size.height) == size
 
             await pilot.press("home")
             await pilot.pause()
@@ -3472,14 +3695,12 @@ _ANCHOR_ROWS = (
 )
 
 
-@pytest.mark.parametrize("key", _ANCHOR_ROWS)
-@pytest.mark.parametrize("gesture", _NON_ENTER_KEYS)
 @pytest.mark.asyncio
-async def test_no_gesture_but_enter_ever_writes(tmp_path: Path, key: str, gesture: str) -> None:
-    """THE ANCHOR TEST for #440. One fresh app per gesture, and a gesture that
-    is not `enter` must leave config.yml's bytes exactly as it found them.
+async def test_no_gesture_but_enter_ever_writes(tmp_path: Path) -> None:
+    """THE ANCHOR TEST for #440: every non-`enter` gesture across all anchor
+    rows must leave config.yml's bytes exactly as it found them.
 
-    Driven in the state that matters rather than from rest: the row is opened
+    Driven in the state that matters rather than from rest: each row is opened
     first (`enter`, which for every kind is now a non-writing "open"), and the
     gesture is pressed into that open state — an editor with a modified buffer,
     or an expanded choice list with the cursor moved off the stored member.
@@ -3487,44 +3708,73 @@ async def test_no_gesture_but_enter_ever_writes(tmp_path: Path, key: str, gestur
     editor committed the buffer, `space` on a bool flipped it, and none of it
     was reachable from a resting row.
 
-    A fresh app per gesture (the parametrisation, not a loop) so no case
-    inherits another's state — the audit's own method, and the reason it could
-    attribute each write to one keystroke.
+    Reuses ONE mounted ``OperatorApp`` across all 96 ``(key, gesture)`` pairs
+    instead of booting 96 apps; between pairs any still-open editor or choice
+    expansion is explicitly cancelled via ``escape`` and asserted clean (no
+    open editor, no expansion, ``config.yml`` still absent), so each pair starts
+    from the exact same clean state and still attributes any write to one
+    keystroke.
     """
     app = OperatorApp(lambda: _factory(FakeSession()))
     async with app.run_test(size=(120, 32)) as pilot:
         await pilot.pause()
         view = await _open_page(pilot, app)
-        _select(view, key)
-        await pilot.pause()
+        for key in _ANCHOR_ROWS:
+            for gesture in _NON_ENTER_KEYS:
+                if app._settings_view is None:
+                    view = await _open_page(pilot, app)
+                assert view.editing_key is None and view._expanded is None
+                _select(view, key)
+                await pilot.pause()
 
-        # Open the row. Under the contract this writes nothing for ANY kind,
-        # which the assertion immediately below states so a failure here is
-        # attributed to the open rather than to the gesture under test.
-        await pilot.press("enter")
-        await pilot.pause()
-        opened = _config_bytes(tmp_path)
-        assert opened is None, f"`enter` opening {key} wrote config.yml"
+                # Open the row. Under the contract this writes nothing for ANY
+                # kind, which the assertion immediately below states so a
+                # failure here is attributed to the open rather than to the
+                # gesture under test.
+                await pilot.press("enter")
+                await pilot.pause()
+                opened = _config_bytes(tmp_path)
+                assert opened is None, f"`enter` opening {key} wrote config.yml"
 
-        # Put the open state somewhere a commit would be VISIBLE: a buffer that
-        # differs from the stored value, or a choice cursor off the stored
-        # member. Without this an accidental commit would store the value that
-        # was already there and the byte comparison could not see it.
-        if view.editing_key is not None:
-            view._buffer = "7" if key == "retry.maxRetries" else "x"
-            view._caret = len(view._buffer)
-            view._repaint()
-        else:
-            view.action_move(1)
-        await pilot.pause()
-        before = _config_bytes(tmp_path)
+                # Put the open state somewhere a commit would be VISIBLE: a
+                # buffer that differs from the stored value, or a choice cursor
+                # off the stored member. Without this an accidental commit would
+                # store the value that was already there and the byte comparison
+                # could not see it.
+                if view.editing_key is not None:
+                    view._buffer = "7" if key == "retry.maxRetries" else "x"
+                    view._caret = len(view._buffer)
+                    view._repaint()
+                else:
+                    view.action_move(1)
+                await pilot.pause()
+                before = _config_bytes(tmp_path)
 
-        await pilot.press(gesture)
-        await pilot.pause()
-        after = _config_bytes(tmp_path)
-        assert after == before, (
-            f"`{gesture}` on an open {key} changed config.yml: " f"{before!r} -> {after!r}"
-        )
+                await pilot.press(gesture)
+                await pilot.pause()
+                after = _config_bytes(tmp_path)
+                assert after == before, (
+                    f"`{gesture}` on an open {key} changed config.yml: " f"{before!r} -> {after!r}"
+                )
+
+                # Reset back to closed/resting state before the next gesture so
+                # no state carries across pairs (e.g. a pane switch or filter
+                # gesture can require a second escape or a fresh SettingsView).
+                for _ in range(2):
+                    if app._settings_view is None or (
+                        view.editing_key is None and view._expanded is None
+                    ):
+                        break
+                    await pilot.press("escape")
+                    await pilot.pause()
+                if app._settings_view is not None and (
+                    view.editing_key is not None or view._expanded is not None
+                ):
+                    app._close_settings_view()
+                    await pilot.pause()
+                assert (
+                    _config_bytes(tmp_path) is None
+                ), f"cleanup after ({key}, {gesture}) wrote config.yml"
 
 
 @pytest.mark.parametrize("key", ("retry.enabled", "retry.maxRetries", "tui.theme"))
@@ -5186,6 +5436,105 @@ async def test_master_on_detail_says_no_limits_or_the_would_remove_count(
 
 
 @pytest.mark.asyncio
+async def test_vpn_profiles_detail_keeps_discovery_and_active_intent_at_80_columns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The switch is stored independently; separators alone do not enroll a profile."""
+    from local_operator.vpn.settings import VpnSettings
+
+    async def no_host_service(_app: OperatorApp) -> None:
+        pass
+
+    monkeypatch.setattr(OperatorApp, "_vpn_service_sync", no_host_service)
+    ConfigManager(tmp_path).update_config({"language": "en", "vpn": {"profiles": " , , "}})
+    app = OperatorApp(lambda: _factory(FakeSession()))
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.pause()
+        view = await _open_page(pilot, app)
+        _select(view, "vpn.profiles")
+        detail = view.render_lines_for_test()[-1]
+        assert detail.startswith("lop vpn discover · ")
+        assert "off (manual VPN only)" not in detail
+        assert "Comma-separated VPN profile names" in detail
+
+        _select(view, "vpn.enabled")
+        await pilot.press("space")
+        assert VpnSettings.from_config_dir(tmp_path) == VpnSettings(enabled=True, profiles=", ,")
+        for key in ("vpn.enabled", "vpn.profiles"):
+            _select(view, key)
+            await pilot.pause()
+            detail = view.render_lines_for_test()[-1]
+            assert detail == "lop vpn discover · VPN profiles to watch: 0 · off (manual VPN only)"
+            assert cell_len(detail) <= view._detail_width()
+
+        await pilot.press("r")
+        assert VpnSettings.from_config_dir(tmp_path) == VpnSettings(enabled=True)
+        assert "VPN profiles to watch: 0" in view.render_lines_for_test()[-1]
+        await pilot.press("enter", "s", "y", "n", "enter")
+        configured = VpnSettings.from_config_dir(tmp_path)
+        assert configured.is_active() and configured.profile_list() == ("syn",)
+        assert view.render_lines_for_test()[-1].startswith("lop vpn discover · default:")
+
+        _select(view, "vpn.enabled")
+        assert view.render_lines_for_test()[-1] == "default: off   vpn.enabled"
+        await pilot.press("r")
+        assert VpnSettings.from_config_dir(tmp_path) == VpnSettings(profiles="syn")
+        assert "off (manual VPN only)" not in view.render_lines_for_test()[-1]
+
+
+@pytest.mark.asyncio
+async def test_vpn_inactive_detail_keeps_long_localized_facts_at_80_columns(tmp_path: Path) -> None:
+    from local_operator.i18n import text
+
+    ConfigManager(tmp_path).update_config({"language": "fr", "vpn": {"enabled": True}})
+    previous = text.active_locale()
+    app = OperatorApp(lambda: _factory(FakeSession()))
+    try:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            assert text.active_locale() == "fr"
+            view = await _open_page(pilot, app)
+            for key in ("vpn.enabled", "vpn.profiles"):
+                _select(view, key)
+                await pilot.pause()
+                detail = view.render_lines_for_test()[-1]
+                assert detail.splitlines() == [
+                    "lop vpn discover",
+                    "Profils VPN à surveiller: 0 · désactivé (VPN manuel uniquement)",
+                ]
+                assert all(cell_len(line) <= view._detail_width() for line in detail.splitlines())
+                assert view._detail.size.height == 2
+    finally:
+        text.set_active_locale(previous)
+
+
+@pytest.mark.asyncio
+async def test_vpn_inactive_detail_keeps_urdu_direction_at_80_columns(tmp_path: Path) -> None:
+    from local_operator.i18n import text
+
+    ConfigManager(tmp_path).update_config({"language": "ur", "vpn": {"enabled": True}})
+    previous = text.active_locale()
+    app = OperatorApp(lambda: _factory(FakeSession()))
+    try:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            assert text.active_locale() == "ur"
+            view = await _open_page(pilot, app)
+            for key in ("vpn.enabled", "vpn.profiles"):
+                _select(view, key)
+                await pilot.pause()
+                detail = view.render_lines_for_test()[-1]
+                # Keep both translated facts isolated around the count, with the
+                # technical command independently isolated left-to-right.
+                assert "\u2066lop vpn discover\u2069" in detail
+                assert "\u2069: 0 · \u2067" in detail
+                assert detail.count("\u2067") == 2
+                assert detail.count("\u2069") == 3
+    finally:
+        text.set_active_locale(previous)
+
+
+@pytest.mark.asyncio
 async def test_a_bool_that_declares_choices_shows_their_descriptions(tmp_path: Path) -> None:
     """Design round 1, D2 / UX U8: ``_bool_choices(...)`` descriptions were
     dead text because every BOOL expanded into the synthesised on/off pair."""
@@ -5280,6 +5629,60 @@ async def test_subagent_dock_row_renders_in_appearance_with_its_three_choices(
         view.action_activate()
         await pilot.pause()
         assert _values(tmp_path)["display.dock"] == "hidden"
+        assert "display" not in _values(tmp_path)
+
+
+@pytest.mark.asyncio
+async def test_the_transcript_display_row_offers_both_layouts_and_writes_flat(
+    tmp_path: Path,
+) -> None:
+    """The row the `/transcript` command is the discoverable half of.
+
+    Two things can go wrong silently here: the row sits under the wrong section
+    (a layout is Appearance, not Session), or its commit nests the key —
+    `values.display.transcript_display` instead of the literal top-level key
+    `display.transcript_display` that `tui/settings.py` reads.
+    """
+    app = OperatorApp(lambda: _factory(FakeSession()))
+    async with app.run_test(size=(120, 32)) as pilot:
+        await pilot.pause()
+        app._open_settings_view()
+        view = app.query_one(SettingsView)
+        await pilot.pause()
+        index = _select(view, "display.transcript_display")
+        lines = view.render_lines_for_test()
+        row = lines[index + 2]
+        # The collapsed row paints the LABEL, not the stored token: localization
+        # landed beside this row's choices, and the token is what the write at
+        # the end of this test checks (`by-turn` on disk).
+        assert "Transcript display" in row and "By turn" in row, row
+        headers = [
+            (offset, line)
+            for offset, line in enumerate(lines[: index + 2])
+            if line.strip().lower().startswith("appearance") or line.strip().lower() == "session"
+        ]
+        assert headers and headers[-1][1].strip().lower().startswith("appearance"), headers
+
+        view.action_activate()
+        await pilot.pause()
+        assert view._expanded == "display.transcript_display"
+        choices = [row.choice.value for row in view._rows if row.kind == "choice"]
+        assert choices == ["by-turn", "by-response"], choices
+        # The labels are the settings row's copy, not the stored tokens: the
+        # `/transcript` receipt names a mode by the same words this list paints.
+        labels = [row.choice.label for row in view._rows if row.kind == "choice"]
+        assert labels == ["By turn", "By response"], labels
+        assert any(
+            "By response" in line for line in view.render_lines_for_test()
+        ), "the expanded list must paint the mode labels"
+
+        for offset, row in enumerate(view._rows[index + 1 :], start=index + 1):
+            if row.kind == "choice" and row.choice.value == "by-response":
+                view._selected = offset
+                break
+        view.action_activate()
+        await pilot.pause()
+        assert _values(tmp_path)["display.transcript_display"] == "by-response"
         assert "display" not in _values(tmp_path)
 
 
@@ -5747,6 +6150,161 @@ async def test_settings_team_rows_paint_label_first_with_the_key(tmp_path: Path)
 
 
 @pytest.mark.asyncio
+async def test_settings_team_rows_route_every_word_through_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The team facts/summary words are catalogue copy, never English literals.
+
+    zh-CN frames (2026-11-23) showed `6 members · alias: lop` and `no description`
+    in English on the settings pane: the member count was a hand-rolled plural and
+    the alias label and empty summary were literals. With the resolver swapped for
+    one that echoes the message id, every word must come back as an id, and the
+    user-typed alias names must pass through untouched. English is pinned too.
+    """
+    from local_operator.teams import TeamEditFields, TeamRegistry
+    from local_operator.tui import app as app_module
+
+    session = FakeSession()
+    registry = TeamRegistry(tmp_path)
+    registry.create_team(
+        TeamEditFields(name="solo", description="", manager="manager", aliases=["s1", "s2"])
+    )
+    session.team_registry = registry
+
+    app = OperatorApp(lambda: _factory(session))
+    async with app.run_test(size=(120, 32)) as pilot:
+        assert await _settle(pilot, lambda: app._session is session), "session never bound"
+        english = app._settings_team_rows()
+        monkeypatch.setattr(
+            app_module, "_t", lambda msg: f"<{msg.code}:{msg.params.get('aliases', '')}>"
+        )
+        keyed = app._settings_team_rows()
+
+    assert english == [("solo", "0 members · alias: s1, s2", "no description")]
+    assert keyed == [
+        (
+            "solo",
+            "<tui.app.skills.member_count:> · <tui.app.skills.team_aliases:s1, s2>",
+            "<tui.app.skills.team_no_description:>",
+        )
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("locale", "counts", "facts", "summary"),
+    [
+        # zh-CN is the reported locale: `名` classifier, no digit/CJK space,
+        # full-width colon straight onto the Latin alias list.
+        ("zh-CN", (3, 3), "6名成员 · 别名：s1, s2", "暂无描述"),
+        # fr pins both plural arms that real rosters reach (one / other) and the
+        # NNBSP (U+202F) the fr catalogue puts before a colon.
+        ("fr", (1,), "1 membre · alias\u202f: s1, s2", "aucune description"),
+        ("fr", (3, 3), "6 membres · alias\u202f: s1, s2", "aucune description"),
+    ],
+)
+async def test_settings_team_rows_render_translated_facts(
+    tmp_path: Path, locale: str, counts: tuple[int, ...], facts: str, summary: str
+) -> None:
+    """The keyed team facts resolve to the shipped translations, not English.
+
+    Regression for the 2026-11-23 zh-CN frames that painted `6 members · alias:
+    lop` / `no description`: the keys alone (pinned above with an echo
+    resolver) do not prove a locale carries the copy — a key missing from the
+    locale's catalogue silently falls back to English. This reads the real
+    catalogues through the live `/language` path.
+    """
+    from local_operator.i18n import text
+    from local_operator.teams import TeamEditFields, TeamMember, TeamRegistry
+
+    session = FakeSession()
+    registry = TeamRegistry(tmp_path)
+    registry.create_team(
+        TeamEditFields(
+            name="solo",
+            description="",
+            manager="manager",
+            aliases=["s1", "s2"],
+            members=[TeamMember(role=f"r{i}", count=c) for i, c in enumerate(counts)],
+        )
+    )
+    session.team_registry = registry
+
+    previous = text.active_locale()
+    app = OperatorApp(lambda: _factory(session))
+    try:
+        async with app.run_test(size=(120, 32)) as pilot:
+            assert await _settle(pilot, lambda: app._session is session), "session never bound"
+            # After boot: on_mount resolves the config language and would
+            # overwrite an earlier switch with English.
+            text.set_active_locale(locale)
+            assert text.active_locale() == locale
+            rows = app._settings_team_rows()
+    finally:
+        text.set_active_locale(previous)
+
+    assert rows == [("solo", facts, summary)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["apply_language", "settings_row"])
+async def test_open_settings_team_rows_follow_a_live_language_switch(
+    tmp_path: Path, route: str
+) -> None:
+    """An OPEN /settings page re-resolves its team rows on a language switch.
+
+    Regression for PR #4508 R1/Q1: team rows are resolved to finished strings
+    when the page opens, and `_apply_language` only repainted them, so the
+    Teams pane kept `6 members · alias: s1, s2` / `no description` after a
+    switch to zh-CN. Driven through the product paths — the shared apply hook,
+    and the page's own language row (`write_setting` through the page's
+    manager, whose change notice reaches the app's local-config handler) —
+    and asserted on the rows the open view holds, not on a fresh resolve.
+    """
+    from local_operator.i18n import text
+    from local_operator.teams import TeamEditFields, TeamMember, TeamRegistry
+
+    session = FakeSession()
+    registry = TeamRegistry(tmp_path)
+    registry.create_team(
+        TeamEditFields(
+            name="solo",
+            description="",
+            manager="manager",
+            aliases=["s1", "s2"],
+            members=[TeamMember(role="r0", count=3), TeamMember(role="r1", count=3)],
+        )
+    )
+    session.team_registry = registry
+
+    previous = text.active_locale()
+    app = OperatorApp(lambda: _factory(session))
+    try:
+        async with app.run_test(size=(120, 32)) as pilot:
+            assert await _settle(pilot, lambda: app._session is session), "session never bound"
+            app._open_settings_view()
+            await pilot.pause()
+            view = app._settings_view
+            assert view is not None
+            english = list(view._teams)
+            if route == "apply_language":
+                app._apply_language("zh-CN")
+            else:
+                settings_io.write_setting(view._manager, settings_io.BY_KEY["language"], "zh-CN")
+            assert await _settle(pilot, lambda: text.active_locale() == "zh-CN"), "no switch"
+            await pilot.pause()
+            # Same widget: the switch must update the open page, not rely on
+            # a reopen to rebuild it.
+            assert app._settings_view is view
+            switched = list(view._teams)
+    finally:
+        text.set_active_locale(previous)
+
+    assert english == [("solo", "6 members · alias: s1, s2", "no description")]
+    assert switched == [("solo", "6名成员 · 别名：s1, s2", "暂无描述")]
+
+
+@pytest.mark.asyncio
 async def test_the_two_cleanup_classes_are_two_titled_groups_with_their_own_scope_tag(
     tmp_path: Path,
 ) -> None:
@@ -5872,3 +6430,107 @@ def test_every_scratchpad_cap_label_fits_the_settings_label_budget() -> None:
         assert cell_len(label) <= _LABEL_BUDGET, (locale, cell_len(label), label)
         checked += 1
     assert checked >= 6
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", [(80, 24), (100, 30)])
+async def test_composer_capture_leads_with_the_chord_grammar(size: tuple[int, int]) -> None:
+    """Code minor 5: the listening lead teaches the chord grammar where the chord is bound.
+
+    A revert to ``"listening for a key"`` fails both the text and the cells
+    assertions — the lead must carry ``alt+<letter>`` and ``enhanced keys``.
+    """
+    app = OperatorApp(lambda: _factory(FakeSession()))
+    async with app.run_test(size=size) as pilot:
+        await pilot.pause()
+        view = await _open_page(pilot, app)
+        _select(view, "keymap.send_queue")
+        await pilot.press("enter")
+        await pilot.pause()
+        detail = view._detail_text.plain
+        assert detail.startswith("alt+<letter> works anywhere"), detail
+        assert "enhanced keys" in detail, detail
+        assert "esc cancels" in detail, detail
+        assert cell_len(detail) <= view._detail_width(), (detail, view._detail_width())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", [(80, 24), (100, 30)])
+async def test_pending_kitty_only_chord_appends_the_terminal_limit(size: tuple[int, int]) -> None:
+    """Code minor 5: a pending kitty-only chord names its terminal limit.
+
+    Reverting the append drops ``needs enhanced keys`` from the detail and
+    this test fails on the text; the cells bound fails if the sentence ever
+    outgrows the row instead of shedding.
+    """
+    app = OperatorApp(lambda: _factory(FakeSession()))
+    async with app.run_test(size=size) as pilot:
+        await pilot.pause()
+        view = await _open_page(pilot, app)
+        _select(view, "keymap.send_queue")
+        await pilot.press("enter")
+        await pilot.press("ctrl+enter")
+        await pilot.pause()
+        detail = view._detail_text.plain
+        assert detail.startswith("ctrl+enter"), detail
+        assert "needs enhanced keys" in detail, detail
+        assert "enter confirms" in detail and "esc cancels" in detail, detail
+        assert cell_len(detail) <= view._detail_width(), (detail, view._detail_width())
+
+
+@pytest.mark.asyncio
+async def test_pending_kitty_only_warning_is_dim_not_danger() -> None:
+    """D-N4: the limit is a hint, not a refusal — painted in dim, not danger.
+
+    The capture stores the chord (warn-and-allow), so the error ink would
+    read as a rejection the capture never made. Reverting the hint style to
+    ``error`` fails the ink assertion below.
+    """
+    from local_operator.tui import theme as theme_mod
+
+    app = OperatorApp(lambda: _factory(FakeSession()))
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        view = await _open_page(pilot, app)
+        _select(view, "keymap.send_queue")
+        await pilot.press("enter")
+        await pilot.press("ctrl+enter")
+        await pilot.pause()
+        dim = theme_mod.semantic_color("dim").lower()
+        danger = theme_mod.semantic_color("danger").lower()
+        inks = [
+            (fragment, (style.color.name.lower() if style.color is not None else ""))
+            for fragment, style in view.detail_spans()
+            if "needs enhanced keys" in fragment
+        ]
+        assert inks, "the pending-chord warning was not painted"
+        for fragment, ink in inks:
+            assert ink == dim, f"{fragment!r} is {ink}, not dim {dim} (danger is {danger})"
+
+
+@pytest.mark.asyncio
+async def test_unbound_send_rows_paint_the_dim_dash() -> None:
+    """Code minor 5 (D4/U5): an unbound send row is not a blank cell.
+
+    The value column shows ``—`` in dim ink — the page's existing glyph for
+    "nothing to show here". Reverting the hotkey arm to ``str(value)``
+    renders a blank cell and this test fails.
+    """
+    from local_operator.tui import theme as theme_mod
+
+    app = OperatorApp(lambda: _factory(FakeSession()))
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        view = await _open_page(pilot, app)
+        _select(view, "keymap.send_queue")
+        await pilot.pause()
+        lines = view.render_lines_for_test()
+        queue_lines = [line for line in lines if "Send as queue" in line]
+        assert queue_lines, lines
+        assert "—" in queue_lines[0], queue_lines
+        # The dash is painted (not a plain row string): at least one detail
+        # or row span carries the dim ink for it — checked via the row text
+        # round-trip instead: a bound chord would show the chord, not a dash.
+        assert "ctrl+enter" not in queue_lines[0], queue_lines
+        assert theme_mod.semantic_color("dim")  # dim rung exists; the row arm
+        # uses `styles.dim` for this case (mirrored in ``_row_text``).

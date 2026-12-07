@@ -26,13 +26,20 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from pathlib import Path
 from typing import Any
 
 import pytest
+from starlette.testclient import TestClient
 
 from local_operator.harness.types import AgentMessage, Message, TextContent, ToolCall
-from local_operator.mobile.daemon import _durable_projection, _history_page
+from local_operator.mobile.daemon import (
+    MobileDaemon,
+    _durable_projection,
+    _history_page,
+    build_app,
+)
 
 # Only PRE-existing names are imported at module scope, from the fold and the
 # transcript: the tests that exercise the fix reach it through the ROUTE, so on
@@ -333,15 +340,11 @@ def _walk(config: Path, monkeypatch: pytest.MonkeyPatch, *, page: int = PAGE) ->
     # THE CLIENT'S OWN FIRST CURSOR. A projection at its cap pins the
     # conversation's opening user row ahead of a disjoint tail, and that pinned
     # row is not the tail's chronological neighbour — the web client pages from
-    # the row after it (``transcript.tsx``), and every fixture whose projection is
-    # UNDER the cap behaves identically either way.
-    cursor = (
-        seed_ids[1]
-        if len(seed_ids) >= PROJECTION_TRANSCRIPT_LIMIT
-        and seed_ids[1:]
-        and projection.transcript[0].kind == "user"
-        else seed_ids[0]
-    )
+    # the row after it (``transcript.tsx``). It reads that from the wire's
+    # ``transcript_head_pinned``, not from length, so neither does this: a
+    # compacted render at its cap is NOT pinned (PR #4521 R1-1), and an unpinned
+    # tail that happens to open on a user row must page from that row itself.
+    cursor = seed_ids[1] if projection.transcript_head_pinned and seed_ids[1:] else seed_ids[0]
     seen_more = True
     for _ in range(60):
         entries, has_more = _history_page(SESSION_ID, cursor, page)
@@ -1202,3 +1205,962 @@ def test_a_damaged_archive_is_reported_as_unavailable_not_as_the_end(
     warnings = [record.getMessage() for record in caplog.records]
     assert any("unavailable rather than empty" in line for line in warnings), warnings
     assert any("could not be decoded" in line for line in warnings), warnings
+
+
+def _build_many_preserved(
+    config: Path, *, turns: int = 100, kept_turns: int = 2, marker_last: bool = False
+) -> dict[str, Any]:
+    """The operator's shape (2026-11-23): MANY real turns behind one compaction.
+
+    Each summarised turn is a real one — a user prompt, an assistant row that
+    calls a tool, the tool's result and a final answer — and the newest
+    compaction carries every user prompt as a preserved turn (built with the
+    core's own ``extract_preserved_user_turns`` + ``cap_preserved_user_turns``,
+    the payload a real journal holds; the reported session carried 126). The
+    kept window is short, so the render's head of carried copies is longer than
+    the phone's 80-row seed — the condition the report came from.
+    """
+    from local_operator.compaction.cutpoint import (
+        cap_preserved_user_turns,
+        extract_preserved_user_turns,
+    )
+
+    directory = config / "sessions" / SESSION_ID
+    directory.mkdir(parents=True)
+    transcript = Transcript(directory)
+    summarised: list[Any] = []
+
+    async def run() -> None:
+        for i in range(turns):
+            call = ToolCall(id=f"turn-call-{i}", name="bash", arguments={"command": "ls"})
+            turn = [
+                Message.user(f"operator request {i}", id=f"req-{i}"),
+                Message(
+                    role="assistant",
+                    content=[TextContent(text=f"looking {i}")],
+                    tool_calls=[call],
+                    stop_reason="toolUse",
+                    id=f"work-{i}",
+                ),
+                Message(
+                    role="tool",
+                    content=[TextContent(text=f"listing {i}")],
+                    tool_call_id=call.id,
+                    tool_name="bash",
+                    id=f"result-{i}",
+                ),
+                Message.assistant(f"final answer {i}", id=f"final-{i}"),
+            ]
+            for message in turn:
+                await transcript.append_message(message)
+            summarised.extend(turn)
+        cut = Message.user("kept request 0", id="kept-req-0")
+        await transcript.append_message(cut)
+        genuine = {str(m.id) for m in summarised if m.role == "user"}
+        preserved = [dict(t) for t in extract_preserved_user_turns(list(summarised), genuine)]
+        capped = cap_preserved_user_turns(preserved, cap=1_000_000)
+
+        async def compact() -> None:
+            await transcript.append_compaction(
+                "summary of the summarised turns",
+                cut.id,
+                180_000,
+                preserved_user_turns=[
+                    {"id": str(turn["id"]), "text": str(turn["text"])} for turn in capped.turns
+                ],
+                preserved_turns_cap=1_000_000,
+            )
+
+        if not marker_last:
+            await compact()
+        await transcript.append_message(Message.assistant("kept answer 0", id="kept-ans-0"))
+        for i in range(1, kept_turns):
+            await transcript.append_message(Message.user(f"kept request {i}", id=f"kept-req-{i}"))
+            await transcript.append_message(
+                Message.assistant(f"kept answer {i}", id=f"kept-ans-{i}")
+            )
+        if marker_last:
+            # The live compactor appends its marker AFTER the kept messages
+            # already on disk. Replay still moves the marker to its head.
+            await compact()
+
+    asyncio.run(run())
+    transcript.close()
+    return {"preserved_user_ids": [f"req-{i}" for i in range(turns)]}
+
+
+_PASSWORD = "synthetic-history-password"
+_HISTORY_URL = f"/api/sessions/{SESSION_ID}/history"
+
+
+def _history_client() -> TestClient:
+    return TestClient(
+        build_app(MobileDaemon(port=0, password=_PASSWORD, dial_registrants=False)),
+        follow_redirects=False,
+    )
+
+
+@pytest.mark.parametrize("journal_limit", [200, 64])
+def test_opt_in_journal_tail_reaches_the_marker_after_all_clipped_kept_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, journal_limit: int
+) -> None:
+    from local_operator.mobile import durable
+    from local_operator.session import transcript_index
+
+    config = tmp_path / "config"
+    _build_many_preserved(config, turns=20, kept_turns=106, marker_last=True)
+    monkeypatch.setattr("local_operator.paths.config_dir", lambda: config)
+    directory = config / "sessions" / SESSION_ID
+    marker = _journal_entries(directory)[-1]
+    assert marker.type == ENTRY_COMPACTION
+    expected = [row.id for row in _journal_rows(directory)]
+    assert expected[-1] == marker.id and len(expected) > journal_limit
+
+    with _history_client() as client:
+        assert client.get(_HISTORY_URL, params={"journal": "1"}).status_code == 401
+        assert client.post("/login", data={"password": _PASSWORD}).status_code == 303
+
+        # Both warm inputs omit the same newest journal row. Paging strictly before
+        # ANY row they supply cannot discover it, even with the full REST window.
+        with monkeypatch.context() as warm:
+
+            def unexpected_scan(*args: Any, **kwargs: Any) -> None:
+                pytest.fail("ordinary opens must not scan the canonical journal")
+
+            warm.setattr(durable, "_read_journal_prunes", unexpected_scan)
+            warm.setattr(durable, "journal_rows_page", unexpected_scan)
+            warm.setattr(transcript_index, "read_source_index", unexpected_scan)
+            projection = _durable_projection(SESSION_ID)
+            assert projection is not None
+            assert marker.id not in {row.id for row in projection.transcript}
+            old = client.get(_HISTORY_URL, params={"limit": 200})
+            assert old.status_code == 200
+            assert old.json().keys() == {"entries", "has_more"}
+            legacy_ids = [row["id"] for row in old.json()["entries"]]
+            assert legacy_ids == expected[-201:-1]
+            assert old.json()["has_more"] is True
+        before_latest = client.get(
+            _HISTORY_URL, params={"before": legacy_ids[-1], "limit": 200}
+        ).json()
+        assert [row["id"] for row in before_latest["entries"]] == expected[-202:-2]
+
+        seen: list[str] = []
+        params = {"journal": "1", "limit": str(journal_limit)}
+        for _ in range((len(expected) + journal_limit - 1) // journal_limit):
+            response = client.get(_HISTORY_URL, params=params)
+            assert response.status_code == 200
+            body = response.json()
+            assert body.get("journal_v1") is True
+            page = [row["id"] for row in body["entries"]]
+            end = len(expected) - len(seen)
+            assert page and page == expected[end - len(page) : end]
+            seen = page + seen
+            assert body["has_more"] is (len(seen) < len(expected))
+            if not body["has_more"]:
+                break
+            params["before"] = page[0]
+        assert seen == expected
+
+
+def test_journal_history_distinguishes_reset_refusal_and_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.resume import ORIGIN_SUBAGENT, mark_session_origin
+    from local_operator.session import compression
+
+    _build_many_preserved(tmp_path, turns=3, kept_turns=2, marker_last=True)
+    monkeypatch.setattr("local_operator.paths.config_dir", lambda: tmp_path)
+    directory = tmp_path / "sessions" / SESSION_ID
+    expected = [row.id for row in _journal_rows(directory)]
+    with _history_client() as client:
+        assert client.post("/login", data={"password": _PASSWORD}).status_code == 303
+        private = tmp_path / "sessions" / "private-child"
+        private.mkdir()
+        (private / "transcript.jsonl").write_bytes((directory / "transcript.jsonl").read_bytes())
+        mark_session_origin(private, ORIGIN_SUBAGENT)
+        refused = client.get("/api/sessions/private-child/history", params={"journal": "1"})
+        assert refused.status_code == 404 and "entries" not in refused.json()
+        refused_queries: tuple[dict[str, str] | tuple[tuple[str, str], ...], ...] = (
+            {"journal": "2"},
+            {"journal": "1", "after": ""},
+            {"journal": "1", "after": expected[0]},
+            {"journal": "1", "before": ""},
+            (("journal", "1"), ("journal", "1")),
+        )
+        for params in refused_queries:
+            refused = client.get(_HISTORY_URL, params=params)
+            assert refused.status_code == 400
+            assert "journal_v1" not in refused.json() and "entries" not in refused.json()
+        for cursor in ("never-written", expected[0] + ":not-a-row"):
+            missing = client.get(_HISTORY_URL, params={"journal": "1", "before": cursor})
+            assert missing.status_code == 409 and missing.json()["reset"] is True
+            assert "journal_v1" not in missing.json()
+
+        assert compression.compress_session(directory).status == "compressed"
+        archive = compression.archive_path(directory)
+        assert archive is not None
+        compressed = client.get(_HISTORY_URL, params={"journal": "1"}).json()
+        assert compressed["journal_v1"] is True and compressed["has_more"] is False
+        assert [row["id"] for row in compressed["entries"]] == expected
+        assert archive.exists() and not compression.plain_path(directory).exists()
+        packed = archive.read_bytes()
+        archive.write_bytes(packed[: len(packed) // 2])
+        damaged = client.get(_HISTORY_URL, params={"journal": "1"})
+        assert damaged.status_code == 200
+        assert damaged.json() == {
+            "entries": [],
+            "has_more": False,
+            "unavailable": "archive_unreadable",
+        }
+        archive.unlink()
+        disappeared = client.get(_HISTORY_URL, params={"journal": "1"})
+        assert disappeared.status_code == 404 and "journal_v1" not in disappeared.json()
+
+
+@pytest.mark.parametrize("undecodable", [False, True])
+def test_journal_history_distinguishes_quiet_and_undecodable_messages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, undecodable: bool
+) -> None:
+    from local_operator.harness.types import CustomMessage
+
+    monkeypatch.setattr("local_operator.paths.config_dir", lambda: tmp_path)
+    directory = tmp_path / "sessions" / SESSION_ID
+
+    async def write() -> None:
+        transcript = Transcript(directory)
+        try:
+            await transcript.append_message(Message.user("visible", id="visible"))
+            await transcript.append_message(CustomMessage(custom_type="session_state", id="quiet"))
+            await transcript.append_custom("todo_snapshot", {"todo": []})
+        finally:
+            transcript.close()
+
+    asyncio.run(write())
+    if undecodable:
+        # A complete envelope can still carry an unreadable message payload.
+        complete = TranscriptEntry(
+            id="unreadable", ts=1.0, type=ENTRY_MESSAGE, payload={"role": "unknown"}
+        )
+        with (directory / "transcript.jsonl").open("a", encoding="utf-8") as journal:
+            journal.write(complete.to_json() + "\n")
+
+    with _history_client() as client:
+        assert client.post("/login", data={"password": _PASSWORD}).status_code == 303
+        legacy = client.get(_HISTORY_URL).json()
+        assert [row["id"] for row in legacy["entries"]] == ["visible"]
+        strict = client.get(_HISTORY_URL, params={"journal": "1"})
+        assert strict.status_code == 200
+        body = strict.json()
+        if undecodable:
+            assert body == {"entries": [], "has_more": False, "unavailable": "journal_unavailable"}
+        else:
+            assert body["journal_v1"] is True and body["has_more"] is False
+            assert [row["id"] for row in body["entries"]] == ["visible"]
+
+
+def test_journal_history_refuses_a_page_from_a_different_descriptor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("local_operator.paths.config_dir", lambda: tmp_path)
+    directory = tmp_path / "sessions" / SESSION_ID
+    transcript = Transcript(directory)
+    try:
+        asyncio.run(transcript.append_message(Message.user("original", id="original")))
+    finally:
+        transcript.close()
+    original = directory / "transcript.jsonl"
+    replacement = tmp_path / "other.jsonl"
+    replacement.write_bytes(original.read_bytes().replace(b"original", b"switched"))
+    assert original.stat().st_ino != replacement.stat().st_ino
+    opened = Path.open
+    switched = False
+
+    def switch_descriptor(
+        path: Path, mode: str = "r", buffering: int = -1, *args: Any, **kwargs: Any
+    ) -> Any:
+        nonlocal switched
+        # Simulate the path resolving to another inode only between the
+        # generation check and open. The pathname still names the old source
+        # when checked again, so only the page FD can disprove the match.
+        if path == original and mode == "rb" and buffering == -1:
+            switched = True
+            path = replacement
+        return opened(path, mode, buffering, *args, **kwargs)
+
+    with _history_client() as client:
+        assert client.post("/login", data={"password": _PASSWORD}).status_code == 303
+        before = client.get(_HISTORY_URL, params={"journal": "1"})
+        assert before.status_code == 200
+        assert [row["id"] for row in before.json()["entries"]] == ["original"]
+        monkeypatch.setattr(Path, "open", switch_descriptor)
+        refused = client.get(_HISTORY_URL, params={"journal": "1"})
+        assert switched
+        assert refused.status_code == 200
+        assert refused.json() == {
+            "entries": [],
+            "has_more": False,
+            "unavailable": "journal_unavailable",
+        }
+
+
+def test_journal_tail_only_looks_for_older_display_rows_and_keeps_tool_groups(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.mobile import durable
+    from local_operator.session.tail_anchor import read_prune_spans
+
+    monkeypatch.setattr("local_operator.paths.config_dir", lambda: tmp_path)
+    monkeypatch.setattr(durable, "_ARCHIVE_READ_LIMIT", 3)
+    directory = tmp_path / "sessions" / SESSION_ID
+    directory.mkdir(parents=True)
+
+    async def write() -> None:
+        transcript = Transcript(directory)
+        try:
+            # Invisible metadata beyond the last real row must not advertise an
+            # extra page. Force multiple raw chunks and a split call/result.
+            for _ in range(4):
+                await transcript.append_custom("synthetic-hidden", {"notice": "not a row"})
+            await transcript.append_message(Message.user("oldest", id="user"))
+            await transcript.append_message(
+                Message.assistant(
+                    "",
+                    id="call-group",
+                    tool_calls=[ToolCall(id=f"c{i}", name="bash", arguments={}) for i in range(3)],
+                )
+            )
+            for i in range(3):
+                await transcript.append_message(
+                    Message(
+                        role="tool",
+                        id=f"result{i}",
+                        tool_call_id=f"c{i}",
+                        content=[TextContent(text="must-not-leak" if i == 0 else "done")],
+                    )
+                )
+            await transcript.append_message(Message.assistant("newest", id="newest"))
+            await transcript.append_prune("result0", "[pruned]")
+        finally:
+            transcript.close()
+
+    asyncio.run(write())
+    path = directory / "transcript.jsonl"
+    raw = path.read_bytes().splitlines(keepends=True)[-1]
+    assert b'"type":"prune"' in raw
+    source = path.stat()
+    assert read_prune_spans(directory, source) == ((source.st_size - len(raw), source.st_size),)
+
+    def no_prune_scan(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("writer-witnessed prune must not trigger a whole-source prune scan")
+
+    monkeypatch.setattr(durable, "_read_journal_prunes", no_prune_scan)
+    with _history_client() as client:
+        assert client.post("/login", data={"password": _PASSWORD}).status_code == 303
+        page = client.get(_HISTORY_URL, params={"journal": "1", "limit": 2}).json()
+        assert page["journal_v1"] is True and page["has_more"] is True
+        assert [row["id"] for row in page["entries"]] == [
+            "call-group:c0",
+            "call-group:c1",
+            "call-group:c2",
+            "newest",
+        ]
+        assert all(row["tool_state"] == "done" for row in page["entries"][:-1])
+        assert "[pruned]" in json.dumps(page) and "must-not-leak" not in json.dumps(page)
+        end = client.get(
+            _HISTORY_URL, params={"journal": "1", "before": "call-group:c0", "limit": 1}
+        ).json()
+        assert end["journal_v1"] is True and end["has_more"] is False
+        assert [row["id"] for row in end["entries"]] == ["user"]
+
+
+@pytest.mark.parametrize("gap,newer,compress", [(0, 0, True), (80, 130, False)])
+def test_journal_history_keeps_persisted_wrapped_send(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gap: int, newer: int, compress: bool
+) -> None:
+    from local_operator.harness.peer_cycle_display import persist_record
+    from local_operator.session import compression
+    from tests.unit.session.test_peer_cycle_display_archive import (
+        _warm_index,
+        make_cycle,
+    )
+
+    monkeypatch.setattr("local_operator.paths.config_dir", lambda: tmp_path)
+    directory = tmp_path / "sessions" / "sess"
+    _, history, record = make_cycle(wrapped_send=True)
+
+    async def write() -> None:
+        transcript = Transcript(directory)
+        try:
+            await transcript.append_message(Message.user("older", id="old"))
+            for message in history[:2]:
+                await transcript.append_message(message)
+            for _ in range(gap):
+                await transcript.append_custom("todo_snapshot", {"todo": []})
+            await transcript.append_message(history[2])
+            assert await persist_record(transcript, record)
+            await transcript.append_message(history[3])
+            for _ in range(newer):
+                await transcript.append_custom("todo_snapshot", {"todo": []})
+            await transcript.append_message(Message.assistant("newer", id="new"))
+        finally:
+            transcript.close()
+        await _warm_index(directory)
+
+    asyncio.run(write())
+    url = "/api/sessions/sess/history"
+    with _history_client() as client:
+        assert client.post("/login", data={"password": _PASSWORD}).status_code == 303
+        params = {"journal": "1", "limit": "2"}
+        response = client.get(url, params=params)
+        assert response.status_code == 200
+        body = response.json()
+        assert body["journal_v1"] is True and body["has_more"] is True
+        rows = body["entries"]
+        assert len(rows) == 5
+        assert rows[0]["id"] == history[0].id and rows[-1]["id"] == "new"
+        assert rows[0]["details"]["peer_cycle"]["member_ids"] == [row["id"] for row in rows[:-1]]
+        parent = history[1]
+        assert isinstance(parent, Message)
+        calls = parent.tool_calls
+        assert calls is not None and len(calls) == 2
+        assert [row["tool_call_id"] for row in rows[1:-1]] == [
+            calls[0].id,
+            record["child_rows"][0]["tool_call_id"],
+            calls[1].id,
+        ]
+        assert [row["tool_state"] for row in rows if row["kind"] == "tool"] == ["done"] * 3
+        assert "SYNTHETIC_SECRET" not in json.dumps(rows)
+        older = client.get(url, params={**params, "before": rows[0]["id"]}).json()
+        assert older["journal_v1"] is True and older["has_more"] is False
+        assert [row["id"] for row in older["entries"]] == ["old"]
+        interior = client.get(url, params={**params, "before": rows[1]["id"]}).json()
+        assert interior["unavailable"] == "journal_unavailable"
+        assert "journal_v1" not in interior
+        if compress:
+            assert compression.compress_session(directory, codec="gzip").status == "compressed"
+            archive = compression.archive_path(directory)
+            assert archive is not None and archive.suffix == ".gz"
+            packed = archive.read_bytes()
+            assert client.get(url, params=params).json() == body
+            assert client.get(url, params={**params, "before": rows[0]["id"]}).json() == older
+            assert not compression.plain_path(directory).exists()
+            assert archive.read_bytes() == packed
+            # A new inode with the old mtime and size must not be served from
+            # the warm decompression cache. Keep the header, tear the footer.
+            previous = archive.stat()
+            replacement = directory / "fixture-replacement"
+            replacement.write_bytes(packed[: len(packed) // 2].ljust(len(packed), b"\0"))
+            os.utime(replacement, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+            replacement.replace(archive)
+            damaged = client.get(url, params=params).json()
+            assert damaged["unavailable"] == "archive_unreadable"
+            assert "journal_v1" not in damaged and not compression.plain_path(directory).exists()
+
+
+def test_journal_tail_defers_independent_older_disclosure_proofs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.harness import peer_cycle_display
+    from local_operator.harness.types import CustomMessage
+    from local_operator.session.transcript_index import read_source_index
+    from tests.unit.session.test_peer_cycle_display_archive import make_cycle
+
+    monkeypatch.setattr("local_operator.paths.config_dir", lambda: tmp_path)
+    directory = tmp_path / "sessions" / "sess"
+    cycles = [make_cycle(i, wrapped_send=True)[1:] for i in range(5)]
+
+    async def write() -> None:
+        transcript = Transcript(directory)
+        try:
+            for messages, record in cycles:
+                peer = messages[0]
+                assert isinstance(peer, CustomMessage)
+                # Cost in the retained source, not in the disclosed bodies.
+                peer.details["fixture_padding"] = "x" * 110_000
+                await transcript.append_messages(messages[:-1])
+                assert await peer_cycle_display.persist_record(transcript, record)
+                await transcript.append_message(messages[-1])
+            await transcript.append_message(Message.assistant("newest", id="new"))
+        finally:
+            transcript.close()
+
+    asyncio.run(write())
+    path = directory / "transcript.jsonl"
+    index, _ = read_source_index(path, path.stat())
+    validate = peer_cycle_display.validate_indexed_record
+    costs = {}
+    for _, record in cycles:
+        proved, used = validate(directory, record, "sess", index=index, resolved_path=path)
+        assert proved == record
+        costs[record["id"]] = used
+    assert 0 < min(costs.values()) <= max(costs.values()) < 512 * 1024 < sum(costs.values())
+
+    calls = []
+
+    def count_validation(*args, **kwargs):
+        proved, used = validate(*args, **kwargs)
+        calls.append((args[1]["id"], used))
+        return proved, used
+
+    monkeypatch.setattr(peer_cycle_display, "validate_indexed_record", count_validation)
+    url = "/api/sessions/sess/history"
+    with _history_client() as client:
+        assert client.post("/login", data={"password": _PASSWORD}).status_code == 303
+        params = {"journal": "1", "limit": "1"}
+        response = client.get(url, params=params)
+        tail = response.json()
+        print(f"first page: {tail.get('unavailable', 'verified')}; proof bytes {calls}")
+        assert response.status_code == 200 and tail.get("journal_v1") is True
+        assert [row["id"] for row in tail["entries"]] == ["new"] and tail["has_more"] is True
+        nearest = cycles[-1][1]["id"]
+        assert calls == [(nearest, costs[nearest])]
+
+        # Synthetic members can satisfy the limit before the provisional raw
+        # count would. Recompute the floor before proving a third disclosure.
+        calls.clear()
+        needed = len(cycles[-1][1]["member_ids"]) + 1
+        body = client.get(url, params={**params, "limit": needed}).json()
+        assert body["journal_v1"] is True and body["has_more"] is True
+        assert len(body["entries"]) == needed and body["entries"][-1]["id"] == "new"
+        previous = cycles[-2][1]["id"]
+        assert calls == [(nearest, costs[nearest]), (previous, costs[previous])]
+
+        seen = ["new"]
+        for i in reversed(range(len(cycles))):
+            messages, record = cycles[i]
+            calls.clear()
+            response = client.get(url, params={**params, "before": seen[-1]})
+            body = response.json()
+            assert response.status_code == 200 and body.get("journal_v1") is True
+            rows = body["entries"]
+            ids = [row["id"] for row in rows]
+            assert (
+                ids[0] == messages[0].id and ids == rows[0]["details"]["peer_cycle"]["member_ids"]
+            )
+            assert [row["tool_call_id"] for row in rows[1:]] == [
+                member.split(":", 1)[1].removesuffix(":0") for member in record["member_ids"][1:]
+            ]
+            assert body["has_more"] is (i > 0)
+            allowed = [cycle[1]["id"] for cycle in cycles[max(0, i - 1) : i + 2]]
+            assert set(key for key, _ in calls) == set(allowed)
+            seen.append(ids[0])
+        print(f"canonical backwards page starts: {seen}; individual validation bytes {costs}")
+        assert seen == ["new", *(messages[0].id for messages, _ in reversed(cycles))]
+
+        # A page that actually requires all these proofs still fails closed.
+        refused = client.get(url, params={"journal": "1", "limit": 200}).json()
+        assert refused == {"entries": [], "has_more": False, "unavailable": "journal_unavailable"}
+
+
+def test_journal_tail_read_bytes_and_prune_generation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.harness.types import ToolResult
+    from local_operator.session.tail_anchor import read_prune_spans
+    from local_operator.session.transcript import TRANSCRIPT_FILENAME
+
+    directory = tmp_path / "sessions" / SESSION_ID
+    path = directory / TRANSCRIPT_FILENAME
+    monkeypatch.setattr("local_operator.paths.config_dir", lambda: tmp_path)
+    secret = "synthetic-redaction-control"
+    result = Message.tool_result(
+        ToolResult(tool_call_id="probe", tool_name="bash", content=[TextContent(text=secret)])
+    )
+    call = Message.assistant(
+        id="anchor-call", tool_calls=[ToolCall(id="probe", name="bash", arguments={})]
+    )
+
+    async def seed() -> None:
+        transcript = Transcript(directory)
+        try:
+            await transcript.append_messages(
+                [Message.user(str(i) + "x" * 30_000) for i in range(75)]
+                + [call, result]
+                + [Message.assistant(str(i), id=f"tail-{i}") for i in range(205)]
+            )
+        finally:
+            transcript.close()
+
+    async def append(text: str, *, placeholder: bool = False) -> None:
+        transcript = Transcript(directory)
+        try:
+            if placeholder:
+                await transcript.append_custom("todo_snapshot", {"padding": "x" * 200})
+            await transcript.append_message(Message.assistant(text, id=text))
+        finally:
+            transcript.close()
+
+    asyncio.run(seed())
+    # Unbuffered measurement of all readers of the actual journal, including
+    # the positional reader (not just reads made through the prune helper).
+    opened = Path.open
+    reads = 0
+
+    class Counted:
+        def __init__(self, fd):
+            self.fd = fd
+
+        def __enter__(self):
+            self.fd.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self.fd.__exit__(*args)
+
+        def __getattr__(self, key):
+            return getattr(self.fd, key)
+
+        def read(self, size=-1):
+            nonlocal reads
+            data = self.fd.read(size)
+            reads += len(data)
+            return data
+
+        def __iter__(self):
+            nonlocal reads
+            for line in self.fd:
+                reads += len(line)
+                yield line
+
+    def count_open(file, mode="r", *args, **kwargs):
+        fd = opened(file, mode, *args, **kwargs)
+        return Counted(fd) if file == path and mode == "rb" else fd
+
+    def get(client, **params):
+        nonlocal reads
+        reads = 0
+        body = client.get(_HISTORY_URL, params={"journal": "1", **params}).json()
+        assert body["journal_v1"] is True
+        return body, reads
+
+    with _history_client() as client:
+        assert client.post("/login", data={"password": _PASSWORD}).status_code == 303
+        # Put the call outside both cold one-row probes. The old output is
+        # checked independently via a real backwards cursor after redaction.
+        asyncio.run(append("two", placeholder=True))
+        with monkeypatch.context() as context:
+            context.setattr(Path, "open", count_open)
+            cold_total = path.stat().st_size
+            cold, cold_bytes = get(client, limit=1)
+        assert [row["id"] for row in cold["entries"]] == ["two"]
+        # A real append changes the source generation; use another ID so this
+        # is distinct from the unchanged warm control.
+        asyncio.run(append("three"))
+        with monkeypatch.context() as context:
+            context.setattr(Path, "open", count_open)
+            append_total = path.stat().st_size
+            after, append_bytes = get(client, limit=1)
+        assert [row["id"] for row in after["entries"]] == ["three"]
+        print(
+            f"journal bytes: cold {cold_bytes}/{cold_total}; "
+            f"ordinary append {append_bytes}/{append_total}"
+        )
+        assert 0 < cold_bytes < cold_total
+        assert 0 < append_bytes < append_total
+
+        # Rewrite an earlier row into a prune, leaving the old last row (and
+        # its exact byte offset) intact. A benign suffix with matching inode
+        # and restored mtime cannot license a cached prune-free prefix.
+        original = path.stat()
+        lines = path.read_bytes().splitlines(keepends=True)
+        marker = next(i for i, line in enumerate(lines) if b'"custom_type":"todo_snapshot"' in line)
+        prune = TranscriptEntry(
+            "external-prune", 0, "prune", {"target": result.id, "notice": "[scrubbed]"}
+        )
+        escaped = prune.to_json().replace('"prune"', r'"pr\u0075ne"').encode()
+        assert len(escaped) < len(lines[marker])
+        with path.open("r+b") as out:
+            out.seek(original.st_size - sum(map(len, lines[marker:])))
+            out.write(escaped.ljust(len(lines[marker]) - 1) + b"\n")
+            out.seek(0, os.SEEK_END)
+            out.write(TranscriptEntry("suffix", 0, "custom", {}).to_json().encode() + b"\n")
+        os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+        rewritten = path.stat()
+        assert rewritten.st_ino == original.st_ino and rewritten.st_size > original.st_size
+        assert read_prune_spans(directory, rewritten) is None
+        older, _ = get(client, before="tail-0", limit=1)
+        assert "[scrubbed]" in json.dumps(older) and secret not in json.dumps(older)
+        replacement = directory / "replacement.jsonl"
+        replacement.write_bytes(b"".join(lines).replace(secret.encode(), b"replacement-output"))
+        os.utime(replacement, ns=(original.st_atime_ns, original.st_mtime_ns))
+        replacement.replace(path)
+        older, _ = get(client, before="tail-0", limit=1)
+        assert "replacement-output" in json.dumps(older) and "[scrubbed]" not in json.dumps(older)
+
+
+def test_the_seed_does_not_paint_the_compactions_carried_user_copies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Operator report 2026-11-23: scrolled up, the phone showed a wall of the
+    operator's own messages with no agent work or final answers between them.
+
+    Those bubbles were the newest compaction's ``preserved_user_turns`` — model
+    context re-injected at the render's head under the ORIGINAL row ids — not
+    transcript rows. The desktop never paints them (its pages are journal rows,
+    and the journal holds each prompt once, at its own position, between the
+    work that answered it), and on the phone they were both the wall and the
+    cursor that stranded everything newer than the oldest copy the seed held.
+    """
+    config = tmp_path / "config"
+    built = _build_many_preserved(config)
+    monkeypatch.setattr("local_operator.paths.config_dir", lambda: config)
+    projection = _durable_projection(SESSION_ID)
+    assert projection is not None
+    seed = projection.transcript
+    copies = [row.id for row in seed if row.id in set(built["preserved_user_ids"])]
+    assert copies == [], f"the seed paints {len(copies)} carried user copies"
+    kinds = [row.kind for row in seed]
+    walls = [i for i in range(1, len(kinds)) if kinds[i] == kinds[i - 1] == "user"]
+    assert walls == [], "the seed shows consecutive user rows with no agent row between"
+
+    first_page, _ = _history_page(SESSION_ID, None, 50)
+    assert [row.id for row in first_page if row.id in set(built["preserved_user_ids"])] == []
+
+
+def test_paging_a_heavily_compacted_session_reaches_every_turns_answer_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The other half of the same report: "I don't see any of the final responses".
+
+    With the carried copies in the seed, the phone's cursor was the oldest copy
+    it held, so ``?before=`` answered the rows older than THAT prompt's journal
+    position — and every assistant row, tool row and final answer between it and
+    the compaction was newer than the cursor and never served. The walk must
+    reproduce the whole-journal fold exactly: every row, once, in journal order,
+    ending with ``has_more`` false.
+    """
+    config = tmp_path / "config"
+    _build_many_preserved(config)
+    walk = _walk(config, monkeypatch, page=50)
+    observed = _observed(walk)
+    expected = [row.id for row in _journal_rows(walk["directory"])]
+
+    assert walk["exhausted"], "the walk never reached the beginning of history"
+    missing = [row for row in expected if row not in set(observed)]
+    assert missing == [], f"{len(missing)} rows unreachable, e.g. {missing[:6]}"
+    assert len(observed) == len(set(observed)), "a row was served twice"
+    assert observed == expected, "the merged rows are not in journal order"
+    finals = [row for row in observed if row.startswith("final-")]
+    assert len(finals) == 100
+
+
+def test_a_long_kept_window_pins_no_false_opener_and_still_reaches_the_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #4521 review R1-1/R1-2, QA Q1: the render > 80 rows shape.
+
+    With the carried copies shed, a compacted render opens at the marker, and
+    its first user row is the first prompt of the KEPT window. The 80-row cap
+    used to pin that row as the conversation's "opening message" (QA saw
+    ``req-120`` pinned where the real opener was ``req-0``). The render holds no
+    opener, so the seed must not claim one: no pin, a plain tail, and the real
+    opener served once — at its journal position, as the walk's oldest row.
+    """
+    config = tmp_path / "config"
+    _build_many_preserved(config, kept_turns=60)
+    monkeypatch.setattr("local_operator.paths.config_dir", lambda: config)
+    projection = _durable_projection(SESSION_ID)
+    assert projection is not None
+    seed = [row.id for row in projection.transcript]
+    assert len(seed) == PROJECTION_TRANSCRIPT_LIMIT, "the fixture must sit AT the cap"
+    assert projection.transcript_head_pinned is False, f"pinned {seed[0]!r} as the opener"
+    assert "transcript_head_pinned" not in projection.to_json()
+    assert "transcript_opener_absent" not in projection.to_json(), "in-process fact leaked"
+    assert seed[0] != "kept-req-0", "the kept window's first prompt was pinned"
+    # A plain tail: exactly the render's newest 80 rows, nothing out of order.
+    render = _fold([m for m in _replay_history(config)])
+    assert seed == [row.id for row in render][-PROJECTION_TRANSCRIPT_LIMIT:]
+
+    walk = _walk(config, monkeypatch, page=50)
+    observed = _observed(walk)
+    expected = [row.id for row in _journal_rows(walk["directory"])]
+    assert walk["exhausted"], "the walk never reached the beginning of history"
+    assert len(observed) == len(set(observed)), "a row was served twice"
+    assert observed == expected, "the merged rows are not the whole journal in order"
+    assert observed[0] == "req-0" and observed.count("req-0") == 1
+    assert len([row for row in observed if row.startswith("final-")]) == 100
+
+
+def test_a_live_append_after_a_compacted_seed_does_not_pin_a_kept_prompt(
+    tmp_path: Path,
+) -> None:
+    """The no-pin decision has to OUTLIVE the trim that made it.
+
+    The seed's trim drops the compaction marker, so the next live append — or
+    the frame cap's tail tier halving the published frame — would see a kept-
+    window prompt as the first user row and pin it after all. The fold keeps
+    the fact (``SessionProjection.transcript_opener_absent``) for both.
+    """
+    from local_operator.mobile.projection import ProjectionFold, cap_projection_frame
+    from local_operator.mobile.types import SessionProjection
+    from local_operator.mobile.types import TranscriptEntry as Row
+
+    config = tmp_path / "config"
+    _build_many_preserved(config, kept_turns=60)
+    fold = ProjectionFold(SessionProjection(session_id=SESSION_ID, pid=0, kind="daemon"))
+    fold.fold_history(_replay_history(config))
+    assert fold.projection.transcript_head_pinned is False
+
+    for index in range(3):
+        fold._append(Row(id=f"live-{index}", kind="assistant", text="live work"))
+    ids = [row.id for row in fold.projection.transcript]
+    assert fold.projection.transcript_head_pinned is False, f"re-pinned {ids[0]!r}"
+    assert ids[-3:] == ["live-0", "live-1", "live-2"]
+    assert len(ids) == PROJECTION_TRANSCRIPT_LIMIT
+
+    frame, degraded = cap_projection_frame(fold.projection, cap_bytes=4_000)
+    assert degraded
+    capped = [row["id"] for row in frame["transcript"]]
+    assert "transcript_head_pinned" not in frame, f"the frame cap pinned {capped[0]!r}"
+    assert capped == ids[-len(capped) :], "the frame cap moved a row out of order"
+
+    # Control: a fold whose rows begin with a user row and no marker still pins
+    # it on both caps — the rule only stops claiming an opener the render lacks.
+    plain = ProjectionFold(SessionProjection(session_id="plain", pid=0, kind="daemon"))
+    plain._append(Row(id="opener", kind="user", text="the brief"))
+    for index in range(PROJECTION_TRANSCRIPT_LIMIT + 2):
+        plain._append(Row(id=f"row-{index}", kind="assistant", text="body"))
+    assert plain.projection.transcript_head_pinned is True
+    assert plain.projection.transcript[0].id == "opener"
+    plain_frame, _ = cap_projection_frame(plain.projection, cap_bytes=4_000)
+    assert plain_frame["transcript"][0]["id"] == "opener"
+    assert plain_frame["transcript_head_pinned"] is True
+
+
+def _uncompacted_history(turns: int = 90) -> list[AgentMessage]:
+    """A marker-free history longer than the cap: an opener, then ``turns``
+    assistant replies, so the 80-row trim must PIN ``opener`` to keep it."""
+    return [
+        Message(role="user", content=[TextContent(text="the brief")], id="opener"),
+        *(
+            Message(role="assistant", content=[TextContent(text=f"reply {index}")], id=f"a-{index}")
+            for index in range(turns)
+        ),
+    ]
+
+
+def test_re_seeding_one_fold_re_decides_the_opener_each_time(tmp_path: Path) -> None:
+    """PR #4521 review R2-2: ``fold_history`` resets ``transcript_opener_absent``.
+
+    The same fold is re-seeded on reattach (``tui_handle.py`` and
+    ``serving.py`` both call ``self._fold.fold_history(session.history())``).
+    ``_cap_tail`` only DERIVES the no-opener fact while the flag is false, so
+    without the reset a compacted seed's True would outlive it: the next,
+    uncompacted seed would pin nothing and its real opener would fall out of
+    the 80-row tail. The reverse order must also hold — an uncompacted seed's
+    pin may not survive into a compacted one.
+    """
+    from local_operator.mobile.projection import ProjectionFold
+    from local_operator.mobile.types import SessionProjection
+
+    config = tmp_path / "config"
+    _build_many_preserved(config, kept_turns=60)
+    compacted = _replay_history(config)
+    plain = _uncompacted_history()
+
+    fold = ProjectionFold(SessionProjection(session_id=SESSION_ID, pid=0, kind="daemon"))
+    fold.fold_history(compacted)
+    assert fold.projection.transcript_opener_absent is True
+    assert fold.projection.transcript_head_pinned is False
+
+    fold.fold_history(plain)
+    ids = [row.id for row in fold.projection.transcript]
+    assert fold.projection.transcript_opener_absent is False, "the compacted seed's fact went stale"
+    assert fold.projection.transcript_head_pinned is True
+    assert ids[0] == "opener", f"the real opener fell out of the re-seed: {ids[:2]!r}"
+    assert len(ids) == PROJECTION_TRANSCRIPT_LIMIT
+
+    # Reverse: pinned first, then compacted — no pin, and no kept prompt claimed.
+    fold.fold_history(compacted)
+    ids = [row.id for row in fold.projection.transcript]
+    assert fold.projection.transcript_opener_absent is True
+    assert fold.projection.transcript_head_pinned is False, f"pinned {ids[0]!r}"
+    assert "opener" not in ids and ids[0] != "kept-req-0"
+
+
+def _replay_history(config: Path) -> list[AgentMessage]:
+    """The durable fold's replay (``history``) for the reach session."""
+    from local_operator.mobile.durable import _replay
+
+    history, _keep_start_id = _replay(_journal_entries(config / "sessions" / SESSION_ID))
+    return history
+
+
+def test_a_short_compacted_seed_tells_clients_older_rows_exist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #4521 QA Q3: a 3-turn kept window seeds a few rows and pins nothing.
+
+    With the carried copies shed, nothing pads a compacted render past the cap
+    any more, so neither the pin nor the 80-row length tells a client the seed
+    is partial — the relay SPA painted no load-earlier slot and made no fetch,
+    and every summarised turn was out of reach. ``transcript_has_older`` is the
+    wire fact; the pin must still be absent (QA Q1), and the walk from the
+    seed's own oldest row must reach the journal's first row.
+    """
+    config = tmp_path / "config"
+    _build_many_preserved(config, kept_turns=3)
+    monkeypatch.setattr("local_operator.paths.config_dir", lambda: config)
+    projection = _durable_projection(SESSION_ID)
+    assert projection is not None
+    seed = [row.id for row in projection.transcript]
+    assert len(seed) < PROJECTION_TRANSCRIPT_LIMIT, "the fixture must be a SHORT seed"
+    wire = projection.to_json()
+    assert wire.get("transcript_has_older") is True, f"short compacted seed {seed!r} says nothing"
+    assert "transcript_head_pinned" not in wire, "a short compacted seed pinned an opener"
+    assert "req-0" not in seed
+
+    walk = _walk(config, monkeypatch, page=50)
+    assert walk["exhausted"]
+    assert _observed(walk)[0] == "req-0"
+
+
+def test_has_older_is_absent_on_a_complete_transcript_and_reset_by_a_re_seed(
+    tmp_path: Path,
+) -> None:
+    """The field must not claim a past a transcript does not have: an
+    uncompacted short session is complete (absent, so an older-daemon reading
+    and this one agree), and because the fact is sticky across live appends,
+    ``fold_history`` is what clears it when the same fold is re-seeded."""
+    from local_operator.mobile.projection import ProjectionFold
+    from local_operator.mobile.types import SessionProjection
+    from local_operator.mobile.types import TranscriptEntry as Row
+
+    config = tmp_path / "config"
+    _build_many_preserved(config, kept_turns=3)
+    compacted = _replay_history(config)
+
+    fold = ProjectionFold(SessionProjection(session_id=SESSION_ID, pid=0, kind="daemon"))
+    fold.fold_history(_uncompacted_history(turns=5))
+    assert "transcript_has_older" not in fold.projection.to_json()
+
+    fold.fold_history(compacted)
+    assert fold.projection.transcript_has_older is True
+    # Sticky through live appends, including past the cap where the trim drops
+    # the marker that first said so.
+    for index in range(PROJECTION_TRANSCRIPT_LIMIT + 5):
+        fold._append(Row(id=f"live-{index}", kind="assistant", text="body"))
+    assert fold.projection.transcript_has_older is True
+    assert fold.projection.transcript_head_pinned is False
+
+    fold.fold_history(_uncompacted_history(turns=5))
+    assert fold.projection.transcript_has_older is False, "a stale past outlived the re-seed"
+
+
+def test_the_frame_cap_says_older_rows_exist_when_it_cuts_a_short_head() -> None:
+    """``cap_projection_frame``'s tail tier trims below the fold's own length,
+    so it must state the fact itself: a 40-row fold says nothing (complete), and
+    the frame it halves to fit does."""
+    from local_operator.mobile.projection import ProjectionFold, cap_projection_frame
+    from local_operator.mobile.types import SessionProjection
+    from local_operator.mobile.types import TranscriptEntry as Row
+
+    fold = ProjectionFold(SessionProjection(session_id="short", pid=0, kind="daemon"))
+    for index in range(40):
+        fold._append(Row(id=f"row-{index}", kind="assistant", text="body " * 40))
+    assert fold.projection.transcript_has_older is False
+    frame, degraded = cap_projection_frame(fold.projection, cap_bytes=4_000)
+    assert degraded and len(frame["transcript"]) < 40
+    assert frame["transcript_has_older"] is True
+    roomy, roomy_degraded = cap_projection_frame(fold.projection)
+    assert not roomy_degraded and "transcript_has_older" not in roomy

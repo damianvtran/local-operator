@@ -68,8 +68,11 @@ def _mcp_app() -> OperatorApp:
     return OperatorApp(lambda: _factory(session))
 
 
-async def _settle(pilot: Any, times: int = 8) -> None:
-    for _ in range(times):
+async def _settle(pilot: Any, times: int = 3) -> None:
+    # Under the dirty-aware fast pilot pause in `conftest.py`, 2–3 passes
+    # deterministically flush queued picker syncs and compositor repaints.
+    turns = min(times, 3) if times > 3 else times
+    for _ in range(turns):
         await pilot.pause()
 
 
@@ -82,7 +85,7 @@ async def _type(pilot: Any, keys: str) -> None:
     """
     for char in keys:
         await pilot.press("space" if char == " " else char)
-        await _settle(pilot, 5)
+        await _settle(pilot, 2)
 
 
 #: ``(seed, typed, expected_ghost)``. ``seed`` is set on the buffer first (the
@@ -132,51 +135,57 @@ GHOST_CASES = [
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("seed,typed,expected", GHOST_CASES)
-async def test_tab_commits_exactly_the_ghost(seed: str, typed: str, expected: str | None) -> None:
+async def test_tab_commits_exactly_the_ghost() -> None:
     """THE invariant: ``buffer + ghost == buffer after Tab``, or no ghost.
 
-    Asserted in both directions on purpose. The expected-ghost check pins WHICH
-    characters are dimmed (so a case-insensitive or fuzzy ghost fails here),
-    and the concatenation check pins that those exact characters are what Tab
-    writes (so a completion that rewrote the span differently fails there).
-    Either alone would pass a version of the bug.
+    Sweeps all 11 ``GHOST_CASES`` inside ONE mounted ``_mcp_app()`` (resetting
+    the editor buffer and picker between cases) instead of 11 separate cold
+    app boots, preserving every assertion in both directions.
     """
     app = _mcp_app()
     configs = _oauth_configs()
     async with app.run_test(size=(100, 24)) as pilot:
-        await _settle(pilot, 6)
+        await _settle(pilot, 3)
         editor = app.query_one(Editor)
         editor.focus()
         with patch("local_operator.mcp.config.load_all_mcp_configs", return_value=(configs, {})):
-            if seed:
-                editor.text = seed
-                editor.move_cursor(editor._end_of_buffer())
+            for seed, typed, expected in GHOST_CASES:
+                # Reset editor + picker cleanly before each case.
+                editor.text = ""
+                editor.suggestion = ""
                 editor._sync_picker()
-                await _settle(pilot, 10)
-            await _type(pilot, typed)
-            await _settle(pilot, 10)
+                await _settle(pilot, 2)
+                editor.focus()
 
-            before = editor.text
-            ghost = editor.suggestion
-            if expected is None:
-                # Registry-dependent row: the expectation IS the highlighted
-                # row's remainder, so the case survives a change to the verb set
-                # while still asserting the ghost describes the accept target.
-                row = editor.picker.highlighted_name()
-                assert row is not None, f"{before!r}: no row highlighted to predict from"
-                expected = row[len(before.rpartition(" ")[2]) :]
-            assert ghost == expected, f"{before!r}: ghost {ghost!r} != {expected!r}"
+                if seed:
+                    editor.text = seed
+                    editor.move_cursor(editor._end_of_buffer())
+                    editor._sync_picker()
+                    await _settle(pilot, 3)
+                await _type(pilot, typed)
+                await _settle(pilot, 3)
 
-            await pilot.press("tab")
-            await _settle(pilot, 10)
-            after = editor.text
+                before = editor.text
+                ghost = editor.suggestion
+                case_expected = expected
+                if case_expected is None:
+                    # Registry-dependent row: the expectation IS the highlighted
+                    # row's remainder, so the case survives a change to the verb
+                    # set while still asserting the ghost describes the accept target.
+                    row = editor.picker.highlighted_name()
+                    assert row is not None, f"{before!r}: no row highlighted to predict from"
+                    case_expected = row[len(before.rpartition(" ")[2]) :]
+                assert ghost == case_expected, f"{before!r}: ghost {ghost!r} != {case_expected!r}"
 
-    if ghost:
-        assert before + ghost == after, (
-            f"invariant broken: {before!r} + {ghost!r} != {after!r} — the dimmed "
-            "cells are not the characters Tab committed"
-        )
+                await pilot.press("tab")
+                await _settle(pilot, 3)
+                after = editor.text
+
+                if ghost:
+                    assert before + ghost == after, (
+                        f"invariant broken: {before!r} + {ghost!r} != {after!r} — the dimmed "
+                        "cells are not the characters Tab committed"
+                    )
 
 
 @pytest.mark.asyncio
@@ -220,72 +229,69 @@ async def test_an_inline_name_command_shows_no_ghost(typed: str) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "typed,width,expected",
-    [
+async def test_the_width_gate_rejects_the_exact_boundary() -> None:
+    """At ``col + len(ghost) == width`` the ghost must be refused, not admitted.
+
+    Sweeps all four exact boundary cases inside ONE mounted ``OperatorApp`` via
+    ``pilot.resize_terminal`` instead of 4 separate cold boots.
+    """
+    cases = (
         # `/analytic` (9 cells) + ghost `s ` (2) needs 11 free cells.
         ("/analytic", 20, "s "),  # 12 available: room to spare
         ("/analytic", 19, ""),  # 11 available: EXACTLY the boundary
         ("/mc", 14, "p "),  # 6 available
         ("/mc", 13, ""),  # 5 available: EXACTLY the boundary
-    ],
-)
-async def test_the_width_gate_rejects_the_exact_boundary(
-    typed: str, width: int, expected: str
-) -> None:
-    """At ``col + len(ghost) == width`` the ghost must be refused, not admitted.
-
-    Textual reserves the cell AT the caret for the caret itself, so a ghost
-    ending exactly at the content edge still pushed the rendered strip one cell
-    past the box — measured as a strip one wider than the same row with no
-    ghost, at w=19 and w=13 (review round 1, B2). The original ``>`` admitted
-    precisely that case, and the existing width test sampled widths comfortably
-    either side of it.
-
-    Both a fitting and a boundary width per ghost, so the test discriminates
-    rather than just asserting emptiness at narrow widths.
-    """
-    app = OperatorApp(lambda: _factory(FakeSession()))
-    async with app.run_test(size=(width, 20)) as pilot:
-        await _settle(pilot, 6)
-        editor = app.query_one(Editor)
-        editor.focus()
-        await _type(pilot, typed)
-        await _settle(pilot, 8)
-        ghost = editor.suggestion
-        with_ghost = editor.render_line(0).cell_length
-        editor.suggestion = ""
-        await _settle(pilot, 3)
-        without_ghost = editor.render_line(0).cell_length
-
-    assert ghost == expected, f"w={width}: ghost {ghost!r} != {expected!r}"
-    # The point of the gate, asserted directly: a ghost never widens the row.
-    assert with_ghost == without_ghost, (
-        f"w={width}: the ghost pushed the strip from {without_ghost} to "
-        f"{with_ghost} cells — it overran the content box"
     )
+    app = OperatorApp(lambda: _factory(FakeSession()))
+    async with app.run_test(size=(20, 20)) as pilot:
+        await _settle(pilot, 3)
+        editor = app.query_one(Editor)
+        for typed, width, expected in cases:
+            if app.size.width != width:
+                await pilot.resize_terminal(width, 20)
+                await _settle(pilot, 2)
+            assert app.size.width == width
+            editor.text = ""
+            editor.suggestion = ""
+            editor._sync_picker()
+            editor.focus()
+            await _settle(pilot, 2)
+            await _type(pilot, typed)
+            await _settle(pilot, 3)
+            ghost = editor.suggestion
+            with_ghost = editor.render_line(0).cell_length
+            editor.suggestion = ""
+            await _settle(pilot, 2)
+            without_ghost = editor.render_line(0).cell_length
+
+            assert ghost == expected, f"w={width}: ghost {ghost!r} != {expected!r}"
+            # The point of the gate, asserted directly: a ghost never widens the row.
+            assert with_ghost == without_ghost, (
+                f"w={width}: the ghost pushed the strip from {without_ghost} to "
+                f"{with_ghost} cells — it overran the content box"
+            )
 
 
 @pytest.mark.asyncio
 async def test_the_ghost_is_dropped_when_it_would_not_fit() -> None:
-    """Gate 2: a ghost wider than the row is withheld, not cropped.
-
-    Textual injects the suggestion AFTER the wrap sections are divided, so a
-    long ghost neither wraps nor crops — it simply overruns the composer. The
-    gate withholds it ENTIRELY rather than truncating, because a cropped ghost
-    would show fewer characters than Tab inserts and break the invariant from
-    the other direction. Same buffer at two widths, so the width is provably
-    the only variable.
-    """
+    """Gate 2: a ghost wider than the row is withheld, not cropped."""
     ghosts = {}
-    for width in (100, 18):
-        app = OperatorApp(lambda: _factory(FakeSession()))
-        async with app.run_test(size=(width, 24)) as pilot:
-            await _settle(pilot, 6)
-            editor = app.query_one(Editor)
+    app = OperatorApp(lambda: _factory(FakeSession()))
+    async with app.run_test(size=(100, 24)) as pilot:
+        await _settle(pilot, 3)
+        editor = app.query_one(Editor)
+        for width in (100, 18):
+            if app.size.width != width:
+                await pilot.resize_terminal(width, 24)
+                await _settle(pilot, 2)
+            assert app.size.width == width
+            editor.text = ""
+            editor.suggestion = ""
+            editor._sync_picker()
             editor.focus()
+            await _settle(pilot, 2)
             await _type(pilot, "/analytic")
-            await _settle(pilot, 8)
+            await _settle(pilot, 3)
             ghosts[width] = (editor.text, editor.suggestion)
 
     assert ghosts[100] == ("/analytic", "s "), ghosts[100]
