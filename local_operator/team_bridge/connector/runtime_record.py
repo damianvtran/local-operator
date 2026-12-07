@@ -105,13 +105,6 @@ def _own_facts(*, started_at: float, singleton: str) -> dict[str, Any]:
         generation = generation_dir.name if generation_dir is not None else None
     except Exception:  # noqa: BLE001
         generation = None
-    process_start = None
-    if singleton == SINGLETON_HELD:
-        from local_operator.team_bridge.connector import reap
-
-        if reap._is_posix():
-            process = reap._read_process(os.getpid())
-            process_start = process.start if process is not None else None
     return {
         "schema": _SCHEMA,
         "pid": os.getpid(),
@@ -120,10 +113,6 @@ def _own_facts(*, started_at: float, singleton: str) -> dict[str, Any]:
         "consent_versions": sorted(DEFAULT_ON_CONSENT_VERSIONS),
         "started_at": started_at,
         "singleton": singleton,
-        # Announce reader support only as the holder of the existing connector
-        # lock. A waiting/new process is not the receiver serving this store.
-        "owner_release_batch_reader": 1 if process_start is not None else None,
-        "process_start": process_start,
         "recorded_at": time.time(),
     }
 
@@ -257,9 +246,7 @@ def _serves(argv: str, config_dir: Path | str) -> bool | None:
     return False
 
 
-def _receiver_alive(
-    pid: int, config_dir: Path | str, *, expected_start: str | None = None
-) -> bool | None:
+def _receiver_alive(pid: int, config_dir: Path | str) -> bool | None:
     """``True`` proven live receiver for ``config_dir``, ``False`` gone, ``None`` unsure.
 
     ``ps`` confirms the pid is still running the receiver module for this
@@ -284,61 +271,12 @@ def _receiver_alive(
     process = reap._read_process(pid)
     if process is None:
         return None
-    if expected_start is not None and process.start != expected_start:
-        return False  # A recycled pid can even name another connector for this config.
     if not reap._is_connector(process.argv):
         return False
     serves = _serves(process.argv, config_dir)
     if serves is False:
         return False
     return True if serves and alive is True else None
-
-
-def _batch_reader_holds_lock(config_dir: Path | str, pid: int) -> bool:
-    from local_operator.team_bridge.connector import reap
-    from local_operator.team_bridge.connector.lock import ConnectorLock
-
-    root = Path(config_dir)
-    # Linux can name the exact flock owner. On macOS lsof lists openers;
-    # one opener plus a busy lock proves that opener holds it.
-    path = ConnectorLock(root).path
-    try:
-        return (
-            path.is_file() and reap._lock_holder_pids(path) == [pid] and not reap._lock_free(root)
-        )
-    except OSError:
-        return False
-
-
-def batch_release_reader(config_dir: Path | str) -> tuple[int, float] | None:
-    """Identify the compatible connector actually serving this config; unknown is off."""
-    path = record_path(config_dir)
-    record = _read(path)
-    if (
-        record is None
-        or record.get("singleton") != SINGLETON_HELD
-        or type(record.get("owner_release_batch_reader")) is not int
-        or record["owner_release_batch_reader"] != 1
-        or type(record.get("started_at")) not in (int, float)
-        or not isinstance(record.get("process_start"), str)
-        or _receiver_alive(record["pid"], config_dir, expected_start=record["process_start"])
-        is not True
-        or not _batch_reader_holds_lock(config_dir, record["pid"])
-    ):
-        return None
-    latest = _read(path)
-    if latest is None or any(
-        latest.get(key) != record.get(key)
-        for key in (
-            "pid",
-            "started_at",
-            "process_start",
-            "singleton",
-            "owner_release_batch_reader",
-        )
-    ):
-        return None
-    return record["pid"], float(record["started_at"])
 
 
 def running_receiver(config_dir: Path | str) -> dict[str, Any] | None:

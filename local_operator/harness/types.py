@@ -4494,6 +4494,12 @@ class LoopConfig(BaseModel):
     #: ordinary turn keeps the historical shape where a steer can never appear
     #: in its first request (the loop comment carries the full rationale).
     drain_steering_on_open: bool = False
+    #: Asked only when the opening drain came back EMPTY: True means the host
+    #: dropped input the context already holds but the model has not answered
+    #: (it de-duplicates rather than re-presenting a row), so the run must still
+    #: spend its request on the existing context instead of retiring. ``None``
+    #: keeps the historical "empty means retire".
+    opening_drain_held_input: Callable[[], bool] | None = Field(default=None, exclude=True)
     #: Asks the host whether a boundary-respecting cancel is pending. Consulted
     #: at the post-tool boundary, where every call in the batch has produced a
     #: paired result and the next model request has not yet been spent — so a

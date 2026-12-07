@@ -78,8 +78,10 @@ from ..client import (
     SCREENING_TEMPLATE_V4_SHA256,
     SCREENING_TEMPLATE_V5_PIN,
     SCREENING_TEMPLATE_V6_PIN,
+    SCREENING_TEMPLATE_V7_PIN,
     SCREENING_VERSION_V5,
     SCREENING_VERSION_V6,
+    SCREENING_VERSION_V7,
     BridgeRefusal,
     agent_file_reads_capability,
     screening_template_v4_usable,
@@ -2542,7 +2544,16 @@ async def _screen_files(
     if expected != served_hash:
         return None, "unverified"
 
+    # Pure non-text attachments (containers, PDFs, binaries) are never readable
+    # by an agent (D1). Bypass v4 here so the text body (or image+text under v3)
+    # screens under its normal addressed/image template without a zero-byte v4
+    # prompt, while telling the agent explicitly why the file was withheld.
+    if not any(d.readable for d in descriptors):
+        return None, "non_text"
+
     wanted = tuple(d for d in descriptors if d.readable and d.fetchable)
+    if not wanted:
+        return None, "unavailable"
     if sum(min(d.size, FILE_READ_MAX_BYTES_PER_FILE) for d in wanted) > FILE_READ_MAX_BYTES_TOTAL:
         return None, "too_large"
 
@@ -2628,12 +2639,12 @@ def _is_not_found(failure: BridgeRefusal) -> bool:
 
 
 def _clear_terminal_hold(owner: Any, ref: ConversationFeedRef, config_dir: Path) -> None:
-    """A terminal outcome retires the durable retry row keyed by this ref."""
+    """A terminal outcome retires ALL durable retry rows for this message."""
 
     from ..store import Store, StoreRefused
 
     try:
-        Store(config_dir).delete_hold(owner, ref.encode())
+        Store(config_dir).delete_holds_for_message(owner, ref.encode())
     except StoreRefused:
         pass  # fenced owner: the next live generation owns its own rows
 
@@ -2781,18 +2792,15 @@ def _text_admit_template(result: Any) -> str | None:
     """
 
     rendered = getattr(result, "rendered_template_sha256", None)
-    if (
-        getattr(result, "rendered_version", None) == SCREENING_VERSION_V5
-        and rendered == SCREENING_TEMPLATE_V5_PIN
-    ):
-        return SCREENING_TEMPLATE_V5_PIN
+    rendered_version = getattr(result, "rendered_version", None)
+    if rendered_version == SCREENING_VERSION_V7 and rendered == SCREENING_TEMPLATE_V7_PIN:
+        return SCREENING_TEMPLATE_V7_PIN
     # v6 is v5's successor in the hub's ``screening_addressed`` slot (holds triage
     # 2026-11-18); the hub accepts its pinned hash on a text-only admit the same way.
-    if (
-        getattr(result, "rendered_version", None) == SCREENING_VERSION_V6
-        and rendered == SCREENING_TEMPLATE_V6_PIN
-    ):
+    if rendered_version == SCREENING_VERSION_V6 and rendered == SCREENING_TEMPLATE_V6_PIN:
         return SCREENING_TEMPLATE_V6_PIN
+    if rendered_version == SCREENING_VERSION_V5 and rendered == SCREENING_TEMPLATE_V5_PIN:
+        return SCREENING_TEMPLATE_V5_PIN
     return None
 
 
@@ -2917,6 +2925,7 @@ async def _deliver_recovered(
     fetched: _Fetched,
     files_descriptors: Any,
     screened_files: Any,
+    files_withheld: str | None = None,
 ) -> _RecoveredDelivery:
     """Deliver the card a verdict this machine already concluded owns (R1-01).
 
@@ -3002,10 +3011,14 @@ async def _deliver_recovered(
         # A file grant is independent of the image grant. If the exact
         # file carrier cannot be verified, historical file authority must
         # not be reconstructed from a remote image/text grant either.
+        # Pure non-text files (``files_withheld == "non_text"``) were verified
+        # against ``files_hash`` and intentionally bypassed v4 (no file grant
+        # in the original envelope digest).
         if files_descriptors:
-            if screened_files is None:
+            if screened_files is not None:
+                recovery_item["files"] = screened_files
+            elif files_withheld != "non_text":
                 return _RecoveredDelivery(await held("receipt_unavailable"), terminal)
-            recovery_item["files"] = screened_files
         elif files_descriptors is None:
             return _RecoveredDelivery(await held("receipt_unavailable"), terminal)
         envelope, _error = validate_envelope(owner, recovery_item)
@@ -3388,6 +3401,7 @@ async def handle_conversation_available(
         # unless the hub advertises the agent READ lane — an upload grant is not a read
         # grant, and an older hub would 404 the purpose=screen fetch itself.
         screened_files: Any = None
+        files_withheld: str | None = None
         files_descriptors = fetched.files
         if not files_descriptors and fetched.file_count:
             # Count-only evidence cannot authorize a fetch. A malformed set
@@ -3446,6 +3460,7 @@ async def handle_conversation_available(
                 fetched=fetched,
                 files_descriptors=files_descriptors,
                 screened_files=screened_files,
+                files_withheld=files_withheld,
             )
             terminal = recovered_delivery.terminal
             return recovered_delivery.result

@@ -47,6 +47,7 @@ import importlib
 import importlib.util
 import json
 import os
+import stat
 import sys
 import threading
 import types
@@ -132,6 +133,96 @@ _AUDIT_HOOK_INSTALLED = False
 _THIS_FILE = __file__
 _IMPORTLIB_EXTERNAL_FILENAME = "<frozen importlib._bootstrap_external>"
 
+# Pin stdlib OS/path primitives at import time (before tests run or install
+# mocks). Tests routinely patch `os.path.isdir`, `os.stat`, `os.getcwd`,
+# `os.path.abspath`, `os.path.join`, etc. process-wide via `@patch(...)`;
+# calling unpinned `os.path.*` attributes inside runtime import/audit hooks
+# both corrupts dependency recording and leaks extra calls into test mocks
+# (e.g. `mock_isdir.assert_called_once_with(...)` observing calls from
+# `_collect_failed_import_dirs`).
+#
+# Pure-Python stdlib wrappers like `genericpath.isdir` and `posixpath.abspath`
+# resolve `os.stat`, `os.getcwd`, `os.fspath`, `posixpath.join`, and
+# `posixpath.normpath` dynamically via module globals, so pinning only the
+# outer wrapper is insufficient; compose runtime helpers from C/leaf originals.
+_ORIG_OS_NAME = os.name
+_ORIG_IS_LINUX = sys.platform.startswith("linux")
+_ORIG_SEP = os.sep
+_ORIG_PATHLIKE = os.PathLike
+_ORIG_FSPATH = os.fspath
+_ORIG_GETCWD = os.getcwd
+_ORIG_STAT = os.stat
+_ORIG_S_ISDIR = stat.S_ISDIR
+_ORIG_READLINK = os.readlink
+_ORIG_GETPID = os.getpid
+_ORIG_REPLACE = os.replace
+_ORIG_FCNTL = fcntl.fcntl if fcntl is not None else None
+_ORIG_F_GETPATH = getattr(fcntl, "F_GETPATH", None) if fcntl is not None else None
+_ORIG_GETFRAME = getattr(sys, "_getframe", None)
+_ORIG_FS_ENCODING = sys.getfilesystemencoding()
+_ORIG_FS_ERRORS = sys.getfilesystemencodeerrors()
+_ORIG_NORMPATH = os.path.normpath
+_ORIG_REALPATH = os.path.realpath
+_ORIG_ISABS = os.path.isabs
+_ORIG_JOIN = os.path.join
+_ORIG_GETFULLPATHNAME = getattr(os, "_getfullpathname", None)
+
+
+def _orig_fsdecode_bytes(raw: bytes) -> str:
+    """Decode filesystem bytes using the startup FS codec, bypassing ``os`` mocks."""
+    return raw.decode(_ORIG_FS_ENCODING, _ORIG_FS_ERRORS)
+
+
+def _orig_isdir(path: str) -> bool:
+    """Return True iff ``path`` is an existing directory, bypassing ``os``/``os.path`` mocks."""
+    try:
+        return _ORIG_S_ISDIR(_ORIG_STAT(path).st_mode)
+    except (OSError, ValueError):
+        return False
+
+
+def _orig_isabs(path: str) -> bool:
+    """Return True iff ``path`` is absolute, bypassing ``os.path``/``os.fspath`` mocks."""
+    if _ORIG_OS_NAME == "posix":
+        return path.startswith("/")
+    return _ORIG_ISABS(path)
+
+
+def _orig_join(base: str, part: str) -> str:
+    """Join two path strings, bypassing ``os.path``/``os.fspath`` mocks."""
+    if _ORIG_OS_NAME == "posix":
+        if part.startswith("/") or not base:
+            return part
+        if base.endswith("/"):
+            return base + part
+        return f"{base}/{part}"
+    return _ORIG_JOIN(base, part)
+
+
+def _orig_abspath(path: str) -> str:
+    """Return normalized absolute path, bypassing ``os.path``/``os.getcwd`` mocks."""
+    if _ORIG_OS_NAME == "posix":
+        if not path.startswith("/"):
+            path = _orig_join(_ORIG_GETCWD(), path)
+        return _ORIG_NORMPATH(path)
+    if _ORIG_GETFULLPATHNAME is not None:
+        try:
+            return _ORIG_NORMPATH(_ORIG_GETFULLPATHNAME(path))
+        except (OSError, ValueError):
+            pass
+    if not _ORIG_ISABS(path):
+        path = _ORIG_JOIN(_ORIG_GETCWD(), path)
+    return _ORIG_NORMPATH(path)
+
+
+def _posix_dirname(path: str) -> str:
+    """Return parent dir of a normalized POSIX path, bypassing ``os.path`` mocks."""
+    idx = path.rfind("/") + 1
+    head = path[:idx]
+    if head and head != "/" * len(head):
+        head = head.rstrip("/")
+    return head
+
 
 @contextmanager
 def suspend_recording(module_name: str | None = None) -> Iterator[None]:
@@ -185,8 +276,10 @@ def suspend_recording(module_name: str | None = None) -> Iterator[None]:
 
 def _is_importlib_filefinder_fill_cache() -> bool:
     """Return True iff the immediate external caller is ``FileFinder._fill_cache``."""
+    if _ORIG_GETFRAME is None:
+        return False
     try:
-        frame: Any = sys._getframe(1)
+        frame: Any = _ORIG_GETFRAME(1)
     except (AttributeError, ValueError):
         return False
     while frame is not None and frame.f_code.co_filename == _THIS_FILE:
@@ -206,14 +299,14 @@ def _global_audit_hook(event: str, args: tuple[Any, ...]) -> None:
 
 
 def _decode_audit_path(raw: Any) -> str | None:
-    if isinstance(raw, os.PathLike):
+    if isinstance(raw, _ORIG_PATHLIKE):
         try:
-            raw = os.fspath(raw)
+            raw = _ORIG_FSPATH(raw)
         except Exception:
             return None
     if isinstance(raw, bytes):
         try:
-            raw = os.fsdecode(raw)
+            raw = _orig_fsdecode_bytes(raw)
         except Exception:
             return None
     if isinstance(raw, str):
@@ -225,19 +318,18 @@ def _resolve_fd_path(fd: int) -> str | None:
     """Resolve an open file/directory descriptor to an absolute path, or None."""
     if fd < 0:
         return None
-    f_getpath = getattr(fcntl, "F_GETPATH", None) if fcntl is not None else None
-    if fcntl is not None and isinstance(f_getpath, int):
+    if _ORIG_FCNTL is not None and isinstance(_ORIG_F_GETPATH, int):
         try:
             # Python's fcntl.fcntl enforces a 1024-byte buffer cap (= MAXPATHLEN on macOS).
-            buf = fcntl.fcntl(fd, f_getpath, b"\x00" * 1024)
+            buf = _ORIG_FCNTL(fd, _ORIG_F_GETPATH, b"\x00" * 1024)
             raw = buf.split(b"\x00", 1)[0]
             if raw:
-                return os.fsdecode(raw)
+                return _orig_fsdecode_bytes(raw)
         except (OSError, ValueError):
             return None
-    if sys.platform.startswith("linux"):
+    if _ORIG_IS_LINUX:
         try:
-            return os.readlink(f"/proc/self/fd/{fd}")
+            return _ORIG_READLINK(f"/proc/self/fd/{fd}")
         except OSError:
             return None
     return None
@@ -251,7 +343,7 @@ def _normalize_repo_rel(
     real_prefix: str,
 ) -> str | None:
     """Return POSIX relative path inside repo (`.` for repo root), or None."""
-    norm = os.path.normpath(raw)
+    norm = _ORIG_NORMPATH(raw)
     if norm == real_root or norm == raw_root:
         return "."
     if norm.startswith(real_prefix):
@@ -400,10 +492,10 @@ class _DependencyRecorder:
         is_controller: bool = False,
     ) -> None:
         self.repo_root = repo_root
-        self.raw_root = os.path.normpath(os.path.abspath(str(repo_root)))
-        self.real_root = os.path.normpath(os.path.realpath(self.raw_root))
-        self.raw_prefix = self.raw_root.rstrip(os.sep) + os.sep
-        self.real_prefix = self.real_root.rstrip(os.sep) + os.sep
+        self.raw_root = _ORIG_NORMPATH(_orig_abspath(str(repo_root)))
+        self.real_root = _ORIG_NORMPATH(_ORIG_REALPATH(self.raw_root))
+        self.raw_prefix = self.raw_root.rstrip(_ORIG_SEP) + _ORIG_SEP
+        self.real_prefix = self.real_root.rstrip(_ORIG_SEP) + _ORIG_SEP
         self.record_dir = record_dir
         self.worker_id = worker_id
         self.is_controller = is_controller
@@ -509,16 +601,16 @@ class _DependencyRecorder:
 
     def repo_rel_path(self, path: str | os.PathLike[str]) -> str | None:
         """Resolve a pytest/repo-root-relative path (immune to ``monkeypatch.chdir``)."""
-        raw = os.fspath(path)
-        if not os.path.isabs(raw):
-            raw = os.path.join(self.raw_root, raw)
+        raw = _ORIG_FSPATH(path)
+        if not _orig_isabs(raw):
+            raw = _orig_join(self.raw_root, raw)
         return self._normalize(raw)
 
     def cwd_rel_path(self, path: str | os.PathLike[str]) -> str | None:
         """Resolve an OS/audit path relative to current working directory."""
-        raw = os.fspath(path)
-        if not os.path.isabs(raw):
-            raw = os.path.abspath(raw)
+        raw = _ORIG_FSPATH(path)
+        if not _orig_isabs(raw):
+            raw = _orig_abspath(raw)
         return self._normalize(raw)
 
     def _resolve_module_file(self, mod: Any) -> str | None:
@@ -768,7 +860,7 @@ class _DependencyRecorder:
                     if parent_mod is not None:
                         self._collect_module_package_dirs(parent_mod, ns_dirs)
                 for drel in list(ns_dirs):
-                    parent_dir = os.path.dirname(drel)
+                    parent_dir = _posix_dirname(drel)
                     if parent_dir:
                         ns_dirs.add(parent_dir)
                 for drel in ns_dirs:
@@ -897,23 +989,27 @@ class _DependencyRecorder:
         mod_path = getattr(mod, "__path__", None)
         if mod_path is not None:
             for entry in mod_path:
-                if isinstance(entry, (str, os.PathLike)):
-                    drel = self._normalize(os.fspath(entry))
-                    if drel is not None:
-                        out.add(drel)
-                        found = True
+                if isinstance(entry, (str, _ORIG_PATHLIKE)):
+                    raw = _ORIG_FSPATH(entry)
+                    if isinstance(raw, str):
+                        drel = self._normalize(raw)
+                        if drel is not None:
+                            out.add(drel)
+                            found = True
         return found
 
     def _collect_repo_sys_path_dirs(self, out: set[str]) -> None:
         """Collect repo directories on ``sys.path`` for bare top-level shadowing."""
         for entry in sys.path:
-            if not isinstance(entry, (str, os.PathLike)):
+            if not isinstance(entry, (str, _ORIG_PATHLIKE)):
                 continue
-            raw = os.fspath(entry)
+            raw = _ORIG_FSPATH(entry)
+            if not isinstance(raw, str):
+                continue
             if raw == "":
-                drel = self.cwd_rel_path(os.getcwd())
+                drel = self.cwd_rel_path(_ORIG_GETCWD())
             else:
-                drel = self._normalize(os.path.abspath(raw))
+                drel = self._normalize(_orig_abspath(raw))
             if drel is not None:
                 out.add(drel)
 
@@ -935,16 +1031,18 @@ class _DependencyRecorder:
                 # Also add any deeper namespace subdirectory already present on disk.
                 for j in range(k + 1, len(parts)):
                     sub_rel = "/".join(parts[:j])
-                    if os.path.isdir(os.path.join(self.raw_root, sub_rel)):
-                        norm_sub = self._normalize(os.path.join(self.raw_root, sub_rel))
+                    sub_abs = _orig_join(self.raw_root, sub_rel)
+                    if _orig_isdir(sub_abs):
+                        norm_sub = self._normalize(sub_abs)
                         if norm_sub is not None:
                             out.add(norm_sub)
                 return
         # Parent package itself wasn't imported yet (e.g. cold `find_spec`).
         for k in range(len(parts) - 1, 0, -1):
             sub_rel = "/".join(parts[:k])
-            if os.path.isdir(os.path.join(self.raw_root, sub_rel)):
-                norm_sub = self._normalize(os.path.join(self.raw_root, sub_rel))
+            sub_abs = _orig_join(self.raw_root, sub_rel)
+            if _orig_isdir(sub_abs):
+                norm_sub = self._normalize(sub_abs)
                 if norm_sub is not None:
                     out.add(norm_sub)
         self._collect_repo_sys_path_dirs(out)
@@ -1012,11 +1110,11 @@ class _DependencyRecorder:
     def _py_owning_dirs(py_files: set[str]) -> set[str]:
         dirs: set[str] = set()
         for rel in py_files:
-            parent = os.path.dirname(rel)
+            parent = _posix_dirname(rel)
             if parent:
                 dirs.add(parent)
                 if rel.endswith("/__init__.py"):
-                    grandparent = os.path.dirname(parent)
+                    grandparent = _posix_dirname(parent)
                     if grandparent:
                         dirs.add(grandparent)
         return dirs
@@ -1411,13 +1509,15 @@ class _DependencyRecorder:
                                     # Record earlier repo `sys.path` dirs that could shadow `orel`.
                                     winner_dir = self._py_owning_dirs({orel}) or {"."}
                                     for entry in sys.path:
-                                        if not isinstance(entry, (str, os.PathLike)):
+                                        if not isinstance(entry, (str, _ORIG_PATHLIKE)):
                                             continue
-                                        raw = os.fspath(entry)
+                                        raw = _ORIG_FSPATH(entry)
+                                        if not isinstance(raw, str):
+                                            continue
                                         drel = (
-                                            self.cwd_rel_path(os.getcwd())
+                                            self.cwd_rel_path(_ORIG_GETCWD())
                                             if raw == ""
-                                            else self._normalize(os.path.abspath(raw))
+                                            else self._normalize(_orig_abspath(raw))
                                         )
                                         if drel is None:
                                             continue
@@ -1431,10 +1531,12 @@ class _DependencyRecorder:
                                 locs = getattr(spec, "submodule_search_locations", None)
                                 if locs is not None:
                                     for entry in locs:
-                                        if isinstance(entry, (str, os.PathLike)):
-                                            drel = self._normalize(os.fspath(entry))
-                                            if drel is not None:
-                                                dirs.add(drel)
+                                        if isinstance(entry, (str, _ORIG_PATHLIKE)):
+                                            raw = _ORIG_FSPATH(entry)
+                                            if isinstance(raw, str):
+                                                drel = self._normalize(raw)
+                                                if drel is not None:
+                                                    dirs.add(drel)
                                 self._collect_failed_import_dirs(tail, pkg_globals, dots, dirs)
                                 for drel in dirs:
                                     self._record_dir_dep(eff_cur, drel)
@@ -1495,12 +1597,12 @@ class _DependencyRecorder:
             isinstance(dir_fd, int)
             and not isinstance(dir_fd, bool)
             and dir_fd >= 0
-            and not os.path.isabs(raw_path)
+            and not _orig_isabs(raw_path)
         ):
             base = _resolve_fd_path(dir_fd)
             if base is None:
                 return (None, True)
-            return (self.cwd_rel_path(os.path.join(base, raw_path)), False)
+            return (self.cwd_rel_path(_orig_join(base, raw_path)), False)
         return (self.cwd_rel_path(raw_path), False)
 
     def on_audit(self, event: str, args: tuple[Any, ...]) -> None:
@@ -1535,7 +1637,7 @@ class _DependencyRecorder:
             elif event in _DIR_AUDIT_EVENTS:
                 raw_arg = args[0] if args else None
                 if raw_arg is None:
-                    rel = self.cwd_rel_path(os.getcwd())
+                    rel = self.cwd_rel_path(_ORIG_GETCWD())
                     unresolved = False
                 else:
                     rel, unresolved = self._resolve_audit_target(raw_arg)
@@ -1667,9 +1769,10 @@ class _DependencyRecorder:
                     "dir_deps": sorted(cdirs),
                 }
 
+        pid = _ORIG_GETPID()
         payload = {
             "schema": 1,
-            "pid": os.getpid(),
+            "pid": pid,
             "worker_id": self.worker_id,
             "is_controller": self.is_controller,
             "exitstatus": int(exitstatus),
@@ -1681,13 +1784,13 @@ class _DependencyRecorder:
             "files": files_payload,
         }
         prefix = "controller" if self.is_controller else self.worker_id
-        out = self.record_dir / f"fragment-{prefix}-{os.getpid()}.json"
-        tmp = self.record_dir / f".fragment-{prefix}-{os.getpid()}.tmp"
+        out = self.record_dir / f"fragment-{prefix}-{pid}.json"
+        tmp = self.record_dir / f".fragment-{prefix}-{pid}.tmp"
         # A failed fragment write must never turn a green shard red: a missing
         # fragment simply means nothing from this worker is cached (fail closed).
         try:
             tmp.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
-            os.replace(tmp, out)
+            _ORIG_REPLACE(tmp, out)
         except OSError:
             try:
                 tmp.unlink(missing_ok=True)

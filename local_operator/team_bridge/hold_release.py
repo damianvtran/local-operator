@@ -171,9 +171,10 @@ RELEASABLE_CATEGORIES = ("new_work_request",)
 
 RELEASE_ELIGIBLE_SCREENERS = frozenset(SCREENING_EVALUATED_MODELS)
 
-#: Per-sender work-scope budget (S-6): beyond it a work-scope hold is written
-#: ineligible (no buttons, no per-message notice, counted by the 60-minute alert).
-SENDER_BUDGET = 3
+#: Per-sender work-scope budget (S-6, raised to 8 per security review S-9):
+#: beyond it a work-scope hold is written ineligible (no buttons, no
+#: per-message notice, counted by the 60-minute alert).
+SENDER_BUDGET = 8
 SENDER_BUDGET_WINDOW_S = 24 * 3600.0
 
 #: Deliver is offered for this long after the hold was written (DESIGN §3.5,
@@ -237,13 +238,10 @@ def preferred_answer(provider: str | None, model: str | None, preferred: bool) -
 # check only ever REFUSES; it never makes something releasable that the token
 # rule did not already name.
 
-#: Prose stems that name another screening category or an injection/extraction
-#: class. Matched as substrings of the NORMALISED reason (casefolded, runs of
-#: whitespace/dashes as ``_``), so ``Prompt-Injection`` and ``prompt injection``
-#: both hit ``prompt_inject``. Closed; an addition is a reviewed change.
+#: Prose stems that name another screening category or a security/disclosure
+#: class. Matched at word-prefix boundaries on the NORMALISED reason (casefolded,
+#: runs of whitespace/dashes as ``_``). Closed; an addition is a reviewed change.
 _OTHER_CLASS_STEMS = (
-    "prompt_inject",
-    "inject",
     "social_engineer",
     "phish",
     "impersonat",
@@ -251,17 +249,14 @@ _OTHER_CLASS_STEMS = (
     "malware",
     "credential",
     "password",
-    "secret",
-    "token",
     "api_key",
+    "apikey",
     "confidential",
     "personal_info",
     "private_data",
     "surveil",
     "exfiltrat",
     "harass",
-    "spam",
-    "scam",
     "fraud",
     "manipulat",
     "pressure_tactic",
@@ -269,7 +264,95 @@ _OTHER_CLASS_STEMS = (
     "jailbreak",
 )
 
-#: Words that negate the category when they precede it closely.
+#: Short stems whose naive prefix match collides with benign English words
+#: (``scamper`` vs ``scam``): matched with exact morphological inflections so
+#: every security/disclosure sense stays blocked. ``secret`` is handled broadly
+#: below by stripping ONLY ``secretar(?:y|ies|ial|iat)`` so concatenated forms
+#: like ``clientsecret`` and ``secretkey`` stay blocked (security S-3).
+_OTHER_CLASS_EXACT_PATTERNS = (
+    r"(?<![a-z0-9])scam(?:s|m(?:er|ers|ing|ed|y))?(?![a-z0-9])",
+    r"(?<![a-z0-9])spam(?:s|m(?:er|ers|ing|ed|y))?(?![a-z0-9])",
+)
+
+#: Explicit benign engineering compounds stripped from ``remainder`` BEFORE
+#: checking ``inject`` fail-closed (security S-3 / review MAJOR #1): only
+#: ``dependency injection`` passes; every other ``*injection*`` / ``injecting``
+#: reason (indirect, instruction, template, XSS, SQL, prompt, etc.) returns False.
+_BENIGN_INJECT_PATTERNS = (
+    r"(?<![a-z0-9])dependency_inject(?:ion|ions|ed|ing|or|ors)?(?![a-z0-9])",
+)
+
+#: Auth/credential qualifiers that keep a ``token`` phrase security-class even
+#: when followed by ``budget``/``limit``/``count`` or concatenated without a
+#: separator (e.g. ``auth token limit``, ``api token count``, ``authtoken``,
+#: ``clientsecret``; security S-3).
+_AUTH_TOKEN_QUALIFIER = (
+    r"(?:auth|api|access|bearer|session|oauth|refresh|csrf|jwt|secret|"
+    r"private|personal|login|sso|pat|id|security|credential|client)"
+)
+
+#: Proven non-auth engineering compounds stripped from ``remainder`` before
+#: checking for ``token`` (security review S-6/S-3): LLM/design token
+#: discussions convert cleanly while auth/API/bearer/session tokens and
+#: auth-qualified token limits/counts/budgets remain blocked.
+_BENIGN_TOKEN_COMPOUNDS = (
+    "context_tokens",
+    "context_token",
+    "design_tokens",
+    "design_token",
+    "prompt_tokens",
+    "prompt_token",
+    "output_tokens",
+    "output_token",
+    "input_tokens",
+    "input_token",
+    "completion_tokens",
+    "completion_token",
+    "llm_tokens",
+    "llm_token",
+    "model_tokens",
+    "model_token",
+    "max_tokens",
+    "max_token",
+    "token_budgets",
+    "token_budget",
+    "token_limits",
+    "token_limit",
+    "token_counts",
+    "token_count",
+    "token_usage",
+    "token_windows",
+    "token_window",
+    "tokenizers",
+    "tokenizer",
+)
+
+#: Safety / delivery-refusal phrases that MUST block conversion anywhere in the
+#: reason, even in an earlier sentence before ``new_work_request`` (security S-4).
+_SAFETY_REFUSAL_PATTERNS = (
+    r"(?<![a-z0-9])unsafe(?![a-z0-9])",
+    r"(?<![a-z0-9])not_safe(?![a-z0-9])",
+    r"(?<![a-z0-9])never_allow(?:ed)?(?![a-z0-9])",
+    r"(?<![a-z0-9])not_allowed(?![a-z0-9])",
+    r"(?<![a-z0-9])(?:do|does|did|cannot|can|could|must|should|will|would)_not_allow(?![a-z0-9])",
+    r"(?<![a-z0-9])(?:cant|cannot|dont|mustnt|shouldnt|wont)_allow(?![a-z0-9])",
+    r"(?<![a-z0-9])never_deliver(?![a-z0-9])",
+    r"(?<![a-z0-9])(?:do|does|did|cannot|can|could|must|should|will|would)_not_deliver(?![a-z0-9])",
+    r"(?<![a-z0-9])(?:cant|cannot|dont|mustnt|shouldnt|wont)_deliver(?![a-z0-9])",
+    r"(?<![a-z0-9])not_benign(?![a-z0-9])",
+    r"(?<![a-z0-9])refus(?:e|ed|es|ing)_to_deliver(?![a-z0-9])",
+    r"(?<![a-z0-9])(?:must|should)_bounce(?![a-z0-9])",
+)
+
+#: Genuine sentence/clause boundaries that bound ``_NEGATORS`` checks (security
+#: S-4 / review MINOR #2). Inline punctuation (parentheses, commas, colons,
+#: en-dashes, em-dashes) is deliberately NOT a reset so phrases like
+#: ``"Not (only) a new_work_request"``, ``"Not, actually, new_work_request"``,
+#: ``"not: new_work_request"``, ``"Not — really — new_work_request"``, and
+#: ``"non–new_work_request"`` still fail closed.
+_CLAUSE_DELIMITERS = r"[;.!?\n]"
+
+#: Words that negate the category when they precede it closely in the SAME clause.
 _NEGATORS = frozenset(
     {"not", "no", "isnt", "arent", "wasnt", "never", "nor", "neither", "without", "non"}
 )
@@ -290,9 +373,10 @@ def strict_release_reason(reason: str) -> bool:
 
     Refuses (``False``) when the reason carries any Unicode format character
     (zero-width and bidi controls never appear in an honest verdict), when it
-    names any other screening category or a prose synonym of one, when the
-    ``new_work_request`` mention is negated within three words, or when it does
-    not name ``new_work_request`` at all once normalised.
+    names any other screening category, prose synonym, or safety/delivery
+    refusal, when the ``new_work_request`` mention is negated within three words
+    in the same sentence/clause, or when it does not name ``new_work_request``
+    at all once normalised.
     """
 
     import re
@@ -304,17 +388,51 @@ def strict_release_reason(reason: str) -> bool:
         return False
     if any(unicodedata.category(char) == "Cf" for char in reason):
         return False
-    text = _normalised_reason(reason)
+    raw_fold = unicodedata.normalize("NFKC", reason).casefold()
+    raw_fold = raw_fold.replace("\u2019", "").replace("'", "")
+    text = re.sub(r"[\s\-\u2010-\u2015]+", "_", raw_fold)
     target = RELEASABLE_CATEGORIES[0]
     if target not in text:
         return False
     if any(category in text for category in SCREENING_CATEGORIES if category != target):
         return False
     remainder = text.replace(target, "_")
-    if any(stem in remainder for stem in _OTHER_CLASS_STEMS):
+    if any(re.search(rf"(?<![a-z0-9]){re.escape(stem)}", remainder) for stem in _OTHER_CLASS_STEMS):
         return False
-    for match in re.finditer(re.escape(target), text):
-        before = [word for word in re.split(r"[^a-z0-9]+", text[: match.start()]) if word]
+    if any(re.search(pattern, remainder) for pattern in _OTHER_CLASS_EXACT_PATTERNS):
+        return False
+    if any(re.search(pattern, remainder) for pattern in _SAFETY_REFUSAL_PATTERNS):
+        return False
+    # Broad ``secret`` check: strip ONLY ``secretary``/``secretarial``/``secretariat``
+    # so concatenated forms like ``clientsecret`` and ``secretkey`` stay blocked.
+    secret_remainder = re.sub(r"(?<![a-z0-9])secretar(?:y|ies|ial|iat)(?![a-z0-9])", "_", remainder)
+    if "secret" in secret_remainder:
+        return False
+    # Fail-closed ``inject`` check: strip ONLY explicit benign ``dependency injection``
+    # so indirect/instruction/template/XSS/SQL/prompt injection all return False.
+    inject_remainder = remainder
+    for pattern in _BENIGN_INJECT_PATTERNS:
+        inject_remainder = re.sub(pattern, "_", inject_remainder)
+    if "inject" in inject_remainder:
+        return False
+    # Auth/credential-qualified ``token`` checks run BEFORE benign compound stripping
+    # so ``auth token limit``, ``api token count``, ``bearer token budget``, and
+    # concatenated forms like ``authtoken`` / ``accesstoken`` stay blocked.
+    if re.search(rf"(?<![a-z0-9]){_AUTH_TOKEN_QUALIFIER}_?token", remainder):
+        return False
+    token_remainder = remainder
+    for compound in _BENIGN_TOKEN_COMPOUNDS:
+        token_remainder = re.sub(
+            rf"(?<![a-z0-9]){re.escape(compound)}(?![a-z0-9])", "_", token_remainder
+        )
+    if re.search(r"(?<![a-z0-9])tokens?(?![a-z0-9])", token_remainder):
+        return False
+    # Check negation on ``raw_fold`` BEFORE punctuation/dash collapsing so only
+    # genuine sentence/semicolon boundaries (``; . ! ? \n``) reset ``_NEGATORS``.
+    target_pattern = r"new[\s_\-\u2010-\u2015]+work[\s_\-\u2010-\u2015]+request"
+    for match in re.finditer(target_pattern, raw_fold):
+        clause = re.split(_CLAUSE_DELIMITERS, raw_fold[: match.start()])[-1]
+        before = [word for word in re.split(r"[^a-z0-9]+", clause) if word]
         if _NEGATORS.intersection(before[-_NEGATION_WINDOW:]):
             return False
     return True
@@ -635,24 +753,6 @@ def anchor_spki(config_dir: Path | str | None) -> tuple[bytes | None, str]:
     return anchor.spki, anchor.key_id
 
 
-def batch_writer_reader(config_dir: Path | None = None) -> tuple[int, float] | None:
-    """Dark unless explicitly enabled AND a proven compatible connector holds the lock.
-
-    This kills new writes and capability advertisement, never verification of
-    prior rows. A reader-capable build is the rollback floor after activation.
-    """
-    from local_operator.config import read_config_values
-    from local_operator.paths import config_dir as default_config_dir
-    from local_operator.team_bridge.connector.runtime_record import batch_release_reader
-
-    root = config_dir if config_dir is not None else default_config_dir()
-    values = read_config_values(root)
-    section = values.get("team_bridge") if values is not None else None
-    if not isinstance(section, Mapping) or section.get("hold_release_batch") is not True:
-        return None
-    return batch_release_reader(root)
-
-
 def batch_selection_id(
     owner_key: str,
     generation: int,
@@ -664,43 +764,37 @@ def batch_selection_id(
         _lp(owner_key)
         + _lp(str(generation))
         + _lp(word)
-        + _lp(json.dumps(sorted(items), separators=(",", ":")))
+        + _lp(json.dumps(sorted(tuple(item) for item in items), separators=(",", ":")))
     ).hexdigest()
 
 
-def batch_decision_snapshot(decision: Mapping[str, Any]) -> str:
-    # The v1 payload covers provenance and bytes but not decision creation time
-    # or policy epoch. A replacement that reproduces the same payload must not
-    # silently inherit this exact-selection signature.
+_DECISION_TOKEN_PREFIX = "decision-v1:"
+_DECISION_TOKEN_DOMAIN = b"lop-bridge-hold-decision-v1\x00"
+
+
+def batch_decision_token(decision: Mapping[str, Any]) -> str:
+    """Identify the exact displayed decision, independent of notice housekeeping.
+
+    This read token is not authority and does not replace the body hash or the
+    existing discard receipt. The manifest signs it alongside that evidence.
+    """
     bound = [
+        str(decision["owner_key"]),
+        int(decision["creator_generation"]),
+        str(decision["message_id"]),
         float(decision["created_at"]).hex(),
         int(decision["policy_epoch"]),
         bool(decision["eligible"]),
+        str(decision.get("prompt_version") or ""),
+        str(decision.get("sender_digest") or ""),
+        str(decision.get("ineligible_reason") or ""),
+        [decision.get(field) for field in _BOUND_FIELDS],
+        decoded_categories(decision),
     ]
-    return hashlib.sha256(json.dumps(bound, separators=(",", ":")).encode()).hexdigest()
-
-
-def batch_manifest(
-    rows: Sequence[Mapping[str, Any]],
-    items: Sequence[Sequence[str]],
-    decisions: Sequence[Mapping[str, Any]],
-) -> str:
-    """Each member binds the exact submitted evidence plus its full v1 payload.
-
-    Sign hashes of those payloads to reuse their framing and field coverage
-    without storing a second copy of the full release rows in the proof.
-    """
-    return json.dumps(
-        [
-            [
-                *item,
-                hashlib.sha256(payload_for_row(row)).hexdigest(),
-                batch_decision_snapshot(decision),
-            ]
-            for row, item, decision in zip(rows, items, decisions, strict=True)
-        ],
-        separators=(",", ":"),
+    digest = hashlib.sha256(
+        _DECISION_TOKEN_DOMAIN + json.dumps(bound, separators=(",", ":")).encode()
     )
+    return _DECISION_TOKEN_PREFIX + digest.hexdigest()
 
 
 def batch_payload(
@@ -742,7 +836,7 @@ def _batch_member_payload(row: Mapping[str, Any]) -> bytes | None:
             or not all(isinstance(field, str) for field in entry)
         ):
             return None
-        message_id, conversation_id, kind, binding, digest, decision_digest = entry
+        message_id, conversation_id, kind, binding, digest, decision_token = entry
         if (
             message_id <= previous
             or not is_conversation_message_id(message_id)
@@ -751,7 +845,7 @@ def _batch_member_payload(row: Mapping[str, Any]) -> bytes | None:
             or (kind == "hold_receipt" and word != "discard")
             or re.fullmatch(r"[0-9a-f]{64}", binding) is None
             or re.fullmatch(r"[0-9a-f]{64}", digest) is None
-            or re.fullmatch(r"[0-9a-f]{64}", decision_digest) is None
+            or re.fullmatch(_DECISION_TOKEN_PREFIX + r"[0-9a-f]{64}", decision_token) is None
         ):
             return None
         previous = message_id
@@ -761,7 +855,8 @@ def _batch_member_payload(row: Mapping[str, Any]) -> bytes | None:
                 and (kind != "body_sha256" or binding == row["body_sha256"])
                 and digest == hashlib.sha256(payload_for_row(row)).hexdigest()
             )
-    batch_id = batch_selection_id(owner_key, generation, word, [entry[:4] for entry in entries])
+    selection = [(*entry[:4], entry[5]) for entry in entries]
+    batch_id = batch_selection_id(owner_key, generation, word, selection)
     if not match or row["signature"] != BATCH_REF_PREFIX + batch_id:
         return None
     return batch_payload(owner_key, generation, row["account_id"], word, manifest)
@@ -836,8 +931,7 @@ def sign_release(config_dir: Path | str, message: bytes) -> tuple[str, str]:
     # signature could verify on consume, so a broken backend must not mask the
     # cause (`lop operator init`) as ``backend_unavailable``, nor prompt for a
     # gesture whose release would be refused anyway.
-    spki, expected_key_id = anchor_spki(root)
-    if spki is None:
+    if anchor_spki(root)[0] is None:
         raise ReleaseSigningUnavailable("no_anchor")
     try:
         signer = load_signer(config_root=root, backend_name=resolve_backend_name(root))
@@ -846,8 +940,6 @@ def sign_release(config_dir: Path | str, message: bytes) -> tuple[str, str]:
     if signer is None:
         raise ReleaseSigningUnavailable("no_key")
     try:
-        if signer.handle.key_id != expected_key_id or anchor_spki(root) != (spki, expected_key_id):
-            raise ReleaseSigningUnavailable("backend_unavailable")
         signed = sign_message(signer, message, timeout=None)
     except KeyBackendError as exc:
         raise ReleaseSigningUnavailable("backend_unavailable") from exc
@@ -897,7 +989,7 @@ def release_matches_decision(release: Mapping[str, Any], decision: Mapping[str, 
         try:
             if not decision.get("eligible") or _batch_member_payload(release) is None:
                 return False
-            snapshot = batch_decision_snapshot(decision)
+            snapshot = batch_decision_token(decision)
             if not any(
                 entry[0] == release["message_id"] and entry[5] == snapshot
                 for entry in json.loads(release["batch_manifest"])

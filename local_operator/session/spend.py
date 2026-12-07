@@ -42,7 +42,11 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from local_operator.session.channel_spend import BASIS_BILLED, BASIS_SUBSCRIPTION
+from local_operator.session.channel_spend import (
+    BASIS_BILLED,
+    BASIS_NOT_TRACKED,
+    BASIS_SUBSCRIPTION,
+)
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from local_operator.session.frontend_state import CostKnowledge
@@ -148,20 +152,31 @@ def inference_billing_labels(
 ) -> tuple[str, str]:
     """Payment relationship for one call, using its dispatched credential.
 
-    Plan keys remain plan-funded; explicit API keys override the dual-mode
-    OpenAI legacy default. Unstamped callers retain historical defaults, but
-    calls carrying a credential kind close the Anthropic/Kimi ambiguity.
-    A subscription amount is a catalogue equivalent, never a cash receipt.
+    Local self-hosted providers never carry metered cloud charges or plan
+    quotas. Plan-only providers always map to subscription API-equivalent, while
+    OAuth credentials map to subscription ONLY for providers whose OAuth grant
+    backs a subscription plan (never cloud-SSO/aggregator OAuth like
+    ``google-vertex`` or ``radient``). Explicit API keys override the dual-mode
+    OpenAI legacy default. Unstamped callers retain historical defaults, and
+    subscription amounts stay catalogue equivalents rather than cash receipts.
     """
     from local_operator.providers.registry import (
+        LOCAL_BILLING_PROVIDER_IDS,
         PLAN_ONLY_PROVIDER_IDS,
+        SUBSCRIPTION_OAUTH_PROVIDER_IDS,
         subscription_login_flavour,
     )
 
     provider = str(provider or "").strip().lower()
+    if provider in LOCAL_BILLING_PROVIDER_IDS:
+        return BASIS_NOT_TRACKED, "local"
+    if provider in {"test", "noop"}:
+        return BASIS_NOT_TRACKED, "none"
+    if provider == "openai-compatible" and usd_cost is None:
+        return BASIS_NOT_TRACKED, "none"
     plan = (
-        credential_kind == "oauth"
-        or (credential_kind == "api_key" and provider in PLAN_ONLY_PROVIDER_IDS)
+        provider in PLAN_ONLY_PROVIDER_IDS
+        or (credential_kind == "oauth" and provider in SUBSCRIPTION_OAUTH_PROVIDER_IDS)
         or (credential_kind is None and subscription_login_flavour(provider))
     )
     if plan:

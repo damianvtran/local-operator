@@ -1,36 +1,17 @@
-# Desktop held-message batch release
+# Held-message batch release: reader prerequisite
 
-A batch authorizes one explicit selection of held conversation messages, not a future set of holds. Device presence remains per signature: a successful new batch calls the existing operator signer once. It does not install a grant or weaken the operator key. File-only keys retain their existing semantics (no hardware presence); the write itself never delivers a message, calls a hub mutation, or authorizes an agent.
+This patch implements **only the reader** of a future owner-signed batch. There is no batch signing route, capability increment, writer switch, or normal product path that creates a batch proof or member. `team_bridge_hold_release: 1` and the separate Deliver and Discard routes remain the only advertised write contract. This is not batch Deliver, batch Discard or Dismiss all shipped.
 
-## Desktop handoff
+## Additive read contract
 
-`team_bridge_hold_release: 1` still means the existing list and individual Deliver/Discard routes. Version `2` means those routes plus `POST /v1/desktop/team-bridge/holds/batch`. It depends on both the local writer switch and a compatible active receiver. Read it live before offering the affordance. The POST uses the desktop bearer, the captured signed-in account, and the live committed owner. It takes no query parameters.
+An eligible, undecided hold can expose a `decision_token` (`decision-v1:` followed by a lowercase SHA-256 digest). The desktop's existing held-item `z.object` projects known fields and strips unknown fields; single-message mutations neither accept nor require the token. It is not a credential, a signature, or a replacement for either the body hash or the discard receipt. It exposes no decision reason or body bytes. It changes when the owner/generation, item, decision creation instant, policy epoch or substantive authorization changes; notice and clear timestamps do not change it. Returning it now establishes the additive read half for a future writer, so a future client can freeze the actual displayed decision, not just the displayed body.
 
-```json
-{
-  "expected_account_id": "acc_example",
-  "action": "discard",
-  "items": [
-    {
-      "message_id": "bcmsg_example1",
-      "conversation_id": "bcv_example1",
-      "body_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-    },
-    {
-      "message_id": "bcmsg_example2",
-      "conversation_id": "bcv_example1",
-      "hold_receipt": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-    }
-  ]
-}
-```
+The reader recognizes `batch-v1:<selection-id>` in the existing release signature column. That marker is invalid as a v1 hex signature. The additive `owner_release_batches` table stores one manifest and one signature per owner, generation and selection. The manifest is a canonical sorted list of unique item IDs, each with conversation, exact evidence, a digest of its complete legacy signed payload, and the versioned decision token. The distinct signature domain also binds owner, generation, captured account and action. A missing/corrupt proof or substituted item is not accepted as an owner release. Decision-aware paths must match the current authorization snapshot and keep their existing live-policy and eligibility checks; replay of a previously consumed receipt still checks the batch signature and exact member. Existing single signatures and the database compatibility stamp are unchanged.
 
-The caller freezes the exact rows shown before confirmation. Each item requires exactly one lowercase hash or discard receipt; a receipt is never valid for Deliver. An item can name another conversation under the same owner. A batch has one action, 1–100 unique IDs (one owner-audit page), and no wildcard. Dismiss all means one Discard of the complete frozen selection, not a server query. If the selection exceeds the cap, do not silently truncate it or split it into signatures. If a request with uncertain outcome could have committed, retry the **same** selection or refresh state, never fan out to v1 or resubmit a subset. The server signs nothing on an exact committed retry while the batch route is available. It refuses overlaps, changed actions, or changed evidence rather than signing a subset.
+## Activation is blocked, not opt-in
 
-Success returns `{batch_id, items}` inside the ordinary `result` envelope, with items ordered by message ID. Each item uses the existing single-route receipt; its outcome can advance asynchronously. Validation or stale state refuses the entire batch. `batch_unavailable` is a 409 indicating no new batch write can proceed. The operator's Discard stays local-only under the same rules as a single decision; it is not a promise of sender notification or hub confirmation.
+A receiver can release the singleton lock after a readiness check and before or after a write. In particular, macOS's opener list and a separate busy-lock check can sample different receivers. A legacy process neither participates in a new readiness contract nor understands a batch reference: it can ignore an unverified Discard and re-drive that hold. A live PID, package version, extra lock honored only by new builds or a config switch does not solve that across receiver exits or rollback.
 
-## Storage and rollout
+Before enabling a writer, publish and verify a reader-capable rollback build, then enforce a managed activation boundary that drains legacy holders and prevents a pre-reader receiver from serving that store after activation, including restarts, failover and rollback. Verify a deterministic legacy handoff at that boundary. Keep OS/process probes out of unrelated request handlers and SQLite write locks; a writer needs a cheap synchronized commit fence. Rollback may turn off new writes only while retaining a compatible reader for existing decisions. Never activate this format against an uncontrolled old-reader path. No OS or configuration changes are needed to install this prerequisite.
 
-One versioned signature covers owner, enrollment generation, captured account, action, and a canonical sorted manifest. Each entry binds the submitted evidence, the digest of that item's complete single-release signed payload, and the exact decision snapshot. One proof row, all member rows, and any local-terminal audit rows commit together after the route rechecks the OAuth owner and the transaction fences the generation, screening epoch, and member snapshots. No signer or network call runs inside the transaction. Readers verify the batch signature and exact per-item membership; the batch reference is not a legacy signature, and missing or damaged proof fails verification.
-
-The additive reader is always on. The writer is **off by default**. Only explicit `values.team_bridge.hold_release_batch: true` plus a live per-config receiver advertising the reader protocol while holding the existing singleton allows version 2 or new writes. Unknown process/lock evidence is off, including current Windows receiver identity verification. Before activating any store, install and verify a reader-capable rollback build, drain older receiver processes, and keep that reader-capable build as the floor for that store. Disable the switch to roll back writes; existing batch records still verify and settle on reader-capable builds. A pre-reader binary is **not** a supported rollback once batch records exist: it can ignore an unknown Discard and re-drive the hold. No database stamp or legacy row conversion enforces that installation floor.
+The previous writer proposal is preserved in PR #4946 history (`55f3cb876a9ae6a0c41471b8ed6c302a8728c223`). A follow-on must require the frozen `decision_token` for every proposed member *before* signing, additionally validate the body hash or discard-only receipt, reject stale or overlapping selections, recheck exact decisions after the prompt, and commit one proof plus all selected rows or none. An exact committed retry must not prompt again. Dismiss all remains one explicit frozen Discard selection, never a wildcard or per-row fallback. None of those write behaviors is asserted by this prerequisite.

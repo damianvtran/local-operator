@@ -330,6 +330,20 @@ def _field_lines(
         lines.append(
             f"progress reported by: {identifier_text(context, project.progress_reported_by)}"
         )
+    degradation = project.read_degradation
+    if degradation is not None:
+        # A single model-facing detail note, not a warning on every store
+        # read. A foreign reporter is provenance, never a lop session handle.
+        reasons = []
+        if degradation.progress == "truncated":
+            reasons.append("progress truncated")
+        elif degradation.progress == "unavailable":
+            reasons.append("progress was not text")
+        if degradation.external_reporter:
+            reasons.append(f"external harness reporter: {degradation.external_reporter}")
+        elif degradation.reporter:
+            reasons.append("invalid reporter omitted")
+        lines.append("stored progress recovered for display only: " + "; ".join(reasons))
     note = refreshed_note(project)
     if note is not None:
         # THE sentence, one copy (``projects.refreshed_note``): "refreshed 1h

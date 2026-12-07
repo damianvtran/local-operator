@@ -599,7 +599,21 @@ async def test_warm_no_roster_route_does_not_parse_journal_and_self_skips_discov
     directory = _session(root)
     rows = [assistant(f"prose-{n}", float(n), []) for n in range(15_000)]
     write_journal(directory, rows)
-    await client.get(URL)  # complete the authoritative pass, including roster absence
+    key = (str(root), SESSION, "family")
+    # Complete the authoritative cold pass (including roster absence) before
+    # instrumenting warm requests: on a busy CI runner scanning 15,000 rows can
+    # exceed DEFAULT_BUDGET_S (1.5 s), returning ``building`` while the
+    # single-flight background task is still calling ``scan._row``.
+    cold = (await client.get(URL)).json()["result"]
+    for _ in range(10):
+        if cold["state"] != "building":
+            break
+        task = desktop_session_files._IN_FLIGHT.get(key)
+        if task is not None:
+            await task
+        cold = (await client.get(URL)).json()["result"]
+    assert cold["state"] == "ready" and cold["scan"]["complete"] is True
+    assert key not in desktop_session_files._IN_FLIGHT
     from local_operator.session_files import scan
 
     parses = []
@@ -611,7 +625,8 @@ async def test_warm_no_roster_route_does_not_parse_journal_and_self_skips_discov
     )
     for _ in range(3):
         response = await client.get(URL)
-        assert response.status_code == 200 and response.json()["result"]["total"] == 0
+        result = response.json()["result"]
+        assert response.status_code == 200 and result["state"] == "ready" and result["total"] == 0
     assert parses == [], "warm no-roster requests do no journal JSON parsing"
     monkeypatch.setattr(
         "local_operator.session_files.family.contained_descendants",

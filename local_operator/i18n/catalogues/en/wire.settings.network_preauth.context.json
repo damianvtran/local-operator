@@ -1,0 +1,24 @@
+{
+  "wire.settings.network_preauth.first_byte_timeout_s.help": {
+    "role": "help text",
+    "tone": "plain, precise",
+    "note": "The relay waits for the first byte of a new connection. This wait is part of, not extra time on top of, the handshake limit. Zero disables only the first-byte timeout. Preserve the unit and the distinction between the two limits; explanatory copy wraps."
+  },
+  "wire.settings.network_preauth.first_byte_timeout_s.label": {
+    "role": "control label",
+    "tone": "plain, precise",
+    "maxCells": 29,
+    "note": "A timeout for receiving the first byte, not a timeout for finishing the handshake. The TUI clips labels beyond this width."
+  },
+  "wire.settings.network_preauth.max_handshakes_per_source.help": {
+    "role": "help text",
+    "tone": "plain, precise",
+    "note": "This is a per-source address cap on simultaneous unauthenticated connections, not a rate or the global handshake cap. Keep the distinction between accepting the connection and sending a reply; explanatory copy wraps."
+  },
+  "wire.settings.network_preauth.max_handshakes_per_source.label": {
+    "role": "control label",
+    "tone": "plain, precise",
+    "maxCells": 29,
+    "note": "Source means one remote address. This label names the per-source limit, not the overall handshake limit. The TUI clips labels beyond this width."
+  }
+}

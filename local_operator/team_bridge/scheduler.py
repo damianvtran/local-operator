@@ -1116,6 +1116,12 @@ async def run_screening_cycle(
         if len(chain) > 1
         else ""
     )
+    addressed_version = str(getattr(capture, "addressed_version", "") or "")
+    addressed_part = (
+        f"|addressed={addressed_version}|{screening_template_sha256(addressed_version) or ''}"
+        if addressed_version
+        else ""
+    )
     revision = (
         "accepted:"
         + hashlib.sha256(
@@ -1124,6 +1130,7 @@ async def run_screening_cycle(
                 + ",".join(sorted(selection.approved_identities))
                 + chain_part
                 + privacy_part
+                + addressed_part
             ).encode("utf-8")
         ).hexdigest()[:32]
     )

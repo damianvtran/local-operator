@@ -3074,3 +3074,139 @@ def test_wave2_delta_acyclic_depth3_transitive_suspend_findspec_ns_and_pep562(
         pep562_roots=[],
         pep562_attrs=[("local_operator/n7/__init__.py", "X")],
     )
+
+
+def test_ci_test_cache_hooks_ignore_patched_os_path_and_stat(tmp_path: Path) -> None:
+    """Patched `os.path.*` / `os.stat` must neither leak calls nor corrupt `ci_test_cache`."""
+    from contextlib import ExitStack
+    from types import ModuleType
+    from unittest.mock import patch
+
+    from tests import ci_test_cache
+
+    repo = _make_mini_repo(tmp_path)
+    (repo / "local_operator" / "helpers.py").write_text(
+        "import os\n"
+        "\n"
+        "def check_dir(path: str) -> bool:\n"
+        "    return os.path.isdir(os.path.expanduser(path))\n",
+        encoding="utf-8",
+    )
+    ns_sub = repo / "local_operator" / "ns_pkg" / "sub"
+    ns_sub.mkdir(parents=True)
+
+    # 1. Direct recorder check: runtime path/import/audit helpers must make ZERO
+    # calls to patched `os.path.*` / `os.stat` / `os.getcwd` / `os.fspath` / `os.fsdecode`.
+    pin_sub = repo / "pin_test_pkg" / "ns_sub"
+    pin_sub.mkdir(parents=True)
+    rec = ci_test_cache._DependencyRecorder(repo, tmp_path / "direct_frags", "gw0")
+    rec._current_file = "tests/unit/test_pin.py"
+
+    fake_pkg = ModuleType("pin_test_pkg")
+    fake_pkg.__path__ = [str(repo / "pin_test_pkg")]  # type: ignore[attr-defined]
+    pin_sub_str = str(pin_sub)
+    pin_data_path = pin_sub / "data.txt"
+    pin_data_bytes = str(pin_data_path).encode()
+    orig_sys_path = list(sys.path)
+    sys.path.insert(0, str(repo))
+    try:
+        with ExitStack() as stack:
+            for target in (
+                "os.path.isdir",
+                "os.stat",
+                "os.getcwd",
+                "os.path.abspath",
+                "os.path.join",
+                "os.path.normpath",
+                "os.path.isabs",
+                "os.path.dirname",
+                "os.fspath",
+                "os.fsdecode",
+            ):
+                stack.enter_context(
+                    patch(target, side_effect=AssertionError(f"unexpected call to {target}"))
+                )
+
+            # Cold failed import (parent package not in sys.modules).
+            cold_dirs: set[str] = set()
+            rec._collect_failed_import_dirs("pin_test_pkg.ns_sub.missing", None, 0, cold_dirs)
+            assert "pin_test_pkg/ns_sub" in cold_dirs
+            assert "pin_test_pkg" in cold_dirs
+
+            # Warm parent package with deeper namespace subdirectory on disk.
+            sys.modules["pin_test_pkg"] = fake_pkg
+            try:
+                warm_dirs: set[str] = set()
+                rec._collect_failed_import_dirs("pin_test_pkg.ns_sub.missing", None, 0, warm_dirs)
+                assert "pin_test_pkg" in warm_dirs
+                assert "pin_test_pkg/ns_sub" in warm_dirs
+            finally:
+                sys.modules.pop("pin_test_pkg", None)
+
+            # Other runtime path/audit helpers under the same mocks.
+            assert rec.repo_rel_path("pin_test_pkg/ns_sub") == "pin_test_pkg/ns_sub"
+            assert rec.repo_rel_path(pin_sub) == "pin_test_pkg/ns_sub"
+            assert rec.cwd_rel_path(pin_sub_str) == "pin_test_pkg/ns_sub"
+            assert rec._py_owning_dirs({"pin_test_pkg/ns_sub/__init__.py"}) == {
+                "pin_test_pkg/ns_sub",
+                "pin_test_pkg",
+            }
+            rec.on_audit("os.listdir", (None,))
+            rec.on_audit("open", (pin_data_bytes, "r", 0))
+            rec.on_audit("open", (pin_data_path, "r", 0))
+            assert "pin_test_pkg/ns_sub/data.txt" in rec._rec("tests/unit/test_pin.py").data_files
+    finally:
+        sys.path[:] = orig_sys_path
+
+    # 2. End-to-end pytest recording with `-p tests.ci_test_cache`:
+    # - Stacked `@patch` on `os.path.isdir` must NOT receive spurious calls from
+    #   `_collect_failed_import_dirs` during `unittest.mock` decorator resolution.
+    # - Failed import under patched `os.path.isdir=False` AND `os.stat` failing on
+    #   `ns_pkg/sub` must still record `local_operator/ns_pkg/sub` in `dir_deps` so
+    #   adding a module there invalidates the cache.
+    test_file = repo / "tests" / "unit" / "test_patched_os_path.py"
+    test_file.write_text(
+        "import os\n"
+        "from unittest.mock import patch\n"
+        "from local_operator.helpers import check_dir\n"
+        "\n"
+        '@patch("local_operator.helpers.os.path.expanduser", return_value="/fake/bin")\n'
+        '@patch("local_operator.helpers.os.path.isdir", return_value=True)\n'
+        "def test_stacked_patch_does_not_leak_isdir_calls(mock_isdir, mock_expanduser):\n"
+        '    assert check_dir("~/bin") is True\n'
+        '    mock_expanduser.assert_called_once_with("~/bin")\n'
+        '    mock_isdir.assert_called_once_with("/fake/bin")\n'
+        "\n"
+        "def test_failed_import_under_patched_isdir_and_stat_records_real_dir():\n"
+        "    real_stat = os.stat\n"
+        "\n"
+        "    def _hide_sub(path, *args, **kwargs):\n"
+        '        if str(path).replace("\\\\", "/").endswith("ns_pkg/sub"):\n'
+        "            raise FileNotFoundError(path)\n"
+        "        return real_stat(path, *args, **kwargs)\n"
+        "\n"
+        '    with patch("os.path.isdir", return_value=False) as mock_isdir, patch(\n'
+        '        "os.stat", side_effect=_hide_sub\n'
+        "    ):\n"
+        "        try:\n"
+        "            import local_operator.ns_pkg.sub.missing_mod  # noqa: F401\n"
+        "        except ModuleNotFoundError:\n"
+        "            pass\n"
+        "        mock_isdir.assert_not_called()\n",
+        encoding="utf-8",
+    )
+
+    cache_path = tmp_path / "cache.json.gz"
+    rc, stats = _run_pytest_record(repo, ["tests/unit/test_patched_os_path.py"], cache_path)
+    assert rc == 0
+    assert stats.cached == 1
+    assert tc.filter_targets(repo, cache_path, ["tests/unit/test_patched_os_path.py"]).hits == (
+        "tests/unit/test_patched_os_path.py",
+    )
+
+    # Adding a file inside `local_operator/ns_pkg/sub` must invalidate the cache,
+    # proving `_orig_isdir` recorded the real directory despite mocked `isdir` & `stat`.
+    (ns_sub / "missing_mod.py").write_text("X = 1\n", encoding="utf-8")
+    assert tc.filter_targets(repo, cache_path, ["tests/unit/test_patched_os_path.py"]).misses == (
+        "tests/unit/test_patched_os_path.py",
+    )

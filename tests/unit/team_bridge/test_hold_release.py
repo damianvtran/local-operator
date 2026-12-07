@@ -394,7 +394,7 @@ def test_the_per_sender_budget_closes_the_fourth_hold(rig) -> None:
         body = f"please start a new project number {index}"
         _screen(config_dir, owner, Runner(NEW_WORK), item=_item(body, f"bcmsg_budget{index:02d}"))
     rows = store.work_scope_decisions(owner)
-    assert [r["eligible"] for r in rows] == [1, 1, 1, 0]
+    assert [r["eligible"] for r in rows] == [1] * hr.SENDER_BUDGET + [0]
     assert rows[-1]["ineligible_reason"] == hr.INELIGIBLE_BUDGET
 
 
@@ -1599,10 +1599,15 @@ def test_identical_resends_share_the_sender_budget(rig) -> None:
 
     config_dir, store, owner = rig
     _screen(config_dir, owner, Runner(NEW_WORK))
-    for index in range(2, 6):
-        _screen(config_dir, owner, Runner(DELIVER), item=_item(message_id=f"bcmsg_abcdef0{index}"))
+    for index in range(2, hr.SENDER_BUDGET + 3):
+        _screen(
+            config_dir,
+            owner,
+            Runner(DELIVER),
+            item=_item(message_id=f"bcmsg_abcdef{index:02d}"),
+        )
     rows = store.work_scope_decisions(owner)
-    assert [r["eligible"] for r in rows] == [1, 1, 1, 0, 0]
+    assert [r["eligible"] for r in rows] == [1] * hr.SENDER_BUDGET + [0, 0]
     assert all(r["screener_hop"] == 0 and r["screener_verdict"] == "bounce" for r in rows)
 
 
@@ -1985,6 +1990,7 @@ def test_an_expired_unconfirmable_discard_settles_locally_with_an_audit_row(
     (item,) = _listed(call)
     due_calls: list[Any] = []
     monkeypatch.setattr(Store, "make_holds_due", lambda *a, **k: due_calls.append(a) or 0)
+    monkeypatch.setattr(Store, "make_message_hold_due", lambda *a, **k: due_calls.append(a) or 0)
 
     out = call("POST", f"{HOLDS}/{MESSAGE_ID}/discard", json=_receipt_body(item["discard_receipt"]))
     assert out.status_code == 200, out.text
@@ -2212,244 +2218,127 @@ def test_re_recording_a_local_terminal_is_a_typed_refusal_not_an_integrity_error
     assert _local_terminals(config_dir) == [audit]
 
 
-# The batch POST uses the real router, store, file signer and connector consumer.
-# Only the OS proof of the compatible connector pid is synthetic in these cells.
-_BATCH_PATH = "/v1/desktop/team-bridge/holds/batch"
-_OTHER_HOLD = "bcmsg_abcdef02"
-
-
-def _batch_switch(root, enabled):
-    path = root / "config.yml"
-    config = json.loads(path.read_text())
-    config["values"]["team_bridge"]["hold_release_batch"] = enabled
-    path.write_text(json.dumps(config))
-
-
-@pytest.fixture
-def batch_api(api, monkeypatch):
-    from local_operator.team_bridge.connector import runtime_record as rr
+def test_batch_reader_prerequisite_exposes_tokens_but_no_writer(api, monkeypatch) -> None:
+    from local_operator.server.features import feature_flags
+    from local_operator.team_bridge.connector import reap
 
     root, store, owner, call = api
+    _screen(root, owner, Runner(NEW_WORK))
+    # A config left over from a development build cannot activate the writer.
+    config = root / "config.yml"
+    values = json.loads(config.read_text())
+    values["values"]["team_bridge"]["hold_release_batch"] = True
+    config.write_text(json.dumps(values))
 
-    def synthetic_facts(*, started_at, singleton):
-        return {
-            "pid": 42,
-            "started_at": started_at,
-            "singleton": singleton,
-            "process_start": "synthetic reader",
-            "owner_release_batch_reader": 1,
-        }
+    def unexpected_probe(*args, **kwargs):
+        pytest.fail("held reader consulted process state")
 
-    monkeypatch.setattr(rr, "_own_facts", synthetic_facts)
-    rr.record_singleton_held(root, started_at=123.0)
-    monkeypatch.setattr(rr, "_receiver_alive", lambda _pid, path, **_kwargs: path == root)
-    monkeypatch.setattr(rr, "_batch_reader_holds_lock", lambda path, _pid: path == root)
-    _batch_switch(root, True)
-    messages = [_item(), _item(body=BODY + " second", message_id=_OTHER_HOLD)]
-    for message in messages:
-        assert _screen(root, owner, Runner(NEW_WORK), item=message).hold_code == hr.WORK_SCOPE_HOLD
-    body = {
-        "expected_account_id": owner.account_id,
-        "action": "deliver",
-        "items": [
-            {
-                "message_id": item["message"]["id"],
-                "conversation_id": CONVERSATION_ID,
-                "body_sha256": item["message"]["body_hash"],
-            }
-            for item in reversed(messages)
-        ],
-    }
-    return root, store, owner, call, messages, body
+    monkeypatch.setattr(reap, "_read_process", unexpected_probe)
+    monkeypatch.setattr(reap, "_lock_holder_pids", unexpected_probe)
+    assert feature_flags()["team_bridge_hold_release"] == 1
+    assert call("POST", "/v1/desktop/team-bridge/holds/batch", json={}).status_code == 404
+
+    def read_token() -> str:
+        response = call(
+            "GET", "/v1/desktop/team-bridge/holds", params={"expected_account_id": owner.account_id}
+        )
+        assert response.status_code == 200, response.text
+        (item,) = response.json()["result"]["items"]
+        token = item["decision_token"]
+        assert isinstance(token, str) and token.startswith("decision-v1:")
+        return token
+
+    first = read_token()
+    with store._connect() as conn:
+        conn.execute("UPDATE work_scope_decisions SET notified_at = 1, cleared_at = 2")
+    assert read_token() == first
+    with store._connect() as conn:
+        conn.execute("UPDATE work_scope_decisions SET created_at = created_at + 1")
+    assert read_token() != first  # same displayed body, different decision
 
 
-def test_batch_signs_exact_selection_once_and_consumes_with_writer_off(batch_api, monkeypatch):
+def test_batch_reader_verifies_only_exact_members_and_leaves_v1_intact(api) -> None:
     from local_operator.operator.verify import verify_signature
-    from local_operator.server.features import feature_flags
 
-    root, store, owner, call, messages, body = batch_api
-    calls = []
-    real_sign = hr.sign_release
-
-    def count(root, message):
-        calls.append(message)
-        return real_sign(root, message)
-
-    monkeypatch.setattr(hr, "sign_release", count)
-    assert feature_flags()["team_bridge_hold_release"] == 2
-    response = call("POST", _BATCH_PATH, json=body)
-    assert response.status_code == 200, response.text
-    result = response.json()["result"]
-    assert response.headers["cache-control"] == "private, no-store"
-    assert [item["message_id"] for item in result["items"]] == [MESSAGE_ID, _OTHER_HOLD]
-    assert _count(root, "owner_release_batches") == 1
-    assert _count(root, "owner_releases") == 2
-    assert len(calls) == 1 and calls[0].startswith(hr.BATCH_RELEASE_DOMAIN)
-    again = call("POST", _BATCH_PATH, json={**body, "items": list(reversed(body["items"]))})
-    assert again.json()["result"] == result
-    for changed in ({**body, "items": body["items"][:1]}, {**body, "action": "discard"}):
-        assert call("POST", _BATCH_PATH, json=changed).json()["detail"]["code"] == "already_decided"
-    assert len(calls) == 1
+    root, store, owner, call = api
+    other_id = "bcmsg_abcdef02"
+    for item in (_item(), _item(body=BODY + " second", message_id=other_id)):
+        assert _screen(root, owner, Runner(NEW_WORK), item=item).hold_code == hr.WORK_SCOPE_HOLD
+    _decide(root, owner, "deliver")
+    legacy = store.owner_release(owner, MESSAGE_ID)
+    assert legacy is not None
     spki, _ = hr.anchor_spki(root)
-    row = store.owner_release(owner, MESSAGE_ID)
-    assert hr.verify_row(row, spki)
+    assert spki is not None and hr.verify_row(legacy, spki)
+    decisions = [store.work_scope_decision(owner, member) for member in (MESSAGE_ID, other_id)]
+    rows = []
+    entries = []
+    for decision in decisions:
+        assert decision is not None
+        row = {
+            **legacy,
+            **{key: decision[key] for key in ("message_id", "body_sha256", "envelope_digest")},
+        }
+        rows.append(row)
+        entries.append(
+            [
+                row["message_id"],
+                row["conversation_id"],
+                "body_sha256",
+                row["body_sha256"],
+                hashlib.sha256(hr.payload_for_row(row)).hexdigest(),
+                hr.batch_decision_token(decision),
+            ]
+        )
+    manifest = json.dumps(entries, separators=(",", ":"))
+    selection = [(*entry[:4], entry[5]) for entry in entries]
+    batch_args = (legacy["owner_key"], owner.enrollment_generation)
+    batch_id = hr.batch_selection_id(*batch_args, "deliver", selection)
+    assert hr.batch_selection_id(*batch_args, "deliver", selection[::-1]) == batch_id
+    signature, key_id = hr.sign_release(
+        root, hr.batch_payload(*batch_args, owner.account_id, "deliver", manifest)
+    )
     assert not verify_signature(
-        spki=spki, message=hr.payload_for_row(row), signature=bytes.fromhex(row["batch_signature"])
+        spki=spki, message=hr.payload_for_row(legacy), signature=bytes.fromhex(signature)
     )
-    for changed in (
-        {"message_id": "bcmsg_unselected"},
+    marker = hr.BATCH_REF_PREFIX + batch_id
+    with store._connect() as conn:
+        # The released product has no writer. Seed prior-format records only in this fixture.
+        conn.execute(
+            "INSERT INTO owner_release_batches VALUES (?,?,?,?,?)",
+            (*batch_args, batch_id, manifest, signature),
+        )
+        store._insert_owner_release(
+            conn,
+            owner,
+            {**rows[1], "signature": marker, "key_id": key_id},
+            outcome="pending",
+            outcome_at=None,
+        )
+    member = store.owner_release(owner, other_id)
+    assert member is not None and hr.verify_row(member, spki)
+    for change in (
+        {"message_id": "bcmsg_notinmanifest"},
         {"body_sha256": "0" * 64},
-        {"creator_generation": 999},
+        {"creator_generation": 9},
+        {"account_id": "acc_other"},
         {"word": "discard"},
-        {"account_id": "acc_different"},
-        {"batch_manifest": "[]"},
-        {"batch_signature": ""},
-        {"signature": row["batch_signature"]},
+        {"batch_manifest": json.dumps(entries[::-1], separators=(",", ":"))},
     ):
-        assert not hr.verify_row({**row, **changed}, spki)
-    _batch_switch(root, False)
-    assert feature_flags()["team_bridge_hold_release"] == 1
-    assert call("POST", _BATCH_PATH, json=body).json()["detail"]["code"] == "batch_unavailable"
-    for item in messages:
-        released = _screen(root, owner, Runner(NEW_WORK), item=item)
-        assert released.disposition == "deliver"
-        assert released.receipt.template_sha256 == hr.OWNER_RELEASE_SHA256
-
-
-def test_batch_refuses_bad_request_and_unproven_reader_before_signing(batch_api, monkeypatch):
-    from local_operator.server.features import feature_flags
-    from local_operator.team_bridge.connector import runtime_record as rr
-
-    root, _store, _owner, call, _messages, body = batch_api
-
-    def must_not_sign(*args):
-        pytest.fail("a refused batch reached the signer")
-
-    monkeypatch.setattr(hr, "sign_release", must_not_sign)
-    cases = [
-        (body, False, 401),
-        ({**body, "expected_account_id": "acc_other"}, True, 409),
-        ({**body, "action": "all"}, True, 422),
-        ({**body, "items": []}, True, 422),
-        ({**body, "items": body["items"] * 51}, True, 422),
-        ({**body, "items": [body["items"][0]] * 2}, True, 422),
-        ({**body, "items": [{**body["items"][0], "body_sha256": "0" * 64}]}, True, 409),
-        ({**body, "items": [{**body["items"][0], "hold_receipt": "0" * 64}]}, True, 422),
-        ({**body, "items": [{**body["items"][0], "conversation_id": "bcv_ijklmnop"}]}, True, 409),
-    ]
-    for payload, auth, status in cases:
-        response = call("POST", _BATCH_PATH, auth=auth, json=payload)
-        assert response.status_code == status, response.text
-    assert call("POST", _BATCH_PATH, content=b" " * 60000).status_code == 422
-    assert call("POST", _BATCH_PATH, params={"scope": "anything"}, json=body).status_code == 422
-    monkeypatch.setattr(rr, "_receiver_alive", lambda *_, **_kwargs: None)
-    assert feature_flags()["team_bridge_hold_release"] == 1
-    assert call("POST", _BATCH_PATH, json=body).json()["detail"]["code"] == "batch_unavailable"
-    assert _count(root, "owner_release_batches") == _count(root, "owner_releases") == 0
-
-
-@pytest.mark.parametrize(
-    "failure",
-    ["cancel", "stale", "policy", "owner_switch", "reader_swap", "switch_off", "no_anchor"],
-)
-def test_batch_leaves_no_subset_after_failure(batch_api, monkeypatch, failure):
-    from local_operator.team_bridge.connector import runtime_record as rr
-
-    root, store, _owner, call, _messages, body = batch_api
-    real_sign = hr.sign_release
-    calls = 0
-    if failure == "no_anchor":
-        _unstage_anchor(root)
-
-    def sign_then_move(root, payload):
-        nonlocal calls
-        calls += 1
-        if failure == "cancel":
-            raise hr.ReleaseSigningUnavailable("backend_unavailable")
-        signature = real_sign(root, payload)
-        if failure == "stale":
-            with store._connect() as conn:
-                conn.execute(
-                    "UPDATE work_scope_decisions SET created_at = created_at - 1 "
-                    "WHERE message_id = ?",
-                    (_OTHER_HOLD,),
-                )
-        elif failure == "policy":
-            with store._connect() as conn:
-                conn.execute("UPDATE screening_policy SET epoch = epoch + 1")
-        elif failure == "owner_switch":
-            with store._connect() as conn:
-                conn.execute(
-                    "UPDATE enrollments SET enrollment_generation = enrollment_generation + 1"
-                )
-        elif failure == "reader_swap":
-            rr.record_singleton_held(root, started_at=124.0)
-        elif failure == "switch_off":
-            _batch_switch(root, False)
-        return signature
-
-    monkeypatch.setattr(hr, "sign_release", sign_then_move)
-    response = call("POST", _BATCH_PATH, json=body)
-    assert calls == 1 and response.status_code == 409, response.text
-    assert (
-        response.json()["detail"]["code"]
-        == {
-            "cancel": "release_signing_unavailable",
-            "stale": "snapshot_stale",
-            "policy": "snapshot_stale",
-            "owner_switch": "snapshot_stale",
-            "reader_swap": "batch_unavailable",
-            "switch_off": "batch_unavailable",
-            "no_anchor": "release_signing_unavailable",
-        }[failure]
+        assert not hr.verify_row({**member, **change}, spki)
+    second = decisions[1]
+    assert second is not None
+    assert hr.release_matches_decision(member, {**second, "notified_at": 1, "cleared_at": 2})
+    assert not hr.release_matches_decision(
+        member, {**second, "created_at": second["created_at"] + 1}
     )
-    for table in ("owner_release_batches", "owner_releases", "owner_release_local_terminals"):
-        assert _count(root, table) == 0
-
-
-def test_batch_discard_atomically_records_receipt_only_local_audit(batch_api):
-    from local_operator.server.utils.desktop_team_bridge_holds import discard_receipt
-    from local_operator.team_bridge.store import OWNER_RELEASE_LOCAL_TERMINAL
-
-    root, store, owner, call, _messages, body = batch_api
+    consumed = _screen(root, owner, Runner(NEW_WORK), item=_item(BODY + " second", other_id))
+    assert consumed.receipt is not None
+    assert consumed.receipt.template_sha256 == hr.OWNER_RELEASE_SHA256
     with store._connect() as conn:
-        conn.execute(
-            "UPDATE work_scope_decisions SET created_at = ? WHERE message_id = ?",
-            (time.time() - hr.DELIVER_WINDOW_S - 2, _OTHER_HOLD),
-        )
-    decision = store.work_scope_decision(owner, _OTHER_HOLD)
-    unread, visible = body["items"]
-    unread.pop("body_sha256")
-    unread["hold_receipt"] = discard_receipt(owner, _OTHER_HOLD, decision)
-    response = call("POST", _BATCH_PATH, json={**body, "action": "discard"})
-    assert response.status_code == 200, response.text
-    rows = response.json()["result"]["items"]
-    assert [row["outcome"] for row in rows] == ["pending", OWNER_RELEASE_LOCAL_TERMINAL]
-    audit = store.owner_release_local_terminal(owner, _OTHER_HOLD)
-    assert audit["reason"] == "hub_unconfirmed_after_deliver_window"
-    assert _count(root, "owner_release_batches") == 1
-    assert _count(root, "owner_releases") == 2
-    assert _count(root, "owner_release_local_terminals") == 1
-
-
-def test_batch_member_is_not_projected_or_consumed_after_proof_damage(batch_api):
-    root, store, owner, call, messages, body = batch_api
-    assert call("POST", _BATCH_PATH, json=body).status_code == 200
-    with store._connect() as conn:
-        # Same tagged proof reference on both records. A different member's
-        # fields cannot be attached to the second id and treated as signed.
-        conn.execute(
-            "UPDATE owner_releases SET body_sha256 = ? WHERE message_id = ?",
-            (messages[0]["message"]["body_hash"], _OTHER_HOLD),
-        )
-    listed = call(
+        conn.execute("DELETE FROM owner_release_batches WHERE batch_id = ?", (batch_id,))
+    assert not hr.verify_row(store.owner_release(owner, other_id), spki)
+    assert hr.verify_row(store.owner_release(owner, MESSAGE_ID), spki)
+    history = call(
         "GET", "/v1/desktop/team-bridge/holds", params={"expected_account_id": owner.account_id}
-    )
-    items = {item["message_id"]: item for item in listed.json()["result"]["items"]}
-    assert items[MESSAGE_ID]["decision"]["word"] == "deliver"
-    assert items[_OTHER_HOLD]["decision"] is None
-    assert not items[_OTHER_HOLD]["actionable"]
-    retry = call("POST", _BATCH_PATH, json=body)
-    assert retry.json()["detail"]["code"] == "snapshot_stale"
-    assert _screen(root, owner, Runner(NEW_WORK), item=messages[1]).disposition == "hold"
-    assert _screen(root, owner, Runner(NEW_WORK), item=messages[0]).disposition == "deliver"
+    ).json()["result"]["history"]
+    assert other_id not in {entry["message_id"] for entry in history}

@@ -135,15 +135,35 @@ def test_member_schema_has_no_analytics_and_recommends_self_reporting(
     _raise_guard(root)
     tool = guard_tool.build_guard_tool(ToolContext(cwd="."))
     assert tool is not None
+    assert tool.approval_tier == "read"
+    assert tool.call_approval_tier is not None
+    assert tool.call_approval_tier({"action": "update_advisory"}) == "write"
+    assert tool.call_approval_tier({"action": "future_mutating_action"}) == "write"
+    assert tool.call_approval_tier({}) == "write"
+    assert tool.call_approval_tier(None) == "write"  # type: ignore[arg-type]
+    for read_action in (
+        "status",
+        "report_draft",
+        "my_insights",
+        "open_insights",
+        "security_events",
+        "usage_adoption",
+        "diagnostics",
+        "traces",
+        "notification_rules",
+    ):
+        assert tool.call_approval_tier({"action": read_action}) == "read"
+
     actions = tool.parameters["properties"]["action"]["enum"]
-    assert actions == ["status", "report_draft", "my_insights"]
+    assert actions == ["status", "report_draft", "my_insights", "update_advisory"]
     for admin_action in guard_tool.ADMIN_ACTIONS:
         assert admin_action not in actions
         assert admin_action not in tool.description
     assert "report_draft" in tool.description and "credential" in tool.description
     assert "my_insights" in tool.description
-    # The schema carries no free-text field a secret could ride: only closed enums,
-    # org tenant id, and YYYY-MM-DD date bounds.
+    assert "update_advisory" in tool.description
+    # Member schema exposes only closed enums, date bounds, tenant id, and
+    # bounded advisory triage inputs (with explicit no-secrets guidance on note).
     assert set(tool.parameters["properties"]) == {
         "action",
         "kind",
@@ -153,7 +173,24 @@ def test_member_schema_has_no_analytics_and_recommends_self_reporting(
         "from_day",
         "to_day",
         "workflow_class",
+        "advisory_code",
+        "status",
+        "scope",
+        "note",
+        "snooze_days",
     }
+    scope_prop = tool.parameters["properties"]["scope"]
+    scope_enum = (
+        scope_prop.get("enum") or next(b for b in scope_prop["anyOf"] if "enum" in b)["enum"]
+    )
+    assert scope_enum == ["me"]
+    code_prop = tool.parameters["properties"]["advisory_code"]
+    code_enum = code_prop.get("enum") or next(b for b in code_prop["anyOf"] if "enum" in b)["enum"]
+    assert tuple(code_enum) == guard_tool.MEMBER_ADVISORY_CODES
+    assert len(code_enum) == 10
+    note_desc = tool.parameters["properties"]["note"]["description"].lower()
+    assert "never" in note_desc and "secret" in note_desc and "credential" in note_desc
+
     wf = tool.parameters["properties"]["workflow_class"]
     wf_enum = wf.get("enum") or next(b for b in wf["anyOf"] if "enum" in b)["enum"]
     assert set(wf_enum) == {
@@ -182,6 +219,19 @@ def test_admin_schema_adds_open_insights(root: Path, monkeypatch: pytest.MonkeyP
     for admin_action in guard_tool.ADMIN_ACTIONS:
         assert admin_action in enum_actions
         assert admin_action in tool.description
+    assert "update_advisory" in enum_actions
+    scope_prop = tool.parameters["properties"]["scope"]
+    scope_enum = (
+        scope_prop.get("enum") or next(b for b in scope_prop["anyOf"] if "enum" in b)["enum"]
+    )
+    assert scope_enum == ["me", "org", "member"]
+    code_prop = tool.parameters["properties"]["advisory_code"]
+    code_enum = code_prop.get("enum") or next(b for b in code_prop["anyOf"] if "enum" in b)["enum"]
+    assert len(code_enum) == 25
+    assert set(code_enum) == set(guard_tool.ORG_ADVISORY_CODES) | set(
+        guard_tool.MEMBER_ADVISORY_CODES
+    )
+    assert set(guard_tool.ORG_ADVISORY_CODES).isdisjoint(guard_tool.MEMBER_ADVISORY_CODES)
 
 
 # -- open_insights ------------------------------------------------------------
@@ -397,3 +447,230 @@ def test_an_unknown_pause_reason_is_never_given_a_cause() -> None:
     state = surface.OrgState("ten_x", "Acme", "member", surface.STATE_PAUSED, "a_future_reason")
     line = guard_tool._status_line(state)
     assert "paused (no reason given)" in line and "paused (paused)" not in line
+
+
+# -- update_advisory local validation, role gates & guide ----------------------
+
+
+def test_update_advisory_local_validation_and_role_guards(
+    root: Path, monkeypatch: pytest.MonkeyPatch, no_network: list[str]
+) -> None:
+    _team(monkeypatch, "member")
+    _raise_guard(root)
+
+    # report_draft refuses note & advisory triage fields (no free-text on reports).
+    assert _run({"action": "report_draft", "kind": "other", "note": "sk-live-123"}).is_error
+    assert _run({"action": "status", "advisory_code": "low_cache_hit_rate"}).is_error
+
+    # Missing required fields.
+    assert _run({"action": "update_advisory", "status": "acknowledged"}).is_error
+    assert _run({"action": "update_advisory", "advisory_code": "low_cache_hit_rate"}).is_error
+
+    # Unknown advisory code rejected locally.
+    assert _run(
+        {"action": "update_advisory", "advisory_code": "made_up_code", "status": "acknowledged"}
+    ).is_error
+
+    # snooze_days only valid when status == "dismissed" and 1..90 (never bool).
+    for non_dismiss in ("acknowledged", "addressed", "active"):
+        res = _run(
+            {
+                "action": "update_advisory",
+                "advisory_code": "low_cache_hit_rate",
+                "status": non_dismiss,
+                "snooze_days": 7,
+            }
+        )
+        assert res.is_error and "snooze_days" in _text(res)
+    for bad_snooze in (0, -1, 91, True, False):
+        res = _run(
+            {
+                "action": "update_advisory",
+                "advisory_code": "low_cache_hit_rate",
+                "status": "dismissed",
+                "snooze_days": bad_snooze,
+            }
+        )
+        assert res.is_error
+
+    # note length & forbidden control / BiDi / zero-width runes rejected locally.
+    assert _run(
+        {
+            "action": "update_advisory",
+            "advisory_code": "low_cache_hit_rate",
+            "status": "acknowledged",
+            "note": "a" * 281,
+        }
+    ).is_error
+    assert _run(
+        {
+            "action": "update_advisory",
+            "advisory_code": "low_cache_hit_rate",
+            "status": "acknowledged",
+            "note": "\U0001f600" * 260,  # 260 runes <= 280, but 1040 UTF-8 bytes > 1024
+        }
+    ).is_error
+    for bad_char in (
+        "\n",
+        "\r",
+        "\t",
+        "\x00",
+        "\x1b",
+        "\u00ad",
+        "\u200b",
+        "\u2060",
+        "\u2028",
+        "\u2029",
+        "\u061c",
+        "\u200e",
+        "\u200f",
+        "\ufeff",
+        "\u202a",
+        "\u202e",
+        "\u2066",
+        "\u2069",
+        "\U000e0001",
+        "\U000e0041",
+    ):
+        res = _run(
+            {
+                "action": "update_advisory",
+                "advisory_code": "low_cache_hit_rate",
+                "status": "acknowledged",
+                "note": f"ok{bad_char}tail",
+            }
+        )
+        assert res.is_error, f"should reject U+{ord(bad_char):04X}"
+
+    # Secret-like outbound notes rejected without echoing the rejected secret (S-1).
+    synthetic_secrets = (
+        "-".join(["sk", "ant", "api03", "0123456789abcdef0123456789abcdef"]),
+        "_".join(["ghp", "0123456789abcdef0123456789abcdef0123"]),
+        "postgres://" + "admin:s3cr3tp4ss@db.internal:5432/prod",
+        "Bearer " + "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123def456",
+        "_".join(["rad", "live", "9876543210abcdef"]),
+        "-----BEGIN " + "PRIVATE KEY-----",
+    )
+    for leaked in synthetic_secrets:
+        res = _run(
+            {
+                "action": "update_advisory",
+                "advisory_code": "credential_exposure_reported",
+                "status": "addressed",
+                "note": f"Rotated leaked value {leaked}",
+            }
+        )
+        assert res.is_error, f"should reject secret shape: {leaked[:12]}"
+        err_text = _text(res)
+        assert "secret" in err_text.lower()
+        assert leaked not in err_text
+
+    # Benign triage notes (including English words containing "rad" and 40-char git SHAs) pass.
+    for safe_note in (
+        "Rotated key and completed radient upgrade for org skills",
+        "Fixed in commit 0123456789abcdef0123456789abcdef01234567",
+        "Tracked in JIRA-1234; expected during CI migration",
+    ):
+        parsed = guard_tool.GuardParams(
+            action="update_advisory",
+            advisory_code="low_cache_hit_rate",
+            status="acknowledged",
+            note=safe_note,
+        )
+        assert parsed.note == safe_note
+
+    # Scope / code / account_id mismatches rejected locally.
+    assert _run(
+        {
+            "action": "update_advisory",
+            "scope": "me",
+            "advisory_code": "org_guardrails_weakened",
+            "status": "acknowledged",
+        }
+    ).is_error
+    assert _run(
+        {
+            "action": "update_advisory",
+            "scope": "org",
+            "advisory_code": "low_cache_hit_rate",
+            "status": "acknowledged",
+        }
+    ).is_error
+    assert _run(
+        {
+            "action": "update_advisory",
+            "scope": "member",
+            "advisory_code": "low_cache_hit_rate",
+            "status": "acknowledged",
+        }
+    ).is_error  # missing account_id
+    assert _run(
+        {
+            "action": "update_advisory",
+            "scope": "me",
+            "account_id": "acct_other",
+            "advisory_code": "low_cache_hit_rate",
+            "status": "acknowledged",
+        }
+    ).is_error
+    assert _run(
+        {
+            "action": "update_advisory",
+            "scope": "org",
+            "account_id": "acct_other",
+            "advisory_code": "org_guardrails_weakened",
+            "status": "acknowledged",
+        }
+    ).is_error
+
+    # Non-admin refused at call time for org (explicit or inferred) & member scopes.
+    for blocked in (
+        {
+            "action": "update_advisory",
+            "advisory_code": "org_guardrails_weakened",
+            "status": "acknowledged",
+        },
+        {
+            "action": "update_advisory",
+            "scope": "org",
+            "advisory_code": "credential_exposure_detected",
+            "status": "addressed",
+        },
+        {
+            "action": "update_advisory",
+            "scope": "member",
+            "account_id": "acct_other",
+            "advisory_code": "low_cache_hit_rate",
+            "status": "acknowledged",
+        },
+        {
+            "action": "update_advisory",
+            "account_id": "acct_other",
+            "advisory_code": "low_cache_hit_rate",
+            "status": "acknowledged",
+        },
+    ):
+        res = _run(blocked)
+        assert res.is_error
+        assert res.details["code"] == "guard_insights_role"
+    assert no_network == []
+
+
+def test_guard_guide_documents_update_advisory_and_no_secrets_rule() -> None:
+    guide = next(g for g in discover_guides() if g.name == "guard")
+    text = Path(guide.file_path).read_text(encoding="utf-8")
+    for required in (
+        "update_advisory",
+        "acknowledged",
+        "addressed",
+        "dismissed",
+        "active",
+        "snooze_days",
+        "auto-resurface",
+        "credential_exposure_detected",
+        'scope="me"',
+        'scope="org"',
+        'scope="member"',
+    ):
+        assert required in text, f"missing {required!r} in guard GUIDE.md"
+    assert "Never" in text and "secrets" in text.lower()
