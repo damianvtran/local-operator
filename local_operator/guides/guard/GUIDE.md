@@ -1,6 +1,6 @@
 ---
 name: guard
-description: "Radient Guard for Team orgs: query personal or org-wide Q1-Q4 Guard insights (security events, adoption, diagnostics, traces), triage advisories, draft one-shot reports, or mint a Console link."
+description: "Radient Guard for Team orgs: query Guard insights (security, adoption, diagnostics, traces), triage advisories, draft one-shot reports, or mint a Console link."
 requires: radient-guard
 ---
 
