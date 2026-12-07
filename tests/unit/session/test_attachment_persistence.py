@@ -460,9 +460,8 @@ class TestTheStaleName:
             )
             assert "registry down" not in session.attachment_restore_notice
 
-    def test_the_notice_fits_one_line_on_a_standard_terminal(self, tmp_path, registries):
-        """It wrapped to two lines at 100 columns, which is where it is read."""
-        agents, _ = registries
+    def test_name_only_legacy_pair_gets_one_safe_notice(self, tmp_path):
+        """Only the held team is reported; the unbound profile grants nothing."""
         # The legacy pair is not an authority record for either of its slots.
         _store_sidecar(tmp_path, team="lopdev", agent="auditor")
 
@@ -476,10 +475,11 @@ class TestTheStaleName:
             agent_registry=AgentRegistry(tmp_path / "elsewhere"),
             team_registry=TeamRegistry(tmp_path / "elsewhere"),
         )
-        assert "lopdev" in resumed.attachment_restore_notice
-        assert "re-attach via /team" in resumed.attachment_restore_notice
+        assert resumed.attachment_restore_notice == (
+            "Team lopdev isn’t active here because its attachment couldn’t be verified — "
+            "run /team lopdev to attach it explicitly."
+        )
         assert resumed.active_agent == ""
-        assert len(resumed.attachment_restore_notice) <= 96, resumed.attachment_restore_notice
 
     def test_a_partial_restore_does_not_erase_the_name_it_could_not_resolve(
         self, tmp_path, registries
@@ -916,7 +916,7 @@ def _assert_refused(tmp_path, registries, directory: Path) -> None:
     assert _cold_team(tmp_path, directory) == ""
     reopened = _session(tmp_path, registries, directory=directory)
     assert reopened.active_team is None
-    assert "recorded authority is unavailable" in reopened.attachment_restore_notice
+    assert "because its attachment couldn’t be verified" in reopened.attachment_restore_notice
     assert reopened.goal == "keep"
     after = (
         (directory / LOCAL_BINDING_NAME).read_bytes()
@@ -994,6 +994,46 @@ def test_reauthorize_binding_blocks_grandfathering(tmp_path, registries):
     _assert_refused(tmp_path, registries, directory)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("team", ["lopdev", "../private\nline", "clear"])
+async def test_cold_unbound_team_refuses_with_vetted_copy(tmp_path, registries, team):
+    import asyncio
+
+    from local_operator.network.move_team import LOCAL_BINDING_NAME, require_replica_reauthorization
+    from local_operator.session.errors import AttachmentUnavailable
+    from local_operator.session.runtime.serving import ServingSessionHandle
+
+    directory = _legacy_session_dir(tmp_path, team=team)
+    require_replica_reauthorization(directory)
+    journal = directory / LOCAL_BINDING_NAME
+    before = journal.read_bytes()
+    resumed = _session(tmp_path, registries, directory=directory)
+    handle = ServingSessionHandle(
+        resumed, asyncio.get_running_loop(), cwd=str(tmp_path), config_dir=tmp_path
+    )
+    try:
+        typed = (
+            "Team lopdev isn’t active here because its attachment couldn’t be verified — "
+            "run /team lopdev to attach it explicitly."
+        )
+        assert resumed.active_team is None
+        assert resumed.attachment_restore_notice == (
+            typed if team == "lopdev" else "team definition is unavailable; re-attach via /team"
+        )
+        children = handle.subagent_counts()
+        entries = resumed.transcript.entries()
+        with pytest.raises(AttachmentUnavailable) as refusal:
+            await handle.prompt("not admitted", owner_typed=True)
+        assert refusal.value.code == "unresolved_attachment"
+        assert str(refusal.value) == (typed if team == "lopdev" else str(AttachmentUnavailable()))
+        assert not resumed._stream_fn.requests
+        assert resumed.transcript.entries() == entries
+        assert handle.subagent_counts() == children
+        assert journal.read_bytes() == before
+    finally:
+        await handle.dispose()
+
+
 def test_held_replica_id_blocks_grandfathering(tmp_path, registries):
     from local_operator.network.sync import replica_dir
 
@@ -1042,7 +1082,7 @@ def test_legacy_grandfather_write_failure_authorizes_nothing(tmp_path, registrie
     monkeypatch.setattr(move_team, "_write_local_binding", fail)
     reopened = _session(tmp_path, registries, directory=directory)
     assert reopened.active_team is None
-    assert "recorded authority is unavailable" in reopened.attachment_restore_notice
+    assert "because its attachment couldn’t be verified" in reopened.attachment_restore_notice
     assert not (directory / move_team.LOCAL_BINDING_NAME).exists()
 
 
@@ -1075,7 +1115,7 @@ def test_fork_of_unresolvable_legacy_parent_stays_refused(tmp_path, registries):
     child = parent.parent / fork_session(tmp_path, parent.name)
     reopened = _session(tmp_path, registries, directory=child)
     assert reopened.active_team is None
-    assert "recorded authority is unavailable" in reopened.attachment_restore_notice
+    assert "because its attachment couldn’t be verified" in reopened.attachment_restore_notice
 
 
 def _write_origin(directory: Path, **payload: Any) -> None:

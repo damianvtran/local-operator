@@ -44,8 +44,11 @@ class AttachmentUnavailable(ValueError):
         # and is sanitised again by :func:`admission_error`, the same carriage
         # ``error_name``/``error_report`` use; absent, the sentence is bare.
         self.detail = detail
+        # The localized notice is only for other held-team refusals. Widening
+        # already has its own typed detail and must not start a second notice.
+        self.team_restore_copy = team_restore_copy if not detail else None
         sentence = render_resolved(
-            (team_restore_copy if not detail else None) or session_attachment.refusal()
+            self.team_restore_copy or session_attachment.refusal()
         )
         # i18n: ignore technical diagnostic appended verbatim (local definition names)
         super().__init__(f"{sentence} ({detail})" if detail else sentence)

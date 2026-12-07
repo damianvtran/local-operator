@@ -4774,6 +4774,60 @@ def _await_frontend_sync(client: _StreamClient, *, cap_s: float = 60.0) -> dict[
     )
 
 
+def test_team_restore_refusal_stays_generic_except_in_its_view(
+    peer_pair: Devices, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.i18n.keys.session_attachment import team_definition_changed
+    from local_operator.session.errors import AttachmentUnavailable
+    from local_operator.session.placement import MeshStamp, write_stamp
+
+    owner, head, host, port = peer_pair
+    network, _, _ = _pair(peer_pair, monkeypatch, role="drive")
+    _seed(owner.root, SESSION)
+    write_stamp(owner.root, MeshStamp(SESSION, network.network_id, owner.identity.device_id))
+    refusal = AttachmentUnavailable(team_restore_copy=team_definition_changed(team="sparrow"))
+    generic = str(AttachmentUnavailable())
+
+    async def refuse(*_args: Any, **_kwargs: Any) -> None:
+        raise refusal
+
+    monkeypatch.setattr(_Handle, "prompt", refuse)
+    served = _serve(monkeypatch, owner.root)
+    try:
+        _warm(owner.root, SESSION)
+        _viewer(head)
+        link = _dial_to(head, network, host, port)
+        prompt = {"op": "prompt", "req": 2, "session_id": SESSION, "text": "not admitted"}
+        error = {"op": "error", "req": 2, "message": generic, "error_code": refusal.code}
+        forwarded = link.request({"op": "net_forward", "req": 9, "frame": prompt})
+        assert forwarded == {
+            "op": "error", "req": 9, "message": generic, "detail": {"frame": error},
+        }
+
+        with contextlib.closing(_StreamClient(head.root)) as client:
+            assert client.open_stream(
+                owner.identity.device_id, SESSION, frontend_state=True, events=True
+            )["op"] == "ack"
+            assert (client.recv() or {}).get("op") == "welcome"
+            _await_frontend_sync(client)
+            client.send(prompt)
+            reply = notice = None
+            for _ in range(40):
+                frame = client.recv()
+                assert frame is not None, (reply, notice)
+                if frame.get("req") == 2:
+                    reply = frame
+                elif frame.get("data", {}).get("type") == "notice":
+                    notice = frame["data"]
+                if reply is not None and notice is not None:
+                    break
+            assert reply == error
+            assert notice is not None and notice["text"] == str(refusal) != generic
+            assert notice["kind"] == "warning"
+    finally:
+        _stop_all(served)
+
+
 def test_the_stream_is_a_pass_through_and_quitting_it_leaves_the_peer_running(
     peer_pair: Devices, monkeypatch: pytest.MonkeyPatch
 ) -> None:

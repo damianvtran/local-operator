@@ -239,7 +239,8 @@ async def test_a_name_only_team_is_not_painted_and_says_why(tmp_path) -> None:
     from local_operator.session.placement import MeshStamp, write_stamp_into
 
     agents, teams = _registries(tmp_path)
-    _session(tmp_path, agents, teams)  # creates tmp_path/sess, nothing bound
+    first = _session(tmp_path, agents, teams)  # creates tmp_path/sess, nothing bound
+    await _with_history(first, 20)
     write_session_attachment(tmp_path / "sess", team="lopdev", agent="auditor", goal="")
     write_stamp_into(tmp_path / "sess", MeshStamp(session_id="sess", origin={}))
 
@@ -249,15 +250,18 @@ async def test_a_name_only_team_is_not_painted_and_says_why(tmp_path) -> None:
         return resumed
 
     app = OperatorApp(factory)
-    async with app.run_test(size=(120, 24)) as pilot:
+    async with app.run_test(size=(100, 26)) as pilot:
         await _adopted(app, pilot, resumed)
         assert app._status is not None
         assert app._status._team == ""
         assert app._status._agent_profile == ""
         assert resumed.attachment_restore_notice == (
-            "lopdev: recorded authority is unavailable; re-attach via /team"
+            "Team lopdev isn’t active here because its attachment couldn’t be verified — "
+            "run /team lopdev to attach it explicitly."
         )
-        assert _restore_notice(app, resumed) is not None
+        # The typed copy may wrap; check the actual viewport, not string length.
+        notice = _restore_notice(app, resumed)
+        assert notice is not None and _is_on_screen(app, notice)
 
 
 @pytest.mark.asyncio

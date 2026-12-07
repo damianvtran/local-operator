@@ -11018,13 +11018,15 @@ class Session:
             # the per-turn notice, because it is the one cause the re-resolve
             # loop can never cure on its own — only an explicit attach can.
             self._unresolved_team_reason = "authority"
-            # The TUI line keeps its terse one-line form (96-cell budget, D3);
-            # the full keyed sentence reaches the model via
-            # :meth:`_attachment_state_notice` instead.
-            self.attachment_restore_notice = str(
-                TeamIdentityRefused(
-                    stored.team, "recorded authority is unavailable; re-attach via /team"
-                )
+            # The carried hint is not safe display text. Use the same vetted
+            # copy as a bound restore refusal; the model notice stays separate.
+            refusal = TeamIdentityRefused(stored.team, restore_reason="team_authority_missing")
+            copy = _team_restore_copy(refusal)
+            self._unresolved_team_restore_copy = copy
+            self.attachment_restore_notice = (
+                render_resolved(copy)
+                if copy is not None
+                else _generic_team_restore_notice(refusal.display_name)
             )
             return
         if stored.agent or stored.team:

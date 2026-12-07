@@ -80,6 +80,7 @@ if TYPE_CHECKING:
 
     from local_operator.buildwatch import OffLoopBuildRead
     from local_operator.harness.types import AudioContent, DocumentContent, ImageContent
+    from local_operator.i18n.messages import Msg
 
 from local_operator.asks.store import parse_mirror_request_id
 from local_operator.asks.surfaces import StampedReceipt, stamp_answer_surface
@@ -2910,6 +2911,9 @@ class _ClientConn:
     # events begin behind that boundary on the same FIFO, so a joining client
     # cannot see transcript animation ahead of the snapshot that seeded it.
     events_ready: bool = False
+    #: One current restore line per attached view, not a session-wide broadcast
+    #: or a persistent replay log. Rejected prompt retries must not repaint it.
+    attachment_restore_notice: str = ""
     #: The canonical frontend sync for this connection is still being built and is
     #: not on the wire yet. Distinct from ``frontend_ready``, which is the
     #: RECIPIENT set's gate ("frontend frames may be enqueued now"): this one is the
@@ -8626,7 +8630,14 @@ class RuntimeServer:
                 RuntimeRetiring,
             )
 
-            frame = {"op": "error", "req": req, "message": bounded_error_message(str(exc))}
+            # Relays copy this message into the outer error as well as forwarding
+            # the raw runtime frame. The keyed owner copy is never RPC prose.
+            message = (
+                str(AttachmentUnavailable())
+                if isinstance(exc, AttachmentUnavailable) and exc.team_restore_copy is not None
+                else str(exc)
+            )
+            frame = {"op": "error", "req": req, "message": bounded_error_message(message)}
             from local_operator.model.configure import ModelSelectionRefused
             from local_operator.session.errors import ChildInputRefused
 
@@ -8753,7 +8764,41 @@ class RuntimeServer:
                 if exc.format_unsupported:
                     frame["error_format"] = True
             await self._send_to(conn, frame)
+            if op == "prompt" and isinstance(exc, AttachmentUnavailable) and exc.team_restore_copy:
+                self._offer_attachment_restore_notice(conn, exc.team_restore_copy)
             await self._push()
+
+    def _offer_attachment_restore_notice(self, conn: _ClientConn, copy: Msg) -> None:
+        """Paint the refusal in the requester's own ready conversation view."""
+        if not (
+            conn.kind == "attach"
+            and conn.wants_frontend
+            and conn.events_ready
+            and conn.mesh_verified
+            and conn.peer_verified
+            and "view" in conn.capabilities
+            and conn.slash_consumers != frozenset()  # The one-shot pilot renders no view.
+        ):
+            return
+        from local_operator.harness.types import NoticeEvent
+        from local_operator.i18n.messages import render_resolved
+        from local_operator.session.placement import read_stamp
+
+        text = render_resolved(copy)
+        if text == conn.attachment_restore_notice:
+            return
+
+        # The relay's proof binds its grant and peer, not the current placement.
+        # Withhold presentation if the runtime no longer has a placed session.
+        root = self._config_root
+        stamp = read_stamp(root, self._record.session_id) if root is not None else None
+        if stamp is None or not stamp.home_device or stamp.home_device != self._mesh_device_id():
+            return
+        if stamp.network_id and stamp.network_id != conn.peer.get("network_id"):
+            return
+        event = NoticeEvent(text=text, kind="warning")
+        self._enqueue_client_frame(conn, {"op": "event", "data": event.model_dump(mode="json")})
+        conn.attachment_restore_notice = text
 
     def _other_observers(self, leaving: _ClientConn) -> int:
         """Attach clients other than the one asking to leave.
