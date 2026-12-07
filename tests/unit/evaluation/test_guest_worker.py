@@ -2860,6 +2860,133 @@ class TestMatchedEvaluationHooks:
         assert doc["values"]["providers"]["openai"] == {"x": 1, "api": "responses"}
 
     @pytest.mark.asyncio
+    async def test_openrouter_base_url_bridging_and_real_config_to_client_wiring(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import httpx
+
+        from local_operator.config import ConfigManager
+        from local_operator.evaluation.guest_worker import (
+            _bridge_provider_base_url,
+            _provider_base_url_env,
+            _restore_bridged_env,
+        )
+        from local_operator.model.configure import SessionStreamFn, build_model_spec
+        from local_operator.providers.auth_store import AuthStore
+        from local_operator.providers.clients import OpenAICompatClient
+
+        monkeypatch.setenv("OPENROUTER_BASE_URL", "https://prior-openrouter.example/v1")
+        monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test-1234567890")
+        assert _provider_base_url_env("openrouter") == "OPENROUTER_BASE_URL"
+
+        async with httpx.AsyncClient() as http_client:
+            # Case 1: Explicit openai_api="responses" opts OpenRouter into /v1/responses
+            # end-to-end through ConfigManager -> build_model_spec -> SessionStreamFn ->
+            # client_for_spec without polluting providers.openai, and excludes
+            # OPENROUTER_BASE_URL from child shells.
+            cfg_resp = _base_config(
+                tmp_path / "or_resp",
+                provider="openrouter",
+                model="openai/gpt-6.2-sol",
+                base_url="http://127.0.0.1:43211/v1/",
+                openai_api="responses",
+                verifier_rounds=0,
+                allow_ambient=False,
+            )
+            env_name, prev = _bridge_provider_base_url(cfg_resp)
+            try:
+                assert env_name == "OPENROUTER_BASE_URL"
+                assert os.environ.get("OPENROUTER_BASE_URL") == "http://127.0.0.1:43211/v1"
+                _seed_config_dir(cfg_resp, Path(cfg_resp.config_dir))
+                seeded = yaml.safe_load(
+                    (Path(cfg_resp.config_dir) / "config.yml").read_text(encoding="utf-8")
+                )
+                assert seeded["values"]["providers"]["openrouter"] == {"api": "responses"}
+                assert "openai" not in seeded["values"]["providers"]
+                assert "OPENROUTER_BASE_URL" in seeded["values"]["shell_environment"]["exclude"]
+
+                cm = ConfigManager(Path(cfg_resp.config_dir))
+                spec = build_model_spec("openrouter", "openai/gpt-6.2-sol")
+                assert spec.base_url == "http://127.0.0.1:43211/v1"
+                stream = SessionStreamFn(
+                    AuthStore(tmp_path / "auth_resp.json"),
+                    dict(cm.config.values),
+                    "or-resp-1",
+                    http_client=http_client,
+                )
+                client = stream._client_for(spec)
+                assert isinstance(client, OpenAICompatClient)
+                assert client._base_url == "http://127.0.0.1:43211/v1"
+                assert client._openai_api == "responses"
+                assert client._provider == "openrouter"
+            finally:
+                _restore_bridged_env(env_name, prev)
+            assert os.environ.get("OPENROUTER_BASE_URL") == "https://prior-openrouter.example/v1"
+
+            # Case 2: Default OpenRouter (openai_api=None) keeps chat_completions and
+            # does not write providers.openrouter.api, while still honoring base_url.
+            cfg_default = _base_config(
+                tmp_path / "or_default",
+                provider="openrouter",
+                model="openai/gpt-6.2-sol",
+                base_url="http://127.0.0.1:43212/v1",
+                openai_api=None,
+                verifier_rounds=0,
+                allow_ambient=False,
+            )
+            env_name2, prev2 = _bridge_provider_base_url(cfg_default)
+            try:
+                _seed_config_dir(cfg_default, Path(cfg_default.config_dir))
+                seeded2 = yaml.safe_load(
+                    (Path(cfg_default.config_dir) / "config.yml").read_text(encoding="utf-8")
+                )
+                assert "openrouter" not in seeded2["values"]["providers"]
+                cm2 = ConfigManager(Path(cfg_default.config_dir))
+                spec2 = build_model_spec("openrouter", "openai/gpt-6.2-sol")
+                assert spec2.base_url == "http://127.0.0.1:43212/v1"
+                stream2 = SessionStreamFn(
+                    AuthStore(tmp_path / "auth_def.json"),
+                    dict(cm2.config.values),
+                    "or-def-1",
+                    http_client=http_client,
+                )
+                client2 = stream2._client_for(spec2)
+                assert isinstance(client2, OpenAICompatClient)
+                assert client2._base_url == "http://127.0.0.1:43212/v1"
+                assert client2._openai_api == "chat_completions"
+            finally:
+                _restore_bridged_env(env_name2, prev2)
+
+        # Case 3: Existing config.yml preserves sibling keys under providers.openrouter.
+        cfg_dir3 = tmp_path / "or_existing"
+        cfg_dir3.mkdir(parents=True)
+        (cfg_dir3 / "config.yml").write_text(
+            yaml.safe_dump(
+                {
+                    "values": {
+                        "hosting": "openrouter",
+                        "providers": {"openrouter": {"provider_affinity": True}},
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        cfg3 = _base_config(
+            tmp_path / "or_existing_run",
+            config_dir=str(cfg_dir3),
+            provider="openrouter",
+            model="openai/gpt-6.2-sol",
+            openai_api="responses",
+        )
+        _seed_config_dir(cfg3, cfg_dir3)
+        doc3 = yaml.safe_load((cfg_dir3 / "config.yml").read_text(encoding="utf-8"))
+        assert doc3["values"]["providers"]["openrouter"] == {
+            "provider_affinity": True,
+            "api": "responses",
+        }
+        assert "openai" not in doc3["values"]["providers"]
+
+    @pytest.mark.asyncio
     async def test_verifier_rounds_1_allows_single_bounded_repair_without_reinspection(
         self, tmp_path: Path
     ) -> None:
