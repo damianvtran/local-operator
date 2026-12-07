@@ -1869,3 +1869,1208 @@ def test_warm_import_fast_path_scales_and_invalidates_across_files_and_swaps(
     (fx / "top.txt").write_text("v2\n", encoding="utf-8")
     fres_m2 = tc.filter_targets(repo, cache_path, targets[2:])
     assert set(fres_m2.misses) == set(targets[2:])
+
+
+def test_import_frame_does_not_splash_sibling_reads_onto_clean_leaf(tmp_path: Path) -> None:
+    """Outer import frames must not attribute sibling cold-import data reads to clean leaves."""
+    repo = _make_mini_repo(tmp_path)
+    fx = repo / "fixtures"
+    fx.mkdir(parents=True)
+    (fx / "secret.txt").write_text("v1", encoding="utf-8")
+
+    pkg = repo / "local_operator" / "sib"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "clean.py").write_text("CLEAN = 1\n", encoding="utf-8")
+    (pkg / "reader.py").write_text(
+        "from pathlib import Path\n"
+        "DATA = (Path(__file__).resolve().parents[2] / 'fixtures' / 'secret.txt').read_text()\n",
+        encoding="utf-8",
+    )
+    (pkg / "parent.py").write_text(
+        "from local_operator.sib.clean import CLEAN\n"
+        "from local_operator.sib.reader import DATA\n"
+        "OUT = f'{CLEAN}:{DATA}'\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_warm_pkg.py").write_text(
+        "import local_operator.sib\ndef test_w():\n    assert local_operator.sib is not None\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_parent.py").write_text(
+        "def test_p():\n"
+        "    from local_operator.sib import parent\n"
+        "    assert parent.OUT == '1:v1'\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_parent_warm.py").write_text(
+        "def test_pw():\n"
+        "    from local_operator.sib import parent\n"
+        "    assert parent.OUT == '1:v1'\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_clean_only.py").write_text(
+        "def test_c():\n"
+        "    from local_operator.sib.clean import CLEAN\n"
+        "    assert CLEAN == 1\n",
+        encoding="utf-8",
+    )
+
+    cache_path = tmp_path / "cache.json"
+    targets = [
+        "tests/unit/test_warm_pkg.py",
+        "tests/unit/test_parent.py",
+        "tests/unit/test_parent_warm.py",
+        "tests/unit/test_clean_only.py",
+    ]
+    rc, stats = _run_pytest_record(repo, targets, cache_path, workers="0")
+    assert rc == 0 and stats.cached == 4
+    assert set(tc.filter_targets(repo, cache_path, targets).hits) == set(targets)
+
+    # Editing fixtures/secret.txt must invalidate BOTH parent tests, NOT test_clean_only.
+    (fx / "secret.txt").write_text("v2", encoding="utf-8")
+    res = tc.filter_targets(repo, cache_path, targets[1:])
+    assert set(res.misses) == {"tests/unit/test_parent.py", "tests/unit/test_parent_warm.py"}
+    assert res.hits == ("tests/unit/test_clean_only.py",)
+
+
+def test_filefinder_fill_cache_ignores_unrelated_siblings_but_fails_closed(tmp_path: Path) -> None:
+    """Suppressing `FileFinder._fill_cache` keeps sibling additions warm while staying sound."""
+    repo = _make_mini_repo(tmp_path)
+    sub = repo / "local_operator" / "subpkg"
+    sub.mkdir(parents=True)
+    (sub / "__init__.py").write_text("", encoding="utf-8")
+    (sub / "leaf.py").write_text("VAL = 10\n", encoding="utf-8")
+    tdir = repo / "tests" / "unit" / "subt"
+    tdir.mkdir(parents=True)
+    (tdir / "__init__.py").write_text("", encoding="utf-8")
+
+    (tdir / "test_good.py").write_text(
+        "from local_operator.subpkg.leaf import VAL\ndef test_g():\n    assert VAL == 10\n",
+        encoding="utf-8",
+    )
+    (tdir / "test_neg_import.py").write_text(
+        "def test_neg():\n"
+        "    try:\n"
+        "        import local_operator.subpkg.optional_mod\n"
+        "        found = True\n"
+        "    except ImportError:\n"
+        "        found = False\n"
+        "    assert not found\n",
+        encoding="utf-8",
+    )
+    (tdir / "test_pkgutil.py").write_text(
+        "import pkgutil\n"
+        "import local_operator.subpkg as sp\n"
+        "def test_iter():\n"
+        "    names = {m.name for m in pkgutil.iter_modules(sp.__path__)}\n"
+        "    assert 'leaf' in names\n",
+        encoding="utf-8",
+    )
+    (tdir / "test_find_spec.py").write_text(
+        "import importlib.util\n"
+        "def test_spec():\n"
+        "    assert importlib.util.find_spec('local_operator.subpkg.leaf') is not None\n",
+        encoding="utf-8",
+    )
+
+    cache_path = tmp_path / "cache.json"
+    targets = [
+        "tests/unit/subt/test_good.py",
+        "tests/unit/subt/test_neg_import.py",
+        "tests/unit/subt/test_pkgutil.py",
+        "tests/unit/subt/test_find_spec.py",
+    ]
+    rc, stats = _run_pytest_record(repo, targets, cache_path, workers="0")
+    assert rc == 0 and stats.cached == 4
+
+    # Adding a new unrelated test file in tests/unit/subt/ must NOT invalidate any of the 4!
+    (tdir / "test_brand_new.py").write_text("def test_new(): pass\n", encoding="utf-8")
+    assert set(tc.filter_targets(repo, cache_path, targets).hits) == set(targets)
+
+    # Adding a new module in local_operator/subpkg/ MUST invalidate test_neg_import & test_pkgutil
+    # while keeping test_good warm!
+    opt = sub / "optional_mod.py"
+    opt.write_text("X = 1\n", encoding="utf-8")
+    res_opt = tc.filter_targets(repo, cache_path, targets)
+    assert "tests/unit/subt/test_good.py" in res_opt.hits
+    assert "tests/unit/subt/test_neg_import.py" in res_opt.misses
+    assert "tests/unit/subt/test_pkgutil.py" in res_opt.misses
+    opt.unlink()
+
+    # Deleting leaf.py MUST invalidate positive importlib.util.find_spec too.
+    (sub / "leaf.py").unlink()
+    assert tc.filter_targets(repo, cache_path, ["tests/unit/subt/test_find_spec.py"]).misses == (
+        "tests/unit/subt/test_find_spec.py",
+    )
+    (sub / "leaf.py").write_text("VAL = 10\n", encoding="utf-8")
+
+    # Creating a shadowing package `leaf/__init__.py` alongside `leaf.py` MUST invalidate test_good.
+    shadow_dir = sub / "leaf"
+    shadow_dir.mkdir()
+    (shadow_dir / "__init__.py").write_text("VAL = 999\n", encoding="utf-8")
+    res_shadow = tc.filter_targets(repo, cache_path, ["tests/unit/subt/test_good.py"])
+    assert res_shadow.misses == ("tests/unit/subt/test_good.py",)
+
+
+def test_precise_pep562_expansion_and_legacy_fallback(tmp_path: Path) -> None:
+    """Ancestor-only PEP 562 packages skip lazy targets; bare/unmapped/chained fail closed."""
+    repo = _make_mini_repo(tmp_path)
+    prov = repo / "local_operator" / "prov"
+    prov.mkdir(parents=True)
+    (prov / "leaf.py").write_text("def g():\n    return 1\n", encoding="utf-8")
+    (prov / "reg.py").write_text("REG = {'k': 1}\n", encoding="utf-8")
+    (prov / "other.py").write_text("OTHER = 2\n", encoding="utf-8")
+    (prov / "secret.py").write_text("DYN = 3\n", encoding="utf-8")
+    chained = prov / "chained"
+    chained.mkdir()
+    (chained / "impl.py").write_text("CHAIN_VAL = 4\n", encoding="utf-8")
+    (chained / "__init__.py").write_text(
+        "import importlib\n"
+        "_MAP = {'CHAIN_VAL': ('.impl', 'CHAIN_VAL')}\n"
+        "def __getattr__(name):\n"
+        "    if name in _MAP:\n"
+        "        m, a = _MAP[name]\n"
+        "        return getattr(importlib.import_module(m, __name__), a)\n"
+        "    raise AttributeError(name)\n",
+        encoding="utf-8",
+    )
+    (prov / "__init__.py").write_text(
+        "import importlib\n"
+        "_UNRELATED_DICT = {'DYN': '.leaf'}\n"
+        "_EXPORTS = {\n"
+        "    'REG': ('.reg', 'REG'),\n"
+        "    'OTHER': ('.other', 'OTHER'),\n"
+        "    'CHAIN_VAL': ('.chained', 'CHAIN_VAL'),\n"
+        "}\n"
+        "def __getattr__(name):\n"
+        "    if name in _EXPORTS:\n"
+        "        m, a = _EXPORTS[name]\n"
+        "        val = getattr(importlib.import_module(m, __name__), a)\n"
+        "        globals()[name] = val\n"
+        "        return val\n"
+        "    if name.startswith('DY'):\n"
+        "        val = getattr(importlib.import_module('.secret', __name__), name)\n"
+        "        globals()[name] = val\n"
+        "        return val\n"
+        "    raise AttributeError(name)\n",
+        encoding="utf-8",
+    )
+
+    (repo / "tests" / "unit" / "test_leaf_only.py").write_text(
+        "from local_operator.prov.leaf import g\ndef test_l():\n    assert g() == 1\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_reg_only.py").write_text(
+        "def test_r():\n    from local_operator.prov import REG\n    assert REG['k'] == 1\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_bare_pkg.py").write_text(
+        "import local_operator.prov as p\ndef test_b():\n    assert p.OTHER == 2\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_unmapped.py").write_text(
+        "def test_u():\n    from local_operator.prov import DYN\n    assert DYN == 3\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_chained.py").write_text(
+        "def test_ch():\n"
+        "    from local_operator.prov import CHAIN_VAL\n"
+        "    assert CHAIN_VAL == 4\n",
+        encoding="utf-8",
+    )
+
+    cache_path = tmp_path / "cache.json"
+    targets = [
+        "tests/unit/test_leaf_only.py",
+        "tests/unit/test_reg_only.py",
+        "tests/unit/test_bare_pkg.py",
+        "tests/unit/test_unmapped.py",
+        "tests/unit/test_chained.py",
+    ]
+    rc, stats = _run_pytest_record(repo, targets, cache_path, workers="0")
+    assert rc == 0 and stats.cached == 5
+
+    # Editing other.py must NOT invalidate test_leaf_only, test_reg_only, or test_chained,
+    # MUST invalidate test_bare_pkg and (via fail-closed unmapped DYN) test_unmapped!
+    (prov / "other.py").write_text("OTHER = 22\n", encoding="utf-8")
+    res_other = tc.filter_targets(repo, cache_path, targets)
+    assert set(res_other.hits) == {
+        "tests/unit/test_leaf_only.py",
+        "tests/unit/test_reg_only.py",
+        "tests/unit/test_chained.py",
+    }
+    assert set(res_other.misses) == {
+        "tests/unit/test_bare_pkg.py",
+        "tests/unit/test_unmapped.py",
+    }
+    (prov / "other.py").write_text("OTHER = 2\n", encoding="utf-8")
+
+    # Editing chained/impl.py MUST invalidate test_chained (and bare/unmapped), NOT test_leaf_only.
+    (chained / "impl.py").write_text("CHAIN_VAL = 44\n", encoding="utf-8")
+    res_chain = tc.filter_targets(repo, cache_path, targets)
+    assert "tests/unit/test_chained.py" in res_chain.misses
+    assert "tests/unit/test_leaf_only.py" in res_chain.hits
+    (chained / "impl.py").write_text("CHAIN_VAL = 4\n", encoding="utf-8")
+
+    # Editing prov/__init__.py MUST still invalidate every consumer including test_leaf_only.
+    orig_init = (prov / "__init__.py").read_text(encoding="utf-8")
+    (prov / "__init__.py").write_text(orig_init + "\n# touch\n", encoding="utf-8")
+    assert set(tc.filter_targets(repo, cache_path, targets).misses) == set(targets)
+    (prov / "__init__.py").write_text(orig_init, encoding="utf-8")
+
+    # Legacy fragments without `pep562_roots` fail closed to full expansion.
+    legacy_dir = tmp_path / "legacy_frags"
+    legacy_dir.mkdir()
+    (legacy_dir / "fragment-main-1.json").write_text(
+        json.dumps(
+            {
+                "schema": 1,
+                "is_controller": False,
+                "collected_counts": {"tests/unit/test_leaf_only.py": 1},
+                "files": {
+                    "tests/unit/test_leaf_only.py": {
+                        "py_files": [
+                            "tests/unit/test_leaf_only.py",
+                            "local_operator/prov/leaf.py",
+                            "local_operator/prov/__init__.py",
+                        ],
+                        "data_files": [],
+                        "dir_deps": [],
+                        "tainted": False,
+                        "passed_nodes": ["tests/unit/test_leaf_only.py::test_l"],
+                        "skipped_nodes": [],
+                        "failed_nodes": [],
+                        "duration_s": 0.01,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    legacy_cache = tmp_path / "legacy_cache.json"
+    tc.merge_fragments(repo, legacy_cache, legacy_dir)
+    (prov / "other.py").write_text("OTHER = 99\n", encoding="utf-8")
+    assert tc.filter_targets(repo, legacy_cache, ["tests/unit/test_leaf_only.py"]).misses == (
+        "tests/unit/test_leaf_only.py",
+    )
+
+
+def test_suspend_recording_isolates_ambient_resets_but_keeps_real_calls_and_taints(
+    tmp_path: Path,
+) -> None:
+    """`suspend_recording()` drops ambient reset reads while preserving real calls and taints."""
+    repo = _make_mini_repo(tmp_path)
+    (repo / "local_operator" / "stateful.py").write_text(
+        "STATE = []\n"
+        "def reset():\n"
+        "    STATE.clear()\n"
+        "def record(v):\n"
+        "    STATE.append(v)\n"
+        "    return len(STATE)\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "conftest.py").write_text(
+        "import sys\n"
+        "from contextlib import nullcontext\n"
+        "import pytest\n"
+        "@pytest.fixture(autouse=True)\n"
+        "def _reset_stateful():\n"
+        "    mod = sys.modules.get('local_operator.stateful')\n"
+        "    tc_mod = sys.modules.get('tests.ci_test_cache')\n"
+        "    if mod is not None:\n"
+        "        with (tc_mod.suspend_recording() if tc_mod else nullcontext()):\n"
+        "            mod.reset()\n"
+        "    yield\n"
+        "    mod = sys.modules.get('local_operator.stateful')\n"
+        "    if mod is not None:\n"
+        "        with (tc_mod.suspend_recording() if tc_mod else nullcontext()):\n"
+        "            mod.reset()\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_1_warmer.py").write_text(
+        "from local_operator import stateful\n"
+        "def test_w():\n"
+        "    assert stateful.record('a') == 1\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_2_clean.py").write_text(
+        "def test_clean():\n    assert 2 + 2 == 4\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_3_uses_reset.py").write_text(
+        "import sys\n"
+        "def test_calls_reset_itself():\n"
+        "    # Calls reset() directly after setup already called it while suspended.\n"
+        "    sys.modules['local_operator.stateful'].reset()\n"
+        "    assert True\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_4_write_while_suspended.py").write_text(
+        "from pathlib import Path\n"
+        "import sys\n"
+        "def test_dirty():\n"
+        "    tc_mod = sys.modules.get('tests.ci_test_cache')\n"
+        "    p = Path(__file__).resolve().parents[2] / 'dirty.tmp'\n"
+        "    with tc_mod.suspend_recording():\n"
+        "        p.write_text('x', encoding='utf-8')\n"
+        "    p.unlink()\n",
+        encoding="utf-8",
+    )
+
+    cache_path = tmp_path / "cache.json"
+    targets = [
+        "tests/unit/test_1_warmer.py",
+        "tests/unit/test_2_clean.py",
+        "tests/unit/test_3_uses_reset.py",
+        "tests/unit/test_4_write_while_suspended.py",
+    ]
+    rc, stats = _run_pytest_record(repo, targets, cache_path, workers="0")
+    assert rc == 0
+    assert stats.cached == 3
+    assert stats.skipped_tainted == 1
+
+    # Editing stateful.py MUST invalidate warmer AND test_3_uses_reset (PY_START stayed armed),
+    # while leaving test_2_clean cached!
+    (repo / "local_operator" / "stateful.py").write_text(
+        "STATE = []\n"
+        "def reset():\n"
+        "    STATE.clear()\n"
+        "def record(v):\n"
+        "    STATE.append(v)\n"
+        "    return len(STATE) + 0\n",
+        encoding="utf-8",
+    )
+    res = tc.filter_targets(repo, cache_path, targets[:3])
+    assert set(res.misses) == {
+        "tests/unit/test_1_warmer.py",
+        "tests/unit/test_3_uses_reset.py",
+    }
+    assert res.hits == ("tests/unit/test_2_clean.py",)
+
+
+def test_negative_from_import_and_find_spec_and_namespace_and_syspath_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """Regression coverage for BLOCKERs #1, #2, #3 (PoCs 1, 1b, 2, 2b, 4a, 4b, 5, 13b, 13c, 14b)."""
+    repo = _make_mini_repo(tmp_path)
+    sub = repo / "local_operator" / "subpkg"
+    sub.mkdir(parents=True)
+    (sub / "__init__.py").write_text("", encoding="utf-8")
+    (sub / "leaf.py").write_text("VAL = 1\n", encoding="utf-8")
+
+    # PEP 420 namespace package under scripts/ns_pkg (no __init__.py).
+    ns_dir = repo / "scripts" / "ns_pkg"
+    ns_dir.mkdir(parents=True)
+    (ns_dir / "helper.py").write_text("H = 7\n", encoding="utf-8")
+
+    # Wildcard and non-sequence fromlist exposing namespace packages.
+    p_star = repo / "local_operator" / "pstar"
+    (p_star / "ns").mkdir(parents=True)
+    (p_star / "__init__.py").write_text("__all__ = ['ns']\n", encoding="utf-8")
+    p_set = repo / "local_operator" / "pset"
+    (p_set / "ns").mkdir(parents=True)
+    (p_set / "__init__.py").write_text("", encoding="utf-8")
+
+    # Earlier/later repo sys.path directories.
+    sp1 = repo / "local_operator" / "sp1"
+    sp2 = repo / "local_operator" / "sp2"
+    sp1.mkdir(parents=True)
+    sp2.mkdir(parents=True)
+    (sp2 / "smod.py").write_text("S = 1\n", encoding="utf-8")
+
+    (repo / "tests" / "unit" / "test_neg_from_cold.py").write_text(
+        "def test_nfc():\n"
+        "    try:\n"
+        "        from local_operator.subpkg import opt\n"
+        "        ok = opt is not None\n"
+        "    except ImportError:\n"
+        "        ok = False\n"
+        "    assert not ok\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_warm_and_neg_from.py").write_text(
+        "from local_operator.subpkg.leaf import VAL\n"
+        "def test_wnf():\n"
+        "    assert VAL == 1\n"
+        "    try:\n"
+        "        from local_operator.subpkg import opt\n"
+        "        ok = opt is not None\n"
+        "    except ImportError:\n"
+        "        ok = False\n"
+        "    assert not ok\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_find_spec_neg.py").write_text(
+        "import importlib.util\n"
+        "from local_operator.subpkg.leaf import VAL\n"
+        "def test_fsn():\n"
+        "    assert VAL == 1\n"
+        "    assert importlib.util.find_spec('local_operator.subpkg.opt') is None\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_find_spec_pos.py").write_text(
+        "import importlib.util\n"
+        "def test_fsp():\n"
+        "    assert importlib.util.find_spec('local_operator.subpkg.leaf') is not None\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_ns_anc.py").write_text(
+        "from scripts.ns_pkg.helper import H\n" "def test_ns():\n    assert H == 7\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_star_ns.py").write_text(
+        "def test_sn():\n"
+        "    ns = {}\n"
+        "    exec('from local_operator.pstar import *', ns)\n"
+        "    assert getattr(ns['ns'], '__file__', None) is None\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_set_fromlist.py").write_text(
+        "def test_sf():\n"
+        "    m = __import__('local_operator.pset', fromlist={'ns'})\n"
+        "    assert getattr(m.ns, '__file__', None) is None\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_syspath_shadow.py").write_text(
+        "import sys\n"
+        "from pathlib import Path\n"
+        "def test_sp(monkeypatch):\n"
+        "    root = Path(__file__).resolve().parents[2] / 'local_operator'\n"
+        "    monkeypatch.syspath_prepend(str(root / 'sp2'))\n"
+        "    monkeypatch.syspath_prepend(str(root / 'sp1'))\n"
+        "    import smod\n"
+        "    assert smod.S == 1\n"
+        "    try:\n"
+        "        import absent_top\n"
+        "        found = absent_top is not None\n"
+        "    except ImportError:\n"
+        "        found = False\n"
+        "    assert not found\n",
+        encoding="utf-8",
+    )
+
+    targets = [
+        "tests/unit/test_neg_from_cold.py",
+        "tests/unit/test_warm_and_neg_from.py",
+        "tests/unit/test_find_spec_neg.py",
+        "tests/unit/test_find_spec_pos.py",
+        "tests/unit/test_ns_anc.py",
+        "tests/unit/test_star_ns.py",
+        "tests/unit/test_set_fromlist.py",
+        "tests/unit/test_syspath_shadow.py",
+    ]
+    cache_path = tmp_path / "cache.json"
+    rc, stats = _run_pytest_record(repo, targets, cache_path, workers="0")
+    assert rc == 0 and stats.cached == len(targets)
+
+    # PoCs 1, 2, 2b: creating subpkg/opt.py invalidates cold/warm `from ... import` & neg find_spec.
+    opt = sub / "opt.py"
+    opt.write_text("X = 1\n", encoding="utf-8")
+    res_opt = tc.filter_targets(repo, cache_path, targets[:4])
+    assert {
+        "tests/unit/test_neg_from_cold.py",
+        "tests/unit/test_warm_and_neg_from.py",
+        "tests/unit/test_find_spec_neg.py",
+    } <= set(res_opt.misses)
+    opt.unlink()
+
+    # PoC 1b: deleting leaf.py invalidates positive `find_spec`.
+    (sub / "leaf.py").unlink()
+    assert tc.filter_targets(repo, cache_path, ["tests/unit/test_find_spec_pos.py"]).misses == (
+        "tests/unit/test_find_spec_pos.py",
+    )
+    (sub / "leaf.py").write_text("VAL = 1\n", encoding="utf-8")
+
+    # PoCs 4a & 4b: creating scripts/ns_pkg/__init__.py or ns_pkg.py invalidates test_ns_anc.
+    ns_init = ns_dir / "__init__.py"
+    ns_init.write_text("raise RuntimeError('boom')\n", encoding="utf-8")
+    assert tc.filter_targets(repo, cache_path, ["tests/unit/test_ns_anc.py"]).misses == (
+        "tests/unit/test_ns_anc.py",
+    )
+    ns_init.unlink()
+    ns_py = repo / "scripts" / "ns_pkg.py"
+    ns_py.write_text("X = 0\n", encoding="utf-8")
+    assert tc.filter_targets(repo, cache_path, ["tests/unit/test_ns_anc.py"]).misses == (
+        "tests/unit/test_ns_anc.py",
+    )
+    ns_py.unlink()
+
+    # PoCs 13b & 13c: adding ns.py shadows namespace dir for wildcard & set fromlist.
+    (p_star / "ns.py").write_text("Z = 1\n", encoding="utf-8")
+    (p_set / "ns.py").write_text("Z = 1\n", encoding="utf-8")
+    assert set(
+        tc.filter_targets(
+            repo, cache_path, ["tests/unit/test_star_ns.py", "tests/unit/test_set_fromlist.py"]
+        ).misses
+    ) == {"tests/unit/test_star_ns.py", "tests/unit/test_set_fromlist.py"}
+    (p_star / "ns.py").unlink()
+    (p_set / "ns.py").unlink()
+
+    # PoCs 5 & 14b: shadowing earlier sys.path entry or creating absent_top invalidates.
+    (sp1 / "smod.py").write_text("S = 99\n", encoding="utf-8")
+    assert tc.filter_targets(repo, cache_path, ["tests/unit/test_syspath_shadow.py"]).misses == (
+        "tests/unit/test_syspath_shadow.py",
+    )
+    (sp1 / "smod.py").unlink()
+    (sp2 / "absent_top.py").write_text("A = 1\n", encoding="utf-8")
+    assert tc.filter_targets(repo, cache_path, ["tests/unit/test_syspath_shadow.py"]).misses == (
+        "tests/unit/test_syspath_shadow.py",
+    )
+
+
+def test_cyclic_import_preserves_cold_reads_before_and_after_cycle(tmp_path: Path) -> None:
+    """Regression coverage for MAJOR #4 (PoCs 3 & 15)."""
+    repo = _make_mini_repo(tmp_path)
+    fx = repo / "fixtures"
+    fx.mkdir(parents=True)
+    (fx / "before.txt").write_text("v1", encoding="utf-8")
+    (fx / "after.txt").write_text("v1", encoding="utf-8")
+
+    cyc = repo / "local_operator" / "cyc"
+    cyc.mkdir(parents=True)
+    (cyc / "__init__.py").write_text("", encoding="utf-8")
+    (cyc / "a.py").write_text(
+        "from pathlib import Path\n"
+        "BEFORE = (Path(__file__).resolve().parents[2] / 'fixtures' / 'before.txt').read_text()\n"
+        "from local_operator.cyc import b\n"
+        "AFTER = (Path(__file__).resolve().parents[2] / 'fixtures' / 'after.txt').read_text()\n",
+        encoding="utf-8",
+    )
+    (cyc / "b.py").write_text(
+        "from local_operator.cyc import a\n"
+        "B_BEFORE = a.BEFORE\n"
+        "def get_after():\n"
+        "    return a.AFTER\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_0_warm.py").write_text(
+        "import local_operator.cyc\ndef test_w():\n    assert local_operator.cyc is not None\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_1_a.py").write_text(
+        "def test_a():\n"
+        "    from local_operator.cyc import a\n"
+        "    assert a.BEFORE == 'v1' and a.AFTER == 'v1'\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_2_b.py").write_text(
+        "def test_b():\n"
+        "    from local_operator.cyc import b\n"
+        "    assert b.B_BEFORE == 'v1' and b.get_after() == 'v1'\n",
+        encoding="utf-8",
+    )
+
+    targets = [
+        "tests/unit/test_0_warm.py",
+        "tests/unit/test_1_a.py",
+        "tests/unit/test_2_b.py",
+    ]
+    cache_path = tmp_path / "cache.json"
+    rc, stats = _run_pytest_record(repo, targets, cache_path, workers="0")
+    assert rc == 0 and stats.cached == 3
+
+    (fx / "before.txt").write_text("v2", encoding="utf-8")
+    assert "tests/unit/test_2_b.py" in tc.filter_targets(repo, cache_path, targets).misses
+    (fx / "before.txt").write_text("v1", encoding="utf-8")
+
+    (fx / "after.txt").write_text("v2", encoding="utf-8")
+    assert "tests/unit/test_2_b.py" in tc.filter_targets(repo, cache_path, targets).misses
+
+
+def test_pep562_ast_edge_cases_monkeypatch_resolve_and_corrupt_meta(tmp_path: Path) -> None:
+    """Regression coverage for MAJOR #5 & MINOR #2 (PoCs 6, 7, 8, 11b, 12, 17)."""
+    repo = _make_mini_repo(tmp_path)
+
+    # PoC 6: missing leaf module in TYPE_CHECKING / _EXPORTS must NOT match ancestor __init__.py.
+    p6 = repo / "local_operator" / "p6"
+    p6.mkdir(parents=True)
+    (p6 / "real.py").write_text("X = 1\n", encoding="utf-8")
+    (p6 / "__init__.py").write_text(
+        "import importlib\n"
+        "from typing import TYPE_CHECKING\n"
+        "if TYPE_CHECKING:\n"
+        "    from local_operator.p6.missing_stub import X\n"
+        "def __getattr__(name):\n"
+        "    if name == 'X':\n"
+        "        return importlib.import_module('.real', __name__).X\n"
+        "    raise AttributeError(name)\n",
+        encoding="utf-8",
+    )
+
+    # PoC 7: mutated _EXPORTS dict must abort static symbol mapping.
+    p7 = repo / "local_operator" / "p7"
+    p7.mkdir(parents=True)
+    (p7 / "old.py").write_text("Y = 1\n", encoding="utf-8")
+    (p7 / "new.py").write_text("Y = 2\n", encoding="utf-8")
+    (p7 / "__init__.py").write_text(
+        "import importlib\n"
+        "_EXPORTS = {'Y': ('.old', 'Y')}\n"
+        "_EXPORTS.update({'Y': ('.new', 'Y')})\n"
+        "def __getattr__(name):\n"
+        "    m, a = _EXPORTS[name]\n"
+        "    return getattr(importlib.import_module(m, __name__), a)\n",
+        encoding="utf-8",
+    )
+
+    # PoCs 8 & 17: fallthrough branch + wrong comparison variable in __getattr__.
+    p8 = repo / "local_operator" / "p8"
+    p8.mkdir(parents=True)
+    (p8 / "decoy.py").write_text("Z = 0\n", encoding="utf-8")
+    (p8 / "actual.py").write_text("Z = 5\n", encoding="utf-8")
+    (p8 / "__init__.py").write_text(
+        "import importlib\n"
+        "MODE = 'Z'\n"
+        "def __getattr__(name):\n"
+        "    if MODE == 'Z':\n"
+        "        from .decoy import Z as _unused\n"
+        "    if name == 'Z':\n"
+        "        from .decoy import Z as _d\n"
+        "    return importlib.import_module('.actual', __name__).Z\n",
+        encoding="utf-8",
+    )
+
+    # PoC 11b: submodule name shadowed by PEP 562 export.
+    p11 = repo / "local_operator" / "p11"
+    p11.mkdir(parents=True)
+    (p11 / "foo.py").write_text("F = 0\n", encoding="utf-8")
+    (p11 / "real_foo.py").write_text("F = 11\n", encoding="utf-8")
+    (p11 / "__init__.py").write_text(
+        "import importlib\n"
+        "_EXPORTS = {'foo': ('.real_foo', 'F')}\n"
+        "def __getattr__(name):\n"
+        "    if name in _EXPORTS:\n"
+        "        m, a = _EXPORTS[name]\n"
+        "        val = getattr(importlib.import_module(m, __name__), a)\n"
+        "        globals()[name] = val\n"
+        "        return val\n"
+        "    raise AttributeError(name)\n",
+        encoding="utf-8",
+    )
+
+    # PoC 12: warm dotted monkeypatch.setattr on PEP 562 attr.
+    p12 = repo / "local_operator" / "p12"
+    p12.mkdir(parents=True)
+    (p12 / "leaf.py").write_text("L = 1\n", encoding="utf-8")
+    (p12 / "consts.py").write_text("LAZY_CONST = 12\n", encoding="utf-8")
+    (p12 / "__init__.py").write_text(
+        "import importlib\n"
+        "_EXPORTS = {'LAZY_CONST': ('.consts', 'LAZY_CONST')}\n"
+        "def __getattr__(name):\n"
+        "    if name in _EXPORTS:\n"
+        "        m, a = _EXPORTS[name]\n"
+        "        val = getattr(importlib.import_module(m, __name__), a)\n"
+        "        globals()[name] = val\n"
+        "        return val\n"
+        "    raise AttributeError(name)\n",
+        encoding="utf-8",
+    )
+
+    res = tc._TopLevelImportResolver(repo)
+    assert "local_operator/p6/real.py" in res.expand_closure(
+        ["local_operator/p6/__init__.py"],
+        pep562_roots=[],
+        pep562_attrs=[("local_operator/p6/__init__.py", "X")],
+    )
+    assert "local_operator/p7/new.py" in res.expand_closure(
+        ["local_operator/p7/__init__.py"],
+        pep562_roots=[],
+        pep562_attrs=[("local_operator/p7/__init__.py", "Y")],
+    )
+    assert "local_operator/p8/actual.py" in res.expand_closure(
+        ["local_operator/p8/__init__.py"],
+        pep562_roots=[],
+        pep562_attrs=[("local_operator/p8/__init__.py", "Z")],
+    )
+    (repo / "tests" / "unit" / "test_p11.py").write_text(
+        "from local_operator.p11 import foo\ndef test_11():\n    assert foo == 11\n",
+        encoding="utf-8",
+    )
+    res2 = tc._TopLevelImportResolver(repo)
+    assert "local_operator/p11/real_foo.py" in res2.expand_closure(
+        ["tests/unit/test_p11.py"], pep562_roots=[], pep562_attrs=[]
+    )
+
+    # Live PoC 12 via monkeypatch.setattr dotted resolution.
+    (repo / "tests" / "unit" / "test_p12_warm.py").write_text(
+        "from local_operator.p12 import LAZY_CONST\n"
+        "def test_w():\n    assert LAZY_CONST == 12\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_p12_mp.py").write_text(
+        "from local_operator.p12.leaf import L\n"
+        "def test_mp(monkeypatch):\n"
+        "    assert L == 1\n"
+        "    monkeypatch.setattr('local_operator.p12.LAZY_CONST', 99)\n",
+        encoding="utf-8",
+    )
+    cache_path = tmp_path / "cache.json"
+    rc, stats = _run_pytest_record(
+        repo,
+        ["tests/unit/test_p12_warm.py", "tests/unit/test_p12_mp.py"],
+        cache_path,
+        workers="0",
+    )
+    assert rc == 0 and stats.cached == 2
+    (p12 / "consts.py").write_text("LAZY_CONST = 120\n", encoding="utf-8")
+    assert tc.filter_targets(repo, cache_path, ["tests/unit/test_p12_mp.py"]).misses == (
+        "tests/unit/test_p12_mp.py",
+    )
+
+    # MINOR #2: malformed pep562_attrs token fails closed to full expansion.
+    bad_dir = tmp_path / "bad_frags"
+    bad_dir.mkdir()
+    (bad_dir / "fragment-main-1.json").write_text(
+        json.dumps(
+            {
+                "schema": 1,
+                "is_controller": False,
+                "collected_counts": {"tests/unit/test_p12_mp.py": 1},
+                "files": {
+                    "tests/unit/test_p12_mp.py": {
+                        "py_files": [
+                            "tests/unit/test_p12_mp.py",
+                            "local_operator/p12/leaf.py",
+                            "local_operator/p12/__init__.py",
+                        ],
+                        "pep562_roots": [],
+                        "pep562_attrs": ["malformed_no_sep"],
+                        "data_files": [],
+                        "dir_deps": [],
+                        "tainted": False,
+                        "passed_nodes": ["tests/unit/test_p12_mp.py::test_mp"],
+                        "skipped_nodes": [],
+                        "failed_nodes": [],
+                        "duration_s": 0.01,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    bad_cache = tmp_path / "bad_cache.json"
+    tc.merge_fragments(repo, bad_cache, bad_dir)
+    (p12 / "consts.py").write_text("LAZY_CONST = 999\n", encoding="utf-8")
+    assert tc.filter_targets(repo, bad_cache, ["tests/unit/test_p12_mp.py"]).misses == (
+        "tests/unit/test_p12_mp.py",
+    )
+
+
+def test_suspend_recording_owner_guard_cold_import_thread_local_and_uninstall(
+    tmp_path: Path,
+) -> None:
+    """Regression coverage for MAJOR #6 & MINOR #1 (PoCs 9, 10, 16)."""
+    repo = _make_mini_repo(tmp_path)
+    fx = repo / "fixtures"
+    fx.mkdir(parents=True)
+    (fx / "guard_data.txt").write_text("g1", encoding="utf-8")
+    (fx / "bg.txt").write_text("b1", encoding="utf-8")
+
+    (repo / "local_operator" / "gated.py").write_text("X = 1\n", encoding="utf-8")
+    (repo / "local_operator" / "guard_helper.py").write_text(
+        "from pathlib import Path\n"
+        "CFG = (Path(__file__).resolve().parents[1] / 'fixtures' / 'guard_data.txt').read_text()\n"
+        "def check():\n"
+        "    assert CFG == 'g1'\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "conftest.py").write_text(
+        "import sys\n"
+        "from contextlib import nullcontext\n"
+        "import pytest\n"
+        "@pytest.fixture(autouse=True)\n"
+        "def _guard():\n"
+        "    yield\n"
+        "    if 'local_operator.gated' not in sys.modules:\n"
+        "        return\n"
+        "    tc_mod = sys.modules.get('tests.ci_test_cache')\n"
+        "    ctx = tc_mod.suspend_recording('local_operator.gated') if tc_mod else nullcontext()\n"
+        "    with ctx:\n"
+        "        from local_operator import guard_helper\n"
+        "        guard_helper.check()\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_1_owner.py").write_text(
+        "def test_owner():\n" "    from local_operator import gated\n" "    assert gated.X == 1\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_2_ambient.py").write_text(
+        "def test_ambient():\n    assert True\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_3_cold_while_suspended.py").write_text(
+        "import sys\n"
+        "def test_cold_susp():\n"
+        "    tc_mod = sys.modules['tests.ci_test_cache']\n"
+        "    with tc_mod.suspend_recording():\n"
+        "        import local_operator.cold_mod\n"
+        "    assert local_operator.cold_mod is not None\n",
+        encoding="utf-8",
+    )
+    (repo / "local_operator" / "cold_mod.py").write_text(
+        "from pathlib import Path\n"
+        "VAL = (Path(__file__).resolve().parents[1] / 'fixtures' / 'guard_data.txt').read_text()\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_4_uses_warm_cold_mod.py").write_text(
+        "def test_warm_cm():\n"
+        "    from local_operator import cold_mod\n"
+        "    assert cold_mod.VAL == 'g1'\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_5_bg_thread.py").write_text(
+        "import sys, threading\n"
+        "from pathlib import Path\n"
+        "def test_bg():\n"
+        "    tc_mod = sys.modules['tests.ci_test_cache']\n"
+        "    ready = threading.Event()\n"
+        "    done = threading.Event()\n"
+        "    p = Path(__file__).resolve().parents[2] / 'fixtures' / 'bg.txt'\n"
+        "    def worker():\n"
+        "        ready.wait(timeout=5)\n"
+        "        assert p.read_text(encoding='utf-8') == 'b1'\n"
+        "        done.set()\n"
+        "    t = threading.Thread(target=worker)\n"
+        "    t.start()\n"
+        "    with tc_mod.suspend_recording():\n"
+        "        ready.set()\n"
+        "        assert done.wait(timeout=5)\n"
+        "    t.join(timeout=5)\n",
+        encoding="utf-8",
+    )
+
+    targets = [
+        "tests/unit/test_1_owner.py",
+        "tests/unit/test_2_ambient.py",
+        "tests/unit/test_3_cold_while_suspended.py",
+        "tests/unit/test_4_uses_warm_cold_mod.py",
+        "tests/unit/test_5_bg_thread.py",
+    ]
+    cache_path = tmp_path / "cache.json"
+    rc, stats = _run_pytest_record(repo, targets, cache_path, workers="0")
+    assert rc == 0 and stats.cached == 5
+
+    # PoC 9: editing guard_helper.py invalidates test_1_owner, NOT test_2_ambient.
+    orig_gh = (repo / "local_operator" / "guard_helper.py").read_text(encoding="utf-8")
+    (repo / "local_operator" / "guard_helper.py").write_text(
+        orig_gh + "\n# tighter assertion\n", encoding="utf-8"
+    )
+    res_gh = tc.filter_targets(repo, cache_path, targets[:2])
+    assert res_gh.misses == ("tests/unit/test_1_owner.py",)
+    assert res_gh.hits == ("tests/unit/test_2_ambient.py",)
+    (repo / "local_operator" / "guard_helper.py").write_text(orig_gh, encoding="utf-8")
+
+    # PoC 10: cold import while suspended still populates _module_import_data for test_4.
+    (fx / "guard_data.txt").write_text("g2", encoding="utf-8")
+    res_gd = tc.filter_targets(repo, cache_path, targets[:4])
+    assert "tests/unit/test_4_uses_warm_cold_mod.py" in res_gd.misses
+    assert "tests/unit/test_1_owner.py" in res_gd.misses
+    assert "tests/unit/test_2_ambient.py" in res_gd.hits
+    (fx / "guard_data.txt").write_text("g1", encoding="utf-8")
+
+    # PoC 16: background thread read during main-thread suspend is still recorded.
+    (fx / "bg.txt").write_text("b2", encoding="utf-8")
+    assert tc.filter_targets(repo, cache_path, ["tests/unit/test_5_bg_thread.py"]).misses == (
+        "tests/unit/test_5_bg_thread.py",
+    )
+
+    # MINOR #1: uninstall() during an active suspend_recording() clamps depth at 0.
+    import tests.ci_test_cache as ctc
+
+    rec = ctc._DependencyRecorder(tmp_path, tmp_path / "rec", "gw0")
+    prev = ctc._ACTIVE_RECORDER
+    ctc._ACTIVE_RECORDER = rec
+    try:
+        with ctc.suspend_recording():
+            rec._installed = True
+            rec.uninstall()
+        assert getattr(rec._tls, "suspend_depth", 0) == 0
+    finally:
+        ctc._ACTIVE_RECORDER = prev
+
+
+def test_wave2_delta_acyclic_depth3_transitive_suspend_findspec_ns_and_pep562(
+    tmp_path: Path,
+) -> None:
+    """Regression coverage for Wave 2 MAJORs #1-#5 (a->b->c, N1a/b/c, N2, N4, N5, N6, N7, N9)."""
+    repo = _make_mini_repo(tmp_path)
+    fx = repo / "fixtures"
+    fx.mkdir(parents=True)
+    (fx / "a_only.txt").write_text("v1", encoding="utf-8")
+    (fx / "guard_cfg.txt").write_text("g1", encoding="utf-8")
+
+    # MAJOR #1: depth-3 acyclic chain `a -> b -> c` must NOT splash `a_only.txt` onto `b` or `c`.
+    chain = repo / "local_operator" / "chain"
+    chain.mkdir(parents=True)
+    (chain / "__init__.py").write_text("", encoding="utf-8")
+    (chain / "c.py").write_text("C = 3\n", encoding="utf-8")
+    (chain / "b.py").write_text(
+        "from local_operator.chain.c import C\nB = C + 1\n", encoding="utf-8"
+    )
+    (chain / "a.py").write_text(
+        "from pathlib import Path\n"
+        "from local_operator.chain.b import B\n"
+        "A = f'{B}:' + "
+        "(Path(__file__).resolve().parents[2] / 'fixtures' / 'a_only.txt').read_text()\n",
+        encoding="utf-8",
+    )
+
+    # MAJOR #2 (N4): warm transitive importer of gated module still gets teardown guard dep.
+    (repo / "local_operator" / "gated_t.py").write_text("G = 1\n", encoding="utf-8")
+    (repo / "local_operator" / "helper_t.py").write_text(
+        "import local_operator.gated_t\nHELPER_CONST = 42\n", encoding="utf-8"
+    )
+    (repo / "local_operator" / "guard_t.py").write_text(
+        "from pathlib import Path\n"
+        "VAL = (Path(__file__).resolve().parents[1] / 'fixtures' / 'guard_cfg.txt').read_text()\n"
+        "def verify():\n    assert VAL == 'g1'\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "conftest.py").write_text(
+        "import sys\n"
+        "from contextlib import nullcontext\n"
+        "import pytest\n"
+        "@pytest.fixture(autouse=True)\n"
+        "def _guard_t():\n"
+        "    yield\n"
+        "    if 'local_operator.gated_t' not in sys.modules:\n"
+        "        return\n"
+        "    tc_mod = sys.modules.get('tests.ci_test_cache')\n"
+        "    ctx = (\n"
+        "        tc_mod.suspend_recording('local_operator.gated_t') if tc_mod else nullcontext()\n"
+        "    )\n"
+        "    with ctx:\n"
+        "        from local_operator import guard_t\n"
+        "        guard_t.verify()\n",
+        encoding="utf-8",
+    )
+
+    # MAJOR #3 (N2 & N9): module-level positive find_spec + cold find_spec while suspended.
+    fsp = repo / "local_operator" / "fsp"
+    fsp.mkdir(parents=True)
+    (fsp / "__init__.py").write_text("", encoding="utf-8")
+    (fsp / "opt.py").write_text("O = 1\n", encoding="utf-8")
+    (fsp / "probe_pos.py").write_text(
+        "import importlib.util\n"
+        "HAS_OPT = importlib.util.find_spec('local_operator.fsp.opt') is not None\n",
+        encoding="utf-8",
+    )
+    (fsp / "probe_neg_susp.py").write_text(
+        "import importlib.util\n"
+        "HAS_MISS = importlib.util.find_spec('local_operator.fsp.absent') is not None\n",
+        encoding="utf-8",
+    )
+
+    # MAJOR #4 (N1a, N1b, N1c): warm PEP 420 namespace package imports.
+    nsp = repo / "local_operator" / "nsp"
+    (nsp / "ns").mkdir(parents=True)
+    (nsp / "__init__.py").write_text("", encoding="utf-8")
+
+    (repo / "tests" / "unit" / "test_0_warm_pkgs.py").write_text(
+        "import local_operator.chain, local_operator.nsp\n"
+        "def test_w():\n    assert local_operator.chain and local_operator.nsp\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_1_chain_a.py").write_text(
+        "def test_a():\n    from local_operator.chain import a\n    assert a.A == '4:v1'\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_2_chain_b.py").write_text(
+        "def test_b():\n    from local_operator.chain import b\n    assert b.B == 4\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_3_chain_c.py").write_text(
+        "def test_c():\n    from local_operator.chain import c\n    assert c.C == 3\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_4_warm_helper.py").write_text(
+        "from local_operator import helper_t\n"
+        "def test_h1():\n    assert helper_t.HELPER_CONST == 42\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_5_trans_helper.py").write_text(
+        "def test_h2():\n    from local_operator import helper_t\n"
+        "    assert helper_t.HELPER_CONST == 42\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_6_pos_fs_cold.py").write_text(
+        "def test_p1():\n    from local_operator.fsp import probe_pos\n"
+        "    assert probe_pos.HAS_OPT\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_7_pos_fs_warm.py").write_text(
+        "def test_p2():\n    from local_operator.fsp import probe_pos\n"
+        "    assert probe_pos.HAS_OPT\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_8_susp_fs_cold.py").write_text(
+        "import sys\n"
+        "def test_s1():\n"
+        "    with sys.modules['tests.ci_test_cache'].suspend_recording():\n"
+        "        import local_operator.fsp.probe_neg_susp\n"
+        "    assert True\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_9_susp_fs_warm.py").write_text(
+        "def test_s2():\n"
+        "    from local_operator.fsp import probe_neg_susp\n"
+        "    assert not probe_neg_susp.HAS_MISS\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_a_ns_cold.py").write_text(
+        "def test_n1():\n    from local_operator.nsp import ns\n"
+        "    assert getattr(ns, '__file__', None) is None\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_b_ns_warm_from.py").write_text(
+        "def test_n2():\n    from local_operator.nsp import ns\n"
+        "    assert getattr(ns, '__file__', None) is None\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_c_ns_warm_impmod.py").write_text(
+        "import importlib\n"
+        "def test_n3():\n"
+        "    m = importlib.import_module('local_operator.nsp.ns')\n"
+        "    assert getattr(m, '__file__', None) is None\n",
+        encoding="utf-8",
+    )
+
+    targets = [
+        "tests/unit/test_0_warm_pkgs.py",
+        "tests/unit/test_1_chain_a.py",
+        "tests/unit/test_2_chain_b.py",
+        "tests/unit/test_3_chain_c.py",
+        "tests/unit/test_4_warm_helper.py",
+        "tests/unit/test_5_trans_helper.py",
+        "tests/unit/test_6_pos_fs_cold.py",
+        "tests/unit/test_7_pos_fs_warm.py",
+        "tests/unit/test_8_susp_fs_cold.py",
+        "tests/unit/test_9_susp_fs_warm.py",
+        "tests/unit/test_a_ns_cold.py",
+        "tests/unit/test_b_ns_warm_from.py",
+        "tests/unit/test_c_ns_warm_impmod.py",
+    ]
+    cache_path = tmp_path / "cache.json"
+    rc, stats = _run_pytest_record(repo, targets, cache_path, workers="0")
+    assert rc == 0 and stats.cached == len(targets)
+
+    # MAJOR #1: editing a_only.txt invalidates test_1_chain_a ONLY (not b or c!).
+    (fx / "a_only.txt").write_text("v2", encoding="utf-8")
+    r_chain = tc.filter_targets(repo, cache_path, targets[1:4])
+    assert r_chain.misses == ("tests/unit/test_1_chain_a.py",)
+    assert set(r_chain.hits) == {"tests/unit/test_2_chain_b.py", "tests/unit/test_3_chain_c.py"}
+    (fx / "a_only.txt").write_text("v1", encoding="utf-8")
+
+    # MAJOR #2 (N4): editing guard_t.py invalidates warm transitive helper importer, NOT chain_c.
+    orig_gt = (repo / "local_operator" / "guard_t.py").read_text(encoding="utf-8")
+    (repo / "local_operator" / "guard_t.py").write_text(orig_gt + "\n# edit\n", encoding="utf-8")
+    r_gt = tc.filter_targets(
+        repo,
+        cache_path,
+        [
+            "tests/unit/test_3_chain_c.py",
+            "tests/unit/test_4_warm_helper.py",
+            "tests/unit/test_5_trans_helper.py",
+        ],
+    )
+    assert r_gt.hits == ("tests/unit/test_3_chain_c.py",)
+    assert set(r_gt.misses) == {
+        "tests/unit/test_4_warm_helper.py",
+        "tests/unit/test_5_trans_helper.py",
+    }
+    (repo / "local_operator" / "guard_t.py").write_text(orig_gt, encoding="utf-8")
+
+    # MAJOR #3 (N2 & N9): deleting opt.py hits warm importer; adding absent.py hits warm importer.
+    (fsp / "opt.py").unlink()
+    assert tc.filter_targets(repo, cache_path, ["tests/unit/test_7_pos_fs_warm.py"]).misses == (
+        "tests/unit/test_7_pos_fs_warm.py",
+    )
+    (fsp / "opt.py").write_text("O = 1\n", encoding="utf-8")
+    (fsp / "absent.py").write_text("A = 1\n", encoding="utf-8")
+    assert tc.filter_targets(repo, cache_path, ["tests/unit/test_9_susp_fs_warm.py"]).misses == (
+        "tests/unit/test_9_susp_fs_warm.py",
+    )
+    (fsp / "absent.py").unlink()
+
+    # MAJOR #4 (N1a, N1b, N1c): creating nsp/ns.py or nsp/ns/__init__.py invalidates warm ns tests.
+    (nsp / "ns.py").write_text("X = 1\n", encoding="utf-8")
+    assert set(
+        tc.filter_targets(
+            repo,
+            cache_path,
+            ["tests/unit/test_b_ns_warm_from.py", "tests/unit/test_c_ns_warm_impmod.py"],
+        ).misses
+    ) == {"tests/unit/test_b_ns_warm_from.py", "tests/unit/test_c_ns_warm_impmod.py"}
+    (nsp / "ns.py").unlink()
+    (nsp / "ns" / "__init__.py").write_text("X = 1\n", encoding="utf-8")
+    assert set(
+        tc.filter_targets(
+            repo,
+            cache_path,
+            ["tests/unit/test_b_ns_warm_from.py", "tests/unit/test_c_ns_warm_impmod.py"],
+        ).misses
+    ) == {"tests/unit/test_b_ns_warm_from.py", "tests/unit/test_c_ns_warm_impmod.py"}
+    (nsp / "ns" / "__init__.py").unlink()
+
+    # MAJOR #5 (N5, N6, N7): dynamic shadow branch, prologue import, and dynamic dict key.
+    n5 = repo / "local_operator" / "n5"
+    n5.mkdir(parents=True)
+    (n5 / "reg.py").write_text("R = 1\n", encoding="utf-8")
+    (n5 / "sub.py").write_text("S = 0\n", encoding="utf-8")
+    (n5 / "alt.py").write_text("S = 5\n", encoding="utf-8")
+    (n5 / "__init__.py").write_text(
+        "import importlib\n"
+        "_EXPORTS = {'R': ('.reg', 'R')}\n"
+        "def __getattr__(name):\n"
+        "    if name == 'sub':\n"
+        "        return importlib.import_module('.alt', __name__).S\n"
+        "    if name in _EXPORTS:\n"
+        "        m, a = _EXPORTS[name]\n"
+        "        return getattr(importlib.import_module(m, __name__), a)\n"
+        "    raise AttributeError(name)\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_n5.py").write_text(
+        "from local_operator.n5 import sub\ndef test_5():\n    assert sub == 5\n",
+        encoding="utf-8",
+    )
+    n6 = repo / "local_operator" / "n6"
+    n6.mkdir(parents=True)
+    (n6 / "shared.py").write_text("TAG = 'a'\n", encoding="utf-8")
+    (n6 / "foo.py").write_text("FOO = 1\n", encoding="utf-8")
+    (n6 / "__init__.py").write_text(
+        "def __getattr__(name):\n"
+        "    from .shared import TAG\n"
+        "    if name == 'FOO':\n"
+        "        from .foo import FOO\n"
+        "        return f'{TAG}:{FOO}'\n"
+        "    raise AttributeError(name)\n",
+        encoding="utf-8",
+    )
+    n7 = repo / "local_operator" / "n7"
+    n7.mkdir(parents=True)
+    (n7 / "a.py").write_text("X = 1\n", encoding="utf-8")
+    (n7 / "b.py").write_text("X = 2\n", encoding="utf-8")
+    (n7 / "__init__.py").write_text(
+        "import importlib\n"
+        "K = 'X'\n"
+        "_EXPORTS = {'X': ('.a', 'X'), K: ('.b', 'X')}\n"
+        "def __getattr__(name):\n"
+        "    m, a = _EXPORTS[name]\n"
+        "    return getattr(importlib.import_module(m, __name__), a)\n",
+        encoding="utf-8",
+    )
+    res = tc._TopLevelImportResolver(repo)
+    assert "local_operator/n5/alt.py" in res.expand_closure(
+        ["tests/unit/test_n5.py"], pep562_roots=[], pep562_attrs=[]
+    )
+    assert "local_operator/n6/shared.py" in res.expand_closure(
+        ["local_operator/n6/__init__.py"],
+        pep562_roots=[],
+        pep562_attrs=[("local_operator/n6/__init__.py", "FOO")],
+    )
+    assert "local_operator/n7/b.py" in res.expand_closure(
+        ["local_operator/n7/__init__.py"],
+        pep562_roots=[],
+        pep562_attrs=[("local_operator/n7/__init__.py", "X")],
+    )
