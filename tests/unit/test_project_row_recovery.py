@@ -136,13 +136,25 @@ def test_unrelated_write_refuses_but_explicit_progress_replacement_preserves_his
             ProjectEdit(description="unrelated", progress=store.get_project(PROJECT_ID).progress),
         )
     assert path.read_bytes() == original
+    assert store.get_project(PROJECT_ID).read_degradation is not None
 
+    # The disk projection is scrubbed, but live output still needs the submitted
+    # text to produce its own redaction report, even on a recovery write.
+    synthetic_token = ("ab" + "01") * 8
+    description = f"token: {synthetic_token}"
     result = store.update_project(
-        PROJECT_ID, ProjectEdit(progress="Replacement"), reporter=SESSION_ID
+        PROJECT_ID,
+        ProjectEdit(progress="Replacement", description=description),
+        reporter=SESSION_ID,
     )
     assert result.changed and result.dropped == 0
     assert result.project.read_degradation is None
+    assert result.project.description == description
+    cached = store.get_project(PROJECT_ID)
+    assert cached.read_degradation is None
+    assert cached.description == description
     saved = json.loads(path.read_bytes())
+    assert synthetic_token not in saved["description"]
     assert saved["progress"] == "Replacement"
     assert saved["progress_reported_by"] == SESSION_ID
     assert saved["updates"][:-1] == [dict(entry, attachments=[]) for entry in row["updates"]]

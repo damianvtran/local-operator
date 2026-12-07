@@ -2828,9 +2828,10 @@ class ProjectRegistry:
             raise ValueError("refusing to save through a symlinked project row")
         payload = project.model_dump(mode="json", by_alias=True)
         _scrub_free_text(payload)
-        # Validating a model instance would trust unchecked field assignment
-        # and model_copy(update=...). Check what a reader will actually load.
-        project = Project.model_validate(payload)
+        # Validate what readers will load: validating the instance would trust
+        # unchecked assignments and model_copy(update=...). Keep the live text
+        # so output sinks can still mask it and report what they found.
+        Project.model_validate(payload)
         text = json.dumps(payload, indent=2, sort_keys=False) + "\n"
         self.projects_dir.mkdir(parents=True, exist_ok=True)
         existed = target.exists()
@@ -2848,6 +2849,9 @@ class ProjectRegistry:
                 target.unlink(missing_ok=True)
                 _fsync_dir(self.projects_dir)
             raise
+        # The durable row no longer needs a recovered read projection. Drop
+        # only its transient marker before publishing the live project.
+        project._read_degradation = None
         was_loaded = project_id in self._projects
         self._projects[project_id] = project
         # A save puts its row IN this snapshot, so the counts move with it —
