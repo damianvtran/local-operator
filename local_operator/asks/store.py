@@ -845,7 +845,13 @@ def fold(
             relayed = index.first(ask_id, EVENT_RELAYED)
             if relayed is None:
                 continue
-            relay_row = _relay_record(ask_id, relayed, events, session_id=session_id)
+            relay_row = _relay_record(
+                ask_id,
+                relayed,
+                events,
+                session_id=session_id,
+                present_ids=present_ids,
+            )
             if relay_row is not None:
                 records.append(relay_row)
             continue
@@ -1093,6 +1099,7 @@ def _relay_record(
     events: Sequence[Mapping[str, Any]],
     *,
     session_id: str,
+    present_ids: Iterable[str] = (),
 ) -> dict[str, Any] | None:
     """The fold's record for a watcher's relay row (#2520), or ``None``.
 
@@ -1135,7 +1142,7 @@ def _relay_record(
         "expires_at": 0,
         "timeout_s": 0,
         "urgent": False,
-        "tool_call_id": "",
+        "tool_call_id": str(relayed.get("tool_call_id") or ""),
         "questions": [],
         "status": STATUS_OPEN,
         "delivered": False,
@@ -1150,6 +1157,8 @@ def _relay_record(
         record["relay_withdrawn_at"] = int(withdrawn.get("at") or 0)
         if dismissed is None:
             record["status"] = STATUS_WITHDRAWN
+    if record["status"] in (STATUS_DISMISSED, STATUS_WITHDRAWN):
+        record["delivered"] = relay_row_id(ask_id) in set(present_ids)
     return record
 
 

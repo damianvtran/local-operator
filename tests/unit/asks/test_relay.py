@@ -594,3 +594,82 @@ def test_the_wire_carries_the_relay_provenance(tmp_path: Path):
     assert entry is not None
     assert any(item.get("relay") for item in entry["asks"])
     json.dumps(entry)  # must be JSON-serialisable, like every other index entry
+
+
+def test_relay_persists_tool_call_id_and_preserves_wire_shape(tmp_path: Path):
+    """``enqueue_relay`` writes ``tool_call_id`` onto ``EVENT_RELAYED`` and folds it back."""
+    origin, watch, _, _ = _pair(tmp_path)
+    origin_ask = _origin_ask(origin)
+    outcome = watch.enqueue_relay(f"{ORIGIN}/{origin_ask}", tool_call_id="call_relay_abc")
+    assert outcome["ok"] is True
+    relay_id = str(outcome["details"]["ask_id"])
+
+    events = [e for e in store.read_events(watch.session_dir) if e.get("ask_id") == relay_id]
+    assert len(events) == 1
+    assert events[0]["kind"] == store.EVENT_RELAYED
+    assert events[0]["tool_call_id"] == "call_relay_abc"
+
+    folded = {r["ask_id"]: r for r in store.fold(store.read_events(watch.session_dir), BASE)}
+    assert folded[relay_id]["tool_call_id"] == "call_relay_abc"
+
+    rec = next(r for r in watch.records() if r["ask_id"] == relay_id)
+    assert rec["tool_call_id"] == "call_relay_abc"
+
+    # Wire PendingAsk keeps its frozen shape (no internal tool_call_id leaked on wire).
+    wire = next(r for r in watch.projection() if r["ask_id"] == relay_id)
+    assert "tool_call_id" not in wire
+
+
+def test_relay_delivered_flips_true_after_reconcile_and_handles_local_and_missing_origins(
+    tmp_path: Path,
+):
+    """Settled relays flip ``delivered=True`` once ``ask-relay-<id>`` is durable in transcript."""
+    origin, watch, _, _ = _pair(tmp_path)
+    origin_ask = _origin_ask(origin)
+    relay_id = str(_relay(watch, origin_ask)["details"]["ask_id"])
+
+    # Open relay is not delivered.
+    assert next(r for r in watch.records() if r["ask_id"] == relay_id)["delivered"] is False
+    assert next(r for r in watch.projection() if r["ask_id"] == relay_id)["delivered"] is False
+
+    # Answered relay stays delivered=False before reconcile writes ask-relay-<id>.
+    assert watch.respond(relay_id, {"q0": ["yes"]}, by="desktop")["ok"] is True
+    rec_before = next(r for r in watch.records() if r["ask_id"] == relay_id)
+    assert rec_before["status"] == store.STATUS_ANSWERED
+    assert rec_before["delivered"] is False
+    wire_before = next(r for r in watch.projection() if r["ask_id"] == relay_id)
+    assert wire_before["delivered"] is False
+
+    # After reconcile appends ask-relay-<id>, delivered flips True on records and wire projection.
+    assert _run(watch.reconcile()) == [store.relay_row_id(relay_id)]
+    rec_after = next(r for r in watch.records() if r["ask_id"] == relay_id)
+    assert rec_after["status"] == store.STATUS_ANSWERED
+    assert rec_after["delivered"] is True
+    wire_after = next(r for r in watch.projection() if r["ask_id"] == relay_id)
+    assert wire_after["delivered"] is True
+
+    # Local settle (withdrawn) in cold store.fold honors present_ids for relay_row_id.
+    origin_ask2 = _origin_ask(origin, "Deploy?")
+    relay_id2 = str(_relay(watch, origin_ask2)["details"]["ask_id"])
+    assert watch.withdraw(relay_id2, reason="moot")["ok"] is True
+    raw_events = store.read_events(watch.session_dir)
+    cold_before = {r["ask_id"]: r for r in store.fold(raw_events, BASE)}
+    assert cold_before[relay_id2]["status"] == store.STATUS_WITHDRAWN
+    assert cold_before[relay_id2]["delivered"] is False
+    cold_after = {
+        r["ask_id"]: r
+        for r in store.fold(raw_events, BASE, present_ids={store.relay_row_id(relay_id2)})
+    }
+    assert cold_after[relay_id2]["delivered"] is True
+
+    # Origin gone settles to expired and flips delivered=True once reconciled.
+    origin_ask3 = _origin_ask(origin, "Confirm?")
+    relay_id3 = str(_relay(watch, origin_ask3)["details"]["ask_id"])
+    store.asks_log_path(origin.session_dir).unlink()
+    rec_gone_before = next(r for r in watch.records() if r["ask_id"] == relay_id3)
+    assert rec_gone_before["status"] == store.STATUS_EXPIRED
+    assert rec_gone_before["delivered"] is False
+    assert store.relay_row_id(relay_id3) in _run(watch.reconcile())
+    rec_gone_after = next(r for r in watch.records() if r["ask_id"] == relay_id3)
+    assert rec_gone_after["status"] == store.STATUS_EXPIRED
+    assert rec_gone_after["delivered"] is True

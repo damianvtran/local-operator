@@ -314,6 +314,9 @@ class CondenseRecord:
     duration_s: float | None = None
     is_music_job: bool = False
     is_image_gen: bool = False
+    # True for non-error queued local or relayed `tool(name="ask")` calls that
+    # anchor inline ask cards/responses and must split collapsed tool groups.
+    is_queued_ask: bool = False
     # Custom / notice / receipt fields
     custom_type: str = ""
     level: str = "info"  # info | warning | error
@@ -1139,14 +1142,17 @@ def visible_records(
 
 
 def stays_visible_while_collapsed(record: CondenseRecord) -> bool:
-    # Settled ask answers and deadline notices stay visible outside collapsed
-    # tool groups so the user always sees their ask outcomes and timed-out cards
-    # (matching Desktop `turn-collapse-model.ts`). Mid-turn context compaction
-    # rolls cleanly into its enclosing tool group instead of splitting
-    # `[tool 1, compaction, tool 2]` into two groups. Standalone post-answer
-    # compaction stays visible via `is_statement_row`, and quiet groups
-    # explicitly keep compaction as a splitter below.
+    # Settled ask answers, deadline notices, and queued local/relayed `ask`
+    # tool calls stay visible outside collapsed tool groups so the user always
+    # sees questions inline where they were asked (splitting long tool runs at
+    # each ask site instead of bunching responses at the bottom). Mid-turn
+    # context compaction rolls cleanly into its enclosing tool group instead of
+    # splitting `[tool 1, compaction, tool 2]` into two groups. Standalone
+    # post-answer compaction stays visible via `is_statement_row`, and quiet
+    # groups explicitly keep compaction as a splitter below.
     if record.kind in ("ask_response", "ask_timeout"):
+        return True
+    if record.kind == "tool" and record.is_queued_ask:
         return True
     return is_terminal_marker(record)
 
@@ -1247,10 +1253,12 @@ def internal_episode_boundary(record: CondenseRecord) -> bool:
     if record.kind == "notice":
         return not is_internal_episode_origin(record)
     if record.kind == "tool":
-        # Individual failed/stopped/never-sent tool calls roll up inside their
-        # tool group (remaining visible in red when expanded) rather than
-        # popping out and splitting one continuous tool run.
-        return record.tool_name == "ask"
+        # Individual failed/stopped/never-sent/non-queued tool calls (including
+        # errored, refused, withdrawn, or remote-resurfaced `ask` calls) roll up
+        # inside their tool group rather than popping out and splitting one
+        # continuous tool run. Queued local and relayed asks stay pinned inline
+        # via `is_queued_ask`.
+        return record.is_queued_ask
     return stays_visible_while_collapsed(record)
 
 
@@ -2636,6 +2644,32 @@ def _delivery_state_of(details: Mapping[str, Any]) -> str | None:
     return None
 
 
+_ASK_NON_QUEUED_REFUSAL_KEYS: frozenset[str] = frozenset({"error", "refused", "__fault"})
+
+
+def _is_queued_ask_details(details_map: Mapping[str, Any]) -> bool:
+    """Whether a non-error durable ``ask`` tool row queued a local or relayed ask.
+
+    Includes both local asks (``status == "queued"`` + ``ask_id``) and relayed
+    asks (same shape plus ``relay``), plus legacy durable queued-ask rows that
+    carry an ``ask_id`` without an explicit ``status`` or refusal keys.
+    Refusals, non-queued statuses (e.g. ``withdrawn``, ``error``, remote
+    ``resurfaced``/``pending`` without a local ``ask_id``), and empty details
+    return ``False`` so failed or non-queued calls stay collapsed.
+    """
+    if not details_map:
+        return False
+    if any(details_map.get(key) for key in _ASK_NON_QUEUED_REFUSAL_KEYS):
+        return False
+    ask_id = str(details_map.get("ask_id") or "").strip()
+    if not ask_id:
+        return False
+    status = details_map.get("status")
+    if status is None or status == "":
+        return True
+    return str(status) == "queued"
+
+
 def durable_record_from_entry(
     entry: Mapping[str, Any],
     *,
@@ -2965,6 +2999,13 @@ def durable_record_from_entry(
         if intent is None:
             intent = _sanitize_intent_value(payload.get("intent"))
         refs, has_inline = extract_media_refs(payload, rec_id)
+        is_error = False if interrupted else bool(payload.get("is_error"))
+        is_queued_ask = (
+            tool_name == "ask"
+            and not is_error
+            and not interrupted
+            and _is_queued_ask_details(details_map)
+        )
         return CondenseRecord(
             kind="tool",
             id=rec_id,
@@ -2976,7 +3017,7 @@ def durable_record_from_entry(
             tool_op=op,
             intent=intent,
             phase="done",
-            is_error=False if interrupted else bool(payload.get("is_error")),
+            is_error=is_error,
             stopped=interrupted,
             delivery=_delivery_state_of(details_map),
             duration_s=_float_or_none(provider_map.get("duration_s")),
@@ -2986,6 +3027,7 @@ def durable_record_from_entry(
                 and music_job_id_of(details_map) is not None
             ),
             is_image_gen=is_image_gen_tool(tool_name),
+            is_queued_ask=is_queued_ask,
             has_media=bool(refs),
             has_inline_media=has_inline,
             media_refs=tuple(refs),
@@ -3368,6 +3410,11 @@ def _project_mode_segments(
                     and raw.record.kind == "assistant"
                     and not paints_something(raw.record)
                     and raw.record.calls_tools
+                    # Skip owners already emitted verbatim in `visible_seqs` (e.g. a
+                    # mixed parallel batch `assistant(tool_calls=[read, ask])` where the
+                    # pinned `ask` keeps the assistant row visible for `argsByCall`) so
+                    # the assistant row never overlaps `entries` and `collapsed_segments`.
+                    and raw.seq not in visible_seqs
                 ):
                     if not seg_call_ids or any(
                         cid in seg_call_ids for cid in raw.declared_call_ids

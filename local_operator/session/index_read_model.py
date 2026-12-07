@@ -64,7 +64,13 @@ SCHEMA = 5
 #: upgrade/boot.
 _DEFAULT_SCHEMA = SCHEMA
 _READABLE_SCHEMAS: tuple[int, ...] = (SCHEMA, 4)
-PROJECTION = 1
+#: Condensed projection version stored in companion ``meta["projection"]``.
+#: Bumped whenever ``condensed_projection`` changes which rows stay visible vs
+#: fold into ``collapsed_segments`` so stale companions automatically invalidate
+#: and re-project instead of serving outdated collapsed spans.
+#: 2: pin queued local and relayed ``tool(name="ask")`` rows inline so long
+#:    collapsed tool groups split at each ask site.
+PROJECTION = 2
 
 
 def _readable_schemas() -> tuple[int, ...]:

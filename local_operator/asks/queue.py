@@ -394,10 +394,15 @@ class AskQueue:
         events = self._read_local_events()
         present = self._present_row_ids(events)
         records = self._fold_local_events(events, present, now_ms)
-        self._apply_relay_derivation(records, now_ms)
+        self._apply_relay_derivation(records, now_ms, present)
         return records, present
 
-    def _apply_relay_derivation(self, records: list[dict[str, Any]], now_ms: int) -> None:
+    def _apply_relay_derivation(
+        self,
+        records: list[dict[str, Any]],
+        now_ms: int,
+        present: Iterable[str] = (),
+    ) -> None:
         """Fill each relay record in from its ORIGIN's fold (#2520).
 
         ONE hop only, deliberately. A relay of a relay is refused at creation
@@ -423,6 +428,7 @@ class AskQueue:
         card was closed before the pointer broke, and re-opening it to say the
         origin is gone would be the same dropped decision R1-1 fixed.
         """
+        present_ids = present if isinstance(present, (set, frozenset)) else set(present)
         for record in records:
             ref = record.get("relay")
             if not isinstance(ref, Mapping):
@@ -461,33 +467,43 @@ class AskQueue:
                 relay["origin_status"] = "missing"
                 record["relay"] = relay
                 record["status"] = local_settle or store.STATUS_EXPIRED
-                continue
-            record["questions"] = [
-                dict(question)
-                for question in (origin.get("questions") or ())
-                if isinstance(question, Mapping)
-            ]
-            record["expires_at"] = int(origin.get("expires_at") or 0)
-            record["timeout_s"] = int(origin.get("timeout_s") or 0)
-            record["urgent"] = bool(origin.get("urgent"))
-            # Copied rather than referenced so a later read of this record cannot
-            # see the origin mutate under it; only keys the origin actually holds
-            # travel, so a still-open relay carries no empty ``answers``.
-            for key in ("answers", "answered_at", "answered_by", "attachments"):
-                if key in origin:
-                    value = origin[key]
-                    record[key] = dict(value) if isinstance(value, Mapping) else value
-            origin_status = str(origin.get("status") or "")
-            relay["origin_status"] = origin_status
-            record["relay"] = relay
-            record["status"] = origin_status
-            if local_settle and origin_status not in _RELAY_USER_ACT_TERMINALS:
-                # A USER ACT ON THE ORIGIN WINS (design §12, across the pair): an
-                # answer, decline, dismissal or late answer there is what
-                # happened to the QUESTION, so the watcher's own closed card must
-                # not hide it. Anything else — the origin merely lapsed, expired
-                # or still open — leaves the local settle standing.
-                record["status"] = local_settle
+            else:
+                record["questions"] = [
+                    dict(question)
+                    for question in (origin.get("questions") or ())
+                    if isinstance(question, Mapping)
+                ]
+                record["expires_at"] = int(origin.get("expires_at") or 0)
+                record["timeout_s"] = int(origin.get("timeout_s") or 0)
+                record["urgent"] = bool(origin.get("urgent"))
+                # Copied rather than referenced so a later read of this record cannot
+                # see the origin mutate under it; only keys the origin actually holds
+                # travel, so a still-open relay carries no empty ``answers``.
+                for key in ("answers", "answered_at", "answered_by", "attachments"):
+                    if key in origin:
+                        value = origin[key]
+                        record[key] = dict(value) if isinstance(value, Mapping) else value
+                origin_status = str(origin.get("status") or "")
+                relay["origin_status"] = origin_status
+                record["relay"] = relay
+                record["status"] = origin_status
+                if local_settle and origin_status not in _RELAY_USER_ACT_TERMINALS:
+                    # A USER ACT ON THE ORIGIN WINS (design §12, across the pair): an
+                    # answer, decline, dismissal or late answer there is what
+                    # happened to the QUESTION, so the watcher's own closed card must
+                    # not hide it. Anything else — the origin merely lapsed, expired
+                    # or still open — leaves the local settle standing.
+                    record["status"] = local_settle
+            # A relay's delivery marker is its ``ask-relay-<id>`` settle note in
+            # this session's transcript (never the origin's response row). Computing
+            # it here from the resolved final status ensures settled relays flip to
+            # ``delivered=True`` once reconciled instead of staying stuck False.
+            ask_id = str(record.get("ask_id") or "")
+            record["delivered"] = bool(
+                ask_id
+                and record["status"] in _RELAY_SETTLED_STATUSES
+                and store.relay_row_id(ask_id) in present_ids
+            )
 
     def records(self, now_ms: int | None = None) -> list[dict[str, Any]]:
         """The folded queue, newest-last, each with its ``delivered`` flag."""
@@ -886,13 +902,15 @@ class AskQueue:
                 "error": render.RELAY_CAP_REFUSAL.format(cap=policy.RELAY_CAP),
             }
         ask_id = self._mint_ask_id({record["ask_id"] for record in records})
-        event = {
+        event: dict[str, Any] = {
             "v": store.EVENT_SCHEMA,
             "kind": store.EVENT_RELAYED,
             "ask_id": ask_id,
             "at": now,
             "relay": {"session_id": origin_session, "ask_id": origin_ask},
         }
+        if tool_call_id:
+            event["tool_call_id"] = str(tool_call_id)
         if not store.append_event(self.session_dir, event):
             return {
                 "ok": False,
