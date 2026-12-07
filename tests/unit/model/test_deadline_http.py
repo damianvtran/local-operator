@@ -191,7 +191,7 @@ def test_no_proxy_keeps_host_port_scheme_and_ipv6_semantics(monkeypatch, bypass,
 
 def test_unsupported_ipv6_proxy_pattern_fails_closed_like_stock_httpx(monkeypatch):
     _proxy_env(monkeypatch, "http://proxy.invalid:1", "[::1]:8765")
-    # HTTPX 0.27/0.28 requires a scheme for port-qualified IPv6 bypasses.
+    # HTTPX 0.27-0.29 requires a scheme for port-qualified IPv6 bypasses.
     # Do not silently turn its invalid configuration into credential routing.
     with pytest.raises(httpx.InvalidURL):
         httpx.Client()

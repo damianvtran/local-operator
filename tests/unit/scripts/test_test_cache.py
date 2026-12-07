@@ -1203,10 +1203,10 @@ def test_full_suite_ci_test_cache_wiring_invariants_and_real_shell_paths(tmp_pat
     ):
         assert token in prep_run, token
 
-    # 3. Read-only restore in `test` (NEVER actions/cache@v4 or cache/save in test).
+    # 3. Read-only restore in `test` (NEVER actions/cache@v6 or cache/save in test).
     restore = step_by_name["Restore shared main test cache (read-only)"]
     assert restore["id"] == "test_cache_restore"
-    assert restore["uses"] == "actions/cache/restore@v4"
+    assert restore["uses"] == "actions/cache/restore@v6"
     assert restore.get("continue-on-error") is True
     assert restore["with"]["key"] == "${{ steps.test_cache_prep.outputs.restore_key }}"
     assert (
@@ -1673,7 +1673,7 @@ def test_full_suite_ci_test_cache_wiring_invariants_and_real_shell_paths(tmp_pat
     assert "github." not in str(upd["if"])
     upd_steps = {s.get("name"): s for s in upd["steps"]}
     save_step = upd_steps["Save updated shared main test cache"]
-    assert save_step["uses"] == "actions/cache/save@v4"
+    assert save_step["uses"] == "actions/cache/save@v6"
     assert "github.ref == 'refs/heads/main'" in str(save_step["if"])
     assert "steps.merge.outputs.changed == 'true'" in str(save_step["if"])
     prune_step = upd_steps["Prune older test-cache generations"]
