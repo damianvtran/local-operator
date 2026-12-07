@@ -3750,11 +3750,12 @@ def configure_model(
 
 
 def _resolve_env_base_url(canonical: str) -> str | None:
-    """Resolve validated ``ANTHROPIC_BASE_URL`` / ``OPENAI_BASE_URL`` override.
+    """Resolve validated ``ANTHROPIC_BASE_URL`` / ``OPENAI_BASE_URL`` / ``OPENROUTER_BASE_URL``.
 
     Keyed through :func:`credential_provider_id` so login flavours
     (``anthropic-key``, ``openai-api-key``, ``openai-device``) honour the same
-    SDK base-URL overrides as canonical ``anthropic`` / ``openai`` and match
+    SDK base-URL overrides as canonical ``anthropic`` / ``openai`` /
+    ``openrouter`` and match
     :func:`local_operator.evaluation.guest_worker._provider_base_url_env`.
     """
     from local_operator.providers.registry import credential_provider_id
@@ -3764,6 +3765,8 @@ def _resolve_env_base_url(canonical: str) -> str | None:
         return _validated_http_base_url(os.environ.get("ANTHROPIC_BASE_URL"))
     if cred_provider == "openai":
         return _validated_http_base_url(os.environ.get("OPENAI_BASE_URL"))
+    if cred_provider == "openrouter":
+        return _validated_http_base_url(os.environ.get("OPENROUTER_BASE_URL"))
     return None
 
 
@@ -3938,6 +3941,16 @@ def _openai_api_mode(settings: Mapping[str, Any] | None) -> str:
     # Only the explicit opt-out disables Responses. Old config files have no
     # providers block, and malformed values must not accidentally change route.
     return "chat_completions" if configured == "chat_completions" else "responses"
+
+
+def _openrouter_api_mode(settings: Mapping[str, Any] | None) -> str:
+    """Resolve the OpenRouter wire route, defaulting safely to Chat Completions."""
+    providers = settings.get("providers") if isinstance(settings, Mapping) else None
+    openrouter = providers.get("openrouter") if isinstance(providers, Mapping) else None
+    configured = openrouter.get("api") if isinstance(openrouter, Mapping) else None
+    # Only an explicit opt-in enables Responses so existing OpenRouter sessions
+    # stay on ``/chat/completions`` unchanged.
+    return "responses" if configured == "responses" else "chat_completions"
 
 
 #: Default for ``providers.anthropic.cache_ttl_1h_min_context_tokens`` when the
@@ -4781,6 +4794,7 @@ class SessionStreamFn:
             spec,
             http_client=self._http,
             openai_api=_openai_api_mode(self._settings),
+            openrouter_api=_openrouter_api_mode(self._settings),
             anthropic_cache_ttl_1h_min_context_tokens=_anthropic_cache_ttl_1h_min_context_tokens(
                 self._settings
             ),
@@ -8893,7 +8907,6 @@ class SessionStreamFn:
                         warm_5m_streak=self._warm_5m_streak,
                         prompt_tokens=prompt_tokens,
                         cache_read_tokens=int(final_usage.cache_read_tokens or 0),
-                        cache_write_1h_tokens=int(final_usage.cache_write_1h_tokens or 0),
                         warm_cache_hit=_is_warm_keepalive_cache_hit(
                             final_usage, request.model.provider
                         ),

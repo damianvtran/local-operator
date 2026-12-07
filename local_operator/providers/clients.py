@@ -272,7 +272,7 @@ def _usage_token(raw_usage: Mapping[str, Any], *names: str) -> int:
     """
     for name in names:
         value = raw_usage.get(name)
-        if value is not None:
+        if value is not None and not isinstance(value, bool):
             try:
                 return max(0, int(value))
             except (TypeError, ValueError):
@@ -4949,7 +4949,7 @@ class OpenAICompatClient:
     def _public_responses_mode(
         self, request: ChatRequest, oauth_access: "OAuthAccess | None"
     ) -> bool:
-        """Whether an ordinary OpenAI API key should use public Responses."""
+        """Whether an ordinary API key should use ``/responses``."""
         endpoint = f"{self._base_url}/responses"
         return (
             not self._codex_responses_mode(oauth_access)
@@ -4964,6 +4964,10 @@ class OpenAICompatClient:
                     endpoint == "https://api.openai.com/v1/responses"
                     and self._uses_developer_instructions(request.model, endpoint)
                 )
+                # Explicit OpenRouter Responses opt-in (``providers.openrouter.api
+                # == "responses"``) routes direct and loopback OpenRouter targets
+                # without mutating ``ModelSpec.supports_responses_api``.
+                or self._is_openrouter_responses_target(request, endpoint)
             )
         )
 
@@ -5011,31 +5015,28 @@ class OpenAICompatClient:
         Recognizes both the direct official OpenRouter Responses URL
         (``https://openrouter.ai/api/v1/responses``) and strict loopback
         ``.../responses`` proxy URLs (``127.0.0.1``, ``localhost``, ``::1``)
-        when the request or client identifies OpenRouter (``request.model.provider
-        == "openrouter"``, ``self._provider == "openrouter"``, OpenRouter
-        attribution headers, or OpenRouter provider preferences on a non-Radient
-        client). Fails closed on native OpenAI (including loopback OpenAI
-        proxies), Radient, Codex, non-loopback custom gateways, and malformed
+        when the request or client identifies OpenRouter. Fails closed whenever
+        ``self._provider`` explicitly names another provider, on unrelated
+        request providers (e.g. ``deepseek``, ``xai``, ``radient``,
+        ``custom-compat``), on native OpenAI (public and loopback without
+        OpenRouter markers), Codex, non-loopback custom gateways, and malformed
         or adversarial URLs.
         """
         is_official = endpoint == _OPENROUTER_RESPONSES_ENDPOINT
         is_loopback = not is_official and _is_loopback_responses_endpoint(endpoint)
         if not (is_official or is_loopback):
             return False
-        req_provider = request.model.provider
-        # Radient fronts OpenRouter and shares ``openrouter_provider_preferences``
-        # in ``client_for_spec``, but deliberately stays out of OpenRouter
-        # cache-affinity / ``session_id`` gating (matching ``_affinity_enabled``).
-        if req_provider in {"radient", "radient-key"} or self._provider in {
-            "radient",
-            "radient-key",
-        }:
+        if self._provider is not None and self._provider != "openrouter":
             return False
+        req_provider = request.model.provider
         if req_provider == "openrouter":
             return True
-        if is_official:
-            # Non-openrouter spec pointed at openrouter.ai without matching
-            # request provider fails closed (e.g. failover clone).
+        if is_official or req_provider != "openai":
+            # Fail closed on the official URL for non-openrouter specs (e.g.
+            # failover clones) and on loopback for unrelated providers
+            # (deepseek, xai, radient, custom-compat). Only loopback
+            # ``provider="openai"`` relays carrying explicit OpenRouter client
+            # markers may use the client-marker fallback below.
             return False
         return (
             self._provider == "openrouter"
@@ -6173,6 +6174,7 @@ class OpenAICompatClient:
                             # call's own (see ``model/tariff.moment_for``).
                             at_ms=tariff.now_ms(),
                         )
+                        usage._cache_read_reported = _reported_token_count(details, "cached_tokens")
                         usage._token_counts_reported = _reported_token_count(
                             raw, "input_tokens"
                         ) and _reported_token_count(raw, "output_tokens")
@@ -9809,6 +9811,7 @@ def client_for_spec(
     *,
     http_client: httpx.AsyncClient | None = None,
     openai_api: str = "responses",
+    openrouter_api: str = "chat_completions",
     anthropic_cache_ttl_1h_min_context_tokens: int = 0,
     anthropic_subagent_cache_ttl_1h_min_context_tokens: int = 0,
     openrouter_provider_preferences: Mapping[str, Any] | None = None,
@@ -9925,7 +9928,11 @@ def client_for_spec(
         base_url=base,
         http_client=http_client,
         extra_headers=extra_headers,
-        openai_api=openai_api if spec.provider == "openai" else "chat_completions",
+        openai_api=(
+            openai_api
+            if spec.provider == "openai"
+            else (openrouter_api if spec.provider == "openrouter" else "chat_completions")
+        ),
         openrouter_provider_preferences=routed_preferences,
         provider=spec.provider,
         # Suppressed only when the spec names a base the registry did NOT

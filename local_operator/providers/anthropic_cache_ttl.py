@@ -139,9 +139,9 @@ AUTOMATION_LONG_GAP_1H_THRESHOLD_S = SUBAGENT_LONG_CALL_1H_THRESHOLD_S
 AUTOMATION_LONG_GAP_MIN_CONTEXT_TOKENS = 150_000
 
 #: Consecutive continuous (``< AUTOMATION_LONG_GAP_1H_THRESHOLD_S``) turns
-#: observing warm 5m cache hits (``cache_read_tokens > 0``, ``>= 50%`` warm
-#: read, and ``cache_write_1h_tokens == 0``) required to clear a prior
-#: ``_had_long_gap`` latch and return an automation session to 5m TTL.
+#: observing warm cache hits (``cache_read_tokens > 0`` and ``>= 50%`` warm
+#: read) required to clear a prior ``_had_long_gap`` latch and return an
+#: automation session to 5m TTL.
 AUTOMATION_LONG_GAP_RECOVERY_TURNS = 2
 
 
@@ -153,12 +153,11 @@ def update_automation_long_gap(
     warm_5m_streak: int,
     prompt_tokens: int,
     cache_read_tokens: int,
-    cache_write_1h_tokens: int,
     warm_cache_hit: bool,
     min_context_tokens: int = AUTOMATION_LONG_GAP_MIN_CONTEXT_TOKENS,
     recovery_turns: int = AUTOMATION_LONG_GAP_RECOVERY_TURNS,
 ) -> tuple[bool, int]:
-    """Reconcile ``_had_long_gap`` and warm-5m recovery streak from completed turn usage.
+    """Reconcile ``_had_long_gap`` and continuous warm-hit recovery streak from turn usage.
 
     Replaces the permanent one-way latch on automation sessions with two
     self-correcting rules:
@@ -172,13 +171,15 @@ def update_automation_long_gap(
        A tool finishing at 245 s while the 5m cache was still warm, or an early
        ``< 150k`` turn where keep-alive was skipped, immediately unlatches so
        later ``>= 150k`` turns stay on 5m (and keep 5m keep-alive eligible).
-    2. **Continuous warm-5m recovery:** Once latched, subsequent continuous
-       (``not gap_was_long``) turns that observe warm 5m cache hits
-       (``warm_cache_hit`` with ``cache_read_tokens > 0`` and
-       ``cache_write_1h_tokens == 0``) increment ``warm_5m_streak``; reaching
-       ``recovery_turns`` clears ``had_long_gap = False``. Any 1h cache write
-       (``cache_write_1h_tokens > 0``), cold miss, or another long gap resets
-       the streak to ``0``.
+    2. **Continuous warm-hit recovery:** Once latched, subsequent continuous
+       (``not gap_was_long``) turns that observe warm cache hits
+       (``warm_cache_hit`` with ``cache_read_tokens > 0``) increment
+       ``warm_5m_streak`` regardless of whether incremental tail tokens were
+       written at 1h while latched (requiring ``cache_write_1h_tokens == 0``
+       deadlocks recovery on API-key ``>= 150k`` and OAuth turns because those
+       turns send ``ttl="1h"`` while latched). Reaching ``recovery_turns``
+       clears ``had_long_gap = False`` so subsequent turns return to 5m; any
+       cold/partial miss or another ``>= 240 s`` gap resets the streak to ``0``.
     """
     if gap_was_long:
         if previously_latched:
@@ -194,7 +195,7 @@ def update_automation_long_gap(
     if not had_long_gap:
         return (False, 0)
 
-    if warm_cache_hit and cache_read_tokens > 0 and cache_write_1h_tokens == 0:
+    if warm_cache_hit and cache_read_tokens > 0:
         next_streak = max(0, int(warm_5m_streak)) + 1
         if next_streak >= max(1, int(recovery_turns)):
             return (False, 0)
