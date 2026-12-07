@@ -119,7 +119,9 @@ async def test_flag_off_preserves_full_http_and_mesh_bytes(api, monkeypatch):
     )
     assert_legacy_bundle(root, device.device_id)
     assert {p.name for p in (root / "teams" / TEAM_ID).iterdir()} == {
-        "team.yml", "instructions.md", "project.md"
+        "team.yml",
+        "instructions.md",
+        "project.md",
     }
     assert not list(root.rglob("*follow*"))
 

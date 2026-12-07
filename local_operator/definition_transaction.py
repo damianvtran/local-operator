@@ -601,7 +601,8 @@ def team_definition_writer(fn: Callable[P, R]) -> Callable[P, R]:
                             )
                         else:
                             registry._save_team_locked(
-                                Team.model_validate(image), briefs_authoritative=True,
+                                Team.model_validate(image),
+                                briefs_authoritative=True,
                                 restore_outbox=old_outbox,
                             )
 
