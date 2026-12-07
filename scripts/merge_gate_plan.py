@@ -351,30 +351,83 @@ def _is_version_only_pyproject_diff(diff: str | None) -> bool:
 
     Used solely when ``--allow-version-only-pyproject`` is passed for post-merge
     cumulative release-bump deltas on ``main`` (where an intermediate
-    ``chore(release)`` commit bumped ``version``). Fails strictly closed on
-    missing/empty diffs, creation/deletion/rename/copy/mode changes, binary or
-    multi-file diffs, multi-line changes, or non-literal ``version =`` values.
+    ``chore(release)`` commit bumped ``version``). Parses unified-diff headers
+    and the single hunk body in one pass and fails strictly closed on:
+    missing/empty diffs, creation/deletion/rename/copy/mode changes, non-100644
+    index modes (e.g. symlink ``120000``), binary or multi-file diffs, missing
+    or multiple ``@@`` hunks, ``+++``/``---`` lines inside a hunk body,
+    non-adjacent or multi-line edits, or non-literal ``version =`` values.
     """
     if not diff:
         return False
     lines = diff.splitlines()
-    file_headers = [ln for ln in lines if ln.startswith("diff --git ")]
-    if len(file_headers) > 1 or (
-        file_headers and file_headers[0] != "diff --git a/pyproject.toml b/pyproject.toml"
-    ):
+    saw_file_header = False
+    hunk_count = 0
+    in_hunk = False
+    # Track exact changed lines inside the single hunk: tuples of (line_idx, sign, body).
+    changes: list[tuple[int, str, str]] = []
+    body_idx = 0
+    for ln in lines:
+        if not in_hunk:
+            if ln.startswith("diff --git "):
+                if saw_file_header or ln != "diff --git a/pyproject.toml b/pyproject.toml":
+                    return False
+                saw_file_header = True
+                continue
+            if ln.startswith(_PYPROJECT_UNSAFE_DIFF_PREFIXES) or ln in (
+                "--- /dev/null",
+                "+++ /dev/null",
+            ):
+                return False
+            if ln.startswith("index "):
+                parts = ln.split()
+                if len(parts) < 2 or len(parts) > 3:
+                    return False
+                if len(parts) == 3 and parts[2] != "100644":
+                    return False
+                continue
+            if ln.startswith("--- "):
+                if ln != "--- a/pyproject.toml":
+                    return False
+                continue
+            if ln.startswith("+++ "):
+                if ln != "+++ b/pyproject.toml":
+                    return False
+                continue
+            if ln.startswith("@@ "):
+                hunk_count += 1
+                if hunk_count != 1:
+                    return False
+                in_hunk = True
+                continue
+            # Reject any unrecognized pre-hunk header (e.g. GIT binary patch, mode/rename/copy).
+            return False
+
+        # Inside the single hunk body: never ignore `+++`/`---` lines or allow a
+        # second hunk or second file diff.
+        if ln.startswith(("diff --git ", "@@ ")):
+            return False
+        if ln.startswith("\\ "):
+            # `\ No newline at end of file` metadata does not break adjacency.
+            continue
+        if ln.startswith("-"):
+            changes.append((body_idx, "-", ln[1:]))
+            body_idx += 1
+        elif ln.startswith("+"):
+            changes.append((body_idx, "+", ln[1:]))
+            body_idx += 1
+        elif ln.startswith(" "):
+            body_idx += 1
+        else:
+            return False
+
+    if hunk_count != 1 or len(changes) != 2:
         return False
-    if any(
-        ln.startswith(_PYPROJECT_UNSAFE_DIFF_PREFIXES) or ln in ("--- /dev/null", "+++ /dev/null")
-        for ln in lines
-    ):
-        return False
-    if not ci_scope.is_release_bump(["pyproject.toml"], diff):
-        return False
-    removed, added = ci_scope._diff_changed_lines(diff)
-    if len(removed) != 1 or len(added) != 1:
+    (idx_rm, sign_rm, removed_line), (idx_add, sign_add, added_line) = changes
+    if sign_rm != "-" or sign_add != "+" or idx_add != idx_rm + 1:
         return False
     return bool(
-        _QUOTED_VERSION_LINE_RE.match(removed[0]) and _QUOTED_VERSION_LINE_RE.match(added[0])
+        _QUOTED_VERSION_LINE_RE.match(removed_line) and _QUOTED_VERSION_LINE_RE.match(added_line)
     )
 
 
@@ -1004,16 +1057,17 @@ def plan(
         # Post-merge cumulative release-bump deltas on `main` may span an earlier
         # in-flight `chore(release)` version bump commit whose only pyproject.toml
         # edit is the 1-line `version = "..."` increment. Never enabled on PRs.
-        if (
-            allow_version_only_pyproject
-            and "pyproject.toml" in changed
-            and _is_version_only_pyproject_diff(pyproject_diff)
-        ):
-            remaining = [p for p in changed if p != "pyproject.toml"]
-            if not remaining:
-                return _skip_plan("Tier 0: verified version-only release bump")
-            changed = remaining
-            pyproject_diff = None
+        # Fail strictly closed to Tier 3B when rejected so solo `pyproject.toml`
+        # deltas cannot fall through to `ci_scope.is_release_bump()`'s broader regex.
+        if allow_version_only_pyproject and "pyproject.toml" in changed:
+            if _is_version_only_pyproject_diff(pyproject_diff):
+                remaining = [p for p in changed if p != "pyproject.toml"]
+                if not remaining:
+                    return _skip_plan("Tier 0: verified version-only release bump")
+                changed = remaining
+                pyproject_diff = None
+            else:
+                return _full_plan("3b", "Tier 3B: hard-denylisted path(s): pyproject.toml")
 
         flags = ci_scope.classify(changed, pyproject_diff)
         release_bump = bool(flags.get("release_bump", False))

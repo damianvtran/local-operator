@@ -192,6 +192,11 @@ jobs:
               echo "run_serial_controls=true"
               echo "planner_blob="
             } >> "$GITHUB_OUTPUT"
+            {
+              echo "### Merge gate plan: FULL (release-bump fallback)"
+              echo
+              echo "$1"
+            } >> "$GITHUB_STEP_SUMMARY"
             echo "release-bump exact planner fallback -> full: $1"
           }
           if ! printf '%s' "$RELEASE_BUMP_BASE" | grep -Eq '^[0-9a-f]{40}$'; then
@@ -218,8 +223,11 @@ jobs:
           fi
           blob="$(git rev-parse HEAD:scripts/merge_gate_plan.py 2>/dev/null || true)"
           tmp_out="$RUNNER_TEMP/release-bump-plan-outputs.txt"
+          tmp_summary="$RUNNER_TEMP/release-bump-plan-summary.md"
           plan_file="$RUNNER_TEMP/merge-gate-plan.json"
-          rm -f "$tmp_out" "$plan_file"
+          rm -f "$tmp_out" "$tmp_summary" "$plan_file"
+          # Requires system python3 >= 3.11 (pyright_scope imports stdlib tomllib;
+          # ubuntu-latest ships >= 3.12, and older Python fails closed to emit_full).
           if python3 scripts/merge_gate_plan.py \
             --event pull_request \
             --base "$RELEASE_BUMP_BASE" \
@@ -230,7 +238,7 @@ jobs:
             --planner-blob "$blob" \
             --plan-out "$plan_file" \
             --github-output "$tmp_out" \
-            --summary "$GITHUB_STEP_SUMMARY" \
+            --summary "$tmp_summary" \
             && [ -s "$plan_file" ] \
             && grep -Eq '^lane=(tiered|full|skip)$' "$tmp_out"; then
             all_keys=true
@@ -242,6 +250,7 @@ jobs:
             done
             if [ "$all_keys" = "true" ]; then
               cat "$tmp_out" >> "$GITHUB_OUTPUT"
+              [ -f "$tmp_summary" ] && cat "$tmp_summary" >> "$GITHUB_STEP_SUMMARY"
             else
               emit_full "merge_gate_plan output missing required key; falling back to full 3.13/Linux batch"
             fi

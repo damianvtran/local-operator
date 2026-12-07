@@ -910,12 +910,14 @@ def test_allow_version_only_pyproject_strips_intermediate_release_bump(tmp_path:
     )
     assert solo_plan.tier == "0" and solo_plan.lane == "skip"
 
-    # Non-version / unsafe pyproject diffs MUST still fail closed to Tier 3B.
+    # Non-version / unsafe pyproject diffs MUST fail closed to Tier 3B both when
+    # paired with product code AND when `pyproject.toml` is the sole changed path.
     unsafe_diffs: list[str | None] = [
         None,
         "",
         bump_diff + '+    "httpx>=0.29",\n',
         bump_diff.replace("index 1111111..2222222 100644\n", "old mode 100644\nnew mode 100755\n"),
+        bump_diff.replace("index 1111111..2222222 100644\n", "index 1111111..2222222 120000\n"),
         bump_diff.replace(
             "index 1111111..2222222 100644\n", "new file mode 100644\nindex 0000000..2222222\n"
         ),
@@ -925,17 +927,53 @@ def test_allow_version_only_pyproject_strips_intermediate_release_bump(tmp_path:
         bump_diff + '-version = "1.0.0"\n+version = "1.0.1"\n',
         bump_diff + "diff --git a/other.toml b/other.toml\n",
         bump_diff.replace("a/pyproject.toml b/pyproject.toml", "a/other.toml b/pyproject.toml"),
+        bump_diff.replace(
+            '-version = "0.118.17"\n+version = "0.118.18"\n',
+            '-version = "0.118.17"\n [tool.foo]\n+version = "0.118.18"\n',
+        ),
+        bump_diff.replace(
+            '-version = "0.118.17"\n+version = "0.118.18"\n',
+            '-version = "0.118.17"\n@@ -40,3 +40,3 @@\n [tool.foo]\n+version = "0.118.18"\n',
+        ),
+        bump_diff + "+++injected-inside-multiline-string\n",
+        bump_diff + "---removed-inside-multiline-string\n",
+        (
+            "diff --git a/pyproject.toml b/pyproject.toml\n"
+            "rename from other.toml\n"
+            "rename to pyproject.toml\n"
+            "--- a/other.toml\n"
+            "+++ b/pyproject.toml\n"
+            "@@ -1,2 +1,2 @@\n"
+            '-version = "0.118.17"\n'
+            '+version = "0.118.18"\n'
+        ),
     ]
-    for bad in unsafe_diffs:
-        bad_plan = merge_gate_plan.plan(
-            repo,
-            event="pull_request",
-            base="HEAD^",
-            changed_paths=["pyproject.toml", "local_operator/alpha/mod.py"],
-            pyproject_diff=bad,
-            allow_version_only_pyproject=True,
-        )
-        assert bad_plan.tier == "3b" and bad_plan.lane == "full", bad
+    for paths in (["pyproject.toml"], ["pyproject.toml", "local_operator/alpha/mod.py"]):
+        for bad in unsafe_diffs:
+            bad_plan = merge_gate_plan.plan(
+                repo,
+                event="pull_request",
+                base="HEAD^",
+                changed_paths=paths,
+                pyproject_diff=bad,
+                allow_version_only_pyproject=True,
+            )
+            assert bad_plan.tier == "3b" and bad_plan.lane == "full", (paths, bad)
+
+    # `\ No newline at end of file` between adjacent `-` and `+` lines stays accepted.
+    no_nl_diff = bump_diff.replace(
+        '-version = "0.118.17"\n+version = "0.118.18"\n',
+        '-version = "0.118.17"\n\\ No newline at end of file\n+version = "0.118.18"\n',
+    )
+    no_nl_plan = merge_gate_plan.plan(
+        repo,
+        event="pull_request",
+        base="HEAD^",
+        changed_paths=["pyproject.toml", "local_operator/alpha/mod.py"],
+        pyproject_diff=no_nl_diff,
+        allow_version_only_pyproject=True,
+    )
+    assert no_nl_plan.tier == "2" and no_nl_plan.lane == "tiered"
 
 
 def test_cli_allow_version_only_pyproject_reads_real_git_diff(tmp_path: Path) -> None:
