@@ -7,10 +7,13 @@ a tiny tail audit prompt inside the *same* live session keeps 100% of the
 prompt prefix warm (re-reading cached context at ~10% of input cost) while
 forcing the model to:
 
-1. Resolve any fixable defect or skipped check it was about to caveat away.
-2. Run one compound programmatic verification of actual persisted deliverables
+1. Run one compound programmatic verification of actual persisted deliverables
+   (exact target paths/in-place updates, formats/values, live app/browser state)
    against every explicit requirement in the original request.
-3. Exit immediately with zero extra tool calls when everything is already clean.
+2. Fix any unmet requirement, partial edit, stale artifact, or skipped check
+   immediately instead of caveating it, then re-verify.
+3. Conclude concisely once verified clean (subsequent rounds only trigger if
+   caveats still remain in the summary).
 
 This module is pure and domain-agnostic: it knows nothing about specific
 benchmarks, applications, or task types.
@@ -38,11 +41,13 @@ DEFAULT_MIN_REMAINING_USD = 0.35
 #: tail follow-up stays ultra-concise and never bloats the cached prefix.
 MAX_AUDIT_PROMPT_TOKENS = 140
 
-# Guard for patterns whose negation can include intermediate modifiers
-# (e.g. "no remaining unsaved changes", "without any remaining unsaved work").
+# Guard for patterns whose negation can include intermediate modifiers or a
+# negated subject + auxiliary (e.g. "no remaining unsaved changes", "without
+# any remaining unsaved work", "no items were left in local storage").
 _NEGATED_PREFIX_RE = re.compile(
-    r"\b(?:no|zero|nothing|without|not\s+any|aren't\s+any|are\s+no|is\s+no|free\s+of)\s+"
-    r"(?:(?:any|remaining|other|further|lingering|pending|leftover|open)\s+)*$",
+    r"(?:\b(?:no|zero|nothing|without|not\s+any|aren't\s+any|are\s+no|is\s+no|free\s+of)\s+"
+    r"(?:(?:any|remaining|other|further|lingering|pending|leftover|open)\s+)*"
+    r"|\b(?:no|zero)\s+(?:\w+\s+){1,2}(?:is|are|was|were)\s+(?:still\s+)?)$",
     re.IGNORECASE,
 )
 
@@ -94,11 +99,30 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool], ...] = (
     ),
     (
         re.compile(
-            r"\b(?:stayed|remained)\s+"
-            r"(?:stale|unchanged|unupdated|broken|outdated|incomplete|misaligned|off)\b",
+            r"\b(?:stayed|stays|remained|remains)\s+"
+            r"(?:stale|unchanged|unupdated|unmet|unfulfilled|unbooked|unsubmitted|"
+            r"broken|outdated|incomplete|misaligned|off)\b",
             re.IGNORECASE,
         ),
         False,
+    ),
+    # Passive admission that a target item was/were not updated or verified.
+    (
+        re.compile(
+            r"\b(?:was|were)\s+not\s+"
+            r"(?:changed|updated|modified|saved|persisted|applied|fixed|completed|"
+            r"booked|submitted|rendered|verified|checked)\b",
+            re.IGNORECASE,
+        ),
+        False,
+    ),
+    # State left only in volatile/browser/local storage instead of persisted output.
+    (
+        re.compile(
+            r"\b(?:still|left|only)\s+in\s+(?:[\w']+\s+){0,2}(?:local\s+)?storage\b",
+            re.IGNORECASE,
+        ),
+        True,
     ),
     # Explicitly skipped or failed edits/actions (excluding intentional restraint
     # on unrelated/other/existing artifacts).
@@ -169,13 +193,23 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool], ...] = (
         ),
         False,
     ),
-    # Skipped verification or inspection ("didn't verify", "did not scroll", "couldn't verify").
+    # Skipped verification or inspection ("didn't verify", "did not scroll", "didn't compare").
     (
         re.compile(
             r"\b(?:didn't|did\s+not|couldn't|could\s+not|haven't|have\s+not|"
             r"wasn't\s+able\s+to|was\s+not\s+able\s+to|unable\s+to)\s+"
-            r"(?:verify|check|confirm|inspect|validate|scroll|open|view|preview|"
+            r"(?:verify|check|confirm|inspect|validate|compare|scroll|open|view|preview|"
             r"test|re-?check)\b",
+            re.IGNORECASE,
+        ),
+        False,
+    ),
+    # Explicit "I never <action>" omission ("I never opened", "I also never verified").
+    (
+        re.compile(
+            r"\bi\s+(?:also\s+)?never\s+"
+            r"(?:opened|verified|checked|compared|tested|saved|updated|applied|"
+            r"rendered|ran|completed|finished|persisted|submitted|booked)\b",
             re.IGNORECASE,
         ),
         False,
@@ -275,6 +309,11 @@ def should_run_warm_completion_audit(
         return False, "insufficient-usd-budget"
     if detect_self_reported_caveats(last_assistant_text):
         return True, "self-reported-caveats"
+    if rounds_completed >= 1:
+        # Subsequent rounds only fire when the previous audit summary still
+        # admits an unresolved caveat; clean post-audit runs exit with zero
+        # extra cost.
+        return False, "clean-after-audit"
     return True, "multi-step-audit"
 
 
@@ -298,19 +337,16 @@ def build_warm_completion_audit_prompt(
     lines.extend(
         [
             (
-                "1. Fix, do not caveat: fix any remaining defect, stale graphic/chart/formula/"
-                "field, unpersisted state, visual artifact, or skipped requirement now instead "
-                "of caveating it."
+                "1. Verify persisted deliverables first: run ONE compound check of actual saved "
+                "outputs (exact requested paths/in-place updates, formats/values/errors, live "
+                f"app/browser state{visual_clause}) against EVERY requirement."
             ),
             (
-                "2. Verify persisted deliverables: run ONE compound check (files, paths/formats, "
-                f"values/errors, app/service state{visual_clause}) against EVERY requirement "
-                "and check regressions."
+                "2. Fix, do not caveat: fix any unmet requirement, partial update, stale "
+                "graphic/chart/formula/field, unpersisted state, visual artifact, or wrong "
+                "filename now and re-verify instead of caveating it."
             ),
-            (
-                "3. Exit fast if clean: if all pass cleanly, reply now with your concise summary "
-                "and no tool calls; else fix failures and verify."
-            ),
+            ("3. Conclude concisely once your check confirms every requirement passes."),
         ]
     )
     return "\n".join(lines)
