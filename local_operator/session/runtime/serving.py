@@ -4938,9 +4938,9 @@ class ServingSessionHandle(SessionHandle):
                     or getattr(self._session, "_unresolved_agent", "")
                     or getattr(self._session, "_unresolved_team", "")
                 ):
-                    complete()
                     if retry_standalone_agent:
                         self._session._retry_standalone_agent_for_admission()
+                    complete()
             except ProfileRegistryUnavailable:
                 self._command_reservations.reject(command_id)
                 raise
@@ -4968,7 +4968,7 @@ class ServingSessionHandle(SessionHandle):
             mesh_origin is None
             and owner_typed
             and not harness_injected
-            and getattr(self._session, "_standalone_agent_waiting_for_registry", False)
+            and getattr(self._session, "_standalone_agent_recovery", None) == "pending"
         )
         recover_attachment = False
         if pending_bound_team or pending_standalone_agent:

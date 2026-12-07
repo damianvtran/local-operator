@@ -4413,6 +4413,10 @@ class _SiteCard:
     settled: asyncio.Event = dataclass_field(default_factory=asyncio.Event)
 
 
+class _AttachmentProfileReadError(OSError):
+    """Strict profile resolution could not read a definition, before applying it."""
+
+
 class Session:
     """The session facade. Satisfies ``SessionProtocol``."""
 
@@ -5356,9 +5360,10 @@ class Session:
         #: :meth:`_persist_attachment`.
         self._unresolved_team: str = ""
         self._unresolved_agent: str = ""
-        # A failed completeness check is different from a completed lookup miss:
-        # admission can recover the former when the registry becomes readable.
-        self._standalone_agent_waiting_for_registry = False
+        # A failed definition read can be retried by local admission only. Keep
+        # the refusal after a completed miss so provider-side restore cannot try
+        # again with weaker identity checks or fall through to a packaged seed.
+        self._standalone_agent_recovery: Literal["pending", "refused"] | None = None
         #: Why ``_unresolved_team`` is set: ``"authority"`` when the authority
         #: gate refused the stored name, ``""`` for any other miss (definition
         #: not landed, registry unreadable). Only selects the notice's reason
@@ -10634,7 +10639,7 @@ class Session:
             self._unresolved_team_reason = ""
         else:
             self._unresolved_agent = ""
-            self._standalone_agent_waiting_for_registry = False
+            self._standalone_agent_recovery = None
 
     def _restore_attachment(self) -> None:
         """Re-attach the team/agent/goal this session was carrying when it closed.
@@ -10753,7 +10758,8 @@ class Session:
                 # fallback while an installed definition was skipped as corrupt.
                 self._unresolved_agent = stored.agent
                 self._unresolved_team = stored.team
-                self._standalone_agent_waiting_for_registry = bool(stored.agent and not stored.team)
+                if stored.agent and not stored.team:
+                    self._standalone_agent_recovery = "pending"
                 self.attachment_restore_notice = str(error)
                 return
 
@@ -10893,9 +10899,16 @@ class Session:
                 # The registry can also become unreadable between restore's
                 # preflight and the strict lookup. Hold the same repair signal.
                 self._unresolved_agent = stored.agent
-                self._standalone_agent_waiting_for_registry = not stored.team
+                if not stored.team:
+                    self._standalone_agent_recovery = "pending"
                 self.attachment_restore_notice = str(error)
                 return
+            except _AttachmentProfileReadError:
+                # Strict brief reads can fail even with complete metadata. Keep
+                # the same retry path, with the ordinary unresolved notice.
+                self._standalone_agent_recovery = "pending"
+                logger.debug("stored agent definition could not be read", exc_info=True)
+                looked_up_and_absent = False
             except Exception:  # noqa: BLE001 — keep the history open but refuse admission
                 logger.debug("stored agent attachment could not be read", exc_info=True)
                 resolved = None
@@ -11023,7 +11036,7 @@ class Session:
         if self._attachment_adoption_attempted:
             return
         self._attachment_adoption_attempted = True
-        if self._transcript_has_assistant_message():
+        if self._standalone_agent_recovery is not None or self._transcript_has_assistant_message():
             return
         self._restore_attachment()
 
@@ -11117,35 +11130,44 @@ class Session:
         self.attachment_restore_notice = ""
 
     def _retry_standalone_agent_for_admission(self) -> None:
-        """Finish a local, agent-only restore after admission verifies registry repair."""
+        """Finish a cold agent-only restore, at idle local owner admission only."""
         from local_operator.network.move_team import is_local_standalone_attachment
         from local_operator.session.errors import ProfileRegistryUnavailable
 
         name = self._unresolved_agent
+        agents = self.agent_registry
         if (
-            not self._standalone_agent_waiting_for_registry
+            self._standalone_agent_recovery != "pending"
+            or agents is None
             or not name
             or self.active_agent
             or self.active_team is not None
             or self._unresolved_team
         ):
             return
-        # A successful completeness check is the change signal, even when a
-        # repair overwrote agent.yml in place without touching the directory mtime.
-        # Spend it once: a missing role, unreadable brief or changed journal is
-        # not a reason to try every send (or to apply a same-named seed).
-        self._standalone_agent_waiting_for_registry = False
+        # A changed journal or a complete miss is final for this automatic
+        # recovery. Only failed definition reads leave another attempt eligible.
+        self._standalone_agent_recovery = "refused"
         if not is_local_standalone_attachment(self._transcript.directory, name):
             return
         self._restoring_attachment = True
         try:
+            # A refused relay can warm a successful snapshot even if agent.yml
+            # is then damaged again in place. Refresh both stores on a scoped
+            # registry, then let the strict resolver validate completeness.
+            try:
+                agents.refresh_now()
+            except OSError:
+                raise ProfileRegistryUnavailable() from None
             restored = self.attach_agent_profile(
                 name, _strict_restore=True, _require_registered=True
             )
         except ProfileRegistryUnavailable:
-            # A fresh read can fail again before the attachment is applied.
-            self._standalone_agent_waiting_for_registry = True
+            self._standalone_agent_recovery = "pending"
             raise
+        except _AttachmentProfileReadError:
+            self._standalone_agent_recovery = "pending"
+            logger.debug("standalone agent definition still unreadable at admission", exc_info=True)
         except Exception:  # noqa: BLE001 — leave the owner admission refusal in force
             logger.debug("standalone attachment still unavailable at admission", exc_info=True)
         else:
@@ -11188,6 +11210,11 @@ class Session:
         missing keeps its marker and is retried on the next registry change.
         Never raises: a turn must not fail over a brief.
         """
+        # A cold standalone read failure uses the stricter, provenance-gated
+        # admission path, not this provider-side late-definition retry (which
+        # can fall back to a seed). A terminal refusal must stay terminal here.
+        if self._standalone_agent_recovery is not None:
+            return
         pending_team = self._unresolved_team and self.active_team is None
         pending_agent = self._unresolved_agent and not self._goal_state.agent_name
         if not (pending_team or pending_agent):
@@ -11391,9 +11418,16 @@ class Session:
             from local_operator.session.errors import AgentSlotOwnedByTeam
 
             raise AgentSlotOwnedByTeam(self._team_agent_slot_refusal("attach"))
-        kind, profile, specialist_prompt, display_name = self._resolve_profile_or_specialist(
-            name, strict=_strict_restore
-        )
+        try:
+            kind, profile, specialist_prompt, display_name = self._resolve_profile_or_specialist(
+                name, strict=_strict_restore
+            )
+        except OSError as error:
+            if not _strict_restore:
+                raise
+            # Only I/O while reading the definition is retryable. An error
+            # applying tools, stamping the brief or publishing state is not.
+            raise _AttachmentProfileReadError() from error
         # An unreadable snapshot cannot establish that a stored name meant a
         # packaged seed. Automatic recovery requires an exact registered name;
         # explicit attach and an ordinary clean restore retain seed precedence.
@@ -12497,6 +12531,12 @@ class Session:
         from local_operator.guard.session_scope import require_session_writable
 
         require_session_writable(self._config_dir, self._session_id)
+        if self._standalone_agent_recovery is not None:
+            # Direct callers do not carry the runtime's admission proof. Do
+            # not journal or dispatch a bare turn while that restore is blocked.
+            from local_operator.session.errors import AttachmentUnavailable
+
+            raise AttachmentUnavailable()
         # THE PROBE COMES FIRST, ahead of anything that can touch the disk or a
         # human. Expansion reads every referenced file and can raise a live
         # approval card, so with the probe below it a caller that arrives

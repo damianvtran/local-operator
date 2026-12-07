@@ -30,6 +30,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, cast
@@ -1312,30 +1313,45 @@ async def test_generic_child_of_moved_team_cannot_gain_tools_or_pins(tmp_path, r
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "case",
-    ["packaged", "repaired", "unreadable", "unreadable-brief", "missing", "seed-only", "arrival"],
+    [
+        "packaged",
+        "repaired",
+        "rollback",
+        "scoped-rollback",
+        "brief-late",
+        "brief-repaired",
+        "unreadable",
+        "unreadable-brief",
+        "missing",
+        "seed-only",
+        "arrival",
+    ],
 )
-async def test_cold_standalone_agent_admission(tmp_path, case):
+async def test_cold_standalone_agent_admission(tmp_path: Path, case: str) -> None:
     from local_operator.agent_profiles import load_seed
-    from local_operator.profile_scope import scope_session_registries
+    from local_operator.profile_scope import scope_dir_for, scope_session_registries
     from local_operator.resume import ORIGIN_FORK, mark_session_origin
-    from local_operator.session.errors import AttachmentUnavailable, ProfileRegistryUnavailable
+    from local_operator.session.errors import AttachmentUnavailable
+    from local_operator.session.runtime.server import RuntimeServer
     from local_operator.session.runtime.serving import ServingSessionHandle
 
     directory = tmp_path / "sessions" / "51a1da10ae00"
     name = "missing-role" if case == "missing" else "manager"
     brief = "Use the operator's saved standalone manager brief."
-    registry = AgentRegistry(tmp_path)
+    registry = AgentRegistry(scope_dir_for(directory) if case == "scoped-rollback" else tmp_path)
     metadata = None
+    brief_path = None
     if case != "packaged":
         role = registry.create_agent(_role_fields(name=name, tags=["role", "tools:read"]))
         registry.set_agent_system_prompt(role.id, brief)
         metadata = registry.agent_dir(role.id) / "agent.yml"
+        brief_path = metadata.with_name("system_prompt.md")
     else:
         seed = load_seed(name)
         assert seed is not None
         brief = seed.instructions.splitlines()[0]
 
-    def open_session():
+    def open_session() -> tuple[Session, ScriptedStream]:
         agents, teams = scope_session_registries(
             AgentRegistry(tmp_path), TeamRegistry(tmp_path), directory
         )
@@ -1365,14 +1381,19 @@ async def test_cold_standalone_agent_admission(tmp_path, case):
         await first.dispose()
     journal = directory / ATTACHMENT_SIDECAR_NAME
     saved_attachment = journal.read_bytes()
+    original = None
+
+    def break_brief() -> None:
+        assert brief_path is not None
+        brief_path.unlink()
+        brief_path.mkdir()  # read fails even as the file's owner
+
     if metadata is not None:
         original = metadata.read_bytes()
         if case == "missing":
             metadata.parent.rename(tmp_path / "removed-role")
-        elif case == "unreadable-brief":
-            prompt = metadata.with_name("system_prompt.md")
-            prompt.unlink()
-            prompt.mkdir()  # read fails even as the file's owner
+        elif case in {"unreadable-brief", "brief-repaired"}:
+            break_brief()
         else:
             metadata.write_text("[invalid metadata", encoding="utf-8")
     if case == "arrival":
@@ -1380,9 +1401,47 @@ async def test_cold_standalone_agent_admission(tmp_path, case):
 
     resumed, stream = open_session()
     owner = ServingSessionHandle(resumed, asyncio.get_running_loop(), cwd=str(tmp_path))
+    server = RuntimeServer(owner, kind="daemon")
     followup = "Unique standalone Desktop follow-up"
-    admission = dict(owner_typed=True, input_surface="desktop", wait_complete=True)
+    command_id = str(uuid.uuid4())
+
+    async def send(*, command_id: str, locality: str = "local") -> dict[str, Any]:
+        record = server._record
+        assert record is not None
+        reader, writer = await asyncio.open_connection("127.0.0.1", record.control_port)
+        try:
+            auth = dict(
+                key=record.control_key, client="attach", surface="desktop", locality=locality
+            )
+            request = dict(
+                op="prompt", req=1, text=followup, command_id=command_id, wait_complete=True
+            )
+            for frame in (auth, request):
+                writer.write(json.dumps(frame).encode() + b"\n")
+            await writer.drain()
+            async with asyncio.timeout(10):
+                while line := await reader.readline():
+                    reply = cast(dict[str, Any], json.loads(line))
+                    if reply.get("req") == 1:
+                        return reply
+            raise AssertionError("owner closed the connection before replying")
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    def user_rows() -> int:
+        return sum(
+            entry.payload.get("role") == "user" and followup in json.dumps(entry.payload)
+            for entry in Transcript(directory).entries()
+        )
+
+    def assert_refused(reply: dict[str, Any], code: str) -> None:
+        assert reply.get("op") == "error" and reply.get("error_code") == code, reply
+        assert not resumed.active_agent and not stream.requests and user_rows() == 0
+        assert journal.read_bytes() == saved_attachment
+
     try:
+        await server.start_in_process()
         assert resumed.active_team is None
         assert resumed._transcript_has_assistant_message()
         if case == "packaged":
@@ -1390,42 +1449,69 @@ async def test_cold_standalone_agent_admission(tmp_path, case):
         else:
             assert not resumed.active_agent
             assert resumed._unresolved_agent == name
-        if case in {"repaired", "seed-only", "arrival"}:
+        rollback = case in {"rollback", "scoped-rollback"}
+        repair_metadata = rollback or case in {"repaired", "arrival", "brief-late"}
+        if repair_metadata:
+            assert metadata is not None and original is not None
+            root_mtime = registry.agents_dir.stat().st_mtime_ns
+            metadata.write_bytes(original)
+            assert registry.agents_dir.stat().st_mtime_ns == root_mtime
+        if case == "seed-only":
             assert metadata is not None
-            if case == "seed-only":
-                metadata.parent.rename(tmp_path / "removed-role")
-            else:
-                root_mtime = registry.agents_dir.stat().st_mtime_ns
-                metadata.write_bytes(original)
-                assert registry.agents_dir.stat().st_mtime_ns == root_mtime
-        if case == "repaired":
-            # Mesh input must not trigger local recovery or consume its signal.
+            metadata.parent.rename(tmp_path / "removed-role")
+        if rollback or case == "repaired":
+            # The refused relay does a read-only completeness check, warming
+            # the success cache; it must not recover or spend the local signal.
+            assert_refused(
+                await send(command_id=str(uuid.uuid4()), locality="remote"), "unresolved_attachment"
+            )
+        if rollback:
+            assert metadata is not None and original is not None
+            metadata.write_text("[invalid again", encoding="utf-8")
+            assert_refused(await send(command_id=command_id), "profile_registry_unavailable")
+            metadata.write_bytes(original)
+        if case in {"brief-late", "brief-repaired"}:
+            assert brief_path is not None
+            if case == "brief-late":
+                break_brief()
+            assert_refused(await send(command_id=command_id), "unresolved_attachment")
+            brief_path.rmdir()
+            brief = "Current registered manager brief after both files became readable."
+            brief_path.write_text(brief, encoding="utf-8")
+        if case in {"brief-late", "brief-repaired"}:
+            # Provider-side re-resolution has no local admission provenance.
+            resumed._reresolve_unresolved_attachment()
+            assert not resumed.active_agent
             with pytest.raises(AttachmentUnavailable):
-                await owner.prompt(followup, mesh_origin={"source_device": "peer"}, **admission)
-            assert not resumed.active_agent and not stream.requests
-        if case in {"packaged", "repaired"}:
-            command_id = "synthetic-desktop-command"
-            await owner.prompt(followup, command_id=command_id, **admission)
-            replay = await owner.prompt(followup, command_id=command_id, **admission)
-            assert replay == "already admitted"
+                await resumed.prompt(followup)
+            assert not stream.requests and user_rows() == 0
+        if rollback or case in {"packaged", "repaired", "brief-late", "brief-repaired"}:
+            receipt = await send(command_id=command_id)
+            assert receipt.get("op") == "ack" and receipt.get("settled") is True, receipt
+            replay = await send(command_id=command_id)
+            assert replay.get("op") == "ack" and replay.get("duplicate") is True, replay
             assert resumed.active_agent == name and resumed.active_team is None
             assert resumed._unresolved_agent == "" and resumed.attachment_restore_notice == ""
             assert len(stream.requests) == 1 and brief in stream.requests[0].model_dump_json()
-            assert sum(
-                entry.payload.get("role") == "user" and followup in json.dumps(entry.payload)
-                for entry in Transcript(directory).entries()
-            ) == 1
+            assert user_rows() == 1
         else:
-            refusal = ProfileRegistryUnavailable if case == "unreadable" else AttachmentUnavailable
-            with pytest.raises(refusal):
-                await owner.prompt(followup, **admission)
-            assert not stream.requests and not resumed.active_agent
-            assert all(
-                followup not in json.dumps(entry.payload)
-                for entry in Transcript(directory).entries()
+            refusal = (
+                "profile_registry_unavailable" if case == "unreadable" else "unresolved_attachment"
             )
+            assert_refused(await send(command_id=command_id), refusal)
+            if case == "seed-only":
+                # The readable registry proved the exact registered role was
+                # missing. Neither provider fallback nor a later send gets
+                # to start recovery again without an explicit reattach.
+                resumed._reresolve_unresolved_attachment()
+                assert not resumed.active_agent
+                assert metadata is not None and original is not None
+                (tmp_path / "removed-role").rename(metadata.parent)
+                metadata.write_bytes(original)
+                assert_refused(await send(command_id=command_id), refusal)
         assert journal.read_bytes() == saved_attachment
     finally:
+        await server.aclose()
         await owner.dispose()
 
 
