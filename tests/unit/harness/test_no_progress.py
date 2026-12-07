@@ -639,3 +639,69 @@ async def test_sleep_poll_streak_injects_strategy_pivot_and_ignores_non_polling(
     assert not any(
         isinstance(m, Message) and m.text == SLEEP_POLL_PIVOT_PROMPT for m in end_neg.messages
     )
+
+
+@pytest.mark.asyncio
+async def test_stepper_counter_25_clicks_no_false_stagnation_while_frozen_clock_aborts():
+    """BLOCKER-2 regression: clicking a ``+`` stepper button 25 times while a
+    14pt counter increments ``1..25`` on a 1280x720 desktop canvas must produce
+    0 visual stagnation nudges, 0 ``no_progress`` warnings, and 0 hard aborts;
+    25 genuinely unchanged frames with a ticking top-bar clock on the same
+    stepper button DO trigger stagnation at 6, warning at 12, and abort at 24."""
+    import io
+
+    from PIL import Image, ImageDraw, ImageFont
+
+    from local_operator.harness.loop import VISUAL_STAGNATION_PIVOT_PROMPT
+
+    try:
+        font14 = ImageFont.load_default(size=14)
+    except TypeError:
+        font14 = ImageFont.load_default()
+
+    def _stepper_frame(*, count: int, clock_shade: int) -> list[ImageContent]:
+        img = Image.new("RGB", (1280, 720), (242, 244, 248))
+        draw = ImageDraw.Draw(img)
+        draw.rectangle((0, 0, 1280, 26), fill=(32, 36, 44))
+        draw.rectangle((1120, 4, 1260, 22), fill=(clock_shade, clock_shade, clock_shade))
+        draw.rectangle((0, 686, 1280, 720), fill=(28, 32, 40))
+        draw.rectangle((320, 60, 1220, 640), fill=(255, 255, 255), outline=(180, 186, 196))
+        draw.text((402, 194), str(count), fill=(20, 24, 32), font=font14)
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        return [
+            ImageContent(
+                data=base64.b64encode(buf.getvalue()).decode("ascii"),
+                mime_type="image/png",
+            )
+        ]
+
+    # 1. Progressing 25-click '+' stepper (1..25): zero nudges, zero warnings, zero aborts!
+    stepper_calls = [("click", {"x": 460, "y": 200})] * 25
+    progressing_frames = [
+        _stepper_frame(count=i + 1, clock_shade=60 + (i * 7) % 180) for i in range(25)
+    ]
+    _, executed_prog, nudges_prog, end_prog = await run_calls(
+        stepper_calls, results=progressing_frames
+    )
+    assert len(executed_prog) == 25
+    assert nudges_prog == []
+    assert end_prog.error is None
+    assert not any(
+        isinstance(m, Message) and m.text == VISUAL_STAGNATION_PIVOT_PROMPT
+        for m in end_prog.messages
+    )
+
+    # 2. Frozen 25-click '+' stepper (stuck at count=1 while top-bar clock ticks every turn):
+    #    triggers visual stagnation nudge at 6, NO_PROGRESS_WARNING at 12, hard-abort at 24!
+    frozen_frames = [_stepper_frame(count=1, clock_shade=60 + (i * 7) % 180) for i in range(25)]
+    _, executed_frozen, nudges_frozen, end_frozen = await run_calls(
+        stepper_calls, results=frozen_frames
+    )
+    assert len(executed_frozen) == NO_PROGRESS_LIMIT
+    assert len(nudges_frozen) == 1
+    assert end_frozen.error is not None and "No progress" in end_frozen.error
+    assert any(
+        isinstance(m, Message) and m.text == VISUAL_STAGNATION_PIVOT_PROMPT
+        for m in end_frozen.messages
+    )

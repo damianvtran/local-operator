@@ -250,7 +250,14 @@ def bound_agent_end_for_wire(
     1. Not an ``agent_end`` (or nothing to bound) -> returned by IDENTITY. The
        common path costs one ``json.dumps`` — which the caller was doing anyway
        — and allocates nothing beyond it.
-    2. Fits ``cap_bytes`` -> returned by identity, for the same reason.
+    2. Fits ``cap_bytes`` with no inline ``type == "image"`` ``data`` blob over
+       ``_INLINE_IMAGE_DATA_MAX_CHARS`` (1,024 chars) -> returned by IDENTITY,
+       for the same reason. When any inline image exceeds 1,024 chars, those
+       blobs are stripped copy-on-write to compact placeholders
+       (``{"type": "image", "mime_type": ..., "omitted_bytes": N}``) BEFORE
+       measuring the frame, returning a new ``lean_payload`` with
+       ``elided_bytes`` set (skipping row/prose elision when the stripped frame
+       already fits ``cap_bytes``, so text offsets and sidecars stay intact).
     3. Otherwise tool rows are elided on a deep copy of THE ROWS ONLY (the
        frame's other messages are shared by reference and never written to):
        the residual budget — ``cap_bytes`` minus the frame with every tool row

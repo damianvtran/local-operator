@@ -2042,28 +2042,28 @@ _SLEEP_POLL_NUM_RE = re.compile(r"\b\d+(?:\.\d+)?[smhd]?\b")
 _SHELL_POLL_TOOL_NAMES = frozenset({"bash", "shell"})
 
 
-def _image_perceptual_bucket(block: ImageContent) -> str | None:
-    """Clock-masked perceptual bucket hash for an ``ImageContent``, or ``None``.
+def _decode_image_and_clock_masked_digest(block: ImageContent) -> tuple[str | None, bytes | None]:
+    """Decode ``block.data`` and compute its full-resolution clock-masked SHA-256.
 
     Imported lazily so ``harness.loop`` keeps its startup import graph untouched
-    when no screenshots appear. Returns ``None`` for non-image or malformed
-    payloads so callers fall back cleanly to raw base64 SHA-256.
+    when no screenshots appear. Uses full-resolution cropped pixels (zero
+    downscaling, zero quantization) so ticking OS bars never mask a loop while
+    any single-character UI update inside the workspace stays 100% distinct.
+    Returns ``(None, None)`` for non-image or malformed payloads so callers
+    fall back cleanly to raw base64 SHA-256.
     """
     if not block.data:
-        return None
+        return None, None
     try:
         raw = base64.b64decode(block.data, validate=True)
     except Exception:  # noqa: BLE001 — non-image or malformed payload
-        return None
-    from local_operator.imaging import (
-        perceptual_screen_bucket_hash,
-        perceptual_screen_thumbnail,
-    )
+        return None, None
+    from local_operator.imaging import clock_masked_screen_digest
 
-    thumb = perceptual_screen_thumbnail(raw)
-    if thumb is None:
-        return None
-    return perceptual_screen_bucket_hash(thumb)
+    digest = clock_masked_screen_digest(raw)
+    if digest is None:
+        return None, None
+    return digest, raw
 
 
 def _sleep_poll_signature(call: ToolCall) -> str | None:
@@ -2115,7 +2115,8 @@ class _NoProgressGuard:
     history: deque[_Observation]
     matches: list[int] = field(default_factory=lambda: [0] * NO_PROGRESS_MAX_PERIOD)
     warned: bool = False
-    last_visual_hash: str | None = None
+    last_visual_digest: str | None = None
+    last_visual_raw: bytes | None = None
     visual_stagnation_streak: int = 0
     last_sleep_poll_sig: str | None = None
     sleep_poll_streak: int = 0
@@ -2140,19 +2141,19 @@ class _NoProgressGuard:
         batch.unchanged = bool(previous)
         errors = hashlib.sha256() if all(r.is_error for r in results) else None
         had_abort_or_skip = False
-        batch_visual_hash: str | None = None
+        batch_visual: tuple[str, bytes] | None = None
         for call, result, injected in zip(calls, results, injected_intents, strict=True):
             if result.text in (ABORTED_RESULT_TEXT, SKIPPED_RESULT_TEXT):
                 self.reset()
                 batch.unchanged = False
                 errors = None
                 had_abort_or_skip = True
-                batch_visual_hash = None
+                batch_visual = None
                 continue
             action = _action_digest(call, injected)
-            value, visual_hash = self._result_digest_and_visual_hash(result)
-            if visual_hash is not None:
-                batch_visual_hash = visual_hash
+            value, visual_sample = self._result_digest_and_visual_sample(result)
+            if visual_sample is not None:
+                batch_visual = visual_sample
             if errors is not None:
                 errors.update(action)
                 errors.update(value)
@@ -2183,11 +2184,23 @@ class _NoProgressGuard:
                 self.warned = True
                 batch.warn = True
         if not had_abort_or_skip:
-            if batch_visual_hash is not None:
-                if batch_visual_hash == self.last_visual_hash:
+            if batch_visual is not None:
+                cur_digest, cur_raw = batch_visual
+                is_same_screen = False
+                if self.last_visual_digest is not None:
+                    if cur_digest == self.last_visual_digest:
+                        is_same_screen = True
+                    elif self.last_visual_raw is not None:
+                        from local_operator.imaging import perceptual_screens_similar
+
+                        is_same_screen, _mad = perceptual_screens_similar(
+                            self.last_visual_raw, cur_raw
+                        )
+                if is_same_screen:
                     self.visual_stagnation_streak += 1
                 else:
-                    self.last_visual_hash = batch_visual_hash
+                    self.last_visual_digest = cur_digest
+                    self.last_visual_raw = cur_raw
                     self.visual_stagnation_streak = 1
                 if (
                     self.visual_stagnation_streak >= VISUAL_STAGNATION_WARNING
@@ -2219,21 +2232,24 @@ class _NoProgressGuard:
         return batch
 
     @staticmethod
-    def _result_digest_and_visual_hash(result: ToolResult) -> tuple[bytes, str | None]:
+    def _result_digest_and_visual_sample(
+        result: ToolResult,
+    ) -> tuple[bytes, tuple[str, bytes] | None]:
         # Include media content and its type, never capture provenance: a new
         # revision can still show identical pixels. For decodable ImageContent,
-        # hash its clock-masked perceptual screen bucket so ticking OS clocks or
-        # blinking carets cannot disguise a stalled GUI loop; fall back to raw
-        # base64 SHA-256 when decoding fails. Narrow on the CLASS, not on
-        # ``block.type``, so pyright can see the media fields cleanly.
-        last_bucket: str | None = None
+        # hash its full-resolution clock-masked pixel digest (zero downscaling,
+        # zero quantization) so ticking OS clocks never disguise a stalled loop
+        # while every real single-character UI update stays 100% distinct; fall
+        # back to raw base64 SHA-256 when decoding fails. Narrow on the CLASS,
+        # not on ``block.type``, so pyright can see the media fields cleanly.
+        last_visual: tuple[str, bytes] | None = None
         blocks: list[Any] = []
         for block in result.content:
             if isinstance(block, ImageContent):
-                bucket = _image_perceptual_bucket(block)
-                if bucket is not None:
-                    last_bucket = bucket
-                    media_digest = f"perceptual:{bucket}"
+                digest, raw = _decode_image_and_clock_masked_digest(block)
+                if digest is not None and raw is not None:
+                    last_visual = (digest, raw)
+                    media_digest = f"clock_masked:{digest}"
                 else:
                     media_digest = hashlib.sha256(
                         block.data.encode("utf-8", "surrogatepass")
@@ -2260,12 +2276,12 @@ class _NoProgressGuard:
         payload = json.dumps([result.is_error, blocks], sort_keys=True, default=str)
         return (
             hashlib.sha256(payload.encode("utf-8", "surrogatepass")).digest(),
-            None if result.is_error else last_bucket,
+            None if result.is_error else last_visual,
         )
 
     @staticmethod
     def _result_digest(result: ToolResult) -> bytes:
-        return _NoProgressGuard._result_digest_and_visual_hash(result)[0]
+        return _NoProgressGuard._result_digest_and_visual_sample(result)[0]
 
     def _observe(self, digest: _Observation) -> tuple[int, int]:
         best = (1, 1)
@@ -2288,7 +2304,8 @@ class _NoProgressGuard:
         self.history.clear()
         self.matches = [0] * NO_PROGRESS_MAX_PERIOD
         self.warned = False
-        self.last_visual_hash = None
+        self.last_visual_digest = None
+        self.last_visual_raw = None
         self.visual_stagnation_streak = 0
         self.last_sleep_poll_sig = None
         self.sleep_poll_streak = 0

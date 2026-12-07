@@ -866,7 +866,8 @@ async def test_perceptual_near_duplicate_frame_elided_on_wire_with_frozen_prefix
         ]
         assert not any(isinstance(b, ImageContent) for b in req3_tools[1].content)
         assert (
-            "[Image elided: screen visually unchanged from prior frame (MAD=" in req3_tools[1].text
+            "[Image elided on stream 'screen': screen visually unchanged from prior frame (MAD="
+            in req3_tools[1].text
         )
         assert "; prior frame remains current.]" in req3_tools[1].text
 
@@ -942,6 +943,61 @@ async def test_perceptual_near_duplicate_frame_elided_on_wire_with_frozen_prefix
                 read_only=True,
             )
             assert any(isinstance(b, ImageContent) for b in rendered[4].content)
+
+            # MINOR-2: window resize on uniform solid-color canvas (640x360 -> 800x450)
+            # must NEVER be perceptually elided even though both resize to identical 64x36 gray.
+            buf_small = io.BytesIO()
+            Image.new("RGB", (640, 360), (240, 240, 240)).save(buf_small, format="PNG")
+            buf_large = io.BytesIO()
+            Image.new("RGB", (800, 450), (240, 240, 240)).save(buf_large, format="PNG")
+            png_small, png_large = buf_small.getvalue(), buf_large.getvalue()
+            t_small = Message(
+                id="t-resize-1",
+                role="tool",
+                tool_call_id="c-resize-1",
+                tool_name="mcp__desktop_screenshot",
+                content=[
+                    ImageContent(
+                        data=base64.b64encode(png_small).decode("ascii"),
+                        mime_type="image/png",
+                        captured_frame=CapturedFrame(
+                            stream_id="screen",
+                            revision_id="1",
+                            producer_scope="mcp:sess:desktop:screenshot",
+                        ),
+                        source_sha256=hashlib.sha256(png_small).hexdigest(),
+                    )
+                ],
+            )
+            t_large = Message(
+                id="t-resize-2",
+                role="tool",
+                tool_call_id="c-resize-2",
+                tool_name="mcp__desktop_screenshot",
+                content=[
+                    ImageContent(
+                        data=base64.b64encode(png_large).decode("ascii"),
+                        mime_type="image/png",
+                        captured_frame=CapturedFrame(
+                            stream_id="screen",
+                            revision_id="2",
+                            producer_scope="mcp:sess:desktop:screenshot",
+                        ),
+                        source_sha256=hashlib.sha256(png_large).hexdigest(),
+                    )
+                ],
+            )
+            rendered_resize = fresh_session._render_history(
+                [
+                    Message.user("go"),
+                    Message.assistant("a1"),
+                    t_small,
+                    Message.assistant("a2"),
+                    t_large,
+                ],
+                read_only=True,
+            )
+            assert any(isinstance(b, ImageContent) for b in rendered_resize[-1].content)
         finally:
             await fresh_session.dispose()
     finally:

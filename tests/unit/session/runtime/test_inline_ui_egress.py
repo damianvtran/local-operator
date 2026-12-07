@@ -149,3 +149,60 @@ def test_widget_budget_never_changes_base_event_or_agent_end_transcript() -> Non
     fitted = bound_event_with_inline_ui(finished)
     assert without_inline_ui(fitted) == plain
     assert fitted["inline_ui"] == {"version": 1, "messages": {source.id: None}}
+
+
+def test_agent_end_image_strip_preserves_inline_ui_widgets_when_within_budget() -> None:
+    """MAJOR-1 regression: stripping an inline image >1024 chars from a small
+    ``agent_end`` leaves every text row and widget offset intact, so
+    ``bound_event_with_inline_ui`` must keep rendered ``lop-ui`` widgets rather
+    than retracting them."""
+    from local_operator.harness.types import ImageContent
+
+    user_msg = Message(
+        role="user",
+        content=[
+            TextContent(text="chart this"),
+            ImageContent(data="A" * 4_096, mime_type="image/png"),
+        ],
+    )
+    assistant_msg = Message.assistant(
+        'Here is the chart.\n\n```lop-ui\n{"type":"bar","title":"Sales","data":[["Q1",10]]}\n```\n'
+    )
+    assistant_msg._inline_ui_source_version = 1
+
+    events = InlineUiEvents(sidecars=True)
+    finished = events.dump(AgentEndEvent(messages=[user_msg, assistant_msg]))
+    assert _frame_bytes(finished) < 8_192
+    expected_sidecar = finished["inline_ui"]
+    assert expected_sidecar["messages"][assistant_msg.id]["widgets"]
+
+    bounded = bound_event_with_inline_ui(finished, session_id="sess-inline-img")
+    assert _frame_bytes(bounded) <= AGENT_END_FRAME_BUDGET_BYTES
+    # Inline image blob was stripped to metadata placeholder...
+    assert bounded["messages"][0]["content"][1] == {
+        "type": "image",
+        "mime_type": "image/png",
+        "omitted_bytes": 4_096,
+    }
+    assert bounded["elided_bytes"] == 4_096
+    # ...while the lop-ui widget sidecar survives intact (NOT retracted to None!).
+    assert bounded["inline_ui"] == expected_sidecar
+
+    # Negative control: when tool-row elision DOES occur alongside the image,
+    # widgets MUST still be retracted.
+    from local_operator.harness.types import ToolResult
+
+    huge_tool = Message.tool_result(
+        ToolResult(
+            tool_call_id="c-huge",
+            tool_name="Read",
+            content=[TextContent(text="x" * 300_000)],
+        )
+    )
+    oversized = InlineUiEvents(sidecars=True).dump(
+        AgentEndEvent(messages=[user_msg, huge_tool, assistant_msg])
+    )
+    assert oversized["inline_ui"]["messages"][assistant_msg.id]["widgets"]
+    retracted = bound_event_with_inline_ui(oversized, session_id="sess-inline-oversized")
+    assert retracted["clipped_tool_rows"] == 1
+    assert retracted["inline_ui"] == {"version": 1, "messages": {assistant_msg.id: None}}

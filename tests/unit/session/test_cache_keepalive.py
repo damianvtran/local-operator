@@ -2795,3 +2795,119 @@ async def test_in_turn_keepalive_anchor_persists_across_sequential_tools_and_cla
         gate1.set()
         gate2.set()
         await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_in_turn_keepalive_circuit_breaker_persists_across_sequential_tools(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MINOR-1 regression: when Tool 1's keep-alive ping trips the cold-cache
+    circuit-breaker (``read < inp * 0.5``), sequential Tool 2 in the same turn
+    must NOT restart the keep-alive loop or fire a second cold-write ping."""
+    import asyncio
+
+    monkeypatch.setattr(Session, "_aida_is_hers", lambda self: False)
+    monkeypatch.setattr(Session, "_in_turn_keepalive_interval_s", lambda self: 0.02)
+
+    two_tool_turn = _sse(
+        [
+            (
+                "message_start",
+                {
+                    "message": {
+                        "id": "msg_cb_seq1",
+                        "usage": {
+                            "input_tokens": 12,
+                            "cache_read_input_tokens": 180_000,
+                            "cache_creation_input_tokens": 5_000,
+                            "cache_creation": {
+                                "ephemeral_5m_input_tokens": 5_000,
+                                "ephemeral_1h_input_tokens": 0,
+                            },
+                        },
+                    }
+                },
+            ),
+            (
+                "content_block_start",
+                {
+                    "index": 0,
+                    "content_block": {"type": "tool_use", "id": "tu_cb1", "name": "bash"},
+                },
+            ),
+            (
+                "content_block_delta",
+                {
+                    "index": 0,
+                    "delta": {"type": "input_json_delta", "partial_json": '{"cmd": "step1"}'},
+                },
+            ),
+            ("content_block_stop", {"index": 0}),
+            (
+                "content_block_start",
+                {
+                    "index": 1,
+                    "content_block": {"type": "tool_use", "id": "tu_cb2", "name": "bash"},
+                },
+            ),
+            (
+                "content_block_delta",
+                {
+                    "index": 1,
+                    "delta": {"type": "input_json_delta", "partial_json": '{"cmd": "step2"}'},
+                },
+            ),
+            ("content_block_stop", {"index": 1}),
+            (
+                "message_delta",
+                {"delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 8}},
+            ),
+            ("message_stop", {}),
+        ]
+    )
+    final_turn = _anthropic_5m_sse(
+        2, input_tokens=15, cache_read=185_000, cache_write_5m=200, text="done"
+    )
+    cold_ping = _anthropic_5m_sse(
+        99, input_tokens=3, cache_read=0, cache_write_5m=185_000, text="OK"
+    )
+
+    gate1 = asyncio.Event()
+    gate2 = asyncio.Event()
+    started: list[str] = []
+    wire = AnthropicInTurnWire(
+        turn_scripts=[two_tool_turn, final_turn],
+        ping_scripts=[cold_ping, cold_ping],
+    )
+    seq_bash = _gated_bash({"step1": gate1, "step2": gate2}, started=started).model_copy(
+        update={"concurrency": "exclusive"}
+    )
+    session = Session(
+        model=ANTHROPIC_SONNET_SPEC,
+        stream_fn=wire,
+        tools=[seq_bash],
+        transcript=Transcript(tmp_path / "cb-persist-seq"),
+        system_blocks_provider=_provider({"goal": "circuit breaker across sequential tools"}),
+    )
+    try:
+        turn_task = asyncio.create_task(session.prompt("run two tools after cold ping"))
+        await wait_for(lambda: "step1" in started, timeout=3.0)
+        # Wait for Tool 1's single cold ping to trip the circuit breaker and unwind.
+        await wait_for(
+            lambda: len(wire.ping_requests) == 1 and session._in_turn_keepalive_task is None,
+            timeout=3.0,
+        )
+        gate1.set()
+        await wait_for(lambda: "step2" in started, timeout=3.0)
+        # Let multiple keep-alive intervals elapse during Tool 2: zero new pings!
+        await asyncio.sleep(0.08)
+        assert len(wire.ping_requests) == 1
+        assert session._in_turn_keepalive_task is None
+        gate2.set()
+        await turn_task
+        await _drain(session)
+        assert session._in_turn_keepalive_pings_sent == 0
+    finally:
+        gate1.set()
+        gate2.set()
+        await session.dispose()

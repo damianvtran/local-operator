@@ -249,11 +249,7 @@ from local_operator.harness.wake import (
 from local_operator.i18n.keys import session_attachment as _attach_copy
 from local_operator.i18n.keys import tui_notices as _nt
 from local_operator.i18n.messages import Msg
-from local_operator.imaging import (
-    perceptual_frames_similar,
-    perceptual_screen_thumbnail,
-    rebound_oversize_image,
-)
+from local_operator.imaging import perceptual_screens_similar, rebound_oversize_image
 from local_operator.incidents import (
     DELIBERATE_CUT_OFF_CAUSE,
     format_cut_off_notice,
@@ -3493,20 +3489,19 @@ DUPLICATE_CAPTURE_NOTICE_TEMPLATE = (
 #: desktop clock or blinking caret) but whose clock-masked perceptual thumbnail
 #: is visually unchanged within threshold. Canonical pixels remain intact.
 PERCEPTUAL_DUPLICATE_CAPTURE_NOTICE_TEMPLATE = (
-    "[Image elided: screen visually unchanged from prior frame "
+    "[Image elided on stream '{stream_id}': screen visually unchanged from prior frame "
     "(MAD={mad:.2f}); prior frame remains current.]"
 )
 
 
-def _captured_block_perceptual_thumbnail(block: ImageContent) -> bytes | None:
-    """Decode an ``ImageContent`` block's base64 payload into its clock-masked thumbnail."""
+def _captured_block_raw_bytes(block: ImageContent) -> bytes | None:
+    """Decode an ``ImageContent`` block's base64 payload to raw image bytes."""
     if not block.data:
         return None
     try:
-        raw = base64.b64decode(block.data, validate=True)
+        return base64.b64decode(block.data, validate=True)
     except Exception:  # noqa: BLE001 — malformed base64 falls back to sending verbatim
         return None
-    return perceptual_screen_thumbnail(raw)
 
 
 def _fit_frames_to_budget(
@@ -7250,7 +7245,8 @@ class Session:
         recent still-present (unpruned) pixel-bearing frame on the same
         ``(producer_scope, stream_id)`` in the current wire epoch — either by
         exact pre-compression ``source_sha256`` OR by clock-masked perceptual
-        similarity (:func:`perceptual_frames_similar`) — ONLY its wire
+        similarity (:func:`perceptual_screens_similar`, requiring matching
+        source dimensions) — ONLY its wire
         projection becomes a concise text notice; canonical pixels stay intact
         in ``_context.messages`` and the durable transcript so compaction/resume
         can rematerialize them if the prior frame leaves.
@@ -7304,7 +7300,7 @@ class Session:
 
         seen_pixel_msg_ids: set[str] = set()
         latest_pixel_frame: dict[tuple[str, str], tuple[str | None, str, ImageContent]] = {}
-        thumb_cache: dict[int, bytes | None] = {}
+        raw_cache: dict[int, bytes | None] = {}
         out: list[Message] = []
         any_changed = False
         invalidate: Any = None
@@ -7358,21 +7354,22 @@ class Session:
                         )
                     else:
                         prior_id = id(prior_block)
-                        if prior_id not in thumb_cache:
-                            thumb_cache[prior_id] = _captured_block_perceptual_thumbnail(
-                                prior_block
-                            )
-                        prev_thumb = thumb_cache[prior_id]
-                        if prev_thumb is not None:
+                        if prior_id not in raw_cache:
+                            raw_cache[prior_id] = _captured_block_raw_bytes(prior_block)
+                        prev_raw = raw_cache[prior_id]
+                        if prev_raw is not None:
                             cur_id = id(block)
-                            if cur_id not in thumb_cache:
-                                thumb_cache[cur_id] = _captured_block_perceptual_thumbnail(block)
-                            cur_thumb = thumb_cache[cur_id]
-                            if cur_thumb is not None:
-                                similar, mad = perceptual_frames_similar(prev_thumb, cur_thumb)
+                            if cur_id not in raw_cache:
+                                raw_cache[cur_id] = _captured_block_raw_bytes(block)
+                            cur_raw = raw_cache[cur_id]
+                            if cur_raw is not None:
+                                similar, mad = perceptual_screens_similar(prev_raw, cur_raw)
                                 if similar:
                                     elided_notice = (
-                                        PERCEPTUAL_DUPLICATE_CAPTURE_NOTICE_TEMPLATE.format(mad=mad)
+                                        PERCEPTUAL_DUPLICATE_CAPTURE_NOTICE_TEMPLATE.format(
+                                            stream_id=frame.stream_id,
+                                            mad=mad,
+                                        )
                                     )
                     if elided_notice is not None:
                         if new_content is None:
@@ -35404,6 +35401,7 @@ class Session:
                     )
                 except TimeoutError:
                     sig.abort("in-turn keepalive timeout")
+                    self._in_turn_keepalive_pings_sent = max_pings
                     logger.info(
                         "in-turn cache keep-alive ping %d: timed out; stopping",
                         ping_idx + 1,
@@ -35413,6 +35411,7 @@ class Session:
                     if self._in_turn_keepalive_signal is sig:
                         self._in_turn_keepalive_signal = None
                 if usage is None:
+                    self._in_turn_keepalive_pings_sent = max_pings
                     logger.info(
                         "in-turn cache keep-alive ping %d: no usage reported; stopping",
                         ping_idx + 1,
@@ -35439,6 +35438,7 @@ class Session:
                     else:
                         inp = raw_inp + read + write
                 if inp <= 0:
+                    self._in_turn_keepalive_pings_sent = max_pings
                     logger.info(
                         "in-turn cache keep-alive ping %d: no usage reported; stopping",
                         ping_idx + 1,
@@ -35451,6 +35451,10 @@ class Session:
                     inp,
                 )
                 if read < inp * 0.5:
+                    # Exhaust the turn's keep-alive budget so a subsequent
+                    # sequential tool in this same turn never restarts the loop
+                    # and fires a second cold-write ping after 1.0 s.
+                    self._in_turn_keepalive_pings_sent = max_pings
                     logger.info(
                         "in-turn cache keep-alive ping %d: low cache read (%d/%d); stopping",
                         ping_idx + 1,
@@ -35465,6 +35469,7 @@ class Session:
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 - must never fail or delay the live tool turn
+            self._in_turn_keepalive_pings_sent = self._in_turn_keepalive_max_pings()
             logger.debug("in-turn cache keep-alive ping failed; stopping", exc_info=True)
         finally:
             if self._in_turn_keepalive_task is asyncio.current_task():

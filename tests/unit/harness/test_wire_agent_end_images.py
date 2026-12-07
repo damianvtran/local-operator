@@ -75,6 +75,10 @@ def test_200_image_agent_end_encodes_fast_under_budget_without_fallback_warning(
     """200 screenshots (~27 MB raw) strip before serialization in milliseconds,
     fit under the 256 KiB budget, preserve all receipts, never mutate input,
     and never trigger the oversized-string fallback."""
+    # Pre-warm lazy module imports outside the timed region so isolated ``-n 0``
+    # runs measure ``bound_agent_end_for_wire`` rather than cold import latency.
+    import local_operator.session.frontend_state  # noqa: F401
+
     payload = _visual_session_payload(turns=200, b64_chars_per_image=135_000)
     original_first_img = payload["messages"][2]["content"][1]["data"]
     assert len(original_first_img) == 135_000
@@ -118,6 +122,10 @@ def test_200_image_agent_end_strips_nested_mcp_server_result_and_heavy_text(
     """Nested MCP ``server_result`` camelCase ``mimeType`` image copies (~54 MB)
     and heavy tool text still bound cleanly under 256 KiB without triggering
     the oversized-string truncation warning."""
+    # Pre-warm lazy module imports outside the timed region so isolated ``-n 0``
+    # runs measure ``bound_agent_end_for_wire`` rather than cold import latency.
+    import local_operator.session.frontend_state  # noqa: F401
+
     # Case 1a: 50 turns with nested MCP server_result camelCase mimeType image copies
     # (~13.5 MB) fit straight under 256 KiB after image stripping so details survive
     # with both canonical and nested server_result placeholders intact.
