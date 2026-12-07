@@ -79,7 +79,7 @@ import uuid
 import weakref
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Sequence, cast
@@ -414,9 +414,9 @@ class PreauthLimiter:
 
     Lives beside the global ``_handshake_slots`` semaphore and is consulted BEFORE
     it, so one source is refused on its own budget before it can touch the shared
-    pool. Only the pre-auth phase is counted: a slot is released when the inbound
-    handshake thread ends, whether it became a link or not, so an established link
-    (and every outbound dial, which never passes the accept loop) is never charged.
+    pool. An in-flight unit lasts until the inbound handshake worker exits, or until
+    a verified invite redemption is covered by its own ceremony slot. Established
+    links (and outbound dials, which never pass the accept loop) are never charged.
 
     Thread-safe: ``admit`` runs on the carrier's accept thread, ``release`` on each
     handshake thread. ``_inflight`` holds only sources with a live pre-auth unit
@@ -6788,12 +6788,13 @@ class RelayServer:
         #: Serialises invite claim + mark, so two concurrent redemptions of one
         #: token cannot both pass the `minted` check.
         self._invite_lock = threading.Lock()
-        #: The pre-auth bound (see DEFAULT_MAX_HANDSHAKES): acquired BEFORE a
-        #: handshake thread exists and released by that thread on every exit path,
-        #: so the cap counts connections that have not authenticated. Bounded, not
-        #: plain: a release without an acquire is a bug this turns into a loud
-        #: ValueError rather than a cap that silently grows.
+        #: The aggregate worker bound (see DEFAULT_MAX_HANDSHAKES): acquired before
+        #: a handshake thread exists and held until it exits, even during pairing.
+        #: Bounded so an unmatched release is loud rather than growing the cap.
         self._handshake_slots = threading.BoundedSemaphore(max(1, self.settings.max_handshakes))
+        #: The source reservation belongs to this worker, not to the socket or its
+        #: claimed identity. Keep the carrier and worker entry points unchanged.
+        self._inbound_source_slot = threading.local()
         # ACTIVE handshakes, counted at the real acquire/release bracket so a
         # reload blocker can name "a handshake is mid-flight" honestly. A free
         # semaphore slot is NOT that fact (the bound can be idle with a peer
@@ -8504,8 +8505,8 @@ class RelayServer:
         # authenticated.
         #
         # Reserve the source first so one address cannot take the entire global
-        # pool. Both carriers use the same source accounting; established links
-        # have already left the pre-auth phase and do not hold either slot.
+        # pool in pre-auth. Both carriers use the same source accounting; established
+        # links have already left the handshake worker and do not hold either slot.
         source = preauth_source_key(addr)
         refusal = self._preauth.admit(source)
         if refusal:
@@ -8623,31 +8624,21 @@ class RelayServer:
         )
 
     def _handshake_inbound(self, sock: socket.socket, addr: Any) -> None:
-        """One accepted connection: take a pre-auth slot, give it back on EVERY exit.
-
-        The slot is released in a ``finally`` rather than at the end of the work
-        because the handshake below returns from a dozen places — three refusals,
-        a pair phase, a failed welcome write, an admitted link — and a cap that
-        leaked a slot on any of them would be a slower version of no cap at all.
-        """
+        """Run one accepted connection and return its worker permit on every exit."""
         try:
-            self._run_inbound_handshake(sock, addr)
+            with ExitStack() as source_slot:
+                # The worker and a verified ceremony can close this same lease;
+                # ExitStack drains its callback once, without refunding the attempt.
+                source_slot.callback(self._preauth.release, preauth_source_key(addr))
+                self._inbound_source_slot.held = source_slot
+                try:
+                    self._run_inbound_handshake(sock, addr)
+                finally:
+                    del self._inbound_source_slot.held
         finally:
-            # The per-source unit is released on the same bracket as the global
-            # slot, so it ends when the PRE-AUTH phase ends: an admitted link
-            # lives on in its own threads and is no longer charged to its source.
-            # Re-derived from ``addr`` (a pure function, so the same key admission
-            # charged) rather than passed in, keeping this method's ``(sock, addr)``
-            # signature that test doubles wrap.
-            #
-            # ORDER MATTERS: per-source BEFORE the global permit (PR #4290
-            # S60334-1). Released the other way round, the accept loop can win the
-            # freed permit for a new connection while this source's reservation is
-            # still counted, so reservations held could briefly exceed permits held
-            # and a source at its cap be refused for a slot it no longer occupies.
-            # This path and the thread-start rollback both release the source
-            # before making the global permit available again.
-            self._preauth.release(preauth_source_key(addr))
+            # ORDER MATTERS (PR #4290 S60334-1): the source lease is already
+            # closed before another worker can take this global permit. Reload
+            # still waits for the whole worker, including a parked ceremony.
             with self._handshakes_lock:
                 self._handshakes_active -= 1
             self._handshake_slots.release()
@@ -8756,6 +8747,7 @@ class RelayServer:
         #: handshake object to ask and the row must say so rather than crash the
         #: accept loop.
         handshake: Handshake | None = None
+        redeemed_source_slot: ExitStack | None = None
         try:
             ws.tune_tcp(sock)
             reader = wire.FrameReader(sock)
@@ -8866,6 +8858,11 @@ class RelayServer:
                         raise
                     mark_redeemed(joined, invite_id, device_id=handshake.peer_device_id)
                     store.save(joined, self.root)
+                if handshake.auth_verified:
+                    # Do not offer the lease to pairing until verification and the
+                    # durable redemption both succeeded. Standalone handshakes
+                    # that did not enter through the worker have no lease.
+                    redeemed_source_slot = getattr(self._inbound_source_slot, "held", None)
             stage = "establish"
             result = handshake.establish()
         except MeshRefusal as refusal:
@@ -8986,7 +8983,9 @@ class RelayServer:
             _close_quietly(sock)
             return
         if result.phase == "pair":
-            self._run_pair_listener(sock, handshake, result, peer_addr)
+            self._run_pair_listener(
+                sock, handshake, result, peer_addr, redeemed_source_slot=redeemed_source_slot
+            )
             return
         self.register_link(sock, handshake, result, peer_addr, reader=reader)
 
@@ -15175,7 +15174,13 @@ class RelayServer:
         return answer in ("y", "yes")
 
     def _run_pair_listener(
-        self, sock: socket.socket, handshake: Handshake, result: Any, peer_addr: str
+        self,
+        sock: socket.socket,
+        handshake: Handshake,
+        result: Any,
+        peer_addr: str,
+        *,
+        redeemed_source_slot: ExitStack | None = None,
     ) -> None:
         """The inviter's half of the human step, then admission.
 
@@ -15244,6 +15249,10 @@ class RelayServer:
                     "the inviting device is already handling as many pairings as it allows "
                     "at once; nothing was spent — try again in a minute with the same token",
                 )
+            if redeemed_source_slot is not None:
+                # Reclassify only source occupancy now that both proofs are in
+                # hand. The aggregate permit and reload blocker stay with the worker.
+                redeemed_source_slot.close()
             # THE SHARE LIST IS THE FIRST SEALED RECORD (§2.3): sent before anything
             # waits on a human, so both ends can show the same list before either
             # person commits. Inside this try on purpose — a socket that dies sending
@@ -15652,8 +15661,11 @@ class RelayServer:
             # (S-R1-3): the refusal handler above may already have released the invite,
             # so a new ceremony can have parked the same key by the time this runs.
             if holds_slot:
-                self._clear_ceremony(result.network_id, invite_id, ceremony)
-                self._free_pair_slot()
+                try:
+                    self._clear_ceremony(result.network_id, invite_id, ceremony)
+                finally:
+                    # A store failure must not leak a parked-ceremony slot.
+                    self._free_pair_slot()
 
     def _take_pair_slot(self) -> bool:
         """Reserve one parked-ceremony slot; ``False`` when the cap is reached."""
