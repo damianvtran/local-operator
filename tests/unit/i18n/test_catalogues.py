@@ -129,6 +129,9 @@ def test_shipped_wire_namespaces_exist() -> None:
         # Account-routing policy copy is an approved English-only child, not
         # an edit to the already-audited wire.settings or translated ledgers.
         "wire.settings.account_policy",
+        # Only the two new relay controls are here; existing settings copy
+        # keeps the audited parent catalogue and its own message IDs.
+        "wire.settings.network_preauth",
         "wire.slash",
         # The Library slice's two slash doors (`/library`, `/librarian`)
         # resolve through this English-only CHILD of `wire.slash`, the
@@ -255,6 +258,7 @@ def test_shipped_wire_namespaces_exist() -> None:
     # below still reject undeclared additions, removals and emptied namespaces.
     assert catalogues.load_catalogue("en", "wire.settings.hub_defaults") != {}
     assert catalogues.load_catalogue("en", "wire.settings.account_policy") != {}
+    assert catalogues.load_catalogue("en", "wire.settings.network_preauth") != {}
     assert catalogues.load_catalogue("en", "wire.teams.effective") != {}
     assert catalogues.load_catalogue("en", "wire.slash") != {}
     assert catalogues.load_catalogue("en", "wire.slash.library") != {}

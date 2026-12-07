@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "es",
   "namespace": "wire.settings",
-  "history_sha256": "67b9163d860df0eb26be532d2aa9f9cd7847b92290e8d7a9b7e5c9884708ed6e",
+  "history_sha256": "ab4edbd6d6577f8c78c706d3283e75fd1a02059ed23122851cd1caf8929be3e5",
   "entries": [
     {
       "locale": "es",
@@ -7725,6 +7725,28 @@
         ]
       },
       "note": "Independent repair audit for PR #4290. Inspected actual target and English file bytes, locale style/glossary and adjacent usage. No ICU arguments, plurality, markup, skeletons or bidi controls in the audited strings; all are NFC. Used the production tr_record resolver with matching source-locale provenance and Rich wrapping / repo label truncation, with English control. No live UI frame, terminal font shaping or new RTL pass (all changed locales are LTR). Earlier out-of-delta findings were not reopened or re-audited. network_first_byte_timeout_s.label: Tiempo límite del primer byte preserves the first-byte deadline and matches the help and nearby timeout labels. Rich cell_len is exactly 29 (old 32; English 18); truncate_cells at the settings-view budget of 29 returns the full text."
+    },
+    {
+      "locale": "es",
+      "namespace": "wire.settings",
+      "source_sha256": "c515e528ce6932243edaf407642cd3ff581189714410d7111f9adc8b4bd63add",
+      "context_sha256": "8ae319470f58210c1917333219389d1fd81e4fc6951d3db5fbccadc8ebc53c1b",
+      "target_sha256": "3674c399002423b7d6b03dfd8bdb685d57857328d5bed74cc89182f9c1a41d97",
+      "translator": {
+        "agent": "no new translation; restored byte-for-byte to origin/main (prior passed 2026-11-25 r2 receipt, PR #4569 implementer)",
+        "model": null,
+        "date": "2026-11-25"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (lopdev team, conversation fa616909-b133-4d71-a3df-f7e04371851a)",
+        "model": "Gemini 4 Neon (XHigh)",
+        "date": "2026-12-07",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "PR #4290 hash-convergence receipt (not a new linguistic audit): en and target wire.settings.json verified byte-identical to origin/main (matching main's passed 2026-11-25 r2 receipt) after splitting pre-auth keys into wire.settings.network_preauth."
     }
   ]
 }

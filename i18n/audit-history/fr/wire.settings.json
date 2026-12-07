@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "fr",
   "namespace": "wire.settings",
-  "history_sha256": "1807fd3d6c4c00fda3652a58561e29c3e5d12561891d84fa85acec07877a7537",
+  "history_sha256": "4301ebf4647d17bd6618065f6b0ffaac68bf84b9fb094edc4dc7115b4e2a5139",
   "entries": [
     {
       "locale": "fr",
@@ -7820,6 +7820,28 @@
         ]
       },
       "note": "Independent repair audit for PR #4290. Inspected actual target and English file bytes, locale style/glossary and adjacent usage. No ICU arguments, plurality, markup, skeletons or bidi controls in the audited strings; all are NFC. Used the production tr_record resolver with matching source-locale provenance and Rich wrapping / repo label truncation, with English control. No live UI frame, terminal font shaping or new RTL pass (all changed locales are LTR). Earlier out-of-delta findings were not reopened or re-audited. network_max_handshakes_per_source.help: Preserves the unauthenticated per-address cap and close-on-accept without a reply frame, using the same vocabulary as the adjacent general cap. U+202F before semicolon, matching the French prose rule and sibling. 255 cells vs English 191; unchanged width from wave 1, and no loss in the 60-cell wrapping probe. Longer than English but no new fit regression or key-specific cap."
+    },
+    {
+      "locale": "fr",
+      "namespace": "wire.settings",
+      "source_sha256": "c515e528ce6932243edaf407642cd3ff581189714410d7111f9adc8b4bd63add",
+      "context_sha256": "8ae319470f58210c1917333219389d1fd81e4fc6951d3db5fbccadc8ebc53c1b",
+      "target_sha256": "1326b8c04002cfbdc5fd5dc5e1b385c725eb506302f2eb45aa0b268207e1d523",
+      "translator": {
+        "agent": "no new translation; restored byte-for-byte to origin/main (prior passed 2026-11-25 r2 receipt, PR #4569 implementer)",
+        "model": null,
+        "date": "2026-11-25"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (lopdev team, conversation fa616909-b133-4d71-a3df-f7e04371851a)",
+        "model": "Gemini 4 Neon (XHigh)",
+        "date": "2026-12-07",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "PR #4290 hash-convergence receipt (not a new linguistic audit): en and target wire.settings.json verified byte-identical to origin/main (matching main's passed 2026-11-25 r2 receipt) after splitting pre-auth keys into wire.settings.network_preauth."
     }
   ]
 }

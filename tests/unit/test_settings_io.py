@@ -3213,6 +3213,33 @@ class TestConfigEditQualifiesALoosening:
         assert "Running sessions are unchanged" not in out, out
 
 
+@pytest.mark.parametrize(
+    ("key", "default", "valid", "invalid"),
+    [
+        ("network.max_handshakes_per_source", 3, (1, 1024), (0, 1025, 1.5)),
+        ("network.first_byte_timeout_s", 2.0, (0.0, 60.0), (-0.1, 60.1, math.inf)),
+    ],
+)
+def test_network_preauth_settings_keep_their_write_bounds(
+    manager: ConfigManager,
+    key: str,
+    default: int | float,
+    valid: tuple[int | float, ...],
+    invalid: tuple[int | float, ...],
+) -> None:
+    row = settings_io.BY_KEY[key]
+    assert settings_io.read_setting(manager, row) == default
+    for value in valid:
+        settings_io.write_setting(manager, row, value, notify=False)
+        manager.reload()
+        assert settings_io.read_setting(manager, row) == value
+    for value in invalid:
+        with pytest.raises(ValueError):
+            settings_io.write_setting(manager, row, value, notify=False)
+        manager.reload()
+        assert settings_io.read_setting(manager, row) == valid[-1]
+
+
 class TestRegistryLocaleResolution:
     """Carried settings follow the live locale; English-only children do not."""
 

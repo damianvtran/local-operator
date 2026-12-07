@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ur",
   "namespace": "wire.settings",
-  "history_sha256": "1bbd18b02e1826078f7ba7c4ecd3075f25d4af871bcbafab05aa5274e1b55733",
+  "history_sha256": "c2482ec429e7482fa66e046959f02cd6664b2412f5d2aa1cd38c5c19ae8f0e7d",
   "entries": [
     {
       "locale": "ur",
@@ -7954,6 +7954,28 @@
       ],
       "status": "passed",
       "note": "Wave 1 of the independent consolidated seven-locale audit for the convergence of PR #4290 (fix/relay-preauth-limits) onto main: worktree commit 8c1bd89e2f0f21f4095c4a430aa7b3460a483dc6 (parents bc65158b0e53 PR tip, 08a1f504d3d1 main). The merge joined two English versions of this namespace (PR en 34b0fca0cc47, 887 keys; main en c515e528ce69, 919 keys) into en 437137f0e251 (923 keys), which no earlier row of this history covers. Delta against the main-stream row (c515e528ce69, r2): the 4 PR keys network_first_byte_timeout_s.{label,help} and network_max_handshakes_per_source.{label,help}. Delta against the PR-stream row (34b0fca0cc47, pr4290-r1): 36 keys added and 4 English values changed on main. All 44 rows of the union were read in this locale against the merged English, the context sidecar, i18n/glossary.md, i18n/style-guides/ur.md and the namespace's own usage. NOT re-read: the other 879 keys. They, and the 40 main-stream delta keys, are byte-identical in English and in ur to main 08a1f504d3d1, whose ur file is the target_sha256 c1b0dbfdeff9 of the passed c515e528ce69 row; the 4 PR keys are byte-identical to the PR tip (target 5d1a0b030d77 of the passed pr4290-r1 row). That carry is a mechanical comparison, not a new linguistic audit of those rows. Mechanical, all 923 keys: key set equals en; ICU argument names equal en (none in the 44 delta rows); NFC; no bidi or zero-width controls; digits, ~ paths and Latin tokens (MCP, JSON, URL, AWS_REGION, ambient, prose-links, strip-links, node_modules, PATH) byte-identical in the delta rows. Rendered: the 4 PR keys were resolved through local_operator.i18n.text.tr_record('wire.settings') with this locale active (source_locale=ur) and the two labels put through settings_view.truncate_cells at the 29-cell _LABEL_BUDGET; widths by rich.cells.cell_len. The pr4290-r1 row of this history passed network_max_handshakes_per_source.help after that same auditor (session 47bf41818827) rewrote it in commit 6ce06575def; this is the first read of those bytes by someone who did not write them, and the row reads clean. Verdict passed: no blocker or major; minors carry recommended strings in finding_rows and were not applied by the auditor (applying them changes target_sha256 without voiding this pass; a changed source_sha256 does). Translator model for the PR keys is not recorded in the PR, its commits or the brief, so it is left null rather than inferred; same-model-family overlap with the translator can therefore be neither confirmed nor excluded. No second independent audit, native-speaker review or rendered TUI/web frame is claimed; RTL was checked in logical order only, not on a bidi-rendering surface."
+    },
+    {
+      "locale": "ur",
+      "namespace": "wire.settings",
+      "source_sha256": "c515e528ce6932243edaf407642cd3ff581189714410d7111f9adc8b4bd63add",
+      "context_sha256": "8ae319470f58210c1917333219389d1fd81e4fc6951d3db5fbccadc8ebc53c1b",
+      "target_sha256": "c1b0dbfdeff900e3a635091de201aea504904f0512cfe45ecf956ccd586d3702",
+      "translator": {
+        "agent": "no new translation; restored byte-for-byte to origin/main (prior passed 2026-11-25 r2 receipt, PR #4569 implementer)",
+        "model": null,
+        "date": "2026-11-25"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (lopdev team, conversation fa616909-b133-4d71-a3df-f7e04371851a)",
+        "model": "Gemini 4 Neon (XHigh)",
+        "date": "2026-12-07",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "PR #4290 hash-convergence receipt (not a new linguistic audit): en and target wire.settings.json verified byte-identical to origin/main (matching main's passed 2026-11-25 r2 receipt) after splitting pre-auth keys into wire.settings.network_preauth."
     }
   ]
 }

@@ -1,0 +1,6 @@
+{
+  "wire.settings.network_preauth.first_byte_timeout_s.help": "新连接在被关闭前可以保持静默的秒数。计入握手时间上限内，不会额外累加。设为0则关闭此超时。",
+  "wire.settings.network_preauth.first_byte_timeout_s.label": "首字节超时",
+  "wire.settings.network_preauth.max_handshakes_per_source.help": "单个地址同时可持有的未认证连接数。始终低于并发握手数上限，以免单个地址将其占满；超过此上限的连接在accept时即被丢弃，不回任何应答帧。",
+  "wire.settings.network_preauth.max_handshakes_per_source.label": "单来源握手数"
+}

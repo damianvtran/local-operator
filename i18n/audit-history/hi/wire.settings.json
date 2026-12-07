@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "hi",
   "namespace": "wire.settings",
-  "history_sha256": "82374a6e146508e06d44bc2246cb027bb0ec5a547e659e1e6f0b4fde11ffd595",
+  "history_sha256": "7d60a1370e1528ef3884d643e6b73eb2808a3634ba97945484bc452f8977965d",
   "entries": [
     {
       "locale": "hi",
@@ -7880,6 +7880,28 @@
         ]
       },
       "note": "Independent repair audit for PR #4290. Inspected actual target and English file bytes, locale style/glossary and adjacent usage. No ICU arguments, plurality, markup, skeletons or bidi controls in the audited strings; all are NFC. Used the production tr_record resolver with matching source-locale provenance and Rich wrapping / repo label truncation, with English control. No live UI frame, terminal font shaping or new RTL pass (all changed locales are LTR). Earlier out-of-delta findings were not reopened or re-audited. network_max_handshakes_per_source.help: Preserves the per-address unauthenticated concurrent cap, its relation to the relay-wide cap, and immediate close on accept without a reply frame. Uses the same idiomatic closing clause as network_max_handshakes.help. 158 cells vs English 191; wrapped intact at 60 cells. network_first_byte_timeout_s.label: पहले बाइट का टाइमआउट distinguishes this timeout from the handshake time limit in the help and uses the same loan as nearby timeout labels. 16 cells, unchanged by truncate_cells at 29."
+    },
+    {
+      "locale": "hi",
+      "namespace": "wire.settings",
+      "source_sha256": "c515e528ce6932243edaf407642cd3ff581189714410d7111f9adc8b4bd63add",
+      "context_sha256": "8ae319470f58210c1917333219389d1fd81e4fc6951d3db5fbccadc8ebc53c1b",
+      "target_sha256": "d47d58b11e42c42f924aefc63f3e248191fb6422d7020ca38b57181e4efc5270",
+      "translator": {
+        "agent": "no new translation; restored byte-for-byte to origin/main (prior passed 2026-11-25 r2 receipt, PR #4569 implementer)",
+        "model": null,
+        "date": "2026-11-25"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (lopdev team, conversation fa616909-b133-4d71-a3df-f7e04371851a)",
+        "model": "Gemini 4 Neon (XHigh)",
+        "date": "2026-12-07",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "PR #4290 hash-convergence receipt (not a new linguistic audit): en and target wire.settings.json verified byte-identical to origin/main (matching main's passed 2026-11-25 r2 receipt) after splitting pre-auth keys into wire.settings.network_preauth."
     }
   ]
 }
