@@ -3775,14 +3775,22 @@ class FailoverRouteState:
     primary_retry_at_ms: int = 0
     on_settle: RouteSettleHandler | None = None
     #: Set when the pin was placed by a QUOTA verdict (the usage-aware
-    #: preflight), not a transport failure. Quota resets on a schedule the
-    #: usage endpoint can answer definitively, so a quota pin is re-probed at
-    #: every message boundary regardless of ``primary_retry_at_ms`` — a
-    #: cooldown sized to a 24h advertised reset would otherwise glue the
-    #: session to a fallback for a day after the primary's 5-hour window
-    #: (where the account reports one) reopened. Transport pins keep the
-    #: cooldown: their recovery is not cheaply observable.
+    #: preflight or a quota-class failover), not a transport failure. When
+    #: ``retry.usageAwareFallback`` is true, the usage endpoint can answer
+    #: quota resets definitively, so a quota pin is re-probed at every message
+    #: boundary regardless of ``primary_retry_at_ms`` — a cooldown sized to a
+    #: 24h advertised reset would otherwise glue the session to a fallback for
+    #: a day after the primary's 5-hour window (where the account reports one)
+    #: reopened. When ``retry.usageAwareFallback`` is false (no live usage
+    #: probe), and for transport pins, ``primary_retry_at_ms`` stays in effect.
     quota_pinned: bool = False
+    #: One-shot flag set by boundary preflight when the primary looks eligible
+    #: to retry while a fallback is still pinned. Keeping ``active`` intact
+    #: until the primary actually completes a non-error stream prevents
+    #: premature ``on_settle(None)`` / ``session_model_switch`` churn when the
+    #: primary still fails (clock skew, stale usage cache, 429, or 5xx).
+    primary_probe_pending: bool = False
+    primary_probe_reason: str = "primary model recovered"
     #: The selector a CHILD was launched on when the launch resolved an
     #: explicit model (a role tier, or a resumed child's recorded tier) —
     #: ``None`` on every parent session and every inherit-child, which is the
@@ -3845,6 +3853,53 @@ class FailoverRouteState:
         else:
             self.fast_refused.discard(selector)
 
+    def schedule_primary_probe(self, reason: str = "primary model recovered") -> bool:
+        """Arm a one-shot primary probe for the next stream walk without settling.
+
+        Returns ``False`` when no fallback is pinned. Leaves ``active``,
+        ``primary_retry_at_ms``, and ``quota_pinned`` untouched and does NOT
+        fire ``on_settle``: the primary earns the recovery transition only once
+        it serves a non-error response.
+        """
+        if self.active is None:
+            return False
+        self.primary_probe_pending = True
+        self.primary_probe_reason = reason or "primary model recovered"
+        return True
+
+    def consume_primary_probe(self) -> str | None:
+        """Consume a pending primary probe, returning its settle reason."""
+        if not self.primary_probe_pending:
+            return None
+        reason = self.primary_probe_reason
+        self.primary_probe_pending = False
+        self.primary_probe_reason = "primary model recovered"
+        return reason
+
+    def cancel_primary_probe(self) -> None:
+        """Clear any pending primary probe without changing the active route."""
+        self.primary_probe_pending = False
+        self.primary_probe_reason = "primary model recovered"
+
+    def rearm_primary_cooldown(
+        self,
+        cooldown_ms: int,
+        *,
+        quota: bool = False,
+        now_ms: int | None = None,
+    ) -> None:
+        """Extend ``primary_retry_at_ms`` after a primary probe failed again.
+
+        Ordinary sticky fallback traffic enters :meth:`activate` with
+        ``self.active == target`` and intentionally never bumps the deadline so
+        cooldowns cannot become a sliding window. Call this ONLY when a primary
+        probe was actually attempted and failed.
+        """
+        if cooldown_ms > 0:
+            now = int(time.time() * 1000) if now_ms is None else now_ms
+            self.primary_retry_at_ms = max(self.primary_retry_at_ms, now + cooldown_ms)
+        self.quota_pinned = self.quota_pinned or quota
+
     async def activate(
         self,
         target: FallbackTarget,
@@ -3853,6 +3908,10 @@ class FailoverRouteState:
         cooldown_ms: int = 0,
         quota: bool = False,
     ) -> None:
+        # Cancel any pending boot/boundary probe even when re-confirming the
+        # already-active fallback so a stale probe cannot linger after a fresh
+        # depleted/failure verdict.
+        self.cancel_primary_probe()
         if self.active == target:
             # Already on this route: nothing changed, so nothing is re-armed.
             # The cooldown MUST NOT be bumped here. `stream_with_failover`
@@ -3924,6 +3983,7 @@ class FailoverRouteState:
         self.active = None
         self.primary_retry_at_ms = 0
         self.quota_pinned = False
+        self.cancel_primary_probe()
 
     async def clear_settled(self, reason: str) -> None:
         """Return the route to the primary and NOTIFY ``on_settle``.
@@ -4964,8 +5024,25 @@ async def _stream_with_failover_events(
     # strict pin's cross-vendor exclusions are already applied by construction
     # above, so the sweep cannot be a back door around the pin policy.
     full_targets = list(targets)
-    if route_state is not None and route_state.active in targets:
-        targets = targets[targets.index(route_state.active) :]
+    probing_primary = False
+    probe_reason = "primary model recovered"
+    if route_state is not None:
+        consumed_probe = route_state.consume_primary_probe()
+        if route_state.active in targets:
+            active_idx = targets.index(route_state.active)
+            if consumed_probe is not None:
+                probing_primary = True
+                probe_reason = consumed_probe
+                if active_idx > 0:
+                    # Probe the primary first; if it still fails, resume the
+                    # already-settled fallback directly without churning
+                    # through intermediate hops above the pin. ``full_targets``
+                    # still keeps them for the loop-back sweep if active fails.
+                    targets = [primary_target, *targets[active_idx:]]
+            else:
+                targets = targets[active_idx:]
+        elif consumed_probe is not None:
+            probe_reason = consumed_probe
 
     reported: ProviderError | None = None
     reported_score = -1
@@ -5515,12 +5592,13 @@ async def _stream_with_failover_events(
                 # ``is_model_routing_flap``). Recorded for isolated errands too;
                 # a naming call's 200 is exactly as much proof the id exists.
                 note_selector_served(spec)
-                if route_state is not None and target == primary_target:
+                if route_state is not None and target == primary_target and not failed_terminal:
                     # Settled, not silent: while a fallback was pinned the front
                     # end has been displaying THAT model, so the primary serving
-                    # again is exactly the edge its display needs. A no-op when
-                    # nothing was pinned (see `clear_settled`).
-                    await route_state.clear_settled("primary model recovered")
+                    # again is exactly the edge its display needs. An error
+                    # StreamEndEvent is not recovery and keeps the pin intact.
+                    # A no-op when nothing was pinned (see `clear_settled`).
+                    await route_state.clear_settled(probe_reason)
                 if route_state is not None:
                     # Serving a request is the affirmative signal that ends a
                     # bench: whatever exhausted this target's provider has
@@ -6119,6 +6197,21 @@ async def _stream_with_failover_events(
                 return
 
         # Provider exhausted — walk on to the next fallback selector.
+
+        if route_state is not None and target == primary_target and probing_primary:
+            # The boundary probe failed again. Re-arm ``primary_retry_at_ms``
+            # here because resuming the already-pinned fallback below hits
+            # ``activate``'s ``self.active == target`` fast path (zero route
+            # churn, zero settle edge, and deliberately no cooldown bump).
+            probe_cooldown_ms = max(
+                60_000,
+                target_retry_after_ms,
+                (reported.retry_after_ms or 0) if reported else 0,
+            )
+            route_state.rearm_primary_cooldown(
+                probe_cooldown_ms,
+                quota=reported is not None and reported.kind == "quota",
+            )
 
         if route_state is not None and target != primary_target:
             # Bench the exhausted fallback so the next message boundary does
