@@ -6603,82 +6603,86 @@ async def test_aida_scoped_fable_depletion_does_not_sawtooth_and_recovers_on_res
         account_preflight_key,
     )
 
-    store = AuthStore(tmp_path / "auth.db")
-    acc_a = store.upsert_credential("anthropic", _oauth("oauth-a", "account-a"))
-    acc_b = store.upsert_credential("anthropic", _oauth("oauth-b", "account-b"))
-    store.upsert_credential("openai", {"key": "sk-openai", "source": "login"})
-
-    cache = UsageCacheStore(tmp_path / "usage_cache.db")
-    monkeypatch.setattr(store, "_usage_cache_store", lambda: cache)
-
-    def _seed_fable(resets_at_ms: int) -> None:
-        now_ms = int(time.time() * 1000)
-        for row, seven_day in ((acc_a, 0.53), (acc_b, 0.81)):
-            report = UsageReport(
-                provider="anthropic",
-                fetched_at=now_ms,
-                limits=[
-                    UsageLimit(
-                        id="anthropic:5h",
-                        label="5 hour",
-                        amount=UsageAmount(used_fraction=0.20, unit="percent"),
-                        shared=True,
-                        resets_at_ms=now_ms + 3 * 3600 * 1000,
-                    ),
-                    UsageLimit(
-                        id="anthropic:7d",
-                        label="7 day",
-                        amount=UsageAmount(used_fraction=seven_day, unit="percent"),
-                        shared=True,
-                        resets_at_ms=now_ms + 48 * 3600 * 1000,
-                    ),
-                    UsageLimit(
-                        id="anthropic:7d:fable",
-                        label="7 day (Fable)",
-                        amount=UsageAmount(used_fraction=1.0, unit="percent"),
-                        tier="fable",
-                        resets_at_ms=resets_at_ms,
-                    ),
-                ],
-            )
-            identity = row.data.get("email") or row.data["account_id"]
-            key = account_preflight_key("anthropic", identity)
-            cache.set(key, "anthropic", [report], expires_at_ms=now_ms + 60_000)
-
-    _seed_fable(int(time.time() * 1000) + 16 * 3600 * 1000)
-
-    stream = create_stream_fn(
-        store,
-        {
-            "retry": {
-                "usageAwareFallback": False,
-                "baseDelayMs": 1,
-                "maxRetries": 0,
-                "fallbackChains": {
-                    "anthropic/claude-fable-5-2": [
-                        {"provider": "openai", "model": "gpt-6.2-sol", "effort": "xhigh"}
-                    ]
-                },
-            }
-        },
-        session_id="session-aida-repro",
-    )
-    stream._usage_cache = cache
-
-    edges: list[tuple[Any, str]] = []
-    notices: list[str] = []
-    called: list[str] = []
-    stream.set_route_handler(lambda target, reason: edges.append((target, reason)))
-    stream.set_notice_handler(lambda text, kind: notices.append(f"{kind}:{text}"))
-
-    class _RecordingClient:
-        async def stream(self, req: ChatRequest, _key: str | None, **_kwargs: Any):
-            called.append(f"{req.model.provider}/{req.model.model_id}")
-            yield StreamEndEvent(stop_reason="stop", usage=Usage())
-
-    stream._client_for = lambda _spec: _RecordingClient()  # type: ignore[method-assign]
-    fable = ModelSpec(provider="anthropic", model_id="claude-fable-5-2")
+    store: AuthStore | None = None
+    cache: UsageCacheStore | None = None
+    stream: SessionStreamFn | None = None
     try:
+        store = AuthStore(tmp_path / "auth.db")
+        acc_a = store.upsert_credential("anthropic", _oauth("oauth-a", "account-a"))
+        acc_b = store.upsert_credential("anthropic", _oauth("oauth-b", "account-b"))
+        store.upsert_credential("openai", {"key": "sk-openai", "source": "login"})
+
+        cache = UsageCacheStore(tmp_path / "usage_cache.db")
+        monkeypatch.setattr(store, "_usage_cache_store", lambda: cache)
+
+        def _seed_fable(resets_at_ms: int) -> None:
+            assert cache is not None
+            now_ms = int(time.time() * 1000)
+            for row, seven_day in ((acc_a, 0.53), (acc_b, 0.81)):
+                report = UsageReport(
+                    provider="anthropic",
+                    fetched_at=now_ms,
+                    limits=[
+                        UsageLimit(
+                            id="anthropic:5h",
+                            label="5 hour",
+                            amount=UsageAmount(used_fraction=0.20, unit="percent"),
+                            shared=True,
+                            resets_at_ms=now_ms + 3 * 3600 * 1000,
+                        ),
+                        UsageLimit(
+                            id="anthropic:7d",
+                            label="7 day",
+                            amount=UsageAmount(used_fraction=seven_day, unit="percent"),
+                            shared=True,
+                            resets_at_ms=now_ms + 48 * 3600 * 1000,
+                        ),
+                        UsageLimit(
+                            id="anthropic:7d:fable",
+                            label="7 day (Fable)",
+                            amount=UsageAmount(used_fraction=1.0, unit="percent"),
+                            tier="fable",
+                            resets_at_ms=resets_at_ms,
+                        ),
+                    ],
+                )
+                identity = row.data.get("email") or row.data["account_id"]
+                key = account_preflight_key("anthropic", identity)
+                cache.set(key, "anthropic", [report], expires_at_ms=now_ms + 60_000)
+
+        _seed_fable(int(time.time() * 1000) + 16 * 3600 * 1000)
+
+        stream = create_stream_fn(
+            store,
+            {
+                "retry": {
+                    "usageAwareFallback": False,
+                    "baseDelayMs": 1,
+                    "maxRetries": 0,
+                    "fallbackChains": {
+                        "anthropic/claude-fable-5-2": [
+                            {"provider": "openai", "model": "gpt-6.2-sol", "effort": "xhigh"}
+                        ]
+                    },
+                }
+            },
+            session_id="session-aida-repro",
+        )
+        stream._usage_cache = cache
+
+        edges: list[tuple[Any, str]] = []
+        notices: list[str] = []
+        called: list[str] = []
+        stream.set_route_handler(lambda target, reason: edges.append((target, reason)))
+        stream.set_notice_handler(lambda text, kind: notices.append(f"{kind}:{text}"))
+
+        class _RecordingClient:
+            async def stream(self, req: ChatRequest, _key: str | None, **_kwargs: Any):
+                called.append(f"{req.model.provider}/{req.model.model_id}")
+                yield StreamEndEvent(stop_reason="stop", usage=Usage())
+
+        stream._client_for = lambda _spec: _RecordingClient()  # type: ignore[method-assign]
+        fable = ModelSpec(provider="anthropic", model_id="claude-fable-5-2")
         # First turn fails over from depleted Fable to openai/gpt-6.2-sol (xhigh).
         stream.begin_message()
         async for _ in stream(ChatRequest(model=fable, messages=[Message.user("turn 0")]), None):
@@ -6735,8 +6739,12 @@ async def test_aida_scoped_fable_depletion_does_not_sawtooth_and_recovers_on_res
         assert edges == [(None, "primary model recovered")]
         assert sum("back to anthropic/claude-fable-5-2" in notice for notice in notices) == 1
     finally:
-        await stream.close()
-        store.close()
+        if stream is not None:
+            await stream.close()
+        if cache is not None:
+            cache.close()
+        if store is not None:
+            store.close()
 
 
 @pytest.mark.asyncio
@@ -6860,58 +6868,64 @@ async def test_stale_primary_probe_cancelled_on_auth_loss_restore_and_no_fallbac
 ) -> None:
     """A pending primary probe is cleared when auth disappears, when a pin is
     restored, or when ``usageAwareFallback: true`` hits depletion with no fallback."""
-    store = AuthStore(tmp_path / "auth.db")
-    row = store.upsert_credential("anthropic", _oauth("oauth-a", "account-a"))
-    model = ModelSpec(provider="anthropic", model_id="claude-fable-5-2")
-
-    # 1. usageAwareFallback=False: auth vanishes before the stream runs.
-    stream_off = create_stream_fn(
-        store,
-        {"retry": {"usageAwareFallback": False}},
-        session_id="session-cancel-off",
-    )
-    stream_off._primary_selector = "anthropic/claude-fable-5-2"
-    stream_off._route_state.active = FallbackTarget("openai/gpt-6.2-sol")
-    stream_off._route_state.quota_pinned = True
-    assert stream_off._route_state.schedule_primary_probe("primary model recovered") is True
-
-    # restore_fallback resets quota_pinned and drops any stale pending probe.
-    stream_off.restore_fallback("openai/gpt-6.2-sol", None, "anthropic/claude-fable-5-2")
-    assert stream_off._route_state.quota_pinned is False
-    assert stream_off._route_state.primary_probe_pending is False
-
-    # Re-arm probe, then block the model family and run preflight past cooldown.
-    stream_off._route_state.primary_retry_at_ms = 0
-    stream_off._usage_checked_at = 0.0
-    stream_off._route_state.schedule_primary_probe("primary model recovered")
-    store.block_credential(row.id, "anthropic", block_scope="model:fable", block_ms=600_000)
-    stream_off.begin_message()
-    await stream_off.preflight_usage(model)
-    assert stream_off._route_state.primary_probe_pending is False
-
-    # 2. usageAwareFallback=True: depleted with no configured fallback cancels stale probe.
-    stream_on = create_stream_fn(
-        store,
-        {"retry": {"usageAwareFallback": True, "fallbackChains": {"default": []}}},
-        session_id="session-cancel-on",
-    )
-    stream_on._primary_selector = "anthropic/claude-fable-5-2"
-    stream_on._route_state.active = FallbackTarget("openai/gpt-6.2-sol")
-    stream_on._route_state.quota_pinned = True
-    stream_on._route_state.schedule_primary_probe("primary model recovered")
-
-    async def _still_depleted(*_args: Any, **_kwargs: Any) -> UsageReport:
-        return _fable_report(100.0, 100.0, 100.0)
-
+    store: AuthStore | None = None
+    stream_off: SessionStreamFn | None = None
+    stream_on: SessionStreamFn | None = None
     try:
+        store = AuthStore(tmp_path / "auth.db")
+        row = store.upsert_credential("anthropic", _oauth("oauth-a", "account-a"))
+        model = ModelSpec(provider="anthropic", model_id="claude-fable-5-2")
+
+        # 1. usageAwareFallback=False: auth vanishes before the stream runs.
+        stream_off = create_stream_fn(
+            store,
+            {"retry": {"usageAwareFallback": False}},
+            session_id="session-cancel-off",
+        )
+        stream_off._primary_selector = "anthropic/claude-fable-5-2"
+        stream_off._route_state.active = FallbackTarget("openai/gpt-6.2-sol")
+        stream_off._route_state.quota_pinned = True
+        assert stream_off._route_state.schedule_primary_probe("primary model recovered") is True
+
+        # restore_fallback resets quota_pinned and drops any stale pending probe.
+        stream_off.restore_fallback("openai/gpt-6.2-sol", None, "anthropic/claude-fable-5-2")
+        assert stream_off._route_state.quota_pinned is False
+        assert stream_off._route_state.primary_probe_pending is False
+
+        # Re-arm probe, then block the model family and run preflight past cooldown.
+        stream_off._route_state.primary_retry_at_ms = 0
+        stream_off._usage_checked_at = 0.0
+        stream_off._route_state.schedule_primary_probe("primary model recovered")
+        store.block_credential(row.id, "anthropic", block_scope="model:fable", block_ms=600_000)
+        stream_off.begin_message()
+        await stream_off.preflight_usage(model)
+        assert stream_off._route_state.primary_probe_pending is False
+
+        # 2. usageAwareFallback=True: depleted with no configured fallback cancels stale probe.
+        stream_on = create_stream_fn(
+            store,
+            {"retry": {"usageAwareFallback": True, "fallbackChains": {"default": []}}},
+            session_id="session-cancel-on",
+        )
+        stream_on._primary_selector = "anthropic/claude-fable-5-2"
+        stream_on._route_state.active = FallbackTarget("openai/gpt-6.2-sol")
+        stream_on._route_state.quota_pinned = True
+        stream_on._route_state.schedule_primary_probe("primary model recovered")
+
+        async def _still_depleted(*_args: Any, **_kwargs: Any) -> UsageReport:
+            return _fable_report(100.0, 100.0, 100.0)
+
         with patch("local_operator.providers.usage.fetch_usage", side_effect=_still_depleted):
             stream_on.begin_message()
             await stream_on.preflight_usage(model)
         assert stream_on._route_state.primary_probe_pending is False
     finally:
-        await stream_off.close()
-        await stream_on.close()
-        store.close()
+        if stream_off is not None:
+            await stream_off.close()
+        if stream_on is not None:
+            await stream_on.close()
+        if store is not None:
+            store.close()
 
 
 @pytest.mark.asyncio
@@ -7004,3 +7018,79 @@ async def test_recovered_account_and_tier_spent_branches_probe_then_settle(tmp_p
     finally:
         await stream.close()
         store.close()
+
+
+@pytest.mark.asyncio
+async def test_usage_aware_quota_pin_respects_cooldown_after_503_probe_failure(tmp_path) -> None:
+    """Under ``usageAwareFallback: true``, a quota-pinned session whose primary
+    probe fails with HTTP 503 transitions to ``quota_pinned=False`` so the next
+    message boundary respects ``primary_retry_at_ms`` instead of hammering the
+    primary on every turn."""
+    from local_operator.providers.failover import ProviderError
+
+    store: AuthStore | None = None
+    stream: SessionStreamFn | None = None
+    try:
+        store = AuthStore(tmp_path / "auth.db")
+        store.upsert_credential("anthropic", _oauth("oauth-a", "account-a"))
+        store.upsert_credential("openai", {"key": "sk-openai", "source": "login"})
+        stream = create_stream_fn(
+            store,
+            {
+                "retry": {
+                    "usageAwareFallback": True,
+                    "baseDelayMs": 1,
+                    "maxRetries": 0,
+                    "fallbackChains": {"default": ["openai/gpt-6.2-sol"]},
+                }
+            },
+            session_id="session-quota-to-503",
+        )
+        opus = ModelSpec(provider="anthropic", model_id="claude-opus-5")
+        stream._primary_selector = "anthropic/claude-opus-5"
+        stream._route_state.active = FallbackTarget("openai/gpt-6.2-sol")
+        stream._route_state.quota_pinned = True
+        stream._route_state.primary_retry_at_ms = 0
+
+        usage_calls = 0
+        wire_calls: list[str] = []
+
+        async def _healthy_usage(*_args: Any, **_kwargs: Any) -> UsageReport:
+            nonlocal usage_calls
+            usage_calls += 1
+            return _fable_report(10.0, 20.0, 20.0)
+
+        class _Client:
+            async def stream(self, req: ChatRequest, _key: str | None, **_kw: Any):
+                wire_calls.append(f"{req.model.provider}/{req.model.model_id}")
+                if req.model.provider == "anthropic":
+                    raise ProviderError(503, "overloaded", retryable=True, kind="transient")
+                yield StreamEndEvent(stop_reason="stop", usage=Usage())
+
+        stream._client_for = lambda _spec: _Client()  # type: ignore[method-assign]
+        with patch("local_operator.providers.usage.fetch_usage", side_effect=_healthy_usage):
+            # Turn 1: healthy usage arms probe; wire 503 clears quota_pinned and re-arms cooldown.
+            stream.begin_message()
+            async for _ in stream(ChatRequest(model=opus, messages=[Message.user("t1")]), None):
+                pass
+            assert usage_calls == 1
+            assert wire_calls == ["anthropic/claude-opus-5", "openai/gpt-6.2-sol"]
+            assert stream._route_state.quota_pinned is False
+            assert stream._route_state.primary_retry_due() is False
+
+            # Turn 2: even past TTL memo, cooldown blocks both usage probe and primary call.
+            stream._usage_checked_at = 0.0
+            stream.begin_message()
+            async for _ in stream(ChatRequest(model=opus, messages=[Message.user("t2")]), None):
+                pass
+            assert usage_calls == 1
+            assert wire_calls == [
+                "anthropic/claude-opus-5",
+                "openai/gpt-6.2-sol",
+                "openai/gpt-6.2-sol",
+            ]
+    finally:
+        if stream is not None:
+            await stream.close()
+        if store is not None:
+            store.close()

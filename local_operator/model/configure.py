@@ -6364,9 +6364,7 @@ class SessionStreamFn:
                 inspect.Parameter.POSITIONAL_OR_KEYWORD,
                 inspect.Parameter.KEYWORD_ONLY,
             )
-            if accepts_var_kw or (
-                "read_only" in params and params["read_only"].kind in kw_kinds
-            ):
+            if accepts_var_kw or ("read_only" in params and params["read_only"].kind in kw_kinds):
                 kwargs["read_only"] = True
             if model_id and (
                 accepts_var_kw or ("model_id" in params and params["model_id"].kind in kw_kinds)

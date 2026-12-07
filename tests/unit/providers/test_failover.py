@@ -8831,14 +8831,15 @@ class TestPrimaryProbeBeforeSettle:
         assert changes == []
         assert settles == []
 
-        # rearm_primary_cooldown extends via max() and never shrinks a longer wait.
+        # rearm_primary_cooldown extends via max() and never shrinks a longer wait,
+        # while replacing quota_pinned with the probe failure's actual origin.
         now_ms = initial_deadline + 1_000
         state.rearm_primary_cooldown(300_000, quota=True, now_ms=now_ms)
         assert state.primary_retry_at_ms == now_ms + 300_000
         assert state.quota_pinned is True
         state.rearm_primary_cooldown(60_000, quota=False, now_ms=now_ms)
         assert state.primary_retry_at_ms == now_ms + 300_000
-        assert state.quota_pinned is True
+        assert state.quota_pinned is False
 
     async def test_failed_primary_probe_resumes_active_fallback_without_churn(self) -> None:
         """A failing primary probe jumps straight back to ``route_state.active``
@@ -8983,6 +8984,8 @@ class TestPrimaryProbeBeforeSettle:
         route_state = FailoverRouteState()
         active_fallback = FallbackTarget("openai/gpt-6.2-sol")
         route_state.active = active_fallback
+        route_state.primary_retry_at_ms = 0
+        route_state.quota_pinned = True
         route_state.schedule_primary_probe("primary model recovered")
 
         settles: list[tuple[FallbackTarget | None, str]] = []
@@ -8990,6 +8993,41 @@ class TestPrimaryProbeBeforeSettle:
 
         def client_for(_spec: ModelSpec) -> Any:
             return ScriptedClient([StreamEndEvent(stop_reason="error", error="overloaded")])
+
+        auth = FakeAuth({"anthropic": ["k-ant"], "openai": ["k-oai"]})
+        settings = {
+            "retry": {
+                "baseDelayMs": 1,
+                "maxRetries": 0,
+                "fallbackChains": {"default": ["openai/gpt-6.2-sol"]},
+            }
+        }
+        before_ms = int(time.time() * 1000)
+        async for _ in stream_with_failover(
+            _request("anthropic", "claude-fable-5-2"),
+            auth,
+            settings,
+            client_for,
+            route_state=route_state,
+        ):
+            pass
+
+        assert settles == []
+        assert route_state.active == active_fallback
+        assert route_state.primary_probe_pending is False
+        assert route_state.primary_retry_at_ms >= before_ms + 60_000
+        assert route_state.quota_pinned is False
+
+    async def test_primary_probe_aborted_terminal_does_not_rearm_cooldown(self) -> None:
+        route_state = FailoverRouteState()
+        active_fallback = FallbackTarget("openai/gpt-6.2-sol")
+        route_state.active = active_fallback
+        route_state.primary_retry_at_ms = 0
+        route_state.quota_pinned = True
+        route_state.schedule_primary_probe("primary model recovered")
+
+        def client_for(_spec: ModelSpec) -> Any:
+            return ScriptedClient([StreamEndEvent(stop_reason="aborted")])
 
         auth = FakeAuth({"anthropic": ["k-ant"], "openai": ["k-oai"]})
         settings = {
@@ -9008,6 +9046,295 @@ class TestPrimaryProbeBeforeSettle:
         ):
             pass
 
-        assert settles == []
         assert route_state.active == active_fallback
+        assert route_state.primary_retry_at_ms == 0
+        assert route_state.quota_pinned is True
+
+    async def test_quota_pinned_probe_503_clears_quota_flag_while_429_keeps_it(self) -> None:
+        route_state = FailoverRouteState()
+        active_fallback = FallbackTarget("openai/gpt-6.2-sol")
+        route_state.active = active_fallback
+        route_state.primary_retry_at_ms = 0
+        route_state.quota_pinned = True
+        route_state.schedule_primary_probe("primary model recovered")
+
+        auth = FakeAuth({"anthropic": ["k-ant"], "openai": ["k-oai"]})
+        settings = {
+            "retry": {
+                "baseDelayMs": 1,
+                "maxRetries": 0,
+                "fallbackChains": {"default": ["openai/gpt-6.2-sol"]},
+            }
+        }
+
+        def client_503(spec: ModelSpec) -> Any:
+            if spec.provider == "anthropic":
+                return ScriptedClient(
+                    ProviderError(503, "overloaded", retryable=True, kind="transient")
+                )
+            return ScriptedClient([StreamTextDelta(delta="ok"), StreamEndEvent(stop_reason="stop")])
+
+        before_ms = int(time.time() * 1000)
+        async for _ in stream_with_failover(
+            _request("anthropic", "claude-fable-5-2"),
+            auth,
+            settings,
+            client_503,
+            route_state=route_state,
+        ):
+            pass
+        assert route_state.active == active_fallback
+        assert route_state.primary_retry_at_ms >= before_ms + 60_000
+        assert route_state.quota_pinned is False
+
+        # Re-probe hitting 429 restores quota_pinned=True (fresh FakeAuth since
+        # rotate_sibling removed k-ant after the prior 503 exhaustion).
+        route_state.primary_retry_at_ms = 0
+        route_state.schedule_primary_probe("primary model recovered")
+        auth_429 = FakeAuth({"anthropic": ["k-ant"], "openai": ["k-oai"]})
+
+        def client_429(spec: ModelSpec) -> Any:
+            if spec.provider == "anthropic":
+                return ScriptedClient(
+                    ProviderError(
+                        429, "quota exceeded", retryable=True, kind="quota", retry_after_ms=90_000
+                    )
+                )
+            return ScriptedClient([StreamTextDelta(delta="ok"), StreamEndEvent(stop_reason="stop")])
+
+        async for _ in stream_with_failover(
+            _request("anthropic", "claude-fable-5-2"),
+            auth_429,
+            settings,
+            client_429,
+            route_state=route_state,
+        ):
+            pass
+        assert route_state.quota_pinned is True
+
+    @pytest.mark.parametrize("purpose", ["project_sync", "compaction"])
+    async def test_non_turn_helper_preserves_pending_primary_probe(self, purpose: str) -> None:
+        route_state = FailoverRouteState()
+        active_fallback = FallbackTarget("openai/gpt-6.2-sol")
+        route_state.active = active_fallback
+        route_state.schedule_primary_probe("recovered account has quota")
+
+        settles: list[tuple[FallbackTarget | None, str]] = []
+        route_state.on_settle = lambda target, r: settles.append((target, r))
+        attempted: list[str] = []
+
+        def client_for(spec: ModelSpec) -> Any:
+            attempted.append(f"{spec.provider}/{spec.model_id}")
+            return ScriptedClient([StreamTextDelta(delta="ok"), StreamEndEvent(stop_reason="stop")])
+
+        auth = FakeAuth({"anthropic": ["k-ant"], "openai": ["k-oai"]})
+        settings = {
+            "retry": {
+                "baseDelayMs": 1,
+                "maxRetries": 0,
+                "fallbackChains": {"default": ["openai/gpt-6.2-sol"]},
+            }
+        }
+        helper_req = _request("anthropic", "claude-fable-5-2").model_copy(
+            update={"purpose": purpose, "isolated": False}
+        )
+        async for _ in stream_with_failover(
+            helper_req, auth, settings, client_for, route_state=route_state
+        ):
+            pass
+
+        assert attempted == ["openai/gpt-6.2-sol"]
+        assert route_state.active == active_fallback
+        assert route_state.primary_probe_pending is True
+        assert route_state.primary_probe_reason == "recovered account has quota"
+        assert settles == []
+
+        # The subsequent real user turn consumes the probe and settles once.
+        attempted.clear()
+        async for _ in stream_with_failover(
+            _request("anthropic", "claude-fable-5-2"),
+            auth,
+            settings,
+            client_for,
+            route_state=route_state,
+        ):
+            pass
+        assert attempted == ["anthropic/claude-fable-5-2"]
+        assert route_state.active is None
         assert route_state.primary_probe_pending is False
+        assert settles == [(None, "recovered account has quota")]
+
+    async def test_primary_probe_escaping_billing_error_rearms_cooldown(self) -> None:
+        route_state = FailoverRouteState()
+        active_fallback = FallbackTarget("openai/gpt-6.2-sol")
+        route_state.active = active_fallback
+        route_state.primary_retry_at_ms = 0
+        route_state.quota_pinned = True
+        route_state.schedule_primary_probe("primary model recovered")
+
+        def client_for(_spec: ModelSpec) -> Any:
+            return ScriptedClient(
+                ProviderError(402, "billing required", retryable=False, kind="billing")
+            )
+
+        auth = FakeAuth({"anthropic": ["k-ant"], "openai": ["k-oai"]})
+        settings = {
+            "retry": {
+                "baseDelayMs": 1,
+                "maxRetries": 0,
+                "fallbackChains": {"default": ["openai/gpt-6.2-sol"]},
+            }
+        }
+        before_ms = int(time.time() * 1000)
+        with pytest.raises(ProviderError, match="billing required"):
+            async for _ in stream_with_failover(
+                _request("anthropic", "claude-fable-5-2"),
+                auth,
+                settings,
+                client_for,
+                route_state=route_state,
+            ):
+                pass
+
+        assert route_state.active == active_fallback
+        assert route_state.primary_retry_at_ms >= before_ms + 60_000
+        assert route_state.quota_pinned is False
+
+    @pytest.mark.parametrize(
+        "exc_factory",
+        [
+            lambda: asyncio.CancelledError(),
+            lambda: ProviderError(None, "aborted", retryable=False, kind="aborted"),
+        ],
+    )
+    async def test_primary_probe_abort_and_cancel_do_not_rearm_cooldown(
+        self, exc_factory: Any
+    ) -> None:
+        route_state = FailoverRouteState()
+        active_fallback = FallbackTarget("openai/gpt-6.2-sol")
+        route_state.active = active_fallback
+        route_state.primary_retry_at_ms = 0
+        route_state.quota_pinned = True
+        route_state.schedule_primary_probe("primary model recovered")
+
+        class _RaiseClient:
+            async def stream(self, _req: ChatRequest, _key: str | None, **_kw: Any):
+                raise exc_factory()
+                yield  # pragma: no cover
+
+        def client_for(_spec: ModelSpec) -> Any:
+            return _RaiseClient()
+
+        auth = FakeAuth({"anthropic": ["k-ant"], "openai": ["k-oai"]})
+        settings = {
+            "retry": {
+                "baseDelayMs": 1,
+                "maxRetries": 0,
+                "fallbackChains": {"default": ["openai/gpt-6.2-sol"]},
+            }
+        }
+        with pytest.raises((asyncio.CancelledError, ProviderError)):
+            async for _ in stream_with_failover(
+                _request("anthropic", "claude-fable-5-2"),
+                auth,
+                settings,
+                client_for,
+                route_state=route_state,
+            ):
+                pass
+
+        assert route_state.active == active_fallback
+        assert route_state.primary_retry_at_ms == 0
+        assert route_state.quota_pinned is True
+
+    async def test_primary_probe_loopback_uses_primary_target_error_origin(self) -> None:
+        """On a loop-back sweep, a same-model lower-effort fallback's quota 429
+        must not taint primary's 503 probe failure with ``quota_pinned=True``."""
+        route_state = FailoverRouteState()
+        lower_effort = FallbackTarget("anthropic/claude-fable-5-2", "low")
+        route_state.active = lower_effort
+        route_state.primary_retry_at_ms = 0
+        route_state.quota_pinned = True
+        route_state.schedule_primary_probe("primary model recovered")
+
+        low_calls = 0
+        high_calls = 0
+
+        class _LowClient:
+            async def stream(self, _req: ChatRequest, _key: str | None, **_kw: Any):
+                nonlocal low_calls
+                low_calls += 1
+                if low_calls == 1:
+                    raise ProviderError(
+                        429,
+                        "low-effort quota",
+                        retryable=True,
+                        kind="quota",
+                        retry_after_ms=10,
+                    )
+                yield StreamTextDelta(delta="served")
+                yield StreamEndEvent(stop_reason="stop")
+
+        class _HighClient:
+            async def stream(self, _req: ChatRequest, _key: str | None, **_kw: Any):
+                nonlocal high_calls
+                high_calls += 1
+                if high_calls == 1:
+                    # Short throttle puts primary in ``recoverable`` for loop-back.
+                    raise ProviderError(
+                        429,
+                        "brief primary throttle",
+                        retryable=True,
+                        kind="quota",
+                        retry_after_ms=10,
+                    )
+                # On loop-back, primary fails with non-quota 503 while ``reported``
+                # still holds low-effort's 429 quota verdict.
+                raise ProviderError(503, "primary down", retryable=True, kind="transient")
+                yield  # pragma: no cover
+
+        def client_for(spec: ModelSpec) -> Any:
+            return _LowClient() if spec.reasoning_effort == "low" else _HighClient()
+
+        class _ReusableAuth(FakeAuth):
+            def rotate_sibling(
+                self,
+                provider: str,
+                session_id: str | None,
+                error: BaseException,
+                api_key: str | None = None,
+                *,
+                model_id: str = "",
+            ) -> bool:
+                return False
+
+        auth = _ReusableAuth({"anthropic": ["k-ant"]})
+        settings = {
+            "retry": {
+                "baseDelayMs": 1,
+                "maxRetries": 0,
+                "fallbackChains": {
+                    "anthropic/claude-fable-5-2": [
+                        {"provider": "anthropic", "model": "claude-fable-5-2", "effort": "low"}
+                    ]
+                },
+            }
+        }
+        high_req = ChatRequest(
+            model=ModelSpec(
+                provider="anthropic",
+                model_id="claude-fable-5-2",
+                reasoning_effort="high",
+            ),
+            messages=[],
+        )
+        events = [
+            ev
+            async for ev in stream_with_failover(
+                high_req, auth, settings, client_for, route_state=route_state
+            )
+        ]
+        assert any(isinstance(ev, StreamTextDelta) and ev.delta == "served" for ev in events)
+        assert high_calls == 2 and low_calls == 2
+        assert route_state.active == lower_effort
+        assert route_state.quota_pinned is False
