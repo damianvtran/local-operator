@@ -25,6 +25,7 @@ import logging
 import sqlite3
 import threading
 import time
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -168,7 +169,7 @@ def _screen(tmp_path, owner, runner, *, factory=None, item=None, policy=None):
 
 
 def _rows(tmp_path: Path, sql: str, *args: Any) -> list[tuple[Any, ...]]:
-    with sqlite3.connect(state_db_path(tmp_path)) as db:
+    with closing(sqlite3.connect(state_db_path(tmp_path))) as db, db:
         try:
             return db.execute(sql, args).fetchall()
         except sqlite3.OperationalError:
@@ -386,7 +387,7 @@ def test_unreadable_or_inconsistent_authority_holds_before_any_spend(
             tmp_path, "values:\n  team_bridge:\n    privacy_pass:\n      enabled: false\n"
         )
     elif case == "missing_row":
-        with sqlite3.connect(state_db_path(tmp_path)) as db:
+        with closing(sqlite3.connect(state_db_path(tmp_path))) as db, db:
             db.execute("DELETE FROM privacy_control")
     elif case == "wrong_type":
         _write_config(
@@ -928,7 +929,7 @@ def _seed_http(tmp_path: Path, owner: Any, *, sender: str | None, at: float, n: 
     with store._connect() as conn:
         store._init(conn)
         store._ensure_attempt_allocation_columns(conn)
-    with sqlite3.connect(state_db_path(tmp_path)) as db:
+    with closing(sqlite3.connect(state_db_path(tmp_path))) as db, db:
         for i in range(n):
             db.execute(
                 "INSERT INTO screening_attempts (attempt_id, kind, account_scope, owner_key, "
@@ -1016,7 +1017,7 @@ def test_unattributed_history_counts_conservatively_and_expires(tmp_path) -> Non
     held = _screen(tmp_path, owner, ChainRunner(preferred=False), factory=factory)
     assert held.hold_code == "privacy_budget_exhausted" and factory.calls == []
     # Exactly-at-window rows (at <= now - 3600) no longer count.
-    with sqlite3.connect(state_db_path(tmp_path)) as db:
+    with closing(sqlite3.connect(state_db_path(tmp_path))) as db, db:
         db.execute(
             "UPDATE screening_attempts SET at = ? WHERE attempt_id LIKE 'seed-%'", (now - 3601,)
         )
@@ -1241,7 +1242,7 @@ def test_stale_first_stage_reservation_refuses_natively(tmp_path) -> None:
         revision="r",
         privacy_generation=authority.generation,
     )
-    with sqlite3.connect(state_db_path(tmp_path)) as db:
+    with closing(sqlite3.connect(state_db_path(tmp_path))) as db, db:
         before = db.execute("SELECT COUNT(*) FROM screening_attempts").fetchone()[0]
     _enable(tmp_path, False)
     with pytest.raises(StoreRefused) as refused:
@@ -1249,7 +1250,7 @@ def test_stale_first_stage_reservation_refuses_natively(tmp_path) -> None:
             store._init(conn)
             store._require_privacy_generation(conn, authority.generation)
     assert refused.value.code == "policy_stale"
-    with sqlite3.connect(state_db_path(tmp_path)) as db:
+    with closing(sqlite3.connect(state_db_path(tmp_path))) as db, db:
         assert db.execute("SELECT COUNT(*) FROM screening_attempts").fetchone()[0] == before
 
 

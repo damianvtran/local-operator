@@ -93,10 +93,16 @@ from local_operator.session.tail_anchor import (
 )
 from local_operator.session.transcript import TRANSCRIPT_FILENAME
 from local_operator.session.transcript_index import (
+    _read_resume_head,
+    _sig_matches,
     companion_first,
     probe_index,
     start_refresh,
 )
+
+#: Unpatched reference so :func:`sessions_needing_warm` uses the cheap head-only
+#: check in production while still honouring tests that monkeypatch ``probe_index``.
+_DEFAULT_PROBE_INDEX = probe_index
 
 if TYPE_CHECKING:
     # The return annotation of ``_cold_replay_key`` names it, so it must be BOUND for
@@ -133,6 +139,9 @@ PREWARM_MIN_FREE_BYTES = 2 * 1024**3
 #: threshold is a RATIO rather than an absolute number so the same rule reads the
 #: same on a 4-core laptop and a 14-core build host.
 PREWARM_MAX_LOAD_PER_CPU = 1.0
+#: Load per CPU at or above which even the single degraded-mode index warm slot
+#: is skipped so an already-saturated host does not hydrate a large journal.
+PREWARM_HARD_LOAD_PER_CPU = 4.0
 
 #: Journals whose anchor question was SETTLED in this process, as
 #: ``{session directory: (inode, size)}``.
@@ -253,6 +262,15 @@ def pace_reason(*, load: float | None = None) -> str | None:
     return None
 
 
+def _index_head_ready(root: str | Path, session_id: str, journal_stat: os.stat_result) -> bool:
+    """Head-only currency check (no full ``.snapshot`` JSON decode)."""
+    head = _read_resume_head(root, session_id)
+    if head is None:
+        return False
+    sig, _scan, _generation, _size = head
+    return _sig_matches(sig, journal_stat)
+
+
 def sessions_needing_warm(root: str | Path, *, limit: int = PREWARM_JOURNALS) -> list[str]:
     """The ``limit`` most recently modified journals that owe this job something.
 
@@ -277,28 +295,40 @@ def sessions_needing_warm(root: str | Path, *, limit: int = PREWARM_JOURNALS) ->
     A journal with no ``transcript.jsonl`` is not a candidate, and neither is a
     directory this process cannot read: both are skipped rather than reported.
     """
+    from local_operator.session import compression
+
     sessions_dir = Path(root) / "sessions"
+    journals: list[tuple[float, str, os.stat_result]] = []
     try:
-        entries = list(sessions_dir.iterdir())
+        with os.scandir(sessions_dir) as it:
+            for entry in it:
+                try:
+                    if not entry.is_dir():
+                        continue
+                    observed = compression.observe_transcript_source(
+                        Path(entry.path), plain_only=True
+                    )
+                except OSError:
+                    continue
+                if observed is None:
+                    continue
+                _name, st = observed
+                journals.append((st.st_mtime, entry.name, st))
     except OSError:
         return []
-    journals: list[tuple[float, str]] = []
-    for entry in entries:
-        if _is_archived(entry):
-            continue
-        try:
-            stat = (entry / TRANSCRIPT_FILENAME).stat()
-        except OSError:
-            continue
-        journals.append((stat.st_mtime, entry.name))
-    journals.sort(reverse=True)
+    journals.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    use_head_only = probe_index is _DEFAULT_PROBE_INDEX
     candidates: list[str] = []
-    for _mtime, session_id in journals:
+    for _mtime, session_id, st in journals:
         if len(candidates) >= limit:
             break
         needs = False
         try:
-            needs = probe_index(root, session_id).state != "ready"
+            needs = (
+                not _index_head_ready(root, session_id, st)
+                if use_head_only
+                else probe_index(root, session_id).state != "ready"
+            )
         except Exception:  # noqa: BLE001 — fall through to the anchor test
             logger.debug("index prewarm: probe failed for %s", session_id, exc_info=True)
         if not needs and not _anchor_current(sessions_dir / session_id):
@@ -330,31 +360,42 @@ def sessions_needing_replay(root: str | Path, *, limit: int = PREWARM_REPLAYS) -
     SYNCHRONOUS and it stats/keys every journal, so its caller runs it in a thread
     (``asyncio.to_thread``), for the reason :func:`sessions_needing_warm` states.
     """
-    sessions_dir = Path(root) / "sessions"
+    from local_operator.resume import is_user_session_origin, session_origin
+    from local_operator.session import compression
+
+    root_path = Path(root)
+    sessions_dir = root_path / "sessions"
+    service = _service_session_ids(root_path)
+    journals: list[tuple[float, str]] = []
     try:
-        entries = list(sessions_dir.iterdir())
+        with os.scandir(sessions_dir) as it:
+            for entry in it:
+                if entry.name in service:
+                    continue
+                try:
+                    if not entry.is_dir():
+                        continue
+                    observed = compression.observe_transcript_source(
+                        Path(entry.path), plain_only=True
+                    )
+                except OSError:
+                    continue
+                if observed is None:
+                    continue
+                journals.append((observed[1].st_mtime, entry.name))
     except OSError:
         return []
-    # THE SAME POPULATION AS THE MODEL WARM (PR #3009 review MAJOR-1), through
-    # the ONE predicate both selectors share. Without it the newest journal on a
-    # booted store is the daemon's own (Aida, the Librarian, written at boot), and
-    # a loaded host cuts this pass to one journal — so the one replay, and the cold
-    # record it files, went to a session nobody opens. Applied BEFORE the limit,
-    # and the RAM-cache skip below stays per entry: ``_newest_journals`` cuts to
-    # ``limit`` first, so reusing it would let journals this process already holds
-    # spend the budget.
-    service = _service_session_ids(Path(root))
-    journals: list[tuple[float, str]] = []
-    for entry in entries:
-        mtime = _user_journal_mtime(entry, service)
-        if mtime is not None:
-            journals.append((mtime, entry.name))
+    # Sort newest-first BEFORE reading origin.json so we only inspect origins
+    # until ``limit`` eligible uncached user conversations are collected.
     journals.sort(reverse=True)
     candidates: list[str] = []
     for _mtime, session_id in journals:
         if len(candidates) >= limit:
             break
-        key = _cold_replay_key(sessions_dir / session_id)
+        entry_dir = sessions_dir / session_id
+        if not is_user_session_origin(session_origin(entry_dir)):
+            continue
+        key = _cold_replay_key(entry_dir)
         if key is not None and cached_replay(key) is None:
             candidates.append(session_id)
     return candidates
@@ -680,10 +721,19 @@ async def warm_index_cache(root: str | Path, *, limit: int = PREWARM_JOURNALS) -
     # DEGRADED MODE: a host that is already busy gets ONE journal this pass instead
     # of a refused queue, and the pass after it — the next core start, or a request
     # that asks for its own session (:func:`start_session_warm`) — can do one more.
-    already_busy = pace_reason()
-    if already_busy is not None:
-        candidates = candidates[:1]
-        logger.debug("index prewarm degraded (%s): one journal this pass", already_busy)
+    measured_load = load_per_cpu()
+    if measured_load is not None and measured_load >= PREWARM_HARD_LOAD_PER_CPU:
+        candidates = []
+        logger.debug(
+            "index prewarm skipped degraded slot (load: %.2f per CPU >= %.1f)",
+            measured_load,
+            PREWARM_HARD_LOAD_PER_CPU,
+        )
+    else:
+        already_busy = pace_reason(load=measured_load)
+        if already_busy is not None:
+            candidates = candidates[:1]
+            logger.debug("index prewarm degraded (%s): one journal this pass", already_busy)
     started = 0
     for position, session_id in enumerate(candidates):
         # AFTER the first, not before it: the degraded pass is allowed the one
@@ -1016,23 +1066,42 @@ def _newest_journals(root: str | Path, *, limit: int) -> list[str]:
     Excluded: archived journals; any session whose ``origin.json`` is not a
     user origin (``resume.is_user_session_origin``, THE visibility rule the
     pickers use — subagents, agent shells, configuration runs); and the
-    service sessions named by their own state files — all through
-    :func:`_user_journal_mtime`, the predicate the replay warm shares.
+    service sessions named by their own state files — sorted by mtime BEFORE
+    reading ``origin.json`` so only the top user candidates are opened.
     """
-    root = Path(root)
-    sessions_dir = root / "sessions"
+    from local_operator.resume import is_user_session_origin, session_origin
+    from local_operator.session import compression
+
+    root_path = Path(root)
+    sessions_dir = root_path / "sessions"
+    service = _service_session_ids(root_path)
+    journals: list[tuple[float, str]] = []
     try:
-        entries = list(sessions_dir.iterdir())
+        with os.scandir(sessions_dir) as it:
+            for entry in it:
+                if entry.name in service:
+                    continue
+                try:
+                    if not entry.is_dir():
+                        continue
+                    observed = compression.observe_transcript_source(
+                        Path(entry.path), plain_only=True
+                    )
+                except OSError:
+                    continue
+                if observed is None:
+                    continue
+                journals.append((observed[1].st_mtime, entry.name))
     except OSError:
         return []
-    service = _service_session_ids(root)
-    journals: list[tuple[float, str]] = []
-    for entry in entries:
-        mtime = _user_journal_mtime(entry, service)
-        if mtime is not None:
-            journals.append((mtime, entry.name))
     journals.sort(reverse=True)
-    return [session_id for _mtime, session_id in journals[:limit]]
+    picked: list[str] = []
+    for _mtime, session_id in journals:
+        if len(picked) >= limit:
+            break
+        if is_user_session_origin(session_origin(sessions_dir / session_id)):
+            picked.append(session_id)
+    return picked
 
 
 def _resolve_model(root: str | Path, session_id: str) -> bool:

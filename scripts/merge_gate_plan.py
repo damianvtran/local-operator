@@ -27,7 +27,7 @@ JSON plan artifact:
   `harness/types.py`, `harness/loop.py`, `tui/app.py`, `tui/local_operator.tcss`,
   `cli.py`, `session_factory.py`) or non-infra PRs with >25% fan-out -> owning
   subsystem unit tests + direct importers + curated Cross-Subsystem Core Smoke
-  Pack on 2 dynamic shards + 1 fast Linux e2e smoke shard.
+  Pack on 2-4 dynamic shards + 1 fast Linux e2e smoke shard.
 * **Tier 3B (`full`)**: hard denylist (`.github/**`, root/shared `conftest.py`,
   shard/watchdog plugins, CI scoping scripts, non-version `pyproject.toml`,
   `uv.lock`, core config/paths/types, unplaced product files, or PR label
@@ -48,7 +48,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
+import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -132,12 +134,21 @@ E2E_IMPORTED_SCRIPTS: frozenset[str] = frozenset(
     }
 )
 
-#: Whole-tree test readers that must accompany tests-only Tier 1 selections.
+#: Whole-tree test readers that must accompany any Tier 1/2/3A selection when
+#: files under ``tests/unit/`` changed.
 GLOBAL_TEST_READERS: tuple[str, ...] = (
     "tests/unit/tools/test_ask_tool.py::test_no_test_still_pins_the_retired_refusal_sentence",
     "tests/unit/test_notification_isolation.py"
     "::test_no_test_nests_a_fixture_scoped_patch_under_the_opt_in",
 )
+
+#: Whole-tree static invariant readers covering long-lived Python trees
+#: (``local_operator/**/*.py``, ``tests/unit/**/*.py``, ``tests/fd_readiness.py``).
+#: Runs the whole file (3 tests: outside-allowlist scan, allowlisted-file
+#: ``_SELECT_FD_LIMIT``/count guard, and spelling check) so edits to both
+#: ordinary files (witness: PR #4887, job 146069920711) and allowlisted files
+#: (including ``tests/fd_readiness.py``) are guarded without duplicating weight.
+GLOBAL_LONG_LIVED_PY_READERS: tuple[str, ...] = ("tests/unit/test_no_select_select.py",)
 
 #: Files owning the six SERIAL_CONTROLS in full-suite.yml.
 SERIAL_CONTROL_FILES: frozenset[str] = frozenset(
@@ -194,9 +205,17 @@ TIER2_MAX_FILES = 250
 TIER2_MAX_WEIGHT_FRACTION = 0.25
 #: Single-shard weight threshold (serial test-seconds; ~40 test-min = ~10m wall on 4 workers).
 ONE_SHARD_MAX_SECONDS = 2400.0
-#: Cap for huge TUI subsystem in Tier 3A so 2 shards always stay well inside timeout.
+#: Cap for huge TUI subsystem in Tier 3A so shards stay well inside timeout.
 TUI_HUB_MAX_FILES = 80
 TUI_HUB_MAX_SECONDS = 2200.0
+#: Cap for extra cross-subsystem direct importers of an individually high-fan-out
+#: non-hub module inside Tier 3A (preserving owning-subsystem + mirror tests +
+#: CORE_SMOKE_PACK while preventing 400-600 file fan-out explosions on 2 shards).
+TIER3A_FANOUT_MAX_FILES = 80
+TIER3A_FANOUT_MAX_SECONDS = 1200.0
+#: Maximum unit shards emitted by Tier 3A when multi-subsystem selections exceed
+#: ``2 * ONE_SHARD_MAX_SECONDS``.
+TIER3A_MAX_SHARDS = 4
 
 
 @dataclass(frozen=True)
@@ -308,9 +327,108 @@ def _changed_paths(root: Path, base: str, head: str) -> list[str] | None:
     return sorted(set(p for p in paths if p))
 
 
+_PYPROJECT_UNSAFE_DIFF_PREFIXES: tuple[str, ...] = (
+    "new file mode",
+    "deleted file mode",
+    "rename from",
+    "rename to",
+    "copy from",
+    "copy to",
+    "old mode",
+    "new mode",
+    "Binary files ",
+)
+_QUOTED_VERSION_LINE_RE = re.compile(r"""^version[ \t]*=[ \t]*(?:"[^"\r\n]+"|'[^'\r\n]+')[ \t]*$""")
+
+
 def _pyproject_diff(root: Path, base: str, head: str) -> str | None:
     proc = _git(root, "diff", base, head, "--", "pyproject.toml")
     return proc.stdout if proc.returncode == 0 else None
+
+
+def _is_version_only_pyproject_diff(diff: str | None) -> bool:
+    """True iff ``diff`` is a plain 1-line quoted ``version = ...`` edit in ``pyproject.toml``.
+
+    Used solely when ``--allow-version-only-pyproject`` is passed for post-merge
+    cumulative release-bump deltas on ``main`` (where an intermediate
+    ``chore(release)`` commit bumped ``version``). Parses unified-diff headers
+    and the single hunk body in one pass and fails strictly closed on:
+    missing/empty diffs, creation/deletion/rename/copy/mode changes, non-100644
+    index modes (e.g. symlink ``120000``), binary or multi-file diffs, missing
+    or multiple ``@@`` hunks, ``+++``/``---`` lines inside a hunk body,
+    non-adjacent or multi-line edits, or non-literal ``version =`` values.
+    """
+    if not diff:
+        return False
+    lines = diff.splitlines()
+    saw_file_header = False
+    hunk_count = 0
+    in_hunk = False
+    # Track exact changed lines inside the single hunk: tuples of (line_idx, sign, body).
+    changes: list[tuple[int, str, str]] = []
+    body_idx = 0
+    for ln in lines:
+        if not in_hunk:
+            if ln.startswith("diff --git "):
+                if saw_file_header or ln != "diff --git a/pyproject.toml b/pyproject.toml":
+                    return False
+                saw_file_header = True
+                continue
+            if ln.startswith(_PYPROJECT_UNSAFE_DIFF_PREFIXES) or ln in (
+                "--- /dev/null",
+                "+++ /dev/null",
+            ):
+                return False
+            if ln.startswith("index "):
+                parts = ln.split()
+                if len(parts) < 2 or len(parts) > 3:
+                    return False
+                if len(parts) == 3 and parts[2] != "100644":
+                    return False
+                continue
+            if ln.startswith("--- "):
+                if ln != "--- a/pyproject.toml":
+                    return False
+                continue
+            if ln.startswith("+++ "):
+                if ln != "+++ b/pyproject.toml":
+                    return False
+                continue
+            if ln.startswith("@@ "):
+                hunk_count += 1
+                if hunk_count != 1:
+                    return False
+                in_hunk = True
+                continue
+            # Reject any unrecognized pre-hunk header (e.g. GIT binary patch, mode/rename/copy).
+            return False
+
+        # Inside the single hunk body: never ignore `+++`/`---` lines or allow a
+        # second hunk or second file diff.
+        if ln.startswith(("diff --git ", "@@ ")):
+            return False
+        if ln.startswith("\\ "):
+            # `\ No newline at end of file` metadata does not break adjacency.
+            continue
+        if ln.startswith("-"):
+            changes.append((body_idx, "-", ln[1:]))
+            body_idx += 1
+        elif ln.startswith("+"):
+            changes.append((body_idx, "+", ln[1:]))
+            body_idx += 1
+        elif ln.startswith(" "):
+            body_idx += 1
+        else:
+            return False
+
+    if hunk_count != 1 or len(changes) != 2:
+        return False
+    (idx_rm, sign_rm, removed_line), (idx_add, sign_add, added_line) = changes
+    if sign_rm != "-" or sign_add != "+" or idx_add != idx_rm + 1:
+        return False
+    return bool(
+        _QUOTED_VERSION_LINE_RE.match(removed_line) and _QUOTED_VERSION_LINE_RE.match(added_line)
+    )
 
 
 def _is_hard_denylisted(path: str, *, release_bump: bool) -> bool:
@@ -482,6 +600,22 @@ def _balance_targets(
     return tuple(tuple(sorted(b)) for b in buckets), total_sec
 
 
+def _add_global_readers(root: Path, changed: Sequence[str], selected: set[str]) -> None:
+    """Attach whole-tree invariant nodeids relevant to ``changed``, deduplicated by file."""
+    readers: list[str] = []
+    if any(p.startswith("tests/unit/") for p in changed):
+        readers.extend(GLOBAL_TEST_READERS)
+    if any(
+        p.endswith(".py")
+        and (p.startswith(("local_operator/", "tests/unit/")) or p == "tests/fd_readiness.py")
+        for p in changed
+    ):
+        readers.extend(GLOBAL_LONG_LIVED_PY_READERS)
+    for node in _existing(root, readers):
+        if node.split("::", 1)[0] not in selected:
+            selected.add(node)
+
+
 def _needs_serial_controls(targets: Sequence[str]) -> bool:
     return any(t.split("::", 1)[0] in SERIAL_CONTROL_FILES for t in targets)
 
@@ -609,11 +743,8 @@ def _plan_tier1_tests_only(
             f"{', '.join(unmapped_exec[:3])}",
         )
 
-    # Add global test-tree readers whenever unit test files were edited.
-    if any(p.startswith("tests/unit/") for p in changed):
-        for node in _existing(root, GLOBAL_TEST_READERS):
-            if node.split("::", 1)[0] not in selected:
-                selected.add(node)
+    # Add global test-tree / static-invariant readers for touched trees.
+    _add_global_readers(root, changed, selected)
 
     # E2E plan for Tier 1.
     if e2e_helper_changed or len(set(e2e_changed)) > MAX_SMOKE_E2E_FILES:
@@ -678,6 +809,30 @@ def _plan_tier1_tests_only(
     )
 
 
+def _select_bounded(
+    candidates: Sequence[str] | set[str],
+    weights: dict[str, float],
+    fallback: float,
+    *,
+    max_files: int,
+    max_seconds: float,
+) -> list[str]:
+    """Deterministically pick the fastest candidates within file and weight caps."""
+    ranked = sorted(
+        set(candidates),
+        key=lambda t: (weights.get(t.split("::", 1)[0], fallback), t),
+    )
+    picked: list[str] = []
+    budget = 0.0
+    for target in ranked:
+        w = weights.get(target.split("::", 1)[0], fallback)
+        if len(picked) >= max_files or (picked and budget + w > max_seconds):
+            break
+        picked.append(target)
+        budget += w
+    return picked
+
+
 def _plan_tier3a_hub(
     root: Path,
     changed: Sequence[str],
@@ -690,6 +845,11 @@ def _plan_tier3a_hub(
 ) -> GatePlan:
     selected: set[str] = set(_existing(root, CORE_SMOKE_PACK))
     non_hub_modules: set[str] = set()
+    # Maps each non-hub module whose owning subsystem directory was already
+    # selected (or TUI-bounded) above to its ``tests/unit/<subsys>/`` prefix so
+    # high-fan-out capping spends its budget purely on cross-subsystem importers
+    # and never undoes the TUI cap.
+    mod_subsys_prefix: dict[str, str] = {}
 
     for rel in changed:
         if _is_unit_test_file(rel):
@@ -708,6 +868,7 @@ def _plan_tier3a_hub(
             mod = _module_of(rel)
             if mod:
                 non_hub_modules.add(mod)
+                mod_subsys_prefix[mod] = subdir
             continue
         if rel.startswith("tests/unit/"):
             subdir = rel.rsplit("/", 1)[0] + "/"
@@ -724,22 +885,18 @@ def _plan_tier3a_hub(
             continue
         if rel in ("local_operator/tui/app.py", "local_operator/tui/local_operator.tcss"):
             # `tests/unit/tui/**` holds >300 files (~306 test-min). Select fast
-            # direct importers + core TUI tests bounded to fit cleanly in 2 shards.
+            # direct importers + core TUI tests bounded to fit cleanly in Tier 3A.
             tui_tests = [t for t in unit_tests if t.startswith("tests/unit/tui/")]
             importers = _find_direct_importers(root, tui_tests, {"local_operator.tui.app"})
-            ranked = sorted(
-                importers or tui_tests,
-                key=lambda t: (weights.get(t, fallback), t),
+            selected.update(
+                _select_bounded(
+                    importers or tui_tests,
+                    weights,
+                    fallback,
+                    max_files=TUI_HUB_MAX_FILES,
+                    max_seconds=TUI_HUB_MAX_SECONDS,
+                )
             )
-            budget = 0.0
-            picked = 0
-            for t in ranked:
-                w = weights.get(t, fallback)
-                if picked >= TUI_HUB_MAX_FILES or (picked > 0 and budget + w > TUI_HUB_MAX_SECONDS):
-                    break
-                selected.add(t)
-                budget += w
-                picked += 1
         elif rel == "local_operator/cli.py":
             selected.update(t for t in unit_tests if t.startswith("tests/unit/test_cli"))
         elif rel == "local_operator/session_factory.py":
@@ -748,26 +905,29 @@ def _plan_tier3a_hub(
             )
         elif rel.startswith("local_operator/"):
             subsys_parts = rel.split("/")[1:-1]
+            subsys_prefix: str | None = None
             if subsys_parts:
                 subsys_prefix = f"tests/unit/{subsys_parts[0]}/"
                 subsys_tests = [t for t in unit_tests if t.startswith(subsys_prefix)]
                 if subsys_parts[0] == "tui" and len(subsys_tests) > TUI_HUB_MAX_FILES:
-                    # Keep bounded when a non-app TUI file escalated by fan-out.
+                    # Keep bounded when a non-app TUI file is in Tier 3A; reuse
+                    # precomputed direct importers to avoid rescanning tests/unit/tui/.
                     mod = _module_of(rel)
-                    direct = _find_direct_importers(root, subsys_tests, {mod}) if mod else set()
-                    ranked = sorted(
-                        direct or subsys_tests,
-                        key=lambda t: (weights.get(t, fallback), t),
+                    if mod is None:
+                        direct: set[str] = set()
+                    elif precomputed_importers is not None and mod in precomputed_importers:
+                        direct = precomputed_importers[mod] & set(subsys_tests)
+                    else:
+                        direct = _find_direct_importers(root, subsys_tests, {mod})
+                    selected.update(
+                        _select_bounded(
+                            direct or subsys_tests,
+                            weights,
+                            fallback,
+                            max_files=TUI_HUB_MAX_FILES,
+                            max_seconds=TUI_HUB_MAX_SECONDS,
+                        )
                     )
-                    budget = 0.0
-                    for idx, t in enumerate(ranked):
-                        w = weights.get(t, fallback)
-                        if idx >= TUI_HUB_MAX_FILES or (
-                            idx > 0 and budget + w > TUI_HUB_MAX_SECONDS
-                        ):
-                            break
-                        selected.add(t)
-                        budget += w
                 else:
                     selected.update(subsys_tests)
             if rel not in HUB_FILES:
@@ -776,6 +936,8 @@ def _plan_tier3a_hub(
                 mod = _module_of(rel)
                 if mod:
                     non_hub_modules.add(mod)
+                    if subsys_prefix is not None:
+                        mod_subsys_prefix[mod] = subsys_prefix
         elif rel.endswith(".py"):
             selected.update(_mirror_unit_tests(root, unit_tests, rel))
             mod = _module_of(rel)
@@ -783,21 +945,59 @@ def _plan_tier3a_hub(
                 non_hub_modules.add(mod)
 
     if non_hub_modules:
+        importers_map: dict[str, set[str]] = {}
         if precomputed_importers is not None:
-            missing = non_hub_modules - set(precomputed_importers)
             for mod in non_hub_modules & set(precomputed_importers):
-                selected.update(precomputed_importers[mod])
+                importers_map[mod] = precomputed_importers[mod]
+            missing = non_hub_modules - set(precomputed_importers)
             if missing:
-                selected.update(_find_direct_importers(root, unit_tests, missing))
+                importers_map.update(_find_direct_importers_by_module(root, unit_tests, missing))
         else:
-            selected.update(_find_direct_importers(root, unit_tests, non_hub_modules))
+            importers_map = _find_direct_importers_by_module(root, unit_tests, non_hub_modules)
 
-    if any(p.startswith("tests/unit/") for p in changed):
-        for node in _existing(root, GLOBAL_TEST_READERS):
-            if node.split("::", 1)[0] not in selected:
-                selected.add(node)
+        total_suite_weight = sum(weights.get(t, fallback) for t in unit_tests) or 1.0
+        for mod in sorted(non_hub_modules):
+            imps = importers_map.get(mod, set())
+            imps_weight = sum(weights.get(t, fallback) for t in imps)
+            # Only bound `local_operator.` modules that individually exceed Tier 2
+            # fan-out ceilings (e.g. `local_operator.tui`,
+            # `local_operator.session.transcript`). `tests/**` modules stay
+            # unbounded to match `_plan_tier1_tests_only` (avoiding Tier 1 ->
+            # Tier 3A drops on `tests/__init__.py`, `tests/unit/session/__init__.py`,
+            # `tests/unit/tui/__init__.py`, or deleted test helpers). Normal Tier 2
+            # modules keep 100% of their direct importers, and bounding depends
+            # strictly on `mod` itself (not other files in `changed`) to preserve
+            # set monotonicity `selected(A) <= selected(A | B)`.
+            if mod.startswith("local_operator.") and (
+                len(imps) > TIER2_MAX_FILES
+                or (imps_weight / total_suite_weight) > TIER2_MAX_WEIGHT_FRACTION
+            ):
+                owned_prefix = mod_subsys_prefix.get(mod)
+                extra = (
+                    {t for t in imps if not t.startswith(owned_prefix)}
+                    if owned_prefix is not None
+                    else imps
+                )
+                selected.update(
+                    _select_bounded(
+                        extra,
+                        weights,
+                        fallback,
+                        max_files=TIER3A_FANOUT_MAX_FILES,
+                        max_seconds=TIER3A_FANOUT_MAX_SECONDS,
+                    )
+                )
+            else:
+                selected.update(imps)
 
-    buckets, total_sec = _balance_targets(sorted(selected), weights, fallback, 2)
+    _add_global_readers(root, changed, selected)
+
+    selected_weight = sum(weights.get(t.split("::", 1)[0], fallback) for t in selected)
+    n_shards = max(
+        2,
+        min(TIER3A_MAX_SHARDS, math.ceil(selected_weight / ONE_SHARD_MAX_SECONDS)),
+    )
+    buckets, total_sec = _balance_targets(sorted(selected), weights, fallback, n_shards)
     e2e_mode, run_e2e, e2e_shards, e2e_targets = _plan_e2e_for_tiered(
         root, changed, include_core_smoke=True
     )
@@ -832,6 +1032,7 @@ def plan(
     labels: Sequence[str] = (),
     changed_paths: Sequence[str] | None = None,
     pyproject_diff: str | None = None,
+    allow_version_only_pyproject: bool = False,
 ) -> GatePlan:
     """Compute the risk-tiered merge-gate plan. Any error fails safe to Tier 3B."""
     try:
@@ -852,6 +1053,21 @@ def plan(
 
         if pyproject_diff is None and "pyproject.toml" in changed and changed_paths is None:
             pyproject_diff = _pyproject_diff(root, base, head)
+
+        # Post-merge cumulative release-bump deltas on `main` may span an earlier
+        # in-flight `chore(release)` version bump commit whose only pyproject.toml
+        # edit is the 1-line `version = "..."` increment. Never enabled on PRs.
+        # Fail strictly closed to Tier 3B when rejected so solo `pyproject.toml`
+        # deltas cannot fall through to `ci_scope.is_release_bump()`'s broader regex.
+        if allow_version_only_pyproject and "pyproject.toml" in changed:
+            if _is_version_only_pyproject_diff(pyproject_diff):
+                remaining = [p for p in changed if p != "pyproject.toml"]
+                if not remaining:
+                    return _skip_plan("Tier 0: verified version-only release bump")
+                changed = remaining
+                pyproject_diff = None
+            else:
+                return _full_plan("3b", "Tier 3B: hard-denylisted path(s): pyproject.toml")
 
         flags = ci_scope.classify(changed, pyproject_diff)
         release_bump = bool(flags.get("release_bump", False))
@@ -1024,11 +1240,9 @@ def plan(
         if not selected:
             return _full_plan("3b", "Tier 3B: zero unit tests selected for non-inert product diff")
 
-        if any(p.startswith("tests/unit/") for p in changed):
-            for node in _existing(root, GLOBAL_TEST_READERS):
-                if node.split("::", 1)[0] not in selected:
-                    selected.add(node)
+        _add_global_readers(root, changed, selected)
 
+        selected_weight = sum(weights.get(t.split("::", 1)[0], fallback) for t in selected)
         n_shards = 1 if selected_weight <= ONE_SHARD_MAX_SECONDS else 2
         buckets, total_sec = _balance_targets(sorted(selected), weights, fallback, n_shards)
 
@@ -1071,6 +1285,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--root", default=".")
     ap.add_argument("--labels-json", default="[]")
     ap.add_argument("--planner-blob", default="")
+    ap.add_argument(
+        "--allow-version-only-pyproject",
+        action="store_true",
+        help=(
+            "Ignore pyproject.toml when its verified diff between --base and --head "
+            "is a plain 1-line quoted version bump (for post-merge release-bump deltas only)"
+        ),
+    )
     ap.add_argument("--plan-out", help="Write the full JSON shard plan to this path")
     ap.add_argument("--github-output")
     ap.add_argument("--summary")
@@ -1088,6 +1310,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         base=ns.base,
         head=ns.head,
         labels=labels,
+        allow_version_only_pyproject=bool(ns.allow_version_only_pyproject),
     )
 
     if ns.plan_out:

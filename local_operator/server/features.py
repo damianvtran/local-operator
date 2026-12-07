@@ -69,6 +69,9 @@ DESKTOP_ONLY_FEATURES = frozenset(
         # (Phase 3); advertising it there would mislead mobile clients into
         # calling a desktop-only endpoint.
         "condensed_history",
+        # The phone relay does not expose `POST /v1/desktop/attachments`, so
+        # digest-staged image uploads on `PromptImage` are desktop-only.
+        "image_refs",
     }
 )
 
@@ -102,6 +105,9 @@ def static_feature_flags() -> dict[str, Any]:
     """
     return {
         "auth": 1,
+        # Multipart image staging via `POST /v1/desktop/attachments` (`kind="image"`)
+        # paired with digest-only `PromptImage` references on `POST /messages`.
+        "image_refs": 1,
         # Amazon Bedrock's AWS panel routes (``routes/auth.py``: context,
         # connection, sso-login, check; bedrock design §7). The desktop shows
         # the AWS panel only when this is present; older backends answer the

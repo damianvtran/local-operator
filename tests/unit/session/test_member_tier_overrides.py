@@ -233,6 +233,7 @@ def make_session(
         stream_fn=stream,
         tools=[],
         transcript=Transcript(transcript or (tmp_path / "sess")),
+        cwd=str(tmp_path),
         system_blocks_provider=lambda: ["stable"],
         team_registry=registry,
     )
@@ -1255,6 +1256,7 @@ async def test_legacy_attachment_needs_local_reattach_for_new_suggestions(
         stream_fn=stream,
         tools=[],
         transcript=Transcript(directory),
+        cwd=str(tmp_path),
         system_blocks_provider=lambda: ["stable"],
         team_registry=teams,
         agent_registry=agents,
@@ -1404,6 +1406,7 @@ def _role_session(
         stream_fn=stream,
         tools=[],
         transcript=Transcript(tmp_path / "sess"),
+        cwd=str(tmp_path),
         system_blocks_provider=lambda: ["stable"],
         team_registry=registry,
         agent_registry=agents,

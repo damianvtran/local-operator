@@ -1686,6 +1686,7 @@ async def test_cold_trace_discriminates_actual_proof_and_delays(
         assert selected_model.context_window == 765432
     finally:
         await facade.dispose()
+    open_trace.flush()
     rows = [json.loads(line) for line in path.read_text().splitlines()]
     assert len(rows) == 1
     row = rows[0]
@@ -1746,6 +1747,7 @@ async def test_cold_trace_off_on_preserves_state_witness_and_thread_calls(
         assert "_cold_open_trace" not in vars(facade)
         await facade.dispose()
     assert snapshots[0] == snapshots[1]
+    open_trace.flush()
     assert len(path.read_text().splitlines()) == 1
 
 
@@ -1772,6 +1774,9 @@ async def test_cold_trace_closes_partial_record_without_swallowing_failure(
         task.cancel()
     with pytest.raises(ValueError if failure == "error" else asyncio.CancelledError):
         await task
+    from local_operator.session import open_trace
+
+    open_trace.flush()
     row = json.loads(path.read_text())
     assert row["outcome"] == ("failed" if failure == "error" else "cancelled")
     assert "model_synthesis_ms" in row

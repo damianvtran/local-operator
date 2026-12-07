@@ -22,12 +22,13 @@ DEFERRED (``tools/deferral.py``): provisioning is rare, so the schema stays off
 the wire until ``read tool://integrations`` or a first call.
 
 THE TWO-STEP SHAPE every widening op follows (publish_app, mint_token,
-rotate_token, create_hook, enable_hook, add_to_channel): the first call obtains
-a server commitment (the draft's, or ``prepare: true``) and files ONE
-host-authored ask that freezes it; the model ends the turn. When the person's
-answer arrives as its own turn, the model repeats the call; the seam grants
-only on that person's affirmative answer in this run, and the tool sends the
-FROZEN commitment and payload — never ones the model re-supplies. ``disable_hook``
+rotate_token, create_hook, enable_hook, add_to_channel, widening
+update_channel): the first call obtains a server commitment (the draft's, or
+``prepare: true``) and files ONE host-authored ask that freezes it; the model
+ends the turn. When the person's answer arrives as its own turn, the model
+repeats the call; the seam grants only on that person's affirmative answer in
+this run, and the tool sends the FROZEN commitment and payload — never ones
+the model re-supplies. ``disable_hook``, strict-narrowing ``update_channel``,
 and ``revoke`` narrow reach (the server ungates them) and run at once behind
 the write-tier approval.
 
@@ -52,7 +53,15 @@ TOOL_NAME = "integrations"
 
 READ_OPS = frozenset({"status", "list", "get_app"})
 GATED_OPS = frozenset(
-    {"publish_app", "mint_token", "rotate_token", "create_hook", "enable_hook", "add_to_channel"}
+    {
+        "publish_app",
+        "mint_token",
+        "rotate_token",
+        "create_hook",
+        "enable_hook",
+        "add_to_channel",
+        "update_channel",
+    }
 )
 
 #: Server commitment ``action`` per op (agent-server integration_service.go
@@ -65,16 +74,17 @@ SERVER_ACTION = {
     "create_hook": "create_hook",
     "enable_hook": "patch_hook",
     "add_to_channel": "install",
+    "update_channel": "patch_installation",
 }
 
 _DESCRIPTION = (
     "Provision Radient Team Integrations for the user's organization (owner/admin; Team plan or "
     "trial). Read guide://team-bridge-integrations first. Ops: status, list, get_app, draft_app, "
-    "publish_app, add_to_channel, create_hook, enable_hook, disable_hook, mint_token, "
-    "rotate_token, revoke. draft_app and each credential/channel/enable_hook op file ONE "
-    "approval ask and return state=queued: end the turn; when the user's answer arrives, repeat "
-    "the SAME call (or pass ask_id). Credentials are sealed into the local secret store as "
-    "secret_name and never shown; results are metadata."
+    "publish_app, add_to_channel, update_channel, create_hook, enable_hook, disable_hook, "
+    "mint_token, rotate_token, revoke. draft_app and widening ops (credentials, channel add, "
+    "enable_hook, widening update_channel) file ONE approval ask and return state=queued: end the "
+    "turn; when answered, repeat the SAME call (or pass ask_id). Credentials seal into the local "
+    "secret store as secret_name and are never shown; results are metadata."
 )
 
 
@@ -90,6 +100,7 @@ class IntegrationsParams(BaseModel):
         "draft_app",
         "publish_app",
         "add_to_channel",
+        "update_channel",
         "create_hook",
         "enable_hook",
         "disable_hook",
@@ -115,7 +126,19 @@ class IntegrationsParams(BaseModel):
     )
     channel_ids: list[str] | None = Field(
         default=None,
-        description="bcv_… channels: draft_app/create_hook destinations; add_to_channel takes one.",
+        description=(
+            "bcv_… channels: draft_app/create_hook destinations; add_to_channel/update_channel "
+            "take one."
+        ),
+    )
+    wake_min_severity: Literal["none", "sev1", "sev2", "sev3", "sev4"] | None = Field(
+        default=None, description="update_channel: wake severity floor."
+    )
+    configured_mentions: list[str] | None = Field(
+        default=None, description="update_channel: bep_… channel agent ids ([] clears)."
+    )
+    allow_deterministic_runbooks: bool | None = Field(
+        default=None, description="update_channel: allow deterministic runbooks."
     )
     credential: Literal["token", "hook", "none"] | None = Field(
         default=None, description="draft_app: initial credential bundled into publish."
@@ -148,7 +171,17 @@ def _approval_tier(args: dict[str, Any]) -> Literal["read", "write", "exec"]:
 def _describe_approval(args: dict[str, Any], cwd: str) -> str:
     del cwd  # the target is remote
     op = args.get("op")
-    parts = [str(p) for p in (args.get("app_id"), args.get("hook_id") or args.get("token_id")) if p]
+    channel_ids = args.get("channel_ids")
+    channel_sub = (
+        channel_ids[0]
+        if op == "update_channel" and isinstance(channel_ids, list) and len(channel_ids) == 1
+        else None
+    )
+    parts = [
+        str(p)
+        for p in (args.get("app_id"), args.get("hook_id") or args.get("token_id") or channel_sub)
+        if p
+    ]
     subject = " ".join(parts) if parts else str(args.get("name") or "")
     return f"integrations {op} {subject}".strip()
 
@@ -218,7 +251,11 @@ def _make_client(context: ToolContext) -> Any:
 async def _resolve_tenant(client: Any, tenant_id: str | None) -> tuple[str, str]:
     """``(tenant_id, org_name)``. With no id, exactly one organization must exist."""
 
-    from local_operator.team_bridge.integrations import IntegrationRefusal, check_id
+    from local_operator.team_bridge.integrations import (
+        IntegrationRefusal,
+        check_id,
+        sanitize_display_label,
+    )
 
     status = await client.messaging_status()
     tenants = [t for t in status.get("tenants") or [] if isinstance(t, dict)]
@@ -226,7 +263,7 @@ async def _resolve_tenant(client: Any, tenant_id: str | None) -> tuple[str, str]
         tid = check_id("tenant", tenant_id)
         for t in tenants:
             if t.get("tenant_id") == tid:
-                return tid, str(t.get("tenant_name") or tid)
+                return tid, sanitize_display_label(t.get("tenant_name"), fallback=tid)
         return tid, tid
     if len(tenants) != 1:
         names = [{"tenant_id": t.get("tenant_id"), "name": t.get("tenant_name")} for t in tenants]
@@ -235,7 +272,8 @@ async def _resolve_tenant(client: Any, tenant_id: str | None) -> tuple[str, str]
             f"pass tenant_id: this account belongs to {len(tenants)} organizations: {names}",
         )
     t = tenants[0]
-    return str(t.get("tenant_id")), str(t.get("tenant_name") or t.get("tenant_id"))
+    tid = str(t.get("tenant_id"))
+    return tid, sanitize_display_label(t.get("tenant_name"), fallback=tid)
 
 
 def _app_name(detail: dict[str, Any]) -> str:
@@ -301,6 +339,55 @@ def _hook_summary(hook: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _extract_installation(response: dict[str, Any]) -> dict[str, Any] | None:
+    """Accept either ``{"installation": {...}}`` or a flat installation dict from PATCH."""
+
+    inst = response.get("installation")
+    if isinstance(inst, dict):
+        return inst
+    if isinstance(response.get("conversation_id"), str) and response["conversation_id"].startswith(
+        "bcv_"
+    ):
+        return response
+    return None
+
+
+def _installation_summary(inst: dict[str, Any]) -> dict[str, Any]:
+    """Allowlisted channel installation metadata returned to the model (zero secrets/hashes)."""
+
+    from local_operator.team_bridge.integrations import sanitize_configured_mentions
+
+    return {
+        "id": inst.get("id"),
+        "conversation_id": inst.get("conversation_id"),
+        "wake_min_severity": inst.get("wake_min_severity"),
+        "allow_deterministic_runbooks": inst.get("allow_deterministic_runbooks"),
+        "configured_mentions": sanitize_configured_mentions(inst.get("configured_mentions")),
+    }
+
+
+def _format_channel_settings_diff(
+    current: tuple[str, list[str], bool], nxt: tuple[str, list[str], bool]
+) -> str:
+    """Human-readable diff of effective channel settings for the widening consent card."""
+
+    cur_wake, cur_mentions, cur_runbooks = current
+    next_wake, next_mentions, next_runbooks = nxt
+    parts: list[str] = []
+    if next_wake != cur_wake:
+        parts.append(f"wake_min_severity: {cur_wake} → {next_wake}")
+    if next_mentions != cur_mentions:
+        cur_m = ", ".join(cur_mentions) if cur_mentions else "none"
+        next_m = ", ".join(next_mentions) if next_mentions else "none"
+        parts.append(f"configured_mentions: {cur_m} → {next_m}")
+    if next_runbooks != cur_runbooks:
+        parts.append(
+            f"allow_deterministic_runbooks: {str(cur_runbooks).lower()} → "
+            f"{str(next_runbooks).lower()}"
+        )
+    return "; ".join(parts)
+
+
 async def _op_status(client: Any, params: IntegrationsParams) -> dict[str, Any]:
     from local_operator.team_bridge.integrations import IntegrationRefusal
 
@@ -360,8 +447,10 @@ class _Run:
 
         from local_operator.team_bridge.integrations import (
             IntegrationRefusal,
+            check_configured_mentions,
             check_id,
             check_scopes,
+            check_wake_min_severity,
         )
 
         p = self.p
@@ -401,6 +490,25 @@ class _Run:
         if p.op == "enable_hook":
             target["hook_id"] = check_id("hook", p.hook_id)
             return target, {"status": "on"}, "", "", False
+        if p.op == "update_channel":
+            ids = [check_id("conversation", c) for c in p.channel_ids or []]
+            if len(ids) != 1:
+                raise IntegrationRefusal("invalid", "update_channel takes exactly one channel id.")
+            target["conversation_id"] = ids[0]
+            payload = {}
+            if p.wake_min_severity is not None:
+                payload["wake_min_severity"] = check_wake_min_severity(p.wake_min_severity)
+            if p.configured_mentions is not None:
+                payload["configured_mentions"] = check_configured_mentions(p.configured_mentions)
+            if p.allow_deterministic_runbooks is not None:
+                payload["allow_deterministic_runbooks"] = bool(p.allow_deterministic_runbooks)
+            if not payload:
+                raise IntegrationRefusal(
+                    "invalid",
+                    "update_channel needs at least one of wake_min_severity, "
+                    "configured_mentions, or allow_deterministic_runbooks.",
+                )
+            return target, payload, "", "", False
         # add_to_channel
         ids = [check_id("conversation", c) for c in p.channel_ids or []]
         if len(ids) != 1:
@@ -436,12 +544,7 @@ class _Run:
             "description": app_raw.get("description"),
         }
         installations = [
-            {
-                "id": row.get("id"),
-                "conversation_id": row.get("conversation_id"),
-                "wake_min_severity": row.get("wake_min_severity"),
-                "allow_deterministic_runbooks": row.get("allow_deterministic_runbooks"),
-            }
+            _installation_summary(row)
             for row in detail.get("installations") or []
             if isinstance(row, dict)
         ]
@@ -500,6 +603,7 @@ class _Run:
             check_id,
             check_scopes,
             preflight_secret_name,
+            sanitize_display_label,
         )
 
         p = self.p
@@ -546,7 +650,7 @@ class _Run:
         names = await self.channel_names(channels)
         copy = AskCopy(
             op="publish_app",
-            app_name=name,
+            app_name=sanitize_display_label(name, fallback=app_id),
             org_name=self.org,
             channels=names,
             scopes=scopes,
@@ -569,14 +673,18 @@ class _Run:
         )
 
     async def channel_names(self, ids: list[str]) -> list[str]:
+        from local_operator.team_bridge.integrations import format_channel_label
+
         if not ids:
             return []
         try:
             ch = await self.client.channels(self.tenant)
         except Exception:  # noqa: BLE001 - names are a reading aid; ids still identify
-            return ids
-        by_id = {c.get("id"): c.get("name") for c in ch.get("channels") or []}
-        return [str(by_id.get(i) or i) for i in ids]
+            return [format_channel_label(None, fallback=i) for i in ids]
+        by_id = {
+            c.get("id"): c.get("name") for c in ch.get("channels") or [] if isinstance(c, dict)
+        }
+        return [format_channel_label(by_id.get(i), fallback=i) for i in ids]
 
     def file_ask(
         self,
@@ -664,7 +772,9 @@ class _Run:
             IntegrationRefusal,
             action_key,
             ask_ref_for,
+            classify_installation_update,
             preflight_secret_name,
+            sanitize_display_label,
             seal_from_response,
         )
 
@@ -764,9 +874,12 @@ class _Run:
         if credential:
             preflight_secret_name(secret_name, rotate=rotate)
         detail = await self.client.get_app(self.tenant, target["app_id"])
-        app_name = _app_name(detail) or target["app_id"]
+        app_name = sanitize_display_label(_app_name(detail), fallback=target["app_id"])
         app = detail.get("app") or {}
         hook_row: dict[str, Any] | None = None
+        inst_row: dict[str, Any] | None = None
+        inst_cur: tuple[str, list[str], bool] | None = None
+        inst_next: tuple[str, list[str], bool] | None = None
         if p.op == "enable_hook":
             hook_row = next(
                 (
@@ -788,12 +901,77 @@ class _Run:
                 if hook_row.get("id"):
                     already_out["ingest_path"] = f"/v1/integrations/hooks/{hook_row['id']}"
                 return _result(self.tool_call_id, already_out)
-        # Defer missing-hook refusal until after prepare: true. GET /apps/:id
-        # authorizes any org member (visibility="member", hooks=[]) and skips
-        # the Team plan eligibility check, so calling prepare: true first lets
-        # agent-server return the authoritative 403 insufficient_role,
-        # 403 team_plan_required, or 404 not_found (matching rotate_token).
-        prepared = await self.client.gated(self.tenant, p.op, target, {**payload, "prepare": True})
+        elif p.op == "update_channel":
+            inst_row = next(
+                (
+                    row
+                    for row in detail.get("installations") or []
+                    if isinstance(row, dict)
+                    and row.get("conversation_id") == target["conversation_id"]
+                ),
+                None,
+            )
+            if inst_row is not None:
+                kind, inst_cur, inst_next = classify_installation_update(inst_row, payload)
+                if kind == "noop":
+                    return _result(
+                        self.tool_call_id,
+                        {
+                            "ok": True,
+                            "op": "update_channel",
+                            "state": "done",
+                            "unchanged": True,
+                            "installation": _installation_summary(_strip_secrets(inst_row)),
+                            "message": "Channel settings are already set to the requested values.",
+                        },
+                    )
+                if kind == "narrow":
+                    # Strict narrowing (no axis widens, >=1 axis narrows): server ungates
+                    # it, so apply immediately behind the write-tier approval with zero ask card.
+                    response = _strip_secrets(
+                        await self.client.patch_installation(
+                            self.tenant, target["app_id"], target["conversation_id"], payload
+                        )
+                    )
+                    updated = _extract_installation(response)
+                    return _result(
+                        self.tool_call_id,
+                        {
+                            "ok": True,
+                            "op": "update_channel",
+                            "state": "done",
+                            "installation": (
+                                _installation_summary(updated)
+                                if updated
+                                else {"conversation_id": target["conversation_id"], **payload}
+                            ),
+                            "message": "Channel settings updated on Radient.",
+                        },
+                    )
+        # Defer missing-hook/installation refusal until after prepare: true. GET
+        # /apps/:id authorizes any org member (visibility="member", empty lists)
+        # and skips the Team plan eligibility check, so calling prepare: true first
+        # lets agent-server return the authoritative 403 insufficient_role, 403
+        # team_plan_required, or 404 not_found (matching rotate_token).
+        try:
+            prepared = await self.client.gated(
+                self.tenant, p.op, target, {**payload, "prepare": True}
+            )
+        except IntegrationRefusal as exc:
+            if (
+                p.op == "update_channel"
+                and inst_row is None
+                and exc.code == "not_found"
+                and detail.get("visibility") == "full"
+            ):
+                raise IntegrationRefusal(
+                    "refused",
+                    f"App {app_name} is not installed in channel {target['conversation_id']}. "
+                    "Add it first with `integrations op=add_to_channel`.",
+                    code="not_found",
+                    http_status=404,
+                ) from None
+            raise
         if p.op == "enable_hook" and hook_row is None:
             # Fail closed: never file an enable_hook consent card without the
             # automation's routes, vendor, and name from GET /apps/:app_id.
@@ -801,12 +979,21 @@ class _Run:
                 "refused",
                 "Radient did not return the automation details required to review this action.",
             )
+        if p.op == "update_channel" and (inst_row is None or inst_cur is None or inst_next is None):
+            # Fail closed: never file an update_channel consent card without the
+            # current installation settings from GET /apps/:app_id.
+            raise IntegrationRefusal(
+                "refused",
+                "Radient did not return the channel installation details required to review "
+                "this action.",
+            )
         commitment = prepared.get("commitment") or {}
         subject = {
             "rotate_token": target.get("token_id", ""),
             "create_hook": payload.get("vendor", ""),
         }.get(p.op, "")
         hook_name = ""
+        settings_summary = ""
         channel_ids: list[str] = []
         if p.op in ("mint_token", "rotate_token"):
             # A token can address every installed channel, not a model's
@@ -830,11 +1017,14 @@ class _Run:
                 seen_channels.add(canary)
                 channel_ids.append(canary)
             subject = str(hook_row.get("vendor") or "")
-            hook_name = str(hook_row.get("name") or target["hook_id"])
+            hook_name = sanitize_display_label(hook_row.get("name"), fallback=target["hook_id"])
         elif p.op == "add_to_channel":
             channel_ids = [payload["conversation_id"]]
+        elif p.op == "update_channel" and inst_cur is not None and inst_next is not None:
+            channel_ids = [target["conversation_id"]]
+            settings_summary = _format_channel_settings_diff(inst_cur, inst_next)
         channels = await self.channel_names(channel_ids)
-        if p.op == "add_to_channel":
+        if p.op in ("add_to_channel", "update_channel"):
             subject = channels[0]
         if p.op == "publish_app":
             channel_ids = list(app.get("proposed_channel_ids") or [])
@@ -876,6 +1066,7 @@ class _Run:
             secret_name=secret_name,
             detail=subject,
             hook_name=hook_name,
+            settings_summary=settings_summary,
         )
         snapshot: dict[str, Any] = {
             "revision": app.get("revision"),
@@ -885,9 +1076,23 @@ class _Run:
         if p.op == "enable_hook" and hook_row is not None:
             snapshot["hook_id"] = target["hook_id"]
             snapshot["hook_revision"] = hook_row.get("revision")
+        if p.op == "update_channel" and inst_cur is not None and inst_next is not None:
+            snapshot["conversation_id"] = target["conversation_id"]
+            snapshot["current_settings"] = {
+                "wake_min_severity": inst_cur[0],
+                "configured_mentions": list(inst_cur[1]),
+                "allow_deterministic_runbooks": inst_cur[2],
+            }
+            snapshot["next_settings"] = {
+                "wake_min_severity": inst_next[0],
+                "configured_mentions": list(inst_next[1]),
+                "allow_deterministic_runbooks": inst_next[2],
+            }
         extra: dict[str, Any] = {"app_id": target["app_id"]}
         if "hook_id" in target:
             extra["hook_id"] = target["hook_id"]
+        if "conversation_id" in target:
+            extra["conversation_id"] = target["conversation_id"]
         return self.file_ask(
             p.op,
             key,
@@ -924,7 +1129,12 @@ class _Run:
                 i.get("conversation_id") for i in response.get("installations") or []
             ]
         if response.get("installation"):
-            out["installation"] = response["installation"].get("conversation_id")
+            if op == "update_channel":
+                inst = _extract_installation(_strip_secrets(response))
+                if inst is not None:
+                    out["installation"] = _installation_summary(inst)
+            else:
+                out["installation"] = response["installation"].get("conversation_id")
         token = response.get("token")
         if token:
             out["token"] = {
@@ -963,6 +1173,8 @@ class _Run:
             out["message"] = f"{out['message']} {off_note}" if out.get("message") else off_note
         elif op == "enable_hook":
             out["message"] = "Automation turned on on Radient."
+        elif op == "update_channel":
+            out["message"] = "Channel settings updated on Radient."
         return out
 
     async def disable_hook(self) -> ToolResult:

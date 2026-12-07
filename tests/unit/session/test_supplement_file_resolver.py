@@ -282,8 +282,12 @@ def test_unchanged_file_is_not_reread_and_a_rewrite_is(
     reads: list[Path] = []
     original = Path.read_bytes
 
+    resolved_target = target.resolve()
+
     def counting(self: Path) -> bytes:
-        reads.append(self)
+        # Ignore unrelated transcript prefix-cache sidecar reads.
+        if self == resolved_target:
+            reads.append(self)
         return original(self)
 
     monkeypatch.setattr(Path, "read_bytes", counting)

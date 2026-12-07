@@ -196,6 +196,9 @@ def _app(root: Path, config: ConfigManager) -> tuple[FastAPI, DesktopSessions]:
 
 
 def _rows(trace_file: Path) -> list[dict[str, Any]]:
+    from local_operator.session import open_trace
+
+    open_trace.flush()
     return [json.loads(line) for line in trace_file.read_text().splitlines()]
 
 

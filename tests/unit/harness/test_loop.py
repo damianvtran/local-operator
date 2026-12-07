@@ -3773,7 +3773,16 @@ def test_lower_effort_declines_to_retreat_from_the_auto_sentinel():
     from local_operator.model.configure import build_model_spec
 
     router = build_model_spec("radient", "auto")
-    assert router.reasoning_efforts == ("auto", "low", "medium", "high")
+    assert router.reasoning_efforts == (
+        "auto",
+        "none",
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+    )
     assert router.reasoning_efforts[0] == "auto"
     assert _lower_effort(router) is None, "no rung below the sentinel: decline"
 
@@ -3797,16 +3806,29 @@ def test_lower_effort_steps_onto_real_rungs_only():
     from local_operator.model.configure import build_model_spec
 
     router = build_model_spec("radient", "auto")
-    assert router.reasoning_efforts == ("auto", "low", "medium", "high")
+    assert router.reasoning_efforts == (
+        "auto",
+        "none",
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+    )
 
     def at(level: str):
         return router.model_copy(update={"reasoning_effort": level})
 
+    assert _lower_effort(at("max")) == "xhigh"
+    assert _lower_effort(at("xhigh")) == "high"
     assert _lower_effort(at("high")) == "medium"
     assert _lower_effort(at("medium")) == "low"
-    # The regression: ``low`` is the cheapest real rung, so below it is nothing
+    assert _lower_effort(at("low")) == "minimal"
+    assert _lower_effort(at("minimal")) == "none"
+    # The regression: ``none`` is the cheapest real rung, so below it is nothing
     # — NOT the ``auto`` sentinel that merely sits at index 0.
-    assert _lower_effort(at("low")) is None
+    assert _lower_effort(at("none")) is None
     assert _lower_effort(at("auto")) is None
 
 

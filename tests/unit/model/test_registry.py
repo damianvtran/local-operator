@@ -995,15 +995,25 @@ def test_aggregator_router_rows_advertise_prompt_caching(provider: str) -> None:
 @pytest.mark.parametrize(
     "provider, model_id, ladder, default",
     [
-        # Radient's server interprets the `auto` sentinel, so its ladder carries
-        # `auto` as a member AND seeds it: the harness states the route's own
-        # dispatch intent rather than a depth it picked.
-        ("radient", "auto", ("auto", "low", "medium", "high"), "auto"),
+        # Radient's server interprets the `auto` sentinel and clamps every
+        # `EFFORT_ORDER` rung per active tier/model, so its ladder carries all
+        # 8 rungs and seeds `auto`.
+        (
+            "radient",
+            "auto",
+            ("auto", "none", "minimal", "low", "medium", "high", "xhigh", "max"),
+            "auto",
+        ),
         # ``radient-key`` is the legacy login flavour of the same server-side
         # sentinel resolution, so it carries the identical ladder and seed. It
         # has no registry row of its own (``get_model_info`` does not dispatch
         # it), so it is built without an explicit ``info``.
-        ("radient-key", "auto", ("auto", "low", "medium", "high"), "auto"),
+        (
+            "radient-key",
+            "auto",
+            ("auto", "none", "minimal", "low", "medium", "high", "xhigh", "max"),
+            "auto",
+        ),
         # OpenRouter validates `reasoning_effort` against its own enum and 400s
         # on a member it does not define (openclaw #77350), so `auto` must NOT
         # reach its ladder; `high` is its documented current default.

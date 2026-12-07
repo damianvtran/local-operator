@@ -14,6 +14,7 @@ import hashlib
 import json
 import sqlite3
 import time
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -187,7 +188,7 @@ def _screen(config_dir, owner, runner, *, item=None, policy=None):
 
 
 def _count(config_dir: Path, table: str) -> int:
-    with sqlite3.connect(state_db_path(config_dir)) as conn:
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
         try:
             return int(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
         except sqlite3.OperationalError:
@@ -312,7 +313,7 @@ def test_setting_off_keeps_the_v2_hold_a_model_hold(tmp_path) -> None:
     _setting(config_dir, False)
     out = _screen(config_dir, owner, Runner(REL_L01_HOLD))
     assert out.hold_code == "model_hold"
-    with sqlite3.connect(state_db_path(config_dir)) as conn:
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
         names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     assert "work_scope_decisions" not in names
 
@@ -411,7 +412,7 @@ def test_setting_off_is_byte_identical_to_today(tmp_path) -> None:
         store.commit_enrollment(owner, OwnerReceipt("bridge_consent_v1", "ref-1"))
         _setting(config_dir, setting)
         out = _screen(config_dir, owner, Runner(NEW_WORK))
-        with sqlite3.connect(state_db_path(config_dir)) as conn:
+        with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
             tables = sorted(
                 r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
             )
@@ -615,7 +616,7 @@ def test_a_release_with_a_bad_signature_is_refused_and_the_hold_stands(rig) -> N
     config_dir, store, owner = rig
     _screen(config_dir, owner, Runner(NEW_WORK))
     _decide(config_dir, owner, "deliver")
-    with sqlite3.connect(state_db_path(config_dir)) as conn:
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
         sig = conn.execute("SELECT signature FROM owner_releases").fetchone()[0]
         flipped = sig[:-2] + ("00" if sig[-2:] != "00" else "11")
         conn.execute("UPDATE owner_releases SET signature = ?", (flipped,))
@@ -631,7 +632,7 @@ def test_a_release_for_a_changed_decision_is_refused(rig) -> None:
     config_dir, store, owner = rig
     _screen(config_dir, owner, Runner(NEW_WORK))
     _decide(config_dir, owner, "deliver")
-    with sqlite3.connect(state_db_path(config_dir)) as conn:
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
         conn.execute("UPDATE work_scope_decisions SET screener_model = 'auto'")
     out = _screen(config_dir, owner, Runner(DELIVER))
     assert out.disposition == "hold" and _count(config_dir, "screening_receipts") == 0
@@ -1475,7 +1476,7 @@ def test_a_row_without_the_preferred_flag_is_never_releasable(rig) -> None:
 
     config_dir, store, owner = rig
     _screen(config_dir, owner, Runner(NEW_WORK))
-    with sqlite3.connect(state_db_path(config_dir)) as conn:
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
         conn.execute("UPDATE work_scope_decisions SET screener_preferred = 0")
     with pytest.raises(HoldRefused) as refused:
         _decide(config_dir, owner, "deliver")
@@ -1751,7 +1752,7 @@ def test_tampered_signed_provenance_is_refused(rig, field, value):
     config_dir, store, owner = rig
     _screen(config_dir, owner, Runner(NEW_WORK))
     _decide(config_dir, owner, "deliver")
-    with sqlite3.connect(state_db_path(config_dir)) as conn:
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
         conn.execute(f"UPDATE owner_releases SET {field} = ?", (value,))
     again = Runner(DELIVER)
     out = _screen(config_dir, owner, again)
@@ -1825,7 +1826,7 @@ EIGHT_DAYS_S = 8 * 24 * 3600.0
 
 
 def _age_decision(config_dir: Path, seconds: float, *, message_id: str = MESSAGE_ID) -> None:
-    with sqlite3.connect(state_db_path(config_dir)) as conn:
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
         conn.execute(
             "UPDATE work_scope_decisions SET created_at = created_at - ? WHERE message_id = ?",
             (seconds, message_id),
@@ -1927,7 +1928,7 @@ def test_a_receipt_with_no_local_hold_row_is_refused(api) -> None:
     (item,) = _listed(call)
     receipt = item["discard_receipt"]
     # The hold row is gone (the hub hold settled elsewhere); the decision stays.
-    with sqlite3.connect(state_db_path(config_dir)) as conn:
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
         conn.execute("DELETE FROM screening_holds")
     assert _listed(call) == []
     out = call("POST", f"{HOLDS}/{MESSAGE_ID}/discard", json=_receipt_body(receipt))
@@ -1947,7 +1948,7 @@ def test_holds_written_in_the_same_instant_list_in_a_stable_order(api) -> None:
     ids = ["bcmsg_cccccccc", "bcmsg_aaaaaaaa", "bcmsg_bbbbbbbb"]
     for message_id in ids:
         store.persist_hold(owner, message_id, "runner_unavailable")
-    with sqlite3.connect(state_db_path(config_dir)) as conn:
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
         conn.execute("UPDATE screening_holds SET created_at = 1795000000.0")
     for _ in range(3):
         assert [item["message_id"] for item in _listed(call)] == sorted(ids)
@@ -1965,7 +1966,7 @@ LOCAL_TERMINAL = "discarded_local_unconfirmed"
 
 
 def _local_terminals(config_dir: Path) -> list[dict[str, Any]]:
-    with sqlite3.connect(state_db_path(config_dir)) as conn:
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
         conn.row_factory = sqlite3.Row
         try:
             return [dict(r) for r in conn.execute("SELECT * FROM owner_release_local_terminals")]
@@ -2078,7 +2079,7 @@ def test_a_receipt_from_another_generation_settles_nothing(api) -> None:
         json=_receipt_body(receipt, expected_account_id="acc_other"),
     )
     assert wrong.status_code == 409 and wrong.json()["detail"]["code"] == "account_mismatch"
-    with sqlite3.connect(state_db_path(config_dir)) as conn:
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
         conn.execute("UPDATE enrollments SET enrollment_generation = enrollment_generation + 1")
     regen = call("POST", f"{HOLDS}/{MESSAGE_ID}/discard", json=_receipt_body(receipt))
     assert regen.status_code == 409
@@ -2101,7 +2102,7 @@ def test_a_decision_naming_another_conversation_is_never_actionable(api) -> None
         f"message_available:conversation_id={CONVERSATION_ID}/{MESSAGE_ID}/1/1/human",
         before["hold_code"],
     )
-    with sqlite3.connect(state_db_path(config_dir)) as conn:
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
         conn.execute("UPDATE work_scope_decisions SET conversation_id = 'bcv_zyxwvuts'")
     (item,) = _listed(call)
     assert item["conversation_id"] == CONVERSATION_ID

@@ -400,11 +400,36 @@ class _RepoHasher:
             for slot in _ancestor_test_slots(test_rel):
                 sh = self.file_hash(slot)
                 h.update(f"a:{slot}={sh if sh is not None else '<missing>'}\n".encode("utf-8"))
+        dep_file_set = set(dep_files)
+        checked_ns_ancs: set[str] = set()
         for rel in dep_files:
             fh = self.file_hash(rel)
             if fh is None:
                 return None
             h.update(f"f:{rel}={fh}\n".encode("utf-8"))
+            if rel.endswith(".py"):
+                # Detect a newly created package `mod/__init__.py` shadowing `mod.py`.
+                if not rel.endswith("/__init__.py") and rel != "__init__.py":
+                    shadow = f"{rel[:-3]}/__init__.py"
+                    if self.file_hash(shadow) is not None:
+                        h.update(f"s:{shadow}=present\n".encode("utf-8"))
+                # Bind absence of `anc/__init__.py` and `anc.py` for PEP 420
+                # namespace ancestors (where `anc/__init__.py` is not in `dep_files`).
+                if "/" in rel:
+                    parts = rel.split("/")[:-1]
+                    for k in range(1, len(parts) + 1):
+                        anc = "/".join(parts[:k])
+                        if anc in checked_ns_ancs:
+                            continue
+                        checked_ns_ancs.add(anc)
+                        anc_init = f"{anc}/__init__.py"
+                        if anc_init not in dep_file_set:
+                            ih = self.file_hash(anc_init)
+                            if ih is not None:
+                                h.update(f"ns:{anc_init}={ih}\n".encode("utf-8"))
+                            ph = self.file_hash(f"{anc}.py")
+                            if ph is not None:
+                                h.update(f"ns:{anc}.py={ph}\n".encode("utf-8"))
         for rel in dep_dirs:
             dh = self.dir_hash(rel)
             if dh is None:
@@ -434,7 +459,84 @@ class _TopLevelImportResolver:
         self._mod_to_file: dict[str, str] = {}
         self._file_to_mod: dict[str, str] = {}
         self._direct_cache: dict[str, frozenset[str]] = {}
+        self._eager_cache: dict[
+            str, tuple[frozenset[str], frozenset[str], frozenset[tuple[str, str]]]
+        ] = {}
+        self._pep562_info_cache: dict[
+            str,
+            tuple[
+                bool,
+                frozenset[str],
+                dict[str, frozenset[str]],
+                frozenset[str],
+                frozenset[str],
+            ],
+        ] = {}
+        self._ast_cache: dict[str, ast.Module | None] = {}
         self._index_modules()
+
+    def _parse_ast(self, rel: str) -> ast.Module | None:
+        if rel in self._ast_cache:
+            return self._ast_cache[rel]
+        path = self.repo / rel
+        if not path.is_file():
+            self._ast_cache[rel] = None
+            return None
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8", errors="ignore"))
+        except SyntaxError:
+            self._ast_cache[rel] = None
+            return None
+        self._ast_cache[rel] = tree
+        return tree
+
+    def _full_mod_name(self, src_rel: str, mod_name: str, level: int) -> str:
+        if level > 0:
+            src_mod = self._file_to_mod.get(src_rel, "")
+            is_pkg = src_rel.endswith("/__init__.py")
+            pkg_parts = src_mod.split(".") if is_pkg else src_mod.split(".")[:-1]
+            up = level - 1
+            base_parts = pkg_parts[:-up] if up > 0 else pkg_parts
+            prefix = ".".join(base_parts)
+            return f"{prefix}.{mod_name}" if (prefix and mod_name) else (mod_name or prefix)
+        return mod_name or ""
+
+    def _resolve_module_str(self, src_rel: str, raw: str, *, leaf_only: bool = False) -> set[str]:
+        val = raw.strip()
+        if not val or " " in val or "\n" in val:
+            return set()
+        if val.startswith("."):
+            dots = len(val) - len(val.lstrip("."))
+            mod_tail = val[dots:]
+            if not mod_tail:
+                return set()
+            if leaf_only:
+                full = self._full_mod_name(src_rel, mod_tail, dots)
+                target = self._mod_to_file.get(full) if full else None
+                return {target} if target is not None else set()
+            return self._resolve(src_rel, mod_tail, dots, ())
+        if val in self._mod_to_file:
+            return {self._mod_to_file[val]} if leaf_only else self._resolve(src_rel, val, 0, ())
+        if "." not in val and src_rel.endswith("/__init__.py"):
+            pkg_mod = self._file_to_mod.get(src_rel, "")
+            if pkg_mod:
+                cand = f"{pkg_mod}.{val}"
+                if cand in self._mod_to_file:
+                    return {self._mod_to_file[cand]}
+        return set()
+
+    def _resolve_leaf_from(
+        self, src_rel: str, mod_name: str, level: int, attr_name: str
+    ) -> set[str]:
+        """Resolve an `ImportFrom` alias to its exact leaf `.py` file (no ancestors)."""
+        full = self._full_mod_name(src_rel, mod_name, level)
+        if attr_name and attr_name != "*":
+            sub_mod = f"{full}.{attr_name}" if full else attr_name
+            sub_file = self._mod_to_file.get(sub_mod)
+            if sub_file is not None:
+                return {sub_file}
+        base_file = self._mod_to_file.get(full) if full else None
+        return {base_file} if base_file is not None else set()
 
     def _index_modules(self) -> None:
         for root_name in ("local_operator", "scripts", "tests"):
@@ -460,16 +562,7 @@ class _TopLevelImportResolver:
 
     def _resolve(self, src_rel: str, mod_name: str, level: int, names: Sequence[str]) -> set[str]:
         out: set[str] = set()
-        if level > 0:
-            src_mod = self._file_to_mod.get(src_rel, "")
-            is_pkg = src_rel.endswith("/__init__.py")
-            pkg_parts = src_mod.split(".") if is_pkg else src_mod.split(".")[:-1]
-            up = level - 1
-            base_parts = pkg_parts[:-up] if up > 0 else pkg_parts
-            prefix = ".".join(base_parts)
-            full = f"{prefix}.{mod_name}" if (prefix and mod_name) else (mod_name or prefix)
-        else:
-            full = mod_name or ""
+        full = self._full_mod_name(src_rel, mod_name, level)
         candidates = [full] if full else []
         for n in names:
             if n != "*":
@@ -571,25 +664,8 @@ class _TopLevelImportResolver:
                     [alias.name for alias in subnode.names],
                 )
         for subnode in ast.walk(tree):
-            if not (isinstance(subnode, ast.Constant) and isinstance(subnode.value, str)):
-                continue
-            val = subnode.value.strip()
-            if not val or " " in val or "\n" in val:
-                continue
-            if val.startswith("."):
-                dots = len(val) - len(val.lstrip("."))
-                mod_tail = val[dots:]
-                if mod_tail:
-                    out |= self._resolve(src_rel, mod_tail, dots, ())
-            elif val in self._mod_to_file:
-                out |= self._resolve(src_rel, val, 0, ())
-            elif "." not in val and src_rel.endswith("/__init__.py"):
-                # Handle `_EXPORTS = {"NAME": ("registry", "NAME")}` sibling refs.
-                pkg_mod = self._file_to_mod.get(src_rel, "")
-                if pkg_mod:
-                    cand = f"{pkg_mod}.{val}"
-                    if cand in self._mod_to_file:
-                        out.add(self._mod_to_file[cand])
+            if isinstance(subnode, ast.Constant) and isinstance(subnode.value, str):
+                out |= self._resolve_module_str(src_rel, subnode.value)
 
     def _ancestor_pkg_inits(self, rel: str) -> set[str]:
         """Return existing ancestor package ``__init__.py`` files for ``rel``."""
@@ -602,17 +678,437 @@ class _TopLevelImportResolver:
             cur = cur.parent
         return out
 
+    def _collect_stmts_precise(
+        self,
+        stmts: Sequence[ast.stmt],
+        src_rel: str,
+        eager_files: set[str],
+        pep562_roots: set[str],
+        pep562_attrs: set[tuple[str, str]],
+    ) -> None:
+        """Collect top-level imports separating ancestor-only packages from PEP 562 uses."""
+        for node in stmts:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    # `import a.b.c` binds `a` (or `a.b.c` if aliased), allowing
+                    # direct attribute reads on any bound dotted prefix.
+                    resolved = self._resolve(src_rel, alias.name, 0, ())
+                    eager_files |= resolved
+                    if alias.asname:
+                        target = self._mod_to_file.get(alias.name)
+                        if target is not None:
+                            pep562_roots.add(target)
+                    else:
+                        pep562_roots |= resolved
+            elif isinstance(node, ast.ImportFrom):
+                full = self._full_mod_name(src_rel, node.module or "", node.level)
+                base_file = self._mod_to_file.get(full) if full else None
+                if full:
+                    eager_files |= self._resolve(src_rel, node.module or "", node.level, ())
+                for alias in node.names:
+                    aname = alias.name
+                    if aname == "*":
+                        if base_file is not None:
+                            pep562_roots.add(base_file)
+                        continue
+                    sub_mod = f"{full}.{aname}" if full else aname
+                    sub_file = self._mod_to_file.get(sub_mod)
+                    if sub_file is not None:
+                        eager_files.add(sub_file)
+                        eager_files |= self._ancestor_pkg_inits(sub_file)
+                        # Caller holds the imported submodule object directly.
+                        pep562_roots.add(sub_file)
+                        # CPython checks PEP 562 `pkg.__getattr__(aname)` before
+                        # importing `pkg/aname.py`, so also track `(base, aname)`
+                        # when `base`'s `__getattr__` maps `aname` elsewhere.
+                        if base_file is not None:
+                            has_ga, _, sym_map, _, tainted_attrs = self._pep562_info(base_file)
+                            if has_ga:
+                                mapped = sym_map.get(aname)
+                                if (
+                                    not sym_map
+                                    or aname in tainted_attrs
+                                    or (mapped is not None and mapped != frozenset({sub_file}))
+                                ):
+                                    pep562_attrs.add((base_file, aname))
+                    elif base_file is not None:
+                        pep562_attrs.add((base_file, aname))
+            elif isinstance(node, ast.If):
+                if not self._is_type_checking_guard(node.test):
+                    self._collect_stmts_precise(
+                        node.body, src_rel, eager_files, pep562_roots, pep562_attrs
+                    )
+                self._collect_stmts_precise(
+                    node.orelse, src_rel, eager_files, pep562_roots, pep562_attrs
+                )
+            elif isinstance(node, ast.Try):
+                self._collect_stmts_precise(
+                    node.body, src_rel, eager_files, pep562_roots, pep562_attrs
+                )
+                for handler in node.handlers:
+                    self._collect_stmts_precise(
+                        handler.body, src_rel, eager_files, pep562_roots, pep562_attrs
+                    )
+                self._collect_stmts_precise(
+                    node.orelse, src_rel, eager_files, pep562_roots, pep562_attrs
+                )
+                self._collect_stmts_precise(
+                    node.finalbody, src_rel, eager_files, pep562_roots, pep562_attrs
+                )
+            elif isinstance(node, (ast.With, ast.For)):
+                self._collect_stmts_precise(
+                    node.body, src_rel, eager_files, pep562_roots, pep562_attrs
+                )
+
+    @staticmethod
+    def _mutated_dict_names(tree: ast.Module) -> set[str]:
+        """Return variable names assigned more than once or mutated anywhere in ``tree``."""
+        assign_counts: dict[str, int] = {}
+        mutated: set[str] = set()
+        mutating_methods = frozenset({"update", "setdefault", "pop", "popitem", "clear"})
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign):
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name):
+                        assign_counts[tgt.id] = assign_counts.get(tgt.id, 0) + 1
+                    elif isinstance(tgt, ast.Subscript) and isinstance(tgt.value, ast.Name):
+                        mutated.add(tgt.value.id)
+            elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                if isinstance(node.target, ast.Name):
+                    assign_counts[node.target.id] = assign_counts.get(node.target.id, 0) + 1
+                elif isinstance(node.target, ast.Subscript) and isinstance(
+                    node.target.value, ast.Name
+                ):
+                    mutated.add(node.target.value.id)
+            elif isinstance(node, ast.AugAssign):
+                if isinstance(node.target, ast.Name):
+                    mutated.add(node.target.id)
+                elif isinstance(node.target, ast.Subscript) and isinstance(
+                    node.target.value, ast.Name
+                ):
+                    mutated.add(node.target.value.id)
+            elif isinstance(node, ast.Delete):
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name):
+                        mutated.add(tgt.id)
+                    elif isinstance(tgt, ast.Subscript) and isinstance(tgt.value, ast.Name):
+                        mutated.add(tgt.value.id)
+            elif (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr in mutating_methods
+                and isinstance(node.func.value, ast.Name)
+            ):
+                mutated.add(node.func.value.id)
+        for name, cnt in assign_counts.items():
+            if cnt > 1:
+                mutated.add(name)
+        return mutated
+
+    def _extract_dict_exports(
+        self, rel: str, dict_node: ast.Dict, sym_map: dict[str, set[str]]
+    ) -> bool:
+        """Populate leaf target files from a static dict literal.
+
+        Supports literal string entries and pure ``**dict.fromkeys((...), mod)``
+        unpacks (used by ``providers/__init__.py`` and ``ui_console/__init__.py``);
+        returns ``False`` (fail closed) on any other ``**spread``.
+        """
+
+        def _record_pair(k: str, v_node: ast.expr) -> bool:
+            if isinstance(v_node, ast.Constant) and isinstance(v_node.value, str):
+                sym_map.setdefault(k, set()).update(
+                    self._resolve_module_str(rel, v_node.value, leaf_only=True)
+                )
+                return True
+            if (
+                isinstance(v_node, (ast.Tuple, ast.List))
+                and v_node.elts
+                and isinstance(v_node.elts[0], ast.Constant)
+                and isinstance(v_node.elts[0].value, str)
+            ):
+                sym_map.setdefault(k, set()).update(
+                    self._resolve_module_str(rel, v_node.elts[0].value, leaf_only=True)
+                )
+                return True
+            return False
+
+        for k_node, v_node in zip(dict_node.keys, dict_node.values):
+            if k_node is None:
+                if (
+                    isinstance(v_node, ast.Call)
+                    and isinstance(v_node.func, ast.Attribute)
+                    and isinstance(v_node.func.value, ast.Name)
+                    and v_node.func.value.id == "dict"
+                    and v_node.func.attr == "fromkeys"
+                    and len(v_node.args) == 2
+                    and not v_node.keywords
+                    and isinstance(v_node.args[0], (ast.Tuple, ast.List, ast.Set))
+                    and all(
+                        isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                        for elt in v_node.args[0].elts
+                    )
+                ):
+                    for elt in v_node.args[0].elts:
+                        assert isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                        if not _record_pair(elt.value, v_node.args[1]):
+                            return False
+                    continue
+                return False
+            if not (isinstance(k_node, ast.Constant) and isinstance(k_node.value, str)):
+                # Non-literal dynamic key can overwrite a static key: fail closed.
+                return False
+            if not _record_pair(k_node.value, v_node):
+                return False
+        return True
+
+    def _extract_simple_getattr_branch(
+        self, rel: str, stmts: Sequence[ast.stmt]
+    ) -> set[str] | None:
+        """Extract leaf import deps iff ``stmts`` unconditionally returns/raises with no calls."""
+        if not stmts or not isinstance(stmts[-1], (ast.Return, ast.Raise)):
+            return None
+        deps: set[str] = set()
+        for stmt in stmts:
+            if isinstance(stmt, ast.Import):
+                for alias in stmt.names:
+                    target = self._mod_to_file.get(alias.name)
+                    if target is None:
+                        return None
+                    deps.add(target)
+            elif isinstance(stmt, ast.ImportFrom):
+                for alias in stmt.names:
+                    if alias.name == "*":
+                        return None
+                    leaf = self._resolve_leaf_from(rel, stmt.module or "", stmt.level, alias.name)
+                    if not leaf:
+                        return None
+                    deps |= leaf
+            elif isinstance(stmt, (ast.Assign, ast.Return, ast.Raise, ast.Pass)):
+                for sub in ast.walk(stmt):
+                    if isinstance(sub, ast.Call):
+                        if not (
+                            isinstance(sub.func, ast.Name)
+                            and sub.func.id == "globals"
+                            and not sub.args
+                            and not sub.keywords
+                        ):
+                            return None
+            else:
+                return None
+        return deps if deps else None
+
+    def _pep562_info(
+        self, rel: str
+    ) -> tuple[bool, frozenset[str], dict[str, frozenset[str]], frozenset[str], frozenset[str]]:
+        """Return ``(has_getattr, eager_names, sym_map, all_targets, tainted_attrs)``."""
+        cached = self._pep562_info_cache.get(rel)
+        if cached is not None:
+            return cached
+        tree = self._parse_ast(rel)
+        if tree is None:
+            empty = (False, frozenset(), {}, frozenset(), frozenset())
+            self._pep562_info_cache[rel] = empty
+            return empty
+        getattr_fn = next(
+            (
+                node
+                for node in tree.body
+                if isinstance(node, ast.FunctionDef) and node.name == "__getattr__"
+            ),
+            None,
+        )
+        if getattr_fn is None:
+            empty = (False, frozenset(), {}, frozenset(), frozenset())
+            self._pep562_info_cache[rel] = empty
+            return empty
+
+        getattr_names = {sub.id for sub in ast.walk(getattr_fn) if isinstance(sub, ast.Name)}
+        mutated_names = self._mutated_dict_names(tree)
+        # Unconditional top-level bindings take precedence over PEP 562 `__getattr__`.
+        eager_names: set[str] = set()
+        sym_map: dict[str, set[str]] = {}
+        dict_tainted = False
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if node.name != "__getattr__":
+                    eager_names.add(node.name)
+            elif isinstance(node, ast.Assign):
+                target_names: set[str] = set()
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name):
+                        eager_names.add(tgt.id)
+                        target_names.add(tgt.id)
+                used = target_names & getattr_names
+                if isinstance(node.value, ast.Dict) and used:
+                    if used & mutated_names or not self._extract_dict_exports(
+                        rel, node.value, sym_map
+                    ):
+                        dict_tainted = True
+            elif isinstance(node, ast.AnnAssign):
+                ann_name = node.target.id if isinstance(node.target, ast.Name) else None
+                if ann_name is not None and node.value is not None:
+                    eager_names.add(ann_name)
+                if (
+                    isinstance(node.value, ast.Dict)
+                    and ann_name is not None
+                    and ann_name in getattr_names
+                ):
+                    if ann_name in mutated_names or not self._extract_dict_exports(
+                        rel, node.value, sym_map
+                    ):
+                        dict_tainted = True
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    eager_names.add(alias.asname or alias.name.split(".", 1)[0])
+            elif isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    if alias.name != "*":
+                        eager_names.add(alias.asname or alias.name)
+            elif isinstance(node, ast.If) and self._is_type_checking_guard(node.test):
+                for sub in ast.walk(ast.Module(body=node.body, type_ignores=[])):
+                    if isinstance(sub, ast.ImportFrom):
+                        for alias in sub.names:
+                            if alias.name == "*":
+                                continue
+                            aname = alias.asname or alias.name
+                            sym_map.setdefault(aname, set()).update(
+                                self._resolve_leaf_from(
+                                    rel, sub.module or "", sub.level, alias.name
+                                )
+                            )
+
+        # Recognize simple leading top-level `if <param> == "FOO": ...` chains
+        # inside `__getattr__`. Stop on any unexpected prologue/branch (e.g. an
+        # unconditional repo import before the dispatch `if`), and taint the
+        # entire mapping if a prologue executes a repo import or mutates `param`.
+        param_name = getattr_fn.args.args[0].arg if getattr_fn.args.args else None
+        tainted_attrs: set[str] = set()
+        clean_branch_ifs: set[int] = set()
+        if param_name is not None and not dict_tainted:
+            for stmt in getattr_fn.body:
+                if isinstance(stmt, ast.Pass) or (
+                    isinstance(stmt, ast.Expr)
+                    and isinstance(stmt.value, ast.Constant)
+                    and isinstance(stmt.value.value, str)
+                ):
+                    continue
+                if isinstance(stmt, ast.Import) and all(
+                    alias.name not in self._mod_to_file for alias in stmt.names
+                ):
+                    continue
+                if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+                    # Unconditional repo import executed on every `__getattr__` call.
+                    dict_tainted = True
+                    break
+                if not isinstance(stmt, ast.If):
+                    break
+                cur_if: ast.If | None = stmt
+                chain_clean = True
+                while cur_if is not None:
+                    if (
+                        isinstance(cur_if.test, ast.Compare)
+                        and isinstance(cur_if.test.left, ast.Name)
+                        and cur_if.test.left.id == param_name
+                        and len(cur_if.test.ops) == 1
+                        and isinstance(cur_if.test.ops[0], ast.Eq)
+                        and len(cur_if.test.comparators) == 1
+                        and isinstance(cur_if.test.comparators[0], ast.Constant)
+                        and isinstance(cur_if.test.comparators[0].value, str)
+                    ):
+                        k = cur_if.test.comparators[0].value
+                        branch_deps = self._extract_simple_getattr_branch(rel, cur_if.body)
+                        if branch_deps and k not in tainted_attrs:
+                            sym_map.setdefault(k, set()).update(branch_deps)
+                            clean_branch_ifs.add(id(cur_if))
+                        else:
+                            # Ambiguous/dynamic branch for `k`: override TYPE_CHECKING
+                            # and remember `k` for submodule-shadowing checks.
+                            sym_map.pop(k, None)
+                            tainted_attrs.add(k)
+                        if len(cur_if.orelse) == 1 and isinstance(cur_if.orelse[0], ast.If):
+                            cur_if = cur_if.orelse[0]
+                        elif cur_if.orelse:
+                            chain_clean = False
+                            cur_if = None
+                        else:
+                            cur_if = None
+                    else:
+                        chain_clean = False
+                        cur_if = None
+                if not chain_clean:
+                    break
+            # Any later/nested `if <param> == "<k>":` outside the clean leading
+            # chain (e.g. after a prologue or dict dispatch) taints `<k>` so
+            # neither stale TYPE_CHECKING stubs nor submodule shadowing slip past.
+            if not dict_tainted:
+                for sub in ast.walk(getattr_fn):
+                    if (
+                        isinstance(sub, ast.If)
+                        and id(sub) not in clean_branch_ifs
+                        and isinstance(sub.test, ast.Compare)
+                        and isinstance(sub.test.left, ast.Name)
+                        and sub.test.left.id == param_name
+                        and len(sub.test.ops) == 1
+                        and isinstance(sub.test.ops[0], ast.Eq)
+                        and len(sub.test.comparators) == 1
+                        and isinstance(sub.test.comparators[0], ast.Constant)
+                        and isinstance(sub.test.comparators[0].value, str)
+                    ):
+                        k = sub.test.comparators[0].value
+                        sym_map.pop(k, None)
+                        tainted_attrs.add(k)
+
+        all_targets: set[str] = set()
+        self._collect_pep562_targets(tree, rel, all_targets)
+        all_targets.discard(rel)
+        all_targets -= _GLOBAL_CONFTEST_FILES
+        frozen_map: dict[str, frozenset[str]] = {}
+        if not dict_tainted:
+            for k, vals in sym_map.items():
+                cleaned = (vals - {rel}) - _GLOBAL_CONFTEST_FILES
+                if cleaned:
+                    frozen_map[k] = frozenset(cleaned)
+        res = (
+            True,
+            frozenset(eager_names),
+            frozen_map,
+            frozenset(all_targets),
+            frozenset(tainted_attrs),
+        )
+        self._pep562_info_cache[rel] = res
+        return res
+
+    def _eager_top_level_imports(
+        self, rel: str
+    ) -> tuple[frozenset[str], frozenset[str], frozenset[tuple[str, str]]]:
+        cached = self._eager_cache.get(rel)
+        if cached is not None:
+            return cached
+        tree = self._parse_ast(rel)
+        if tree is None:
+            empty = (frozenset(), frozenset(), frozenset())
+            self._eager_cache[rel] = empty
+            return empty
+        eager_files: set[str] = set()
+        pep562_roots: set[str] = set()
+        pep562_attrs: set[tuple[str, str]] = set()
+        self._collect_stmts_precise(tree.body, rel, eager_files, pep562_roots, pep562_attrs)
+        eager_files |= self._ancestor_pkg_inits(rel)
+        eager_files.discard(rel)
+        eager_files -= _GLOBAL_CONFTEST_FILES
+        pep562_roots.discard(rel)
+        pep562_roots -= _GLOBAL_CONFTEST_FILES
+        res = (frozenset(eager_files), frozenset(pep562_roots), frozenset(pep562_attrs))
+        self._eager_cache[rel] = res
+        return res
+
     def direct_top_level_imports(self, rel: str) -> frozenset[str]:
         cached = self._direct_cache.get(rel)
         if cached is not None:
             return cached
-        path = self.repo / rel
-        if not path.is_file():
-            self._direct_cache[rel] = frozenset()
-            return frozenset()
-        try:
-            tree = ast.parse(path.read_text(encoding="utf-8", errors="ignore"))
-        except SyntaxError:
+        tree = self._parse_ast(rel)
+        if tree is None:
             self._direct_cache[rel] = frozenset()
             return frozenset()
         deps: set[str] = set()
@@ -627,25 +1123,119 @@ class _TopLevelImportResolver:
         self._direct_cache[rel] = res
         return res
 
-    def expand_closure(self, seed_py_files: Sequence[str]) -> set[str]:
-        seen: set[str] = set()
-        stack: list[str] = []
-        for f in seed_py_files:
-            if f not in seen:
-                seen.add(f)
-                if f not in _GLOBAL_CONFTEST_FILES:
-                    stack.append(f)
-            for init_rel in self._ancestor_pkg_inits(f):
+    def expand_closure(
+        self,
+        seed_py_files: Sequence[str],
+        *,
+        pep562_roots: Sequence[str] | None = None,
+        pep562_attrs: Sequence[tuple[str, str]] = (),
+    ) -> set[str]:
+        """Expand top-level import closure for ``seed_py_files``.
+
+        When ``pep562_roots`` is ``None`` (legacy callers/fragments), every
+        reached PEP 562 ``def __getattr__`` module expands all of its lazy
+        targets. When supplied, ancestor-only package ``__init__.py`` files
+        expand ONLY their eager top-level imports, and ``from pkg import attr``
+        resolves only ``attr``'s mapped target (failing closed to full PEP 562
+        expansion for bare module imports, wildcards, or unmapped attributes).
+        """
+        if pep562_roots is None:
+            seen: set[str] = set()
+            stack: list[str] = []
+            for f in seed_py_files:
+                if f not in seen:
+                    seen.add(f)
+                    if f not in _GLOBAL_CONFTEST_FILES:
+                        stack.append(f)
+                for init_rel in self._ancestor_pkg_inits(f):
+                    if init_rel not in seen:
+                        seen.add(init_rel)
+                        if init_rel not in _GLOBAL_CONFTEST_FILES:
+                            stack.append(init_rel)
+            while stack:
+                cur = stack.pop()
+                for dep in self.direct_top_level_imports(cur):
+                    if dep not in seen:
+                        seen.add(dep)
+                        stack.append(dep)
+            return seen
+
+        seen = set()
+        eager_stack: list[str] = []
+        pep_expanded: set[str] = set()
+        pep_stack: list[str] = []
+        attr_seen: set[tuple[str, str]] = set()
+        attr_stack: list[tuple[str, str]] = []
+
+        def enqueue_eager(rel: str) -> None:
+            if rel not in seen:
+                seen.add(rel)
+                if rel not in _GLOBAL_CONFTEST_FILES:
+                    eager_stack.append(rel)
+            for init_rel in self._ancestor_pkg_inits(rel):
                 if init_rel not in seen:
                     seen.add(init_rel)
                     if init_rel not in _GLOBAL_CONFTEST_FILES:
-                        stack.append(init_rel)
-        while stack:
-            cur = stack.pop()
-            for dep in self.direct_top_level_imports(cur):
-                if dep not in seen:
-                    seen.add(dep)
-                    stack.append(dep)
+                        eager_stack.append(init_rel)
+
+        def enqueue_pep(rel: str) -> None:
+            enqueue_eager(rel)
+            if rel not in pep_expanded and rel not in _GLOBAL_CONFTEST_FILES:
+                pep_expanded.add(rel)
+                pep_stack.append(rel)
+
+        def enqueue_attr(pair: tuple[str, str]) -> None:
+            if pair not in attr_seen and pair[0] not in _GLOBAL_CONFTEST_FILES:
+                attr_seen.add(pair)
+                enqueue_eager(pair[0])
+                attr_stack.append(pair)
+
+        for f in seed_py_files:
+            enqueue_eager(f)
+        for r in pep562_roots:
+            enqueue_pep(r)
+        for pair in pep562_attrs:
+            enqueue_attr(pair)
+
+        while eager_stack or pep_stack or attr_stack:
+            while eager_stack:
+                cur = eager_stack.pop()
+                e_deps, p_roots, p_attrs = self._eager_top_level_imports(cur)
+                for dep in e_deps:
+                    enqueue_eager(dep)
+                for root in p_roots:
+                    enqueue_pep(root)
+                for pair in p_attrs:
+                    enqueue_attr(pair)
+            while pep_stack:
+                cur = pep_stack.pop()
+                has_ga, _, _, all_targets, _ = self._pep562_info(cur)
+                if has_ga:
+                    cur_ancestors = self._ancestor_pkg_inits(cur)
+                    for dep in all_targets:
+                        if dep in cur_ancestors:
+                            enqueue_eager(dep)
+                        else:
+                            enqueue_pep(dep)
+            while attr_stack:
+                mod_rel, attr = attr_stack.pop()
+                has_ga, eager_names, sym_map, _, _ = self._pep562_info(mod_rel)
+                if not has_ga:
+                    continue
+                if attr in eager_names and attr not in sym_map:
+                    continue
+                mapped = sym_map.get(attr)
+                if mapped:
+                    for dep in mapped:
+                        # Fail closed on chained PEP 562 re-export targets.
+                        dep_has_ga, _, _, _, _ = self._pep562_info(dep)
+                        if dep_has_ga:
+                            enqueue_pep(dep)
+                        else:
+                            enqueue_eager(dep)
+                else:
+                    # Unmapped dynamic attribute: fail closed to full expansion.
+                    enqueue_pep(mod_rel)
         return seen
 
 
@@ -1013,6 +1603,12 @@ def merge_fragments(
     deselected_all: set[str] = set()
     partial_all: set[str] = set()
     agg_py: dict[str, set[str]] = {}
+    agg_pep562_roots: dict[str, set[str]] = {}
+    agg_pep562_attrs: dict[str, set[tuple[str, str]]] = {}
+    agg_pep562_precise: dict[str, bool] = {}
+    agg_cond_gates: dict[str, set[str]] = {}
+    agg_cond_deps: dict[str, dict[str, Any]] = {}
+    corrupt_cond_gates: set[str] = set()
     agg_data: dict[str, set[str]] = {}
     agg_dirs: dict[str, set[str]] = {}
     agg_tainted: dict[str, bool] = {}
@@ -1041,6 +1637,49 @@ def merge_fragments(
                 partial_all.add(rel)
         global_taint = bool(frag.get("global_taint_reason"))
         is_controller = bool(frag.get("is_controller"))
+        raw_cond_deps = frag.get("conditional_deps")
+        if not is_controller and raw_cond_deps is not None:
+            if isinstance(raw_cond_deps, dict):
+                for gate_rel, cinfo in raw_cond_deps.items():
+                    if not isinstance(gate_rel, str) or not isinstance(cinfo, dict):
+                        continue
+                    bucket = agg_cond_deps.setdefault(
+                        gate_rel,
+                        {
+                            "py_files": set(),
+                            "pep562_roots": set(),
+                            "pep562_attrs": set(),
+                            "precise": True,
+                            "data_files": set(),
+                            "dir_deps": set(),
+                        },
+                    )
+                    bucket["py_files"].update(
+                        x for x in (cinfo.get("py_files") or ()) if isinstance(x, str)
+                    )
+                    bucket["data_files"].update(
+                        x for x in (cinfo.get("data_files") or ()) if isinstance(x, str)
+                    )
+                    bucket["dir_deps"].update(
+                        x for x in (cinfo.get("dir_deps") or ()) if isinstance(x, str)
+                    )
+                    croots = cinfo.get("pep562_roots")
+                    cattrs = cinfo.get("pep562_attrs")
+                    if isinstance(croots, list) and isinstance(cattrs, list):
+                        for r in croots:
+                            if isinstance(r, str) and r:
+                                bucket["pep562_roots"].add(r)
+                            else:
+                                bucket["precise"] = False
+                        for tok in cattrs:
+                            if isinstance(tok, str) and "::" in tok:
+                                mrel, aname = tok.split("::", 1)
+                                if mrel and aname:
+                                    bucket["pep562_attrs"].add((mrel, aname))
+                                    continue
+                            bucket["precise"] = False
+                    else:
+                        bucket["precise"] = False
         for rel, info in (frag.get("files") or {}).items():
             if not isinstance(rel, str) or not isinstance(info, dict):
                 continue
@@ -1053,6 +1692,44 @@ def merge_fragments(
                     agg_tainted[rel] = True
                 continue
             agg_py.setdefault(rel, set()).update(info.get("py_files") or ())
+            raw_roots = info.get("pep562_roots")
+            raw_attrs = info.get("pep562_attrs")
+            if isinstance(raw_roots, list) and isinstance(raw_attrs, list):
+                valid_meta = True
+                parsed_roots: list[str] = []
+                for r in raw_roots:
+                    if isinstance(r, str) and r:
+                        parsed_roots.append(r)
+                    else:
+                        valid_meta = False
+                        break
+                parsed_attrs: list[tuple[str, str]] = []
+                if valid_meta:
+                    for tok in raw_attrs:
+                        if isinstance(tok, str) and "::" in tok:
+                            mrel, aname = tok.split("::", 1)
+                            if mrel and aname:
+                                parsed_attrs.append((mrel, aname))
+                                continue
+                        valid_meta = False
+                        break
+                if valid_meta:
+                    if rel not in agg_pep562_precise:
+                        agg_pep562_precise[rel] = True
+                    agg_pep562_roots.setdefault(rel, set()).update(parsed_roots)
+                    agg_pep562_attrs.setdefault(rel, set()).update(parsed_attrs)
+                else:
+                    # Corrupt fragment metadata: fail closed to full expansion.
+                    agg_pep562_precise[rel] = False
+            else:
+                # Fail closed if any worker fragment lacks precise PEP 562 metadata.
+                agg_pep562_precise[rel] = False
+            raw_gates = info.get("conditional_gates")
+            if raw_gates is not None:
+                if isinstance(raw_gates, list) and all(isinstance(g, str) and g for g in raw_gates):
+                    agg_cond_gates.setdefault(rel, set()).update(raw_gates)
+                else:
+                    corrupt_cond_gates.add(rel)
             agg_data.setdefault(rel, set()).update(info.get("data_files") or ())
             agg_dirs.setdefault(rel, set()).update(info.get("dir_deps") or ())
             agg_tainted[rel] = (
@@ -1099,17 +1776,56 @@ def merge_fragments(
             skipped_incomplete += 1
             continue
 
+        if rel in corrupt_cond_gates:
+            skipped_incomplete += 1
+            continue
         ancestors = _ancestor_test_files(repo, rel)
-        seed_py = sorted((runtime_py | ancestors | {rel}) - _GLOBAL_CONFTEST_FILES)
-        expanded_py = resolver.expand_closure(seed_py)
+        file_py = (runtime_py | ancestors | {rel}) - _GLOBAL_CONFTEST_FILES
+        file_data = set(agg_data.get(rel, set()))
+        file_dirs = set(agg_dirs.get(rel, set()))
+        precise = agg_pep562_precise.get(rel, False)
+        file_roots = set(agg_pep562_roots.get(rel, set())) - _GLOBAL_CONFTEST_FILES
+        file_attrs = set(agg_pep562_attrs.get(rel, set()))
+        gates = agg_cond_gates.get(rel, set())
+        applied_gates: set[str] = set()
+        missing_gate = False
+        while True:
+            if precise:
+                expanded_py = resolver.expand_closure(
+                    sorted(file_py),
+                    pep562_roots=sorted(file_roots),
+                    pep562_attrs=sorted(file_attrs),
+                )
+            else:
+                expanded_py = resolver.expand_closure(sorted(file_py))
+            triggered = (gates - applied_gates) & expanded_py
+            if not triggered:
+                break
+            for gate_rel in sorted(triggered):
+                applied_gates.add(gate_rel)
+                cdeps = agg_cond_deps.get(gate_rel)
+                if cdeps is None:
+                    missing_gate = True
+                    break
+                file_py |= cdeps["py_files"] - _GLOBAL_CONFTEST_FILES
+                file_data |= cdeps["data_files"]
+                file_dirs |= cdeps["dir_deps"]
+                if not cdeps["precise"]:
+                    precise = False
+                else:
+                    file_roots |= cdeps["pep562_roots"] - _GLOBAL_CONFTEST_FILES
+                    file_attrs |= cdeps["pep562_attrs"]
+            if missing_gate:
+                break
+        if missing_gate:
+            skipped_incomplete += 1
+            continue
         dep_files = sorted(
             f
-            for f in (expanded_py | ancestors | agg_data.get(rel, set()))
+            for f in (expanded_py | ancestors | file_data)
             if f not in _GLOBAL_CONFTEST_FILES and (repo / f).is_file()
         )
-        dep_dirs = sorted(
-            d for d in agg_dirs.get(rel, set()) if (repo if d in ("", ".") else (repo / d)).is_dir()
-        )
+        dep_dirs = sorted(d for d in file_dirs if (repo if d in ("", ".") else (repo / d)).is_dir())
         pkg_trees = _touched_pkg_data_trees(repo, list(expanded_py))
         digest = hasher.entry_digest(resolved_env_key, dep_files, dep_dirs, pkg_trees, test_rel=rel)
         if digest is None:

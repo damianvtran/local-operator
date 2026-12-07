@@ -107,9 +107,10 @@ class FetchedBody:
     body_sha256: str
     conversation_label: str
     sender_label: str
-    #: The hub's CLOSED sender kind (human|agent|unknown). It is the one
-    #: provenance fact the frame's trusted section may state; an older backend
-    #: that omits it reads as "unknown" rather than being inferred from a name.
+    #: The hub's CLOSED sender kind (human|agent|integration|app|unknown). It is
+    #: the one provenance fact the frame's trusted section may state; an older
+    #: backend that omits it reads as "unknown" rather than being inferred from
+    #: a name.
     sender_kind: str = "unknown"
     #: The hub's conversation kind (dm|group|channel) from the same body read;
     #: ``None`` when an older hub omits it. It selects the frame's channel
@@ -316,6 +317,15 @@ class PendingTurn:
         return self._fetched.conversation_kind if self._fetched is not None else None
 
     @property
+    def sender_kind(self) -> str:
+        """The verified closed sender kind from the authenticated hub response."""
+        return (
+            _closed_sender_kind(self._fetched.sender_kind)
+            if self._fetched is not None
+            else "unknown"
+        )
+
+    @property
     def frame_size(self) -> int:
         return self._injected.size_bytes if self._injected is not None else 0
 
@@ -453,6 +463,7 @@ class PendingTurn:
                     body=pending.body,
                     with_rules=pending.with_rules,
                     participation=pending.participation,
+                    app_only=pending.app_only,
                     delivery=pending.delivery,
                     omitted_ambient=pending.omitted_ambient,
                 )
@@ -1097,19 +1108,29 @@ class PendingTurnBatch:
         woken = [m for m in hydrated if not m.is_digest]
         digest = [m for m in hydrated if m.is_digest]
 
-        def channel(members: list[PendingTurn]) -> bool:
-            return any(m.conversation_kind in ("group", "channel") for m in members)
+        def is_channel(member: PendingTurn) -> bool:
+            return member.conversation_kind in ("group", "channel")
 
-        def head_size(*, participation: bool, omitted: int) -> int:
+        def is_app(member: PendingTurn) -> bool:
+            return member.sender_kind == "app"
+
+        def head_size(*, participation: bool, omitted: int, app_only: bool) -> int:
             # +1: the newline joining the head to the frame's VERIFIED SOURCE.
-            lines = frame_rules_head(participation=participation, omitted_ambient=omitted)
+            lines = frame_rules_head(
+                participation=participation,
+                omitted_ambient=omitted,
+                app_only=app_only,
+            )
             return request_size("\n".join(lines)) + 1
 
-        # The WOKEN head is reserved first, against the woken members alone:
-        # which member carries it varies per call, so it is counted once and
-        # every member's size below is measured WITHOUT it.
-        woken_participation = channel(woken)
-        head_bytes = head_size(participation=woken_participation, omitted=0)
+        # Reserve the PRIMARY's own head first: a pure-app primary fits against
+        # its own app head (matching a one-body PendingTurn), and adding a
+        # non-app companion or digest member pays the exact head upgrade delta
+        # to the full teammate head so an extra non-app row never crowds out an
+        # app primary or overruns ``budget.available_bytes``.
+        app_only = is_app(primary)
+        participation = is_channel(primary)
+        head_bytes = head_size(participation=participation, omitted=0, app_only=app_only)
         remaining = budget.available_bytes - head_bytes
         sizes: dict[int, int] = {}
 
@@ -1145,7 +1166,13 @@ class PendingTurnBatch:
             size = fits(member, delivery=None)
             if size is None:
                 continue
-            if size > remaining:
+            cand_app_only = app_only and is_app(member)
+            cand_participation = participation or is_channel(member)
+            cand_head = head_size(
+                participation=cand_participation, omitted=0, app_only=cand_app_only
+            )
+            extra_head = cand_head - head_bytes
+            if size + extra_head > remaining:
                 # Capacity, not a verdict: released WITHOUT joining the
                 # drain's attempted set, so it is the next pass's primary.
                 identity = member.identity
@@ -1153,42 +1180,62 @@ class PendingTurnBatch:
                 if identity is not None:
                     self.deferred_for_capacity.append(identity)
                 continue
-            remaining -= size
+            remaining -= size + extra_head
+            head_bytes = cand_head
+            app_only = cand_app_only
+            participation = cand_participation
             sizes[id(member)] = size
             kept_woken.append(member)
-        # DIGEST: its extra head bytes first (worst case: participation if any
-        # candidate is a channel post, every scanned row counted as omitted —
-        # the real count is never larger, so never more digits), then rows
-        # newest first (the reader's order: the most recent context wins).
-        participation = woken_participation
+        # DIGEST: reserve worst-case omitted count first (every scanned row
+        # omitted — the real count is never larger, so never more digits), then
+        # fit rows newest first, charging each admitted row for its own bytes
+        # plus any head growth (channel participation or app-only -> mixed).
         omitted = 0
         kept_digest: list[PendingTurn] = []
         if digest or scanned:
-            digest_head = head_size(
-                participation=woken_participation or channel(digest), omitted=scanned
+            base_digest_head = head_size(
+                participation=participation, omitted=scanned, app_only=app_only
             )
-            extra = digest_head - head_bytes
+            extra = base_digest_head - head_bytes
             if extra > remaining:
                 drop_digest(digest)
             else:
                 remaining -= extra
-                head_bytes = digest_head
+                head_bytes = base_digest_head
                 digest_bytes = 0
                 for member in digest:
                     size = fits(member, delivery=DELIVERY_AMBIENT_DIGEST)
                     if size is None:
                         continue
-                    if size > remaining or digest_bytes + size > self._digest_max_bytes:
+                    cand_app_only = app_only and is_app(member)
+                    cand_participation = participation or is_channel(member)
+                    cand_head = head_size(
+                        participation=cand_participation,
+                        omitted=scanned,
+                        app_only=cand_app_only,
+                    )
+                    extra_head = cand_head - head_bytes
+                    if (
+                        size + extra_head > remaining
+                        or digest_bytes + size > self._digest_max_bytes
+                    ):
                         drop_digest([member])
                         continue
-                    remaining -= size
+                    remaining -= size + extra_head
+                    head_bytes = cand_head
+                    app_only = cand_app_only
+                    participation = cand_participation
                     digest_bytes += size
                     sizes[id(member)] = size
                     kept_digest.append(member)
                 # Every scanned row this request does not show — capped by
                 # row count, by bytes, or lost to a failed read/claim/fetch.
                 omitted = max(0, scanned - len(kept_digest))
-                participation = woken_participation or channel(kept_digest)
+        # Exact head bytes emitted on the first live frame (<= reserved
+        # ``head_bytes`` because ``omitted <= scanned``).
+        final_head_bytes = head_size(
+            participation=participation, omitted=omitted, app_only=app_only
+        )
         kept_digest.sort(key=lambda m: (m._row or {}).get("created_at") or 0.0)
         kept_woken.sort(key=lambda m: m.conversation_seq)
         ordered = [*kept_digest, *kept_woken]
@@ -1198,13 +1245,17 @@ class PendingTurnBatch:
             plain: dict[str, Any] = {
                 "with_rules": False,
                 "participation": participation,
+                "app_only": app_only,
                 "delivery": delivery,
                 "omitted_ambient": 0,
             }
             # EVERY member also holds the rule-carrying variant: whichever is
             # the first live frame of a call carries the rules (class docstring).
             with_rules = {**plain, "with_rules": True, "omitted_ambient": omitted}
-            rules = (_Budget(sizes[id(member)] + head_bytes, budget.measured_from), with_rules)
+            rules = (
+                _Budget(sizes[id(member)] + final_head_bytes, budget.measured_from),
+                with_rules,
+            )
             if member.render(
                 _Budget(sizes[id(member)], budget.measured_from), rules=rules, **plain
             ):
@@ -1298,10 +1349,17 @@ def _closed_sender_kind(value: Any) -> str:
     from a newer backend would refuse the whole frame. Mapping an unknown value
     to "unknown" keeps the trusted section honest — the kind is never inferred
     from a label.
+
+    Authenticated integration-app responses send ``"integration"`` (or ``"app"``
+    if a server emits the canonical class directly); both normalize to ``"app"``
+    strictly from the endpoint-addressed hub body response.
     """
 
     from .body_frame import SENDER_KINDS
+    from .types import INTEGRATION_SENDER_KIND
 
+    if value == INTEGRATION_SENDER_KIND:
+        return "app"
     return value if isinstance(value, str) and value in SENDER_KINDS else "unknown"
 
 

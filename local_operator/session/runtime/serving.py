@@ -93,7 +93,11 @@ if TYPE_CHECKING:
     from local_operator.session.runtime.publication import PublicationGate
 
 from local_operator.mobile.command_reservation import CommandReservations
-from local_operator.mobile.projection import ProjectionFold
+from local_operator.mobile.projection import (
+    ProjectionFold,
+    bind_owner_identity,
+    effective_owner_identity,
+)
 from local_operator.mobile.types import (
     PendingRequest,
     SessionProjection,
@@ -425,7 +429,7 @@ _ASK_REFRESH_MIN_S = 1.0
 #: connection's switch costs milliseconds, and a deeper pool would mostly hold
 #: idle threads. Lazy because most runtimes never switch, and the test suite
 #: builds hundreds of handles that never do.
-_SWITCH_EXECUTOR_WORKERS = 2
+_SWITCH_EXECUTOR_WORKERS = 6
 
 #: One queue-plus-resolution budget, shorter than the attach ACK deadline.
 #: HTTP read timeouts bound idle reads, not a trickling complete listing, and
@@ -1347,6 +1351,9 @@ class ServingSessionHandle(SessionHandle):
     #: Keeping this explicit also lets the capability-surface audit distinguish
     #: an intentional disabled capability from a handle that forgot to answer.
     live_inbox_drain: bool = False
+    #: True when ``prompt``/``steer`` resolve pre-staged ``AttachmentStore`` image
+    #: digest refs via ``stat`` at admission and hydrate bytes post-admission.
+    supports_image_refs: bool = True
 
     def __init__(
         self,
@@ -1518,6 +1525,7 @@ class ServingSessionHandle(SessionHandle):
             model_selector=_selector(session),
             effort=_current_effort(session),
             effort_ladder=_ladder(session),
+            effective_identity=effective_owner_identity(session),
         )
         # THE ASK GATE's mode, read where the session is at hand (design
         # docs/design/ask-gate.md §3 row 8): the serving layer that builds the
@@ -4324,6 +4332,26 @@ class ServingSessionHandle(SessionHandle):
     # which mechanism; :meth:`_check_loop_thread` states what happens when a hop
     # is impossible.
 
+    def attention_revision(self) -> tuple[int, int, int] | None:
+        """Read-only, thread-safe change token for ``RuntimeServer._attention_loop``.
+
+        Invoked off-loop via ``asyncio.to_thread`` so an idle runtime avoids
+        hopping to the session loop when ``attention.db`` is unchanged.
+        ``AttentionStore.revision()`` opens and closes a dedicated ``mode=ro``
+        SQLite connection per call (no file creation, mutation, or FD retention)
+        and tracks publishes, receipt acknowledgements, and heal mutations.
+        Returns ``None`` while a session has a deferred republish due so the
+        caller falls through to :meth:`refresh_attention` and wakes the ladder.
+        """
+        session = getattr(self, "_session", None)
+        if getattr(session, "_attention_republish_due", False):
+            return None
+        from local_operator.session.attention import AttentionStore
+
+        cfg = getattr(self, "_config_dir", None)
+        path = Path(cfg) / "attention.db" if cfg is not None else None
+        return AttentionStore(path).revision()
+
     @_on_session_loop
     async def refresh_attention(self) -> dict[str, Any]:
         state = await self._session.refresh_attention()
@@ -4651,10 +4679,12 @@ class ServingSessionHandle(SessionHandle):
         unsubscribe_peer_source = bind_owner_peer_cycles(
             self._fold, self._session, self._notify, self._loop
         )
+        unsubscribe_identity = bind_owner_identity(self._fold, self._session, on_projection)
         unsubscribe_events = self._session.subscribe(handler)
 
         def unsubscribe() -> None:
             unsubscribe_peer_source()
+            unsubscribe_identity()
             unsubscribe_events()
 
         try:
@@ -4740,6 +4770,7 @@ class ServingSessionHandle(SessionHandle):
         wait_complete: bool = False,
         harness_injected: bool = False,
         wait_for_turn: bool = True,
+        auto_steer: bool = False,
         owner_typed: bool = True,
         mesh_origin: Mapping[str, Any] | None = None,
         _goal_context: tuple[str, int] | None = None,
@@ -5071,9 +5102,30 @@ class ServingSessionHandle(SessionHandle):
                 return receipt
             self._refuse_admitted(command_id)
             raise self._retiring_refusal()
-        if not wait_for_turn and (
+        if (not wait_for_turn or auto_steer) and (
             getattr(self._session, "is_streaming", False) or self._prompt_queue
         ):
+            if auto_steer:
+                # 1-RTT busy prompt -> steer handoff (``auto-steer-v1``): release the
+                # ``prompt`` reservation and delegate directly to ``steer`` under the
+                # same ``command_id`` with already-resolved blocks.
+                self._refuse_admitted(command_id)
+                return await self.steer(
+                    text,
+                    images=blocks,
+                    command_id=command_id,
+                    input_mode=input_mode,
+                    input_path=input_path,
+                    audio=audio_blocks_decoded,
+                    files=files,
+                    harness_injected=harness_injected,
+                    owner_typed=owner_typed,
+                    delivery=delivery,
+                    mesh_origin=mesh_origin,
+                    _file_admission=_file_admission,
+                    input_surface=input_surface,
+                    inline_ui=inline_ui,
+                )
             # A CALLER THAT ASKED NOT TO WAIT IS TOLD NOW, not after the turn
             # ahead of it. Queueing here would park this receipt behind every
             # command already in ``_prompt_queue`` -- the drain resolves
@@ -7184,13 +7236,27 @@ class ServingSessionHandle(SessionHandle):
         # lookup of its own: a warm check against one cache followed by a build
         # that resolves through another is how a "warm" switch used to run the
         # cold body on the loop anyway (review round 2, R2-1).
-        from local_operator.model.configure import warm_model_info
+        from local_operator.model import configure as _configure_mod
+        from local_operator.model.configure import (
+            cached_model_info_stale_ok,
+            refresh_model_info_background,
+            warm_model_info,
+        )
         from local_operator.model.deadline import run_before
+        from local_operator.providers.local import LOCAL_PROVIDER_IDS
 
         # Captured before submission: queueing cannot earn another network
         # budget when a worker finally becomes available. run_in_executor does
         # not propagate contextvars, so install the shared budget explicitly.
         resolution_deadline = time.monotonic() + _MODEL_SWITCH_RESOLVE_S
+        canonical_provider = (
+            "test" if provider.strip().lower() == "noop" else provider.strip().lower()
+        )
+        is_account_or_local = (
+            canonical_provider in ("openai", "meta-muse")
+            or canonical_provider in LOCAL_PROVIDER_IDS
+        )
+        needs_bg_refresh = False
         async with _model_resolution_window(resolution_deadline):
             from local_operator.providers.shared_catalogue import prepare_selection
 
@@ -7198,23 +7264,51 @@ class ServingSessionHandle(SessionHandle):
             # under an explicit root carries its own native login/overrides, and
             # reading the ambient store would miss them and reach the owner.
             warm_info = warm_model_info(provider, model_id)
-            await prepare_selection(
-                provider,
-                self._config_dir,
-                deadline=resolution_deadline,
-                # Caller-supplied "this pair already resolves locally", which
-                # preparation honours by returning before any owner RPC. It is
-                # inert for this provider today (warm_model_info answers None for
-                # it), so the explicit-override half stays deferred until a host
-                # can observe a store-instance override.
-                local_ready=warm_info is not None,
-            )
+            if warm_info is not None:
+                needs_bg_refresh = is_account_or_local
+            elif (
+                getattr(_configure_mod.warm_model_info, "__module__", None)
+                == _configure_mod.__name__
+            ):
+                # Stale-while-revalidate: check prior-bucket memo, cached local
+                # discovery documents (peek_listing / shared_catalogue.cached),
+                # and exact static registry rows off-loop with zero network IO.
+                # Unknown IDs and uncached mesh borrowers return None and keep
+                # the full synchronous resolution path below.
+                warm_info = await self._loop.run_in_executor(
+                    _switch_executor(),
+                    functools.partial(
+                        cached_model_info_stale_ok,
+                        provider,
+                        model_id,
+                        base=self._config_dir,
+                    ),
+                )
+                if warm_info is not None:
+                    needs_bg_refresh = True
+            prepare_kwargs: dict[str, Any] = {
+                "deadline": resolution_deadline,
+                "local_ready": warm_info is not None,
+            }
+            if "executor" in inspect.signature(prepare_selection).parameters:
+                prepare_kwargs["executor"] = _switch_executor()
+            await prepare_selection(provider, self._config_dir, **prepare_kwargs)
             if offered_only:
                 await self._loop.run_in_executor(
                     _switch_executor(), _require_offered, provider, model_id, self._config_dir
                 )
             if warm_info is not None:
                 spec = build_model_spec(provider, model_id, info=warm_info)
+                if needs_bg_refresh:
+                    # Coalesced single-flight refresh off the default executor
+                    # so account/mesh metadata catches up without blocking <300ms switches.
+                    refresh_model_info_background(
+                        provider,
+                        model_id,
+                        base=self._config_dir,
+                        executor=_switch_executor(),
+                        refresh_shared_catalogue=(canonical_provider == "openai"),
+                    )
             else:
                 spec = await self._loop.run_in_executor(
                     _switch_executor(),
@@ -13775,6 +13869,7 @@ class ServingSessionHandle(SessionHandle):
             self._fold.set_subagent_details(comms)
 
     def _refresh_state(self, *, roster: bool = True) -> None:
+        self._fold.set_effective_identity(effective_owner_identity(self._session))
         self._fold.set_state(
             model_label=_effective_label(self._session),
             model_selector=_selector(self._session),

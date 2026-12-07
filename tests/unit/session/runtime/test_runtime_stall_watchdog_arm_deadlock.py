@@ -1385,6 +1385,9 @@ def test_sigusr1_reaches_the_leg_on_a_real_armed_runtime_child(
     config_dir.mkdir(parents=True, exist_ok=True)
     _seed(config_dir)
     _isolate(monkeypatch, config_dir)
+    # Opt in to the SIGUSR1 asyncio task-stack dump, which is disabled by
+    # default (LOP_RUNTIME_DEBUG_STACKS=0) so idle runtimes stay quiet.
+    monkeypatch.setenv("LOP_RUNTIME_DEBUG_STACKS", "1")
     monkeypatch.setattr(launch_module, "_spawn_interpreter", lambda: sys.executable)
 
     previous_usr1 = signal_module.signal(signal_module.SIGUSR1, signal_module.SIG_IGN)

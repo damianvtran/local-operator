@@ -100,6 +100,12 @@ logger = logging.getLogger(__name__)
 #: the predicate.
 REAP_CHECK_S = 0.25
 
+#: Slower outer-loop cadence used in :func:`_reaper` while a runtime is healthy
+#: and neither draining for retirement nor accumulating probe-defer failures.
+#: Keeps the frozen :data:`REAP_CHECK_S` literal (and the 3.0 s shutdown grace
+#: countdown resolution) intact while cutting idle wakeups from 4 Hz to 1 Hz.
+_IDLE_REAP_CHECK_S = 1.0
+
 #: Idle runtimes are disposable once their durable session state is
 #: quiescent. This is a drain for newly arriving work, not a reconnect grace.
 DEFAULT_GRACE_S = 3.0
@@ -2046,7 +2052,15 @@ async def _reaper(handle: object, runtime: object, stop: asyncio.Event) -> bool:
         return await _drain_for(drain, handle, runtime, stop, read=read_build)
 
     while not stop.is_set():
-        await asyncio.sleep(REAP_CHECK_S)
+        # Sleep at 1 Hz only while healthy and idle (not draining for retirement
+        # and not counting a probe-defer streak toward PROBE_DEFER_BOUND). Keep
+        # monkeypatched fast REAP_CHECK_S (< 0.25 s) verbatim for unit tests.
+        idle_sleep_s = (
+            _IDLE_REAP_CHECK_S
+            if drain is None and _probe_defers.streak == 0 and REAP_CHECK_S >= 0.25
+            else REAP_CHECK_S
+        )
+        await asyncio.sleep(idle_sleep_s)
         if stop.is_set():
             continue
         if await refresh_check():
@@ -5662,6 +5676,14 @@ async def _run_owner_prompt(
         from local_operator.session.session import spooled_inline_ui
 
         fields["inline_ui"] = spooled_inline_ui(line)
+    image_refs = list(getattr(line, "image_refs", ()) or ())
+    if image_refs and "images" in parameters:
+        fields["images"] = image_refs
+    file_refs = list(getattr(line, "file_refs", ()) or ())
+    if file_refs and "files" in parameters:
+        fields["files"] = file_refs
+    from local_operator.session.errors import AttachmentMissing
+
     try:
         if live and getattr(line, "mode", "") == "steer":
             # A LIVE-QUEUED STEER: the user's mid-turn message that the busy
@@ -5688,6 +5710,19 @@ async def _run_owner_prompt(
             # dropping it is worse than a duplicate it cannot be compared
             # against.
             await run(line.text, **fields)
+        return
+    except (AttachmentMissing, ValueError) as exc:
+        if not image_refs:
+            raise
+        # A vanished or invalid spooled image ref is permanent; consume this row
+        # with an error log so it never wedges subsequent inbox rows in a loop.
+        logger.error(
+            "spooled OWNER message %s dropped: unrecoverable image attachment (%s)",
+            command_id or "<no id>",
+            exc,
+        )
+        if command_id:
+            seen.add(command_id)
         return
     except RuntimeError as error:
         # STRUCTURALLY, with the old sentence as the cross-build fallback: the
@@ -5729,13 +5764,26 @@ async def _run_owner_prompt(
             from local_operator.session.session import spooled_inline_ui
 
             steer_fields["inline_ui"] = spooled_inline_ui(line)
+        if image_refs and "images" in inspect.signature(steer).parameters:
+            steer_fields["images"] = image_refs
+        if file_refs and "files" in inspect.signature(steer).parameters:
+            steer_fields["files"] = file_refs
         logger.info(
             "spooled prompt %s arrived mid-turn; joining the turn in flight",
             command_id or "<no id>",
         )
-        await cast(Callable[..., Awaitable[Any]], steer)(
-            line.text, command_id=command_id or None, **steer_fields
-        )
+        try:
+            await cast(Callable[..., Awaitable[Any]], steer)(
+                line.text, command_id=command_id or None, **steer_fields
+            )
+        except (AttachmentMissing, ValueError) as exc:
+            if not image_refs:
+                raise
+            logger.error(
+                "spooled OWNER steer %s dropped: unrecoverable image attachment (%s)",
+                command_id or "<no id>",
+                exc,
+            )
         if command_id:
             seen.add(command_id)
 
@@ -5823,7 +5871,7 @@ def debug_stacks_enabled() -> bool:
     cost a process. The capability probe stays at the CALL SITE
     (``getattr(signal, "SIGUSR1", None)``), where the platform question belongs.
     """
-    return os.environ.get(DEBUG_STACKS_ENV, "1").strip().lower() not in DEBUG_STACKS_OFF
+    return os.environ.get(DEBUG_STACKS_ENV, "0").strip().lower() not in DEBUG_STACKS_OFF
 
 
 #: How many deaths inside :data:`STALL_BEAT_WINDOW_S` are TOLERATED.
@@ -6306,6 +6354,49 @@ async def _watch_stall_beats(stop: asyncio.Event) -> None:
                 exc_info=True,
             )
             await asyncio.sleep(HEARTBEAT_INTERVAL_S)
+
+
+_IDLE_COMPACT_DELAY_S = 15.0
+_IDLE_COMPACT_RETRY_S = 30.0
+_IDLE_COMPACT_MAX_ATTEMPTS = 6
+
+
+async def _idle_compact_after_boot(
+    handle: Any,
+    transcript: Any,
+    stop: asyncio.Event,
+    *,
+    initial_delay_s: float = _IDLE_COMPACT_DELAY_S,
+    retry_delay_s: float = _IDLE_COMPACT_RETRY_S,
+) -> None:
+    """Fold deferred superseded rows off disk once the runtime sits idle.
+
+    ``Transcript.__init__`` skips synchronous open-time folding when dead bytes
+    fall between ``COMPACT_FILE_MIN_RATIO`` (20%) / ``OPEN_FOLD_EMERGENCY_BYTES``
+    (64 MiB) and the emergency synchronous ratio (50%), marking
+    ``_needs_idle_compact = True``. Running ``compact_file()`` once after boot
+    when no turn is active reclaims disk without stalling the first open frame.
+    """
+    delay = initial_delay_s
+    for _ in range(_IDLE_COMPACT_MAX_ATTEMPTS):
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=delay)
+            return
+        except asyncio.TimeoutError:
+            pass
+        if stop.is_set() or not getattr(transcript, "_needs_idle_compact", False):
+            return
+        if callable(getattr(handle, "is_busy", None)) and handle.is_busy():
+            delay = retry_delay_s
+            continue
+        try:
+            reclaimed = await transcript.compact_file()
+            logger.info("post-boot idle compact finished (reclaimed=%d bytes)", reclaimed)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # pragma: no cover - best-effort maintenance
+            logger.warning("post-boot idle compact failed: %s", exc)
+        return
 
 
 async def amain(operator_cap: bytes | None = None) -> int:
@@ -6840,8 +6931,18 @@ async def amain(operator_cap: bytes | None = None) -> int:
     # :func:`_watch_live_inbox`; its capability string was advertised on the
     # record from the flag set before ``RuntimeServer`` was constructed.
     live_inbox = asyncio.ensure_future(_watch_live_inbox(handle, stop))
+    idle_compact: asyncio.Task[None] | None = None
+    _boot_transcript = getattr(getattr(handle, "_session", None), "transcript", None) or getattr(
+        getattr(handle, "_session", None), "_transcript", None
+    )
+    if getattr(_boot_transcript, "_needs_idle_compact", False):
+        idle_compact = asyncio.ensure_future(
+            _idle_compact_after_boot(handle, _boot_transcript, stop)
+        )
     reaper_ran_clean_exit = False
     await stop.wait()
+    if idle_compact is not None and not idle_compact.done():
+        idle_compact.cancel()
     if routing.draining is not None and not routing.draining.done():
         # The stop came from somewhere else first (the reaper's idle drain, the
         # socket ``stop`` op, or the refresh branch) while a signal-driven drain

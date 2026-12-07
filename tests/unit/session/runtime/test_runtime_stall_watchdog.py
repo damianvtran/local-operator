@@ -1427,7 +1427,9 @@ def test_the_debug_dump_is_on_by_default_and_can_be_turned_off(
     from local_operator.session.runtime import process
 
     monkeypatch.delenv(process.DEBUG_STACKS_ENV, raising=False)
-    assert process.debug_stacks_enabled() is True
+    # Opt-in by default so idle runtimes do not clamp the sampler or flood logs;
+    # SIGUSR1 faulthandler stays registered unconditionally in stall_watchdog.
+    assert process.debug_stacks_enabled() is False
 
     for spelling in ("0", "no", "false", "off", "FALSE", " off "):
         monkeypatch.setenv(process.DEBUG_STACKS_ENV, spelling)
@@ -2991,6 +2993,9 @@ def test_a_real_runtime_child_arms_its_bound_and_disarms_on_a_clean_stop(
     config_dir.mkdir(parents=True, exist_ok=True)
     _seed(config_dir)
     _isolate(monkeypatch, config_dir)
+    # Opt in to the SIGUSR1 asyncio task-stack dump, which is disabled by
+    # default (LOP_RUNTIME_DEBUG_STACKS=0) so idle runtimes stay quiet.
+    monkeypatch.setenv("LOP_RUNTIME_DEBUG_STACKS", "1")
 
     # THE CHILD MUST BE THE CODE UNDER TEST, and leaving that to the spawn would
     # not give it: `launch._spawn_interpreter()` deliberately returns the CURRENT

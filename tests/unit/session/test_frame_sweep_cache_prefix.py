@@ -133,8 +133,9 @@ class RecordingStream:
     usage completing a call is what must advance the session's provider clock.
     """
 
-    def __init__(self, reads: list[str]) -> None:
+    def __init__(self, reads: list[str], *, post_first_frame_text: str = "") -> None:
         self.reads = reads
+        self.post_first_frame_text = post_first_frame_text
         self.requests: list[ChatRequest] = []
         #: Each turn request ENCODED AT SEND TIME. Load-bearing: the sweep
         #: blanks messages IN PLACE, and a recorded ChatRequest holds the same
@@ -172,6 +173,8 @@ class RecordingStream:
                 )
                 yield StreamEndEvent(stop_reason="toolUse", usage=usage)
             elif index <= len(self.reads):
+                if index == 2 and self.post_first_frame_text:
+                    yield StreamTextDelta(delta=self.post_first_frame_text)
                 arguments = json.dumps({"path": self.reads[index - 1]})
                 yield StreamToolCallDelta(
                     index=0, id=f"call-{index}", name="read", argument_delta=arguments
@@ -271,14 +274,19 @@ def _divergences(sent: list[tuple[list[str], int]]) -> list[int]:
     return broken
 
 
-def _session(tmp_path, stream, model: ModelSpec = MODEL) -> Session:
+def _session(
+    tmp_path,
+    stream,
+    model: ModelSpec = MODEL,
+    compaction_settings: CompactionSettings | None = None,
+) -> Session:
     return Session(
         model=model,
         stream_fn=stream,
         tools=[_browser_tool(), _read_frame_tool()],
         transcript=Transcript(tmp_path / "sess"),
         system_blocks_provider=lambda: ["stable instructions", "inventory", "env", "skills"],
-        compaction_settings=CompactionSettings(),
+        compaction_settings=compaction_settings or CompactionSettings(),
     )
 
 
@@ -356,8 +364,20 @@ async def test_high_discount_route_extends_stale_frame_ceiling_by_window(tmp_pat
     _PIXELS.update(
         {path: base64.b64encode(f"png:{path}".encode() * 8).decode() for path in paths_200k}
     )
-    stream_200k = RecordingStream(paths_200k)
-    session_200k = _session(tmp_path / "200k", stream_200k, model=model_200k)
+    stream_200k = RecordingStream(
+        paths_200k,
+        # Heavy surviving post-victim text keeps economic breakeven > 18 turns
+        # so this test exercises the route's extended hard ceiling (80 frames).
+        post_first_frame_text="context " * 72_000,
+    )
+    session_200k = _session(
+        tmp_path / "200k",
+        stream_200k,
+        model=model_200k,
+        # Keep token compaction off while isolating the 80-frame batch-flush ceiling
+        # with heavy post-victim surviving text (~170k tokens total on a 200k window).
+        compaction_settings=CompactionSettings(threshold_percent=0.95),
+    )
     try:
         await session_200k.prompt("Audit these 200k screens.")
     finally:
@@ -385,10 +405,18 @@ async def test_high_discount_route_extends_stale_frame_ceiling_by_window(tmp_pat
     _PIXELS.update(
         {path: base64.b64encode(f"png:{path}".encode() * 8).decode() for path in paths_1m}
     )
-    stream_1m = RecordingStream(paths_1m)
-    session_1m = _session(tmp_path / "1m", stream_1m, model=MODEL)
+    stream_1m = RecordingStream(
+        paths_1m,
+        post_first_frame_text="context " * 165_000,
+    )
+    session_1m = _session(
+        tmp_path / "1m",
+        stream_1m,
+        model=MODEL,
+        compaction_settings=CompactionSettings(threshold_tokens=600_000),
+    )
     try:
-        await session_1m.prompt(BRIEF)
+        await session_1m.prompt("Audit these 1M screens.")
     finally:
         await session_1m.dispose()
         for path in paths_1m:
@@ -831,27 +859,32 @@ async def test_exact_ten_x_routes_never_flip_on_non_round_token_counts(tmp_path)
                     f"with ratio={ratio!r}"
                 )
 
-            # Live sweep check at non-round token count: 24 stale frames (+2
-            # retained) must NOT flush prematurely, while 180 stale frames (+2
-            # retained) DO flush cleanly.
+            # Live sweep check at non-round token count: with heavy surviving
+            # post-victim text (so economic breakeven does not fire early), 24
+            # stale frames (+2 retained) must NOT flush prematurely via legacy
+            # max_frames=24, while 180 stale frames (+2 retained) DO flush.
             session._last_usage = Usage(
                 input_tokens=spot_counts[1],
                 context_tokens=spot_counts[1],
                 openai_service_tier=tier,
             )
+            heavy_24 = _captured_frames(STALE_FLUSH_MAX_FRAMES + SESSION_KEEP_RECENT_FRAMES)
+            heavy_24.insert(1, Message.assistant("context " * 60_000))
             flushed_24 = await session._sweep_stale_outputs(
                 compaction_api,
                 CompactionSettings(),
-                _captured_frames(STALE_FLUSH_MAX_FRAMES + SESSION_KEEP_RECENT_FRAMES),
+                heavy_24,
                 only_if_due=True,
             )
             assert flushed_24 is False, f"{provider}/{model_id} flushed prematurely at 24 frames"
+            heavy_180 = _captured_frames(
+                STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_FRAMES + SESSION_KEEP_RECENT_FRAMES
+            )
+            heavy_180.insert(1, Message.assistant("context " * 60_000))
             flushed_180 = await session._sweep_stale_outputs(
                 compaction_api,
                 CompactionSettings(),
-                _captured_frames(
-                    STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_FRAMES + SESSION_KEEP_RECENT_FRAMES
-                ),
+                heavy_180,
                 only_if_due=True,
             )
             assert flushed_180 is True, f"{provider}/{model_id} failed to flush at 180 frames"
@@ -1024,7 +1057,9 @@ async def test_openai_proxy_tier_invariant_fallback_and_fail_closed_controls(tmp
     session = _session(tmp_path / "openai-proxy", RecordingStream([]), model=sol_872k)
     try:
         # 1. Direct OpenAI (tier="default") -> ratio=0.05 -> (180, 512_000, 200),
-        #    and live sweep allows 150 stale frames and flushes at 180.
+        #    and live sweep (with heavy surviving post-victim text so the
+        #    economic breakeven check stays quiet) allows 150 stale frames and
+        #    flushes at 180.
         session._last_usage = Usage(
             input_tokens=50_000, context_tokens=50_000, openai_service_tier="default"
         )
@@ -1038,20 +1073,24 @@ async def test_openai_proxy_tier_invariant_fallback_and_fail_closed_controls(tmp
             )
             == large
         )
+        heavy_150 = _captured_frames(150 + SESSION_KEEP_RECENT_FRAMES)
+        heavy_150.insert(1, Message.assistant("context " * 175_000))
         assert (
             await session._sweep_stale_outputs(
                 compaction_api,
                 CompactionSettings(),
-                _captured_frames(150 + SESSION_KEEP_RECENT_FRAMES),
+                heavy_150,
                 only_if_due=True,
             )
             is False
         )
+        heavy_180 = _captured_frames(180 + SESSION_KEEP_RECENT_FRAMES)
+        heavy_180.insert(1, Message.assistant("context " * 175_000))
         assert (
             await session._sweep_stale_outputs(
                 compaction_api,
                 CompactionSettings(),
-                _captured_frames(180 + SESSION_KEEP_RECENT_FRAMES),
+                heavy_180,
                 only_if_due=True,
             )
             is True
@@ -1076,20 +1115,24 @@ async def test_openai_proxy_tier_invariant_fallback_and_fail_closed_controls(tmp
             )
             == large
         )
+        heavy_proxy_150 = _captured_frames(150 + SESSION_KEEP_RECENT_FRAMES)
+        heavy_proxy_150.insert(1, Message.assistant("context " * 175_000))
         assert (
             await session._sweep_stale_outputs(
                 compaction_api,
                 CompactionSettings(),
-                _captured_frames(150 + SESSION_KEEP_RECENT_FRAMES),
+                heavy_proxy_150,
                 only_if_due=True,
             )
             is False
         )
+        heavy_proxy_180 = _captured_frames(180 + SESSION_KEEP_RECENT_FRAMES)
+        heavy_proxy_180.insert(1, Message.assistant("context " * 175_000))
         assert (
             await session._sweep_stale_outputs(
                 compaction_api,
                 CompactionSettings(),
-                _captured_frames(180 + SESSION_KEEP_RECENT_FRAMES),
+                heavy_proxy_180,
                 only_if_due=True,
             )
             is True
@@ -1495,11 +1538,13 @@ async def test_openai_proxy_fallback_rejects_foreign_and_post_switch_usage(tmp_p
             )
             == expected_large
         )
+        heavy_own_24 = _captured_frames(STALE_FLUSH_MAX_FRAMES)
+        heavy_own_24.insert(1, Message.assistant("context " * 35_000))
         assert (
             await s_unstamped._sweep_stale_outputs(
                 compaction_api,
                 CompactionSettings(),
-                _captured_frames(STALE_FLUSH_MAX_FRAMES),
+                heavy_own_24,
                 only_if_due=True,
             )
             is False
@@ -1870,5 +1915,224 @@ async def test_explicit_none_cache_ratio_stays_fail_closed_in_wire_helpers_and_s
             )
             is True
         )
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_economic_stale_image_flush_fires_on_thin_high_discount_visual_loop(
+    tmp_path,
+) -> None:
+    """On a verified >=10x large-window route (max_frames=180), a thin visual
+    loop with minimal surviving uncached history flushes economically at ~64
+    stale frames rather than carrying 180 dead frames in cache reads, while an
+    identical loop carrying a massive uncached user prompt (``BRIEF``) defers."""
+    from local_operator.compaction.pruning import (
+        SESSION_KEEP_RECENT_FRAMES,
+        STALE_FLUSH_ECONOMIC_MIN_FRAMES,
+    )
+
+    paths = [f"/scratch/econ-{i}.png" for i in range(135)]
+    _PIXELS.update({path: base64.b64encode(f"png:{path}".encode() * 8).decode() for path in paths})
+    stream = RecordingStream(paths)
+    session = _session(tmp_path / "econ-1m", stream, model=MODEL)
+    try:
+        await session.prompt("Audit these screens.")
+    finally:
+        await session.dispose()
+
+    broken = _divergences(stream.sent)
+    assert len(broken) >= 2, f"expected periodic economic flushes across 135 frames, got {broken}"
+    assert max(stream.frames_sent) <= STALE_FLUSH_ECONOMIC_MIN_FRAMES + SESSION_KEEP_RECENT_FRAMES
+
+    # Same loop with heavy uncached user prompt (BRIEF ~120k tokens) must defer
+    # because rewriting messages[0:] exceeds STALE_FLUSH_ECONOMIC_MAX_BREAKEVEN_TURNS.
+    heavy_paths = paths[:70]
+    heavy_stream = RecordingStream(heavy_paths)
+    heavy_session = _session(tmp_path / "econ-1m-heavy", heavy_stream, model=MODEL)
+    try:
+        await heavy_session.prompt(BRIEF)
+    finally:
+        await heavy_session.dispose()
+        for path in paths:
+            _PIXELS.pop(path, None)
+
+    assert _divergences(heavy_stream.sent) == []
+
+
+@pytest.mark.asyncio
+async def test_session_reclaims_excess_read_images_without_browser_or_captured_frames(
+    tmp_path,
+) -> None:
+    """Even when ``frames=False`` (no browser screenshots, no ``captured_frame``
+    annotations), accumulating distinct ``read`` PNGs crosses the excess
+    tool-read threshold, triggers flush via economic breakeven, invokes
+    ``prune_stale_frames_in_place`` to blank older reads (keeping caption text),
+    preserves the newest 4 ``read`` images and user uploads, and does not
+    re-trigger on the next turn."""
+    from local_operator.compaction import api as compaction_api
+    from local_operator.compaction.pruning import (
+        STALE_FRAME_NOTICE,
+        STALE_TOOL_READ_IMAGES_KEEP,
+    )
+    from local_operator.harness.types import Message
+
+    user_img = ImageContent(data="dXNlcg==", mime_type="image/png")
+    user_msg = Message.user("Compare these screenshots", images=[user_img])
+    read_msgs = [
+        Message(
+            id=f"read-img-{i}",
+            role="tool",
+            tool_call_id=f"call-read-img-{i}",
+            tool_name="read",
+            content=[
+                TextContent(text=f"Image /tmp/page-{i}.png (1280x720 png)"),
+                ImageContent(data=f"imgdata-{i}", mime_type="image/png"),
+            ],
+            provider_payload={"details": {"path": f"/tmp/page-{i}.png", "mime_type": "image/png"}},
+        )
+        for i in range(72)  # 72 >= 48 -> 64 reclaimable (hits economic min 64), 8 kept
+    ]
+    history: list[Message] = [user_msg]
+    for i, msg in enumerate(read_msgs):
+        history.append(Message.assistant(f"inspect {i}"))
+        history.append(msg)
+    history.append(Message.assistant("summary"))
+
+    sonnet_1m = ModelSpec(
+        provider="anthropic",
+        model_id="claude-sonnet-5-5",
+        context_window=1_000_000,
+        supports_images=True,
+    )
+    session = Session(
+        model=sonnet_1m,
+        stream_fn=RecordingStream([]),
+        tools=[],
+        transcript=Transcript(tmp_path / "read-only-images"),
+        system_blocks_provider=lambda: ["stable"],
+        compaction_settings=CompactionSettings(),
+    )
+    try:
+        session._last_usage = Usage(input_tokens=20_000, context_tokens=20_000)
+        session._last_provider_request_ms = int(__import__("time").time() * 1000)
+
+        flushed = await session._sweep_stale_outputs(
+            compaction_api,
+            CompactionSettings(),
+            history,
+            only_if_due=True,
+        )
+        assert flushed is True
+
+        # User image stays untouched.
+        assert any(isinstance(b, ImageContent) for b in user_msg.content)
+        # Oldest 20 read images were blanked with caption text preserved.
+        for msg in read_msgs[:-STALE_TOOL_READ_IMAGES_KEEP]:
+            assert not any(isinstance(b, ImageContent) for b in msg.content)
+            assert STALE_FRAME_NOTICE in msg.text
+            assert "/tmp/page-" in msg.text
+            assert (msg.provider_payload or {}).get("pruned") is True
+        # Newest 4 read images survive intact.
+        for msg in read_msgs[-STALE_TOOL_READ_IMAGES_KEEP:]:
+            assert any(isinstance(b, ImageContent) for b in msg.content)
+            assert (msg.provider_payload or {}).get("pruned") is None
+
+        # Next turn adds one more read image (5 active < 16) -> must NOT re-trigger.
+        history.append(
+            Message(
+                id="read-img-next",
+                role="tool",
+                tool_call_id="call-read-img-next",
+                tool_name="read",
+                content=[
+                    TextContent(text="Image /tmp/page-24.png (1280x720 png)"),
+                    ImageContent(data="imgdata-24", mime_type="image/png"),
+                ],
+                provider_payload={
+                    "details": {"path": "/tmp/page-24.png", "mime_type": "image/png"}
+                },
+            )
+        )
+        flushed_again = await session._sweep_stale_outputs(
+            compaction_api,
+            CompactionSettings(),
+            history,
+            only_if_due=True,
+        )
+        assert flushed_again is False
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_session_economic_flush_defers_on_high_measured_wire_growth(tmp_path) -> None:
+    """When wire prompt growth far exceeds visible text tokens (e.g. hidden
+    server-retained thinking under Anthropic clear_thinking_20251015), Session
+    feeds ``measured_conversation_tokens`` so economic flush defers instead of
+    triggering repeated full-history cache rewrites."""
+    from local_operator.compaction import api as compaction_api
+    from local_operator.harness.types import Message
+
+    read_msgs = [
+        Message(
+            id=f"think-img-{i}",
+            role="tool",
+            tool_call_id=f"call-think-img-{i}",
+            tool_name="read",
+            content=[
+                TextContent(text=f"Image /tmp/slice-{i}.png (1280x720 png)"),
+                ImageContent(data=f"slice-{i}", mime_type="image/png"),
+            ],
+            provider_payload={"details": {"path": f"/tmp/slice-{i}.png", "mime_type": "image/png"}},
+        )
+        for i in range(72)
+    ]
+    history: list[Message] = [Message.user("Inspect slices")]
+    for i, msg in enumerate(read_msgs):
+        history.append(Message.assistant(f"s{i}"))
+        history.append(msg)
+
+    sonnet_1m = ModelSpec(
+        provider="anthropic",
+        model_id="claude-sonnet-5-5",
+        context_window=1_000_000,
+        supports_images=True,
+    )
+    transcript = Transcript(tmp_path / "wire-growth-defer")
+    await transcript.append_message(
+        Message(role="assistant", content=[], usage=Usage(input_tokens=10, context_tokens=10_800))
+    )
+    session = Session(
+        model=sonnet_1m,
+        stream_fn=RecordingStream([]),
+        tools=[],
+        transcript=transcript,
+        system_blocks_provider=lambda: ["stable"],
+        compaction_settings=CompactionSettings(),
+    )
+    try:
+        # 174,800 - 10,800 = 164,000 wire growth vs 76,800 freed -> 87,200 surviving
+        # (breakeven ~28.4 turns at ratio=0.04 > 10.0) -> MUST defer.
+        session._last_usage = Usage(input_tokens=10, context_tokens=174_800)
+        session._last_provider_request_ms = int(__import__("time").time() * 1000)
+        flushed = await session._sweep_stale_outputs(
+            compaction_api,
+            CompactionSettings(),
+            history,
+            only_if_due=True,
+        )
+        assert flushed is False
+
+        # Control: with low wire growth (100,800 - 10,800 = 90,000 -> 13,200 surviving,
+        # breakeven ~4.3 turns <= 10.0), the exact same history flushes cleanly!
+        session._last_usage = Usage(input_tokens=10, context_tokens=100_800)
+        flushed_control = await session._sweep_stale_outputs(
+            compaction_api,
+            CompactionSettings(),
+            history,
+            only_if_due=True,
+        )
+        assert flushed_control is True
     finally:
         await session.dispose()

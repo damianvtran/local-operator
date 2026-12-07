@@ -1813,3 +1813,310 @@ def test_stale_flush_wire_trigger_share_for_route_and_wire_ceiling():
         )
         == "wire_bytes"
     )
+
+
+# ---------------------------------------------------------------------------
+# Economic breakeven stale-image flush & excess tool-read image reclamation
+# ---------------------------------------------------------------------------
+
+
+def test_economic_and_tool_read_constants_exported_across_compaction_surface():
+    """All five new tuning constants are exported from pruning, api, and compaction."""
+    import local_operator.compaction as compaction_pkg
+    from local_operator.compaction import api as compaction_api
+    from local_operator.compaction import pruning as pruning_mod
+
+    expected = {
+        "STALE_FLUSH_ECONOMIC_MIN_FRAMES": 64,
+        "STALE_FLUSH_ECONOMIC_MIN_FREED_TOKENS": 70_000,
+        "STALE_FLUSH_ECONOMIC_MAX_BREAKEVEN_TURNS": 10.0,
+        "STALE_TOOL_READ_IMAGES_TRIGGER": 48,
+        "STALE_TOOL_READ_IMAGES_KEEP": 8,
+    }
+    for name, value in expected.items():
+        assert getattr(pruning_mod, name) == value
+        assert getattr(compaction_api, name) == value
+        assert getattr(compaction_pkg, name) == value
+        assert name in pruning_mod.__all__
+        assert name in compaction_api.__all__
+        assert name in compaction_pkg.__all__
+
+
+def test_excess_tool_read_images_reclaim_above_trigger_and_protect_below_and_users():
+    """Below 16 unstamped ``read`` image messages nothing is reclaimed; at >=16
+    all but the newest 4 become reclaimable (both with ``frames=False`` and
+    alongside ``captured_frame`` annotations), while user images, errors,
+    skill/guide reads, and non-``read`` tool images remain strictly protected."""
+    from local_operator.compaction.pruning import (
+        STALE_TOOL_READ_IMAGES_KEEP,
+        STALE_TOOL_READ_IMAGES_TRIGGER,
+        stale_set,
+    )
+
+    user_paste = Message.user(
+        "user upload", images=[ImageContent(data="dXNlcg==", mime_type="image/png")]
+    )
+    other_tool = Message(
+        role="tool",
+        tool_call_id="other-1",
+        tool_name="custom_vision",
+        content=[
+            TextContent(text="custom image"),
+            ImageContent(data="Y3VzdG9t", mime_type="image/png"),
+        ],
+    )
+    err_read = _frame("/docs/err.png", call_id="err-read")
+    err_read.is_error = True
+    skill_read = _frame("skill://diagram.png", call_id="skill-read")
+    already_pruned = _frame("/docs/old.png", call_id="pruned-read")
+    already_pruned.provider_payload = {**(already_pruned.provider_payload or {}), "pruned": True}
+
+    # 15 eligible read images (< 16) + protected non-eligible images -> zero reclaimed.
+    reads_15 = [_frame(f"/docs/page-{i}.png") for i in range(STALE_TOOL_READ_IMAGES_TRIGGER - 1)]
+    below = [user_paste, other_tool, err_read, skill_read, already_pruned, *reads_15]
+    stale_below = stale_set(below, frames=False)
+    assert stale_below.frames == ()
+    assert stale_below.reclaimable_frames is None
+
+    # Same 15 read images alongside captured_frame annotations -> all 15 stay protected.
+    captures = [_mcp_capture(f"cap-{i}", revision_id=f"r-{i}") for i in range(4)]
+    stale_below_annotated = stale_set([*below, *captures], frames=True)
+    assert stale_below_annotated.reclaimable_frames is not None
+    read_indices_below = {below.index(m) for m in reads_15}
+    assert not (set(stale_below_annotated.frames) & read_indices_below)
+
+    # 16 eligible read images (frames=False) -> oldest 12 reclaimable, newest 4 kept.
+    reads_16 = [_frame(f"/docs/p-{i}.png") for i in range(STALE_TOOL_READ_IMAGES_TRIGGER)]
+    at_trigger = [user_paste, other_tool, err_read, skill_read, *reads_16]
+    stale_at = stale_set(at_trigger, frames=False)
+    expected_reclaim_count = STALE_TOOL_READ_IMAGES_TRIGGER - STALE_TOOL_READ_IMAGES_KEEP
+    assert len(stale_at.frames) == expected_reclaim_count
+    assert stale_at.reclaimable_frames is not None
+    assert len(stale_at.reclaimable_frames) == expected_reclaim_count
+    # None of the protected messages are victims.
+    assert set(stale_at.frames).isdisjoint({0, 1, 2, 3})
+
+    # Flushing blanks only the 12 oldest reads, keeps captions, and does NOT re-trigger.
+    dropped = prune_stale_frames_in_place(
+        at_trigger,
+        now_ms=NOW,
+        last_activity_ms=ACTIVE,
+        flush=True,
+        victims=stale_at.frames,
+        reclaimable=stale_at.reclaimable_frames,
+    )
+    assert dropped == expected_reclaim_count
+    for msg in reads_16[:-STALE_TOOL_READ_IMAGES_KEEP]:
+        assert not any(isinstance(b, ImageContent) for b in msg.content)
+        assert STALE_FRAME_NOTICE in msg.text
+        assert "/docs/p-" in msg.text
+        assert (msg.provider_payload or {}).get("pruned") is True
+    for survivor in (
+        user_paste,
+        other_tool,
+        err_read,
+        skill_read,
+        *reads_16[-STALE_TOOL_READ_IMAGES_KEEP:],
+    ):
+        assert any(isinstance(b, ImageContent) for b in survivor.content)
+
+    # Next turn adds one more read (5 active < 16) -> no longer reclaimable.
+    at_trigger.append(_frame("/docs/p-next.png"))
+    stale_after = stale_set(at_trigger, frames=False)
+    assert stale_after.frames == ()
+    assert stale_after.reclaimable_frames is None
+
+    # Annotated history + 16 unstamped reads: stale_set and prune_stale_frames_in_place agree.
+    reads_mixed = [_frame(f"/docs/m-{i}.png") for i in range(STALE_TOOL_READ_IMAGES_TRIGGER)]
+    mixed_caps = [_mcp_capture(f"mc-{i}", revision_id=f"obs-{i}") for i in range(4)]
+    mixed = [user_paste, *reads_mixed, *mixed_caps]
+    stale_mixed = stale_set(mixed, frames=True)
+    # 12 oldest reads + 2 oldest superseded captures (newest 2 captures kept).
+    assert len(stale_mixed.frames) == expected_reclaim_count + 2
+    dropped_mixed = prune_stale_frames_in_place(
+        mixed, now_ms=NOW, last_activity_ms=ACTIVE, flush=True
+    )
+    assert dropped_mixed == expected_reclaim_count + 2
+    assert any(isinstance(b, ImageContent) for b in user_paste.content)
+    for survivor in (*reads_mixed[-STALE_TOOL_READ_IMAGES_KEEP:], *mixed_caps[-2:]):
+        assert any(isinstance(b, ImageContent) for b in survivor.content)
+
+
+def test_stale_flush_economic_breakeven_fires_and_respects_boundaries(caplog):
+    """Economic breakeven flush triggers when freeing >=20 stale images (>=20k
+    tokens) repays rewriting surviving post-victim tokens within 18 turns,
+    defers when surviving post-victim text is heavy, ignores pre-victim text,
+    excludes superseded read text from rewrite cost, and fails closed on
+    missing/invalid ratios."""
+    import logging
+
+    from local_operator.compaction.pruning import (
+        STALE_FLUSH_ECONOMIC_MIN_FRAMES,
+        stale_flush_reason,
+    )
+
+    def _frames(stale_count: int) -> list[Message]:
+        return [
+            _mcp_capture(f"e-{i}", revision_id=f"obs-{i}")
+            for i in range(stale_count + SESSION_KEEP_RECENT_FRAMES)
+        ]
+
+    # 19 stale frames (< STALE_FLUSH_ECONOMIC_MIN_FRAMES=20) stays quiet.
+    below = _frames(STALE_FLUSH_ECONOMIC_MIN_FRAMES - 1)
+    assert (
+        stale_flush_reason(
+            below,
+            context_window=1_000_000,
+            max_frames=180,
+            max_request_images=200,
+            cache_read_to_write_ratio=0.04,
+        )
+        is None
+    )
+
+    # 20 stale frames (freed=24,000 tokens) with tiny surviving suffix pays back
+    # in ~2.6 turns at ratio=0.04 (25x) -> triggers "stale_frames_economic".
+    at_min = _frames(STALE_FLUSH_ECONOMIC_MIN_FRAMES)
+    assert (
+        stale_flush_reason(
+            at_min,
+            context_window=1_000_000,
+            max_frames=180,
+            max_request_images=200,
+            cache_read_to_write_ratio=0.04,
+        )
+        == "stale_frames_economic"
+    )
+    with caplog.at_level(logging.DEBUG, logger="local_operator.compaction.pruning"):
+        assert (
+            stale_flush_due(
+                at_min,
+                context_window=1_000_000,
+                max_frames=180,
+                max_request_images=200,
+                cache_read_to_write_ratio=0.05,
+            )
+            is True
+        )
+    assert any("reason=stale_frames_economic" in r.getMessage() for r in caplog.records)
+
+    # Heavy text BEFORE earliest_victim IS rewritten (providers without a frozen
+    # marker right before earliest_victim invalidate back to system[-1]), so
+    # economic flush MUST defer when pre-victim history is heavy!
+    with_heavy_prefix = [
+        Message.user("prefix " * 80_000),
+        *_frames(STALE_FLUSH_ECONOMIC_MIN_FRAMES),
+    ]
+    assert (
+        stale_flush_reason(
+            with_heavy_prefix,
+            context_window=1_000_000,
+            max_frames=180,
+            max_request_images=200,
+            cache_read_to_write_ratio=0.05,
+        )
+        is None
+    )
+
+    # Hidden server-retained thinking tokens (captured via
+    # ``measured_conversation_tokens``) floor surviving rewrite tokens so an
+    # expensive thinking-heavy history defers instead of triggering unprofitable
+    # cache rewrites (e.g. 64 stale frames = 76,800 freed vs 164,000 wire growth
+    # -> 87,200 surviving * 25 / 76,800 = 28.4 turns > 10.0).
+    assert (
+        stale_flush_reason(
+            at_min,
+            context_window=1_000_000,
+            max_frames=180,
+            max_request_images=200,
+            cache_read_to_write_ratio=0.04,
+            measured_conversation_tokens=164_000,
+        )
+        is None
+    )
+    # A thin pure-GUI history with matching low wire growth still flushes cleanly
+    # (100,000 wire - 76,800 freed = 23,200 surviving * 25 / 76,800 = 7.55 <= 10.0).
+    assert (
+        stale_flush_reason(
+            at_min,
+            context_window=1_000_000,
+            max_frames=180,
+            max_request_images=200,
+            cache_read_to_write_ratio=0.04,
+            measured_conversation_tokens=100_000,
+        )
+        == "stale_frames_economic"
+    )
+
+    # Heavy surviving text AFTER earliest_victim pushes breakeven > 10 turns -> defers!
+    # At 64 stale frames (freed=76,800) and ratio=0.05 (write_to_read=20):
+    # 50,000+ surviving tokens -> > 13.0 > 10.0.
+    with_heavy_suffix = _frames(STALE_FLUSH_ECONOMIC_MIN_FRAMES)
+    with_heavy_suffix.insert(1, Message.assistant("context " * 50_000))
+    assert (
+        stale_flush_reason(
+            with_heavy_suffix,
+            context_window=1_000_000,
+            max_frames=180,
+            max_request_images=200,
+            cache_read_to_write_ratio=0.05,
+        )
+        is None
+    )
+
+    # If that heavy text is a SUPERSEDED read (blanked in the same flush), its
+    # tokens do NOT survive the rewrite -> economic flush still fires (even when
+    # measured_conversation_tokens includes that superseded read)!
+    old_big_read = Message(
+        role="tool",
+        tool_call_id="big-old",
+        tool_name="read",
+        content=[TextContent(text="context " * 50_000)],
+        provider_payload={"details": {"path": "/repo/huge.log"}},
+    )
+    new_small_read = Message(
+        role="tool",
+        tool_call_id="big-new",
+        tool_name="read",
+        content=[TextContent(text="fresh short")],
+        provider_payload={"details": {"path": "/repo/huge.log"}},
+    )
+    with_superseded_heavy = _frames(STALE_FLUSH_ECONOMIC_MIN_FRAMES)
+    with_superseded_heavy.insert(1, old_big_read)
+    with_superseded_heavy.append(new_small_read)
+    assert (
+        stale_flush_reason(
+            with_superseded_heavy,
+            context_window=1_000_000,
+            max_frames=180,
+            max_request_images=200,
+            max_text_bytes=1_000_000,
+            cache_read_to_write_ratio=0.05,
+            measured_conversation_tokens=140_000,
+        )
+        == "stale_frames_economic"
+    )
+
+    # Omitted or invalid ratios skip economic check (backward compatible).
+    for bad_ratio in (None, 0.0, -0.05, 1.01, float("nan"), float("inf")):
+        assert (
+            stale_flush_reason(
+                at_min,
+                context_window=1_000_000,
+                max_frames=180,
+                max_request_images=200,
+                cache_read_to_write_ratio=bad_ratio,
+            )
+            is None
+        )
+
+    # Hard max_frames ceiling still takes precedence over stale_frames_economic.
+    assert (
+        stale_flush_reason(
+            _frames(24),
+            context_window=1_000_000,
+            max_frames=24,
+            cache_read_to_write_ratio=0.05,
+        )
+        == "stale_frames"
+    )

@@ -38,6 +38,7 @@ without a declaration there would be no way to admit a dev-server origin). Each
 entry is validated by ``desktop.parse_claim_origins``.
 """
 
+import asyncio
 import json
 import logging
 from typing import Any, Sequence
@@ -168,7 +169,7 @@ async def claim_desktop(request: Request) -> CRUDResponse[dict[str, Any]]:
         origin,
         ", ".join(str(item) for item in declared) if declared else "none",
     )
-    _refresh_record(request)
+    await asyncio.to_thread(_refresh_record, request)
     return CRUDResponse(
         status=200,
         message="Desktop plane claimed.",

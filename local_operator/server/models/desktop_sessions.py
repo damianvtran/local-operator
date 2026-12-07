@@ -6,7 +6,7 @@ projection would drop new runtime fields and turn unknown accounting into zeros.
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer
 
 from local_operator.session.frontend_state import FrontendSync, SlashResult
 from local_operator.session.runtime.types import reported_subagent_count
@@ -1879,3 +1879,15 @@ class StoredFile(BaseModel):
     bytes: int
     path: str | None = None
     stored_path: str
+    width: int | None = None
+    height: int | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_dimensions(self, handler: Any, info: Any) -> Any:
+        data = handler(self)
+        if isinstance(data, dict):
+            if data.get("width") is None:
+                data.pop("width", None)
+            if data.get("height") is None:
+                data.pop("height", None)
+        return data

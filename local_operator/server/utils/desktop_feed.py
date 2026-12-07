@@ -181,6 +181,44 @@ logger = logging.getLogger(__name__)
 #: latency for a quarter of the stat load, which the profile in
 #: ``TUI_BACKGROUND_RESPONSIVENESS`` gives no reason to want.
 DOORBELL_INTERVAL_S = 0.10
+#: Relaxed doorbell interval when the feed has seen consecutive quiet ticks
+#: (or zero active subscribers), avoiding a 10 Hz stat storm on idle hosts.
+IDLE_DOORBELL_INTERVAL_S = 0.50
+_IDLE_BACKOFF_QUIET_TICKS = 5
+
+
+def _record_status_identity(record: Any, state: str) -> tuple[Any, ...]:
+    """Fields of a live ``SessionRecord`` that can change sidebar status or identity.
+
+    Excludes heartbeat timestamps (``heartbeat_at``, CPU/lag counters) so pure
+    15 s liveness heartbeats update the cached record without triggering
+    ``_publish_status_changes`` churn.
+    """
+    return (
+        state,
+        getattr(record, "pid", None),
+        getattr(record, "kind", None),
+        getattr(record, "busy", None),
+        getattr(record, "pending", None),
+        getattr(record, "pending_queued", None),
+        getattr(record, "waiting_on", None),
+        getattr(record, "conversation_name", None),
+        getattr(record, "model_label", None),
+        getattr(record, "cwd", None),
+        getattr(record, "detached", None),
+        getattr(record, "jobs_running", None),
+        getattr(record, "subagents_running", None),
+        getattr(record, "subagents_queued", None),
+        getattr(record, "started", None),
+        getattr(record, "started_at", None),
+        getattr(record, "source_ref", None),
+        getattr(record, "leaving", None),
+        getattr(record, "updating", None),
+        getattr(record, "updated", None),
+        getattr(record, "update_failed", None),
+        getattr(record, "watching", None),
+    )
+
 
 #: Silence after which the stream emits a ``heartbeat`` frame. The client's
 #: watchdog is ``heartbeat_seconds`` x 3, so a half-open socket after a
@@ -711,6 +749,12 @@ class DesktopFeed:
         #: read. A file whose stat did not move is never re-read, so an idle probe reads
         #: nothing.
         self._code_requests_counts: dict[str, tuple[Any, int, int]] = {}
+        #: Cached ``(dir_stamp, empty)`` so an unchanged absent/empty
+        #: ``code_requests`` directory skips ``os.scandir`` entirely.
+        self._code_requests_dir_empty_stamp: tuple[int, int, int] | None = None
+        #: Cached ``name -> (fingerprint, crc_token, revision)`` to avoid
+        #: recomputing ``crc32(repr(fingerprint) + ...)`` for unchanged files.
+        self._code_requests_token_cache: dict[str, tuple[tuple[int, int, int], int, int]] = {}
         #: Sessions whose token moved and whose frame has not been published yet.
         self._code_requests_invalidated: set[str] = set()
 
@@ -977,6 +1021,11 @@ class DesktopFeed:
         self.subscribers.pop(subscription.id, None)
         self.presence.drop(subscription.id)
 
+    async def _unsubscribe_off_loop(self, subscription: FeedSubscription) -> None:
+        """Async variant of :meth:`unsubscribe` that keeps ``presence.drop`` off the loop."""
+        self.subscribers.pop(subscription.id, None)
+        await asyncio.to_thread(self.presence.drop, subscription.id)
+
     async def events(self, subscription: FeedSubscription) -> AsyncIterator[dict[str, Any]]:
         """Yield ``open`` then every subsequent frame, with heartbeats.
 
@@ -1007,7 +1056,7 @@ class DesktopFeed:
                     subscription.queued_bytes -= subscription.queued_sizes.popleft()
                 yield frame
         finally:
-            self.unsubscribe(subscription)
+            await self._unsubscribe_off_loop(subscription)
 
     async def close(self) -> None:
         """Stop the poller and withdraw the lease. Idempotent."""
@@ -1020,7 +1069,9 @@ class DesktopFeed:
             except (asyncio.CancelledError, Exception):  # noqa: BLE001 — teardown
                 pass
         self.subscribers.clear()
-        self.presence.close()
+        # Cancel the asyncio beat task on the event loop before off-loop unlink.
+        self.presence.cancel_beat()
+        await asyncio.to_thread(self.presence.close)
 
     # -- frame construction ------------------------------------------------
 
@@ -1126,13 +1177,26 @@ class DesktopFeed:
             # whose monotonic clock had already passed the interval (review round
             # 2, NIT 1).
             warned_at = float("-inf")
+            quiet_ticks = 0
             while True:
-                await asyncio.sleep(DOORBELL_INTERVAL_S)
+                interval = (
+                    IDLE_DOORBELL_INTERVAL_S
+                    if (not self.subscribers or quiet_ticks >= _IDLE_BACKOFF_QUIET_TICKS)
+                    else DOORBELL_INTERVAL_S
+                )
+                await asyncio.sleep(interval)
                 if not self.subscribers:
                     return
                 try:
+                    self._tick_had_change = False
                     await self._tick()
+                    quiet_ticks = (
+                        0
+                        if self._tick_had_change
+                        else min(quiet_ticks + 1, _IDLE_BACKOFF_QUIET_TICKS)
+                    )
                 except Exception:  # noqa: BLE001 — one bad tick is not the feature
+                    quiet_ticks = 0
                     failures += 1
                     # ONE BAD TICK IS NOT THE FEATURE, but a bad tick EVERY tick
                     # is the feature going silently dead — and at DEBUG it looked
@@ -1401,6 +1465,7 @@ class DesktopFeed:
                 # the event.
                 try:
                     await self._emit_delta()
+                    self._tick_had_change = True
                 except Exception:
                     self._delta_pending = True
                     # Retried on the next tick, which is ``DOORBELL_INTERVAL_S``
@@ -1429,8 +1494,11 @@ class DesktopFeed:
             try:
                 moved = await run_background(self._executors, self._reread_moved_records)
                 if moved:
+                    self._tick_had_change = True
                     await self._publish_status_changes(moved)
-                elif registry_fingerprint is not None:
+                elif registry_fingerprint is not None and not getattr(
+                    self, "_last_reread_saw_file_move", False
+                ):
                     # THE DIRECTORY MOVED AND NO CACHED RECORD DID. That is the
                     # session's FIRST record (there was no cached file to compare
                     # against, so the fast path has nothing to re-read), and it is
@@ -1438,6 +1506,7 @@ class DesktopFeed:
                     # properly now is what keeps that first edge on the 10 Hz
                     # clock instead of the probe's one-second one — rate-limited,
                     # because the second case can repeat on every tick (NIT 1).
+                    self._tick_had_change = True
                     await self._maybe_probe_unattributed()
             except Exception:
                 self._record_pending = True
@@ -1618,7 +1687,7 @@ class DesktopFeed:
         """
         return frozenset(
             subscription_id
-            for subscription_id, claim in self.presence.claims.items()
+            for subscription_id, claim in self.presence.claims_snapshot()
             if claim.can_notify and "update" in claim.kinds and subscription_id in self.subscribers
         )
 
@@ -1999,7 +2068,7 @@ class DesktopFeed:
             # per candidate made a fleet burst — the scenario this channel
             # exists for — pay N of them inside one tick against 1 before.
             if presence is None:
-                presence = self._tick_presence()
+                presence = await run_background(self._executors, self._tick_presence)
             # ADR 0009: the ROW's routing facts (this row's own kind/origin,
             # F1's rule), over the conversation's unseen state.
             route = {
@@ -2819,28 +2888,43 @@ class DesktopFeed:
         """
         out: dict[str, tuple[int, int]] = {}
         try:
+            dir_st = self.code_requests_dir.stat()
+        except OSError:
+            self._code_requests_dir_empty_stamp = None
+            self._code_requests_revisions = {}
+            self._code_requests_emitted = {}
+            self._code_requests_counts = {}
+            self._code_requests_token_cache = {}
+            return out
+        dir_stamp = (dir_st.st_ino, dir_st.st_size, dir_st.st_mtime_ns)
+        if self._code_requests_dir_empty_stamp == dir_stamp:
+            return out
+        live_names: set[str] = set()
+        token_cache = self._code_requests_token_cache
+        try:
             with os.scandir(self.code_requests_dir) as entries:
-                names = [entry.name for entry in entries if not entry.name.startswith(".")]
+                for entry in entries:
+                    name = entry.name
+                    if name.startswith(".") or not name.endswith(".json"):
+                        continue
+                    try:
+                        st = entry.stat()
+                    except OSError:
+                        continue
+                    fingerprint = (st.st_ino, st.st_size, st.st_mtime_ns)
+                    live_names.add(name)
+                    session_id = name[: -len(".json")]
+                    cached_tok = token_cache.get(name)
+                    if cached_tok is not None and cached_tok[0] == fingerprint:
+                        out[session_id] = (cached_tok[1], cached_tok[2])
+                        continue
+                    count, revision = self._code_requests_meta(name, fingerprint)
+                    crc = zlib.crc32((repr(fingerprint) + "|" + str(count)).encode())
+                    token_cache[name] = (fingerprint, crc, revision)
+                    out[session_id] = (crc, revision)
         except OSError:
             return out
-        for name in names:
-            if not name.endswith(".json"):
-                continue
-            session_id = name[: -len(".json")]
-            fingerprint = _fingerprint(self.code_requests_dir / name)
-            if fingerprint is None:
-                continue
-            # The index's own row count rides in the token so a rewrite that changes WHAT
-            # is listed without changing the file's length still publishes (a row edited in
-            # place), while an unrelated rewrite of the same bytes does not (the triple).
-            # The fingerprint is passed IN rather than re-taken by the count helper: two
-            # stats per file per second would be exactly the kind of quiet cost this
-            # module's docstring budgets for.
-            count, revision = self._code_requests_meta(name, fingerprint)
-            out[session_id] = (
-                zlib.crc32((repr(fingerprint) + "|" + str(count)).encode()),
-                revision,
-            )
+        self._code_requests_dir_empty_stamp = dir_stamp if not out else None
         # The revision memories are pruned to the sessions that still HAVE an index, for
         # the catalogue probe's own reason: what they may hold is bounded by the store as
         # it is, not by every session the machine has ever run.
@@ -2851,6 +2935,14 @@ class DesktopFeed:
         self._code_requests_emitted = {
             key: value for key, value in self._code_requests_emitted.items() if key in live
         }
+        if len(self._code_requests_counts) != len(live_names):
+            self._code_requests_counts = {
+                key: value for key, value in self._code_requests_counts.items() if key in live_names
+            }
+        if len(token_cache) != len(live_names):
+            self._code_requests_token_cache = {
+                key: value for key, value in token_cache.items() if key in live_names
+            }
         return out
 
     def _code_requests_meta(self, name: str, fingerprint: Any) -> tuple[int, int]:
@@ -3132,6 +3224,7 @@ class DesktopFeed:
         reverse order would cache a value the file had already moved past.
         """
         moved: list[str] = []
+        saw_file_move = False
         for session_id in list(self._records):
             path = self._record_paths.get(session_id)
             if path is None:
@@ -3139,6 +3232,7 @@ class DesktopFeed:
             fingerprint = _fingerprint(path)
             if fingerprint == self._record_fingerprints.get(session_id):
                 continue
+            saw_file_move = True
             if fingerprint is None:
                 self._records.pop(session_id, None)
                 self._record_paths.pop(session_id, None)
@@ -3158,10 +3252,18 @@ class DesktopFeed:
                 self._record_fingerprints.pop(session_id, None)
                 moved.append(session_id)
                 continue
+            prev_pair = self._records.get(session_id)
             verdict = registry.classify(record, check_zombie=False)
             self._records[session_id] = (record, verdict.state)
             self._record_fingerprints[session_id] = fingerprint
+            if prev_pair is not None and _record_status_identity(
+                prev_pair[0], prev_pair[1]
+            ) == _record_status_identity(record, verdict.state):
+                # Heartbeat-only timestamp touch: keep the fresh record cached
+                # without triggering downstream _publish_status_changes churn.
+                continue
             moved.append(session_id)
+        self._last_reread_saw_file_move = saw_file_move
         return moved
 
     async def _maybe_probe_status(self) -> None:
@@ -3170,6 +3272,31 @@ class DesktopFeed:
         if now - self._status_probed_at < STATUS_PROBE_INTERVAL_S:
             return
         await self._probe_status()
+
+    def _scan_registry_off_loop(
+        self,
+    ) -> tuple[
+        dict[str, tuple[Any, str]],
+        dict[str, Path],
+        dict[str, tuple[int, int, int] | None],
+    ]:
+        """Run ``is_dir()``, ``registry.scan``, and per-record stats in one worker hop."""
+        records: dict[str, tuple[Any, str]] = {}
+        paths: dict[str, Path] = {}
+        fingerprints: dict[str, tuple[int, int, int] | None] = {}
+        if not self._registry_dir.is_dir():
+            return records, paths, fingerprints
+        scanned = registry.scan(self.root, check_zombie=None, reap=False)
+        for record, state in scanned:
+            session_id = str(getattr(record, "session_id", "") or "")
+            if not session_id:
+                continue
+            path = self._registry_dir / f"{record.pid}.json"
+            # Last-wins, exactly like ``decorate_rows``'s ``live[session_id]``.
+            records[session_id] = (record, state)
+            paths[session_id] = path
+            fingerprints[session_id] = _fingerprint(path)
+        return records, paths, fingerprints
 
     async def _probe_status(self) -> None:
         """The authoritative status read: the transitions no write announces.
@@ -3216,32 +3343,11 @@ class DesktopFeed:
         case this clock exists for.
         """
         self._status_probed_at = time.monotonic()
-        scanned: list[tuple[Any, str]] = []
-        if self._registry_dir.is_dir():
-            scanned, wake_index, monitor_index = await asyncio.gather(
-                run_background(
-                    self._executors, registry.scan, self.root, check_zombie=None, reap=False
-                ),
-                run_background(self._executors, read_index, self.root),
-                run_background(self._executors, read_monitor_index, self.root),
-            )
-        else:
-            wake_index, monitor_index = await asyncio.gather(
-                run_background(self._executors, read_index, self.root),
-                run_background(self._executors, read_monitor_index, self.root),
-            )
-        records: dict[str, tuple[Any, str]] = {}
-        paths: dict[str, Path] = {}
-        fingerprints: dict[str, tuple[int, int, int] | None] = {}
-        for record, state in scanned:
-            session_id = str(getattr(record, "session_id", "") or "")
-            if not session_id:
-                continue
-            path = self._registry_dir / f"{record.pid}.json"
-            # Last-wins, exactly like ``decorate_rows``'s ``live[session_id]``.
-            records[session_id] = (record, state)
-            paths[session_id] = path
-            fingerprints[session_id] = _fingerprint(path)
+        (records, paths, fingerprints), wake_index, monitor_index = await asyncio.gather(
+            run_background(self._executors, self._scan_registry_off_loop),
+            run_background(self._executors, read_index, self.root),
+            run_background(self._executors, read_monitor_index, self.root),
+        )
         vanished = [session_id for session_id in self._records if session_id not in records]
         disarmed = [session_id for session_id in self._wake_index if session_id not in wake_index]
         disarmed_monitors = [
@@ -3310,55 +3416,52 @@ class DesktopFeed:
             for identity, state in states.items():
                 self._attention[self._session_id(identity)] = state
         missing = [session_id for session_id in ids if session_id not in self._attention]
+        uncached_users = [session_id for session_id in ids if session_id not in self._user_cache]
+
+        def _preload_locale_and_users() -> tuple[str, dict[str, bool]]:
+            locale = catalog._label_locale()
+            loaded = {sid: self._is_user_session(sid) for sid in uncached_users}
+            return locale, loaded
+
         if missing:
-            fetched = await run_background(
-                self._executors,
-                self.store.state_many,
-                [f"session/{session_id}" for session_id in missing],
+            fetched, (batch_locale, preloaded_users) = await asyncio.gather(
+                run_background(
+                    self._executors,
+                    self.store.state_many,
+                    [f"session/{session_id}" for session_id in missing],
+                ),
+                run_background(self._executors, _preload_locale_and_users),
             )
             for session_id in missing:
                 state = fetched.get(f"session/{session_id}")
                 if state is not None:
                     self._attention[session_id] = state
+        else:
+            batch_locale, preloaded_users = await run_background(
+                self._executors, _preload_locale_and_users
+            )
+        if preloaded_users:
+            self._user_cache.update(preloaded_users)
         pending: list[tuple[str, tuple[str, str], int, SessionRow]] = []
         published_keys: dict[str, catalog.StatusKey] = {}
         moved_positions: dict[str, tuple[int, int, float, str]] = {}
         revisions = dict(self._status_revision)
-        for session_id in ids:
-            row = self._row_for(session_id)
-            if row is None:
-                continue
-            attention = self._attention.get(session_id)
-            # POSITION — where the sidebar files the row: the ORDER KEY
-            # (``catalog.order_key_of``, the key ``rank_entries`` sorts by), not
-            # merely its section. DERIVED AND COMPARED FOR EVERY CANDIDATE, ahead of
-            # the pair gate below, because the pair is not a superset of this key: a
-            # row moving out of "Previous chats" into "Active chats" can keep a
-            # byte-identical pair (``('scheduled', 'Scheduled (N wakes)')`` spans
-            # ``(6, 0, …)`` cold-and-armed and ``(5, 2, …)`` live-detached-and-armed),
-            # and a gated comparison published nothing for it (review round 1, M1).
-            # The row is already built above, so the added cost is one entry build
-            # per CANDIDATE per tick, ~1 µs — not per row per frame.
-            # The client cannot express this itself: placement travels on a list
-            # read, so a row that reorders keeps its old slot until the next one —
-            # measured at 7.5-8.9 s for a section move, and NEVER for a move inside a
-            # section, which is the reported bug (a completed row kept its place in
-            # "Active chats" while the backend's own list had already led with it).
-            #
-            # RECORDED, NOT COMMITTED, until the frames are out — see below.
-            # One entry build serves both keys (see
-            # ``catalog.status_and_order_keys``); the pair published for a
-            # changed row still comes from ``status_of``, as its own home.
-            key, position = catalog.status_and_order_keys(row, attention)
-            if self._position_seen.get(session_id) != position:
-                moved_positions[session_id] = position
-            if self._status_seen.get(session_id) == key:
-                continue
-            pair = catalog.status_of(row, attention)
-            revision = revisions.get(session_id, 0) + 1
-            revisions[session_id] = revision
-            pending.append((session_id, pair, revision, row))
-            published_keys[session_id] = key
+        with catalog.batch_label_locale(batch_locale):
+            for session_id in ids:
+                row = self._row_for(session_id)
+                if row is None:
+                    continue
+                attention = self._attention.get(session_id)
+                key, position = catalog.status_and_order_keys(row, attention)
+                if self._position_seen.get(session_id) != position:
+                    moved_positions[session_id] = position
+                if self._status_seen.get(session_id) == key:
+                    continue
+                pair = catalog.status_of(row, attention)
+                revision = revisions.get(session_id, 0) + 1
+                revisions[session_id] = revision
+                pending.append((session_id, pair, revision, row))
+                published_keys[session_id] = key
         for session_id, pair, revision, row in pending:
             running, queued, jobs, waits = row.background_counts
             self._publish(

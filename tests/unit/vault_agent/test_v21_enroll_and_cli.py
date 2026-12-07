@@ -431,8 +431,9 @@ def test_cli_enroll_has_zero_bypass_flags_and_ignores_bypass_env_vars(
             root_parser.parse_args(forbidden_flag)
         assert exc.value.code != 0
 
-    # Setting env vars has ZERO effect on production TrustAnchor.default() (still fails closed).
+    # Setting env vars has ZERO effect on production TrustAnchor.default() (stays pinned).
     auth = FixtureAuthority()
+    assert auth.root_pk != trust.RELEASE_ROOT_PK
     for var in (
         "LOP_VAULT_ROOT_PK",
         "VAULT_ROOT_PK",
@@ -441,9 +442,18 @@ def test_cli_enroll_has_zero_bypass_flags_and_ignores_bypass_env_vars(
         "LOP_VAULT_YES",
     ):
         monkeypatch.setenv(var, auth.root_pk.hex())
-    with pytest.raises(trust.TrustError) as exc_t:
-        trust.TrustAnchor.default()
-    assert exc_t.value.code == "trust_anchor_unconfigured"
+    default_anchor = trust.TrustAnchor.default()
+    assert default_anchor.root_pk == trust.RELEASE_ROOT_PK
+    assert default_anchor.root_pk != auth.root_pk
+
+    # Production native OAuth 2.0 public client IDs match the B-2 registrations.
+    assert (
+        enroll.build_google_profile().client_id
+        == "778402241192-b3hj7611pah7icu2q94grn8hu8k8si2n.apps.googleusercontent.com"
+    )
+    ms_prof = enroll.build_microsoft_profile(tenant_id="22222222-3333-4444-8555-666666666666")
+    assert ms_prof.client_id == "3e145baf-714f-40bd-af80-1b537331d7e0"
+    assert ms_prof.client_id != "ce6f7818-fa68-4063-ae88-5c4888bc4f9f"
 
 
 def test_local_stop_and_pause_local_exact_v21_copy_and_blocks_ops(config_dir: Path) -> None:

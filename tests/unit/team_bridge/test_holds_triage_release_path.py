@@ -21,6 +21,7 @@ import logging
 import math
 import sqlite3
 import time
+from contextlib import closing
 from typing import Any
 
 import pytest
@@ -140,7 +141,7 @@ def test_review_holds_enter_the_rollup_together_at_a_day_boundary(
     config_dir, store, owner = rig
     _screen(config_dir, owner, Runner(DOUBT))
     _screen(config_dir, owner, Runner(DOUBT), item=_item(body="another", message_id="bcmsg_ab02"))
-    with sqlite3.connect(state_db_path(config_dir)) as conn:
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
         stamps = [r[0] for r in conn.execute("SELECT created_at FROM screening_holds")]
     day = 24 * 3600.0
     start = math.floor(min(stamps) / day) * day
@@ -217,7 +218,7 @@ def _bump_epoch_only(store, owner) -> int:
 
 
 def _tamper(config_dir, column: str, value) -> None:
-    with sqlite3.connect(state_db_path(config_dir)) as conn:
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
         conn.execute(f"UPDATE screening_receipts SET {column} = ?", (value,))
 
 
@@ -521,14 +522,14 @@ STALE_MODEL = "anthropic/claude-sonnet-5.5"  # the id the 27 stuck receipts name
 
 
 def _receipt_row(config_dir) -> dict[str, Any]:
-    with sqlite3.connect(state_db_path(config_dir)) as conn:
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
         conn.row_factory = sqlite3.Row
         row = conn.execute("SELECT * FROM screening_receipts").fetchone()
     return dict(row) if row is not None else {}
 
 
 def _history(config_dir) -> list[dict[str, Any]]:
-    with sqlite3.connect(state_db_path(config_dir)) as conn:
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
         conn.row_factory = sqlite3.Row
         try:
             rows = conn.execute("SELECT * FROM screening_receipt_history").fetchall()
@@ -538,12 +539,12 @@ def _history(config_dir) -> list[dict[str, Any]]:
 
 
 def _history_columns(config_dir) -> list[str]:
-    with sqlite3.connect(state_db_path(config_dir)) as conn:
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
         return [row[1] for row in conn.execute("PRAGMA table_info(screening_receipt_history)")]
 
 
 def _history_row_ref(config_dir) -> tuple[int, str]:
-    with sqlite3.connect(state_db_path(config_dir)) as conn:
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
         row = conn.execute("SELECT history_id, model FROM screening_receipt_history").fetchone()
     return int(row[0]), str(row[1])
 
@@ -589,7 +590,7 @@ def test_a_live_allow_supersedes_a_stale_allow_and_keeps_the_old_row(
     assert history["attempt_id"] and history["new_model"] == SONNET[1]
     assert history["new_admission_revision"] == live["revision"]
     assert store.screening_hold(owner, MESSAGE_ID) is None
-    with sqlite3.connect(state_db_path(config_dir)) as conn:
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
         committed = conn.execute(
             "SELECT committed_message_id FROM screening_attempts WHERE attempt_id = ?",
             (history["attempt_id"],),
@@ -609,7 +610,7 @@ def _classify(config_dir, store, owner, receipt, **override):
     from local_operator.team_bridge.store import Store, _owner_key
 
     policy = store.current_screening_policy(owner)
-    with sqlite3.connect(state_db_path(config_dir)) as conn:
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
         conn.row_factory = sqlite3.Row
         existing = conn.execute("SELECT * FROM screening_receipts").fetchone()
         args = {
@@ -827,7 +828,7 @@ def test_receipt_history_is_append_only_and_additive(
     _stuck_allow(config_dir, store, owner)
     _screen(config_dir, owner, Runner(DELIVER), policy=_live(store, owner))
     assert len(_history(config_dir)) == 1
-    with sqlite3.connect(state_db_path(config_dir)) as conn:
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
         for statement in (
             "UPDATE screening_receipt_history SET reason = 'x'",
             "DELETE FROM screening_receipt_history",
@@ -839,7 +840,7 @@ def test_receipt_history_is_append_only_and_additive(
     history_id, model = _history_row_ref(config_dir)
     columns = _history_columns(config_dir)
     forged = ", ".join("'FORGED'" if name == "model" else name for name in columns)
-    with sqlite3.connect(state_db_path(config_dir)) as conn:
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
         for verb in ("INSERT OR REPLACE INTO", "REPLACE INTO"):
             with pytest.raises(sqlite3.IntegrityError, match="append-only"):
                 conn.execute(
@@ -853,7 +854,7 @@ def test_receipt_history_is_append_only_and_additive(
     # supersession's ensure, the only writer, before it writes.
     from local_operator.team_bridge.store import _ensure_receipt_history_table
 
-    with sqlite3.connect(state_db_path(config_dir)) as conn:
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
         conn.execute("DROP TRIGGER screening_receipt_history_no_replace")
         _ensure_receipt_history_table(conn)
         triggers = {
@@ -866,7 +867,7 @@ def test_receipt_history_is_append_only_and_additive(
     assert "screening_receipt_history_no_replace" in triggers
     # Additive, never part of the damage floor: a store without it still opens.
     assert "screening_receipt_history" not in _V3_TABLES
-    with sqlite3.connect(state_db_path(config_dir)) as conn:
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
         for verb in ("update", "delete", "replace"):
             conn.execute(f"DROP TRIGGER screening_receipt_history_no_{verb}")
         conn.execute("DROP TABLE screening_receipt_history")
@@ -883,7 +884,7 @@ def _screener_receipt(
 
     envelope = _envelope(owner, _item())
     policy = store.current_screening_policy(owner)
-    with sqlite3.connect(state_db_path(config_dir)) as conn:
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
         conn.execute(
             "INSERT INTO screening_receipts (owner_key, message_id, body_sha256, "
             "template_sha256, prompt_version, model, verdict, categories, envelope_digest, "
@@ -990,7 +991,7 @@ def test_an_unverified_release_cannot_move_the_head(
     _screen(config_dir, owner, Runner(NEW_WORK))
     _decide(config_dir, owner, "deliver")
     prior = _screener_receipt(config_dir, store, owner)
-    with sqlite3.connect(state_db_path(config_dir)) as conn:
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
         sig = conn.execute("SELECT signature FROM owner_releases").fetchone()[0]
         conn.execute(
             "UPDATE owner_releases SET signature = ?",

@@ -97,14 +97,22 @@ Scopes are a closed set: `alerts:ingest`, `chat:write`, `chat:write.thread`,
    filing a card.
 
 Later changes use the same two steps — call, end the turn, repeat the
-**same** call after the answer: `add_to_channel`, `create_hook`, `enable_hook`,
-`mint_token`, `rotate_token` (writes over the existing secret with `update`;
-give the grace overlap in `grace_seconds`: 0, 3600 or 86400). Narrowing ops
-take effect at once and need no card: `disable_hook` (`app_id` + `hook_id`,
-switches the automation back to `"off"` without deleting it or its secret) and
-`revoke` (a `token_id` or `hook_id`, permanently revokes it on Radient and
-leaves the local secret in place for the user to delete). `list` and `get_app`
-are read-only inspections.
+**same** call after the answer: `add_to_channel`, widening `update_channel`,
+`create_hook`, `enable_hook`, `mint_token`, `rotate_token` (writes over the
+existing secret with `update`; give the grace overlap in `grace_seconds`: 0,
+3600 or 86400). Use `update_channel` (`app_id`, single `channel_ids`, and any
+of `wake_min_severity`, `configured_mentions`, `allow_deterministic_runbooks`)
+to adjust an existing channel installation in place while keeping active hooks
+`on`: widening any axis (higher wake severity floor from `none` < `sev1` <
+`sev2` < `sev3` < `sev4`, adding a `bep_…` mention, or enabling deterministic
+runbooks) files one approval card showing the exact before → after changes;
+strict narrowing (no axis widens and at least one narrows, including clearing
+mentions with `[]`) takes effect immediately without a card, and effective
+no-ops short-circuit cleanly. Other narrowing ops take effect at once and need
+no card: `disable_hook` (`app_id` + `hook_id`, switches the automation back to
+`"off"` without deleting it or its secret) and `revoke` (a `token_id` or
+`hook_id`, permanently revokes it on Radient and leaves the local secret in
+place for the user to delete). `list` and `get_app` are read-only inspections.
 
 What each answer means for you:
 
@@ -151,6 +159,11 @@ URL is not secret; the hook secret is. Once the vendor is configured, run
 `integrations op=enable_hook app_id=… hook_id=…` (two-step approval) so alerts
 start delivering; pause delivery anytime with `integrations op=disable_hook
 app_id=… hook_id=…`.
+
+**Datadog webhook payload:** set `"priority": "$ALERT_PRIORITY"` (the monitor
+priority `P1`..`P5`), **not** `"$PRIORITY"` (Datadog's event priority
+`"normal"`/`"low"`, which flattens monitor priorities such as `P1` and `P3`
+into `SEV2`).
 
 ## 5. Safety: app posts are data, responders are the human's choice
 

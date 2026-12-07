@@ -138,7 +138,9 @@ def ensure_run_dir(root: Path | None = None, dirname: str = RUN_DIRNAME) -> Path
     """
     path = run_dir(root, dirname)
     path.mkdir(parents=True, exist_ok=True)
-    os.chmod(path, 0o700)
+    # Only chmod when mode drifts so 15 s heartbeats do not dirty inode ctime.
+    if (path.stat().st_mode & 0o777) != 0o700:
+        os.chmod(path, 0o700)
     return path
 
 

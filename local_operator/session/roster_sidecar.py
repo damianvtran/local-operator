@@ -32,6 +32,9 @@ CONSTRAINTS.
 from __future__ import annotations
 
 import json
+import os
+import threading
+from collections import OrderedDict
 from typing import Any
 
 #: Transcript custom-entry type of the legacy (pre-sidecar) roster snapshot.
@@ -45,21 +48,81 @@ SUBAGENT_ROSTER_SIDECAR = "subagent-roster.v1.json"
 #: Schema version the writer stamps and the reader requires.
 SUBAGENT_ROSTER_VERSION = 1
 
+#: Maximum parsed roster sidecars held in memory per process.
+_ROSTER_CACHE_MAX = 64
+#: Approximate in-memory byte budget for parsed roster sidecars (decoded JSON
+#: expands roughly 4x from disk bytes). Always retains at least 1 entry so a
+#: single large active session still hits cache.
+_ROSTER_CACHE_MAX_BYTES = 32 * 1024 * 1024
+_ROSTER_CACHE: "OrderedDict[str, tuple[tuple[int, int, int], dict[str, Any]]]" = OrderedDict()
+_ROSTER_CACHE_SIZES: dict[str, int] = {}
+_ROSTER_CACHE_BYTES = 0
+_ROSTER_CACHE_LOCK = threading.Lock()
 
-def read_roster_sidecar(path: Any) -> dict[str, Any] | None:
-    """Read a supported sidecar, or ``None`` so the caller falls back to the transcript."""
+
+def clear_roster_sidecar_cache() -> None:
+    """Clear the process-local stat-keyed roster sidecar LRU cache."""
+    global _ROSTER_CACHE_BYTES
+    with _ROSTER_CACHE_LOCK:
+        _ROSTER_CACHE.clear()
+        _ROSTER_CACHE_SIZES.clear()
+        _ROSTER_CACHE_BYTES = 0
+
+
+def read_roster_sidecar(path: Any, *, require_generation: bool = True) -> dict[str, Any] | None:
+    """Read a supported sidecar, or ``None`` so the caller falls back to the transcript.
+
+    Uses a bounded stat-keyed ``(st_ino, st_size, st_mtime_ns)`` LRU cache so
+    repeated cold opens/switches do not re-parse multi-megabyte sidecars while
+    the file is untouched. Atomic replace rotates ``st_ino`` / ``st_mtime_ns``.
+    Returns a shallow copy of the top-level dict so top-level key pops never
+    corrupt the cache entry.
+    """
+    global _ROSTER_CACHE_BYTES
     try:
-        with path.open(encoding="utf-8") as handle:
-            payload = json.load(handle)
-        if not isinstance(payload, dict) or payload.get("version") != SUBAGENT_ROSTER_VERSION:
+        st = os.stat(path)
+    except OSError:
+        cache_key = os.fspath(path)
+        with _ROSTER_CACHE_LOCK:
+            _ROSTER_CACHE.pop(cache_key, None)
+            prev_size = _ROSTER_CACHE_SIZES.pop(cache_key, 0)
+            _ROSTER_CACHE_BYTES = max(0, _ROSTER_CACHE_BYTES - prev_size)
+        return None
+    cache_key = os.fspath(path)
+    stamp = (st.st_ino, st.st_size, st.st_mtime_ns)
+    payload: dict[str, Any] | None = None
+    with _ROSTER_CACHE_LOCK:
+        hit = _ROSTER_CACHE.get(cache_key)
+        if hit is not None and hit[0] == stamp:
+            _ROSTER_CACHE.move_to_end(cache_key)
+            payload = hit[1]
+    if payload is None:
+        try:
+            with path.open(encoding="utf-8") as handle:
+                loaded = json.load(handle)
+        except (OSError, ValueError, TypeError):
             return None
+        if not isinstance(loaded, dict) or loaded.get("version") != SUBAGENT_ROSTER_VERSION:
+            return None
+        if not isinstance(loaded.get("jobs"), list) or not isinstance(loaded.get("records"), list):
+            return None
+        payload = loaded
+        est_bytes = max(256, int(st.st_size) * 4)
+        with _ROSTER_CACHE_LOCK:
+            prev_size = _ROSTER_CACHE_SIZES.pop(cache_key, 0)
+            _ROSTER_CACHE_BYTES = max(0, _ROSTER_CACHE_BYTES - prev_size)
+            _ROSTER_CACHE[cache_key] = (stamp, payload)
+            _ROSTER_CACHE_SIZES[cache_key] = est_bytes
+            _ROSTER_CACHE_BYTES += est_bytes
+            _ROSTER_CACHE.move_to_end(cache_key)
+            while len(_ROSTER_CACHE) > _ROSTER_CACHE_MAX or (
+                len(_ROSTER_CACHE) > 1 and _ROSTER_CACHE_BYTES > _ROSTER_CACHE_MAX_BYTES
+            ):
+                evicted_key, _ = _ROSTER_CACHE.popitem(last=False)
+                evicted_size = _ROSTER_CACHE_SIZES.pop(evicted_key, 0)
+                _ROSTER_CACHE_BYTES = max(0, _ROSTER_CACHE_BYTES - evicted_size)
+    if require_generation:
         generation = payload.get("generation")
         if isinstance(generation, bool) or not isinstance(generation, int) or generation < 0:
             return None
-        if not isinstance(payload.get("jobs"), list) or not isinstance(
-            payload.get("records"), list
-        ):
-            return None
-        return payload
-    except (OSError, ValueError, TypeError):
-        return None
+    return dict(payload)

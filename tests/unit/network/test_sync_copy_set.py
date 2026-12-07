@@ -1188,6 +1188,18 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "and the tool name whose rows the desktop hides when display.hide_cross_session is "
         "on, a comparison word rather than a path",
     ),
+    "local_operator/session/index_read_model.py": (
+        2,
+        "``_BUILD_LOCK_FILENAME`` ('.build.lock') and ``_LATEST_FILENAME`` ('latest.json'): "
+        "derived companion read-model sidecars written under the store cache root "
+        "(``read-models/<sid>/``), never inside a session directory",
+    ),
+    "local_operator/session/prefix_cache.py": (
+        2,
+        "``_CACHE_DIRNAME`` ('transcript_prefix') and ``_SUFFIX`` ('.prefix.v1.bin'): "
+        "derived transcript prefix boot-cache directory and suffix under the store cache root, "
+        "never inside a session directory",
+    ),
     "local_operator/session/condensed_projection.py": (
         2,
         "``CROSS_SESSION_TOOL_NAME`` ('send') and ``_MCP_PREFIX`` ('mcp__'): tool-name "

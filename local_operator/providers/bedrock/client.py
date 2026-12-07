@@ -217,7 +217,7 @@ ALLOWED_BODY_KEYS = frozenset(
 )
 
 #: Betas that are first-party-only and must never reach Bedrock.
-_DROPPED_BETAS = frozenset({"oauth-2025-04-20"})
+_DROPPED_BETAS = frozenset({"oauth-2025-04-20", "context-management-2025-06-27"})
 
 # Request-local sidecar: the first selected block's native anchor belongs to
 # this render, not to the client, a retry, or Bedrock's wire. The explicit

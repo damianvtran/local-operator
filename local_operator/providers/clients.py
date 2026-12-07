@@ -2647,6 +2647,19 @@ _OPENROUTER_CHAT_ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
 # attribution is missing, rejected, or not guaranteed by the wire route.
 _MULTI_UPSTREAM_AGGREGATOR_PROVIDERS = frozenset({"openrouter", "radient", "radient-key"})
 
+# Radient flavours authorized to replay Vertex Gemini ``extra_content.google.thought_signature``
+# blocks captured from Radient's own SSE stream. Signatures never leak to other
+# providers (OpenRouter, OpenAI, Together, DeepSeek, Bedrock, custom gateways).
+# ``agent-server`` strips signatures if an org switches routing tier mid-session
+# away from Gemini, so gating on Radient + Vertex served provider + Gemini served
+# model preserves multi-turn Gemini tool loops safely on both ``radient/auto``
+# and explicit ``radient/google/gemini-*`` routes.
+_RADIENT_REPLAY_PROVIDERS = frozenset({"radient", "radient-key"})
+_RADIENT_VERTEX_SERVED_PROVIDERS = frozenset({"vertexai", "Google Vertex"})
+# Synthetic Vertex sentinel stamped server-side only; ``agent-server`` rejects
+# literal client-supplied values with HTTP 400 ``invalid_thought_signature``.
+_SKIP_THOUGHT_SIGNATURE_SENTINEL = "skip_thought_signature_validator"
+
 _CLAUDE_RELAY_ENDPOINTS = {
     "openrouter": _OPENROUTER_CHAT_ENDPOINT,
     "radient": f"{DEFAULT_RADIENT_API_BASE_URL}/chat/completions",
@@ -3741,6 +3754,62 @@ def _recorded_served_provider(item: Mapping[str, Any]) -> str | None:
     return None
 
 
+def _recorded_served_model(item: Mapping[str, Any]) -> str | None:
+    """Return a validated persisted upstream model slug, or ``None``.
+
+    Re-applies ``_served_model_slug`` verbatim so missing, empty,
+    whitespace-only, oversized, or control-character strings never authorize
+    Gemini ``thought_signature`` replay.
+    """
+    raw = item.get("served_model")
+    if isinstance(raw, str) and _served_model_slug(raw) == raw:
+        return raw
+    return None
+
+
+def _extract_google_thought_signature(extra_content: Any) -> str | None:
+    """Extract a valid ``extra_content.google.thought_signature`` string, or ``None``.
+
+    Rejects non-mappings, non-string values, empty or whitespace-only strings,
+    ASCII control characters, and the synthetic ``skip_thought_signature_validator``
+    sentinel (which ``agent-server`` refuses from clients with HTTP 400).
+    Returns the signature verbatim and never logs raw signature bytes.
+    """
+    if not isinstance(extra_content, Mapping):
+        return None
+    google = extra_content.get("google")
+    if not isinstance(google, Mapping):
+        return None
+    sig = google.get("thought_signature")
+    if not isinstance(sig, str) or not sig or not sig.strip():
+        return None
+    if sig == _SKIP_THOUGHT_SIGNATURE_SENTINEL:
+        return None
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in sig):
+        return None
+    return sig
+
+
+def _charge_google_thought_signature(sig: str, envelope: _StreamOutputEnvelope) -> None:
+    """Charge compact ``extra_content`` JSON bytes against the stream envelope BEFORE retaining."""
+    encoded = json.dumps(
+        {"google": {"thought_signature": sig}},
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    envelope.charge(encoded)
+
+
+def _can_replay_radient_vertex_extra_content(model: ModelSpec, item: Mapping[str, Any]) -> bool:
+    """Whether ``item`` may re-attach Vertex Gemini ``extra_content`` on ``model``."""
+    if model.provider not in _RADIENT_REPLAY_PROVIDERS:
+        return False
+    if _recorded_served_provider(item) not in _RADIENT_VERTEX_SERVED_PROVIDERS:
+        return False
+    recorded_model = _recorded_served_model(item)
+    return recorded_model is not None and is_gemini_model(recorded_model)
+
+
 def _effective_single_upstream(
     provider_obj: Mapping[str, Any],
     *,
@@ -4608,13 +4677,39 @@ class OpenAICompatClient:
         )
         native = replay_items(message, model, endpoint, "openai-chat", scope)
         if native:
+            attached_extra_content = False
             for item in native:
                 for key in ("reasoning_content", "reasoning"):
                     if isinstance(item.get(key), str):
                         entry[key] = item[key]
+                if _can_replay_radient_vertex_extra_content(model, item):
+                    msg_sig = _extract_google_thought_signature(item.get("extra_content"))
+                    if msg_sig is not None:
+                        entry["extra_content"] = {"google": {"thought_signature": msg_sig}}
+                        attached_extra_content = True
+                    raw_call_extras = item.get("tool_call_extra_content")
+                    wire_calls = entry.get("tool_calls")
+                    if (
+                        isinstance(raw_call_extras, list)
+                        and isinstance(wire_calls, list)
+                        and len(raw_call_extras) == len(wire_calls)
+                    ):
+                        for wire_call, raw_call_extra in zip(wire_calls, raw_call_extras):
+                            call_sig = _extract_google_thought_signature(raw_call_extra)
+                            if call_sig is not None and isinstance(wire_call, dict):
+                                wire_call["extra_content"] = {
+                                    "google": {"thought_signature": call_sig}
+                                }
+                                attached_extra_content = True
+                    if attached_extra_content:
+                        # ``agent-server`` rejects messages carrying BOTH
+                        # ``extra_content`` and ``reasoning_details`` with 400
+                        # ``invalid_thought_signature``.
+                        entry.pop("reasoning_details", None)
                 details = item.get("reasoning_details")
                 if (
-                    isinstance(details, list)
+                    not attached_extra_content
+                    and isinstance(details, list)
                     and details
                     and all(isinstance(block, dict) for block in details)
                 ):
@@ -5068,6 +5163,7 @@ class OpenAICompatClient:
         scope = credential_scope(api_key, oauth_access)
         reasoning_parts: dict[str, list[str]] = {}
         reasoning_details: list[dict[str, Any]] = []
+        message_thought_signature: str | None = None
         replay_text: list[str] = []
         replay_calls: dict[int, dict[str, Any]] = {}
         finish_reason: str | None = None
@@ -5326,18 +5422,39 @@ class OpenAICompatClient:
                             replay_text.append(visible)
                             streamed_text = True
                             yield StreamTextDelta(delta=visible)
+                    msg_sig = _extract_google_thought_signature(delta.get("extra_content"))
+                    if msg_sig is not None:
+                        # Charge every non-empty wire signature before retaining
+                        # and keep only the first non-empty signature (never
+                        # concatenate or overwrite across chunks).
+                        _charge_google_thought_signature(msg_sig, envelope)
+                        if message_thought_signature is None:
+                            message_thought_signature = msg_sig
                     refusal = delta.get("refusal")
                     if refusal:
                         envelope.charge(str(refusal))
                         refusal_parts.append(str(refusal))
                     for tool_delta in delta.get("tool_calls") or []:
+                        if not isinstance(tool_delta, Mapping):
+                            continue
                         index = int(tool_delta.get("index", 0))
                         function = tool_delta.get("function") or {}
                         call_id = tool_delta.get("id")
                         name = function.get("name")
+                        call_sig = _extract_google_thought_signature(
+                            tool_delta.get("extra_content")
+                        )
+                        if call_sig is not None:
+                            # Charge before retaining or forwarding tool deltas;
+                            # keep the first non-empty signature per index so
+                            # later argument-delta chunks never concatenate or
+                            # overwrite it.
+                            _charge_google_thought_signature(call_sig, envelope)
                         saved = replay_calls.setdefault(
                             index, {"id": "", "name": "", "arguments": ""}
                         )
+                        if call_sig is not None and "thought_signature" not in saved:
+                            saved["thought_signature"] = call_sig
                         if call_id:
                             saved["id"] = call_id
                         if name:
@@ -5464,24 +5581,56 @@ class OpenAICompatClient:
             # an ELIGIBILITY, not a causal claim: the stream ended without the
             # provider saying why, and retryability is unknown from the wire.
             retryable_interruption = True
-        if reasoning_parts or reasoning_details:
+        has_tool_thought_signatures = any(
+            isinstance(saved.get("thought_signature"), str) and saved["thought_signature"]
+            for saved in replay_calls.values()
+        )
+        if (
+            reasoning_parts
+            or reasoning_details
+            or message_thought_signature is not None
+            or has_tool_thought_signatures
+        ):
             calls = []
+            tool_call_extra_content: list[dict[str, Any] | None] = []
             valid = True
-            for saved in replay_calls.values():
+            # Match AgentLoop's sorted-index tool-call assembly order so both
+            # ``visible_fingerprint`` and positional ``tool_call_extra_content``
+            # stay aligned when SSE deltas arrive with out-of-order indices.
+            for _, saved in sorted(replay_calls.items()):
                 try:
                     arguments = json.loads(saved["arguments"] or "{}")
                 except ValueError:
                     valid = False
                     break
                 calls.append({"id": saved["id"], "name": saved["name"], "args": arguments})
+                call_sig = saved.get("thought_signature")
+                tool_call_extra_content.append(
+                    {"google": {"thought_signature": call_sig}}
+                    if isinstance(call_sig, str) and call_sig
+                    else None
+                )
             if valid:
                 replay_item: dict[str, Any] = {
                     key: "".join(parts) for key, parts in reasoning_parts.items()
                 }
                 if reasoning_details:
                     replay_item["reasoning_details"] = reasoning_details
+                if message_thought_signature is not None:
+                    replay_item["extra_content"] = {
+                        "google": {"thought_signature": message_thought_signature}
+                    }
+                if has_tool_thought_signatures:
+                    replay_item["tool_call_extra_content"] = tool_call_extra_content
+                if (
+                    reasoning_details
+                    or message_thought_signature is not None
+                    or has_tool_thought_signatures
+                ):
                     if served_provider:
                         replay_item["served_provider"] = served_provider
+                    if served_model:
+                        replay_item["served_model"] = served_model
                 provider_payload = {
                     **(provider_payload or {}),
                     **native_payload(
@@ -6006,6 +6155,11 @@ class OpenAICompatClient:
 
 ANTHROPIC_API_URL = "https://api.anthropic.com"
 ANTHROPIC_VERSION = "2023-06-01"
+#: Anthropic Context Editing beta required for ``context_management`` edits
+#: (specifically ``clear_thinking_20251015`` with ``keep: "all"``, overriding
+#: Anthropic's server-side default of clearing prior-turn thinking blocks on
+#: adaptive-thinking turns).
+ANTHROPIC_CONTEXT_MANAGEMENT_BETA = "context-management-2025-06-27"
 
 #: Anthropic's mid-stream ``error`` events carry the diagnosis in ``type``, not
 #: in a status: the HTTP response was 200 long before one arrives. Mapping the
@@ -6067,6 +6221,15 @@ def _anthropic_stream_error(error: Mapping[str, Any]) -> ProviderError:
 #: state whose key (org id is not known for API keys) would itself be a guess.
 #: Revisit with a ``(credential, model)`` key if a real refusal shows up.
 _ANTHROPIC_DIAGNOSTICS_REFUSED: list[bool] = [False]
+
+#: ``(base_url, model_id)`` pairs that refused ``context_management`` (or its
+#: beta header) with HTTP 400 in this process. Scoped per ``(base_url, model)``
+#: so an incompatible relay or an older model on a shared relay never disables
+#: ``keep: "all"`` on first-party ``api.anthropic.com`` or newer models on the
+#: same endpoint.
+_ANTHROPIC_CONTEXT_MGMT_REFUSED: set[tuple[str, str]] = set()
+#: Leak ceiling for :data:`_ANTHROPIC_CONTEXT_MGMT_REFUSED`.
+_ANTHROPIC_CONTEXT_MGMT_REFUSED_MAX = 256
 
 #: ``StreamStartEvent.cache_miss_type`` values that are NOT a prefix break:
 #: the conversation's first diagnosed request, a compared request whose prefix
@@ -6194,6 +6357,46 @@ async def _refuses_diagnostics(response: httpx.Response) -> bool:
     # ``^diagnostics\b`` (not a bare ``startswith``) so ``diagnostics_level: ...``
     # opening a message about some OTHER field cannot latch either.
     return bool(_DIAGNOSTICS_REFUSAL.search(message))
+
+
+async def _refuses_context_management(response: httpx.Response) -> bool:
+    """Whether an HTTP 400 response rejects ``context_management`` or its beta header.
+
+    Matched on status 400 plus an explicit mention of ``context_management``,
+    ``clear_thinking``, or :data:`ANTHROPIC_CONTEXT_MANAGEMENT_BETA` — never on
+    status alone, so ordinary 400 request defects surface unchanged.
+    """
+    if response.status_code != 400:
+        return False
+    await response.aread()
+    message = _extract_error_message(response, _error_payload(response)).strip().lower()
+    try:
+        raw = response.text.lower()
+    except Exception:  # noqa: BLE001 — fall back to extracted error text if body decode fails
+        raw = ""
+    haystack = f"{message}\n{raw}" if message and message not in raw else (raw or message)
+    return any(
+        token in haystack
+        for token in (
+            "context_management",
+            "clear_thinking",
+            ANTHROPIC_CONTEXT_MANAGEMENT_BETA,
+        )
+    )
+
+
+def _strip_anthropic_beta(headers: dict[str, str], beta: str) -> None:
+    """Remove ``beta`` from ``headers['anthropic-beta']``, popping the header if empty."""
+    existing = headers.get("anthropic-beta")
+    if not existing:
+        return
+    remaining = [
+        part.strip() for part in existing.split(",") if part.strip() and part.strip() != beta
+    ]
+    if remaining:
+        headers["anthropic-beta"] = ",".join(remaining)
+    else:
+        headers.pop("anthropic-beta", None)
 
 
 def _overage_account(oauth_access: "OAuthAccess | None") -> str:
@@ -6559,6 +6762,7 @@ class AnthropicClient:
         *,
         effort: str | None = None,
         fast_beta: str | None = None,
+        context_management_beta: bool = False,
     ) -> dict[str, str]:
         headers = {"anthropic-version": ANTHROPIC_VERSION, "Content-Type": "application/json"}
         if self._is_oauth(oauth_access):
@@ -6581,6 +6785,15 @@ class AnthropicClient:
             # the one decision, so the two can never disagree.
             existing = headers.get("anthropic-beta")
             headers["anthropic-beta"] = f"{existing},{fast_beta}" if existing else fast_beta
+        if context_management_beta:
+            # Paired with ``body["context_management"]`` by the caller so the
+            # beta header and body edit can never drift apart.
+            existing = headers.get("anthropic-beta")
+            headers["anthropic-beta"] = (
+                f"{existing},{ANTHROPIC_CONTEXT_MANAGEMENT_BETA}"
+                if existing
+                else ANTHROPIC_CONTEXT_MANAGEMENT_BETA
+            )
         return headers
 
     # Anthropic caps cache_control markers per request; the harness keeps the
@@ -7600,6 +7813,17 @@ class AnthropicClient:
             # model with no effort ladder is still sent neither key.
             body["thinking"] = {"type": "adaptive"}
             body["output_config"] = {"effort": effort}
+            if (
+                request.model.provider != "bedrock"
+                and (self._base_url, request.model.model_id) not in _ANTHROPIC_CONTEXT_MGMT_REFUSED
+            ):
+                # Override Anthropic's server-side default of clearing prior-turn
+                # thinking blocks on adaptive-thinking requests so prior reasoning
+                # stays in the cached prefix rather than being re-derived at
+                # output-token rates. Bedrock drops first-party context_management.
+                body["context_management"] = {
+                    "edits": [{"type": "clear_thinking_20251015", "keep": "all"}]
+                }
         else:
             # The sampling pair goes out ONLY when thinking does not. Anthropic
             # rejects the combination — HTTP 400 ``` `temperature` may only be
@@ -7726,39 +7950,64 @@ class AnthropicClient:
         evidence_binding: Any = None,
         proof_scope: str | None = None,
     ) -> AsyncIterator[tuple[httpx.Response, _NativeCommit | None]]:
-        """Open the Messages stream, shedding a refused ``diagnostics`` key once.
+        """Open the Messages stream, shedding refused optional fields cleanly.
 
-        The fail-closed half of cache diagnostics: if the API answers 400
-        naming the field, the latch flips for the whole process, the key is
-        removed from ``body`` IN PLACE (the caller reads ``"diagnostics" in
-        body`` to know whether ``message_start`` carries a diagnosis) and the
-        identical request is sent again. Nothing has been streamed yet, so the
-        retry is invisible to the turn; every other status passes through.
+        Fail-open handling for two optional wire fields:
+        - ``diagnostics``: if the API answers HTTP 400 naming the field, flip
+          the process-wide latch, pop ``diagnostics`` IN PLACE (the caller reads
+          ``"diagnostics" in body``), and retry.
+        - ``context_management``: if the endpoint answers HTTP 400 naming
+          ``context_management``, ``clear_thinking``, or
+          :data:`ANTHROPIC_CONTEXT_MANAGEMENT_BETA`, latch
+          ``(self._base_url, model_id)``, pop ``context_management`` IN PLACE,
+          strip the beta header, and retry.
+
+        Nothing has been streamed yet, so the retry is invisible to the turn;
+        unrelated 400s and every other status pass through untouched.
         """
-        url, content, sent_headers, commit = await self._messages_request(
-            body, headers, api_key, evidence_binding=evidence_binding, proof_scope=proof_scope
-        )
-        async with self._http.stream(
-            "POST", url, content=content, headers=sent_headers
-        ) as response:
-            if not ("diagnostics" in body and await _refuses_diagnostics(response)):
-                # A redirect under a supplied HTTP pool must not attest to a
-                # different route than the one which actually produced output.
-                yield response, commit if not response.history else None
-                return
-        _ANTHROPIC_DIAGNOSTICS_REFUSED[0] = True
-        body.pop("diagnostics", None)
-        logger.info(
-            "anthropic: cache diagnostics refused by the API (HTTP 400); "
-            "disabled for this process"
-        )
-        url, content, sent_headers, commit = await self._messages_request(
-            body, headers, api_key, evidence_binding=evidence_binding, proof_scope=proof_scope
-        )
-        async with self._http.stream(
-            "POST", url, content=content, headers=sent_headers
-        ) as response:
-            yield response, commit if not response.history else None
+        active_headers = dict(headers)
+        for _ in range(3):
+            url, content, sent_headers, commit = await self._messages_request(
+                body,
+                active_headers,
+                api_key,
+                evidence_binding=evidence_binding,
+                proof_scope=proof_scope,
+            )
+            shed_diagnostics = False
+            shed_context_mgmt = False
+            async with self._http.stream(
+                "POST", url, content=content, headers=sent_headers
+            ) as response:
+                if "diagnostics" in body and await _refuses_diagnostics(response):
+                    shed_diagnostics = True
+                if "context_management" in body and await _refuses_context_management(response):
+                    shed_context_mgmt = True
+                if not shed_diagnostics and not shed_context_mgmt:
+                    # A redirect under a supplied HTTP pool must not attest to a
+                    # different route than the one which actually produced output.
+                    yield response, commit if not response.history else None
+                    return
+            if shed_diagnostics:
+                _ANTHROPIC_DIAGNOSTICS_REFUSED[0] = True
+                body.pop("diagnostics", None)
+                logger.info(
+                    "anthropic: cache diagnostics refused by the API (HTTP 400); "
+                    "disabled for this process"
+                )
+            if shed_context_mgmt:
+                refused_model = str(body.get("model") or "")
+                if len(_ANTHROPIC_CONTEXT_MGMT_REFUSED) >= _ANTHROPIC_CONTEXT_MGMT_REFUSED_MAX:
+                    _ANTHROPIC_CONTEXT_MGMT_REFUSED.clear()
+                _ANTHROPIC_CONTEXT_MGMT_REFUSED.add((self._base_url, refused_model))
+                body.pop("context_management", None)
+                _strip_anthropic_beta(active_headers, ANTHROPIC_CONTEXT_MANAGEMENT_BETA)
+                logger.info(
+                    "anthropic: context_management refused by %s for model %s (HTTP 400); "
+                    "disabled for this (base URL, model) in this process",
+                    self._base_url,
+                    refused_model or "<unknown>",
+                )
 
     async def stream(
         self,
@@ -7848,6 +8097,7 @@ class AnthropicClient:
                     and fast.dialect == DIALECT_ANTHROPIC_SPEED
                     else None
                 ),
+                context_management_beta=("context_management" in body),
             ),
             api_key,
             evidence_binding=(

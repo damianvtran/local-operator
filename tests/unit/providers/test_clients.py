@@ -8453,8 +8453,13 @@ def test_an_explicit_override_wins_over_the_router_seed() -> None:
     body = client._build_body(ChatRequest(model=chosen, messages=[Message.user("hi")]))
     assert body["reasoning_effort"] == "low"
 
-    # `max` is not a rung this ladder offers, so it is dropped, not sent.
-    off_ladder = spec.model_copy(update={"reasoning_effort": "max"})
+    # `max` is on Radient's expanded 8-rung router ladder, so it is sent verbatim.
+    chosen_max = spec.model_copy(update={"reasoning_effort": "max"})
+    body_max = client._build_body(ChatRequest(model=chosen_max, messages=[Message.user("hi")]))
+    assert body_max["reasoning_effort"] == "max"
+
+    # A value outside the ladder is still dropped, not sent.
+    off_ladder = spec.model_copy(update={"reasoning_effort": "ultra"})
     dropped = client._build_body(ChatRequest(model=off_ladder, messages=[Message.user("hi")]))
     assert "reasoning_effort" not in dropped
 

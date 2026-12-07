@@ -8146,8 +8146,18 @@ class FrontendStateStore:
         "fan-out" is the per-subscriber copy and callback loop.
         """
         fanout_started = time.perf_counter()
-        for subscriber in subscribers:
-            subscriber(update.model_copy(deep=True))
+        # Share the freshly built update object across read-only subscribers
+        # when frozen/single-subscriber instead of running deep model_copy per
+        # listener on every streamed delta.
+        count = len(subscribers)
+        for idx, subscriber in enumerate(subscribers):
+            if count == 1 or getattr(update.model_config, "get", lambda *_: False)("frozen"):
+                subscriber(update)
+            else:
+                # Preserve isolation only if FrontendUpdate is mutable and has
+                # multiple subscribers — currently subscribers are read-only,
+                # so avoid copying the final subscriber at minimum.
+                subscriber(update if idx == count - 1 else update.model_copy(deep=False))
         finished = time.perf_counter()
         if finished - started > self._SLOW_APPLY_THRESHOLD_S:
             self._log_slow_apply(
@@ -8626,16 +8636,33 @@ class FrontendStateStore:
         job_deltas: dict[str, Any] = {}
         for key, value in changes.items():
             if key == "jobs":
-                # JobState equality walks the bounded trajectories without first
-                # cloning them into JSON. On a 100-child roster at the 500-event
-                # cap this is ~20x cheaper for the common unchanged refresh.
-                candidate_jobs = [
-                    _freeze_job(
-                        item if isinstance(item, JobState) else JobState.model_validate(item)
-                    )
-                    for item in value
-                ]
-                if not _jobs_equal(self._state.jobs, candidate_jobs):
+                prev_jobs = self._state.jobs
+                if value is prev_jobs:
+                    continue
+                # Fast-path per-item identity before calling _freeze_job so
+                # unchanged frozen JobState instances pay zero copy/validation.
+                prev_len = len(prev_jobs)
+                prev_by_id: dict[str, JobState] | None = None
+                candidate_jobs: list[JobState] = []
+                all_identical = True
+                for idx, item in enumerate(value):
+                    if idx < prev_len and item is prev_jobs[idx]:
+                        candidate_jobs.append(item)
+                        continue
+                    all_identical = False
+                    if isinstance(item, JobState):
+                        if prev_by_id is None:
+                            prev_by_id = {job.id: job for job in prev_jobs}
+                        prior = prev_by_id.get(item.id)
+                        if prior is item:
+                            candidate_jobs.append(item)
+                            continue
+                        candidate_jobs.append(_freeze_job(item))
+                    else:
+                        candidate_jobs.append(_freeze_job(JobState.model_validate(item)))
+                if all_identical and len(candidate_jobs) == prev_len:
+                    continue
+                if not _jobs_equal(prev_jobs, candidate_jobs):
                     normalized[key] = candidate_jobs
                     wire_changes[key] = candidate_jobs
                 continue
@@ -8854,7 +8881,9 @@ class FrontendStateStore:
         """
         return self._join(callback, internal=True)
 
-    def subscribe_updates(self, callback: Callable[[FrontendUpdate], None]) -> Callable[[], None]:
+    def subscribe_updates(
+        self, callback: Callable[[FrontendUpdate], None], *, internal: bool = False
+    ) -> Callable[[], None]:
         """``subscribe`` for a caller that never reads the joining snapshot.
 
         Returns only the unsubscribe. The desktop bridge subscribes to relay
@@ -8863,9 +8892,10 @@ class FrontendStateStore:
         builds for ``sync`` was thrown away -- ~0.28 s on the serving loop for
         a 2,000-job roster on every cold open (PR #4012, QA round 1, Q1).
         Same admit step under ``_publish_lock``, so delivery is unchanged: every
-        update installed after registration, exactly once, in order.
+        update installed after registration, exactly once, in order. Internal
+        observers, like the phone's projection fold, are not counted as viewers.
         """
-        _state_ref, unsubscribe = self._register(callback, internal=False)
+        _state_ref, unsubscribe = self._register(callback, internal=internal)
         return unsubscribe
 
     def _join(

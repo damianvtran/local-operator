@@ -181,8 +181,14 @@ import math
 import os
 import sys
 import threading
-import time
 from pathlib import Path
+
+# Captured at import time (conftest load, before pytest_configure or any unit
+# test runs) so tests monkeypatching the shared stdlib ``time.monotonic`` (e.g.
+# ``monkeypatch.setattr(mod.time, "monotonic", ...)``) cannot forge spurious
+# 240 s stall snapshots or push real deadlines into the future (CI witnesses:
+# runs 47642605015, 47626102821, 47625205565).
+from time import monotonic as _monotonic
 
 #: Seconds of NO COMPLETED TEST before the controller reports. Set by the shard
 #: job; absent on a developer machine, where :func:`local_seconds` supplies the
@@ -641,7 +647,7 @@ class _PythonReporter:
             with self._condition:
                 if self._stopping or generation != self._generation:
                     return False
-                self._job = (generation, nodeid, seconds, time.monotonic() + seconds, handle)
+                self._job = (generation, nodeid, seconds, _monotonic() + seconds, handle)
                 self._condition.notify()
             return True
         finally:
@@ -689,16 +695,17 @@ class _PythonReporter:
                 return
             with self._condition:
                 if not self._stopping and self._job is job:
-                    self._job = (generation, nodeid, seconds, time.monotonic() + seconds, handle)
+                    self._job = (generation, nodeid, seconds, _monotonic() + seconds, handle)
 
     def _run(self):
         while True:
             with self._condition:
                 if self._stopping:
                     return
-                job = self._due(time.monotonic())
+                now = _monotonic()
+                job = self._due(now)
                 if job is None:
-                    delay = None if self._job is None else max(0, self._job[3] - time.monotonic())
+                    delay = None if self._job is None else max(0, self._job[3] - now)
                     self._condition.wait(delay)
                     continue
             self._capture(job)
@@ -889,7 +896,7 @@ class _Controller:
         self.seconds = seconds
         self._lock = threading.Lock()
         self._in_flight: dict[str, float] = {}
-        self._last_progress = time.monotonic()
+        self._last_progress = _monotonic()
         #: When this controller started, and how many tests have COMPLETED since.
         #: Reported with every stall, because a silence has two explanations and
         #: the artifact cannot tell them apart without them: a run that is parked
@@ -899,7 +906,7 @@ class _Controller:
         #: a local whole-tree run whose log stood still at 69% for 29 minutes was
         #: neither -- it had been killed by the wall-clock `timeout` its operator
         #: passed, and was progressing at a healthy rate until that second.
-        self._started_at = time.monotonic()
+        self._started_at = _monotonic()
         self._completed = 0
         self._reported_at = 0.0
         self._stop = threading.Event()
@@ -915,7 +922,7 @@ class _Controller:
 
     def started(self, nodeid: str) -> None:
         with self._lock:
-            self._in_flight[nodeid] = time.monotonic()
+            self._in_flight[nodeid] = _monotonic()
 
     def note(self, nodeid: str, when: str) -> None:
         """A report arrived. Any report is progress; only teardown completes.
@@ -928,7 +935,7 @@ class _Controller:
         answer wanted, and it read as a healthy quiet run rather than a bug.
         """
         with self._lock:
-            self._last_progress = time.monotonic()
+            self._last_progress = _monotonic()
             if when == "teardown":
                 self._completed += 1
                 self._in_flight.pop(nodeid, None)
@@ -957,7 +964,7 @@ class _Controller:
             # exists for its cleanup, not for this, and comparing against a bound
             # that is not there would raise inside a hook.
             return False
-        now = time.monotonic()
+        now = _monotonic()
         with self._lock:
             idle = now - self._last_progress
             # Reported even with an EMPTY in-flight set, which is not an edge
@@ -976,7 +983,7 @@ class _Controller:
         return True
 
     def _format(self, idle: float, in_flight: list[tuple[str, float]]) -> str:
-        now = time.monotonic()
+        now = _monotonic()
         elapsed = now - self._started_at
         rate = self._completed / elapsed if elapsed > 0 else 0.0
         lines = [

@@ -13,11 +13,20 @@ from local_operator.vault_agent import trust, wire
 from ._v21_harness import EID_V2, NOW, TENANT_V2, FixtureAuthority
 
 
-def test_default_trust_anchor_fails_closed_in_dark_build() -> None:
-    """Production RELEASE_ROOT_PK is unpinned in dark build and MUST fail closed."""
-    assert trust.RELEASE_ROOT_PK is None
+def test_default_trust_anchor_pins_prod_root_and_unpinned_fails_closed() -> None:
+    """Production RELEASE_ROOT_PK is pinned (32 B Ed25519); unpinned still fails closed."""
+    expected_root_pk = bytes.fromhex(
+        "d03080aa3a393688fa2d07774177fcb8efbab37e0da523e172f8fdb414d9f3e8"
+    )
+    assert trust.RELEASE_ROOT_PK is not None
+    assert len(trust.RELEASE_ROOT_PK) == 32
+    assert trust.RELEASE_ROOT_PK == expected_root_pk
+
+    anchor = trust.TrustAnchor.default()
+    assert anchor.root_pk == expected_root_pk
+
     with pytest.raises(trust.TrustError) as exc:
-        trust.TrustAnchor.default()
+        trust.TrustAnchor(root_pk=None)
     assert exc.value.code == "trust_anchor_unconfigured"
 
 

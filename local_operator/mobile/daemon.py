@@ -1398,6 +1398,9 @@ class SessionTable:
         age, and structural changes invalidate the cache outright.
         """
         now = time.monotonic()
+        if getattr(self, "_summaries_dirty", False):
+            self._summaries_dirty = False
+            self.invalidate_summaries_cache()
         cached = self._summaries_cache
         if cached is not None and now - self._summaries_at < SUMMARIES_CACHE_TTL_S:
             return cached
@@ -3449,6 +3452,10 @@ async def _dial(daemon: "MobileDaemon", entry: SessionEntry) -> None:
             "key": record.control_key,
             "locality": "remote",
             "origin": "mobile",
+            # Skip full 100-900 KB projection repaints while phone_watchers == 0;
+            # the runtime sends lightweight ``status_meta`` frames on badge/turn
+            # transitions and pushes a fresh projection on watch 0 -> 1.
+            "watch_gated_projections": True,
         }
         if inline_ui:
             # This is a local viewer declaration, not phone/HTTP negotiation.
@@ -3506,7 +3513,7 @@ async def _dial(daemon: "MobileDaemon", entry: SessionEntry) -> None:
                 _adopt_operator_handshake(entry, frame)
                 try:
                     data = frame.get("data") or {}
-                    incoming = _projection_from_json(data, record)
+                    incoming = await asyncio.to_thread(_projection_from_json, data, record)
                 except (TypeError, ValueError, KeyError):
                     # A malformed push (mid-upgrade registrant, renamed field)
                     # must not tear the dial loop down to the reconnect path —
@@ -3543,6 +3550,17 @@ async def _dial(daemon: "MobileDaemon", entry: SessionEntry) -> None:
                     daemon.table.invalidate_summaries_cache()
                 daemon.table.notify_list_changed()
                 _fan_out(entry, daemon)
+            elif op == "status_meta" and entry.ready.is_set():
+                # Lightweight metadata update sent while full projections are
+                # watch-gated (phone_watchers == 0). Keeps list badges, pending
+                # gate indicators, and turn status fresh without a full push.
+                meta = frame.get("data")
+                if _apply_status_meta(entry, meta):
+                    session_id = entry.record.session_id
+                    if session_id in daemon.table.provisional_active:
+                        daemon.table.provisional_active.discard(session_id)
+                        daemon.table.invalidate_summaries_cache()
+                    daemon.table.notify_list_changed()
             elif op == "inline_ui" and inline_ui and entry.ready.is_set():
                 data = frame.get("data")
                 reset = (
@@ -3577,6 +3595,39 @@ async def _dial(daemon: "MobileDaemon", entry: SessionEntry) -> None:
         _fan_out(entry, daemon)
 
 
+def _apply_status_meta(entry: Any, meta: Any) -> bool:
+    """Apply a lightweight ``status_meta`` payload onto an unwatched entry's projection."""
+    if not isinstance(meta, dict) or entry.projection is None:
+        return False
+    entry.last_frame_at = time.monotonic()
+    proj = entry.projection
+    proj.heartbeat_stale = False
+    if "streaming" in meta:
+        proj.streaming = bool(meta["streaming"])
+    if "conversation_name" in meta and isinstance(meta["conversation_name"], str):
+        proj.conversation_name = meta["conversation_name"]
+    if "model_label" in meta and isinstance(meta["model_label"], str):
+        proj.model_label = meta["model_label"]
+    if "stop_reason" in meta and isinstance(meta["stop_reason"], str):
+        proj.stop_reason = meta["stop_reason"]
+    if "queued_count" in meta and isinstance(meta["queued_count"], int):
+        proj.queued_count = meta["queued_count"]
+    if "pending" in meta:
+        raw_pending = meta["pending"]
+        if raw_pending in ("approval", "ask"):
+            if proj.pending is None or proj.pending.kind != raw_pending:
+                from local_operator.mobile.types import PendingRequest
+
+                proj.pending = PendingRequest(
+                    request_id="",
+                    kind=raw_pending,
+                    title="",
+                )
+        else:
+            proj.pending = None
+    return True
+
+
 def _projection_from_json(data: dict[str, Any], record: SessionRecord) -> SessionProjection:
     """The daemon's rebuild seam: the shared wire-types rebuild, plus the
     opening-user-message pin (a DAEMON-side repair for older sessions — see
@@ -3588,80 +3639,100 @@ def _projection_from_json(data: dict[str, Any], record: SessionRecord) -> Sessio
     return projection
 
 
+# Bounded LRU memo for ``_pin_opening_user_message``.
+# Positive entries are keyed on ``(path_str, inode)`` because the opening user
+# turn never changes on append. Negative entries (no user message in the first
+# MAX_SCAN lines) also store the observed ``st_size`` so a fresh/bookkeeping-only
+# journal whose first user turn arrives later on the same inode is re-checked
+# once it grows (while a file that already reached MAX_SCAN lines stays negative).
+_OPENING_USER_CACHE: dict[tuple[str, int], tuple[str, str] | tuple[None, int, bool]] = {}
+_OPENING_USER_CACHE_MAX = 512
+_OPENING_USER_LOCK = threading.Lock()
+
+
 def _pin_opening_user_message(projection: SessionProjection, record: SessionRecord) -> None:
     """Guarantee the transcript opens with the conversation's first user
     message, even when the SESSION that folded it is running older code.
 
-    Two independent gaps hid it: the harness never emits MessageStartEvent
-    for user messages (fixed in the handle), and the 80-entry tail cap drops
-    the opening prompt on any long session (fixed in the fold). Both fixes
-    live in the session's own process — so a session on an older binary
-    still pushes a wire projection with no user rows. The daemon can't fix
-    the session's fold, but it CAN repair the view: read the opening user
-    turn from the on-disk transcript (the same store /resume reads) and pin
-    it at the head. Idempotent — a projection that already opens with a user
-    row is left alone.
+    Memoized by ``(path, st_ino)`` (with size-validated negative misses) so
+    repeated repaints do not reopen and scan the transcript head.
     """
     transcript = projection.transcript
     if any(e.kind == "user" for e in transcript):
         return
     try:
+        from local_operator.mobile.types import TranscriptEntry
         from local_operator.paths import config_dir
         from local_operator.session import compression
 
         path = compression.transcript_for_read(config_dir() / "sessions" / record.session_id)
         if path is None:
             return
-        # Read only the head: the opening user turn is within the first few
-        # entries, and a 10 MB transcript should not be replayed per repaint.
-        # ``transcript_for_read`` is what makes this work for a compressed
-        # session too — the materialised copy is byte-identical to the journal.
-        import json as _json
+        try:
+            st = path.stat()
+        except OSError:
+            return
+        cache_key = (str(path), st.st_ino)
+        hit = False
+        found: tuple[str, str] | None = None
+        with _OPENING_USER_LOCK:
+            entry_val = _OPENING_USER_CACHE.get(cache_key)
+            if entry_val is not None:
+                if len(entry_val) == 2:
+                    hit = True
+                    found = entry_val  # type: ignore[assignment]
+                else:
+                    _, neg_size, reached_cap = entry_val
+                    if reached_cap or st.st_size == neg_size:
+                        hit = True
+                        found = None
+        if not hit:
+            import json as _json
 
-        with path.open() as fh:
-            # Scan a bounded head, not the whole file: the opening user turn
-            # is normally within the first few entries, but if it was pruned
-            # or compacted away the first surviving user message can sit
-            # arbitrarily deep, and this runs on every projection reload.
-            # Give up after MAX_SCAN lines — a session whose opening prompt
-            # no longer exists simply has nothing to pin.
-            MAX_SCAN = 400
-            for i, line in enumerate(fh):
-                if i >= MAX_SCAN:
-                    return
-                try:
-                    entry = _json.loads(line)
-                except ValueError:
-                    continue
-                if entry.get("type") != "message":
-                    continue
-                payload = entry.get("payload") or {}
-                if payload.get("role") != "user":
-                    continue
-                # Transcript text blocks are stored as {"text": ...} WITHOUT a
-                # "type" discriminator (the in-memory TextContent adds it), so
-                # match on the text key itself rather than a type field.
-                text = "".join(
-                    block["text"]
-                    for block in payload.get("content", [])
-                    if isinstance(block, dict) and isinstance(block.get("text"), str)
-                )
-                if not text.strip():
-                    continue
-                from local_operator.mobile.types import TranscriptEntry
-
-                projection.transcript = [
-                    TranscriptEntry(
-                        # The transcript persists message.id as the entry id,
-                        # so it is always present — use it, no pid fallback.
-                        id=entry["id"],
-                        kind="user",
-                        text=text,
-                        final=True,
-                    ),
-                    *transcript,
-                ]
-                return
+            reached_cap = False
+            with path.open() as fh:
+                MAX_SCAN = 400
+                for i, line in enumerate(fh):
+                    if i >= MAX_SCAN:
+                        reached_cap = True
+                        break
+                    try:
+                        entry = _json.loads(line)
+                    except ValueError:
+                        continue
+                    if entry.get("type") != "message":
+                        continue
+                    payload = entry.get("payload") or {}
+                    if payload.get("role") != "user":
+                        continue
+                    text = "".join(
+                        block["text"]
+                        for block in payload.get("content", [])
+                        if isinstance(block, dict) and isinstance(block.get("text"), str)
+                    )
+                    if not text.strip():
+                        continue
+                    found = (entry["id"], text)
+                    break
+            store_val: tuple[str, str] | tuple[None, int, bool] = (
+                found if found is not None else (None, st.st_size, reached_cap)
+            )
+            with _OPENING_USER_LOCK:
+                if len(_OPENING_USER_CACHE) >= _OPENING_USER_CACHE_MAX:
+                    _OPENING_USER_CACHE.pop(next(iter(_OPENING_USER_CACHE)))
+                _OPENING_USER_CACHE[cache_key] = store_val
+        if found is None:
+            return
+        entry_id, text = found
+        projection.transcript = [
+            TranscriptEntry(
+                id=entry_id,
+                kind="user",
+                text=text,
+                final=True,
+            ),
+            *transcript,
+        ]
     except Exception:  # noqa: BLE001 — a missing/odd transcript must never break a repaint
         return
 
@@ -6046,7 +6117,7 @@ class MobileDaemon:
         await self._maybe_arm_push_lane()
         push_worker = self.push_worker
         if push_worker is not None:
-            await self._refresh_push_count()
+            await self._maybe_refresh_push_count_on_scan()
             try:
                 # BOUNDED (review round 1, m3). The transport is required to
                 # bound its own call — that is stated where the Protocol is — and
@@ -6077,6 +6148,25 @@ class MobileDaemon:
                 )
             except Exception:  # noqa: BLE001 — a push fault must not cost the tick
                 logger.warning("push heartbeat failed", exc_info=True)
+
+    async def _maybe_refresh_push_count_on_scan(self) -> None:
+        """Scan-loop gate around :meth:`_refresh_push_count`.
+
+        Direct calls to :meth:`_refresh_push_count` execute unconditionally so
+        callers and bare-daemon unit tests get full revision/retry semantics.
+        On the periodic scan loop, when neither ``push_lane`` nor
+        ``push_worker`` is armed and no phone list subscriber is attached, mark
+        summaries dirty and return WITHOUT advancing ``_push_count_revision``
+        so late-arming or a new subscriber rebuilds on the very next tick.
+        """
+        if (
+            self.push_lane is None
+            and getattr(self, "push_worker", None) is None
+            and not self.table.list_subscribers
+        ):
+            self.table._summaries_dirty = True
+            return
+        await self._refresh_push_count()
 
     async def _refresh_push_count(self) -> None:
         """Rebuild the listing snapshot the push count reads, when it can have moved.
@@ -8541,21 +8631,35 @@ def build_app(daemon: MobileDaemon):
 
         temporary_memo: list[Any] = [None, -1.0]
 
-        def stamp_temporary(frame: dict[str, Any]) -> dict[str, Any]:
-            """The frame plus this chat's ``temporary`` object (``null`` if none).
-
-            A COPY, since a broadcast frame is shared by every subscriber. The
-            read (one ``stat`` for an ordinary chat) is memoised for a few
-            seconds: frames are rate-capped, but a countdown needs no fresher.
-            """
+        def local_client_frame(frame: dict[str, Any]) -> dict[str, Any]:
+            """Prepare a local frame without mutating the cache or broadcast."""
             from local_operator.paths import config_dir
             from local_operator.session.temporary import RowProjector
 
+            # Frames are rate-capped, but a temporary countdown needs no
+            # fresher read (one stat for an ordinary chat).
             now = time.monotonic()
             if now - temporary_memo[1] > 5.0:
                 temporary_memo[0] = RowProjector(config_dir()).info(session_id)
                 temporary_memo[1] = now
-            return {**frame, "temporary": temporary_memo[0]}
+            frame = {**frame, "temporary": temporary_memo[0]}
+            if "effective_identity" in frame:
+                # The epoch fence can retain an old live payload for history.
+                # A TUI rebind also keeps its PID, so a cached or queued frame
+                # needs the current owner's paint for this conversation, not
+                # merely a process with the same PID. Check after the awaits
+                # and before hashing so reconnects see the omission too.
+                live = _entry_for_session(daemon, session_id)
+                paint = live.projection if live is not None else None
+                if (
+                    paint is None
+                    or paint.session_id != session_id
+                    or frame.get("session_id") != session_id
+                    or frame.get("pid") != paint.pid
+                    or frame["effective_identity"] != paint.effective_identity
+                ):
+                    frame.pop("effective_identity")
+            return client_frame(frame)
 
         async def stream():
             subscribers = daemon.table.session_subscribers.setdefault(session_id, set())
@@ -8625,7 +8729,7 @@ def build_app(daemon: MobileDaemon):
                                     row for row in projection.transcript if row.id in visible
                                 )
                             )
-                    yield _projection_seed_event(client_frame(stamp_temporary(frame)), have)
+                    yield _projection_seed_event(local_client_frame(frame), have)
                     sent_at = loop.time()
                 while True:
                     try:
@@ -8650,7 +8754,7 @@ def build_app(daemon: MobileDaemon):
                         owner = daemon.table.entries.get(pid) if isinstance(pid, int) else None
                         if owner is not None and owner.record.session_id == session_id:
                             frame = _inline_ui_frame(frame, owner)
-                    yield _projection_live_event(client_frame(stamp_temporary(frame)), have)
+                    yield _projection_live_event(local_client_frame(frame), have)
                     sent_at = loop.time()
             finally:
                 await _cleanup_stream(release)

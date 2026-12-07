@@ -1590,11 +1590,16 @@ class SessionProjection:
     #: kinds without a tuned cap. SPARSE like ``supplements``: an empty map is
     #: popped so a frame without switches stays byte-identical.
     settings_results: dict[str, dict[str, Any]] = field(default_factory=dict)
+    #: Only a live runtime can state its effective identity. An empty team in
+    #: that statement means unbound; omission is unknown (durable/older owner).
+    effective_identity: dict[str, str] | None = None
 
     def to_json(self) -> dict[str, Any]:
         data = asdict(self)
         if not self.settings_results:
             data.pop("settings_results", None)
+        if self.effective_identity is None:
+            data.pop("effective_identity", None)
         # THE ROWS SERIALISE THROUGH THEIR OWN ``to_json``, not through
         # ``asdict``'s walk of them. Every dataclass field survives ``asdict``
         # with its DEFAULT, so the condensation facts came out on every row of

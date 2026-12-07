@@ -39,6 +39,9 @@ class RecordingStream:
 
 
 def make_parent(tmp_path, stream, **kwargs) -> Session:
+    # Keep WipCheckpointer off the host git checkout when subagents launch.
+    if not kwargs.get("cwd"):
+        kwargs["cwd"] = str(tmp_path)
     return Session(
         model=MODEL,
         stream_fn=stream,

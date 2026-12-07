@@ -37,6 +37,7 @@ import asyncio
 import base64
 import json
 import logging
+import time
 import uuid
 from contextvars import ContextVar
 from pathlib import Path
@@ -76,6 +77,7 @@ from local_operator.operator.keychain import KeyBackendError
 from local_operator.operator.sign import effect_copy, sign_challenge
 from local_operator.paths import config_dir
 from local_operator.session.inline_ui_text import INLINE_UI_V1
+from local_operator.session.runtime import registry as _registry
 from local_operator.session.runtime.registry import scan
 from local_operator.session.runtime.types import (
     ASK_ATTACHMENTS_CAPABILITY,
@@ -86,6 +88,7 @@ from local_operator.session.runtime.types import (
     DESKTOP_WATCH_CAPABILITY,
     EVENT_MUTE_CAPABILITY,
     EXCLUSIVE_MOVE_CAPABILITY,
+    HEARTBEAT_TIMEOUT_S,
     MESH_PEER_MESSAGE_CAPABILITY,
     OPERATOR_SIGNATURE_CAPABILITY,
     drain_phrase_for_frame,
@@ -99,12 +102,18 @@ try:
     # which is the same rule the relay's strip-gate (``MobileDaemon.request``)
     # follows.
     from local_operator.session.runtime.types import (
+        AUTO_STEER_CAPABILITY,
         DOCUMENT_ATTACHMENTS_CAPABILITY,
+        IMAGE_REFS_CAPABILITY,
+        INBOX_IMAGE_REFS_CAPABILITY,
         INPUT_MODE_CAPABILITY,
     )
 except ImportError:  # pragma: no cover — only on a pre-carriage tree
     INPUT_MODE_CAPABILITY = ""
     DOCUMENT_ATTACHMENTS_CAPABILITY = ""
+    IMAGE_REFS_CAPABILITY = ""
+    INBOX_IMAGE_REFS_CAPABILITY = ""
+    AUTO_STEER_CAPABILITY = ""
 
 #: Capability token advertised on ``SessionRecord.capabilities`` (alongside
 #: ``welcome["capabilities"]["ask_lane"] = True``) when the runtime routes
@@ -985,6 +994,9 @@ def _decode_quietly(data_b64: str) -> bytes:
         return b""
 
 
+_DEFAULT_REGISTRY_SCAN = scan
+
+
 def find_runtime_record(
     config_dir: Path, session_id: str, *, check_zombie: bool = True
 ) -> tuple[SessionRecord | None, int | None]:
@@ -1011,9 +1023,34 @@ def find_runtime_record(
     """
     from local_operator.resume import live_runtime_pid
 
+    # Keep ``check_zombie`` strict upfront: ``live_runtime_pid`` verifies both
+    # zombie state and the ``.execution-lease`` birth token (on macOS via
+    # ``sysctl(KERN_PROC_PID)``, ~90 us without spawning ``ps`` unless sysctl
+    # fails), which non-dialing callers depend on. Passing ``check_zombie=False``
+    # skips that probe for callers that explicitly opt out. Then read
+    # ``run/mobile/<owner>.json`` directly in O(1) to avoid globbing/parsing
+    # the entire run directory and probing unrelated quiet siblings; any miss,
+    # mismatch, stale heartbeat, or monkeypatched ``scan`` falls back to
+    # ``scan(config_dir)``.
     owner = live_runtime_pid(config_dir, session_id, check_zombie=check_zombie)
     if owner is None:
         return None, None
+    if scan is _DEFAULT_REGISTRY_SCAN:
+        try:
+            raw_record = json.loads(_registry.record_path(owner, root=config_dir).read_text())
+            direct: SessionRecord | None = SessionRecord.from_json(raw_record)
+        except Exception:  # noqa: BLE001 — fall back to scan on miss/torn/unparseable
+            direct = None
+        if (
+            direct is not None
+            and direct.pid == owner
+            and direct.session_id == session_id
+            and direct.control_port > 0
+        ):
+            now = time.time()
+            age = max(0.0, now - direct.heartbeat_at)
+            if age <= HEARTBEAT_TIMEOUT_S and _registry.pid_alive(owner, check_zombie=False):
+                return (direct, owner) if direct.protocol >= 2 else (None, owner)
     best: SessionRecord | None = None
     fallback: SessionRecord | None = None
     try:
@@ -1295,6 +1332,9 @@ class AttachClient:
         self._exclusive_move_supported = False
         self._ask_attachments_supported = False
         self._busy_delivery_supported = False
+        self._image_refs_supported = False
+        self._inbox_image_refs_supported = False
+        self._auto_steer_supported = False
         #: Whether the owner takes a relayed ``peer_message`` and stamps the
         #: sending device (``MESH_PEER_MESSAGE_CAPABILITY``). False until a dial.
         self._mesh_peer_message_supported = False
@@ -1441,6 +1481,15 @@ class AttachClient:
         # answers a question the user believes was about the attached file.
         self._document_attachments_supported = bool(DOCUMENT_ATTACHMENTS_CAPABILITY) and (
             DOCUMENT_ATTACHMENTS_CAPABILITY in record.capabilities
+        )
+        self._image_refs_supported = bool(IMAGE_REFS_CAPABILITY) and (
+            IMAGE_REFS_CAPABILITY in record.capabilities
+        )
+        self._inbox_image_refs_supported = bool(INBOX_IMAGE_REFS_CAPABILITY) and (
+            INBOX_IMAGE_REFS_CAPABILITY in record.capabilities
+        )
+        self._auto_steer_supported = bool(AUTO_STEER_CAPABILITY) and (
+            AUTO_STEER_CAPABILITY in record.capabilities
         )
         # The supplements twin: this build renders the family, and only an
         # owner that advertises ``supplements-v1`` (a handle that honours

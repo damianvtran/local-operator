@@ -29,6 +29,9 @@ nothing and each skill appears once, labelled by its real home.
 from __future__ import annotations
 
 import os
+import stat
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
@@ -142,6 +145,46 @@ class SourceClassifier:
         return "project"
 
 
+_FINGERPRINT_CACHE_MAX = 512
+_TreeSig = tuple[tuple[str, int, int, int, int], ...]
+_FpValue = tuple[str | None, str | None]
+_FINGERPRINT_CACHE: "OrderedDict[tuple[str, str | None], tuple[_TreeSig, _FpValue]]" = OrderedDict()
+_FINGERPRINT_CACHE_LOCK = threading.Lock()
+_TREE_SIG_ENTRY_CAP = MAX_FILES * 4
+
+
+def _skill_tree_sig(base_dir: Path) -> tuple[tuple[str, int, int, int, int], ...] | None:
+    """Stat signature for every direct non-symlink entry under ``base_dir``.
+
+    Returns ``None`` if any symlink, OSError, or oversized tree is encountered so
+    callers fall through to the uncached reader/validator.
+    """
+    entries: list[tuple[str, int, int, int, int]] = []
+    stack: list[tuple[str, str]] = [(os.fspath(base_dir), "")]
+    try:
+        root_st = os.lstat(base_dir)
+        if not stat.S_ISDIR(root_st.st_mode):
+            return None
+        entries.append(("", root_st.st_mode, root_st.st_ino, root_st.st_size, root_st.st_mtime_ns))
+        while stack:
+            current_dir, prefix = stack.pop()
+            with os.scandir(current_dir) as it:
+                for item in it:
+                    rel = f"{prefix}/{item.name}" if prefix else item.name
+                    st = item.stat(follow_symlinks=False)
+                    if stat.S_ISLNK(st.st_mode):
+                        return None
+                    entries.append((rel, st.st_mode, st.st_ino, st.st_size, st.st_mtime_ns))
+                    if len(entries) > _TREE_SIG_ENTRY_CAP:
+                        return None
+                    if stat.S_ISDIR(st.st_mode):
+                        stack.append((item.path, rel))
+    except OSError:
+        return None
+    entries.sort(key=lambda row: row[0])
+    return tuple(entries)
+
+
 def _fingerprint_and_form(base_dir: Path, linked_form: str | None) -> tuple[str | None, str | None]:
     """``(fingerprint, form)`` of the folder's bytes; ``(None, None)`` when unreadable.
 
@@ -160,7 +203,16 @@ def _fingerprint_and_form(base_dir: Path, linked_form: str | None) -> tuple[str 
     # the migration's ``~/.claude/skills/<n> -> <store>/<n>`` -- is a legitimate
     # way to reach real bytes. Resolve only the root: symlinks INSIDE the skill
     # are still refused by the readers.
-    base_dir = Path(_real(base_dir))
+    resolved_str = _real(base_dir)
+    base_dir = Path(resolved_str)
+    tree_sig = _skill_tree_sig(base_dir)
+    cache_key = (resolved_str, linked_form)
+    if tree_sig is not None:
+        with _FINGERPRINT_CACHE_LOCK:
+            hit = _FINGERPRINT_CACHE.get(cache_key)
+            if hit is not None and hit[0] == tree_sig:
+                _FINGERPRINT_CACHE.move_to_end(cache_key)
+                return hit[1]
 
     def bundle() -> tuple[str | None, str | None]:
         try:
@@ -168,15 +220,25 @@ def _fingerprint_and_form(base_dir: Path, linked_form: str | None) -> tuple[str 
         except Exception:  # noqa: BLE001 - a refusal means "no such form", not an error
             return None, None
 
+    result: tuple[str | None, str | None]
     if linked_form == "bundle":
         fingerprint, _ = bundle()
-        return fingerprint, "bundle"
-    try:
-        return SkillDocument.from_directory(base_dir).fingerprint, "document"
-    except Exception:  # noqa: BLE001 - the folder is not a valid text document
-        if linked_form == "document":
-            return None, "document"
-        return bundle()
+        result = (fingerprint, "bundle")
+    else:
+        try:
+            result = (SkillDocument.from_directory(base_dir).fingerprint, "document")
+        except Exception:  # noqa: BLE001 - the folder is not a valid text document
+            if linked_form == "document":
+                result = (None, "document")
+            else:
+                result = bundle()
+    if tree_sig is not None and _skill_tree_sig(base_dir) == tree_sig:
+        with _FINGERPRINT_CACHE_LOCK:
+            _FINGERPRINT_CACHE[cache_key] = (tree_sig, result)
+            _FINGERPRINT_CACHE.move_to_end(cache_key)
+            while len(_FINGERPRINT_CACHE) > _FINGERPRINT_CACHE_MAX:
+                _FINGERPRINT_CACHE.popitem(last=False)
+    return result
 
 
 def build_rows(

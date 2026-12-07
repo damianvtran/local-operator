@@ -503,11 +503,22 @@ def _write(path: Path, payload: dict[str, Any]) -> None:
 
 
 def _signature(session_dir: Path) -> dict[str, int | float] | None:
-    """Cheap journal identity. Same fields the scanner's ledger compares."""
+    """Cheap journal identity. Same fields the scanner's ledger compares.
+
+    Stats the physical ``transcript.jsonl`` or compressed archive directly so
+    signature checks never decompress archived sessions into the bounded LRU
+    cache (which caused continuous eviction / inode-churn loops on stores with
+    more than ``CACHE_MAX_ENTRIES`` archived sessions).
+    """
+    from local_operator.session import compression
+
     try:
-        info = ledger.transcript_path(session_dir).stat()
+        observed = compression.observe_transcript_source(session_dir)
     except OSError:
         return None
+    if observed is None:
+        return None
+    _name, info = observed
     return {
         "size": int(info.st_size),
         "mtime": float(info.st_mtime),

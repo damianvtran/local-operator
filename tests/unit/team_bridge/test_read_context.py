@@ -17,6 +17,7 @@ import json
 import re
 import sqlite3
 from collections.abc import Iterator, Mapping
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -630,7 +631,7 @@ def test_the_snapshot_is_one_committed_image_beside_a_held_writer(tmp_path: Path
 
     # And the NEXT read sees the committed truth: the snapshot is a moment, not a
     # cache of one.
-    with sqlite3.connect(db, timeout=5.0) as other:
+    with closing(sqlite3.connect(db, timeout=5.0)) as other, other:
         other.execute(
             "INSERT OR REPLACE INTO screening_holds "
             "(owner_key, message_id, hold_code, retry_at, created_at) VALUES (?,?,?,?,?)",
@@ -833,7 +834,7 @@ def _hold_state(root: Path, owner: OwnerSnapshot, message_id: str) -> Mapping[st
 
 
 def _store_image(root: Path) -> dict[str, int]:
-    with sqlite3.connect(state_db_path(root)) as conn:
+    with closing(sqlite3.connect(state_db_path(root))) as conn, conn:
         tables = [
             row[0]
             for row in conn.execute(

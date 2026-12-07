@@ -171,6 +171,7 @@ def _session(tmp_path, stream) -> Session:
         stream_fn=stream,
         tools=[],
         transcript=Transcript(tmp_path / "sess"),
+        cwd=str(tmp_path),
         system_blocks_provider=lambda: ["stable"],
     )
 
@@ -772,6 +773,7 @@ async def test_child_detail_notification_follows_durable_append(tmp_path, monkey
         stream_fn=IdleStream(),
         tools=[],
         transcript=Transcript(tmp_path / "child"),
+        cwd=str(tmp_path),
         system_blocks_provider=lambda: ["stable"],
         job_id="nested",
         subagent_comms=comms,

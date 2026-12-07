@@ -945,6 +945,11 @@ async def deliver_wake(
             value = " ".join(str(sender_display.get(field) or "").split())
             if value:
                 sender[key] = value
+        # Carry only the closed local integration-app classification from
+        # conversation delivery; pair-DM ``_display_fields`` never sets this key
+        # and arbitrary values are ignored.
+        if sender_display.get("sender_kind") == "app":
+            sender["sender_kind"] = "app"
         # This optional display carriage is not admission or model context.
         # The receiving session independently revalidates its live owner fence.
         from local_operator.team_bridge.display_receipt import validated_display_receipt
