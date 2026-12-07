@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
+from contextlib import closing
 
 from local_operator.analytics.recorder import reset_recorder_for_test
 from local_operator.analytics.store import AnalyticsStore
@@ -183,7 +184,7 @@ def test_missing_usage_is_recorded_as_unknown_spend_and_incomplete(tmp_path):
     rec.flush_for_test()
     assert store.aggregate().calls == 1
     assert store.aggregate().ok_calls == 0
-    with sqlite3.connect(tmp_path / "a.db") as connection:
+    with closing(sqlite3.connect(tmp_path / "a.db")) as connection, connection:
         row = connection.execute(
             "SELECT request_id, purpose, duration_ms, ttft_ms, outcome, "
             "usage_reported, cost_known FROM calls"
@@ -301,11 +302,8 @@ def test_records_first_reasoning_ms_against_the_stream_start(tmp_path):
         )
     )
     rec.flush_for_test()
-    row = (
-        sqlite3.connect(tmp_path / "a.db")
-        .execute("SELECT ttft_ms, first_reasoning_ms FROM calls")
-        .fetchone()
-    )
+    with closing(sqlite3.connect(tmp_path / "a.db")) as conn:
+        row = conn.execute("SELECT ttft_ms, first_reasoning_ms FROM calls").fetchone()
     assert row[0] >= 0, "ttft_ms keeps its meaning: the first text delta"
     assert row[1] >= 0
     # The fragment was streamed BEFORE the text, and both are stamped from one
@@ -333,11 +331,8 @@ def test_a_turn_that_never_reasoned_records_minus_one(tmp_path):
         )
     )
     rec.flush_for_test()
-    row = (
-        sqlite3.connect(tmp_path / "a.db")
-        .execute("SELECT ttft_ms, first_reasoning_ms FROM calls")
-        .fetchone()
-    )
+    with closing(sqlite3.connect(tmp_path / "a.db")) as conn:
+        row = conn.execute("SELECT ttft_ms, first_reasoning_ms FROM calls").fetchone()
     assert row[0] >= 0
     assert row[1] == -1
 
@@ -709,7 +704,7 @@ def test_the_relayed_window_agrees_with_the_ledger_when_usage_arrives_early(tmp_
 
 
 def _basis_row(tmp_path, usage):
-    with sqlite3.connect(tmp_path / "a.db") as connection:
+    with closing(sqlite3.connect(tmp_path / "a.db")) as connection, connection:
         return connection.execute(
             "SELECT provider, billing_basis, cost_source FROM calls"
         ).fetchone()
@@ -777,7 +772,7 @@ def test_stamped_api_key_basis_overrides_openai_legacy_plan_and_source(tmp_path)
     usage = Usage(provider="openai", model_id="gpt-test", billing_basis="billed", usd_cost=0.79)
     asyncio.run(_drain(_fn("key-call"), request, [StreamEndEvent(stop_reason="stop", usage=usage)]))
     rec.flush_for_test()
-    with sqlite3.connect(tmp_path / "basis.db") as conn:
+    with closing(sqlite3.connect(tmp_path / "basis.db")) as conn, conn:
         assert conn.execute(
             "SELECT billing_basis, cost_source, cost_micro FROM calls"
         ).fetchone() == ("billed", "provider_reported", 790000)

@@ -14,6 +14,7 @@ import json
 import os
 import stat
 import time
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, AsyncIterator
@@ -312,7 +313,7 @@ def test_an_enrollment_under_another_account_purges_display_bodies(tmp_path: Pat
 
     from local_operator.team_bridge.store import state_db_path
 
-    with sqlite3.connect(state_db_path(tmp_path)) as conn:
+    with closing(sqlite3.connect(state_db_path(tmp_path))) as conn, conn:
         conn.execute("DELETE FROM enrollments")
     store.commit_enrollment(_owner("acc_2"), OwnerReceipt("bridge_consent_v1", "ref-2"))
     assert DisplayBodyStore(tmp_path).bodies(key, [MESSAGE_ID]) == {}
@@ -733,7 +734,7 @@ def _sign_in_radient(root: Path) -> None:
         )
     finally:
         auth.close()
-    with sqlite3.connect(root / "auth.db") as conn:
+    with closing(sqlite3.connect(root / "auth.db")) as conn, conn:
         conn.execute("UPDATE auth_credentials SET id = 7 WHERE id = ?", (row.id,))
 
 
@@ -1186,7 +1187,7 @@ def _expire_by_ttl(root: Path, key: str, mid: str) -> None:
 
     from local_operator.team_bridge.display_bodies import TTL_SECONDS
 
-    with sqlite3.connect(display_db_path(root)) as conn:
+    with closing(sqlite3.connect(display_db_path(root))) as conn, conn:
         conn.execute(
             "UPDATE display_bodies SET admitted_at = ? WHERE message_id = ?",
             (time.time() - TTL_SECONDS - 60, mid),
@@ -1917,7 +1918,7 @@ def _expire_memo_key(root: Path, key: str) -> None:
 
     from local_operator.team_bridge.display_bodies import TTL_SECONDS
 
-    with sqlite3.connect(display_db_path(root)) as conn:
+    with closing(sqlite3.connect(display_db_path(root))) as conn, conn:
         conn.execute(
             "UPDATE excerpt_memo_keys SET created_at = ?", (time.time() - TTL_SECONDS - 60,)
         )
