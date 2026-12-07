@@ -1,3 +1,5 @@
 {
-  "session.remote_peek.display_too_large": "Essayez `head=20` pour voir les premières étapes ou `digest` pour un résumé.\nL’historique récent a dépassé la limite de la page d’affichage ou du socket d’exécution.\nLimites de la page : en octets ({bytes}) ou en messages ({messages}).\nPour consulter l’historique exact, ouvrez la conversation sur l’appareil qui l’héberge."
+  "session.remote_peek.display_too_large": "Essayez `head=20` pour voir les premières étapes ou `digest` pour un résumé.\nL’historique récent a dépassé la limite de la page d’affichage ou du socket d’exécution.\nLimites de la page : en octets ({bytes}) ou en messages ({messages}).\nPour consulter l’historique exact, ouvrez la conversation sur l’appareil qui l’héberge.",
+  "session.remote_peek.journal_fallback": "La page d’affichage en direct était trop volumineuse pour être envoyée : ces étapes proviennent donc du journal de l’appareil qui héberge la conversation. Les étapes longues sont tronquées ; pour voir une étape en entier, ouvrez la conversation sur cet appareil.",
+  "session.remote_peek.window_trimmed": "Étapes affichées : {shown} sur {requested} demandées. Le reste dépassait la limite de taille de la réponse (en octets : {limit})."
 }
