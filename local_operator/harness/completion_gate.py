@@ -58,17 +58,14 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool], ...] = (
         re.compile(
             r"\bstill\s+(?:looks?|appears?|seems?)\s+"
             r"(?:off|wrong|broken|odd|weird|misaligned|clipped|cut\s+off|truncated|"
-            r"stale|outdated|blank|empty|overlapping|missing|incomplete|floating|unnatural)\b",
+            r"stale|outdated|blank|empty|overlapping|missing|incomplete|unnatural)\b",
             re.IGNORECASE,
         ),
         False,
     ),
     (
         re.compile(
-            r"\b(?:looks?\s+(?:floating|off|misaligned|clipped|cut\s+off|unnatural)|"
-            r"floating(?:\s*(?:with|/|,)\s*|\s+without\s+(?:a\s+)?)no\s+shadow|"
-            r"floating\s+without\s+(?:a\s+)?shadow|"
-            r"missing\s+(?:a\s+)?shadow)\b",
+            r"\blooks?\s+(?:off|misaligned|clipped|cut\s+off|unnatural)\b",
             re.IGNORECASE,
         ),
         True,
@@ -83,7 +80,7 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool], ...] = (
             r"(?:(?:its|their|the|an?|some)\s+)?"
             r"(?:old|previous|prior|stale|wrong|incorrect|unchanged|outdated|"
             r"unupdated|placeholder|broken|blank|empty|missing|overlapping|"
-            r"erroneous|error|q[1-4])\b",
+            r"erroneous|error)\b",
             re.IGNORECASE,
         ),
         False,

@@ -666,6 +666,7 @@ def _seed_config_dir(config: GuestWorkerConfig, config_dir: Path) -> DesktopMcpD
         "exclude": excluded_creds,
     }
     effective_openai_api = _effective_openai_api_mode(config)
+    effective_openrouter_api = _effective_openrouter_api_mode(config)
     if not config_yml.exists():
         # Minimal valid config with strict shell_environment allowlist so
         # ConfigManager never falls back to ambient defaults and bash/eval
@@ -692,6 +693,8 @@ def _seed_config_dir(config: GuestWorkerConfig, config_dir: Path) -> DesktopMcpD
         }
         if effective_openai_api is not None:
             providers_block["openai"] = {"api": effective_openai_api}
+        if effective_openrouter_api is not None:
+            providers_block["openrouter"] = {"api": effective_openrouter_api}
         values["providers"] = providers_block
         doc: dict[str, Any] = {"values": values}
         config_yml.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
@@ -757,6 +760,15 @@ def _seed_config_dir(config: GuestWorkerConfig, config_dir: Path) -> DesktopMcpD
                     changed = True
                 if openai_block.get("api") != effective_openai_api:
                     openai_block["api"] = effective_openai_api
+                    changed = True
+            if effective_openrouter_api is not None:
+                openrouter_block = existing_providers.get("openrouter")
+                if not isinstance(openrouter_block, dict):
+                    openrouter_block = {}
+                    existing_providers["openrouter"] = openrouter_block
+                    changed = True
+                if openrouter_block.get("api") != effective_openrouter_api:
+                    openrouter_block["api"] = effective_openrouter_api
                     changed = True
             if changed:
                 config_yml.write_text(yaml.safe_dump(existing, sort_keys=False), encoding="utf-8")
@@ -982,6 +994,8 @@ def _provider_base_url_env(provider: str) -> str | None:
         return "ANTHROPIC_BASE_URL"
     if canonical == "openai":
         return "OPENAI_BASE_URL"
+    if canonical == "openrouter":
+        return "OPENROUTER_BASE_URL"
     return None
 
 
@@ -989,17 +1003,35 @@ def _effective_openai_api_mode(
     config: GuestWorkerConfig,
 ) -> Literal["responses", "chat_completions"] | None:
     """Resolve explicit or proxy-implied OpenAI API wire mode for config seeding."""
-    if config.openai_api is not None:
-        return config.openai_api
     from local_operator.providers.registry import credential_provider_id
 
-    if credential_provider_id(config.provider) == "openai" and config.base_url:
+    canonical = credential_provider_id(config.provider)
+    if canonical == "openrouter":
+        return None
+    if config.openai_api is not None:
+        return config.openai_api
+    if canonical == "openai" and config.base_url:
         return "responses"
     return None
 
 
+def _effective_openrouter_api_mode(
+    config: GuestWorkerConfig,
+) -> Literal["responses", "chat_completions"] | None:
+    """Resolve explicit OpenRouter wire API mode for config seeding.
+
+    Unlike direct OpenAI, OpenRouter stays on ``chat_completions`` unless
+    ``config.openai_api`` is explicitly configured.
+    """
+    from local_operator.providers.registry import credential_provider_id
+
+    if credential_provider_id(config.provider) == "openrouter":
+        return config.openai_api
+    return None
+
+
 def _bridge_provider_base_url(config: GuestWorkerConfig) -> tuple[str | None, str | None]:
-    """Bridge ``config.base_url`` onto ``ANTHROPIC_BASE_URL`` / ``OPENAI_BASE_URL``."""
+    """Bridge ``config.base_url`` onto the provider's SDK base-URL env var."""
     if not config.base_url:
         return None, None
     env_name = _provider_base_url_env(config.provider)
