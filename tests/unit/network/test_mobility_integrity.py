@@ -775,11 +775,15 @@ def test_replica_refresh_retries_missing_confirmation_without_a_health_flip(
 
     def first_miss(writer: audit.AuditLog, event: audit.AuditEvent, **kwargs: Any) -> bool:
         if event.event == "session.replica.admitted":
-            attempts.append((str(event.detail["phase"]), writer.admits_required()))
-            if len(attempts) == 1:
+            phase = str(event.detail["phase"])
+            attempts.append((phase, writer.admits_required()))
+            if phase == miss_phase and not missed[0]:
+                missed[0] = True
                 return False  # lock timeout can fail without flipping writer health
         return real_required(writer, event, **kwargs)
 
+    miss_phase = "plan"
+    missed = [False]
     monkeypatch.setattr(audit.AuditLog, "record_required", first_miss)
     monkeypatch.setattr(mobility.LinkTransport, "ask", remember)
     result = sync.request_sync(SESSION, root=holder.root)
@@ -792,6 +796,30 @@ def test_replica_refresh_retries_missing_confirmation_without_a_health_flip(
     assert replica.read_bytes() == source.read_bytes()
     assert sync.read_replica_cursor(holder.root, SESSION)["audit_status"] == "degraded"
     print(f"attempts={attempts} durable_fetch=True bytes={result['bytes']} aggregate=degraded")
+
+    # Same recovery path after a transient verify miss on a cursorless resume:
+    # the resumed fetch gets a fresh durable row while keeping degraded aggregate.
+    with source.open("a", encoding="utf-8") as handle:
+        for idx in range(4):
+            row = {"id": f"v{idx}", "type": "assistant", "content": "x" * 32}
+            handle.write(json.dumps(row) + "\n")
+    (sync.replica_dir(holder.root, SESSION) / sync.REPLICA_CURSOR_NAME).unlink()
+    before_rows = len(_replica_admissions(owner.root))
+    attempts.clear()
+    transcript_statuses.clear()
+    miss_phase = "verify"
+    missed[0] = False
+    resumed = sync.request_sync(SESSION, root=holder.root)
+    assert resumed["ok"] and resumed["audit_status"] == "degraded", resumed
+    assert attempts == [("plan", True), ("verify", True), ("fetch", True)]
+    assert len(transcript_statuses) > 1 and set(transcript_statuses) == {"audited"}
+    assert [row["detail"] for row in _replica_admissions(owner.root)[before_rows:]] == [
+        {"phase": "plan"},
+        {"phase": "fetch"},
+    ]
+    assert replica.read_bytes() == source.read_bytes()
+    assert sync.read_replica_cursor(holder.root, SESSION)["audit_status"] == "degraded"
+    print(f"verify_resume_attempts={attempts} durable_fetch=True aggregate=degraded")
 
 
 def test_replica_refresh_denies_out_of_scope_and_revoked_peers_during_audit_outage(

@@ -4759,9 +4759,10 @@ def _release_registration(kind: str, server: "RelayServer", thread: threading.Th
 _REPLICA_AUDIT_EVENT = "session.replica.admitted"
 _REPLICA_AUDIT_STATUSES = ("audited", "degraded", "unconfirmed")
 # audit.py's reference writer measurements: 115 ms max durable append (n=200)
-# and 32 ms max full rotation (n=5). Leave headroom for both, but do not make
-# replica content wait out the writer's 5 s file lock or the 60 s sync RPC.
-_REPLICA_AUDIT_WAIT_S = 0.25
+# and 32 ms max full rotation (n=5). Leave headroom for both plus host/CI fsync
+# and thread-scheduling jitter so healthy writers do not spuriously degrade,
+# while staying well below audit.py's 5 s file lock wait and the 60 s sync RPC.
+_REPLICA_AUDIT_WAIT_S = 1.5
 
 
 def _replica_audit_eligible(server: RelayServer, session_id: str) -> bool:
