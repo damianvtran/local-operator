@@ -6846,7 +6846,7 @@ class AttachedSession:
             if watcher is not None and not watcher.done():
                 watcher.cancel()
 
-    def set_history_resync_callback(self, callback: Callable[[], None] | None) -> None:
+    def _set_history_resync_callback(self, callback: Callable[[], None] | None) -> None:
         """Register callback fired when skipped-replay reconnect needs a snapshot resync."""
         self._history_resync_callback = callback
 

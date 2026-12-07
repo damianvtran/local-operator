@@ -180,6 +180,9 @@ from local_operator.session.row_clip import (
 )
 from local_operator.session.runtime import registry
 from local_operator.session.runtime.inline_ui_egress import (
+    _MAX_SIDECAR_BYTES as _MAX_INLINE_UI_SIDECAR_BYTES,
+)
+from local_operator.session.runtime.inline_ui_egress import (
     InlineUiEvents,
     attach_journal_inline_ui,
     journal_inline_ui,
@@ -2910,11 +2913,11 @@ class DesktopSessionBridge:
                         if stale:
                             # Never publish a superseded off-loop build at a
                             # higher outer sequence: a stale ``cold: True``
-                            # replace must be dropped immediately once a newer
-                            # update or live rollover has landed. For a live
-                            # ``cold: False`` replace that raced a live delta,
-                            # rebuild briefly while still live, else drop.
-                            if cold_fields.get("cold") or cur_cold.get("cold"):
+                            # replace must be dropped immediately once a live
+                            # rollover has landed. When still cold (e.g. an
+                            # unrelated ``attention`` frame bumped ``sequence``)
+                            # or still live, rebuild briefly (bounded).
+                            if cold_fields.get("cold") and not cur_cold.get("cold"):
                                 break
                             continue
                         self.publish("frontend.replace", {"frontend": state, **cold_fields})
@@ -3083,7 +3086,7 @@ class DesktopSessionBridge:
             # delta the renderer discards — the frame is published here
             # instead, through the bridge's own outer cursor.
             remote.set_local_cwd_callback(lambda _cwd: self.publish_frontend_replace())
-            resync_setter = getattr(remote, "set_history_resync_callback", None)
+            resync_setter = getattr(remote, "_set_history_resync_callback", None)
             if callable(resync_setter):
                 resync_setter(self._request_all_resync)
             self.unsubscribers = [
@@ -5446,13 +5449,26 @@ class DesktopSessionBridge:
             if new_sidecar:
                 prev_sidecar = history.get("inline_ui")
                 if isinstance(prev_sidecar, Mapping):
-                    merged_by_msg = dict(prev_sidecar.get("by_message") or {})
-                    merged_by_msg.update(new_sidecar.get("by_message") or {})
-                    updated["inline_ui"] = {
-                        **prev_sidecar,
-                        **new_sidecar,
-                        "by_message": merged_by_msg,
+                    prev_msgs = prev_sidecar.get("messages")
+                    new_msgs = new_sidecar.get("messages")
+                    prev_ver = prev_sidecar.get("version", 1)
+                    new_ver = new_sidecar.get("version", prev_ver)
+                    if (
+                        not isinstance(prev_msgs, Mapping)
+                        or not isinstance(new_msgs, Mapping)
+                        or prev_ver != new_ver
+                    ):
+                        return None
+                    merged_sidecar = {
+                        "version": new_ver,
+                        "messages": {**prev_msgs, **new_msgs},
                     }
+                    if (
+                        len(json.dumps(merged_sidecar, separators=(",", ":")))
+                        > _MAX_INLINE_UI_SIDECAR_BYTES
+                    ):
+                        return None
+                    updated["inline_ui"] = merged_sidecar
                 else:
                     updated["inline_ui"] = new_sidecar
         return updated

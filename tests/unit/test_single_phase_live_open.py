@@ -1126,7 +1126,7 @@ async def test_b1_recover_runtime_skipped_replay_emits_only_bounded_suffix_not_f
         skip_local_history_replay=True,
     )
     resyncs: list[int] = []
-    viewer.set_history_resync_callback(lambda: resyncs.append(1))
+    viewer._set_history_resync_callback(lambda: resyncs.append(1))
     try:
         # Initial live bind captures plain watermark at end of the 20 existing rows.
         sync1 = _make_sync(sid, live_cursor="a-9")
@@ -1244,10 +1244,30 @@ async def test_b2_opening_cut_splice_filters_and_merges_inline_ui(
                 "cursor_missing": False,
                 "journal_order_state": "ready",
                 "journal_ordinals": {"u-0": 0, "a-0": 1},
-                "inline_ui": {"v": 1, "by_message": {"a-0": {"blocks": ["OLD"]}}},
             }
 
+            from local_operator.session.runtime.inline_ui_egress import (
+                attach_journal_inline_ui,
+            )
             from local_operator.session.transcript import TranscriptEntry
+
+            widget_old = (
+                'Old chart.\n\n```lop-ui\n{"type":"bar","title":"Old","data":[["A",1]]}\n```\nDone.'
+            )
+            widget_new = (
+                'New chart.\n\n```lop-ui\n{"type":"bar","title":"New","data":[["B",2]]}\n```\nEnd.'
+            )
+            prior_entry = TranscriptEntry(
+                id="a-0",
+                ts=2.0,
+                type="message",
+                payload={"role": "assistant", "content": [{"type": "text", "text": "prior"}]},
+                inline_ui_source_version=1,
+                inline_ui_source_blocks=((0, widget_old),),
+            )
+            attach_journal_inline_ui(base_history, [prior_entry])
+            assert set(base_history["inline_ui"]) == {"version", "messages"}
+            assert set(base_history["inline_ui"]["messages"]) == {"a-0"}
 
             # (b1) open_frame with supplements=False drops supplement_v1 custom rows.
             supp_entry = TranscriptEntry(
@@ -1261,13 +1281,8 @@ async def test_b2_opening_cut_splice_filters_and_merges_inline_ui(
                 ts=4.0,
                 type="message",
                 payload={"role": "assistant", "content": [{"type": "text", "text": "next"}]},
-            )
-            monkeypatch.setattr(
-                utils_mod,
-                "journal_inline_ui",
-                lambda entries, ids: (
-                    {"v": 1, "by_message": {"a-1": {"blocks": ["NEW"]}}} if "a-1" in ids else None
-                ),
+                inline_ui_source_version=1,
+                inline_ui_source_blocks=((0, widget_new),),
             )
             spliced = bridge._splice_appended_snapshot_entries(
                 base_history,
@@ -1282,10 +1297,32 @@ async def test_b2_opening_cut_splice_filters_and_merges_inline_ui(
             assert spliced is not None
             assert [r["id"] for r in spliced["entries"]] == ["u-0", "a-0", "a-1"]
             assert spliced["journal_order_state"] == "building"
-            # (c) inline_ui merges a-1 alongside preserved a-0!
-            assert set(spliced["inline_ui"]["by_message"]) == {"a-0", "a-1"}
-            assert spliced["inline_ui"]["by_message"]["a-0"] == {"blocks": ["OLD"]}
-            assert spliced["inline_ui"]["by_message"]["a-1"] == {"blocks": ["NEW"]}
+            # (c) real inline_ui {"version": 1, "messages": {...}} merges a-1 alongside a-0!
+            assert set(spliced["inline_ui"]) == {"version", "messages"}
+            assert spliced["inline_ui"]["version"] == 1
+            assert set(spliced["inline_ui"]["messages"]) == {"a-0", "a-1"}
+            assert (
+                spliced["inline_ui"]["messages"]["a-0"]
+                == base_history["inline_ui"]["messages"]["a-0"]
+            )
+            assert spliced["inline_ui"]["messages"]["a-1"]["widgets"]
+
+            # (c2) merged sidecar exceeding _MAX_SIDECAR_BYTES fails closed (None).
+            with monkeypatch.context() as mp:
+                mp.setattr(utils_mod, "_MAX_INLINE_UI_SIDECAR_BYTES", 64)
+                assert (
+                    bridge._splice_appended_snapshot_entries(
+                        base_history,
+                        [plain_entry],
+                        open_frame=True,
+                        condensed=False,
+                        hide_cross_session=False,
+                        supplements=False,
+                        diff_bindings=False,
+                        inline_ui=True,
+                    )
+                    is None
+                )
 
             # (b2) condensed + tool_call (e.g. cross-session send) fails closed (None).
             tc_entry = TranscriptEntry(
@@ -1441,6 +1478,33 @@ async def test_m2_run_settle_publish_drops_stale_cold_replace_after_live_rollove
             assert last_frame["type"] == "frontend.update"
             assert last_frame["payload"]["cold"] is False
             monkeypatch.setattr(remote, "_client", None)
+
+            # R2-m1: an unrelated attention bump while STILL cold retries and
+            # still publishes the honest cold-classified frontend.replace.
+            assert remote.is_cold
+            attempts = 0
+            entered2 = asyncio.Event()
+            release2 = asyncio.Event()
+
+            async def delayed_once(capture: Any) -> dict[str, Any]:
+                nonlocal attempts
+                attempts += 1
+                if attempts == 1:
+                    entered2.set()
+                    await release2.wait()
+                return await real_off_loop(capture)
+
+            monkeypatch.setattr(bridge, "_wire_state_off_loop", delayed_once)
+            bridge._schedule_settle_publish(remote, emit_replace=True)
+            await asyncio.wait_for(entered2.wait(), timeout=2.0)
+            bridge.publish("attention", {"kind": "background"})
+            release2.set()
+            assert bridge._settle_publish_task is not None
+            await asyncio.wait_for(bridge._settle_publish_task, timeout=2.0)
+            assert attempts == 2
+            final_frame = bridge.replay[-1][0]
+            assert final_frame["type"] == "frontend.replace"
+            assert final_frame["payload"]["cold"] is True
     finally:
         await pool.close()
 
