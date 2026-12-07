@@ -98,14 +98,18 @@ def registries(tmp_path: Path) -> tuple[AgentRegistry, TeamRegistry]:
 
 
 def _session(
-    tmp_path: Path, registries: tuple[AgentRegistry, TeamRegistry], *, directory: Path | None = None
+    tmp_path: Path,
+    registries: tuple[AgentRegistry, TeamRegistry],
+    *,
+    directory: Path | None = None,
+    stream: ScriptedStream | None = None,
 ) -> Session:
     """A session over ``tmp_path/sess`` — reopening one RESUMES it, which is
     exactly the shape both ``--resume <id>`` and the ``/resume`` picker build."""
     agents, teams = registries
     return Session(
         model=MODEL,
-        stream_fn=ScriptedStream([[]]),
+        stream_fn=stream if stream is not None else ScriptedStream([[]]),
         tools=[],
         transcript=Transcript(directory or tmp_path / "sess"),
         cwd=str(tmp_path),
@@ -999,7 +1003,10 @@ def test_reauthorize_binding_blocks_grandfathering(tmp_path, registries):
 async def test_cold_unbound_team_refuses_with_vetted_copy(tmp_path, registries, team):
     import asyncio
 
-    from local_operator.network.move_team import LOCAL_BINDING_NAME, require_replica_reauthorization
+    from local_operator.network.move_team import (
+        LOCAL_BINDING_NAME,
+        require_replica_reauthorization,
+    )
     from local_operator.session.errors import AttachmentUnavailable
     from local_operator.session.runtime.serving import ServingSessionHandle
 
@@ -1007,7 +1014,8 @@ async def test_cold_unbound_team_refuses_with_vetted_copy(tmp_path, registries, 
     require_replica_reauthorization(directory)
     journal = directory / LOCAL_BINDING_NAME
     before = journal.read_bytes()
-    resumed = _session(tmp_path, registries, directory=directory)
+    stream = ScriptedStream([[]])
+    resumed = _session(tmp_path, registries, directory=directory, stream=stream)
     handle = ServingSessionHandle(
         resumed, asyncio.get_running_loop(), cwd=str(tmp_path), config_dir=tmp_path
     )
@@ -1026,7 +1034,7 @@ async def test_cold_unbound_team_refuses_with_vetted_copy(tmp_path, registries, 
             await handle.prompt("not admitted", owner_typed=True)
         assert refusal.value.code == "unresolved_attachment"
         assert str(refusal.value) == (typed if team == "lopdev" else str(AttachmentUnavailable()))
-        assert not resumed._stream_fn.requests
+        assert not stream.requests
         assert resumed.transcript.entries() == entries
         assert handle.subagent_counts() == children
         assert journal.read_bytes() == before
@@ -1611,7 +1619,8 @@ async def test_bound_team_restore_reason(tmp_path, registries, monkeypatch, case
     team = teams.save_team(
         _team("lopdev").model_copy(update={"members": [TeamMember(role="auditor")]})
     )
-    source = _session(tmp_path, registries)
+    stream = ScriptedStream([[]])
+    source = _session(tmp_path, registries, stream=stream)
     source.attach_team(teams.get_team_by_name("lopdev"))
     directory = tmp_path / "sess"
     journal = directory / LOCAL_BINDING_NAME
@@ -1671,7 +1680,7 @@ async def test_bound_team_restore_reason(tmp_path, registries, monkeypatch, case
             source.attach_team(resolved, _verified_bound=True)
         assert raised.value.restore_reason == reason
         assert (journal.read_bytes() if journal.exists() else None) == before
-        assert not source._stream_fn.requests
+        assert not stream.requests
         assert source.active_team_name == "lopdev", "a refusal did not invent a warm detach"
     finally:
         await source.dispose()
@@ -1695,7 +1704,8 @@ async def test_changed_team_owner_refusal_does_not_dispatch(tmp_path, registries
     await source.dispose()
     teams.save_team(original.model_copy(update={"members": []}))
 
-    resumed = _session(tmp_path, registries)
+    stream = ScriptedStream([[]])
+    resumed = _session(tmp_path, registries, stream=stream)
     journal = tmp_path / "sess" / LOCAL_BINDING_NAME
     before = journal.read_bytes()
     handle = ServingSessionHandle(
@@ -1716,7 +1726,7 @@ async def test_changed_team_owner_refusal_does_not_dispatch(tmp_path, registries
         assert str(refusal.value) == expected
         assert refusal.value.code == "unresolved_attachment"
         assert str(admission_error(refusal.value.code)) == str(AttachmentUnavailable())
-        assert not resumed._stream_fn.requests
+        assert not stream.requests
         assert resumed.transcript.entries() == entries
         assert handle.subagent_counts() == children
         assert journal.read_bytes() == before

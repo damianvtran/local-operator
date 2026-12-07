@@ -129,7 +129,7 @@ from local_operator.session.delta_merge import (
     mergeable_delta_key,
     mergeable_snapshot_key,
 )
-from local_operator.session.errors import MoveIndeterminate
+from local_operator.session.errors import TEAM_RESTORE_NOTICE_CODES, MoveIndeterminate
 from local_operator.session.frontend_state import (
     FrontendSync,
     FrontendUpdate,
@@ -3717,8 +3717,8 @@ class DesktopSessionBridge:
     def publish(self, kind: str, payload: dict[str, Any], *, replay: bool = True) -> None:
         """Put one frame on every live subscriber, and normally into replay.
 
-        ``replay=False`` publishes LIVE ONLY. It exists for the ``notification``
-        frame, whose whole value is timeliness: replaying it on reconnect toasts
+        ``replay=False`` publishes LIVE ONLY. For example, the ``notification``
+        frame's whole value is timeliness: replaying it on reconnect toasts
         the user about a turn that finished while their laptop lid was shut,
         possibly hours later. The durable signal for "you missed something" is
         not lost — the ``attention`` frame and the sidebar's unseen mark both
@@ -4002,7 +4002,12 @@ class DesktopSessionBridge:
                             msg_row["invocation_start"] = True
         else:
             payload = event.model_dump(mode="json")
-        self.publish("event", payload)
+        # Same-session subscribers see the refusal live, but a later cursor
+        # must not recover it from a warm bridge without a fresh owner check.
+        team_restore = (
+            payload.get("type") == "notice" and payload.get("code") in TEAM_RESTORE_NOTICE_CODES
+        )
+        self.publish("event", payload, replay=not team_restore)
 
     @property
     def watched_trajectory_jobs(self) -> frozenset[str]:

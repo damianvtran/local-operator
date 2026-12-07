@@ -8782,8 +8782,12 @@ class RuntimeServer:
             return
         from local_operator.harness.types import NoticeEvent
         from local_operator.i18n.messages import render_resolved
+        from local_operator.session.errors import TEAM_RESTORE_NOTICE_CODES
         from local_operator.session.placement import read_stamp
 
+        # Only send codes that the mesh pump and desktop bridge recognize.
+        if copy.code not in TEAM_RESTORE_NOTICE_CODES:
+            return
         text = render_resolved(copy)
         if text == conn.attachment_restore_notice:
             return
@@ -8796,7 +8800,7 @@ class RuntimeServer:
             return
         if stamp.network_id and stamp.network_id != conn.peer.get("network_id"):
             return
-        event = NoticeEvent(text=text, kind="warning")
+        event = NoticeEvent(text=text, code=copy.code, params=dict(copy.params), kind="warning")
         self._enqueue_client_frame(conn, {"op": "event", "data": event.model_dump(mode="json")})
         conn.attachment_restore_notice = text
 

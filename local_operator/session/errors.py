@@ -22,6 +22,15 @@ if TYPE_CHECKING:
     from local_operator.i18n.messages import Msg
 
 
+# The catalogue ids emitted for a placed team's prompt refusal. Match the typed
+# notice, never its translated prose or a capability claimed by the viewer.
+TEAM_RESTORE_NOTICE_CODES = (
+    "session.attachment.team_authority_missing",
+    "session.attachment.team_definition_changed",
+    "session.attachment.team_definition_missing",
+)
+
+
 class AttachmentUnavailable(ValueError):
     code = "unresolved_attachment"
 

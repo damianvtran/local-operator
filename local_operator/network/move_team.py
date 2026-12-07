@@ -688,7 +688,8 @@ def _restore_record_shape(expected: Any) -> bool:
 def _verify_name(name: str, expected: Any, team: Team | None) -> Team:
     if not isinstance(expected, dict) or "delegation" not in expected:
         raise TeamIdentityRefused(
-            name, "recorded authority is unavailable; re-attach via /team",
+            name,
+            "recorded authority is unavailable; re-attach via /team",
             restore_reason="team_authority_missing",
         )
     expected_name = expected.get("name")
@@ -962,7 +963,8 @@ def _compare(
     name = actual["name"]
     if not isinstance(expected, dict) or not isinstance(expected.get("delegation"), dict):
         raise TeamIdentityRefused(
-            name, "recorded authority is unavailable; re-attach via /team",
+            name,
+            "recorded authority is unavailable; re-attach via /team",
             restore_reason="team_authority_missing" if local else None,
         )
 
@@ -993,7 +995,8 @@ def _compare(
         allowed = old.get(key)
         if not isinstance(allowed, dict) or set(allowed) != set(new[key]):
             raise TeamIdentityRefused(
-                name, "recorded delegation does not match; re-attach via /team",
+                name,
+                "recorded delegation does not match; re-attach via /team",
                 restore_reason=revision_reason(),
             )
         for slot, candidate in new[key].items():
@@ -2878,7 +2881,11 @@ def bind_runtime_authority(
     except _DefinitionNotLoaded as missing:
         missing.binding = expected
         if restoring:
-            if not _restore_record_shape(expected) or expected.get("id") != team.id:
+            if (
+                not isinstance(expected, dict)
+                or not _restore_record_shape(expected)
+                or expected.get("id") != team.id
+            ):
                 missing.restore_reason = "team_authority_missing"
             elif teams is not None:
                 missing.restore_reason = "team_definition_missing"
