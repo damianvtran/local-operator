@@ -26,12 +26,17 @@ import json
 import os
 import re
 import stat
+from collections.abc import Mapping
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 #: The shipped root. Tests monkeypatch it to point at fixture trees; the route
 #: and the runtime always go through the module attribute so that stays true.
 _CATALOGUES = Path(__file__).with_name("catalogues")
+#: Frozen import-time reference to the shipped catalogue directory so unpatched
+#: ``site-packages`` installs can serve validated cache hits with zero stats.
+_SHIPPED_CATALOGUES = _CATALOGUES
 
 #: Conservative component grammar for a locale or a namespace: letters, digits,
 #: dot, dash, underscore — and it must START with a letter or digit, so `.`,
@@ -330,6 +335,11 @@ def catalogue_root() -> Path:
     return _CATALOGUES
 
 
+#: Frozen import-time reference to :func:`catalogue_root` so monkeypatching the
+#: helper immediately restores per-call stat validation.
+_DEFAULT_CATALOGUE_ROOT = catalogue_root
+
+
 def _component(value: str, kind: str) -> str:
     if not _COMPONENT_RE.match(value):
         raise CatalogueNotFound(f"{kind} {value!r} is not a valid catalogue name")
@@ -420,7 +430,25 @@ _CatalogueStamp = tuple[int, int, int, int, int, int, int, int]
 #: 3. Capped at ``_CATALOGUE_CACHE_MAX`` so long-lived test workers cycling
 #:    through hundreds of temporary catalogue roots cannot grow unbounded.
 _CATALOGUE_CACHE_MAX = 2048
-_CATALOGUE_CACHE: dict[tuple[str, str, str], tuple[_CatalogueStamp, dict[str, str]]] = {}
+_CATALOGUE_CACHE: dict[
+    tuple[str, str, str], tuple[_CatalogueStamp, dict[str, str], Mapping[str, str]]
+] = {}
+
+
+def _is_immutable_shipped_root(root: Path) -> bool:
+    """Whether ``root`` is the unpatched wheel-installed catalogue directory.
+
+    Wheel installs under ``site-packages`` are read-only for the lifetime of a
+    process, so once a regular non-symlink catalogue file has been verified and
+    cached, subsequent reads skip ``_direct_catalogue_stamp``'s 3 stat/lstat
+    syscalls. Overridden, monkeypatched, or editable-checkout roots keep
+    per-call stat validation so hot-reload and symlink tests stay immediate.
+    """
+    return (
+        catalogue_root is _DEFAULT_CATALOGUE_ROOT
+        and root == _SHIPPED_CATALOGUES
+        and "site-packages" in root.parts
+    )
 
 
 def _direct_catalogue_stamp(root: Path, locale_dir: Path, raw_path: Path) -> _CatalogueStamp | None:
@@ -487,6 +515,48 @@ def _parse_catalogue(locale: str, namespace: str, raw: bytes) -> dict[str, str]:
     return data
 
 
+def _load_catalogue_entry(locale: str, namespace: str) -> tuple[dict[str, str], Mapping[str, str]]:
+    """Return ``(backing_dict, read_only_view)`` for one validated catalogue."""
+    if catalogue_bytes is not _DEFAULT_CATALOGUE_BYTES:
+        parsed = _parse_catalogue(locale, namespace, catalogue_bytes(locale, namespace))
+        return parsed, MappingProxyType(parsed)
+
+    safe_locale = _component(locale, "locale")
+    safe_namespace = _component(namespace, "namespace")
+    root = catalogue_root()
+    cache_key = (str(root), safe_locale, safe_namespace)
+    immutable = _is_immutable_shipped_root(root)
+    if immutable:
+        cached = _CATALOGUE_CACHE.get(cache_key)
+        if cached is not None:
+            return cached[1], cached[2]
+
+    locale_dir = root / safe_locale
+    raw_path = locale_dir / f"{safe_namespace}.json"
+    stamp = _direct_catalogue_stamp(root, locale_dir, raw_path)
+    if stamp is not None and not immutable:
+        cached = _CATALOGUE_CACHE.get(cache_key)
+        if cached is not None and cached[0] == stamp:
+            return cached[1], cached[2]
+    _CATALOGUE_CACHE.pop(cache_key, None)
+
+    path = _path(safe_locale, safe_namespace)
+    if not path.is_file():
+        raise CatalogueNotFound(f"no catalogue for {locale}/{namespace}")
+    data = _parse_catalogue(locale, namespace, path.read_bytes())
+    view: Mapping[str, str] = MappingProxyType(data)
+    if stamp is not None and _direct_catalogue_stamp(root, locale_dir, raw_path) == stamp:
+        if len(_CATALOGUE_CACHE) >= _CATALOGUE_CACHE_MAX:
+            _CATALOGUE_CACHE.clear()
+        _CATALOGUE_CACHE[cache_key] = (stamp, data, view)
+    return data, view
+
+
+def _load_catalogue_view(locale: str, namespace: str) -> Mapping[str, str]:
+    """Internal read-only view of one cached catalogue (no per-call ``.copy()``)."""
+    return _load_catalogue_entry(locale, namespace)[1]
+
+
 def load_catalogue(locale: str, namespace: str) -> dict[str, str]:
     """Parse one catalogue into a message map, validating its shape.
 
@@ -501,35 +571,19 @@ def load_catalogue(locale: str, namespace: str) -> dict[str, str]:
     validated against the logical path's ``(root, locale_dir, file)`` stat
     stamp so repeated lookups skip redundant ``Path.resolve()`` walks and JSON
     decoding while staying coherent across test monkeypatches, in-place edits,
-    deletions, and symlink swaps. Symlinked entries bypass caching and run
-    :func:`_path` fresh. A shallow copy is returned so callers cannot mutate
-    the cached map.
+    deletions, and symlink swaps. Unpatched wheel installs under
+    ``site-packages`` skip per-hit stat revalidation after the first verified
+    non-symlink load (cleared by :func:`clear_catalogue_cache`). Symlinked
+    entries bypass caching and run :func:`_path` fresh. A shallow copy is
+    returned so callers cannot mutate the cached map.
     """
-    if catalogue_bytes is not _DEFAULT_CATALOGUE_BYTES:
-        return _parse_catalogue(locale, namespace, catalogue_bytes(locale, namespace))
+    return _load_catalogue_entry(locale, namespace)[0].copy()
 
-    safe_locale = _component(locale, "locale")
-    safe_namespace = _component(namespace, "namespace")
-    root = catalogue_root()
-    locale_dir = root / safe_locale
-    raw_path = locale_dir / f"{safe_namespace}.json"
-    cache_key = (str(root), safe_locale, safe_namespace)
-    stamp = _direct_catalogue_stamp(root, locale_dir, raw_path)
-    if stamp is not None:
-        cached = _CATALOGUE_CACHE.get(cache_key)
-        if cached is not None and cached[0] == stamp:
-            return cached[1].copy()
-    _CATALOGUE_CACHE.pop(cache_key, None)
 
-    path = _path(safe_locale, safe_namespace)
-    if not path.is_file():
-        raise CatalogueNotFound(f"no catalogue for {locale}/{namespace}")
-    data = _parse_catalogue(locale, namespace, path.read_bytes())
-    if stamp is not None and _direct_catalogue_stamp(root, locale_dir, raw_path) == stamp:
-        if len(_CATALOGUE_CACHE) >= _CATALOGUE_CACHE_MAX:
-            _CATALOGUE_CACHE.clear()
-        _CATALOGUE_CACHE[cache_key] = (stamp, data)
-    return data.copy()
+#: Reference to the unpatched loader so ``i18n.messages`` can use the zero-copy
+#: :func:`_load_catalogue_view` fast path while still honouring tests that
+#: monkeypatch :func:`load_catalogue`.
+_DEFAULT_LOAD_CATALOGUE = load_catalogue
 
 
 def wire_namespaces(locale: str) -> tuple[str, ...]:

@@ -40,6 +40,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+import weakref
 from pathlib import Path
 from typing import Annotated, Any, Mapping
 
@@ -75,6 +76,27 @@ SessionID = Annotated[str, PathParam(pattern=r"^[a-f0-9]{12}$")]
 #: reference is held here on purpose — a bare ``create_task`` has only a weak referent and
 #: can be collected mid-flight (the pattern ``transcript_index.start_refresh`` uses).
 _IN_FLIGHT: dict[tuple[str, str], asyncio.Task[Any]] = {}
+#: Tracks which in-flight tasks were started with ``force=True`` so a forced
+#: ``POST .../refresh`` waits for a non-force scan and runs one forced scan
+#: instead of running two scans for the same session concurrently.
+_IN_FLIGHT_FORCE: dict[tuple[str, str], bool] = {}
+#: Cross-session scan concurrency cap, lazily bound per running event loop so a
+#: burst of cold GETs/POSTs across many tabs cannot flood the default executor.
+_SCAN_CONCURRENCY = 2
+_SCAN_SEMAPHORES: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _scan_semaphore() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    sem = _SCAN_SEMAPHORES.get(loop)
+    if sem is None:
+        sem = asyncio.Semaphore(_SCAN_CONCURRENCY)
+        _SCAN_SEMAPHORES[loop] = sem
+    return sem
+
+
 #: Single-flight background fetch-plan/schedule kicks, keyed by ``(config_dir, session_id)``.
 _FETCH_KICKS: dict[tuple[str, str], asyncio.Task[Any]] = {}
 #: Maximum attention rows returned on ``?summary_only=1`` (keeps closed-drawer
@@ -442,30 +464,45 @@ def _context_cwd(config_dir: Path, session_id: str, session_dir: Path) -> str:
     return ledger.session_cwd(config_dir, session_id) or str(session_dir)
 
 
-def _start_scan(config_dir: Path, session_dir: Path, session_id: str, *, force: bool) -> None:
-    """Start (or join) the single-flight background scan for one session. Never raises."""
+def _ensure_scan_task(
+    config_dir: Path, session_dir: Path, session_id: str, *, force: bool
+) -> asyncio.Task[bool] | None:
+    """Return the active single-flight scan task for this session, starting one if idle."""
     key = (str(config_dir), session_id)
     existing = _IN_FLIGHT.get(key)
     if existing is not None and not existing.done():
-        return
+        return existing
 
-    async def _run() -> None:
+    async def _run() -> bool:
         try:
-            context = await load_context_async(_context_cwd(config_dir, session_id, session_dir))
-            await ledger.refresh_async(
-                config_dir, session_id, session_dir, context=context, force=force
-            )
+            cwd = await asyncio.to_thread(_context_cwd, config_dir, session_id, session_dir)
+            context = await load_context_async(cwd)
+            async with _scan_semaphore():
+                await ledger.refresh_async(
+                    config_dir, session_id, session_dir, context=context, force=force
+                )
+            return True
         except Exception:  # noqa: BLE001 - a failed scan leaves the last answer standing
             logger.warning("code-request scan failed for %s", session_id, exc_info=True)
+            return False
         finally:
-            _IN_FLIGHT.pop(key, None)
+            if _IN_FLIGHT.get(key) is asyncio.current_task():
+                _IN_FLIGHT.pop(key, None)
+                _IN_FLIGHT_FORCE.pop(key, None)
 
     try:
-        _IN_FLIGHT[key] = asyncio.get_running_loop().create_task(
-            _run(), name=f"code-requests:{session_id}"
-        )
+        task = asyncio.get_running_loop().create_task(_run(), name=f"code-requests:{session_id}")
     except RuntimeError:  # no running loop: nothing to schedule on, and that is fine
         logger.debug("no event loop to schedule a code-request scan on")
+        return None
+    _IN_FLIGHT[key] = task
+    _IN_FLIGHT_FORCE[key] = force
+    return task
+
+
+def _start_scan(config_dir: Path, session_dir: Path, session_id: str, *, force: bool) -> None:
+    """Start (or join) the single-flight background scan for one session. Never raises."""
+    _ensure_scan_task(config_dir, session_dir, session_id, force=force)
 
 
 @router.get(
@@ -492,7 +529,7 @@ async def code_requests(
     the full response unchanged.
     """
     config_dir = _config_dir(request)
-    if not _session_exists(config_dir, session_id):
+    if not await asyncio.to_thread(_session_exists, config_dir, session_id):
         raise HTTPException(
             404,
             _wd.session_not_found(session_id=session_id).envelope(code="session_not_found"),
@@ -583,19 +620,31 @@ async def code_requests_refresh(session_id: SessionID, body: RefreshBody, reques
     link-only, and the list says so per row.
     """
     config_dir = _config_dir(request)
-    if not _session_exists(config_dir, session_id):
+    if not await asyncio.to_thread(_session_exists, config_dir, session_id):
         raise HTTPException(
             404,
             _wd.session_not_found(session_id=session_id).envelope(code="session_not_found"),
         )
     session_dir = _session_dir(config_dir, session_id)
     started_at = time.time()
+    key = (str(config_dir), session_id)
     try:
-        context = await load_context_async(_context_cwd(config_dir, session_id, session_dir))
-        await ledger.refresh_async(
-            config_dir, session_id, session_dir, context=context, force=body.force
-        )
-        scanned = True
+        existing = _IN_FLIGHT.get(key)
+        if (
+            existing is not None
+            and not existing.done()
+            and body.force
+            and not _IN_FLIGHT_FORCE.get(key)
+        ):
+            # Let the running non-force scan finish before running a forced one
+            # so two scans for the same session never overlap.
+            await asyncio.shield(existing)
+        task = _ensure_scan_task(config_dir, session_dir, session_id, force=body.force)
+        if task is None:
+            scanned = False
+        else:
+            result = await asyncio.shield(task)
+            scanned = bool(result) if isinstance(result, bool) else True
     except Exception:  # noqa: BLE001 - the receipt reports the attempt, never a traceback
         logger.warning("code-request refresh failed for %s", session_id, exc_info=True)
         scanned = False

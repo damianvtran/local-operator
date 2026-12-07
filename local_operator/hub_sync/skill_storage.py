@@ -10,6 +10,7 @@ and preserves unexpected edits instead of restoring a stale snapshot.
 
 from __future__ import annotations
 
+import contextvars
 import json
 import logging
 import os
@@ -1599,6 +1600,11 @@ class ManagedSkillStorage:
         self.journal.transition(transaction, "blocked", error_class="local-concurrent-edit")
 
 
+_ACTIVE_MANAGED_READS: contextvars.ContextVar[frozenset[str]] = contextvars.ContextVar(
+    "hub_sync_active_managed_skill_reads", default=frozenset()
+)
+
+
 @contextmanager
 def managed_skill_read(config_dir: Path) -> Iterator[None]:
     """A consistent owned-root discovery/body/reference read, with crash recovery.
@@ -1608,6 +1614,14 @@ def managed_skill_read(config_dir: Path) -> Iterator[None]:
     A live preparation is skipped by its nonblocking kernel lease; swaps happen
     under this same short root lock, not under slow staging/model work.
     """
+    cfg_key = os.fspath(config_dir.resolve()) if config_dir.exists() else os.fspath(config_dir)
+    active = _ACTIVE_MANAGED_READS.get()
+    if cfg_key in active:
+        # Re-entrant inside an outer ``managed_skill_read`` (e.g. a single
+        # ``discover_skills`` + ``roots_fingerprint`` pass): lock and recovery
+        # already ran once for this scope.
+        yield
+        return
     storage = ManagedSkillStorage(config_dir)
     # A bundle install shares this journal and this managed root. Recovery must
     # therefore settle BOTH adapters before a reader sees the root: a crashed
@@ -1623,6 +1637,27 @@ def managed_skill_read(config_dir: Path) -> Iterator[None]:
         yield
         return
     with config_write_lock(config_dir):
-        storage.recover()
-        bundles.recover()
-        yield
+        doc_default = type(storage).recover is ManagedSkillStorage.recover
+        bundle_default = type(bundles).recover is ManagedBundleStorage.recover
+        if doc_default and bundle_default:
+            # Share one ``pending(kind="skill")`` scan across both adapters.
+            pending_skills = storage.journal.pending(kind="skill")
+            has_doc = any(
+                tx.payload.get("adapter") in ("managed-skill", "managed-skill-adopt")
+                for tx in pending_skills
+            )
+            has_bundle = any(tx.payload.get("adapter") == bundles.ADAPTER for tx in pending_skills)
+            if has_doc:
+                storage.recover()
+            if has_bundle:
+                bundles.recover()
+            else:
+                bundles._cleanup_stages()
+        else:
+            storage.recover()
+            bundles.recover()
+        token = _ACTIVE_MANAGED_READS.set(active | {cfg_key})
+        try:
+            yield
+        finally:
+            _ACTIVE_MANAGED_READS.reset(token)

@@ -1410,6 +1410,27 @@ _STAGED_GRACE_S = 3600.0
 _ParseMemo = tuple[tuple[int, int, int], Any, "dict[str, Any] | None", dict[str, Any]]
 _PARSED: "OrderedDict[str, _ParseMemo]" = OrderedDict()
 _PARSED_SESSIONS = 4
+#: Approximate in-memory byte budget for ``_PARSED`` (always keeps at least 1
+#: entry so a single large active session still hits memo).
+_PARSED_MAX_BYTES = 128 * 1024 * 1024
+_PARSED_SIZES: dict[str, int] = {}
+_PARSED_BYTES = 0
+
+
+def _estimate_index_bytes(index: "TranscriptIndex") -> int:
+    """Cheap O(1) resident memory weight estimate for one ``TranscriptIndex``."""
+    return max(
+        1024,
+        len(index.journal_rows) * 160
+        + len(index.journal_ranges) * 128
+        + len(index.messages) * 320
+        + len(index.runs) * 512
+        + len(index.condensed_runs) * 512
+        + len(index.checkpoints) * 256
+        + len(index.source_projection_facts) * 256,
+    )
+
+
 _PARSED_LOCK = threading.Lock()
 
 
@@ -2023,11 +2044,22 @@ def _remember_parse(
     store = raw.get("store") if isinstance(raw.get("store"), dict) else None
     if store is not None:
         small["store"] = store
+    global _PARSED_BYTES
+    path_key = str(path)
+    est_bytes = _estimate_index_bytes(index)
     with _PARSED_LOCK:
-        _PARSED[str(path)] = (identity, _detached(index, identity), store, small)
-        _PARSED.move_to_end(str(path))
-        while len(_PARSED) > _PARSED_SESSIONS:
-            _PARSED.popitem(last=False)
+        prev_size = _PARSED_SIZES.pop(path_key, 0)
+        _PARSED_BYTES = max(0, _PARSED_BYTES - prev_size)
+        _PARSED[path_key] = (identity, _detached(index, identity), store, small)
+        _PARSED_SIZES[path_key] = est_bytes
+        _PARSED_BYTES += est_bytes
+        _PARSED.move_to_end(path_key)
+        while len(_PARSED) > _PARSED_SESSIONS or (
+            len(_PARSED) > 1 and _PARSED_BYTES > _PARSED_MAX_BYTES
+        ):
+            evicted_key, _ = _PARSED.popitem(last=False)
+            evicted_size = _PARSED_SIZES.pop(evicted_key, 0)
+            _PARSED_BYTES = max(0, _PARSED_BYTES - evicted_size)
 
 
 @contextmanager
@@ -5385,6 +5417,11 @@ def probe_index(config_dir: str | Path, session_id: str) -> IndexProbe:
 #: ``_join_across_loops`` instead of touching that loop's task directly.
 _IN_FLIGHT: dict[tuple[str, str], tuple[asyncio.AbstractEventLoop, "asyncio.Task[Any]"]] = {}
 _RESIDENT: "OrderedDict[tuple[str, str], TranscriptIndex]" = OrderedDict()
+#: Approximate in-memory byte budget for ``_RESIDENT`` (always keeps at least 1
+#: entry so single-session fast hits continue to work).
+_RESIDENT_MAX_BYTES = 128 * 1024 * 1024
+_RESIDENT_SIZES: dict[tuple[str, str], int] = {}
+_RESIDENT_BYTES = 0
 #: The latest cross-loop proxy per session, with the JOINER's loop, so
 #: :func:`in_flight_refresh` on that loop can find a build another loop owns.
 #: Same loop-only rule as ``_IN_FLIGHT``; each entry drops itself on settle.
@@ -5840,18 +5877,60 @@ def _defer_for_paint(config_dir: str | Path, session_id: str) -> asyncio.Event |
     return entry[1]
 
 
+def _active_other_paint_events(
+    exclude_key: tuple[str, str], loop: asyncio.AbstractEventLoop
+) -> list[asyncio.Event]:
+    """Fresh paint-release events held by OTHER sessions on ``loop``."""
+    now = time.monotonic()
+    events: list[asyncio.Event] = []
+    for other_key, count in list(_PAINT_HOLDS.items()):
+        if other_key == exclude_key or count <= 0:
+            continue
+        since = _PAINT_HOLD_SINCE.get(other_key)
+        if since is None or now - since > _YIELD_HOLD_STALE_S:
+            continue
+        entry = _PAINT_RELEASED.get(other_key)
+        if entry is not None and entry[0] is loop and not entry[1].is_set():
+            events.append(entry[1])
+    return events
+
+
+def _is_unpayable_refresh(config_dir: str | Path, session_id: str) -> bool:
+    journal = _stat_or_none(_journal_path(config_dir, session_id))
+    if journal is None:
+        return False
+    has_previous, rederive, hydration = _paint_refresh_cost(config_dir, session_id, journal)
+    return not scan_payable_in_budget(
+        journal.st_size,
+        has_previous=has_previous,
+        rederive_bytes=rederive,
+        hydration_bytes=hydration,
+        wait_s=_FIRST_PAINT_WAIT_S,
+    )
+
+
 def _remember(key: tuple[str, str], index: TranscriptIndex, cache_mtime: float | None) -> None:
     """Keep a just-built index resident (loop thread only), with the cache
     file's mtime it must still match to be served from here."""
+    global _RESIDENT_BYTES
+    prev_size = _RESIDENT_SIZES.pop(key, 0)
+    _RESIDENT_BYTES = max(0, _RESIDENT_BYTES - prev_size)
+    est_bytes = _estimate_index_bytes(index)
     _RESIDENT[key] = index
+    _RESIDENT_SIZES[key] = est_bytes
+    _RESIDENT_BYTES += est_bytes
     _RESIDENT.move_to_end(key)
     if cache_mtime is None:
         _RESIDENT_STAMP.pop(key, None)
     else:
         _RESIDENT_STAMP[key] = cache_mtime
-    while len(_RESIDENT) > _RESIDENT_SESSIONS:
+    while len(_RESIDENT) > _RESIDENT_SESSIONS or (
+        len(_RESIDENT) > 1 and _RESIDENT_BYTES > _RESIDENT_MAX_BYTES
+    ):
         old_key, _entry = _RESIDENT.popitem(last=False)
         _RESIDENT_STAMP.pop(old_key, None)
+        old_size = _RESIDENT_SIZES.pop(old_key, 0)
+        _RESIDENT_BYTES = max(0, _RESIDENT_BYTES - old_size)
 
 
 def resident(config_dir: str | Path, session_id: str) -> TranscriptIndex | None:
@@ -6309,6 +6388,25 @@ def start_refresh(config_dir: str | Path, session_id: str) -> "tuple[asyncio.Tas
                 )
             finally:
                 _DEFERRED.discard(key)
+        # Global cross-session paint yield BEFORE entering ``refresh_index``
+        # (so tab 1's whole-index ``json.loads`` cannot GIL-starve tabs 2-6
+        # while they hold fresh paint holds). Bounded by ``_YIELD_BUDGET_S`` and
+        # intentionally excluded from ``_DEFERRED`` so ``refresh_deferred``
+        # continues to report only the session's own paint hold.
+        running_loop = asyncio.get_running_loop()
+        if _PAINT_HOLDS and (hold is not None or _is_unpayable_refresh(config_dir, session_id)):
+            budget_end = time.monotonic() + _YIELD_BUDGET_S
+            while True:
+                other_events = _active_other_paint_events(key, running_loop)
+                if not other_events:
+                    break
+                remaining = budget_end - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    await asyncio.wait_for(other_events[0].wait(), remaining)
+                except asyncio.TimeoutError:
+                    break
         if open_trace.enabled():
             # The evidence row for the paint hold: its timestamp against the
             # route's ``a.wire.frame kind=snapshot`` row says whether the scan
@@ -6319,7 +6417,12 @@ def start_refresh(config_dir: str | Path, session_id: str) -> "tuple[asyncio.Tas
         # (which tests and callers substitute) stays two-argument.
         _YIELD_TO.set(_yield_to_other_opens(key, config_dir, session_id))
         _PREVIOUS_INDEX.set(previous_index)
-        result = await asyncio.to_thread(refresh_index, config_dir, session_id)
+        try:
+            result = await asyncio.to_thread(refresh_index, config_dir, session_id)
+        finally:
+            # Drop the strong reference immediately once the worker finishes
+            # instead of keeping a prior multi-MB TranscriptIndex pinned.
+            _PREVIOUS_INDEX.set(None)
         if result is not None:
             from local_operator.session import index_read_model
 
@@ -6641,12 +6744,17 @@ def _reset_for_tests() -> None:
     :data:`_RESIDENT_SESSIONS` entries alive across them, so a suite must be
     able to start clean.
     """
+    global _PARSED_BYTES, _RESIDENT_BYTES
     _IN_FLIGHT.clear()
     _JOINED.clear()
     _RESIDENT.clear()
+    _RESIDENT_SIZES.clear()
+    _RESIDENT_BYTES = 0
     _RESIDENT_STAMP.clear()
     with _PARSED_LOCK:
         _PARSED.clear()
+        _PARSED_SIZES.clear()
+        _PARSED_BYTES = 0
     _FAILURES.clear()
     _PAINT_HOLDS.clear()
     _PAINT_HOLD_SINCE.clear()

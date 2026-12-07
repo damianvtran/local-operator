@@ -272,7 +272,7 @@ def _write_json(path: Path, payload: Mapping[str, Any]) -> bool:
         return False
 
 
-_JSON_CACHE_MAX = 64
+_JSON_CACHE_MAX = 512
 _JSON_CACHE: dict[str, tuple[tuple[int, int, int], dict[str, Any]]] = {}
 _JSON_CACHE_LOCK = threading.Lock()
 

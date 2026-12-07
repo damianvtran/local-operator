@@ -444,10 +444,22 @@ class SharedProjectRegistry:
             # Clear the invalidation flag BEFORE reading disk so a concurrent
             # mutation arriving mid-reload re-sets it and triggers a follow-up
             # refresh rather than being lost.
+            was_invalidated = self._invalidated
             self._invalidated = False
             dir_mtime = self._dir_mtime()
             row_sigs = self._scan_row_sigs()
             max_rows = int(getattr(projects_mod, "_MAX_ROWS", 0))
+            if (
+                not was_invalidated
+                and getattr(self._registry, "_load_error", None) is None
+                and dir_mtime == self._snapshot[1]
+                and max_rows == self._snapshot_max_rows
+                and row_sigs == self._row_sigs
+            ):
+                # Nothing on disk changed (including st_ctime_ns for chmod repairs):
+                # advance the refresh clock without forcing ProjectRegistry.refresh().
+                self._snapshot = (self._snapshot[0], dir_mtime, time.monotonic())
+                return
             try:
                 # ``refresh`` is the registry's forced reload; its stat-keyed
                 # row cache re-parses only files whose (mtime, ctime, size,

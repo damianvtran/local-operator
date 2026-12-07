@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import dataclasses
 import hashlib
 import json
@@ -1262,6 +1264,66 @@ async def session_report(
     return reply({"data": await run_interactive(request.app, read_report)})
 
 
+_SKILLS_CACHE_MAX = 16
+#: Bounded cache of projected skill catalogues keyed by
+#: ``(roots_key, cfg_key, ecosystem_key, fingerprint, links_sig)``.
+#: Stores ``(discovered, warnings, version, rows, links, tree_sigs)`` where
+#: ``tree_sigs`` validates every file inside each skill directory so edits to
+#: reference files (not just ``SKILL.md``) invalidate immediately.
+_SKILLS_CATALOGUE_CACHE: "OrderedDict[tuple[Any, ...], tuple[Any, ...]]" = OrderedDict()
+#: Bounded cache of ``(discovered, warnings, version)`` keyed by
+#: ``(roots_key, cfg_key, fingerprint)`` so link or reference-file edits skip
+#: re-parsing unchanged ``SKILL.md`` frontmatter.
+_SKILLS_DISCOVERY_CACHE: "OrderedDict[tuple[Any, ...], tuple[list[Any], list[str], str]]" = (
+    OrderedDict()
+)
+_SKILLS_CACHE_LOCK = threading.Lock()
+_SKILLS_IN_FLIGHT: dict[
+    tuple[Any, ...], tuple[asyncio.AbstractEventLoop, asyncio.Task[tuple[Any, ...]]]
+] = {}
+
+
+def _skill_links_sig(
+    config_dir: pathlib.Path | None,
+) -> tuple[tuple[int, int, int], tuple[tuple[str, int, int, int], ...]] | None:
+    if config_dir is None:
+        return None
+    from local_operator.hub_sync.provenance import baselines_dir
+
+    directory = baselines_dir(config_dir)
+    try:
+        dir_st = os.stat(directory)
+    except OSError:
+        return None
+    items: list[tuple[str, int, int, int]] = []
+    try:
+        with os.scandir(directory) as it:
+            for entry in it:
+                name = entry.name
+                if not (name.startswith("skill-") and name.endswith(".json")):
+                    continue
+                try:
+                    st = entry.stat()
+                except OSError:
+                    continue
+                items.append((name, st.st_ino, st.st_size, st.st_mtime_ns))
+    except OSError:
+        return None
+    items.sort(key=lambda row: row[0])
+    return (dir_st.st_ino, dir_st.st_size, dir_st.st_mtime_ns), tuple(items)
+
+
+def _skill_trees_sig(discovered: list[Any], desktop_skills: Any) -> tuple[Any, ...] | None:
+    sigs: list[Any] = []
+    for item in discovered:
+        resolved = desktop_skills._real(item.base_dir)
+        sig = desktop_skills._skill_tree_sig(pathlib.Path(resolved))
+        if sig is None:
+            return None
+        sigs.append((resolved, sig))
+    return tuple(sigs)
+
+
 async def _read_skills(
     roots: list[pathlib.Path],
     name: str | None,
@@ -1271,12 +1333,10 @@ async def _read_skills(
 ) -> dict[str, Any]:
     """One root set's catalogue: rows, warnings, ``version``, optional detail.
 
-    ONE SCAN PER REQUEST, no server-side cache: the body carries ``version``,
-    the runtime's own change-detector (``roots_fingerprint`` — the same gate a
-    session's own rescan uses) digested to 16 hex characters, so a caller can
-    cache the vocabulary per folder and refetch exactly when the tree the
-    version describes changes. The scan and the fingerprint run in ONE worker
-    thread because both stat the same tree.
+    Combines ``roots_fingerprint`` and ``discover_skills`` inside one re-entrant
+    ``managed_skill_read`` scope, caches discovery/rows against exact stat
+    fingerprints (including per-skill tree stats so reference edits invalidate
+    immediately), and single-flights concurrent reads for the same root set.
 
     ``name`` resolves through the runtime's closed ``skill://`` resolver, never
     through a caller-supplied path.
@@ -1284,36 +1344,113 @@ async def _read_skills(
     from local_operator.skills import discover_skills
     from local_operator.skills.api import resolve_skill_url, roots_fingerprint
 
-    def read() -> tuple[list[Any], list[str], str]:
-        if config_dir is None:
-            discovered, warnings = discover_skills(roots)
-            fingerprint = roots_fingerprint(roots)
+    roots_key = tuple(os.fspath(r) for r in roots)
+    cfg_key = os.fspath(config_dir) if config_dir is not None else None
+    flight_key = (roots_key, cfg_key)
+
+    def read_and_project() -> (
+        tuple[list[Any], list[str], str, list[dict[str, Any]], dict[str, Any]]
+    ):
+        if config_dir is not None:
+            from local_operator.hub_sync.skill_storage import managed_skill_read
+
+            guard: Any = managed_skill_read(config_dir)
         else:
-            discovered, warnings = discover_skills(roots, config_dir=config_dir)
-            fingerprint = roots_fingerprint(roots, config_dir=config_dir)
-        digest = hashlib.sha256(
-            json.dumps(list(fingerprint), separators=(",", ":")).encode("utf-8")
-        )
-        return discovered, warnings, digest.hexdigest()[:16]
+            guard = contextlib.nullcontext()
+        with guard:
+            fingerprint = (
+                roots_fingerprint(roots)
+                if config_dir is None
+                else roots_fingerprint(roots, config_dir=config_dir)
+            )
+            links_sig = _skill_links_sig(config_dir)
+            eco_roots: tuple[pathlib.Path, ...] = ()
+            eco_key: tuple[str, ...] = ()
+            desktop_skills_mod: Any = None
+            if config_dir is not None:
+                from local_operator.server.utils import desktop_skills as _ds
+                from local_operator.skills.api import ecosystem_skill_roots
 
-    discovered, warnings, version = await run_interactive(target, read)
+                desktop_skills_mod = _ds
+                eco_roots = tuple(ecosystem_skill_roots())
+                eco_key = tuple(os.fspath(r) for r in eco_roots)
+            home_key = os.fspath(pathlib.Path.home())
+            full_key = (roots_key, cfg_key, home_key, eco_key, fingerprint, links_sig)
+            with _SKILLS_CACHE_LOCK:
+                cached_full = _SKILLS_CATALOGUE_CACHE.get(full_key)
+                if cached_full is not None:
+                    _SKILLS_CATALOGUE_CACHE.move_to_end(full_key)
+            if cached_full is not None:
+                c_disc, c_warn, c_ver, c_rows, c_links, c_trees = cached_full
+                if desktop_skills_mod is None or (
+                    c_trees is not None and _skill_trees_sig(c_disc, desktop_skills_mod) == c_trees
+                ):
+                    return c_disc, c_warn, c_ver, [dict(r) for r in c_rows], c_links
+
+            disc_key = (roots_key, cfg_key, fingerprint)
+            with _SKILLS_CACHE_LOCK:
+                cached_disc = _SKILLS_DISCOVERY_CACHE.get(disc_key)
+                if cached_disc is not None:
+                    _SKILLS_DISCOVERY_CACHE.move_to_end(disc_key)
+            if cached_disc is not None:
+                discovered, warnings, version = cached_disc
+            else:
+                if config_dir is None:
+                    discovered, warnings = discover_skills(roots)
+                else:
+                    discovered, warnings = discover_skills(roots, config_dir=config_dir)
+                digest = hashlib.sha256(
+                    json.dumps(list(fingerprint), separators=(",", ":")).encode("utf-8")
+                )
+                version = digest.hexdigest()[:16]
+                with _SKILLS_CACHE_LOCK:
+                    _SKILLS_DISCOVERY_CACHE[disc_key] = (discovered, warnings, version)
+                    _SKILLS_DISCOVERY_CACHE.move_to_end(disc_key)
+                    while len(_SKILLS_DISCOVERY_CACHE) > _SKILLS_CACHE_MAX:
+                        _SKILLS_DISCOVERY_CACHE.popitem(last=False)
+
+        if config_dir is None or desktop_skills_mod is None:
+            rows = [{"name": item.name, "description": item.description} for item in discovered]
+            links: dict[str, Any] = {}
+            tree_sigs: tuple[Any, ...] | None = ()
+        else:
+            links = desktop_skills_mod.link_index(config_dir)
+            classifier = desktop_skills_mod.SourceClassifier(config_dir, list(eco_roots), links)
+            rows = desktop_skills_mod.build_rows(discovered, classifier, links)
+            tree_sigs = _skill_trees_sig(discovered, desktop_skills_mod)
+        if tree_sigs is not None:
+            frozen_rows = tuple(dict(r) for r in rows)
+            with _SKILLS_CACHE_LOCK:
+                _SKILLS_CATALOGUE_CACHE[full_key] = (
+                    discovered,
+                    warnings,
+                    version,
+                    frozen_rows,
+                    links,
+                    tree_sigs,
+                )
+                _SKILLS_CATALOGUE_CACHE.move_to_end(full_key)
+                while len(_SKILLS_CATALOGUE_CACHE) > _SKILLS_CACHE_MAX:
+                    _SKILLS_CATALOGUE_CACHE.popitem(last=False)
+        return discovered, warnings, version, rows, links
+
+    loop = asyncio.get_running_loop()
+    in_flight = _SKILLS_IN_FLIGHT.get(flight_key)
+    if in_flight is not None and in_flight[0] is loop and not in_flight[1].done():
+        discovered, warnings, version, shared_rows, links = await asyncio.shield(in_flight[1])
+        rows = [dict(r) for r in shared_rows]
+    else:
+        task = loop.create_task(run_interactive(target, read_and_project))
+        _SKILLS_IN_FLIGHT[flight_key] = (loop, task)
+        try:
+            discovered, warnings, version, shared_rows, links = await asyncio.shield(task)
+            rows = [dict(r) for r in shared_rows]
+        finally:
+            current = _SKILLS_IN_FLIGHT.get(flight_key)
+            if current is not None and current[1] is task:
+                _SKILLS_IN_FLIGHT.pop(flight_key, None)
+
     by_name = {item.name: item for item in discovered}
-
-    def project() -> tuple[list[dict[str, Any]], dict[str, Any]]:
-        # ``skill_library:1``: the additive per-row fields. Classification needs
-        # the config dir (the managed root and the link store both live under it,
-        # and ``LOCAL_OPERATOR_CONFIG_DIR`` may move them); a caller that supplied
-        # none gets the historical two-key rows.
-        if config_dir is None:
-            return [{"name": item.name, "description": item.description} for item in discovered], {}
-        from local_operator.server.utils import desktop_skills
-        from local_operator.skills.api import ecosystem_skill_roots
-
-        links = desktop_skills.link_index(config_dir)
-        classifier = desktop_skills.SourceClassifier(config_dir, ecosystem_skill_roots(), links)
-        return desktop_skills.build_rows(discovered, classifier, links), links
-
-    rows, links = await run_interactive(target, project)
     detail = None
     skill_detail = None
     if name is not None:
