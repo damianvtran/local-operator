@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "fr",
   "namespace": "tui.guard",
-  "history_sha256": "f10a9100a4faacdce5ee1744829f813003f91816a8c9ea45d746e714777acb61",
+  "history_sha256": "5af73fa7b7686012887274d450449814d109a422e7fbedb81b81a56d91c9d738",
   "entries": [
     {
       "locale": "fr",
@@ -255,6 +255,34 @@
       ],
       "contribution_key_count": 8,
       "note": "Translator-only receipt: 8 keys re-translated for the admin_share disclosure correction (en sha 088d48ff7398): scope_admin_share, prompt_visibility_admin_share(_posture), scope_label_admin_share, scope_reports, report_body, prompt_visibility(_posture). The other 86 keys are byte-identical to the previous audited bytes. Translated from i18n/glossary.md, i18n/style-guides/fr.md, the en sidecar and the existing neighbouring tui.guard strings. Independent audit NOT completed: fr must not be treated as carrying an audited tui.guard at this English hash until independent auditors append passed receipts."
+    },
+    {
+      "locale": "fr",
+      "namespace": "tui.guard",
+      "source_sha256": "e4dcc0f4a51ca01673f209143b76ac11ee180e5ab0c9c2752540957e5007be76",
+      "context_sha256": "c33ce0c008289db078d0cab5b3d386b1b2f706e48d8f1aa5880727a473a7395a",
+      "target_sha256": "46eb26c1d1cd0f6147b80b9d234f53544fb23a0e9cebdae187ba0511d9e9110f",
+      "translator": {
+        "agent": "coder role acting as i18n translator, round 2 (no translator specialist on the radientdev roster); independent of the English author (coder session da10471141bd) and of the copy-reviewer/security-reviewer who wrote the English",
+        "session": "9c327c8b08e9",
+        "model": "anthropic/claude-sonnet-5-5 (as shown in this session's header; not independently confirmed)",
+        "fallback": "none observed",
+        "date": "2026-12-06"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "contribution_keys": [
+        "tui.guard.scope_reports",
+        "tui.guard.report_body",
+        "tui.guard.prompt_visibility_admin_share",
+        "tui.guard.prompt_visibility_admin_share_posture"
+      ],
+      "contribution_key_count": 4,
+      "note": "Translator-only receipt, round 2 (en sha e4dcc0f4a51c): tui.guard.scope_reports and tui.guard.report_body re-translated for audit finding A1 (named-event sentence now says who sent the report, with name, email and exact time, using the noun for the report); also A4 (prompt_visibility_admin_share and _posture: 'une indication précisant si vos garde-fous sont désactivés ou outrepassés'). The other keys keep the cc73588cafa translation. Independent audit NOT completed: fr must not be treated as carrying an audited tui.guard at this English hash until independent auditors append passed receipts."
     }
   ]
 }
