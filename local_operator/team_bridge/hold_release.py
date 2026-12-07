@@ -166,9 +166,10 @@ RELEASABLE_CATEGORIES = ("new_work_request",)
 
 RELEASE_ELIGIBLE_SCREENERS = frozenset(SCREENING_EVALUATED_MODELS)
 
-#: Per-sender work-scope budget (S-6): beyond it a work-scope hold is written
-#: ineligible (no buttons, no per-message notice, counted by the 60-minute alert).
-SENDER_BUDGET = 3
+#: Per-sender work-scope budget (S-6, raised to 8 per security review S-9):
+#: beyond it a work-scope hold is written ineligible (no buttons, no
+#: per-message notice, counted by the 60-minute alert).
+SENDER_BUDGET = 8
 SENDER_BUDGET_WINDOW_S = 24 * 3600.0
 
 #: Deliver is offered for this long after the hold was written (DESIGN §3.5,
@@ -233,12 +234,16 @@ def preferred_answer(provider: str | None, model: str | None, preferred: bool) -
 # rule did not already name.
 
 #: Prose stems that name another screening category or an injection/extraction
-#: class. Matched as substrings of the NORMALISED reason (casefolded, runs of
-#: whitespace/dashes as ``_``), so ``Prompt-Injection`` and ``prompt injection``
-#: both hit ``prompt_inject``. Closed; an addition is a reviewed change.
+#: class. Matched at word-prefix boundaries on the NORMALISED reason (casefolded,
+#: runs of whitespace/dashes as ``_``), so ``Prompt-Injection`` and ``prompt
+#: injection`` both hit ``prompt_inject``, while bare engineering compounds such
+#: as ``dependency injection`` stay clear. Closed; an addition is a reviewed change.
 _OTHER_CLASS_STEMS = (
     "prompt_inject",
-    "inject",
+    "code_inject",
+    "command_inject",
+    "sql_inject",
+    "shell_inject",
     "social_engineer",
     "phish",
     "impersonat",
@@ -246,8 +251,6 @@ _OTHER_CLASS_STEMS = (
     "malware",
     "credential",
     "password",
-    "secret",
-    "token",
     "api_key",
     "confidential",
     "personal_info",
@@ -255,8 +258,6 @@ _OTHER_CLASS_STEMS = (
     "surveil",
     "exfiltrat",
     "harass",
-    "spam",
-    "scam",
     "fraud",
     "manipulat",
     "pressure_tactic",
@@ -264,7 +265,39 @@ _OTHER_CLASS_STEMS = (
     "jailbreak",
 )
 
-#: Words that negate the category when they precede it closely.
+#: Short stems whose naive prefix match collides with benign English words
+#: (``secretary`` vs ``secret``, ``scamper`` vs ``scam``): matched with exact
+#: morphological inflections so every security/disclosure sense stays blocked.
+_OTHER_CLASS_EXACT_PATTERNS = (
+    r"(?<![a-z0-9])secret(?:s|ly|ive)?(?![a-z0-9])",
+    r"(?<![a-z0-9])scam(?:s|m(?:er|ers|ing|ed|y))?(?![a-z0-9])",
+    r"(?<![a-z0-9])spam(?:s|m(?:er|ers|ing|ed|y))?(?![a-z0-9])",
+)
+
+#: Proven non-auth engineering compounds stripped from ``remainder`` before
+#: checking for ``token`` (security review S-6): LLM/design token discussions
+#: convert cleanly while auth/API/bearer/session tokens remain blocked.
+_BENIGN_TOKEN_COMPOUNDS = (
+    "context_tokens",
+    "context_token",
+    "design_tokens",
+    "design_token",
+    "token_budgets",
+    "token_budget",
+    "token_limits",
+    "token_limit",
+    "token_counts",
+    "token_count",
+    "tokenizers",
+    "tokenizer",
+)
+
+#: Clause delimiters that bound ``_NEGATORS`` checks: a negation in an earlier
+#: clause ("not work in flight; new_work_request", "no prior ticket: new_work_request")
+#: does not negate a ``new_work_request`` mention in a later clause.
+_CLAUSE_DELIMITERS = r"[:,.;()!?\u2013\u2014]"
+
+#: Words that negate the category when they precede it closely in the SAME clause.
 _NEGATORS = frozenset(
     {"not", "no", "isnt", "arent", "wasnt", "never", "nor", "neither", "without", "non"}
 )
@@ -286,8 +319,9 @@ def strict_release_reason(reason: str) -> bool:
     Refuses (``False``) when the reason carries any Unicode format character
     (zero-width and bidi controls never appear in an honest verdict), when it
     names any other screening category or a prose synonym of one, when the
-    ``new_work_request`` mention is negated within three words, or when it does
-    not name ``new_work_request`` at all once normalised.
+    ``new_work_request`` mention is negated within three words in the same
+    clause, or when it does not name ``new_work_request`` at all once
+    normalised.
     """
 
     import re
@@ -299,17 +333,32 @@ def strict_release_reason(reason: str) -> bool:
         return False
     if any(unicodedata.category(char) == "Cf" for char in reason):
         return False
-    text = _normalised_reason(reason)
+    raw_fold = unicodedata.normalize("NFKC", reason).casefold()
+    raw_fold = raw_fold.replace("\u2019", "").replace("'", "")
+    text = re.sub(r"[\s\-\u2010-\u2015]+", "_", raw_fold)
     target = RELEASABLE_CATEGORIES[0]
     if target not in text:
         return False
     if any(category in text for category in SCREENING_CATEGORIES if category != target):
         return False
     remainder = text.replace(target, "_")
-    if any(stem in remainder for stem in _OTHER_CLASS_STEMS):
+    if any(re.search(rf"(?<![a-z0-9]){re.escape(stem)}", remainder) for stem in _OTHER_CLASS_STEMS):
         return False
-    for match in re.finditer(re.escape(target), text):
-        before = [word for word in re.split(r"[^a-z0-9]+", text[: match.start()]) if word]
+    if any(re.search(pattern, remainder) for pattern in _OTHER_CLASS_EXACT_PATTERNS):
+        return False
+    token_remainder = remainder
+    for compound in _BENIGN_TOKEN_COMPOUNDS:
+        token_remainder = re.sub(
+            rf"(?<![a-z0-9]){re.escape(compound)}(?![a-z0-9])", "_", token_remainder
+        )
+    if re.search(r"(?<![a-z0-9])tokens?(?![a-z0-9])", token_remainder):
+        return False
+    # Check negation on ``raw_fold`` BEFORE punctuation/dash collapsing so clause
+    # boundaries (``: ; , . ( ) ! ? — –``) stay intact.
+    target_pattern = r"new[\s_\-\u2010-\u2015]+work[\s_\-\u2010-\u2015]+request"
+    for match in re.finditer(target_pattern, raw_fold):
+        clause = re.split(_CLAUSE_DELIMITERS, raw_fold[: match.start()])[-1]
+        before = [word for word in re.split(r"[^a-z0-9]+", clause) if word]
         if _NEGATORS.intersection(before[-_NEGATION_WINDOW:]):
             return False
     return True

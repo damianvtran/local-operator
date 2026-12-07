@@ -504,6 +504,7 @@ _WITHHELD_REASONS = {
     "too_large": "too large to screen in one read",
     "unavailable": "not available to this agent",
     "file_policy": "not available under local file safety checks",
+    "non_text": "only text-class files are readable by an agent",
 }
 
 

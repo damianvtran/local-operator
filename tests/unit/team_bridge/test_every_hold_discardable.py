@@ -118,6 +118,7 @@ def made_due(monkeypatch) -> list[Any]:
 
     due: list[Any] = []
     monkeypatch.setattr(Store, "make_holds_due", lambda *a, **k: due.append(a) or 0)
+    monkeypatch.setattr(Store, "make_message_hold_due", lambda *a, **k: due.append(a) or 0)
     return due
 
 

@@ -81,11 +81,14 @@ _SCREEN_MAX_TOKENS = 1024
 #: Bound on consumed reply text (defence against a runaway stream).
 _SCREEN_TEXT_CAP = 4096
 #: Per EXTRA message of a batch screen (``screening.screen_batch_async``): one
-#: ``ID:`` line plus the two-line verdict, whose reason is capped at 200 chars.
-#: 96 tokens / 300 chars cover that triple with headroom; the first message
-#: keeps the full single-screen allowance, which is what bounds the thinking.
-_BATCH_TOKENS_PER_EXTRA_MESSAGE = 96
-_BATCH_TEXT_PER_EXTRA_MESSAGE = 300
+#: ``ID:`` line plus the two-line verdict, whose parsed reason ceiling is 500 chars
+#: (the prompt still asks for <=200 chars, and ``store.SCREENER_REASON_MAX`` caps
+#: persisted reasons at 200). 160 tokens / 560 chars cover a full 500-char reason
+#: triple with headroom so a verbose model never trips ``over_cap`` or
+#: ``reply_truncated``; the first message keeps the full single-screen allowance,
+#: which is what bounds the thinking.
+_BATCH_TOKENS_PER_EXTRA_MESSAGE = 160
+_BATCH_TEXT_PER_EXTRA_MESSAGE = 560
 #: The screening wall deadline, per the frozen contract — NOT the ordinary
 #: session HTTP read timeout (600 s) and not max_tokens alone.
 _SCREEN_WALL_DEADLINE_S = 45.0

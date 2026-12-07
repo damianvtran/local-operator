@@ -394,7 +394,7 @@ def test_the_per_sender_budget_closes_the_fourth_hold(rig) -> None:
         body = f"please start a new project number {index}"
         _screen(config_dir, owner, Runner(NEW_WORK), item=_item(body, f"bcmsg_budget{index:02d}"))
     rows = store.work_scope_decisions(owner)
-    assert [r["eligible"] for r in rows] == [1, 1, 1, 0]
+    assert [r["eligible"] for r in rows] == [1] * hr.SENDER_BUDGET + [0]
     assert rows[-1]["ineligible_reason"] == hr.INELIGIBLE_BUDGET
 
 
@@ -1599,10 +1599,15 @@ def test_identical_resends_share_the_sender_budget(rig) -> None:
 
     config_dir, store, owner = rig
     _screen(config_dir, owner, Runner(NEW_WORK))
-    for index in range(2, 6):
-        _screen(config_dir, owner, Runner(DELIVER), item=_item(message_id=f"bcmsg_abcdef0{index}"))
+    for index in range(2, hr.SENDER_BUDGET + 3):
+        _screen(
+            config_dir,
+            owner,
+            Runner(DELIVER),
+            item=_item(message_id=f"bcmsg_abcdef{index:02d}"),
+        )
     rows = store.work_scope_decisions(owner)
-    assert [r["eligible"] for r in rows] == [1, 1, 1, 0, 0]
+    assert [r["eligible"] for r in rows] == [1] * hr.SENDER_BUDGET + [0, 0]
     assert all(r["screener_hop"] == 0 and r["screener_verdict"] == "bounce" for r in rows)
 
 
@@ -1985,6 +1990,7 @@ def test_an_expired_unconfirmable_discard_settles_locally_with_an_audit_row(
     (item,) = _listed(call)
     due_calls: list[Any] = []
     monkeypatch.setattr(Store, "make_holds_due", lambda *a, **k: due_calls.append(a) or 0)
+    monkeypatch.setattr(Store, "make_message_hold_due", lambda *a, **k: due_calls.append(a) or 0)
 
     out = call("POST", f"{HOLDS}/{MESSAGE_ID}/discard", json=_receipt_body(item["discard_receipt"]))
     assert out.status_code == 200, out.text
