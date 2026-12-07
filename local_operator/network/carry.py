@@ -944,8 +944,8 @@ def linked_project_rows(config_dir: Path, session_id: str) -> list[dict[str, Any
     moved session's linked project did not exist on the destination (2026-11-13,
     ``secret-guardrails-relax``: "no project named" on lop-remote-node-2). Rows are
     serialized as stored (minus attachment files, which stay here) with the newest
-    :data:`CARRIED_UPDATES_MAX` history entries. Never raises: a project store that
-    cannot be read must not refuse a move.
+    :data:`CARRIED_UPDATES_MAX` history entries. Recovered read projections are not
+    carried. Never raises: a project store that cannot be read must not refuse a move.
     """
     try:
         from local_operator.projects import ProjectRegistry
@@ -955,8 +955,11 @@ def linked_project_rows(config_dir: Path, session_id: str) -> list[dict[str, Any
     except Exception:  # noqa: BLE001 — see the docstring
         logger.warning("carry: could not read projects linked to %s", session_id, exc_info=True)
         return []
+    # The dump drops the degradation marker, so a recipient could persist a
+    # lossy report as authoritative. Skip projections before counting carry slots.
+    carryable = [project for project in projects if project.read_degradation is None]
     rows: list[dict[str, Any]] = []
-    for project in projects[:CARRIED_PROJECTS_MAX]:
+    for project in carryable[:CARRIED_PROJECTS_MAX]:
         row = project.model_dump(mode="json", by_alias=True)
         updates = list(row.get("updates") or [])
         # Counted before they are dropped so the destination's receipt can say

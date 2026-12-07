@@ -170,6 +170,49 @@ class TestProjectCarry:
         again = ProjectRegistry(dest).get_project_by_name("secret-guardrails-relax")
         assert again is not None and len(again.updates) == 2
 
+    @pytest.mark.parametrize("existing", [True, False], ids=["same-name-destination", "empty"])
+    def test_recovered_project_is_not_carried(self, tmp_path: Path, existing: bool) -> None:
+        from local_operator.projects import PROGRESS_MAX
+
+        source, dest = tmp_path / "src", tmp_path / "dst"
+        name = "a-recovered-project"  # Sorts before the healthy rows, inside the carry cap.
+        dest_dir = ProjectRegistry(dest).projects_dir
+        dest_path = None
+        before = None
+        if existing:
+            _make_project(dest, name, sessions=[], progress="valid destination report")
+            dest_path = next(dest_dir.glob("*.json"))
+            before = dest_path.read_bytes()
+
+        _make_project(source, name, sessions=[SID], progress="original source report")
+        source_path = next(ProjectRegistry(source).projects_dir.glob("*.json"))
+        external_row = json.loads(source_path.read_bytes())
+        external_row.update(
+            progress="x" * (PROGRESS_MAX + 1),
+            progress_reported_by="antigravity:12345678-1234-4abc-8def-123456789abc",
+            progress_updated_at=external_row["progress_updated_at"] + 1,
+        )
+        external_bytes = json.dumps(external_row).encode()
+        source_path.write_bytes(external_bytes)
+        assert ProjectRegistry(source).get_project(external_row["id"]).read_degradation is not None
+
+        # One excess healthy row also proves the original cap still applies.
+        healthy = [f"healthy-{i:02}" for i in range(carry.CARRIED_PROJECTS_MAX + 1)]
+        for healthy_name in healthy:
+            _make_project(source, healthy_name, sessions=[SID], progress="valid source report")
+
+        rows = json.loads(json.dumps(carry.linked_project_rows(source, SID)))
+        receipt = carry.adopt_projects(dest, SID, rows)
+
+        if dest_path is not None:
+            assert dest_path.read_bytes() == before
+        else:
+            assert ProjectRegistry(dest).get_project_by_name(name) is None
+        assert source_path.read_bytes() == external_bytes
+        assert receipt == {"created": healthy[: carry.CARRIED_PROJECTS_MAX]}
+        adopted = ProjectRegistry(dest).get_project_by_name(healthy[0])
+        assert adopted is not None and adopted.progress == "valid source report"
+
     def test_nothing_carried_reports_nothing(self, tmp_path: Path) -> None:
         assert carry.linked_project_rows(tmp_path, SID) == []
         assert carry.adopt_projects(tmp_path, SID, []) == {}
