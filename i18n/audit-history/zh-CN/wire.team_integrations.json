@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "zh-CN",
   "namespace": "wire.team_integrations",
-  "history_sha256": "79076100ce9f1740a272ec1231aa5480abcbd7f459fdfd656001f274828a9f1b",
+  "history_sha256": "dde1bd9b63d9ff8d7837729e925585a6d2b8aecc405a3b6af1c42d58a7db12f1",
   "entries": [
     {
       "locale": "zh-CN",
@@ -106,6 +106,35 @@
       "status": "passed",
       "keys_audited": 24,
       "note": "Independent i18n audit of wire.team_integrations at 7b45c02e660f908d3e295b7347a488b2710ff380 (1 new key: wire.team_integrations.ask.enable_hook.question; 23 prior keys verified byte-identical to base 6c6a69162e7f). Semantic fidelity verified: '要开启{source}自动化“{hook_name}”（用于“{app_name}”，{org_name}）吗？' accurately conveys turning on the named automation for the app/org with '用于' clearly distinguishing automation vs app, matches sibling '要…吗？' question frame (no '请' on question heading per zh-CN.md) and corpus '开启' / sibling '自动化', uses Mainland quotes “ ”, full-width （，）？, and no spaces around CJK-adjacent Latin run {source} per zh-CN.md, preserves all 4 ICU placeholders ({source}, {hook_name}, {app_name}, {org_name}) with sample render verified, is NFC-normalized with 0 bidi controls. 0 BLOCKER, 0 MAJOR, 0 MINOR, 0 NIT. No rendered UI frame or native-speaker review claimed."
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "wire.team_integrations",
+      "source_sha256": "2c6ebcacccd4dd5550f86e193aec7763e2f726290dbde81953b11e384f4c993c",
+      "target_sha256": "2f3dfa0ac31e3f41f43d4bd11b721afd70c7af39de8855820f6fa9bc03cf1983",
+      "context_sha256": "223c51a67e239cc3d6bbe9fd03ae77270be70998b7c8e24a67f8616b791a0f9a",
+      "translator": {
+        "agent": null,
+        "model": null,
+        "date": "2026-12-06",
+        "provenance": "Translated in commit c3738c6078f7e862407a41e51da05376d18e9ce8 on feat/team-integrations-update-channel (2026-12-06); translator agent/session and model were not named in the commit message or audit brief. The auditor authored no catalogue bytes."
+      },
+      "auditor": {
+        "agent": "reviewer (lopdev, acting as independent i18n auditor; fresh context, wrote no catalogue bytes)",
+        "session": "dae2f1ad31c9",
+        "model": "openai/gpt-6.2-sol",
+        "fallback": "none observed in this session",
+        "date": "2026-12-06",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "minor": 0,
+        "nit": 0,
+        "independent_from_translator": true
+      },
+      "status": "passed",
+      "keys_audited": 26,
+      "note": "Independent delta audit at c3738c6078f7e862407a41e51da05376d18e9ce8: ask.details.settings and ask.update_channel.question; 24 prior message values equal to base ca02db929c4. Both preserve exact ICU arguments, channel/app/org scope, neutral decision wording, and the unchanged technical diff; NFC and no manual bidi controls. Sibling 要…吗？ form neutrally asks to update app settings within the named channel; the parenthesized organization follows sister copy. Guide vocabulary 设置, mainland quotes, full-width colon, parentheses and question mark, and no CJK-adjacent filler space. Verified render_message and actual ask_question(AskCopy(op=\"update_channel\", ...)) for localized titles, settings and cancel-first options in a synthetic isolated process with preview eligibility. No native speaker review or rendered terminal shaping claimed."
     }
   ]
 }
