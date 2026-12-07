@@ -131,6 +131,76 @@ SUBAGENT_LONG_CALL_1H_THRESHOLD_S = 240.0
 #: rule keeps below 300 s, and sits 8.6x above the largest gap measured above.
 AUTOMATION_LONG_GAP_1H_THRESHOLD_S = SUBAGENT_LONG_CALL_1H_THRESHOLD_S
 
+#: Minimum prompt context size at which an automation long-gap cache miss
+#: justifies latching the 1h TTL for subsequent turns. Early turns below this
+#: threshold (for instance ``< 40k`` contexts where 5m keep-alive is skipped)
+#: stay on 5m anyway on API-key billing and must not permanently poison the
+#: session once context later crosses 150k.
+AUTOMATION_LONG_GAP_MIN_CONTEXT_TOKENS = 150_000
+
+#: Consecutive continuous (``< AUTOMATION_LONG_GAP_1H_THRESHOLD_S``) turns
+#: observing warm 5m cache hits (``cache_read_tokens > 0``, ``>= 50%`` warm
+#: read, and ``cache_write_1h_tokens == 0``) required to clear a prior
+#: ``_had_long_gap`` latch and return an automation session to 5m TTL.
+AUTOMATION_LONG_GAP_RECOVERY_TURNS = 2
+
+
+def update_automation_long_gap(
+    *,
+    had_long_gap: bool,
+    previously_latched: bool,
+    gap_was_long: bool,
+    warm_5m_streak: int,
+    prompt_tokens: int,
+    cache_read_tokens: int,
+    cache_write_1h_tokens: int,
+    warm_cache_hit: bool,
+    min_context_tokens: int = AUTOMATION_LONG_GAP_MIN_CONTEXT_TOKENS,
+    recovery_turns: int = AUTOMATION_LONG_GAP_RECOVERY_TURNS,
+) -> tuple[bool, int]:
+    """Reconcile ``_had_long_gap`` and warm-5m recovery streak from completed turn usage.
+
+    Replaces the permanent one-way latch on automation sessions with two
+    self-correcting rules:
+
+    1. **False-alarm / early-small-context unlatch:** When a turn crossed
+       ``AUTOMATION_LONG_GAP_1H_THRESHOLD_S`` (240 s) while not previously
+       latched (``gap_was_long and not previously_latched``), keep the latch
+       ONLY when the turn actually observed a cache miss at
+       ``>= min_context_tokens`` (``not warm_cache_hit`` — including
+       ``cache_read_tokens == 0`` — with ``prompt_tokens >= min_context_tokens``).
+       A tool finishing at 245 s while the 5m cache was still warm, or an early
+       ``< 150k`` turn where keep-alive was skipped, immediately unlatches so
+       later ``>= 150k`` turns stay on 5m (and keep 5m keep-alive eligible).
+    2. **Continuous warm-5m recovery:** Once latched, subsequent continuous
+       (``not gap_was_long``) turns that observe warm 5m cache hits
+       (``warm_cache_hit`` with ``cache_read_tokens > 0`` and
+       ``cache_write_1h_tokens == 0``) increment ``warm_5m_streak``; reaching
+       ``recovery_turns`` clears ``had_long_gap = False``. Any 1h cache write
+       (``cache_write_1h_tokens > 0``), cold miss, or another long gap resets
+       the streak to ``0``.
+    """
+    if gap_was_long:
+        if previously_latched:
+            # Already latched and another >= 240 s gap just occurred: a warm
+            # hit here is the 1h cache doing its job, not evidence that 5m
+            # suffices. Keep the latch and reset any recovery progress.
+            return (True, 0)
+        observed_large_miss = (
+            not warm_cache_hit or cache_read_tokens <= 0
+        ) and prompt_tokens >= max(1, int(min_context_tokens))
+        return (observed_large_miss, 0)
+
+    if not had_long_gap:
+        return (False, 0)
+
+    if warm_cache_hit and cache_read_tokens > 0 and cache_write_1h_tokens == 0:
+        next_streak = max(0, int(warm_5m_streak)) + 1
+        if next_streak >= max(1, int(recovery_turns)):
+            return (False, 0)
+        return (True, next_streak)
+    return (True, 0)
+
 
 def mark_automation_session(session: object) -> None:
     """Mark ``session``'s own stream as an automation run (exec, SDK); never raises.

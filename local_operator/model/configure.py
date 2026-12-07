@@ -4521,6 +4521,7 @@ class SessionStreamFn:
         self._automation = False
         self._last_turn_started: float | None = None
         self._had_long_gap = False
+        self._warm_5m_streak = 0
         # -- Opt-in request observation (local_operator.session.request_observation).
         #
         # ``_observation_root`` is a reference to the ROOT stream of this fork
@@ -5975,35 +5976,46 @@ class SessionStreamFn:
         """
         self._automation = True
 
-    def _observe_turn_gap(self, request: ChatRequest) -> bool:
-        """Record a turn request's start; whether a long start-to-start gap was ever seen.
+    def _observe_turn_gap_detail(self, request: ChatRequest) -> tuple[bool, bool, bool]:
+        """Record a turn start; return ``(after_long_gap, gap_was_long, previously_latched)``.
 
         START to START because the 5m entry is refreshed when a request starts:
         a gap past five minutes is an expiry whether it went into a long
-        stream or a long tool. Measured here, before dispatch, so the request
-        that ends a long gap is already sent at the main-thread TTL; it pays
-        the one rewrite either way, and its fresh write then survives the next
-        gap. Turn requests advance the anchor unconditionally at dispatch; a
-        completed, non-isolated ``cache_keepalive`` ping with a warm cache hit
-        (``>= 50%`` of prompt context read from cache, matching the keep-alive
-        loops' circuit breaker) advances ``_last_turn_started`` to its
-        ``started_at`` in ``_record_stream`` once the hit is proven (failed,
-        incomplete, aborted, cold-miss, or partial ``stable_head``-only pings
-        leave the anchor untouched so a genuine expiry still trips
-        ``_had_long_gap``). Isolated errands and other auxiliary purposes do
-        not refresh this conversation's prefix.
+        stream or a long tool. Measured here, before dispatch, so a request
+        that ends a long gap can already request the main-thread TTL; when the
+        turn completes in ``_record_stream`` with provider usage,
+        :func:`anthropic_cache_ttl.update_automation_long_gap` reconciles the
+        latch so early small-context gaps (``< 150k``), non-expiring 240-300 s
+        gaps that still hit cache, and sessions returning to continuous warm 5m
+        hits do not stay permanently pinned to 1h. Turn requests advance the
+        anchor unconditionally at dispatch; a completed, non-isolated
+        ``cache_keepalive`` ping with a warm cache hit (``>= 50%`` of prompt
+        context read from cache, matching the keep-alive loops' circuit
+        breaker) advances ``_last_turn_started`` to its ``started_at`` in
+        ``_record_stream`` once the hit is proven (failed, incomplete, aborted,
+        cold-miss, or partial ``stable_head``-only pings leave the anchor
+        untouched so a genuine expiry still trips ``_had_long_gap``). Isolated
+        errands and other auxiliary purposes do not refresh this conversation's
+        prefix.
         """
+        previously_latched = self._had_long_gap
         if request.purpose != "turn" or request.isolated:
-            return self._had_long_gap
+            return (self._had_long_gap, False, previously_latched)
         from local_operator.providers.anthropic_cache_ttl import (
             AUTOMATION_LONG_GAP_1H_THRESHOLD_S,
         )
 
         now = time.monotonic()
         previous, self._last_turn_started = self._last_turn_started, now
-        if previous is not None and now - previous >= AUTOMATION_LONG_GAP_1H_THRESHOLD_S:
+        gap_was_long = previous is not None and now - previous >= AUTOMATION_LONG_GAP_1H_THRESHOLD_S
+        if gap_was_long:
             self._had_long_gap = True
-        return self._had_long_gap
+            self._warm_5m_streak = 0
+        return (self._had_long_gap, gap_was_long, previously_latched)
+
+    def _observe_turn_gap(self, request: ChatRequest) -> bool:
+        """Record a turn request's start; whether a long start-to-start gap is active."""
+        return self._observe_turn_gap_detail(request)[0]
 
     def bind_saver_session(self, session: Any) -> None:
         """Read the owning session's live choice without sharing stream state.
@@ -8096,6 +8108,9 @@ class SessionStreamFn:
             else None
         )
         hint = reconciled[0] if reconciled is not None else None
+        after_long_gap, gap_was_long, previously_latched_long_gap = self._observe_turn_gap_detail(
+            request
+        )
         request = request.model_copy(
             update={
                 # A restored session's scalar remains useful for the optional
@@ -8127,7 +8142,7 @@ class SessionStreamFn:
                 ),
                 "cache_after_long_call": self._had_long_call,
                 "cache_automation": self._automation,
-                "cache_after_long_gap": self._observe_turn_gap(request),
+                "cache_after_long_gap": after_long_gap,
                 "preparation_ms": request.preparation_ms
                 + (time.perf_counter() - preparation_started) * 1000,
             }
@@ -8334,6 +8349,8 @@ class SessionStreamFn:
                 route_state=self._route_state,
             ),
             admission,
+            gap_was_long=gap_was_long,
+            previously_latched_long_gap=previously_latched_long_gap,
         ):
             usage = getattr(event, "usage", None)
             if tracks_context and usage is not None:
@@ -8402,13 +8419,28 @@ class SessionStreamFn:
         admission: tuple[str, AsyncExitStack] | None,
         *,
         signal: AbortSignal | None = None,
+        gap_was_long: bool = False,
+        previously_latched_long_gap: bool = False,
     ) -> AsyncGenerator[StreamEvent, None]:
         # ``signal`` lets the recorder classify an aborted evidence companion
         # as "aborted" (matching its durable receipt) on either path.
         if admission is None:
-            return self._record_stream(request, stream, signal=signal)
+            return self._record_stream(
+                request,
+                stream,
+                signal=signal,
+                gap_was_long=gap_was_long,
+                previously_latched_long_gap=previously_latched_long_gap,
+            )
         request_id, exit_stack = admission
-        recorder = self._record_stream(request, stream, request_id=request_id, signal=signal)
+        recorder = self._record_stream(
+            request,
+            stream,
+            request_id=request_id,
+            signal=signal,
+            gap_was_long=gap_was_long,
+            previously_latched_long_gap=previously_latched_long_gap,
+        )
         # If the consumer closes at a yield, settle the existing observation
         # before the cleanup callback checks for a missing final. Also close
         # the upstream iterator on this owned path rather than relying on GC.
@@ -8425,6 +8457,8 @@ class SessionStreamFn:
         *,
         request_id: str | None = None,
         signal: AbortSignal | None = None,
+        gap_was_long: bool = False,
+        previously_latched_long_gap: bool = False,
     ) -> AsyncGenerator[StreamEvent, None]:
         """Forward a provider stream unchanged, then record its usage analytics.
 
@@ -8831,6 +8865,40 @@ class SessionStreamFn:
                 # ``_last_turn_started`` untouched so a genuine expiry still
                 # flips ``_had_long_gap``.
                 self._last_turn_started = started_at
+            if (
+                ok
+                and outcome != "incomplete"
+                and request.purpose == "turn"
+                and not request.isolated
+                and not usage_estimated
+                and final_usage is not None
+            ):
+                prompt_tokens = _usage_prompt_tokens(final_usage, request.model.provider)
+                if prompt_tokens > 0:
+                    from local_operator.providers.anthropic_cache_ttl import (
+                        AUTOMATION_LONG_GAP_MIN_CONTEXT_TOKENS,
+                        update_automation_long_gap,
+                    )
+
+                    configured_min = _anthropic_cache_ttl_1h_min_context_tokens(self._settings)
+                    min_context = (
+                        configured_min
+                        if configured_min > 0
+                        else AUTOMATION_LONG_GAP_MIN_CONTEXT_TOKENS
+                    )
+                    self._had_long_gap, self._warm_5m_streak = update_automation_long_gap(
+                        had_long_gap=self._had_long_gap,
+                        previously_latched=previously_latched_long_gap,
+                        gap_was_long=gap_was_long,
+                        warm_5m_streak=self._warm_5m_streak,
+                        prompt_tokens=prompt_tokens,
+                        cache_read_tokens=int(final_usage.cache_read_tokens or 0),
+                        cache_write_1h_tokens=int(final_usage.cache_write_1h_tokens or 0),
+                        warm_cache_hit=_is_warm_keepalive_cache_hit(
+                            final_usage, request.model.provider
+                        ),
+                        min_context_tokens=min_context,
+                    )
             self._record_usage(
                 request,
                 component_chars,
@@ -9427,6 +9495,19 @@ def _cache_tokens_are_inside_input(provider: str) -> bool:
     return not (definition is not None and is_anthropic_messages_wire(definition.wire))
 
 
+def _usage_prompt_tokens(usage: Usage, provider: str) -> int:
+    """Best provider-reported total prompt context tokens for ``usage``."""
+    if usage.context_tokens and usage.context_tokens > 0:
+        return int(usage.context_tokens)
+    raw_inp = int(usage.input_tokens or 0)
+    read = int(usage.cache_read_tokens or 0)
+    write = int(usage.cache_write_tokens or 0)
+    serving_provider = usage.provider or provider
+    if _cache_tokens_are_inside_input(str(serving_provider)):
+        return max(raw_inp, read + write)
+    return raw_inp + read + write
+
+
 def _is_warm_keepalive_cache_hit(usage: Usage, provider: str) -> bool:
     """True when a keep-alive ping read at least half of its prompt context from cache.
 
@@ -9442,16 +9523,7 @@ def _is_warm_keepalive_cache_hit(usage: Usage, provider: str) -> bool:
     read = int(usage.cache_read_tokens or 0)
     if read <= 0:
         return False
-    if usage.context_tokens and usage.context_tokens > 0:
-        total = int(usage.context_tokens)
-    else:
-        raw_inp = int(usage.input_tokens or 0)
-        write = int(usage.cache_write_tokens or 0)
-        serving_provider = usage.provider or provider
-        if _cache_tokens_are_inside_input(str(serving_provider)):
-            total = max(raw_inp, read + write)
-        else:
-            total = raw_inp + read + write
+    total = _usage_prompt_tokens(usage, provider)
     return total > 0 and read * 2 >= total
 
 

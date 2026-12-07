@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from dataclasses import dataclass
 from typing import Any, Iterable, Literal, Sequence
 
@@ -43,6 +44,7 @@ __all__ = [
     "GEMINI_IN_TURN_KEEPALIVE_MAX_PINGS",
     "GEMINI_IN_TURN_KEEPALIVE_MIN_CONTEXT_TOKENS",
     "IN_TURN_KEEPALIVE_ENV_VAR",
+    "IN_TURN_KEEPALIVE_MIN_SLEEP_S",
     "KEEPALIVE_FIRE_CUSTOM_TYPE",
     "KEEPALIVE_KIND",
     "KEEPALIVE_LEAD_S",
@@ -59,6 +61,7 @@ __all__ = [
     "fire_decision",
     "in_turn_keepalive_decision",
     "in_turn_keepalive_schedule",
+    "in_turn_keepalive_sleep_s",
     "prefix_digest",
     "row_id",
 ]
@@ -177,6 +180,11 @@ ANTHROPIC_5M_IN_TURN_KEEPALIVE_MAX_PINGS: int = 4
 #: ``0`` / ``false`` / ``no`` / ``off`` disable it).
 IN_TURN_KEEPALIVE_ENV_VAR: str = "LOP_IN_TURN_CACHE_KEEPALIVE"
 
+#: Minimum anchored in-turn keep-alive sleep (seconds). Clamps overdue anchors
+#: away from zero so a rapid tool loop still yields to the event loop while
+#: firing well before the 300 s TTL expires.
+IN_TURN_KEEPALIVE_MIN_SLEEP_S: float = 1.0
+
 
 def _is_anthropic_claude_model_id(model_id: str) -> bool:
     """Whether ``model_id`` names an Anthropic Claude model across providers.
@@ -198,6 +206,36 @@ def in_turn_keepalive_schedule(model_id: str) -> tuple[float, int] | None:
             ANTHROPIC_5M_IN_TURN_KEEPALIVE_MAX_PINGS,
         )
     return None
+
+
+def in_turn_keepalive_sleep_s(
+    *,
+    now_monotonic: float,
+    last_turn_started: float | None,
+    interval_s: float = ANTHROPIC_5M_IN_TURN_KEEPALIVE_INTERVAL_S,
+) -> float:
+    """Compute the anchored sleep duration before the next in-turn keep-alive ping.
+
+    WHY: Anthropic's 5m TTL is refreshed when a request STARTS (not when a tool
+    batch begins). Sleeping a fresh ``interval_s`` from tool-batch entry ignores
+    streaming latency and earlier sequential tool calls, letting the total
+    start-to-start span cross 240-300 s without ever firing a ping. Anchoring
+    the deadline to ``last_turn_started`` subtracts the time already elapsed
+    since the last turn (or warm keep-alive) started, clamped to
+    ``[IN_TURN_KEEPALIVE_MIN_SLEEP_S, interval_s]`` (and never exceeding
+    ``interval_s`` when ``interval_s`` is smaller than ``1.0`` in fast tests).
+    """
+    if not math.isfinite(interval_s) or interval_s <= 0.0:
+        return 0.0
+    if (
+        last_turn_started is None
+        or not math.isfinite(now_monotonic)
+        or not math.isfinite(last_turn_started)
+    ):
+        return float(interval_s)
+    elapsed = now_monotonic - last_turn_started
+    remaining = float(interval_s) - elapsed
+    return min(float(interval_s), max(IN_TURN_KEEPALIVE_MIN_SLEEP_S, remaining))
 
 
 def _is_gemini_4_or_later_model_id(model_id: str) -> bool:

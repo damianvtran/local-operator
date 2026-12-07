@@ -2640,6 +2640,7 @@ def _claude_rejects_assistant_prefill(model_id: str) -> bool:
 
 
 _OPENROUTER_CHAT_ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
+_OPENROUTER_RESPONSES_ENDPOINT = "https://openrouter.ai/api/v1/responses"
 
 # Multi-upstream aggregators where endpoint/credential provenance identifies the
 # aggregator account rather than the upstream host that minted opaque
@@ -3339,14 +3340,19 @@ def _tools_to_openai_responses(tools: Sequence[AgentTool]) -> list[dict[str, Any
     turns optional op-specific fields into required ones and makes the model
     send defaults our validation correctly rejects on the wrong operation.
     Preserve the harness schema as authored, including free-form MCP arguments;
-    normal validation and approval still happen at dispatch.
+    normal validation and approval still happen at dispatch. Canonicalize
+    schema keys and deduplicate ``required`` lists (matching
+    :func:`_tools_to_openai`) so serialized tool bytes stay deterministic for
+    prefix caching.
     """
     return [
         {
             "type": "function",
             "name": tool.name,
             "description": tool.description,
-            "parameters": tool.parameters or {"type": "object", "properties": {}},
+            "parameters": _canonicalize_tool_schema(
+                tool.parameters or {"type": "object", "properties": {}}
+            ),
             "strict": False,
         }
         for tool in tools
@@ -3881,6 +3887,35 @@ def _openrouter_session_id(key: str) -> str:
     return f"{key[:223]}:{digest}"
 
 
+def _is_loopback_responses_endpoint(endpoint: str) -> bool:
+    """Whether ``endpoint`` is a strict loopback ``.../responses`` URL.
+
+    Loopback ``/responses`` proxies (local wire-metering or evaluation relays
+    forwarding to OpenAI/OpenRouter) preserve the Responses schema and need the
+    same wire contract. Fails closed on malformed URLs and rejects userinfo,
+    queries, fragments, non-http(s) schemes, or invalid ports so this stays as
+    strict as exact-match endpoint gates.
+    """
+    try:
+        parsed = urllib.parse.urlsplit(endpoint)
+        port = parsed.port
+    except ValueError:
+        return False
+    return (
+        parsed.scheme in {"http", "https"}
+        and parsed.username is None
+        and parsed.password is None
+        and "@" not in parsed.netloc
+        and (port is None or 1 <= port <= 65535)
+        and not parsed.query
+        and not parsed.fragment
+        and "?" not in endpoint
+        and "#" not in endpoint
+        and parsed.hostname in {"127.0.0.1", "localhost", "::1"}
+        and parsed.path.rstrip("/").endswith("/responses")
+    )
+
+
 def _find_matching_reasoning_detail_block(
     accumulated: list[dict[str, Any]],
     block_type: str,
@@ -4071,8 +4106,10 @@ class OpenAICompatClient:
         openai_api: str | None = None,
         oauth_base_url: str | None = None,
         openrouter_provider_preferences: Mapping[str, Any] | None = None,
+        provider: str | None = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
+        self._provider = provider
         # The OpenRouter `provider` routing object, resolved by the CALLER from
         # settings (this class is deliberately settings-free) and stored as a
         # private copy: `_build_body` assigns it onto the request body
@@ -4954,34 +4991,57 @@ class OpenAICompatClient:
         # where GPT-6.2+ places top-level `instructions` after the last
         # eligible cache breakpoint (billing the system prompt uncached every
         # turn).
-        if endpoint == "https://openrouter.ai/api/v1/responses":
+        if endpoint == _OPENROUTER_RESPONSES_ENDPOINT:
             return is_openrouter_openai_dev_model
         # Loopback `/responses` proxies (local wire-metering or evaluation
         # relays forwarding to OpenAI/OpenRouter) preserve the Responses schema
         # and need the same developer-role prefix placement so prefix caching
-        # stays warm. Fail closed on malformed URLs and reject userinfo,
-        # queries, fragments, or invalid ports so this stays as strict as the
-        # exact-match routes above.
-        try:
-            parsed = urllib.parse.urlsplit(endpoint)
-            port = parsed.port
-        except ValueError:
-            return False
-        if (
-            parsed.scheme in {"http", "https"}
-            and parsed.username is None
-            and parsed.password is None
-            and "@" not in parsed.netloc
-            and (port is None or 1 <= port <= 65535)
-            and not parsed.query
-            and not parsed.fragment
-            and "?" not in endpoint
-            and "#" not in endpoint
-            and parsed.hostname in {"127.0.0.1", "localhost", "::1"}
-            and parsed.path.rstrip("/").endswith("/responses")
-        ):
+        # stays warm.
+        if _is_loopback_responses_endpoint(endpoint):
             return is_openai_dev_model or is_openrouter_openai_dev_model
         return False
+
+    def _has_openrouter_headers(self) -> bool:
+        """Whether OpenRouter attribution headers are configured on this client."""
+        return any(key.lower().startswith("x-openrouter-") for key in self._extra_headers)
+
+    def _is_openrouter_responses_target(self, request: ChatRequest, endpoint: str) -> bool:
+        """Whether a ``/responses`` request targets OpenRouter directly or via loopback proxy.
+
+        Recognizes both the direct official OpenRouter Responses URL
+        (``https://openrouter.ai/api/v1/responses``) and strict loopback
+        ``.../responses`` proxy URLs (``127.0.0.1``, ``localhost``, ``::1``)
+        when the request or client identifies OpenRouter (``request.model.provider
+        == "openrouter"``, ``self._provider == "openrouter"``, OpenRouter
+        attribution headers, or OpenRouter provider preferences on a non-Radient
+        client). Fails closed on native OpenAI (including loopback OpenAI
+        proxies), Radient, Codex, non-loopback custom gateways, and malformed
+        or adversarial URLs.
+        """
+        is_official = endpoint == _OPENROUTER_RESPONSES_ENDPOINT
+        is_loopback = not is_official and _is_loopback_responses_endpoint(endpoint)
+        if not (is_official or is_loopback):
+            return False
+        req_provider = request.model.provider
+        # Radient fronts OpenRouter and shares ``openrouter_provider_preferences``
+        # in ``client_for_spec``, but deliberately stays out of OpenRouter
+        # cache-affinity / ``session_id`` gating (matching ``_affinity_enabled``).
+        if req_provider in {"radient", "radient-key"} or self._provider in {
+            "radient",
+            "radient-key",
+        }:
+            return False
+        if req_provider == "openrouter":
+            return True
+        if is_official:
+            # Non-openrouter spec pointed at openrouter.ai without matching
+            # request provider fails closed (e.g. failover clone).
+            return False
+        return (
+            self._provider == "openrouter"
+            or self._has_openrouter_headers()
+            or self._openrouter_provider_preferences is not None
+        )
 
     def _build_responses_body(
         self, request: ChatRequest, *, endpoint: str | None = None, scope: str | None = None
@@ -5063,16 +5123,45 @@ class OpenAICompatClient:
             # Same key and the same top-level placement as the chat-completions
             # body above: the Responses API spells `service_tier` identically.
             body["service_tier"] = fast.value
+        openrouter_responses = self._is_openrouter_responses_target(request, actual_endpoint)
         if request.model.supports_prompt_cache and request.prompt_cache_key:
             body["prompt_cache_key"] = request.prompt_cache_key
-            # The public API's default respects the organization's data policy;
-            # forcing 24h can override ZDR's in-memory default or be unsupported
-            # on older/unknown models. Leave custom gateways' contract untouched.
-            if not (
+            if openrouter_responses:
+                # OpenRouter activates sticky provider routing on the VERY FIRST
+                # successful request when ``session_id`` (max 256 chars) is set,
+                # matching Chat Completions. Do not blindly attach OpenAI's
+                # ``prompt_cache_retention: "24h"`` on OpenRouter ``/responses``
+                # where upstream host defaults and ZDR/routing policies apply.
+                body["session_id"] = _openrouter_session_id(request.prompt_cache_key)
+            elif not (
                 request.model.provider == "openai"
                 and actual_endpoint == "https://api.openai.com/v1/responses"
             ):
+                # The public API's default respects the organization's data policy;
+                # forcing 24h can override ZDR's in-memory default or be unsupported
+                # on older/unknown models. Leave custom gateways' contract untouched.
                 body["prompt_cache_retention"] = "24h"
+        if openrouter_responses:
+            # Mirror Chat Completions' OpenRouter ``provider`` routing block:
+            # deepcopy caller preferences so neither side mutates the other,
+            # respect any explicit user host opinion (``order``/``only``/
+            # ``ignore``/``sort``), and otherwise emit sticky ``order``/
+            # ``ignore`` cache affinity so OpenRouter does not silently hop
+            # upstream hosts mid-session and invalidate the prompt cache.
+            user_prefs = self._openrouter_provider_preferences or {}
+            provider_obj: dict[str, Any] = copy.deepcopy(dict(user_prefs)) if user_prefs else {}
+            user_has_routing = bool(user_prefs.keys() & {"order", "only", "ignore", "sort"})
+            if (
+                (request.provider_affinity or request.provider_avoid)
+                and request.model.supports_prompt_cache
+                and not user_has_routing
+            ):
+                if request.provider_affinity:
+                    provider_obj["order"] = [request.provider_affinity]
+                if request.provider_avoid:
+                    provider_obj["ignore"] = sorted(request.provider_avoid)
+            if provider_obj:
+                body["provider"] = provider_obj
         if actual_endpoint == "https://api.openai.com/v1/responses" and body.get(
             "prompt_cache_key"
         ):
@@ -5706,6 +5795,11 @@ class OpenAICompatClient:
         terminal_stop: str | None = None
         terminal_error: str | None = None
         announced_id: str | None = None
+        #: The upstream host an aggregator routed to, read off Responses SSE
+        #: frames (top-level ``provider`` or nested ``response.provider``). Same
+        #: contract as the chat wire: last valid carrier wins, a refused value
+        #: leaves the previous one standing, ``None`` when never sent.
+        served_provider: str | None = None
         #: The model the upstream says actually answered (``response.model``), read
         #: off frames this loop already parses. Same contract as the chat wire's
         #: capture: the last carrier wins and a refused value leaves the previous
@@ -5839,7 +5933,17 @@ class OpenAICompatClient:
                     payload = json.loads(data)
                 except json.JSONDecodeError:
                     continue
+                if not isinstance(payload, dict):
+                    continue
                 self._observe_responses_event(payload)
+                provider_candidate = _served_provider_name(payload.get("provider"))
+                if provider_candidate:
+                    served_provider = provider_candidate
+                nested_response = payload.get("response")
+                if isinstance(nested_response, Mapping):
+                    nested_provider = _served_provider_name(nested_response.get("provider"))
+                    if nested_provider:
+                        served_provider = nested_provider
                 event_type = payload.get("type", "")
                 if terminal_stop is not None:
                     # Completion closes generated output, not the transport's
@@ -6145,6 +6249,7 @@ class OpenAICompatClient:
             usage=usage,
             provider_payload=provider_payload,
             error=terminal_error,
+            served_provider=served_provider,
             served_model=served_model,
         )
 
@@ -9822,6 +9927,7 @@ def client_for_spec(
         extra_headers=extra_headers,
         openai_api=openai_api if spec.provider == "openai" else "chat_completions",
         openrouter_provider_preferences=routed_preferences,
+        provider=spec.provider,
         # Suppressed only when the spec names a base the registry did NOT
         # supply, which is a deliberate endpoint override (a gateway, a proxy)
         # and must not be second-guessed per credential. `build_model_spec`
