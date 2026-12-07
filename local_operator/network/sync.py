@@ -65,6 +65,7 @@ from local_operator.session.approval_policy import OVERRIDE_FILENAME
 from local_operator.session.runtime.artefact_names import SIGNAL_REFUSALS_NAME
 
 if TYPE_CHECKING:
+    from local_operator.network.audit import AuditLog
     from local_operator.network.relay import RelayServer
 
 logger = logging.getLogger(__name__)
@@ -4704,10 +4705,17 @@ def _release_registration(kind: str, server: "RelayServer", thread: threading.Th
 
 _REPLICA_AUDIT_EVENT = "session.replica.admitted"
 _REPLICA_AUDIT_STATUSES = ("audited", "degraded", "unconfirmed")
+# audit.py's reference writer measurements: 115 ms max durable append (n=200)
+# and 32 ms max full rotation (n=5). Leave headroom for both, but do not make
+# replica content wait out the writer's 5 s file lock or the 60 s sync RPC.
+_REPLICA_AUDIT_WAIT_S = 0.25
 
 
 def _replica_audit_eligible(server: RelayServer, session_id: str) -> bool:
-    from local_operator.session.placement import HandoffJournalUnreadable, handoff_in_flight
+    from local_operator.session.placement import (
+        HandoffJournalUnreadable,
+        handoff_in_flight,
+    )
 
     # A whole move plan can hash to the same id as a replica plan (no torn tail).
     # The source's own handoff state, not that digest or a peer's purpose claim,
@@ -4726,6 +4734,8 @@ class _ReplicaAdmission:
     healthy: bool
     next_span: tuple[str, int] | None = None
     span_audited: bool = False
+    missed: bool = False
+    retry_after: float = 0.0
     lock: threading.Lock = field(default_factory=threading.Lock)
 
 
@@ -4736,24 +4746,56 @@ def _replica_audit_healthy(server: RelayServer) -> bool:
         return False
 
 
-def _audit_replica_admission(
-    server: RelayServer, peer: str, session_id: str, phase: Literal["plan", "fetch", "verify"]
-) -> bool:
-    from local_operator.network.audit import AuditEvent
+class _ReplicaAuditSlot:
+    """One in-flight admission per source handler, with no waiting work queue."""
 
-    try:
-        return server.audit.record_required(
-            AuditEvent(
-                event=_REPLICA_AUDIT_EVENT,
-                actor=peer,
-                subject=session_id,
-                outcome="ok",
-                detail={"phase": phase},
-            )
-        )
-    except Exception:  # noqa: BLE001 — audit loss cannot refuse an authorized replica refresh
-        logger.warning("sync: replica admission audit could not be confirmed")
-        return False
+    def __init__(self, server: RelayServer) -> None:
+        self._server = server
+        self._slot = threading.Lock()
+        self._writer: AuditLog | None = None
+
+    def healthy(self) -> bool:
+        writer = self._writer
+        return _replica_audit_healthy(self._server) and (writer is None or writer.admits_required())
+
+    def record(self, peer: str, session_id: str, phase: Literal["plan", "fetch", "verify"]) -> bool:
+        from local_operator.network.audit import AuditEvent
+
+        if not self._slot.acquire(blocking=False):
+            return False
+        confirmed = threading.Event()
+        finished = threading.Event()
+
+        def write() -> None:
+            try:
+                if self._writer is None:
+                    self._writer = self._server.audit.replica_admission_writer()
+                if self.healthy() and self._writer.record_required(
+                    AuditEvent(
+                        event=_REPLICA_AUDIT_EVENT,
+                        actor=peer,
+                        subject=session_id,
+                        outcome="ok",
+                        detail={"phase": phase},
+                    )
+                ):
+                    confirmed.set()
+            except Exception:  # noqa: BLE001 — audit loss cannot refuse an authorized refresh
+                logger.warning("sync: replica admission audit could not be confirmed")
+            finally:
+                self._slot.release()
+                finished.set()
+
+        # A filesystem call can stay pending past the reply deadline. Keep that
+        # call off the shared relay pool and retain its slot until it really ends.
+        # A daemon is deliberate: an uninterruptible write must not join at exit.
+        try:
+            threading.Thread(target=write, name="mesh-replica-audit", daemon=True).start()
+        except RuntimeError:
+            self._slot.release()
+            return False
+        # The outcome belongs to this reply alone; a late row cannot upgrade it.
+        return finished.wait(_REPLICA_AUDIT_WAIT_S) and confirmed.is_set()
 
 
 class _ReplicaAdmissions:
@@ -4766,6 +4808,7 @@ class _ReplicaAdmissions:
 
     def __init__(self, server: RelayServer) -> None:
         self.server = server
+        self.writer = _ReplicaAuditSlot(server)
         self.plans: OrderedDict[tuple[str, str, str], _ReplicaAdmission] = OrderedDict()
         self.lock = threading.Lock()
 
@@ -4782,9 +4825,11 @@ class _ReplicaAdmissions:
         transcript = reply["transcript"]
         starts = {str(item["name"]): 0 for item in (*reply["items"], *reply["attachments"])}
         starts[TRANSCRIPT_NAME] = int(transcript["prefix_bytes"])
-        audited = _audit_replica_admission(self.server, link.device_id, session_id, "plan")
-        healthy = _replica_audit_healthy(self.server)
-        state = _ReplicaAdmission(starts, audited and healthy, healthy)
+        audited = self.writer.healthy() and self.writer.record(link.device_id, session_id, "plan")
+        healthy = self.writer.healthy()
+        state = _ReplicaAdmission(
+            starts, audited and healthy, healthy, missed=healthy and not audited
+        )
         with self.lock:
             self.plans[key] = state
             self.plans.move_to_end(key)
@@ -4819,7 +4864,10 @@ class _ReplicaAdmissions:
                         del self.plans[key]
                 reply["audit_status"] = "unconfirmed"
                 return
-            healthy = _replica_audit_healthy(self.server)
+            healthy = self.writer.healthy()
+            if not healthy:
+                state.missed = False
+                state.retry_after = 0.0
             if phase == "fetch":
                 offset = int(reply["offset"])
                 previous = state.next_span
@@ -4833,15 +4881,22 @@ class _ReplicaAdmissions:
                 state.next_span = (
                     (name, int(frame.get("prefix_bytes") or 0)) if reply["matches"] else None
                 )
-            if not healthy:
-                audited = False
-            elif not state.healthy or not (contiguous or planned):
-                audited = _audit_replica_admission(self.server, link.device_id, session_id, phase)
-            else:
-                # A fresh resume receipt can cover its continuation, not a
-                # different member whose initial plan failed to reach disk.
-                audited = state.span_audited if contiguous else state.plan_audited
-            state.healthy = _replica_audit_healthy(self.server)
+            # A fresh resume receipt covers its continuation, not a different
+            # member whose initial plan failed. Missing evidence, even with a
+            # healthy writer, is a recovery trigger. Try the first follow-up
+            # immediately, then pace repeated misses without sleeping in the relay.
+            covered = (contiguous and state.span_audited) or (planned and state.plan_audited)
+            now = time.monotonic()
+            audited = healthy and state.healthy and covered
+            if healthy and not audited and now >= state.retry_after:
+                audited = self.writer.record(link.device_id, session_id, phase)
+                state.retry_after = (
+                    time.monotonic() + _REPLICA_AUDIT_WAIT_S
+                    if state.missed and not audited
+                    else 0.0
+                )
+                state.missed = not audited
+            state.healthy = self.writer.healthy()
             state.span_audited = audited and state.healthy
             reply["audit_status"] = "audited" if state.span_audited else "degraded"
 
@@ -4863,7 +4918,8 @@ def make_handler(server: "RelayServer") -> Callable[[Any, dict[str, Any]], dict[
         if not session_id:
             raise _refusal("bad_request", "a sync needs a conversation id")
         # The relay has already authorized the request against current membership
-        # and session scope. This slow op runs off the event loop, including fsync.
+        # and session scope. Content I/O runs off the event loop; replica audit
+        # has its own bounded admission slot and cannot hold this worker indefinitely.
         # Only annotate successful source replies; nothing here can authorize egress.
         if phase == "plan":
             reply = _plan(server, link, frame)

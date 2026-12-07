@@ -1,0 +1,5 @@
+{
+  "cli.sessions_sync.audit_degraded": "所有者未能确认本次刷新已完整记入审计日志。请在所有者的设备上运行`{command}`，检查审计日志写入组件。",
+  "cli.sessions_sync.audit_legacy": "所有者未报告本次刷新的审计覆盖情况。",
+  "cli.sessions_sync.audit_unconfirmed": "无法确认本次刷新的审计覆盖情况。"
+}

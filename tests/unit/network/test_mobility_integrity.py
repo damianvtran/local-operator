@@ -30,8 +30,10 @@ the slice's tests.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -658,24 +660,27 @@ def test_replica_refresh_reports_owner_audit_over_a_real_link(
     assert initial["detail"] == {"phase": "plan"}
     assert not _replica_admissions(holder.root)
 
-    real_required = owner.audit.record_required
+    real_required = audit.AuditLog.record_required
     failed_attempts: list[str] = []
 
-    def fail_replica_write(event: audit.AuditEvent, **context: Any) -> bool:
+    def fail_replica_write(writer: audit.AuditLog, event: audit.AuditEvent, **context: Any) -> bool:
         if event.event == "session.replica.admitted":
             failed_attempts.append(str(event.detail["phase"]))
             raise OSError("synthetic durability failure")
-        return real_required(event, **context)
+        return real_required(writer, event, **context)
 
     with monkeypatch.context() as outage:
         if fault == "disabled":
             outage.setattr(owner.audit, "_enabled", False)
         else:
-            outage.setattr(owner.audit, "record_required", fail_replica_write)
+            outage.setattr(audit.AuditLog, "record_required", fail_replica_write)
         append("outage")
         assert refresh("degraded")["bytes"] > sync.SYNC_CHUNK_BYTES
         assert _replica_admissions(owner.root) == [initial]
-        assert failed_attempts == (["plan"] if fault == "write_failure" else [])
+        if fault == "write_failure":
+            assert failed_attempts[:2] == ["plan", "fetch"]
+        else:
+            assert not failed_attempts
         # The replica's integrity proof, not its audit receipt, governs local recovery.
         promoted = sync.promote_replica(holder.root, SESSION)
         assert promoted["session_id"] != SESSION
@@ -689,6 +694,104 @@ def test_replica_refresh_reports_owner_audit_over_a_real_link(
     assert recovered["seq"] > old["seq"] == initial["seq"]
     assert recovered["detail"] == {"phase": "plan"}
     print(f"durable_replica_rows=2 closed_detail={recovered['detail']} local_promotion=new_id")
+
+
+def test_replica_refresh_returns_before_pending_audit_fsync(
+    pair: Devices, monkeypatch: pytest.MonkeyPatch  # noqa: F811 — the imported fixture
+) -> None:
+    owner, holder, _host, _port = pair
+    _pair_settled(pair, monkeypatch, role="read")
+    source = _owned_session(owner, rows=20) / sync.TRANSCRIPT_NAME
+    monkeypatch.setattr(sync, "SYNC_CHUNK_BYTES", 64)
+    entered, release, completed = threading.Event(), threading.Event(), threading.Event()
+    active = threading.local()
+    real_fsync, real_required = os.fsync, audit.AuditLog.record_required
+    writes: list[threading.Thread] = []
+
+    def observe(writer: audit.AuditLog, event: audit.AuditEvent, **kwargs: Any) -> bool:
+        if event.event != "session.replica.admitted":
+            return real_required(writer, event, **kwargs)
+        writes.append(threading.current_thread())
+        active.replica = True
+        try:
+            return real_required(writer, event, **kwargs)
+        finally:
+            active.replica = False
+            completed.set()
+
+    def hold_fsync(fd: int) -> None:
+        if getattr(active, "replica", False) and not entered.is_set():
+            opened, path = os.fstat(fd), store.audit_path(owner.root).stat()
+            if (opened.st_dev, opened.st_ino) == (path.st_dev, path.st_ino):
+                entered.set()
+                assert release.wait(15), "test did not release the pending audit fsync"
+        real_fsync(fd)
+
+    monkeypatch.setattr(audit.AuditLog, "record_required", observe)
+    monkeypatch.setattr(os, "fsync", hold_fsync)
+    try:
+        result = sync.request_sync(SESSION, root=holder.root)
+        assert entered.is_set() and not completed.is_set(), "copy must finish during the fsync"
+        assert result["ok"] and result["audit_status"] == "degraded", result
+        replica = sync.replica_dir(holder.root, SESSION) / source.name
+        assert (
+            result["bytes"] > sync.SYNC_CHUNK_BYTES and replica.read_bytes() == source.read_bytes()
+        )
+        assert len(writes) == 1, "busy slot must not queue another audit write per chunk"
+        assert writes[0].daemon
+        # In-process log access still works: the pending replica fsync owns its
+        # own RLock, not the lock that status/teardown/peer-file policy rely on.
+        assert owner.audit._write_lock.acquire(blocking=False)  # noqa: SLF001
+        owner.audit._write_lock.release()  # noqa: SLF001
+        print(f"pending_fsync=True writes={len(writes)} bytes={result['bytes']} result=degraded")
+    finally:
+        release.set()
+        if writes and writes[0] is not threading.current_thread():
+            assert completed.wait(5), "admission did not finish after fsync was released"
+            writes[0].join(timeout=5)
+            assert not writes[0].is_alive()
+    assert [row["detail"] for row in _replica_admissions(owner.root)] == [{"phase": "plan"}]
+    assert sync.read_replica_cursor(holder.root, SESSION)["audit_status"] == "degraded"
+    print("late_plan_durable=True cursor=degraded")
+
+
+def test_replica_refresh_retries_missing_confirmation_without_a_health_flip(
+    pair: Devices, monkeypatch: pytest.MonkeyPatch  # noqa: F811 — the imported fixture
+) -> None:
+    owner, holder, _host, _port = pair
+    _pair_settled(pair, monkeypatch, role="read")
+    source = _owned_session(owner, rows=20) / sync.TRANSCRIPT_NAME
+    monkeypatch.setattr(sync, "SYNC_CHUNK_BYTES", 64)
+    real_required = audit.AuditLog.record_required
+    attempts: list[tuple[str, bool]] = []
+    transcript_statuses: list[str] = []
+    real_ask = mobility.LinkTransport.ask
+
+    def remember(self: mobility.LinkTransport, frame: dict[str, Any]) -> dict[str, Any]:
+        reply = real_ask(self, frame)
+        if frame.get("phase") == "fetch" and frame.get("name") == source.name:
+            transcript_statuses.append(reply["audit_status"])
+        return reply
+
+    def first_miss(writer: audit.AuditLog, event: audit.AuditEvent, **kwargs: Any) -> bool:
+        if event.event == "session.replica.admitted":
+            attempts.append((str(event.detail["phase"]), writer.admits_required()))
+            if len(attempts) == 1:
+                return False  # lock timeout can fail without flipping writer health
+        return real_required(writer, event, **kwargs)
+
+    monkeypatch.setattr(audit.AuditLog, "record_required", first_miss)
+    monkeypatch.setattr(mobility.LinkTransport, "ask", remember)
+    result = sync.request_sync(SESSION, root=holder.root)
+    assert result["ok"] and result["audit_status"] == "degraded", result
+    # No plan receipt exists: the transcript and title each need one admission.
+    assert attempts == [("plan", True), ("fetch", True), ("fetch", True)]
+    assert len(transcript_statuses) > 1 and set(transcript_statuses) == {"audited"}
+    assert [row["detail"] for row in _replica_admissions(owner.root)] == [{"phase": "fetch"}] * 2
+    replica = sync.replica_dir(holder.root, SESSION) / source.name
+    assert replica.read_bytes() == source.read_bytes()
+    assert sync.read_replica_cursor(holder.root, SESSION)["audit_status"] == "degraded"
+    print(f"attempts={attempts} durable_fetch=True bytes={result['bytes']} aggregate=degraded")
 
 
 def test_replica_refresh_denies_out_of_scope_and_revoked_peers_during_audit_outage(
@@ -801,6 +904,76 @@ def test_replica_refresh_does_not_erase_degraded_or_missing_span_evidence(
         reply = sync.request_sync(SESSION, root=holder.root)
         assert reply["ok"] and reply["audit_status"] == expected, reply
         print(f"missing_evidence={expected} ok=True")
+
+
+def test_replica_refresh_public_cli_qualifies_only_incomplete_audit(
+    pair: Devices, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]  # noqa: F811
+) -> None:
+    from local_operator import cli
+
+    # Test runners already install logging. The process entry point would keep
+    # a handler backed by capsys's temporary stream after this in-process call.
+    monkeypatch.setattr(cli, "configure_cli_logging", lambda: None)
+    owner, holder, _host, _port = pair
+    _pair_settled(pair, monkeypatch, role="read")
+    source = _owned_session(owner, rows=10) / sync.TRANSCRIPT_NAME
+    replica = sync.replica_dir(holder.root, SESSION) / source.name
+    real_ask = mobility.LinkTransport.ask
+    compat = ""
+
+    def reply_with_legacy_or_unknown_status(
+        self: mobility.LinkTransport, frame: dict[str, Any]
+    ) -> dict[str, Any]:
+        reply = real_ask(self, frame)
+        if compat == "legacy":
+            reply.pop("audit_status", None)
+        elif compat == "unconfirmed":
+            reply["audit_status"] = "future-audit-status"
+        return reply
+
+    monkeypatch.setattr(mobility.LinkTransport, "ask", reply_with_legacy_or_unknown_status)
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(holder.root))
+    monkeypatch.setenv("LOP_LANG", "en")
+    argv = ["lop", "sessions", "sync", SESSION, "--owner", owner.identity.device_id]
+    monkeypatch.setattr(sys, "argv", argv)
+    rendered: list[str] = []
+    for status, notice in (
+        ("audited", ""),
+        (
+            "degraded",
+            "The owner could not confirm a complete audit of this refresh. "
+            "Run `lop network status` on the owner device to check its audit writer.",
+        ),
+        ("legacy", "The owner did not report audit coverage for this refresh."),
+        ("unconfirmed", "Audit coverage for this refresh could not be confirmed."),
+    ):
+        compat = status
+        with monkeypatch.context() as writer:
+            writer.setattr(owner.audit, "_enabled", status != "degraded")
+            with source.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps({"type": "assistant", "content": status}) + "\n")
+            capsys.readouterr()
+            assert cli.main() == 0
+            stdout = capsys.readouterr().out
+            assert replica.read_bytes() == source.read_bytes()
+            cursor = sync.read_replica_cursor(holder.root, SESSION)
+            assert cursor["audit_status"] == status
+            assert stdout.startswith(f"Synced {SESSION} from {owner.identity.device_id} (")
+            lines = stdout.splitlines()
+            assert lines[1:] == ([notice] if notice else []), stdout
+            rendered.append(
+                f"human={status} {stdout.replace(owner.identity.device_id, 'OWNER').strip()}"
+            )
+
+    bad_id = "abcdef123456"
+    monkeypatch.setattr(sys, "argv", [*argv[:3], bad_id, *argv[4:]])
+    capsys.readouterr()
+    assert cli.main() == 1
+    refused = capsys.readouterr()
+    assert refused.out == "" and "does not live on this device" in refused.err
+    assert not any(sync.replica_dir(holder.root, bad_id).rglob("*"))
+    print("\n".join(rendered))
+    print("human_refusal exit=1 no_receipt_or_replica_files")
 
 
 def test_replica_refresh_does_not_classify_a_prepared_handoff_as_replica(

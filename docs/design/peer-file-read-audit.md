@@ -20,18 +20,22 @@ The source relay admits an authorized `net_sync` replica plan in
 subject, and only the admission phase (`plan`, `fetch`, or `verify`) in detail.
 This records admission, not delivery. An owner-built replica plan on the same
 link and session covers its planned and contiguous chunks while the writer is
-healthy. Prefix verification, noncontiguous resumes, and continuation after an
-observed outage can take a fresh admission. In-flight ownership handoffs and
-whole-transcript move plans are outside this policy.
+healthy. Prefix verification, noncontiguous resumes, and continuation after a
+missing receipt can take a fresh admission. The source bounds the wait for a
+replica receipt, with at most one admission in flight and no queue; a late row
+cannot amend a reply. In-flight ownership handoffs and whole-transcript move
+plans are outside this policy.
 
-A confirmed audit outage does not block an otherwise-authorized replica
-refresh. The replica receipt (`lop sessions sync --json`) and cursor expose
-`audit_status` separately from transfer success: `audited` for confirmed
-coverage throughout the attempt, `degraded` for known failed durability,
-`unconfirmed` for incomplete evidence, or `legacy` when all source replies
-omit the field. A later audited span does not erase a prior gap. These statuses
-neither grant peer access nor participate in local replica promotion. The S1
-peer-file policy below still fails closed, and moves keep their existing policy.
+An audit outage does not block an otherwise-authorized replica refresh.
+The replica receipt (`lop sessions sync --json`) and cursor expose `audit_status`
+separately from transfer success: `audited` for confirmed coverage throughout
+that refresh, `degraded` for a known gap in durable confirmation, `unconfirmed`
+for incomplete evidence, or `legacy` when all source replies omit the field.
+Within one refresh, a later audited span does not erase an earlier gap. Each
+receipt and cursor describes its own refresh. The default CLI reports incomplete
+coverage without changing the transfer's exit status. These statuses neither
+grant peer access nor participate in local replica promotion. The S1 peer-file
+policy below still fails closed, and moves keep their existing policy.
 
 ## Admission and durability
 

@@ -1,0 +1,5 @@
+{
+  "cli.sessions_sync.audit_degraded": "El propietario no pudo confirmar que la auditoría de esta actualización fuera completa. Ejecuta `{command}` en el dispositivo del propietario para revisar el componente que escribe el registro de auditoría.",
+  "cli.sessions_sync.audit_legacy": "El propietario no informó sobre la cobertura de auditoría de esta actualización.",
+  "cli.sessions_sync.audit_unconfirmed": "No se pudo confirmar la cobertura de auditoría de esta actualización."
+}
