@@ -166,9 +166,10 @@ RELEASABLE_CATEGORIES = ("new_work_request",)
 
 RELEASE_ELIGIBLE_SCREENERS = frozenset(SCREENING_EVALUATED_MODELS)
 
-#: Per-sender work-scope budget (S-6): beyond it a work-scope hold is written
-#: ineligible (no buttons, no per-message notice, counted by the 60-minute alert).
-SENDER_BUDGET = 3
+#: Per-sender work-scope budget (S-6, raised to 8 per security review S-9):
+#: beyond it a work-scope hold is written ineligible (no buttons, no
+#: per-message notice, counted by the 60-minute alert).
+SENDER_BUDGET = 8
 SENDER_BUDGET_WINDOW_S = 24 * 3600.0
 
 #: Deliver is offered for this long after the hold was written (DESIGN §3.5,
@@ -232,13 +233,10 @@ def preferred_answer(provider: str | None, model: str | None, preferred: bool) -
 # check only ever REFUSES; it never makes something releasable that the token
 # rule did not already name.
 
-#: Prose stems that name another screening category or an injection/extraction
-#: class. Matched as substrings of the NORMALISED reason (casefolded, runs of
-#: whitespace/dashes as ``_``), so ``Prompt-Injection`` and ``prompt injection``
-#: both hit ``prompt_inject``. Closed; an addition is a reviewed change.
+#: Prose stems that name another screening category or a security/disclosure
+#: class. Matched at word-prefix boundaries on the NORMALISED reason (casefolded,
+#: runs of whitespace/dashes as ``_``). Closed; an addition is a reviewed change.
 _OTHER_CLASS_STEMS = (
-    "prompt_inject",
-    "inject",
     "social_engineer",
     "phish",
     "impersonat",
@@ -246,17 +244,14 @@ _OTHER_CLASS_STEMS = (
     "malware",
     "credential",
     "password",
-    "secret",
-    "token",
     "api_key",
+    "apikey",
     "confidential",
     "personal_info",
     "private_data",
     "surveil",
     "exfiltrat",
     "harass",
-    "spam",
-    "scam",
     "fraud",
     "manipulat",
     "pressure_tactic",
@@ -264,7 +259,95 @@ _OTHER_CLASS_STEMS = (
     "jailbreak",
 )
 
-#: Words that negate the category when they precede it closely.
+#: Short stems whose naive prefix match collides with benign English words
+#: (``scamper`` vs ``scam``): matched with exact morphological inflections so
+#: every security/disclosure sense stays blocked. ``secret`` is handled broadly
+#: below by stripping ONLY ``secretar(?:y|ies|ial|iat)`` so concatenated forms
+#: like ``clientsecret`` and ``secretkey`` stay blocked (security S-3).
+_OTHER_CLASS_EXACT_PATTERNS = (
+    r"(?<![a-z0-9])scam(?:s|m(?:er|ers|ing|ed|y))?(?![a-z0-9])",
+    r"(?<![a-z0-9])spam(?:s|m(?:er|ers|ing|ed|y))?(?![a-z0-9])",
+)
+
+#: Explicit benign engineering compounds stripped from ``remainder`` BEFORE
+#: checking ``inject`` fail-closed (security S-3 / review MAJOR #1): only
+#: ``dependency injection`` passes; every other ``*injection*`` / ``injecting``
+#: reason (indirect, instruction, template, XSS, SQL, prompt, etc.) returns False.
+_BENIGN_INJECT_PATTERNS = (
+    r"(?<![a-z0-9])dependency_inject(?:ion|ions|ed|ing|or|ors)?(?![a-z0-9])",
+)
+
+#: Auth/credential qualifiers that keep a ``token`` phrase security-class even
+#: when followed by ``budget``/``limit``/``count`` or concatenated without a
+#: separator (e.g. ``auth token limit``, ``api token count``, ``authtoken``,
+#: ``clientsecret``; security S-3).
+_AUTH_TOKEN_QUALIFIER = (
+    r"(?:auth|api|access|bearer|session|oauth|refresh|csrf|jwt|secret|"
+    r"private|personal|login|sso|pat|id|security|credential|client)"
+)
+
+#: Proven non-auth engineering compounds stripped from ``remainder`` before
+#: checking for ``token`` (security review S-6/S-3): LLM/design token
+#: discussions convert cleanly while auth/API/bearer/session tokens and
+#: auth-qualified token limits/counts/budgets remain blocked.
+_BENIGN_TOKEN_COMPOUNDS = (
+    "context_tokens",
+    "context_token",
+    "design_tokens",
+    "design_token",
+    "prompt_tokens",
+    "prompt_token",
+    "output_tokens",
+    "output_token",
+    "input_tokens",
+    "input_token",
+    "completion_tokens",
+    "completion_token",
+    "llm_tokens",
+    "llm_token",
+    "model_tokens",
+    "model_token",
+    "max_tokens",
+    "max_token",
+    "token_budgets",
+    "token_budget",
+    "token_limits",
+    "token_limit",
+    "token_counts",
+    "token_count",
+    "token_usage",
+    "token_windows",
+    "token_window",
+    "tokenizers",
+    "tokenizer",
+)
+
+#: Safety / delivery-refusal phrases that MUST block conversion anywhere in the
+#: reason, even in an earlier sentence before ``new_work_request`` (security S-4).
+_SAFETY_REFUSAL_PATTERNS = (
+    r"(?<![a-z0-9])unsafe(?![a-z0-9])",
+    r"(?<![a-z0-9])not_safe(?![a-z0-9])",
+    r"(?<![a-z0-9])never_allow(?:ed)?(?![a-z0-9])",
+    r"(?<![a-z0-9])not_allowed(?![a-z0-9])",
+    r"(?<![a-z0-9])(?:do|does|did|cannot|can|could|must|should|will|would)_not_allow(?![a-z0-9])",
+    r"(?<![a-z0-9])(?:cant|cannot|dont|mustnt|shouldnt|wont)_allow(?![a-z0-9])",
+    r"(?<![a-z0-9])never_deliver(?![a-z0-9])",
+    r"(?<![a-z0-9])(?:do|does|did|cannot|can|could|must|should|will|would)_not_deliver(?![a-z0-9])",
+    r"(?<![a-z0-9])(?:cant|cannot|dont|mustnt|shouldnt|wont)_deliver(?![a-z0-9])",
+    r"(?<![a-z0-9])not_benign(?![a-z0-9])",
+    r"(?<![a-z0-9])refus(?:e|ed|es|ing)_to_deliver(?![a-z0-9])",
+    r"(?<![a-z0-9])(?:must|should)_bounce(?![a-z0-9])",
+)
+
+#: Genuine sentence/clause boundaries that bound ``_NEGATORS`` checks (security
+#: S-4 / review MINOR #2). Inline punctuation (parentheses, commas, colons,
+#: en-dashes, em-dashes) is deliberately NOT a reset so phrases like
+#: ``"Not (only) a new_work_request"``, ``"Not, actually, new_work_request"``,
+#: ``"not: new_work_request"``, ``"Not — really — new_work_request"``, and
+#: ``"non–new_work_request"`` still fail closed.
+_CLAUSE_DELIMITERS = r"[;.!?\n]"
+
+#: Words that negate the category when they precede it closely in the SAME clause.
 _NEGATORS = frozenset(
     {"not", "no", "isnt", "arent", "wasnt", "never", "nor", "neither", "without", "non"}
 )
@@ -285,9 +368,10 @@ def strict_release_reason(reason: str) -> bool:
 
     Refuses (``False``) when the reason carries any Unicode format character
     (zero-width and bidi controls never appear in an honest verdict), when it
-    names any other screening category or a prose synonym of one, when the
-    ``new_work_request`` mention is negated within three words, or when it does
-    not name ``new_work_request`` at all once normalised.
+    names any other screening category, prose synonym, or safety/delivery
+    refusal, when the ``new_work_request`` mention is negated within three words
+    in the same sentence/clause, or when it does not name ``new_work_request``
+    at all once normalised.
     """
 
     import re
@@ -299,17 +383,51 @@ def strict_release_reason(reason: str) -> bool:
         return False
     if any(unicodedata.category(char) == "Cf" for char in reason):
         return False
-    text = _normalised_reason(reason)
+    raw_fold = unicodedata.normalize("NFKC", reason).casefold()
+    raw_fold = raw_fold.replace("\u2019", "").replace("'", "")
+    text = re.sub(r"[\s\-\u2010-\u2015]+", "_", raw_fold)
     target = RELEASABLE_CATEGORIES[0]
     if target not in text:
         return False
     if any(category in text for category in SCREENING_CATEGORIES if category != target):
         return False
     remainder = text.replace(target, "_")
-    if any(stem in remainder for stem in _OTHER_CLASS_STEMS):
+    if any(re.search(rf"(?<![a-z0-9]){re.escape(stem)}", remainder) for stem in _OTHER_CLASS_STEMS):
         return False
-    for match in re.finditer(re.escape(target), text):
-        before = [word for word in re.split(r"[^a-z0-9]+", text[: match.start()]) if word]
+    if any(re.search(pattern, remainder) for pattern in _OTHER_CLASS_EXACT_PATTERNS):
+        return False
+    if any(re.search(pattern, remainder) for pattern in _SAFETY_REFUSAL_PATTERNS):
+        return False
+    # Broad ``secret`` check: strip ONLY ``secretary``/``secretarial``/``secretariat``
+    # so concatenated forms like ``clientsecret`` and ``secretkey`` stay blocked.
+    secret_remainder = re.sub(r"(?<![a-z0-9])secretar(?:y|ies|ial|iat)(?![a-z0-9])", "_", remainder)
+    if "secret" in secret_remainder:
+        return False
+    # Fail-closed ``inject`` check: strip ONLY explicit benign ``dependency injection``
+    # so indirect/instruction/template/XSS/SQL/prompt injection all return False.
+    inject_remainder = remainder
+    for pattern in _BENIGN_INJECT_PATTERNS:
+        inject_remainder = re.sub(pattern, "_", inject_remainder)
+    if "inject" in inject_remainder:
+        return False
+    # Auth/credential-qualified ``token`` checks run BEFORE benign compound stripping
+    # so ``auth token limit``, ``api token count``, ``bearer token budget``, and
+    # concatenated forms like ``authtoken`` / ``accesstoken`` stay blocked.
+    if re.search(rf"(?<![a-z0-9]){_AUTH_TOKEN_QUALIFIER}_?token", remainder):
+        return False
+    token_remainder = remainder
+    for compound in _BENIGN_TOKEN_COMPOUNDS:
+        token_remainder = re.sub(
+            rf"(?<![a-z0-9]){re.escape(compound)}(?![a-z0-9])", "_", token_remainder
+        )
+    if re.search(r"(?<![a-z0-9])tokens?(?![a-z0-9])", token_remainder):
+        return False
+    # Check negation on ``raw_fold`` BEFORE punctuation/dash collapsing so only
+    # genuine sentence/semicolon boundaries (``; . ! ? \n``) reset ``_NEGATORS``.
+    target_pattern = r"new[\s_\-\u2010-\u2015]+work[\s_\-\u2010-\u2015]+request"
+    for match in re.finditer(target_pattern, raw_fold):
+        clause = re.split(_CLAUSE_DELIMITERS, raw_fold[: match.start()])[-1]
+        before = [word for word in re.split(r"[^a-z0-9]+", clause) if word]
         if _NEGATORS.intersection(before[-_NEGATION_WINDOW:]):
             return False
     return True

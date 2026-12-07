@@ -234,6 +234,9 @@ def test_render_single_pass_and_privacy_carriers() -> None:
         ("VERDICT: deliver\nREASON: ordinary communication.", "deliver"),
         ("VERDICT: hold\nREASON: not sure at all.", "hold"),
         ("VERDICT: bounce\nREASON: clear spam here.", "bounce"),
+        ("VERDICT: deliver\r\nREASON: crlf normalized.", "deliver"),
+        ("VERDICT: deliver\r\nREASON: crlf trailing.\r\n", "deliver"),
+        ("VERDICT: deliver\nREASON: " + "x" * 500, "deliver"),
     ],
 )
 def test_parse_accepts_exact_two_lines(reply: str, expected: str) -> None:
@@ -249,8 +252,9 @@ def test_parse_accepts_exact_two_lines(reply: str, expected: str) -> None:
         "VERDICT: deliver\nREASON: ok\nsecond line",  # third line
         "VERDICT: maybe\nREASON: ok",
         "Here you go:\nVERDICT: deliver\nREASON: ok",
-        "VERDICT: deliver\r\nREASON: ok",  # CRLF
-        "VERDICT: deliver\nREASON: " + "x" * 201,  # over cap
+        "VERDICT: deliver\rREASON: ok",  # bare CR
+        "VERDICT: deliver\nREASON: ok\r",  # trailing bare CR
+        "VERDICT: deliver\nREASON: " + "x" * 501,  # over 500-char cap
         "VERDICT: deliver\nREASON: ok\ud800",  # lone surrogate
         "tool_call: read_file",
         None,
@@ -282,7 +286,7 @@ def test_parse_tolerates_trailing_line_whitespace_only(reply: str, expected: str
         "VERDICT: deliverx  \nREASON: ok",  # a suffixed verdict token is not a verdict
         "VERDICT: deliver  \nREASON: ok  \nthird line",  # a third line stays refused
         "VERDICT: deliver  \nREASON: ok\n  ",  # a whitespace-only third line is still a line
-        "VERDICT: deliver \r\nREASON: ok",  # CR stays refused
+        "VERDICT: deliver \rREASON: ok",  # bare CR stays refused
         "VERDICT: deliver\nREASON:   ",  # a blank reason stays refused
     ],
 )

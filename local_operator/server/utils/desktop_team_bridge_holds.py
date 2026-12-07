@@ -616,10 +616,13 @@ def decide(
         hr.log_release(f"recorded word={word} outcome={OWNER_RELEASE_LOCAL_TERMINAL}")
         return _receipt(row)
     hr.log_release(f"recorded word={word}")
-    # The next connector pass picks it up: make the hold due now rather than
-    # after its doubling backoff (DESIGN §9.5).
+    # The next connector pass picks it up: unpark and make ONLY this message's
+    # hold(s) due now rather than waking every sibling hold under the same code
+    # (DESIGN §9.5; avoids waking unrelated parked review holds).
     try:
-        store.make_holds_due(owner, str(decision["hold_code"]), now=time.time())
+        store.make_message_hold_due(
+            owner, message_id, conversation_id=conversation_id, now=time.time()
+        )
     except StoreRefused:
         pass
     return _receipt(row)
