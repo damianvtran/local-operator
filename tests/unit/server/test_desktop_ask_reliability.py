@@ -642,9 +642,16 @@ def _patched_bridge_store(account_id: str) -> Iterator[None]:
     finally:
         setattr(bridge_store, "Store", real_store)
         for name, mod in list(sys.modules.items()):
-            if not name.startswith("local_operator.") or mod is None:
+            if (
+                name == __name__
+                or not name.startswith(("local_operator.", "tests."))
+                or mod is None
+            ):
                 continue
-            for attr, val in list(vars(mod).items()):
+            mod_dict = getattr(mod, "__dict__", None)
+            if not isinstance(mod_dict, dict):
+                continue
+            for attr, val in list(mod_dict.items()):
                 if val is _FakeBridgeStore:
                     setattr(mod, attr, real_store)
 

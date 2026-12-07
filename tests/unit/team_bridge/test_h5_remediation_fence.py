@@ -12,6 +12,8 @@ works without touching the implementation).
 
 from __future__ import annotations
 
+import sys
+from collections.abc import Callable, Iterator
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -78,16 +80,39 @@ class _Store:
 
 
 @pytest.fixture()
-def _enabled(monkeypatch: pytest.MonkeyPatch) -> None:
+def _enabled(monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[[Any], None]]:
+    real_store = store_mod.Store
+    patched_fakes: list[Any] = []
+
+    def _set_store(factory: Any) -> None:
+        patched_fakes.append(factory)
+        monkeypatch.setattr(store_mod, "Store", factory)
+
     monkeypatch.setattr(
         "local_operator.config.read_config_values",
         lambda config_dir: {"team_bridge": {"enabled": True}},
     )
-    monkeypatch.setattr(store_mod, "Store", lambda config_dir: _Store(owner=_owner()))
+    _set_store(lambda config_dir: _Store(owner=_owner()))
+    try:
+        yield _set_store
+    finally:
+        for name, mod in list(sys.modules.items()):
+            if (
+                name == __name__
+                or not name.startswith(("local_operator.", "tests."))
+                or mod is None
+            ):
+                continue
+            mod_dict = getattr(mod, "__dict__", None)
+            if not isinstance(mod_dict, dict):
+                continue
+            for attr, val in list(mod_dict.items()):
+                if any(val is fake for fake in patched_fakes):
+                    setattr(mod, attr, real_store)
 
 
 async def test_feature_off_refuses_with_zero_network(
-    _enabled: None, monkeypatch: pytest.MonkeyPatch
+    _enabled: Callable[[Any], None], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(
         "local_operator.config.read_config_values",
@@ -98,7 +123,7 @@ async def test_feature_off_refuses_with_zero_network(
 
 
 async def test_torn_config_read_is_not_still_enabled(
-    _enabled: None, monkeypatch: pytest.MonkeyPatch
+    _enabled: Callable[[Any], None], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # read_config_values returns None for a file it cannot parse RIGHT NOW:
     # the fence must fail closed rather than treat a torn read as "unset".
@@ -108,34 +133,34 @@ async def test_torn_config_read_is_not_still_enabled(
 
 
 async def test_missing_or_ambiguous_owner_is_owner_changed(
-    _enabled: None, monkeypatch: pytest.MonkeyPatch
+    _enabled: Callable[[Any], None],
 ) -> None:
-    monkeypatch.setattr(store_mod, "Store", lambda config_dir: _Store(owner=None))
+    _enabled(lambda config_dir: _Store(owner=None))
     refusal = authority_fence(_runtime())
     assert refusal is not None and refusal["code"] == "owner_changed"
 
 
 async def test_empty_generation_is_non_authorizing(
-    _enabled: None, monkeypatch: pytest.MonkeyPatch
+    _enabled: Callable[[Any], None],
 ) -> None:
     owner = _owner(enrollment_generation=0)
-    monkeypatch.setattr(store_mod, "Store", lambda config_dir: _Store(owner=owner))
+    _enabled(lambda config_dir: _Store(owner=owner))
     refusal = authority_fence(_runtime(owner=owner))
     assert refusal is not None and refusal["code"] == "owner_changed"
 
 
 async def test_dead_generation_is_owner_changed(
-    _enabled: None, monkeypatch: pytest.MonkeyPatch
+    _enabled: Callable[[Any], None],
 ) -> None:
-    monkeypatch.setattr(store_mod, "Store", lambda config_dir: _Store(owner=_owner(), live=False))
+    _enabled(lambda config_dir: _Store(owner=_owner(), live=False))
     refusal = authority_fence(_runtime())
     assert refusal is not None and refusal["code"] == "owner_changed"
 
 
 async def test_consent_loss_is_typed_consent_revoked(
-    _enabled: None, monkeypatch: pytest.MonkeyPatch
+    _enabled: Callable[[Any], None],
 ) -> None:
-    monkeypatch.setattr(store_mod, "Store", lambda config_dir: _Store(owner=_owner(), consent=None))
+    _enabled(lambda config_dir: _Store(owner=_owner(), consent=None))
     refusal = authority_fence(_runtime())
     assert refusal is not None and refusal["code"] == "consent_revoked"
 
@@ -152,23 +177,21 @@ async def test_consent_loss_is_typed_consent_revoked(
     ],
 )
 async def test_binding_drift_is_owner_changed(
-    _enabled: None, monkeypatch: pytest.MonkeyPatch, drift: dict[str, Any]
+    _enabled: Callable[[Any], None], drift: dict[str, Any]
 ) -> None:
     live = _owner(**drift)
     # The committed side is the DRIFTED one; the runtime still holds the old
     # binding — either direction must refuse (no silent rebind).
-    monkeypatch.setattr(store_mod, "Store", lambda config_dir: _Store(owner=live))
+    _enabled(lambda config_dir: _Store(owner=live))
     refusal = authority_fence(_runtime())
     assert refusal is not None and refusal["code"] == "owner_changed"
 
 
 async def test_tenant_inconsistency_and_designation_change_refuse(
-    _enabled: None, monkeypatch: pytest.MonkeyPatch
+    _enabled: Callable[[Any], None],
 ) -> None:
     assert authority_fence(_runtime(tenant_id="ten_OTHER")) is not None
-    monkeypatch.setattr(
-        store_mod,
-        "Store",
+    _enabled(
         lambda config_dir: type(
             "_S",
             (),
@@ -186,7 +209,7 @@ async def test_tenant_inconsistency_and_designation_change_refuse(
     assert refusal is not None and refusal["code"] == "not_designated"
 
 
-async def test_everything_holds_passes(_enabled: None) -> None:
+async def test_everything_holds_passes(_enabled: Callable[[Any], None]) -> None:
     assert authority_fence(_runtime()) is None
 
 
