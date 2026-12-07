@@ -837,7 +837,8 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # only AFTER every real hook exists; absent/failed hub startup stays unknown.
     if serve_publisher is not None and reload_watch is not None:
         try:
-            serve_publisher.heartbeat(rolling_reload_contract=serve_reload.rolling_contract(app))
+            contract = serve_reload.rolling_contract(app)
+            await asyncio.to_thread(serve_publisher.heartbeat, rolling_reload_contract=contract)
         except Exception:  # noqa: BLE001 — failed publication never authorizes reload
             logger.warning("rolling reload capability could not be published", exc_info=True)
 

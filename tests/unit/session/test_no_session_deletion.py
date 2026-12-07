@@ -1847,10 +1847,10 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "local_operator/session/cleanup.py::_drop_session_sidecars",
         "<path>.unlink",
         "Unlinks the removed session's own file-scan cache entry, prewarm settlement "
-        "record and held spool lock — regular files named by the owning modules' path "
-        "helpers, never a directory, and only for a session whose directory this "
-        "removal just deleted",
-        3,
+        "record, code-request dirty mark (stem validated by cache_path) and held spool "
+        "lock — regular files named by the owning modules' path helpers, never a "
+        "directory, and only for a session whose directory this removal just deleted",
+        4,
     ),
     # -- transcript compression ----------------------------------------------
     # The compression pass RENAMES nothing and REMOVES nothing but the two files

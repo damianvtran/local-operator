@@ -1411,6 +1411,19 @@ def _drop_session_sidecars(config_dir: Path, session_id: str) -> None:
     except Exception:  # noqa: BLE001 — best effort, see the docstring
         logger.debug("session cleanup: could not drop the prewarm settlement", exc_info=True)
     try:
+        from local_operator.code_requests import cache as code_requests_cache
+        from local_operator.code_requests import ledger as code_requests_ledger
+
+        code_requests_ledger.drop_session(config_dir, session_id)
+        # Validate the stem via ``cache_path`` before touching ``.dirty/<id>.json``
+        # so an unsafe session id cannot escape the cache directory.
+        code_requests_ledger.cache_path(config_dir, session_id)
+        code_requests_cache.dirty_path(config_dir, session_id).unlink()
+    except (FileNotFoundError, ValueError):
+        pass
+    except Exception:  # noqa: BLE001 — best effort, see the docstring
+        logger.debug("session cleanup: could not drop code-request sidecars", exc_info=True)
+    try:
         from local_operator.wakes import spooled as spooled_store
         from local_operator.wakes.lock import (
             WakeLockBusy,

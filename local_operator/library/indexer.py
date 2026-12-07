@@ -1142,14 +1142,20 @@ class LibraryIndexer:
                 return
             self._forget(session_id)
             self._cwd_cache.pop(session_id, None)
+        from local_operator.session import transcript_index
+
+        yield_to = transcript_index.yield_to_any_open()
         dirty = 0
+        scannable = 0
         for session_id, _mtime, _title, _flag in visible:
             if self._interrupted():
                 return
+            yield_to()
             session_dir = self.config_dir / "sessions" / session_id
             signature = library_index._signature(session_dir)
             if signature is None:
                 continue
+            scannable += 1
             row = known.get(session_id)
             if row is not None and row.get("complete") and self._same_signature(row, signature):
                 continue
@@ -1161,7 +1167,7 @@ class LibraryIndexer:
             self.store.set_state(
                 connection,
                 **{
-                    STATE_SESSIONS_TOTAL: _scannable(self.config_dir, visible),
+                    STATE_SESSIONS_TOTAL: scannable,
                     STATE_LAST_RECONCILE: time.time(),
                 },
             )
@@ -1228,6 +1234,9 @@ class LibraryIndexer:
                 self._queue_thumb(asset_id, width)
         except Exception:  # noqa: BLE001 - a startup miss is retried per session
             logger.debug("library: thumbnail sweep failed", exc_info=True)
+        from local_operator.session import transcript_index
+
+        yield_to = transcript_index.yield_to_any_open()
         while not self._stop.is_set():
             try:
                 item = self._thumb_queue.get(timeout=60.0)
@@ -1241,6 +1250,7 @@ class LibraryIndexer:
             if not writer_available(self.config_dir):
                 # Ownership moved (or was never ours): stop writing, keep reading.
                 continue
+            yield_to()
             try:
                 self.store.ensure_thumbnail(asset_id, width=int(width), quality=THUMB_QUALITY)
             except Exception:  # noqa: BLE001 - one bad image must not stop the queue

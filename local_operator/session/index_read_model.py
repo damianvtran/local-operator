@@ -39,7 +39,7 @@ import threading
 import time
 import zlib
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
@@ -56,7 +56,23 @@ from local_operator.session.condensed_projection import CondensedRunSummary
 #:    post-load ``UNIQUE`` index on ``id``, zlib-1 packed payloads, incremental
 #:    CoW clone-and-append support, and ``latest.json`` prefix pointer.
 SCHEMA = 5
+#: Companion schema versions this build can read without rebuilding.
+#: ``SCHEMA = 4`` and ``SCHEMA = 5`` have identical tables, column names/order/
+#: types, ``meta`` keys, secondary indexes, and zlib payloads (only page size,
+#: ``nodes`` PK ``id -> seq``, and zlib level changed). All new writes still
+#: publish ``SCHEMA = 5``; reading ``4`` avoids churning untouched companions on
+#: upgrade/boot.
+_DEFAULT_SCHEMA = SCHEMA
+_READABLE_SCHEMAS: tuple[int, ...] = (SCHEMA, 4)
 PROJECTION = 1
+
+
+def _readable_schemas() -> tuple[int, ...]:
+    """Readable companion schemas; narrows to ``(SCHEMA,)`` if ``SCHEMA`` is overridden."""
+    if SCHEMA != _DEFAULT_SCHEMA:
+        return (SCHEMA,)
+    return _READABLE_SCHEMAS
+
 
 #: Chunk size for SQLite ``executemany`` so background builds yield cleanly to
 #: open paints on the GIL without dropping transaction throughput.
@@ -126,7 +142,12 @@ _FAILED: dict[tuple[str, str], tuple[int, int, float]] = {}
 #: round 3: 325-786 ms against 11-34 ms for a hit, with no write in the window),
 #: because each session's entry was evicted before it could be reused.
 _MANIFEST_MEMO: dict[tuple[str, str], tuple[Any, ...]] = {}
+_MANIFEST_MEMO_SIZES: dict[tuple[str, str], int] = {}
+_MANIFEST_MEMO_BYTES = 0
 _MANIFEST_MEMO_CAP = 64
+#: Byte budget for resident checkpoint manifests to keep RSS bounded when many
+#: huge sessions are polled in sequence.
+_MANIFEST_MEMO_MAX_BYTES = 16 * 1024 * 1024
 
 #: Concurrent companion builds. Each one is a SQLite write plus an fsync on the
 #: GIL; a burst of opens that all start one starves the refresh threads the opens
@@ -146,6 +167,10 @@ _MATERIALIZE_SLOTS = threading.BoundedSemaphore(_MATERIALIZE_MAX)
 #: keeps re-arming this, so nothing is published while it runs; the last
 #: derivation offered wins.
 _MATERIALIZE_IDLE_S = 2.0
+#: Cap queued pending derivations so bursts across many distinct large sessions
+#: do not pin dozens of full ``TranscriptIndex`` objects in memory waiting for
+#: their idle timers.
+_PENDING_MAX = 2
 _PENDING: dict[
     tuple[str, str], tuple[str | Path, ti.TranscriptIndex, asyncio.AbstractEventLoop]
 ] = {}
@@ -185,6 +210,7 @@ class Publication:
     built_at: float
     path: Path
     token: str = ""
+    schema: int = field(default_factory=lambda: SCHEMA)
 
     @property
     def token_id(self) -> str:
@@ -278,7 +304,7 @@ class CondensedWindowSelection:
     selected_positions: tuple[int, ...]
 
 
-def _token_for(values: dict[str, Any]) -> str:
+def _token_for(values: dict[str, Any], schema: int | None = None) -> str:
     """The content address of one canonical publication.
 
     DERIVED, NOT STORED. The companion is named after the derivation it describes
@@ -288,10 +314,11 @@ def _token_for(values: dict[str, Any]) -> str:
     the writer re-reads the head before renaming, and readers only look up the
     token their own head derives.
     """
+    effective_schema = SCHEMA if schema is None else schema
     sig = values["sig"]
     material = json.dumps(
         [
-            SCHEMA,
+            effective_schema,
             values["version"],
             sig.get("inode"),
             sig.get("size"),
@@ -459,7 +486,9 @@ def _latest_publication(
         "scan": scan_payload,
         "journal_generation": latest["generation"],
     }
-    pub = Publication(root, sid, pub_header, identity, built_at, path, latest["token"])
+    pub = Publication(
+        root, sid, pub_header, identity, built_at, path, latest["token"], schema=SCHEMA
+    )
     live = _journal_signature(root, sid)
     if _extends(pub, live):
         return pub
@@ -518,19 +547,30 @@ def header(
                 cursor += 1
         if values["version"] != ti.TRANSCRIPT_INDEX_VERSION:
             return Result("unsupported")
+        token = ""
+        path: Path | None = None
+        pub_schema = SCHEMA
         try:
-            token = _token_for(values)
-            path = _path(Path(root), sid, token)
+            for candidate_schema in _readable_schemas():
+                candidate_token = _token_for(values, schema=candidate_schema)
+                candidate_path = _path(Path(root), sid, candidate_token)
+                if candidate_path.is_file():
+                    token = candidate_token
+                    path = candidate_path
+                    pub_schema = candidate_schema
+                    break
         except (TypeError, ValueError, KeyError):
             return Result("corrupt")
-        if not path.is_file():
+        if path is None:
             if prefix_ok:
                 fallback = _latest_publication(Path(root), sid, values, _identity(st), st.st_mtime)
                 if fallback is not None:
                     return Result("stale", fallback)
             # No companion for THIS derivation: the caller takes base's path.
             return Result("missing")
-        publication = Publication(Path(root), sid, values, _identity(st), st.st_mtime, path, token)
+        publication = Publication(
+            Path(root), sid, values, _identity(st), st.st_mtime, path, token, schema=pub_schema
+        )
         # THE JOURNAL ITSELF IS WITNESSED HERE (round-3 N1). The cached document
         # and its companion describe the scan they were built from; an append
         # moves neither of those two files, so a manifest served on their word
@@ -1280,6 +1320,21 @@ def _arm(key: tuple[str, str], sid: str, loop: asyncio.AbstractEventLoop) -> Non
         _PENDING.pop(key, None)
 
 
+def _queue_pending(
+    key: tuple[str, str],
+    entry: tuple[str | Path, ti.TranscriptIndex, asyncio.AbstractEventLoop],
+) -> None:
+    """Insert/refresh ``key`` in ``_PENDING`` and drop oldest entries past ``_PENDING_MAX``."""
+    _PENDING.pop(key, None)
+    _PENDING[key] = entry
+    while len(_PENDING) > _PENDING_MAX:
+        evicted_key = next(iter(_PENDING))
+        _PENDING.pop(evicted_key, None)
+        handle = _TIMERS.pop(evicted_key, None)
+        if handle is not None:
+            handle.cancel()
+
+
 def _publish_when_idle(key: tuple[str, str], sid: str) -> None:
     """Publish the session's pending derivation once it is quiet — never in a burst.
 
@@ -1308,7 +1363,7 @@ def _publish_when_idle(key: tuple[str, str], sid: str) -> None:
     with _MEMO_LOCK:
         already_building = key in _BUILDING
     if already_building or key in ti._IN_FLIGHT or not _MATERIALIZE_SLOTS.acquire(blocking=False):
-        _PENDING[key] = entry
+        _queue_pending(key, entry)
         _arm(key, sid, loop)
         return
     future: asyncio.Future[None] = loop.create_future()
@@ -1408,6 +1463,46 @@ def write_naming(root: str | Path, sid: str, token: str | None, naming: dict[str
     return True
 
 
+def _canonical_naming_pub(current: Publication) -> Publication | None:
+    """Publication handle for the current ``SCHEMA`` naming sidecar of a legacy companion.
+
+    ``write_naming`` always writes under the ``SCHEMA = 5`` token even when the
+    session currently has only a read-compatible ``SCHEMA = 4`` SQLite file.
+    Checking the canonical sidecar first keeps naming patches immediately
+    visible without rewriting the legacy companion.
+    """
+    if current.schema == SCHEMA:
+        return None
+    try:
+        canonical_tok = _token_for(current.header, schema=SCHEMA)
+        if canonical_tok == current.token_id:
+            return None
+        canonical_path = _path(current.root, current.sid, canonical_tok)
+    except (TypeError, ValueError, KeyError):
+        return None
+    return Publication(
+        current.root,
+        current.sid,
+        current.header,
+        current.identity,
+        current.built_at,
+        canonical_path,
+        canonical_tok,
+        schema=SCHEMA,
+    )
+
+
+def _read_naming(pub: Publication) -> dict[str, Any]:
+    """Read ``pub``'s naming sidecar, preferring a newer ``SCHEMA`` sidecar on legacy pubs."""
+    canonical = _canonical_naming_pub(pub)
+    if canonical is not None:
+        try:
+            return _naming(canonical)
+        except FileNotFoundError:
+            pass
+    return _naming(pub)
+
+
 def naming_for_root(root: str | Path, sid: str) -> dict[str, Any] | None:
     """The naming sidecar published for the CURRENT head, or ``None``.
 
@@ -1430,7 +1525,7 @@ def naming_for_root(root: str | Path, sid: str) -> dict[str, Any] | None:
     if probe.state not in ("ready", "stale") or probe.value is None:
         return None
     try:
-        return _naming(probe.value)
+        return _read_naming(probe.value)
     except (OSError, ValueError):
         return None
 
@@ -1440,7 +1535,7 @@ def _naming(pub: Publication) -> dict[str, Any]:
     raw = json.loads(pub.naming_path.read_text(encoding="utf-8"))
     if (
         not isinstance(raw, dict)
-        or raw.get("schema") != SCHEMA
+        or raw.get("schema") != pub.schema
         or raw.get("publication_id") != pub.token_id
         or not isinstance(raw.get("items"), dict)
     ):
@@ -1457,7 +1552,7 @@ def _meta(db: sqlite3.Connection, pub: Publication) -> dict[str, Any]:
         if meta[key] != pub.header[key]:
             raise ValueError("canonical metadata mismatch")
     if (
-        meta["schema"] != SCHEMA
+        meta["schema"] != pub.schema
         or meta["projection"] != PROJECTION
         or meta["publication_id"] != pub.token_id
         or meta["coverage_complete"] is not True
@@ -2368,20 +2463,30 @@ def schedule_materialize(root: str | Path, sid: str, index: ti.TranscriptIndex) 
         # A worker thread cannot own a timer; the loop-side callers arm it.
         return
     key = ti._key(root, sid)
-    _PENDING[key] = (root, index, loop)
+    _queue_pending(key, (root, index, loop))
     _arm(key, sid, loop)
 
 
 def _companion_exists(root: str | Path, sid: str, index: ti.TranscriptIndex) -> bool:
-    """Whether a companion already exists for THIS index's derivation.
+    """Whether a readable companion already exists for THIS index's derivation.
 
     Deliberately does not consult the canonical head: the caller holds the
     completed derivation, so the only question left is whether its token is
     published — and the head would be a second read of the same document the
     caller just wrote.
     """
+    values = {
+        "version": ti.TRANSCRIPT_INDEX_VERSION,
+        "sig": index.sig,
+        "scan": index.scan.to_payload(),
+        "journal_generation": index.journal_generation,
+    }
+    root_path = Path(root)
     try:
-        return _path(Path(root), sid, token_for(index)).is_file()
+        return any(
+            _path(root_path, sid, _token_for(values, schema=candidate_schema)).is_file()
+            for candidate_schema in _readable_schemas()
+        )
     except ValueError:
         return False
 
@@ -2569,6 +2674,56 @@ def apply_order(answer: dict[str, Any], facts: FrameFacts) -> bool:
     return True
 
 
+def _estimate_manifest_bytes(checkpoints: list[dict[str, Any]], naming: dict[str, Any]) -> int:
+    """Cheap approximate resident byte weight for one ``_MANIFEST_MEMO`` entry."""
+    total = 256
+    for item in checkpoints:
+        text = item.get("text")
+        cid = item.get("id")
+        total += (
+            256
+            + (len(text) if isinstance(text, str) else 0)
+            + (len(cid) if isinstance(cid, str) else 0)
+        )
+    items = naming.get("items") if isinstance(naming, dict) else None
+    if isinstance(items, dict):
+        for k, v in items.items():
+            total += 128 + (len(k) if isinstance(k, str) else 0)
+            if isinstance(v, dict):
+                name = v.get("name")
+                summary = v.get("summary")
+                total += (len(name) if isinstance(name, str) else 0) + (
+                    len(summary) if isinstance(summary, str) else 0
+                )
+    return total
+
+
+def _memo_touch_locked(key: tuple[str, str], memo: tuple[Any, ...]) -> None:
+    if _MANIFEST_MEMO.get(key) is memo:
+        _MANIFEST_MEMO[key] = _MANIFEST_MEMO.pop(key)
+
+
+def _memo_store_locked(key: tuple[str, str], memo: tuple[Any, ...], size: int) -> None:
+    global _MANIFEST_MEMO_BYTES
+    prev_size = _MANIFEST_MEMO_SIZES.pop(key, None)
+    if prev_size is not None:
+        _MANIFEST_MEMO.pop(key, None)
+        _MANIFEST_MEMO_BYTES = max(0, _MANIFEST_MEMO_BYTES - prev_size)
+    if size > _MANIFEST_MEMO_MAX_BYTES:
+        return
+    while _MANIFEST_MEMO and (
+        len(_MANIFEST_MEMO) >= _MANIFEST_MEMO_CAP
+        or _MANIFEST_MEMO_BYTES + size > _MANIFEST_MEMO_MAX_BYTES
+    ):
+        evicted_key = next(iter(_MANIFEST_MEMO))
+        _MANIFEST_MEMO.pop(evicted_key, None)
+        evicted_size = _MANIFEST_MEMO_SIZES.pop(evicted_key, 0)
+        _MANIFEST_MEMO_BYTES = max(0, _MANIFEST_MEMO_BYTES - evicted_size)
+    _MANIFEST_MEMO[key] = memo
+    _MANIFEST_MEMO_SIZES[key] = size
+    _MANIFEST_MEMO_BYTES += size
+
+
 def checkpoint_manifest(root: str | Path, sid: str, *, prefix_ok: bool = False) -> Result:
     """Complete O(output) rail, never a capped frame slice labelled complete.
 
@@ -2598,6 +2753,11 @@ def checkpoint_manifest(root: str | Path, sid: str, *, prefix_ok: bool = False) 
         return probe
 
     def _naming_id_for_manifest(current: Publication) -> tuple[int, int, int] | None:
+        canonical = _canonical_naming_pub(current)
+        if canonical is not None:
+            cid = _naming_identity(canonical)
+            if cid is not None:
+                return cid
         nid = _naming_identity(current)
         if nid is not None or not prefix_ok:
             return nid
@@ -2612,6 +2772,7 @@ def checkpoint_manifest(root: str | Path, sid: str, *, prefix_ok: bool = False) 
             current.built_at,
             _path(current.root, sid, head_tok),
             head_tok,
+            schema=SCHEMA,
         )
         return _naming_identity(head_pub)
 
@@ -2626,7 +2787,7 @@ def checkpoint_manifest(root: str | Path, sid: str, *, prefix_ok: bool = False) 
         ):
             if probe.state == "ready" and m_sig == live_sig:
                 with _MEMO_LOCK:
-                    _MANIFEST_MEMO[key] = memo
+                    _memo_touch_locked(key, memo)
                 pub = Publication(
                     probe.value.root,
                     sid,
@@ -2635,6 +2796,7 @@ def checkpoint_manifest(root: str | Path, sid: str, *, prefix_ok: bool = False) 
                     built_at,
                     probe.value.path,
                     probe.value.token,
+                    schema=probe.value.schema,
                 )
                 return Result("ready", _manifest(sid, pub, checkpoints, naming))
             if prefix_ok and probe.state == "stale" and live_sig is not None:
@@ -2660,14 +2822,14 @@ def checkpoint_manifest(root: str | Path, sid: str, *, prefix_ok: bool = False) 
                     resolved, mstate = tail_res.value
                     if mstate is not None and resolved.token_id == m_token:
                         with _MEMO_LOCK:
-                            _MANIFEST_MEMO[key] = memo
+                            _memo_touch_locked(key, memo)
                         return Result(
                             mstate, _manifest(sid, resolved, checkpoints, naming, state=mstate)
                         )
 
     def _load_naming_for_manifest(current: Publication) -> dict[str, Any]:
         try:
-            return _naming(current)
+            return _read_naming(current)
         except FileNotFoundError:
             if not prefix_ok:
                 raise
@@ -2684,6 +2846,7 @@ def checkpoint_manifest(root: str | Path, sid: str, *, prefix_ok: bool = False) 
                 current.built_at,
                 _path(current.root, sid, head_tok),
                 head_tok,
+                schema=SCHEMA,
             )
             return _naming(head_pub)
 
@@ -2747,18 +2910,18 @@ def checkpoint_manifest(root: str | Path, sid: str, *, prefix_ok: bool = False) 
     if result.state != "ready":
         return result
     resolved, (manifest_state, naming, checkpoints) = result.value
+    memo_entry = (
+        resolved.token_id,
+        resolved.identity,
+        _naming_id_for_manifest(resolved),
+        resolved.built_at,
+        resolved.signature,
+        checkpoints,
+        naming,
+    )
+    memo_size = _estimate_manifest_bytes(checkpoints, naming)
     with _MEMO_LOCK:
-        while len(_MANIFEST_MEMO) >= _MANIFEST_MEMO_CAP and key not in _MANIFEST_MEMO:
-            _MANIFEST_MEMO.pop(next(iter(_MANIFEST_MEMO)))
-        _MANIFEST_MEMO[key] = (
-            resolved.token_id,
-            resolved.identity,
-            _naming_id_for_manifest(resolved),
-            resolved.built_at,
-            resolved.signature,
-            checkpoints,
-            naming,
-        )
+        _memo_store_locked(key, memo_entry, memo_size)
     return Result(
         manifest_state, _manifest(sid, resolved, checkpoints, naming, state=manifest_state)
     )
@@ -2766,8 +2929,11 @@ def checkpoint_manifest(root: str | Path, sid: str, *, prefix_ok: bool = False) 
 
 def reset_for_tests() -> None:
     """Drop in-process memo/failure/migration state (tests only, never production)."""
+    global _MANIFEST_MEMO_BYTES
     with _MEMO_LOCK:
         _MANIFEST_MEMO.clear()
+        _MANIFEST_MEMO_SIZES.clear()
+        _MANIFEST_MEMO_BYTES = 0
         _BUILDING.clear()
     _FAILED.clear()
     _PENDING.clear()

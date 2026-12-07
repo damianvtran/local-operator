@@ -48,6 +48,7 @@ import math
 import os
 import re
 import shutil
+import stat as _stat
 import tempfile
 import threading
 import time
@@ -2008,20 +2009,26 @@ class ProjectRegistry:
         the documented atomic-publish gap and is skipped, not an error.
         """
         rows: list[_RowFile] = []
-        for child in self.projects_dir.iterdir():
-            if child.name.startswith("."):
-                continue
-            if child.is_symlink() or not child.is_file():
-                continue
-            if not child.name.endswith(".json"):
-                continue
-            try:
-                stat = child.stat()
-            except OSError:
-                continue
-            rows.append(
-                _RowFile(child, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size, stat.st_ino)
-            )
+        with os.scandir(self.projects_dir) as entries:
+            for entry in entries:
+                name = entry.name
+                if name.startswith(".") or not name.endswith(".json"):
+                    continue
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if not _stat.S_ISREG(info.st_mode):
+                    continue
+                rows.append(
+                    _RowFile(
+                        Path(entry.path),
+                        info.st_mtime_ns,
+                        info.st_ctime_ns,
+                        info.st_size,
+                        info.st_ino,
+                    )
+                )
         # Descending mtime with a filename tiebreak: the tiebreak only decides
         # between rows written in the same nanosecond, but it makes the page
         # deterministic (two identical loads cannot swap a boundary row in and

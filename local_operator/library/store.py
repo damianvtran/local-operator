@@ -1954,26 +1954,45 @@ class LibraryStore:
         with self.read() as connection:
             rows = list(
                 connection.execute(
-                    "SELECT i.asset_id, t.path AS thumb_path FROM idx_assets i "
+                    "SELECT i.asset_id, i.path AS asset_path, i.digest, i.derived_name, "
+                    "t.path AS thumb_path FROM idx_assets i "
                     "LEFT JOIN idx_thumbnails t ON t.asset_id = i.asset_id AND t.width = ? "
                     "WHERE i.category = 'image'" + clause + " "
                     "ORDER BY i.is_final DESC, i.last_ts DESC",
                     [width, *params],
                 )
             )
-        return [
-            (str(row["asset_id"]), width)
-            for row in rows
-            if not row["thumb_path"] or not os.path.isfile(str(row["thumb_path"]))
-        ]
+        attachments: Any = None
+        remote_cache: Path | None = None
+        result: list[tuple[str, int]] = []
+        for row in rows:
+            thumb_path = row["thumb_path"]
+            if thumb_path and os.path.isfile(str(thumb_path)):
+                continue
+            suffix = Path(str(row["derived_name"] or "")).suffix.lower()
+            if suffix in (".svg", ".gif"):
+                continue
+            digest = row["digest"]
+            if digest:
+                if attachments is None:
+                    from local_operator.remote_files.cache import cache_root
+                    from local_operator.session.attachments import AttachmentStore
 
-    def thumbnail_source(self, asset_id: str) -> tuple[Path, str, str] | None:
-        """``(source path, content type, suffix)`` for an image asset, or ``None``.
+                    attachments = AttachmentStore(self.config_dir / "attachments")
+                    remote_cache = cache_root(self.config_dir)
+                digest_s = str(digest)
+                if not attachments.path_for(digest_s).is_file() and not (
+                    remote_cache is not None and (remote_cache / f"{digest_s}.bin").is_file()
+                ):
+                    continue
+            else:
+                asset_path = row["asset_path"]
+                if not asset_path or not os.path.isfile(str(asset_path)):
+                    continue
+            result.append((str(row["asset_id"]), width))
+        return result
 
-        A digest artifact has no path of its own: the attachment store is where
-        its bytes live, and that is what gets resized.
-        """
-        row = self._thumb_row(asset_id)
+    def _source_from_row(self, row: sqlite3.Row | None) -> tuple[Path, str, str] | None:
         if row is None or str(row["kind"]) != "image":
             return None
         name = str(row["derived_name"] or "")
@@ -1999,6 +2018,14 @@ class LibraryStore:
             Path(name).suffix.lower(),
         )
 
+    def thumbnail_source(self, asset_id: str) -> tuple[Path, str, str] | None:
+        """``(source path, content type, suffix)`` for an image asset, or ``None``.
+
+        A digest artifact has no path of its own: the attachment store is where
+        its bytes live, and that is what gets resized.
+        """
+        return self._source_from_row(self._thumb_row(asset_id))
+
     @staticmethod
     def _source_stamp(path: Path, digest: Any) -> str:
         """A digest asset's liveness is its digest: the digest IS the content, so a
@@ -2013,29 +2040,45 @@ class LibraryStore:
                 (asset_id,),
             ).fetchone()
 
-    def thumb_is_live(self, asset_id: str, width: int) -> Path | None:
-        """The cached file for THIS width when it is present and still matches."""
+    def _thumb_joined_row(self, asset_id: str, width: int) -> sqlite3.Row | None:
+        """Fetch asset metadata and existing thumbnail row in one SQLite read."""
         with self.read() as connection:
-            row = connection.execute(
-                "SELECT path, key, src FROM idx_thumbnails WHERE asset_id = ? AND width = ?",
-                (asset_id, width),
+            return connection.execute(
+                "SELECT i.asset_id, i.path, i.digest, i.derived_name, i.kind, i.content_type, "
+                "t.path AS thumb_path, t.key AS thumb_key, t.src AS thumb_src "
+                "FROM idx_assets i "
+                "LEFT JOIN idx_thumbnails t ON t.asset_id = i.asset_id AND t.width = ? "
+                "WHERE i.asset_id = ?",
+                (width, asset_id),
             ).fetchone()
-        if row is None or not row["path"] or not row["src"]:
-            return None
-        source = self.thumbnail_source(asset_id)
-        if source is None:
+
+    def _live_target_from_joined(
+        self, row: sqlite3.Row, source: tuple[Path, str, str]
+    ) -> Path | None:
+        thumb_path = row["thumb_path"]
+        thumb_src = row["thumb_src"]
+        if not thumb_path or not thumb_src:
             return None
         path, _content_type, suffix = source
         if suffix in (".svg", ".gif"):
             return None
-        target = Path(str(row["path"]))
+        target = Path(str(thumb_path))
         if not target.is_file():
             return None
         # ``src`` is the source's stat identity — one stat, never a content
         # hash: re-reading a 4 MB image per grid request is the cost this cache
         # exists to remove.
-        digest = (self._thumb_row(asset_id) or {"digest": None})["digest"]
-        return target if str(row["src"]) == self._source_stamp(path, digest) else None
+        return target if str(thumb_src) == self._source_stamp(path, row["digest"]) else None
+
+    def thumb_is_live(self, asset_id: str, width: int) -> Path | None:
+        """The cached file for THIS width when it is present and still matches."""
+        row = self._thumb_joined_row(asset_id, width)
+        if row is None:
+            return None
+        source = self._source_from_row(row)
+        if source is None:
+            return None
+        return self._live_target_from_joined(row, source)
 
     def ensure_thumbnail(self, asset_id: str, *, width: int, quality: int) -> str | None:
         """Generate the cached WebP for one asset at one width.
@@ -2046,12 +2089,15 @@ class LibraryStore:
         width generated last, which is what handed ``w=240`` callers the
         full-size original.
         """
-        live = self.thumb_is_live(asset_id, width)
-        if live is not None:
-            return str(live)
-        source = self.thumbnail_source(asset_id)
+        row = self._thumb_joined_row(asset_id, width)
+        if row is None:
+            return None
+        source = self._source_from_row(row)
         if source is None:
             return None
+        live = self._live_target_from_joined(row, source)
+        if live is not None:
+            return str(live)
         path, _content_type, suffix = source
         if suffix in (".svg", ".gif") or not path.is_file():
             # Rasterising an animated GIF or a vector loses the thing the user
@@ -2105,8 +2151,7 @@ class LibraryStore:
                 asset_id,
                 type(error).__name__,
             )
-        row = self._thumb_row(asset_id)
-        stamp = self._source_stamp(path, row["digest"] if row is not None else None)
+        stamp = self._source_stamp(path, row["digest"])
         with self.write() as connection:
             connection.execute(
                 "INSERT INTO idx_thumbnails(asset_id, width, path, key, src, created_at) "

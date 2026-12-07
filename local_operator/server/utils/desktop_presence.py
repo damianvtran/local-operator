@@ -29,6 +29,7 @@ import json
 import logging
 import os
 import tempfile
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -58,6 +59,10 @@ logger = logging.getLogger(__name__)
 #: the staged ``os.replace`` below. One TTL would be the shortest thing that
 #: works and would race a sibling whose beat was delayed by a busy loop.
 DEAD_RECORD_AGE_S = 2 * PRESENCE_TTL_S
+#: Minimum interval between sibling dead-record sweeps after the initial beat.
+#: The first beat always prunes (``_last_pruned_at == 0.0``), while steady-state
+#: 15 s heartbeats skip redundant ``glob`` + per-file reads.
+PRUNE_INTERVAL_S = 120.0
 
 
 @dataclass
@@ -121,6 +126,13 @@ class DesktopDeliveryPublisher:
         self.instance_id = uuid.uuid4().hex
         self.claims: dict[str, PresenceClaim] = {}
         self._beat_task: asyncio.Task[None] | None = None
+        #: Protects ``claims``, ``_write_gen``, ``_closed``, ``_last_pruned_at``,
+        #: and final publish/unlink so an off-loop worker write can never
+        #: resurrect a dropped or closed presence record.
+        self._lock = threading.Lock()
+        self._write_gen = 0
+        self._closed = False
+        self._last_pruned_at = 0.0
 
     # -- the route's two entry points --------------------------------------
 
@@ -162,7 +174,7 @@ class DesktopDeliveryPublisher:
                 idle_trusted=idle_trusted,
                 away_after_s=away_after_s,
             )
-        self.claims[subscription_id] = PresenceClaim(
+        claim = PresenceClaim(
             desk=desk,
             can_notify=bool(can_notify),
             kinds=frozenset(str(kind) for kind in raw_kinds if isinstance(kind, str)),
@@ -172,7 +184,13 @@ class DesktopDeliveryPublisher:
             visible=bool(state.get("visible")),
             minimized=bool(state.get("minimized")),
         )
-        self._write()
+        with self._lock:
+            if self._closed:
+                return
+            self.claims[subscription_id] = claim
+            self._write_gen += 1
+            gen = self._write_gen
+        self._write(expected_gen=gen)
         self._ensure_beat()
 
     def drop(self, subscription_id: str) -> None:
@@ -185,9 +203,38 @@ class DesktopDeliveryPublisher:
         the liveness signal, so its teardown takes the claim with it — the same
         rule ``DesktopSubscription.overflow`` applies to a session stream.
         """
-        if self.claims.pop(subscription_id, None) is None:
-            return
-        self._write()
+        with self._lock:
+            if self.claims.pop(subscription_id, None) is None:
+                return
+            if self._closed:
+                return
+            self._write_gen += 1
+            gen = self._write_gen
+        self._write(expected_gen=gen)
+
+    @staticmethod
+    def _cancel_task_threadsafe(beat_task: asyncio.Task[None]) -> None:
+        """Cancel ``beat_task`` on its owning event loop without cross-thread races."""
+        beat_loop = beat_task.get_loop()
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        if running_loop is beat_loop:
+            beat_task.cancel()
+        else:
+            # ``asyncio.Task.cancel()`` is not thread-safe: under debug mode it raises
+            # ``RuntimeError`` and otherwise fails to wake a sleeping selector.
+            with contextlib.suppress(RuntimeError):
+                beat_loop.call_soon_threadsafe(beat_task.cancel)
+
+    def cancel_beat(self) -> None:
+        """Cancel the background heartbeat task safely from any thread."""
+        with self._lock:
+            beat_task = self._beat_task
+            self._beat_task = None
+        if beat_task is not None:
+            self._cancel_task_threadsafe(beat_task)
 
     def close(self) -> None:
         """Stop beating and withdraw THIS instance's record. Idempotent, never raises.
@@ -197,24 +244,34 @@ class DesktopDeliveryPublisher:
         live sibling's lease with it. The sibling's own reader now keeps seeing
         the sibling.
         """
-        self.claims.clear()
-        if self._beat_task is not None:
-            self._beat_task.cancel()
+        with self._lock:
+            self._closed = True
+            beat_task = self._beat_task
             self._beat_task = None
-        try:
-            self._record_path().unlink()
-        except OSError:
-            # Best-effort by contract, like ``unpublish_viewer``: an exit path
-            # must not raise over a missing file.
-            pass
+            self._write_gen += 1
+            self.claims.clear()
+            try:
+                self._record_path().unlink()
+            except OSError:
+                # Best-effort by contract, like ``unpublish_viewer``: an exit path
+                # must not raise over a missing file.
+                pass
+        if beat_task is not None:
+            self._cancel_task_threadsafe(beat_task)
 
     def _record_path(self) -> Path:
         """This instance's own record. The ONLY delivery path this class may remove."""
         return delivery_record_path(self.instance_id, self.root)
 
+    def claims_snapshot(self) -> tuple[tuple[str, PresenceClaim], ...]:
+        """Return a thread-safe snapshot of ``(subscription_id, claim)`` pairs."""
+        with self._lock:
+            return tuple(self.claims.items())
+
     def present(self) -> bool:
         """Whether the aggregate currently asserts reachability."""
-        return any(claim.can_notify for claim in self.claims.values())
+        with self._lock:
+            return any(claim.can_notify for claim in self.claims.values())
 
     def kinds(self) -> frozenset[str]:
         """Every kind any live claim says it can deliver.
@@ -222,15 +279,19 @@ class DesktopDeliveryPublisher:
         A union rather than an intersection: two subscribers are two windows,
         and a kind either of them can deliver IS deliverable by this app.
         """
-        return frozenset(
-            kind for claim in self.claims.values() if claim.can_notify for kind in claim.kinds
-        )
+        with self._lock:
+            return frozenset(
+                kind for claim in self.claims.values() if claim.can_notify for kind in claim.kinds
+            )
 
     # -- the beat ----------------------------------------------------------
 
     def _ensure_beat(self) -> None:
-        if self._beat_task is not None and not self._beat_task.done():
-            return
+        with self._lock:
+            if self._closed:
+                return
+            if self._beat_task is not None and not self._beat_task.done():
+                return
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -238,7 +299,12 @@ class DesktopDeliveryPublisher:
             # directly). The write above already happened; only the renewals
             # need a loop, and there is nothing to renew them for.
             return
-        self._beat_task = loop.create_task(self._beat_loop())
+        with self._lock:
+            if self._closed:
+                return
+            if self._beat_task is not None and not self._beat_task.done():
+                return
+            self._beat_task = loop.create_task(self._beat_loop())
 
     async def _beat_loop(self) -> None:
         """Renew the lease every beat, and expire what nobody is renewing.
@@ -252,13 +318,18 @@ class DesktopDeliveryPublisher:
         try:
             while True:
                 await asyncio.sleep(PRESENCE_BEAT_S)
-                self._reap()
-                if not self.claims:
+                with self._lock:
+                    if self._closed:
+                        return
+                    self._reap()
+                    self._write_gen += 1
+                    gen = self._write_gen
+                    empty = not self.claims
+                await asyncio.to_thread(self._write, expected_gen=gen)
+                if empty:
                     # Nothing left to assert. Stop ticking; the next claim
                     # restarts the loop.
-                    self._write()
                     return
-                self._write()
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 — a lease is chrome; never break the server
@@ -359,7 +430,15 @@ class DesktopDeliveryPublisher:
             except OSError:
                 continue
 
-    def _write(self) -> None:
+    def _should_prune(self) -> bool:
+        now = time.monotonic()
+        with self._lock:
+            if self._last_pruned_at != 0.0 and (now - self._last_pruned_at) < PRUNE_INTERVAL_S:
+                return False
+            self._last_pruned_at = now
+            return True
+
+    def _write(self, *, expected_gen: int | None = None) -> None:
         """Materialise this instance's record, or withdraw it when nothing is left.
 
         Written on every change AND on the beat, so a reader's 45 s TTL is
@@ -370,35 +449,46 @@ class DesktopDeliveryPublisher:
         the reader is what unions several of them. So there is no cross-process
         state to merge here, and no writer can clobber another's.
         """
+        with self._lock:
+            if self._closed:
+                return
+            gen = self._write_gen if expected_gen is None else expected_gen
+            if gen != self._write_gen:
+                return
+            claims = list(self.claims.values())
+            kinds = sorted({kind for claim in claims if claim.can_notify for kind in claim.kinds})
         # BEFORE the early return below: a publisher whose own claims have all
         # gone is still the right process to sweep a sibling that died without
         # cleaning up, so the sweep must not depend on this instance having
-        # anything to say. Best-effort throughout — a lease is chrome, and this
-        # runs inside the route's heartbeat.
-        self._prune_dead_records()
-        if not self.claims:
-            try:
-                self._record_path().unlink()
-            except OSError:
-                pass
+        # anything to say. Throttled after the initial beat (``PRUNE_INTERVAL_S``).
+        if self._should_prune():
+            self._prune_dead_records()
+        if not claims:
+            with self._lock:
+                if self._closed or self._write_gen != gen:
+                    return
+                try:
+                    self._record_path().unlink()
+                except OSError:
+                    pass
             return
 
         # Staged in the record's OWN directory so the replace stays on one
         # filesystem, and created 0700 with the parent. THIS is the writer, so
         # this is where the directory is asked for (see ``presence.delivery_dir``).
         directory = ensure_delivery_dir(self.root)
-        claims = list(self.claims.values())
         # The newest claim's window is the one reported: one app, one window
         # (a second instance is refused by the app itself), so "which window is
         # attended" has exactly one answer within this process, and picking the
         # freshest beat makes a replacement window's state take effect
         # immediately.
         newest = max(claims, key=lambda claim: claim.seen_at)
+        now_wall = time.time()
         payload: dict[str, Any] = {
             "pid": os.getpid(),
             "instance_id": self.instance_id,
             "can_notify": any(claim.can_notify for claim in claims),
-            "can_notify_kinds": sorted(self.kinds()),
+            "can_notify_kinds": kinds,
             "subscribers": len(claims),
             "window": {
                 "exists": newest.has_window,
@@ -411,8 +501,8 @@ class DesktopDeliveryPublisher:
             # closed window's last conversation as "on screen" — suppressing
             # the banner for the one session the user cannot see (round 1, m2).
             "session_id": newest.session_id if newest.has_window and newest.can_notify else "",
-            "written_at": time.time(),
-            "heartbeat_at": time.time(),
+            "written_at": now_wall,
+            "heartbeat_at": now_wall,
         }
         # ADR 0008: one entry per claim that sent desk fields, unioned by the
         # reader and judged per entry ("any"). The key is OMITTED, not empty,
@@ -422,12 +512,17 @@ class DesktopDeliveryPublisher:
         if desk:
             payload["desk"] = desk
         fd, tmp = tempfile.mkstemp(dir=directory, prefix=".delivery.", suffix=".tmp")
+        published = False
         try:
             with os.fdopen(fd, "w") as handle:
                 json.dump(payload, handle)
             os.chmod(tmp, 0o600)
-            os.replace(tmp, self._record_path())
-        except BaseException:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp)
-            raise
+            with self._lock:
+                if self._closed or self._write_gen != gen:
+                    return
+                os.replace(tmp, self._record_path())
+                published = True
+        finally:
+            if not published:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp)

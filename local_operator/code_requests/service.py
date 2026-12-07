@@ -150,37 +150,38 @@ def plan(
     dirty = fetch_cache.read_dirty(config_dir, session_id)
     dirty_keys = {str(item) for item in dirty.get("keys") or []}
     dirty_all = bool(dirty.get("all"))
-    for raw in rows:
-        ref_raw = raw.get("ref")
-        ref = Ref.from_payload(ref_raw if isinstance(ref_raw, Mapping) else None)
-        if ref is None or not ref.full or ref.forge not in FULL_FORGES:
-            continue
-        if selected is not None and ref.key not in selected:
-            continue
-        cooling_until = fetch_cache.cooling_until(ref.host, now=moment)
-        if cooling_until is not None:
-            out.cooling[ref.host] = cooling_until
-            continue
-        backoff_until = fetch_cache.key_backoff_until(ref.key, now=moment)
-        if backoff_until is not None:
-            out.backing_off[ref.key] = backoff_until
-            continue
-        entry = fetch_cache.read_entry(config_dir, ref)
-        is_dirty = dirty_all or ref.key in dirty_keys
-        if force:
-            reason = "force"
-        elif entry is None:
-            reason = "missing"
-        elif is_dirty:
-            reason = "dirty"
-        elif fetch_cache.is_expired(entry, forge=ref.forge, now=moment):
-            reason = "expired"
-        else:
-            continue
-        out.refs.append(ref)
-        out.reasons[ref.key] = reason
-        if len(out.refs) >= MAX_REFS_PER_PASS:
-            break
+    with fetch_cache.batch_dir_mtimes():
+        for raw in rows:
+            ref_raw = raw.get("ref")
+            ref = Ref.from_payload(ref_raw if isinstance(ref_raw, Mapping) else None)
+            if ref is None or not ref.full or ref.forge not in FULL_FORGES:
+                continue
+            if selected is not None and ref.key not in selected:
+                continue
+            cooling_until = fetch_cache.cooling_until(ref.host, now=moment)
+            if cooling_until is not None:
+                out.cooling[ref.host] = cooling_until
+                continue
+            backoff_until = fetch_cache.key_backoff_until(ref.key, now=moment)
+            if backoff_until is not None:
+                out.backing_off[ref.key] = backoff_until
+                continue
+            entry = fetch_cache.read_entry(config_dir, ref)
+            is_dirty = dirty_all or ref.key in dirty_keys
+            if force:
+                reason = "force"
+            elif entry is None:
+                reason = "missing"
+            elif is_dirty:
+                reason = "dirty"
+            elif fetch_cache.is_expired(entry, forge=ref.forge, now=moment):
+                reason = "expired"
+            else:
+                continue
+            out.refs.append(ref)
+            out.reasons[ref.key] = reason
+            if len(out.refs) >= MAX_REFS_PER_PASS:
+                break
     return out
 
 
@@ -801,10 +802,11 @@ def convention_comments(entry: Mapping[str, Any]) -> list[dict[str, Any]]:
 def view_rows(config_dir: Any, rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     """Merge every index row with its stored entry (no network, no writes)."""
     out: list[dict[str, Any]] = []
-    for raw in rows:
-        ref = Ref.from_payload(raw.get("ref") if isinstance(raw.get("ref"), Mapping) else None)
-        entry = fetch_cache.read_entry(config_dir, ref) if ref is not None else None
-        out.append(view_row(raw, entry))
+    with fetch_cache.batch_dir_mtimes():
+        for raw in rows:
+            ref = Ref.from_payload(raw.get("ref") if isinstance(raw.get("ref"), Mapping) else None)
+            entry = fetch_cache.read_entry(config_dir, ref) if ref is not None else None
+            out.append(view_row(raw, entry))
     return out
 
 
@@ -831,11 +833,11 @@ async def show(
     lapses. The key's mark is consumed on the attempt, under the same ``since``
     race guard the pass uses.
     """
-    entry = fetch_cache.read_entry(config_dir, ref)
+    entry = await asyncio.to_thread(fetch_cache.read_entry, config_dir, ref)
     needs = force or entry is None or fetch_cache.is_expired(entry, forge=ref.forge)
     dirty_at: float | None = None
     if not needs and session_id:
-        dirty = fetch_cache.read_dirty(config_dir, session_id)
+        dirty = await asyncio.to_thread(fetch_cache.read_dirty, config_dir, session_id)
         at = dirty.get("at")
         dirty_at = at if isinstance(at, (int, float)) else None
         # ONLY the key's own mark is a trigger here. A turn-end ``all`` mark
@@ -856,8 +858,10 @@ async def show(
             except asyncio.TimeoutError:
                 logger.debug("code-request show timed out for %s", ref.key)
             if session_id:
-                fetch_cache.clear_dirty(config_dir, session_id, keys=[ref.key], since=dirty_at)
-    view = view_for_ref(config_dir, ref)
+                await asyncio.to_thread(
+                    fetch_cache.clear_dirty, config_dir, session_id, keys=[ref.key], since=dirty_at
+                )
+    view = await asyncio.to_thread(view_for_ref, config_dir, ref)
     if view is not None:
         return view
     # The NEVER-fetched fallback (no entry at all) must carry the same two
@@ -1094,9 +1098,15 @@ async def refresh_session(
     be bypassed). The ``since`` guard keeps a mark that landed DURING the pass.
     """
     moment = time.time()
-    dirty = fetch_cache.read_dirty(config_dir, session_id) if session_id else {}
+    dirty = (
+        await asyncio.to_thread(fetch_cache.read_dirty, config_dir, session_id)
+        if session_id
+        else {}
+    )
     dirty_at = dirty.get("at")
-    planned = plan(config_dir, session_id, rows, force=force, keys=keys, now=moment)
+    planned = await asyncio.to_thread(
+        plan, config_dir, session_id, rows, force=force, keys=keys, now=moment
+    )
     report = RefreshReport(cooling=dict(planned.cooling), backing_off=dict(planned.backing_off))
     if planned.refs:
         # Per-ref index touches (design §3): the feed probes the index file
@@ -1141,7 +1151,8 @@ async def refresh_session(
             # made this routine). It stays for the pass that covers them.
             and not keys
         )
-        fetch_cache.clear_dirty(
+        await asyncio.to_thread(
+            fetch_cache.clear_dirty,
             config_dir,
             session_id,
             keys=attempted_keys,
@@ -1158,7 +1169,7 @@ async def refresh_session(
                 await asyncio.to_thread(ledger.touch_index, config_dir, session_id)
             except Exception:  # noqa: BLE001 - a missing index is not a failure
                 logger.debug("could not touch the code-request index", exc_info=True)
-    fetch_cache.sweep(config_dir)
+    await asyncio.to_thread(fetch_cache.sweep, config_dir)
     return report
 
 
@@ -1253,12 +1264,18 @@ async def _fetch_one(
     if adapter is None:
         return False
     effective_session_id = session_id if session_id is not None else _guard_refresh_session_id.get()
-    prior = fetch_cache.read_entry(config_dir, ref)
+    prior = await asyncio.to_thread(fetch_cache.read_entry, config_dir, ref)
     try:
         token = await asyncio.to_thread(resolve, ref.host, ref.forge)
     except CredentialError as exc:
-        changed = _record_failure(
-            config_dir, ref, prior, exc.message, kind="credential", lender=exc.lender
+        changed = await asyncio.to_thread(
+            _record_failure,
+            config_dir,
+            ref,
+            prior,
+            exc.message,
+            kind="credential",
+            lender=exc.lender,
         )
         # A gentle per-key backoff so a poll cannot re-spawn the login probe on
         # every GET; a sign-in is picked up on the next attempt after it.
@@ -1278,7 +1295,7 @@ async def _fetch_one(
     fetch_cache.clear_key_backoff(ref.key)
     fetch_cache.note_host_success(ref.host)
     entry = _build_entry(ref, prior, outcome, adapter)
-    fetch_cache.write_entry(config_dir, entry, ref=ref)
+    await asyncio.to_thread(fetch_cache.write_entry, config_dir, entry, ref=ref)
     try:
         from local_operator.guard.work_runtime import record_attributed_review_cycle
 
@@ -1315,8 +1332,14 @@ async def _handle_fetch_error(
                 message, lender = refusal.message, refusal.lender
             else:
                 message, lender = _rejected_message(token), ""
-            changed = _record_failure(
-                config_dir, ref, prior, message, kind="credential", lender=lender
+            changed = await asyncio.to_thread(
+                _record_failure,
+                config_dir,
+                ref,
+                prior,
+                message,
+                kind="credential",
+                lender=lender,
             )
             fetch_cache.note_key_failure(ref.key)
             return changed
@@ -1331,7 +1354,8 @@ async def _handle_fetch_error(
             )
         except ForgeHTTPError as second:
             if second.kind == "unauthorized":
-                changed = _record_failure(
+                changed = await asyncio.to_thread(
+                    _record_failure,
                     config_dir,
                     ref,
                     prior,
@@ -1347,7 +1371,7 @@ async def _handle_fetch_error(
         fetch_cache.clear_key_backoff(ref.key)
         fetch_cache.note_host_success(ref.host)
         entry = _build_entry(ref, prior, outcome, adapter)
-        fetch_cache.write_entry(config_dir, entry, ref=ref)
+        await asyncio.to_thread(fetch_cache.write_entry, config_dir, entry, ref=ref)
         try:
             from local_operator.guard.work_runtime import record_attributed_review_cycle
 
@@ -1367,7 +1391,8 @@ async def _handle_fetch_error(
     if exc.kind in ("server", "network"):
         fetch_cache.note_key_failure(ref.key)
         suffix = f" {exc.status}" if exc.status else ""
-        return _record_failure(
+        return await asyncio.to_thread(
+            _record_failure,
             config_dir,
             ref,
             prior,
@@ -1381,10 +1406,12 @@ async def _handle_fetch_error(
         # 404 used to return "changed" every pass, which moved the feed
         # revision and drove a client refetch loop.
         fetch_cache.note_key_failure(ref.key)
-        return _record_failure(config_dir, ref, prior, "not found at the forge", kind="not_found")
+        return await asyncio.to_thread(
+            _record_failure, config_dir, ref, prior, "not found at the forge", kind="not_found"
+        )
     fetch_cache.note_key_failure(ref.key)
-    return _record_failure(
-        config_dir, ref, prior, f"refresh failed (HTTP {exc.status})", kind="http"
+    return await asyncio.to_thread(
+        _record_failure, config_dir, ref, prior, f"refresh failed (HTTP {exc.status})", kind="http"
     )
 
 
