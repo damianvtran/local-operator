@@ -30,5 +30,14 @@
   "web_search.native.no_credential": "У поиска {vendor} нет пригодных учётных данных для этого звена; войдите снова или сохраните API-ключ {vendor}.",
   "web_search.native.access_plan": "вход / ключ подписки",
   "web_search.native.detail_plan": "Встроенный веб-поиск {vendor}, входит в ваш {plan}; без дополнительной оплаты",
-  "web_search.native.detail_search_api": "API поиска {vendor} (без хода модели); небольшая плата за каждый поиск списывается с вашего ключа {vendor}"
+  "web_search.native.detail_search_api": "API поиска {vendor} (без хода модели); небольшая плата за каждый поиск списывается с вашего ключа {vendor}",
+  "web_search.keenable.selection_notice": "Keenable получает каждый поисковый запрос и записывает его вместе с возвращёнными результатами в соответствии со своей политикой данных по умолчанию ({privacy_url}). Режим keyless leg всегда подпадает под эту политику, включая первую попытку, когда сохранена ключ, подходящий для zero data retention. Не ищите секреты и персональные данные. Если сохранена KEENABLE_API_KEY, ключевые запросы сверх бесплатной месячной квоты тарифицируются ({pricing_url}).",
+  "web_search.keenable.not_listed": "keenable не исключён, но он только opt-in и ещё НЕ входит в цепочку поиска; сохранённый ключ его не добавляет. To use it, name it in `search order <providers...> keenable`",
+  "web_search.keenable.detail": "Только opt-in: укажите его в `local-operator search order` (это записывает web_search.providers); одни `search enable`/`search setup` его не добавляют. Поиск MCP keyless (бесплатно, с ограничением частоты); KEENABLE_API_KEY повышает лимиты и тарифицируется сверх бесплатной месячной квоты. Keenable записывает каждый запрос и его результаты по политике данных по умолчанию, в keyless — всегда; не ищите секреты и персональные данные.",
+  "web_search.keenable.setup": "keenable — opt-in и работает без ключа (бесплатный уровень MCP). Name it with /search order … keenable to add it to the chain; run in a shell: local-operator search setup keenable --api-key to store a key",
+  "web_search.keenable.state_opt_in": "opt-in",
+  "web_search.keenable.meaning_opt_in": "не используется, пока вы не укажете его в `search order` (web_search.providers)",
+  "web_search.keenable.how_to": "To use it, name it in `search order <providers...> keenable`",
+  "web_search.keenable.refusal_unlisted": "'keenable' is opt-in only and is not in your search order.",
+  "web_search.keenable.stored_api_key": "KEENABLE_API_KEY сохранена."
 }

@@ -174,6 +174,10 @@ class SettingView(BaseModel):
     #: Additive on the same terms as the fields above - an older app ignores
     #: it, an older server omits it, and the default is empty.
     synonyms: list[str] = []
+    #: Selection notice when this PATCH or reset first activates Keenable.
+    #: Additive and optional, like the fields above: an older app ignores it,
+    #: an older server omits it, and the default is empty.
+    notice: str = ""
 
 
 class SettingsView(BaseModel):
@@ -382,12 +386,20 @@ async def edit_setting(
 
     def _apply_edit() -> tuple[SettingView, bool]:
         before = _bridge_identity(manager, key)
+        notice = ""
         try:
+            current = manager.get_config().values
             if setting.kind is settings_io.Kind.CASCADE:
                 _write_cascade(manager, edit)
             elif setting.empty_unsets and edit.value == "":
+                notice = settings_io.keenable_activation_notice(
+                    current, setting, resetting=True
+                )
                 settings_io.reset_setting(manager, setting)
             else:
+                notice = settings_io.keenable_activation_notice(
+                    current, setting, value=edit.value
+                )
                 settings_io.write_setting(manager, setting, edit.value)
         except settings_io.ConfigUnreadableError:
             raise HTTPException(409, _we.config_unreadable().envelope())
@@ -409,6 +421,8 @@ async def edit_setting(
         changed_identity = before != _bridge_identity(manager, key)
         _follow_language_write(manager, key)
         result = _view(manager, setting, _live_keymap(manager))
+        if notice:
+            result.notice = notice
         return result, changed_identity
 
     async with _write_lock:
@@ -444,6 +458,9 @@ async def reset_setting(
 
     def _apply_reset() -> tuple[SettingView, bool]:
         before = _bridge_identity(manager, key)
+        notice = settings_io.keenable_activation_notice(
+            manager.get_config().values, setting, resetting=True
+        )
         try:
             settings_io.reset_setting(manager, setting)
         except settings_io.ConfigUnreadableError:
@@ -466,6 +483,8 @@ async def reset_setting(
         changed_identity = before != _bridge_identity(manager, key)
         _follow_language_write(manager, key)
         result = _view(manager, setting, _live_keymap(manager))
+        if notice:
+            result.notice = notice
         return result, changed_identity
 
     async with _write_lock:

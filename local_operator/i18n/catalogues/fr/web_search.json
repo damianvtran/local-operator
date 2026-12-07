@@ -30,5 +30,14 @@
   "web_search.native.no_credential": "La recherche {vendor} n’a aucun identifiant utilisable pour cette étape ; reconnectez-vous ou enregistrez une clé API {vendor}.",
   "web_search.native.access_plan": "connexion/clé du forfait",
   "web_search.native.detail_plan": "Recherche web intégrée à {vendor}, incluse dans votre {plan} ; sans frais supplémentaires",
-  "web_search.native.detail_search_api": "API de recherche {vendor} (sans tour de modèle) ; facture de petits frais par recherche sur votre clé {vendor}"
+  "web_search.native.detail_search_api": "API de recherche {vendor} (sans tour de modèle) ; facture de petits frais par recherche sur votre clé {vendor}",
+  "web_search.keenable.selection_notice": "Keenable reçoit chaque requête de recherche et l'enregistre, ainsi que les résultats renvoyés, selon sa politique de données par défaut ({privacy_url}). Le keyless leg est toujours soumis à cette politique, y compris la première tentative lorsqu'une clé éligible à la zero data retention est enregistrée. Ne recherchez pas de secrets ni de données personnelles. Lorsque KEENABLE_API_KEY est enregistrée, les recherches avec clé au-delà de l'allocation mensuelle gratuite sont facturées ({pricing_url}).",
+  "web_search.keenable.not_listed": "keenable n'est pas exclu, mais il est uniquement opt-in et n'est PAS encore dans la chaîne de recherche ; une clé enregistrée ne l'ajoute pas. To use it, name it in `search order <providers...> keenable`",
+  "web_search.keenable.detail": "Uniquement opt-in : indiquez-le dans `local-operator search order` (qui écrit web_search.providers) ; `search enable`/`search setup` seuls ne l'ajoutent pas. Recherche MCP keyless (gratuite, débit limité) ; KEENABLE_API_KEY relève les plafonds et est facturée au-delà de l'allocation mensuelle gratuite. Keenable enregistre chaque requête et ses résultats selon sa politique de données par défaut, toujours en keyless ; ne recherchez pas de secrets ni de données personnelles.",
+  "web_search.keenable.setup": "keenable est opt-in et fonctionne sans clé (niveau MCP gratuit). Name it with /search order … keenable to add it to the chain; run in a shell: local-operator search setup keenable --api-key to store a key",
+  "web_search.keenable.state_opt_in": "opt-in",
+  "web_search.keenable.meaning_opt_in": "non utilisé tant que vous ne l'indiquez pas dans `search order` (web_search.providers)",
+  "web_search.keenable.how_to": "To use it, name it in `search order <providers...> keenable`",
+  "web_search.keenable.refusal_unlisted": "'keenable' is opt-in only and is not in your search order.",
+  "web_search.keenable.stored_api_key": "KEENABLE_API_KEY a été enregistrée."
 }

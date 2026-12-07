@@ -2340,6 +2340,31 @@ def test_keenable_mcp_rejects_unparseable_json() -> None:
         parse_keenable_mcp_json("Title: Effect documentation\nURL: https://effect.website/", 3)
 
 
+def test_keenable_mcp_rejects_a_non_list_results_field() -> None:
+    with pytest.raises(RuntimeError, match="unparseable"):
+        parse_keenable_mcp_json('{"results": {"url": "https://example.com/"}}', 3)
+
+
+def test_keenable_mcp_returns_nothing_when_limit_is_not_positive() -> None:
+    assert parse_keenable_mcp_json(_keenable_json(), 0) == []
+    assert parse_keenable_mcp_json(_keenable_json(), -1) == []
+
+
+def test_keenable_mcp_falls_back_when_the_snippet_is_whitespace() -> None:
+    payload = {
+        "results": [
+            {
+                "title": "Effect documentation",
+                "url": "https://effect.website/",
+                "snippet": "   \n\t",
+                "description": "typed functional programming",
+            }
+        ]
+    }
+    sources = parse_keenable_mcp_json(__import__("json").dumps(payload), 3)
+    assert sources[0].snippet == "typed functional programming"
+
+
 @pytest.mark.parametrize("framing", _MCP_FRAMINGS)
 @pytest.mark.asyncio
 async def test_keenable_keyless_mcp_posts_to_the_public_endpoint(tmp_path, framing) -> None:

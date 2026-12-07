@@ -30,5 +30,14 @@
   "web_search.native.no_credential": "{vendor}搜索在此环节没有可用的凭据；请重新登录或保存{vendor} API密钥。",
   "web_search.native.access_plan": "套餐登录 / 套餐密钥",
   "web_search.native.detail_plan": "{vendor}自带的网页搜索，已包含在你的{plan}中；不产生额外费用",
-  "web_search.native.detail_search_api": "{vendor}搜索API（无模型调用）；每次搜索向你的{vendor}密钥收取少量费用"
+  "web_search.native.detail_search_api": "{vendor}搜索API（无模型调用）；每次搜索向你的{vendor}密钥收取少量费用",
+  "web_search.keenable.selection_notice": "Keenable 会接收每条搜索查询，并按默认数据政策（{privacy_url}）记录该查询及返回的结果。keyless leg 始终适用该政策，包括在已存储符合 zero data retention 条件的密钥时的首次尝试。请勿搜索机密或个人数据。在已存储 KEENABLE_API_KEY 的情况下，超出每月免费额度的带密钥搜索将计费（{pricing_url}）。",
+  "web_search.keenable.not_listed": "keenable 未被排除，但它仅是 opt-in，目前不在搜索链中；已存储的密钥不会将它加入。To use it, name it in `search order <providers...> keenable`",
+  "web_search.keenable.detail": "仅 opt-in：在 `local-operator search order` 中指定它（会写入 web_search.providers）；单独使用 `search enable`/`search setup` 不会将它加入。Keyless MCP 搜索（免费、有速率限制）；KEENABLE_API_KEY 会提高限额，超出每月免费额度后计费。Keenable 按默认数据政策记录每条查询及其结果，keyless 始终如此；请勿搜索机密或个人数据。",
+  "web_search.keenable.setup": "keenable 为 opt-in，可在无密钥的情况下使用（免费 MCP 档）。Name it with /search order … keenable to add it to the chain; run in a shell: local-operator search setup keenable --api-key to store a key",
+  "web_search.keenable.state_opt_in": "opt-in",
+  "web_search.keenable.meaning_opt_in": "在你于 `search order`（web_search.providers）中指定它之前不会使用",
+  "web_search.keenable.how_to": "To use it, name it in `search order <providers...> keenable`",
+  "web_search.keenable.refusal_unlisted": "'keenable' is opt-in only and is not in your search order.",
+  "web_search.keenable.stored_api_key": "已存储 KEENABLE_API_KEY。"
 }
