@@ -524,12 +524,10 @@ def _team_rederivation_entry_id(record: dict[str, Any]) -> str:
     return f"team-rederived-{key}"
 
 
-def _generic_team_restore_notice(name: str) -> str:
-    # Preserve the old inconclusive-lookup fallback without using str(error):
-    # other exceptions may read the same at the boundary but carry private data.
-    prefix = f"{name}: " if name else ""
-    # i18n: ignore unchanged legacy fallback for inconclusive restore evidence
-    return f"{prefix}team definition is unavailable; re-attach via /team"
+def _generic_team_restore_notice() -> str:
+    # Neither an inconclusive lookup nor an unsafe name can support a specific
+    # diagnosis. Keep this local notice separate from the typed refusal copy.
+    return render_resolved(_attach_copy.team_restore_unverified())
 
 
 def _stamp_remote_prompt(message: Any) -> None:
@@ -11024,9 +11022,7 @@ class Session:
             copy = _team_restore_copy(refusal)
             self._unresolved_team_restore_copy = copy
             self.attachment_restore_notice = (
-                render_resolved(copy)
-                if copy is not None
-                else _generic_team_restore_notice(refusal.display_name)
+                render_resolved(copy) if copy is not None else _generic_team_restore_notice()
             )
             return
         if stored.agent or stored.team:
@@ -11136,9 +11132,7 @@ class Session:
             except TeamIdentityRefused as refusal:
                 copy = _team_restore_copy(refusal)
                 notice = (
-                    render_resolved(copy)
-                    if copy is not None
-                    else _generic_team_restore_notice(refusal.display_name)
+                    render_resolved(copy) if copy is not None else _generic_team_restore_notice()
                 )
                 if is_pending_definition(refusal):
                     # THE RECORD IS INTACT; ONLY THE DEFINITION IS IN FLIGHT
@@ -11171,12 +11165,13 @@ class Session:
                 if local_wait is not None and self._pending_local_instructions is None:
                     self._pending_local_instructions = local_wait
                     self._bound_team_generation_seen = local_wait.generation
-                if refusal.widening:
-                    self.attachment_restore_notice = _with_team_remedy(refusal)
-                    self._attachment_refusal_detail = str(refusal)
-                else:
-                    self._unresolved_team_restore_copy = copy
-                    self.attachment_restore_notice = notice
+                # Widening already carries its own reason and repair to the
+                # owner and attached viewers. Do not also emit localized copy.
+                self._attachment_refusal_detail = str(refusal) if refusal.widening else ""
+                self._unresolved_team_restore_copy = None if refusal.widening else copy
+                self.attachment_restore_notice = (
+                    _with_team_remedy(refusal) if refusal.widening else notice
+                )
                 return
         # A stored agent name is SUPERSEDED, not missing, when the same sidecar
         # named a team (issue #2014): the team owns the agent slot, so the

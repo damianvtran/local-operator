@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "hi",
   "namespace": "session.attachment",
-  "history_sha256": "6fbefeeec2c237a8adc37e1a7d47678653f00c529eeb027c3c918766816c8529",
+  "history_sha256": "99ec9ebe7ea5c9ea28e69fad0411539f39a4027955330655e0395f1561ab5cf5",
   "entries": [
     {
       "locale": "hi",
@@ -86,6 +86,30 @@
         "session.attachment.team_definition_changed",
         "session.attachment.team_definition_missing",
         "session.attachment.team_authority_missing"
+      ]
+    },
+    {
+      "locale": "hi",
+      "namespace": "session.attachment",
+      "source_sha256": "964f1148015b85f1b23e7b4c857f7bd8218bd0d43419991c4bc5e1cbb56dfd34",
+      "target_sha256": "ccb3de122924ae5916c25e77525f16c1fcb96279b915a03a89dd5e8e5ac26504",
+      "context_sha256": "36b361edd8719fde349aeb339afab73e65c62b9bd292ee2b0d72b9735eecaaa9",
+      "translator": {
+        "agent": "i18n-translator (session 2744076f0b5d)",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-07"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (independent session 6e4f3f28c70e)",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-07",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "First independent audit (dd74b02d3cc1) passed the exact localized warning and NoticeBlock layout. Independent second audit (6e4f3f28c70e) confirmed semantics, operator-only recovery, no asserted missing/changed/send, and literal /team; no copy blockers or majors.",
+      "keys_reviewed": [
+        "session.attachment.team_restore_unverified"
       ]
     }
   ]

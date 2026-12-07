@@ -432,8 +432,13 @@ class TestTheStaleName:
         resumed = _session(tmp_path, registries)
         assert resumed.attachment_restore_notice == ""
 
-    def test_the_cause_is_only_claimed_when_it_has_been_established(self, tmp_path, registries):
-        """A missing or unloaded definition must not be reported as deleted."""
+    @pytest.mark.parametrize("locale", ["en", "fr", "ur"])
+    def test_the_cause_is_only_claimed_when_it_has_been_established(
+        self, tmp_path, registries, locale, monkeypatch
+    ):
+        """An inconclusive lookup must use the neutral notice in the resolved locale."""
+        from local_operator.i18n import catalogues
+
         _, teams = registries
         agents, _ = registries
         first = _session(tmp_path, registries)
@@ -455,13 +460,22 @@ class TestTheStaleName:
             def get_team_by_name(self, name: str, *, require_loaded=False) -> Any:
                 raise RuntimeError("registry down")
 
+        english = (
+            "This session’s team isn’t active here because its attachment couldn’t be verified. "
+            "Only the operator can re-attach it with /team."
+        )
+        expected = english
+        if locale != "en":
+            expected = catalogues.load_catalogue(locale, "session.attachment")[
+                "session.attachment.team_restore_unverified"
+            ]
+            assert expected != english
+        monkeypatch.setattr("local_operator.i18n.resolve.resolve_language", lambda: locale)
         for registry in (None, Raises()):
             session = resumed_with(registry)
             assert session.active_team is None
             assert session._unresolved_team_restore_copy is None
-            assert session.attachment_restore_notice == (
-                "lopdev: team definition is unavailable; re-attach via /team"
-            )
+            assert session.attachment_restore_notice == expected
             assert "registry down" not in session.attachment_restore_notice
 
     def test_name_only_legacy_pair_gets_one_safe_notice(self, tmp_path):
@@ -1026,7 +1040,10 @@ async def test_cold_unbound_team_refuses_with_vetted_copy(tmp_path, registries, 
         )
         assert resumed.active_team is None
         assert resumed.attachment_restore_notice == (
-            typed if team == "lopdev" else "team definition is unavailable; re-attach via /team"
+            typed
+            if team == "lopdev"
+            else "This session’s team isn’t active here because its attachment couldn’t be verified. "
+            "Only the operator can re-attach it with /team."
         )
         children = handle.subagent_counts()
         entries = resumed.transcript.entries()

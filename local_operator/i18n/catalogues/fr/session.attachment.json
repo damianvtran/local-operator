@@ -6,5 +6,6 @@
   "session.attachment.refusal": "Le message n’a pas été envoyé, car l’équipe ou le profil de cette session n’a pas pu être restauré. Rattachez-le en exécutant /team <name> ou /agent <name> dans cette session, ou détachez-le avec /team clear ou /agent clear.",
   "session.attachment.team_definition_changed": "La définition de l’équipe {team} a changé. L’équipe n’est pas active ici. Vérifiez sa définition, puis lancez /team {team} pour la rattacher.",
   "session.attachment.team_definition_missing": "L’équipe {team} n’est pas encore disponible ici. Attendez la fin de la synchronisation des définitions, puis réessayez.",
-  "session.attachment.team_authority_missing": "L’équipe {team} n’est pas active ici : son rattachement n’a pas pu être vérifié. Pour la rattacher manuellement, lancez /team {team}."
+  "session.attachment.team_authority_missing": "L’équipe {team} n’est pas active ici : son rattachement n’a pas pu être vérifié. Pour la rattacher manuellement, lancez /team {team}.",
+  "session.attachment.team_restore_unverified": "L’équipe de cette session n’est pas active ici : son rattachement n’a pas pu être vérifié. Seul l’opérateur peut la rattacher avec /team."
 }

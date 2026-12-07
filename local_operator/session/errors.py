@@ -56,9 +56,7 @@ class AttachmentUnavailable(ValueError):
         # The localized notice is only for other held-team refusals. Widening
         # already has its own typed detail and must not start a second notice.
         self.team_restore_copy = team_restore_copy if not detail else None
-        sentence = render_resolved(
-            self.team_restore_copy or session_attachment.refusal()
-        )
+        sentence = render_resolved(self.team_restore_copy or session_attachment.refusal())
         # i18n: ignore technical diagnostic appended verbatim (local definition names)
         super().__init__(f"{sentence} ({detail})" if detail else sentence)
 

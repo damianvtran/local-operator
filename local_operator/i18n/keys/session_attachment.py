@@ -37,5 +37,9 @@ def team_definition_missing(*, team: str) -> Msg:
     return Msg("session.attachment.team_definition_missing", {"team": team})
 
 
+def team_restore_unverified() -> Msg:
+    return Msg("session.attachment.team_restore_unverified", {})
+
+
 def team_unrestored(*, team: str, reason: str) -> Msg:
     return Msg("session.attachment.team_unrestored", {"team": team, "reason": reason})

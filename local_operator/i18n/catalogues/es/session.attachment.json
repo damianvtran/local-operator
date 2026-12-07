@@ -6,5 +6,6 @@
   "session.attachment.refusal": "No se pudo restaurar el equipo o el perfil de esta sesión, así que el mensaje no se envió. Vuelve a vincularlo ejecutando /team <name> o /agent <name> en esta sesión, o desvincúlalo con /team clear o /agent clear.",
   "session.attachment.team_definition_changed": "La definición del equipo {team} cambió y el equipo no está activo aquí. Revisa su definición y luego ejecuta /team {team} para volver a vincularlo.",
   "session.attachment.team_definition_missing": "El equipo {team} aún no está disponible aquí. Espera a que se sincronicen las definiciones y vuelve a intentarlo.",
-  "session.attachment.team_authority_missing": "El equipo {team} no está activo aquí porque no se pudo verificar su vínculo. Para vincularlo manualmente, ejecuta /team {team}."
+  "session.attachment.team_authority_missing": "El equipo {team} no está activo aquí porque no se pudo verificar su vínculo. Para vincularlo manualmente, ejecuta /team {team}.",
+  "session.attachment.team_restore_unverified": "El equipo de esta sesión no está activo aquí porque no se pudo verificar su vínculo. Solo el operador puede volver a vincularlo con /team."
 }

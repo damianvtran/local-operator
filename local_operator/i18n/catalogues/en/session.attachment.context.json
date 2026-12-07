@@ -38,5 +38,10 @@
     "role": "warning",
     "tone": "direct, factual and actionable",
     "note": "The old authority is absent or unverified, not permission to attach. Only the operator may choose to attach again. {team} is a vetted identifier, never translated. Keep /team {team} literal."
+  },
+  "session.attachment.team_restore_unverified": {
+    "role": "warning",
+    "tone": "direct, factual and actionable",
+    "note": "Shown when reopening a session cannot verify the carried team attachment or cannot safely name the team. Do not infer a deleted, missing or changed team definition, or imply a message send was attempted. Keep /team byte-identical; only the human operator can re-attach the team. There are no placeholders."
   }
 }

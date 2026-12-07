@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "zh-CN",
   "namespace": "session.attachment",
-  "history_sha256": "752ac57e38e5a9c7812d3df1f44cbcdf51c793540eff608cdfc162ea4ed2afa4",
+  "history_sha256": "a4637525566113cd20dbf0cf17c33f22299b8b244eeeec1c0c9571ebbceb6427",
   "entries": [
     {
       "locale": "zh-CN",
@@ -86,6 +86,54 @@
         "session.attachment.team_definition_changed",
         "session.attachment.team_definition_missing",
         "session.attachment.team_authority_missing"
+      ]
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "session.attachment",
+      "source_sha256": "964f1148015b85f1b23e7b4c857f7bd8218bd0d43419991c4bc5e1cbb56dfd34",
+      "target_sha256": "c95026704b49af09361cffc2d25fb6884b4d4b9cdda7b56a96a1ae7585969940",
+      "context_sha256": "36b361edd8719fde349aeb339afab73e65c62b9bd292ee2b0d72b9735eecaaa9",
+      "translator": {
+        "agent": "i18n-translator (session 2744076f0b5d)",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-07"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (independent session dd74b02d3cc1)",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-07",
+        "result": "failed",
+        "findings": 1
+      },
+      "status": "failed",
+      "note": "First audit found that base NoticeBlock can split /team in CJK prose without spaces. The same renderer splits existing team authority/unavailable and refusal notices at other widths.",
+      "keys_reviewed": [
+        "session.attachment.team_restore_unverified"
+      ]
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "session.attachment",
+      "source_sha256": "964f1148015b85f1b23e7b4c857f7bd8218bd0d43419991c4bc5e1cbb56dfd34",
+      "target_sha256": "c95026704b49af09361cffc2d25fb6884b4d4b9cdda7b56a96a1ae7585969940",
+      "context_sha256": "36b361edd8719fde349aeb339afab73e65c62b9bd292ee2b0d72b9735eecaaa9",
+      "translator": {
+        "agent": "i18n-translator (session 2744076f0b5d)",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-07"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (independent session 6e4f3f28c70e)",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-07",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Independent second audit confirmed the exact locale wording, operator-only recovery, no asserted missing/changed/send, and literal /team; no copy blockers or majors. First audit found that base NoticeBlock can split /team in CJK prose without spaces. The same renderer splits existing team authority/unavailable and refusal notices at other widths. Manager excluded the shared renderer issue from round 4; no paint fix is claimed.",
+      "keys_reviewed": [
+        "session.attachment.team_restore_unverified"
       ]
     }
   ]
