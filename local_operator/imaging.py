@@ -1365,3 +1365,371 @@ def downscale_context_frame(
                 retained -= len(evicted[0])
     _CONTEXT_FRAME_CACHE[key] = result
     return result
+
+
+#: Bounded LRU cache for :func:`perceptual_screen_thumbnail_with_size` keyed on
+#: ``(sha256(raw_bytes), width, height, crop_top_frac, crop_bottom_frac)``.
+#: Each entry stores ``(src_w, src_h, thumb_bytes)`` (2,304 bytes at default
+#: 64x36 geometry, ~4.7 MiB at capacity) so repeated renders pay one SHA-256
+#: lookup instead of re-decoding every retained screenshot on every turn.
+_PERCEPTUAL_THUMB_CACHE: OrderedDict[tuple[str, int, int, float, float], tuple[int, int, bytes]] = (
+    OrderedDict()
+)
+_PERCEPTUAL_THUMB_CACHE_MAX_ENTRIES = 2048
+
+#: Bounded LRU cache for :func:`clock_masked_screen_digest` keyed on
+#: ``(sha256(raw_bytes), crop_top_frac, crop_bottom_frac)``. Each entry is one
+#: 64-char SHA-256 hex digest of the full-resolution cropped workspace pixels.
+_CLOCK_MASKED_DIGEST_CACHE: OrderedDict[tuple[str, float, float], str] = OrderedDict()
+_CLOCK_MASKED_DIGEST_CACHE_MAX_ENTRIES = 2048
+
+
+def _crop_vertical_bounds(src_h: int, top_frac: float, bottom_frac: float) -> tuple[int, int]:
+    """Compute ``(top, bottom)`` pixel bounds masking OS top/bottom bars."""
+    top = int(src_h * top_frac)
+    bottom = src_h - int(src_h * bottom_frac)
+    if bottom <= top:
+        return 0, src_h
+    return top, bottom
+
+
+def perceptual_screen_thumbnail_with_size(
+    raw_bytes: bytes,
+    *,
+    width: int = 64,
+    height: int = 36,
+    crop_top_frac: float = 0.04,
+    crop_bottom_frac: float = 0.05,
+) -> tuple[int, int, bytes] | None:
+    """Compute ``(src_width, src_height, thumb_bytes)`` for a clock-masked frame.
+
+    Crops the top ``crop_top_frac`` (default 4%) and bottom ``crop_bottom_frac``
+    (default 5%) before downscaling so OS menubars, taskbars, status clocks, and
+    tray indicators that tick every second never defeat near-duplicate elision
+    or visual stall detection. Uses area-averaging (``BOX``, falling back to
+    ``BILINEAR``) into ``width * height`` 8-bit grayscale bytes (2,304 bytes at
+    64x36) while returning source ``(src_width, src_height)`` so callers can
+    enforce exact dimension parity (preventing uniform-canvas window resizes
+    from ever matching).
+
+    Returns ``None`` cleanly when Pillow is unavailable, the pixel budget is
+    exceeded, crop fractions are invalid, or ``raw_bytes`` cannot be decoded.
+    """
+    if not raw_bytes or width <= 0 or height <= 0:
+        return None
+    top_frac = max(0.0, float(crop_top_frac))
+    bottom_frac = max(0.0, float(crop_bottom_frac))
+    if top_frac + bottom_frac >= 1.0:
+        return None
+    image_module = _resolve_pillow_image_module()
+    if image_module is None:
+        return None
+
+    cache_key: tuple[str, int, int, float, float] | None = None
+    if pillow_image_module is _ORIGINAL_PILLOW_IMAGE_MODULE:
+        cache_key = (
+            hashlib.sha256(raw_bytes).hexdigest(),
+            width,
+            height,
+            top_frac,
+            bottom_frac,
+        )
+        cached = _PERCEPTUAL_THUMB_CACHE.get(cache_key)
+        if cached is not None:
+            _PERCEPTUAL_THUMB_CACHE.move_to_end(cache_key)
+            return cached
+
+    try:
+        with image_module.open(io.BytesIO(raw_bytes)) as img:
+            src_w, src_h = img.size
+            if src_w <= 0 or src_h <= 0 or src_w * src_h > IMAGE_MAX_PIXELS:
+                return None
+            top, bottom = _crop_vertical_bounds(src_h, top_frac, bottom_frac)
+            resampling = getattr(image_module, "Resampling", image_module)
+            resample = getattr(resampling, "BOX", getattr(resampling, "BILINEAR", 2))
+            cropped = img.crop((0, top, src_w, bottom)) if (top > 0 or bottom < src_h) else img
+            gray: Any = None
+            resized: Any = None
+            try:
+                gray = cropped if cropped.mode == "L" else cropped.convert("L")
+                resized = gray.resize((width, height), resample)
+                thumb: bytes = resized.tobytes()
+            finally:
+                if resized is not None:
+                    resized.close()
+                if gray is not None and gray is not cropped:
+                    gray.close()
+                if cropped is not img:
+                    cropped.close()
+    except Exception:  # noqa: BLE001 — corrupt/unreadable images degrade cleanly
+        return None
+
+    if len(thumb) != width * height:
+        return None
+    entry = (src_w, src_h, thumb)
+    if cache_key is not None:
+        _PERCEPTUAL_THUMB_CACHE[cache_key] = entry
+        if len(_PERCEPTUAL_THUMB_CACHE) > _PERCEPTUAL_THUMB_CACHE_MAX_ENTRIES:
+            _PERCEPTUAL_THUMB_CACHE.popitem(last=False)
+    return entry
+
+
+def perceptual_screen_thumbnail(
+    raw_bytes: bytes,
+    *,
+    width: int = 64,
+    height: int = 36,
+    crop_top_frac: float = 0.04,
+    crop_bottom_frac: float = 0.05,
+) -> bytes | None:
+    """Compute a clock-masked 64x36 grayscale screen fingerprint, or ``None``."""
+    entry = perceptual_screen_thumbnail_with_size(
+        raw_bytes,
+        width=width,
+        height=height,
+        crop_top_frac=crop_top_frac,
+        crop_bottom_frac=crop_bottom_frac,
+    )
+    return None if entry is None else entry[2]
+
+
+def clock_masked_screen_digest(
+    raw_bytes: bytes,
+    *,
+    crop_top_frac: float = 0.04,
+    crop_bottom_frac: float = 0.05,
+) -> str | None:
+    """Full-resolution SHA-256 digest of a frame with top/bottom OS bars masked.
+
+    Unlike downscaled thumbnails, this performs ZERO downscaling and ZERO
+    quantization: every single pixel inside the cropped workspace is hashed
+    verbatim along with the source ``(width, height)``. Use this for exact
+    progress / loop detection (``_NoProgressGuard._result_digest``) so ticking
+    OS clocks in top/bottom bars are ignored while any single-character counter
+    increment, checkbox tick, or pixel edit inside the workspace remains 100%
+    distinct.
+
+    Returns ``None`` cleanly when Pillow is unavailable, the pixel budget is
+    exceeded, crop fractions are invalid, or ``raw_bytes`` cannot be decoded.
+    """
+    if not raw_bytes:
+        return None
+    top_frac = max(0.0, float(crop_top_frac))
+    bottom_frac = max(0.0, float(crop_bottom_frac))
+    if top_frac + bottom_frac >= 1.0:
+        return None
+    image_module = _resolve_pillow_image_module()
+    if image_module is None:
+        return None
+
+    cache_key: tuple[str, float, float] | None = None
+    if pillow_image_module is _ORIGINAL_PILLOW_IMAGE_MODULE:
+        cache_key = (hashlib.sha256(raw_bytes).hexdigest(), top_frac, bottom_frac)
+        cached = _CLOCK_MASKED_DIGEST_CACHE.get(cache_key)
+        if cached is not None:
+            _CLOCK_MASKED_DIGEST_CACHE.move_to_end(cache_key)
+            return cached
+
+    try:
+        with image_module.open(io.BytesIO(raw_bytes)) as img:
+            src_w, src_h = img.size
+            if src_w <= 0 or src_h <= 0 or src_w * src_h > IMAGE_MAX_PIXELS:
+                return None
+            top, bottom = _crop_vertical_bounds(src_h, top_frac, bottom_frac)
+            cropped = img.crop((0, top, src_w, bottom)) if (top > 0 or bottom < src_h) else img
+            rgb: Any = None
+            try:
+                rgb = cropped if cropped.mode == "RGB" else cropped.convert("RGB")
+                hasher = hashlib.sha256()
+                hasher.update(f"{src_w}x{src_h}:".encode("ascii"))
+                hasher.update(rgb.tobytes())
+                digest = hasher.hexdigest()
+            finally:
+                if rgb is not None and rgb is not cropped:
+                    rgb.close()
+                if cropped is not img:
+                    cropped.close()
+    except Exception:  # noqa: BLE001 — corrupt/unreadable images degrade cleanly
+        return None
+
+    if cache_key is not None:
+        _CLOCK_MASKED_DIGEST_CACHE[cache_key] = digest
+        if len(_CLOCK_MASKED_DIGEST_CACHE) > _CLOCK_MASKED_DIGEST_CACHE_MAX_ENTRIES:
+            _CLOCK_MASKED_DIGEST_CACHE.popitem(last=False)
+    return digest
+
+
+def perceptual_frames_similar(
+    thumb_a: bytes,
+    thumb_b: bytes,
+    *,
+    max_mad: float = 0.5,
+    max_peak_delta: int = 14,
+) -> tuple[bool, float]:
+    """Compare two equal-length grayscale screen thumbnails for visual stasis.
+
+    Requires BOTH low whole-frame mean absolute difference (``mad <= max_mad``)
+    AND a strict per-cell peak diff ceiling (``peak_diff <= max_peak_delta``),
+    with NO free-pass changed-cell budget. Measured on 64x36 1280x720 desktop
+    captures, a 1-px blinking text caret (PNG or JPEG q=78/85) stays at
+    ``peak_diff <= 13`` and ``mad <= 0.04``, while localized UI edits (typing
+    ``42`` / ``hello`` / ``=SUM(A1:A10)``, 16x16 checkboxes, 2-px cell borders,
+    toggle switches, and small buttons) all produce ``peak_diff >= 16``.
+
+    Returns ``(is_similar, mad)``. Empty or mismatched-length thumbnails return
+    ``(False, 255.0)``.
+    """
+    if not thumb_a or not thumb_b or len(thumb_a) != len(thumb_b):
+        return False, 255.0
+    n = len(thumb_a)
+    total_diff = 0
+    peak_diff = 0
+    for a, b in zip(thumb_a, thumb_b, strict=True):
+        diff = a - b if a >= b else b - a
+        total_diff += diff
+        if diff > peak_diff:
+            peak_diff = diff
+    mad = total_diff / n
+    return (mad <= max_mad and peak_diff <= max_peak_delta, mad)
+
+
+def perceptual_screens_similar(
+    raw_a: bytes,
+    raw_b: bytes,
+    *,
+    width: int = 64,
+    height: int = 36,
+    crop_top_frac: float = 0.04,
+    crop_bottom_frac: float = 0.05,
+    max_mad: float = 0.5,
+    max_peak_delta: int = 14,
+    fullres_pixel_delta: int = 48,
+    max_caret_width: int = 2,
+    max_caret_height: int = 36,
+) -> tuple[bool, float]:
+    """Determine whether two raw screenshots show an unchanged screen state.
+
+    Combines four safeguards in cost order:
+
+    1. **Exact source dimension parity** via
+       :func:`perceptual_screen_thumbnail_with_size` so uniform-canvas window
+       resizes never falsely match.
+    2. **Exact clock-masked pixel fast path** via
+       :func:`clock_masked_screen_digest` so top/bottom OS bar clock ticks
+       resolve immediately with ``mad == 0.0`` and zero false positives.
+    3. **64x36 thumbnail gate** via :func:`perceptual_frames_similar` rejecting
+       buttons, toggles, checkboxes, borders, multi-char text, dialogs, tabs,
+       and scrolls in microseconds.
+    4. **Sub-cell single-glyph guard** (only when stages 1-3 say similar yet
+       workspace pixels differ): runs a C-level full-resolution cropped
+       grayscale ``ImageChops.difference`` thresholded at ``fullres_pixel_delta``
+       (default 48, above JPEG q=78 ringing) and accepts ONLY an empty diff
+       (pure codec jitter) or a razor-thin vertical text caret
+       (``bbox_w <= max_caret_width and bbox_h <= max_caret_height``). Every
+       real single-character edit (typing ``1`` or incrementing ``1 -> 2``
+       through ``24 -> 25`` in 14pt text) spans ``>= 4 px`` wide and returns
+       ``False``.
+    """
+    sig_a = perceptual_screen_thumbnail_with_size(
+        raw_a,
+        width=width,
+        height=height,
+        crop_top_frac=crop_top_frac,
+        crop_bottom_frac=crop_bottom_frac,
+    )
+    if sig_a is None:
+        return False, 255.0
+    sig_b = perceptual_screen_thumbnail_with_size(
+        raw_b,
+        width=width,
+        height=height,
+        crop_top_frac=crop_top_frac,
+        crop_bottom_frac=crop_bottom_frac,
+    )
+    if sig_b is None:
+        return False, 255.0
+    if (sig_a[0], sig_a[1]) != (sig_b[0], sig_b[1]):
+        return False, 255.0
+
+    digest_a = clock_masked_screen_digest(
+        raw_a, crop_top_frac=crop_top_frac, crop_bottom_frac=crop_bottom_frac
+    )
+    if digest_a is not None:
+        digest_b = clock_masked_screen_digest(
+            raw_b, crop_top_frac=crop_top_frac, crop_bottom_frac=crop_bottom_frac
+        )
+        if digest_b is not None and digest_a == digest_b:
+            return True, 0.0
+
+    similar, mad = perceptual_frames_similar(
+        sig_a[2], sig_b[2], max_mad=max_mad, max_peak_delta=max_peak_delta
+    )
+    small_screen_caret_candidate = False
+    if not similar:
+        # On sub-720p captures (e.g. 640x360), each 64x36 cell covers 4x fewer
+        # pixels so a 1-px vertical caret reaches a higher per-cell delta (~24)
+        # than on 1280x720 (~12). Allow Stage 2's full-res pixel bbox to verify
+        # whether the change is strictly a 1-2px caret (requiring bbox != None
+        # so low-contrast pastel edits below fullres_pixel_delta stay False).
+        src_w = sig_a[0]
+        if mad <= max_mad and src_w < 1280:
+            scaled_peak = max(max_peak_delta, round(max_peak_delta * (1280 / max(src_w, 320))))
+            if perceptual_frames_similar(
+                sig_a[2], sig_b[2], max_mad=max_mad, max_peak_delta=scaled_peak
+            )[0]:
+                small_screen_caret_candidate = True
+        if not small_screen_caret_candidate:
+            return False, mad
+
+    image_module = _resolve_pillow_image_module()
+    if image_module is None:
+        return False, 255.0
+    try:
+        from PIL import ImageChops
+
+        top_frac = max(0.0, float(crop_top_frac))
+        bottom_frac = max(0.0, float(crop_bottom_frac))
+        with (
+            image_module.open(io.BytesIO(raw_a)) as img_a,
+            image_module.open(io.BytesIO(raw_b)) as img_b,
+        ):
+            w_a, h_a = img_a.size
+            if (w_a, h_a) != img_b.size or w_a <= 0 or h_a <= 0 or w_a * h_a > IMAGE_MAX_PIXELS:
+                return False, 255.0
+            top, bottom = _crop_vertical_bounds(h_a, top_frac, bottom_frac)
+            crop_a = img_a.crop((0, top, w_a, bottom)) if (top > 0 or bottom < h_a) else img_a
+            crop_b = img_b.crop((0, top, w_a, bottom)) if (top > 0 or bottom < h_a) else img_b
+            gray_a: Any = None
+            gray_b: Any = None
+            diff_img: Any = None
+            mask_img: Any = None
+            try:
+                gray_a = crop_a if crop_a.mode == "L" else crop_a.convert("L")
+                gray_b = crop_b if crop_b.mode == "L" else crop_b.convert("L")
+                diff_img = ImageChops.difference(gray_a, gray_b)
+                lut = [0 if i < fullres_pixel_delta else 255 for i in range(256)]
+                mask_img = diff_img.point(lut)
+                bbox = mask_img.getbbox()
+            finally:
+                if mask_img is not None:
+                    mask_img.close()
+                if diff_img is not None:
+                    diff_img.close()
+                if gray_a is not None and gray_a is not crop_a:
+                    gray_a.close()
+                if gray_b is not None and gray_b is not crop_b:
+                    gray_b.close()
+                if crop_a is not img_a:
+                    crop_a.close()
+                if crop_b is not img_b:
+                    crop_b.close()
+    except Exception:  # noqa: BLE001 — fail closed so real changes are never elided
+        return False, 255.0
+
+    if bbox is None:
+        return (not small_screen_caret_candidate), mad
+    bw = int(bbox[2] - bbox[0])
+    bh = int(bbox[3] - bbox[1])
+    if bw <= max_caret_width and bh <= max_caret_height:
+        return True, mad
+    return False, mad

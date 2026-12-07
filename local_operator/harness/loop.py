@@ -20,6 +20,7 @@ placeholder results so tool_use/tool_result pairing stays legal.
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import hashlib
 import inspect
@@ -879,6 +880,29 @@ NO_PROGRESS_WARNING = 12
 NO_PROGRESS_LIMIT = 24
 MAX_NO_PROGRESS_RECOVERIES = 2
 NO_PROGRESS_MAX_PERIOD = 3
+
+# Clock-masked visual stagnation and sleep-polling strategy-pivot nudges.
+# Fire earlier than NO_PROGRESS_WARNING (which requires exact action+result
+# repetition) because GUI agents often vary coordinates while the screen never
+# changes, or vary sleep durations while polling turn-by-turn. Nudges are
+# non-destructive appended user injections (zero prefix wipe) and capped per
+# run while leaving hard-abort limits conservative.
+VISUAL_STAGNATION_WARNING = 6
+MAX_VISUAL_STAGNATION_NUDGES = 2
+SLEEP_POLL_WARNING = 4
+MAX_SLEEP_POLL_NUDGES = 2
+
+VISUAL_STAGNATION_PIVOT_PROMPT = (
+    "Screen state has not visibly changed across the last 6 steps. "
+    "Stop repeating this GUI sequence; inspect the root blocker via "
+    "shell/accessibility tree, try a different mechanism, or switch "
+    "to a direct programmatic approach."
+)
+SLEEP_POLL_PIVOT_PROMPT = (
+    "Detected repeated short sleep/poll turns. Wait cleanly in a single "
+    "bounded command or check whether the background process is "
+    "stuck/finished instead of polling turn-by-turn."
+)
 
 #: How many times ONE run re-asks the model after a tool call arrived with no
 #: NAME at all. ``_model_turn`` drops such calls before anything executes them
@@ -2013,12 +2037,67 @@ class _Observation:
     complete: bool = field(compare=False)
 
 
+_SLEEP_POLL_CMD_RE = re.compile(r"(?:^|[;&|(\n])\s*sleep\s+\d+(?:\.\d+)?[smhd]?(?=\s|[;&|)\n]|$)")
+_SLEEP_POLL_NUM_RE = re.compile(r"\b\d+(?:\.\d+)?[smhd]?\b")
+_SHELL_POLL_TOOL_NAMES = frozenset({"bash", "shell"})
+
+
+def _decode_image_and_clock_masked_digest(block: ImageContent) -> tuple[str | None, bytes | None]:
+    """Decode ``block.data`` and compute its full-resolution clock-masked SHA-256.
+
+    Imported lazily so ``harness.loop`` keeps its startup import graph untouched
+    when no screenshots appear. Uses full-resolution cropped pixels (zero
+    downscaling, zero quantization) so ticking OS bars never mask a loop while
+    any single-character UI update inside the workspace stays 100% distinct.
+    Returns ``(None, None)`` for non-image or malformed payloads so callers
+    fall back cleanly to raw base64 SHA-256.
+    """
+    if not block.data:
+        return None, None
+    try:
+        raw = base64.b64decode(block.data, validate=True)
+    except Exception:  # noqa: BLE001 — non-image or malformed payload
+        return None, None
+    from local_operator.imaging import clock_masked_screen_digest
+
+    digest = clock_masked_screen_digest(raw)
+    if digest is None:
+        return None, None
+    return digest, raw
+
+
+def _sleep_poll_signature(call: ToolCall) -> str | None:
+    """Structural signature for a shell sleep-polling call, or ``None``.
+
+    Normalizes whitespace and standalone numeric durations/counts so
+    consecutive ``sleep 2 && ps aux`` / ``sleep 5 && ps aux`` turns share one
+    signature while distinct scripts or non-sleep commands do not.
+    """
+    name = call.name.lower()
+    if name not in _SHELL_POLL_TOOL_NAMES and not name.endswith("__bash"):
+        return None
+    args = call.arguments
+    if not isinstance(args, Mapping):
+        return None
+    cmd = args.get("command")
+    if not isinstance(cmd, str) or not cmd.strip():
+        cmd = args.get("cmd")
+    if not isinstance(cmd, str) or not cmd.strip():
+        return None
+    if not _SLEEP_POLL_CMD_RE.search(cmd):
+        return None
+    collapsed = re.sub(r"\s+", " ", cmd.strip())
+    return _SLEEP_POLL_NUM_RE.sub("<N>", collapsed)
+
+
 @dataclass
 class _BatchProgress:
     error_fingerprint: str | None = None
     unchanged: bool = False
     warn: bool = False
     limit: tuple[int, int] | None = None
+    visual_stagnation_warn: bool = False
+    sleep_poll_warn: bool = False
 
 
 @dataclass
@@ -2028,12 +2107,19 @@ class _NoProgressGuard:
     Keep bounded digest history, never output bodies. Contract advisories can
     look further back for the same action, but cycle detection always compares
     only the last three lags. A changing result breaks that lag's streak; IDs
-    and timing do not count as progress.
+    and timing do not count as progress. Also tracks clock-masked visual
+    stagnation across image-bearing turns and consecutive shell sleep-polling
+    streaks to emit early non-destructive strategy-pivot nudges.
     """
 
     history: deque[_Observation]
     matches: list[int] = field(default_factory=lambda: [0] * NO_PROGRESS_MAX_PERIOD)
     warned: bool = False
+    last_visual_digest: str | None = None
+    last_visual_raw: bytes | None = None
+    visual_stagnation_streak: int = 0
+    last_sleep_poll_sig: str | None = None
+    sleep_poll_streak: int = 0
 
     def observe_batch(
         self,
@@ -2054,14 +2140,20 @@ class _NoProgressGuard:
         previous = {obs.action: obs for obs in self.history} if check_unchanged else {}
         batch.unchanged = bool(previous)
         errors = hashlib.sha256() if all(r.is_error for r in results) else None
+        had_abort_or_skip = False
+        batch_visual: tuple[str, bytes] | None = None
         for call, result, injected in zip(calls, results, injected_intents, strict=True):
             if result.text in (ABORTED_RESULT_TEXT, SKIPPED_RESULT_TEXT):
                 self.reset()
                 batch.unchanged = False
                 errors = None
+                had_abort_or_skip = True
+                batch_visual = None
                 continue
             action = _action_digest(call, injected)
-            value = self._result_digest(result)
+            value, visual_sample = self._result_digest_and_visual_sample(result)
+            if visual_sample is not None:
+                batch_visual = visual_sample
             if errors is not None:
                 errors.update(action)
                 errors.update(value)
@@ -2091,41 +2183,105 @@ class _NoProgressGuard:
             if repetitions >= NO_PROGRESS_WARNING and not self.warned:
                 self.warned = True
                 batch.warn = True
+        if not had_abort_or_skip:
+            if batch_visual is not None:
+                cur_digest, cur_raw = batch_visual
+                is_same_screen = False
+                if self.last_visual_digest is not None:
+                    if cur_digest == self.last_visual_digest:
+                        is_same_screen = True
+                    elif self.last_visual_raw is not None:
+                        from local_operator.imaging import perceptual_screens_similar
+
+                        is_same_screen, _mad = perceptual_screens_similar(
+                            self.last_visual_raw, cur_raw
+                        )
+                if is_same_screen:
+                    self.visual_stagnation_streak += 1
+                else:
+                    self.last_visual_digest = cur_digest
+                    self.last_visual_raw = cur_raw
+                    self.visual_stagnation_streak = 1
+                if (
+                    self.visual_stagnation_streak >= VISUAL_STAGNATION_WARNING
+                    and self.visual_stagnation_streak % VISUAL_STAGNATION_WARNING == 0
+                ):
+                    batch.visual_stagnation_warn = True
+            sleep_sigs = [_sleep_poll_signature(call) for call in calls]
+            if (
+                sleep_sigs
+                and all(sig is not None for sig in sleep_sigs)
+                and len(set(sleep_sigs)) == 1
+                and not any(r.is_error for r in results)
+            ):
+                sig = sleep_sigs[0]
+                if sig == self.last_sleep_poll_sig:
+                    self.sleep_poll_streak += 1
+                else:
+                    self.last_sleep_poll_sig = sig
+                    self.sleep_poll_streak = 1
+                if (
+                    self.sleep_poll_streak >= SLEEP_POLL_WARNING
+                    and self.sleep_poll_streak % SLEEP_POLL_WARNING == 0
+                ):
+                    batch.sleep_poll_warn = True
+            else:
+                self.last_sleep_poll_sig = None
+                self.sleep_poll_streak = 0
         batch.error_fingerprint = errors.hexdigest() if errors is not None else None
         return batch
 
     @staticmethod
-    def _result_digest(result: ToolResult) -> bytes:
+    def _result_digest_and_visual_sample(
+        result: ToolResult,
+    ) -> tuple[bytes, tuple[str, bytes] | None]:
         # Include media content and its type, never capture provenance: a new
-        # revision can still show identical pixels. Whitelist the provider's
-        # media fields so future capture IDs/timestamps cannot disguise a loop.
-        # Hash the inline base64 content without retaining another payload copy;
-        # textual observations keep their existing serialization. Narrow on the
-        # CLASS, not on ``block.type``: the discriminator is a string, so a
-        # comparison leaves the union unnarrowed and the media fields
-        # unreadable to a type checker.
-        payload = json.dumps(
-            [
-                result.is_error,
-                [
-                    (
-                        {
-                            "type": block.type,
-                            "mime_type": block.mime_type,
-                            "sha256": hashlib.sha256(
-                                block.data.encode("utf-8", "surrogatepass")
-                            ).hexdigest(),
-                        }
-                        if isinstance(block, (ImageContent, AudioContent, DocumentContent))
-                        else block.model_dump(mode="json")
-                    )
-                    for block in result.content
-                ],
-            ],
-            sort_keys=True,
-            default=str,
+        # revision can still show identical pixels. For decodable ImageContent,
+        # hash its full-resolution clock-masked pixel digest (zero downscaling,
+        # zero quantization) so ticking OS clocks never disguise a stalled loop
+        # while every real single-character UI update stays 100% distinct; fall
+        # back to raw base64 SHA-256 when decoding fails. Narrow on the CLASS,
+        # not on ``block.type``, so pyright can see the media fields cleanly.
+        last_visual: tuple[str, bytes] | None = None
+        blocks: list[Any] = []
+        for block in result.content:
+            if isinstance(block, ImageContent):
+                digest, raw = _decode_image_and_clock_masked_digest(block)
+                if digest is not None and raw is not None:
+                    last_visual = (digest, raw)
+                    media_digest = f"clock_masked:{digest}"
+                else:
+                    media_digest = hashlib.sha256(
+                        block.data.encode("utf-8", "surrogatepass")
+                    ).hexdigest()
+                blocks.append(
+                    {
+                        "type": block.type,
+                        "mime_type": block.mime_type,
+                        "sha256": media_digest,
+                    }
+                )
+            elif isinstance(block, (AudioContent, DocumentContent)):
+                blocks.append(
+                    {
+                        "type": block.type,
+                        "mime_type": block.mime_type,
+                        "sha256": hashlib.sha256(
+                            block.data.encode("utf-8", "surrogatepass")
+                        ).hexdigest(),
+                    }
+                )
+            else:
+                blocks.append(block.model_dump(mode="json"))
+        payload = json.dumps([result.is_error, blocks], sort_keys=True, default=str)
+        return (
+            hashlib.sha256(payload.encode("utf-8", "surrogatepass")).digest(),
+            None if result.is_error else last_visual,
         )
-        return hashlib.sha256(payload.encode("utf-8", "surrogatepass")).digest()
+
+    @staticmethod
+    def _result_digest(result: ToolResult) -> bytes:
+        return _NoProgressGuard._result_digest_and_visual_sample(result)[0]
 
     def _observe(self, digest: _Observation) -> tuple[int, int]:
         best = (1, 1)
@@ -2148,6 +2304,11 @@ class _NoProgressGuard:
         self.history.clear()
         self.matches = [0] * NO_PROGRESS_MAX_PERIOD
         self.warned = False
+        self.last_visual_digest = None
+        self.last_visual_raw = None
+        self.visual_stagnation_streak = 0
+        self.last_sleep_poll_sig = None
+        self.sleep_poll_streak = 0
 
 
 # ``AgentLoop._model_turn`` sits at pyright's code-flow complexity ceiling
@@ -3158,6 +3319,8 @@ class AgentLoop:
         )
         contract_advised = False
         no_progress_recoveries = 0
+        visual_stagnation_nudges = 0
+        sleep_poll_nudges = 0
         # Re-asks this run has spent on turns whose tool calls arrived with no
         # name; see ``MAX_NAMELESS_CALL_RECOVERIES``.
         nameless_call_recoveries = 0
@@ -4687,6 +4850,37 @@ class AgentLoop:
                     if progress.warn and no_progress_recoveries < MAX_NO_PROGRESS_RECOVERIES:
                         no_progress_recoveries += 1
                         recovery = Message.user(NO_PROGRESS_RECOVERY_PROMPT)
+                        context.messages.append(recovery)
+                        new_messages.append(recovery)
+                        yield MessageStartEvent(message=recovery)
+                        yield MessageEndEvent(message=recovery)
+                    elif (
+                        progress.visual_stagnation_warn
+                        and visual_stagnation_nudges < MAX_VISUAL_STAGNATION_NUDGES
+                    ):
+                        from local_operator.compaction.cutpoint import (
+                            RENDERED_INJECTION_KEY,
+                        )
+
+                        visual_stagnation_nudges += 1
+                        recovery = Message.user(
+                            VISUAL_STAGNATION_PIVOT_PROMPT,
+                            provider_payload={RENDERED_INJECTION_KEY: True},
+                        )
+                        context.messages.append(recovery)
+                        new_messages.append(recovery)
+                        yield MessageStartEvent(message=recovery)
+                        yield MessageEndEvent(message=recovery)
+                    elif progress.sleep_poll_warn and sleep_poll_nudges < MAX_SLEEP_POLL_NUDGES:
+                        from local_operator.compaction.cutpoint import (
+                            RENDERED_INJECTION_KEY,
+                        )
+
+                        sleep_poll_nudges += 1
+                        recovery = Message.user(
+                            SLEEP_POLL_PIVOT_PROMPT,
+                            provider_payload={RENDERED_INJECTION_KEY: True},
+                        )
                         context.messages.append(recovery)
                         new_messages.append(recovery)
                         yield MessageStartEvent(message=recovery)
