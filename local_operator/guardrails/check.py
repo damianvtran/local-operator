@@ -52,6 +52,7 @@ from local_operator.guardrails.classify import (
     REMNANT_REASON,
     Risk,
     Verdict,
+    _safe_realpath,
     classify_bash,
     link_entry,
 )
@@ -97,9 +98,12 @@ def credential_path_masks(env: Mapping[str, str]) -> list[tuple[re.Pattern[str],
         path = credential_path(value, home) if is_credential_shaped(name) else None
         if path is None:
             continue
-        spellings = {path, os.path.normpath(path), os.path.realpath(path)}
+        spellings = {path, os.path.normpath(path)}
+        if (real := _safe_realpath(path)) is not None:
+            spellings.add(real)
         head, tail = os.path.split(os.path.normpath(path))
-        spellings.add(os.path.join(os.path.realpath(head), tail))
+        if (head_real := _safe_realpath(head)) is not None:
+            spellings.add(os.path.join(head_real, tail))
         masks.extend((s, f"${name} <credential path>") for s in spellings if len(s) > 1)
     # Longest first, so a shorter spelling never leaves a longer one's tail.
     masks.sort(key=lambda m: len(m[0]), reverse=True)
@@ -1467,7 +1471,7 @@ def _literal_compatibility_target(word: str, home: str, cwd: str | None) -> str 
     ):
         return None
     expanded = prov._expand_word(word, home, cwd)
-    return os.path.realpath(expanded) if expanded is not None else None
+    return _safe_realpath(expanded) if expanded is not None else None
 
 
 def _exact_firm_ask(
@@ -1706,7 +1710,7 @@ def apply_cleanup_consent(verdict: Verdict, ctx: CallContext) -> Verdict:
             and not t.credential_derived
             and not t.unpinned
             and not t.landings
-            and os.path.abspath(t.raw_path or path) == os.path.realpath(t.raw_path or path)
+            and os.path.abspath(t.raw_path or path) == _safe_realpath(t.raw_path or path)
         )
         decision = (
             _path_ask_decision(
@@ -1993,7 +1997,11 @@ def escalate_asked_targets(verdict: Verdict, ctx: CallContext) -> Verdict:
         # LOW. ``link_entry`` is None for ``link/``, globs and anything that
         # may follow the link, which keep the pointee.
         entry = link_entry(t)
-        reals = [entry] if entry is not None else [os.path.realpath(p) for p in spelled]
+        reals = (
+            [entry]
+            if entry is not None
+            else [r for p in spelled if (r := _safe_realpath(p)) is not None]
+        )
         if any(r == o or r.startswith(o.rstrip("/") + "/") for r in reals for o in own):
             continue
         if _owned_by_session(t, t.path, prot, ctx.session_id, family=False) is not None:
@@ -2197,7 +2205,11 @@ def build_delete_case(verdict: Verdict, ctx: CallContext) -> DeleteCase:
             # Reached only under an operator-authorised ``critical_override``.
             # History can never vouch for a protected root: only the operator's
             # own words naming it can (``operator`` / ``ask=`` citations).
-            operator_only.append(os.path.realpath(t.path))
+            real = _safe_realpath(t.path)
+            if real is not None:
+                operator_only.append(real)
+            else:
+                unverifiable.append(ranked.path)
             continue
         if (
             ranked.risk is Risk.CRITICAL
@@ -2221,15 +2233,20 @@ def build_delete_case(verdict: Verdict, ctx: CallContext) -> DeleteCase:
                 matches = []
             if not matches:
                 unverifiable.append(t.pattern)
-            paths.extend(os.path.realpath(m) for m in matches)
+            resolved_matches = [r for m in matches if (r := _safe_realpath(m)) is not None]
+            paths.extend(resolved_matches)
             if t.op in _ASKED_OPS:
-                destroying.update(os.path.realpath(m) for m in matches)
+                destroying.update(resolved_matches)
         else:
             # A bare symlink operand of ``rm``/``unlink`` removes only the
             # link, so its citation must cover the link entry, not the pointee
             # (q1029 incident: ``ln -s <pad> ~/q1029`` could never cover a pad
             # born before it). Anything else is verified on its realpath.
-            paths.append(link_entry(t) or os.path.realpath(t.path))
+            resolved = link_entry(t) or _safe_realpath(t.path)
+            if resolved is None:
+                unverifiable.append(ranked.path)
+                continue
+            paths.append(resolved)
             if t.op in _ASKED_OPS:
                 destroying.add(paths[-1])
     paths = list(dict.fromkeys(paths))
@@ -2257,9 +2274,11 @@ def build_delete_case(verdict: Verdict, ctx: CallContext) -> DeleteCase:
         paths, session_id=ctx.session_id, env=ctx.env, stop=stop, messages=ctx.messages
     )
     reasons = {
-        os.path.realpath(r.target.path): r.reason
+        real: r.reason
         for r in verdict.flagged_targets
-        if r.target.path is not None and not r.target.pattern
+        if r.target.path is not None
+        and not r.target.pattern
+        and (real := _safe_realpath(r.target.path)) is not None
     }
     # Asks that are NOT consent, read only to SAY so (``unanswered_asks``):
     # the judge must never infer consent from a timeout notice or from the
@@ -2527,7 +2546,7 @@ def _scope_eligible(
             or t.credential_derived
             or t.unpinned
             or t.landings
-            or os.path.abspath(t.raw_path or t.path) != os.path.realpath(t.raw_path or t.path)
+            or os.path.abspath(t.raw_path or t.path) != _safe_realpath(t.raw_path or t.path)
             or t.path not in case.paths
             or t.op not in ("delete", "worktree-remove")
         ):
@@ -2612,8 +2631,8 @@ def eval_delete_ranking(paths: Sequence[str], session_id: str) -> tuple[str, ...
     for path in paths:
         if os.path.islink(path):
             continue
-        real = os.path.realpath(path)
-        if real not in roots and is_linked_worktree(real):
+        real = _safe_realpath(path)
+        if real is not None and real not in roots and is_linked_worktree(real):
             roots.add(real)
     foreign = sorted(
         root
@@ -2973,6 +2992,39 @@ async def _policy_write_review(
     return outcome
 
 
+def _exception_site(exc: BaseException) -> str:
+    """Secret-safe source location for a fail-closed guardrail exception.
+
+    Returns ``<module-rel-or-basename>:<lineno>`` for the innermost traceback
+    frame (prefixed with the innermost ``local_operator/`` frame when the crash
+    landed inside stdlib or a helper). Never includes absolute local home paths,
+    command arguments, or exception message text.
+    """
+    tb = exc.__traceback__
+    if tb is None:
+        return "unknown"
+    frames: list[tuple[str, int]] = []
+    while tb is not None:
+        frames.append((tb.tb_frame.f_code.co_filename, tb.tb_lineno))
+        tb = tb.tb_next
+
+    def _fmt(filename: str, lineno: int) -> str:
+        norm = filename.replace("\\", "/")
+        marker = "/local_operator/"
+        if marker in norm:
+            label = "local_operator/" + norm.rsplit(marker, 1)[1]
+        else:
+            label = os.path.basename(norm) or "<unknown>"
+        return f"{label}:{lineno}"
+
+    top_file, top_line = frames[-1]
+    top = _fmt(top_file, top_line)
+    lo_frames = [f for f in frames if "/local_operator/" in f[0].replace("\\", "/")]
+    if lo_frames and lo_frames[-1] != frames[-1]:
+        return f"{_fmt(*lo_frames[-1])} -> {top}"
+    return top
+
+
 async def check_tool_call(
     tool_name: str,
     args: Mapping[str, Any],
@@ -2991,7 +3043,8 @@ async def check_tool_call(
     Use the existing registry/shape scrubber, not a second masking algorithm.
     Credential values stay local to this call; they are never registered,
     journaled, or included in the isolated model request. Fail closed without
-    logging an exception that might itself contain sensitive text.
+    logging exception message text, command args, or paths that might contain
+    sensitive data (only exception type, rule/tool name, and code location).
     """
     from local_operator.redaction_shapes import scrub_values
     from local_operator.secrets.runtime import scrub
@@ -3044,7 +3097,20 @@ async def check_tool_call(
             outcome.rule = _safe_text(outcome.rule)
             outcome.warnings = [_safe_text(warning) for warning in outcome.warnings]
         return outcome
-    except Exception:
+    except Exception as exc:
+        # Secret-safe diagnostic: log ONLY exception class, rule/tool name, and
+        # top frame filename:lineno — never raw command args, user paths, or
+        # ``str(exc)`` which could carry secrets or sensitive paths.
+        try:
+            logger.warning(
+                "guardrail check failed closed (%s): rule=%s tool=%s at %s",
+                type(exc).__name__,
+                GUARD_ERROR_RULE,
+                _safe_text(str(tool_name)),
+                _safe_text(_exception_site(exc)),
+            )
+        except Exception:
+            pass
         # A fail-closed refusal is a decision too; record it before returning.
         _record_decision(GUARD_ERROR_RULE, "error", "block")
         return GuardOutcome(

@@ -1360,14 +1360,14 @@ def kernel_path(raw: str | None) -> str | None:
     (so ``mkdir -p <pad>/n && rm -f <pad>/n/../x`` is judged unknowable at
     check time, before ``n`` exists — deliberately).
     """
-    if not raw or not raw.startswith("/"):
+    if not raw or not raw.startswith("/") or "\x00" in raw or OPAQUE_MARK in raw:
         return None
     parts = [c for c in raw.split("/") if c and c != "."]
     for cut in range(len(parts), -1, -1):
         head = "/" + "/".join(parts[:cut])
         try:
             exists = os.path.lexists(head) if cut == len(parts) else os.path.isdir(head)
-        except OSError:
+        except (OSError, ValueError):
             exists = False
         if not exists:
             continue
@@ -1376,7 +1376,7 @@ def kernel_path(raw: str | None) -> str | None:
             return None
         try:
             return os.path.join(os.path.realpath(head), *rest)
-        except OSError:
+        except (OSError, ValueError):
             return None
     return None
 
@@ -1414,7 +1414,7 @@ def physical_path(raw: str) -> str | None:
         same = os.path.realpath(os.path.dirname(lexical)) == os.path.realpath(
             os.path.dirname(physical)
         ) and os.path.basename(lexical) == os.path.basename(physical)
-    except OSError:
+    except (OSError, ValueError):
         same = False
     return lexical if same else os.path.normpath(physical)
 
@@ -1676,7 +1676,11 @@ def _target(exp: Expanded, op: str, program: str, state: _State) -> Target:
 def _plain_target(exp: Expanded, op: str, program: str, state: _State) -> Target:
     text = exp.text
     pattern = exp.pattern
-    opaque = exp.opaque
+    # Belt-and-suspenders: ``OPAQUE_MARK`` (NUL) never occurs in real argv, so
+    # any word still carrying it must be treated as opaque and truncated to its
+    # literal directory prefix rather than leaking NUL into ``Target.path`` or
+    # ``Target.raw_path``.
+    opaque = exp.opaque or OPAQUE_MARK in text
     contained = opaque and exp.opaque_contained
     if exp.fresh_dir:
         # Freshness belongs to ONE whole path component, not to a prefix:
@@ -7528,10 +7532,12 @@ class _Walker:
             return True
 
         def physical(p: str) -> str:
+            if "\x00" in p or OPAQUE_MARK in p:
+                return p
             head, tail = os.path.split(p)
             try:
                 return os.path.join(os.path.realpath(head), tail)
-            except OSError:
+            except (OSError, ValueError):
                 return p
 
         return bool({physical(p) for p in prefixes} & {physical(n) for n in named})
@@ -9317,12 +9323,12 @@ def _git_work_trees(args: list[Expanded]) -> list[Expanded]:
     ``--work-tree`` value, else the ``-C`` directory, else the cwd. Empty for
     any other subcommand."""
     work_tree: list[Expanded] = []
-    chdirs: list[str] = []
+    chdirs: list[Expanded] = []
     rest = list(args)
     while rest and rest[0].text.startswith("-"):
         t = rest[0].text
         if t == "-C" and len(rest) > 1:
-            chdirs.append(rest[1].text)
+            chdirs.append(rest[1])
             rest = rest[2:]
             continue
         if t == "--work-tree" and len(rest) > 1:
@@ -9330,15 +9336,44 @@ def _git_work_trees(args: list[Expanded]) -> list[Expanded]:
             rest = rest[2:]
             continue
         if t.startswith("--work-tree="):
-            work_tree = [Expanded(text=t.split("=", 1)[1], empty=rest[0].empty)]
+            val = t.split("=", 1)[1]
+            work_tree = [
+                Expanded(
+                    text=val,
+                    empty=rest[0].empty,
+                    opaque=rest[0].opaque or OPAQUE_MARK in val,
+                    temp=rest[0].temp and val.startswith(OPAQUE_MARK),
+                )
+            ]
         rest = rest[2:] if t in ("-c", "--git-dir", "--namespace") else rest[1:]
     if not rest or rest[0].text not in _GIT_TREE_WRITERS:
         return []
     if work_tree:
         return work_tree
     if chdirs:
-        # ``-C a -C b`` composes like successive chdirs.
-        return [Expanded(text=os.path.join(*chdirs))]
+        # Preserve ``Expanded`` provenance (``opaque``, ``temp``, ``fresh_dir``,
+        # ``empty``) rather than stripping down to raw ``.text`` — dropping
+        # ``opaque`` leaked ``OPAQUE_MARK`` (NUL) into ``Target.path`` and
+        # crashed ``os.path.realpath`` in ``classify._bulk_reason``.
+        if len(chdirs) == 1:
+            return [chdirs[0]]
+        # ``-C a -C b`` composes like successive chdirs; an absolute ``-C``
+        # resets earlier entries just like ``os.path.join``.
+        start = 0
+        for idx, entry in enumerate(chdirs):
+            if entry.text.startswith("/"):
+                start = idx
+        used = chdirs[start:]
+        if len(used) == 1:
+            return [used[0]]
+        joined = os.path.join(*(w.text for w in used))
+        return [
+            Expanded(
+                text=joined,
+                empty=[name for w in used for name in w.empty],
+                opaque=any(w.opaque for w in used) or OPAQUE_MARK in joined,
+            )
+        ]
     return [Expanded(text=".")]
 
 
@@ -9534,7 +9569,13 @@ def _sort_output_abbrev(args: list[Expanded]) -> list[Expanded]:
         if key == "--output" or not _long_prefixes(key, ("--output",)):
             continue  # the full spelling is ``_cluster_value``'s
         if eq:
-            out.append(Expanded(text=value, empty=w.empty))
+            out.append(
+                Expanded(
+                    text=value,
+                    empty=w.empty,
+                    opaque=w.opaque or OPAQUE_MARK in value,
+                )
+            )
         elif k + 1 < len(args):
             out.append(args[k + 1])
     return out
@@ -9634,7 +9675,15 @@ def _git_writes(args: list[Expanded]) -> list[Expanded]:
             rest = rest[2:]
             continue
         if t.startswith(("--git-dir=", "--work-tree=")):
-            out.append(Expanded(text=t.split("=", 1)[1], empty=rest[0].empty))
+            val = t.split("=", 1)[1]
+            out.append(
+                Expanded(
+                    text=val,
+                    empty=rest[0].empty,
+                    opaque=rest[0].opaque or OPAQUE_MARK in val,
+                    temp=rest[0].temp and val.startswith(OPAQUE_MARK),
+                )
+            )
         rest = rest[2:] if t == "-c" else rest[1:]
     sub = rest[0].text if rest else ""
     tail = rest[1:]
@@ -9645,7 +9694,15 @@ def _git_writes(args: list[Expanded]) -> list[Expanded]:
         if t == "-o" and k + 1 < len(tail):
             out.append(tail[k + 1])
         elif t.startswith("-o") and len(t) > 2 and not t.startswith("--"):
-            out.append(Expanded(text=t[2:], empty=w.empty))
+            val = t[2:]
+            out.append(
+                Expanded(
+                    text=val,
+                    empty=w.empty,
+                    opaque=w.opaque or OPAQUE_MARK in val,
+                    temp=w.temp and val.startswith(OPAQUE_MARK),
+                )
+            )
     operands = [w for w in tail if not w.text.startswith("-")]
     if sub == "init":
         out += operands[-1:] or [Expanded(text=".")]

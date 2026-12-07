@@ -43,6 +43,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from local_operator.guardrails.resolve import (
+    OPAQUE_MARK,
     Creation,
     Target,
     kernel_path,
@@ -141,6 +142,60 @@ def _norm(path: str) -> str:
     return os.path.normpath(os.path.abspath(os.path.expanduser(path)))
 
 
+def _has_null(word: str | None) -> bool:
+    """True when ``word`` carries an embedded NUL (e.g. ``OPAQUE_MARK``).
+
+    POSIX path syscalls (``os.path.realpath``, ``os.lstat``, ``os.open``) raise
+    ``ValueError`` rather than ``OSError`` on embedded NULs. Checking upfront
+    keeps opaque-marked words from crashing classification with ``guard_error``.
+    """
+    return bool(word) and ("\x00" in word or OPAQUE_MARK in word)
+
+
+def _safe_realpath(word: str | None) -> str | None:
+    """``os.path.realpath(word)``, or ``None`` for empty/opaque/unresolvable words."""
+    if not word or _has_null(word):
+        return None
+    try:
+        return os.path.realpath(word)
+    except (OSError, ValueError):
+        return None
+
+
+def _opaque_prefix(word: str) -> str | None:
+    """Literal directory above the first ``OPAQUE_MARK``/NUL in ``word``, or ``None``.
+
+    When a word still contains ``OPAQUE_MARK`` (for instance a directly
+    constructed ``Target`` bypassing ``resolve._plain_target``), judging the
+    literal directory above the marker keeps protected-root ancestry and bulk
+    checks fail-closed instead of letting the NUL byte defeat prefix matching.
+    """
+    if not _has_null(word):
+        return None
+    cut = len(word)
+    for mark in (OPAQUE_MARK, "\x00"):
+        at = word.find(mark)
+        if at != -1:
+            cut = min(cut, at)
+    prefix = word[:cut]
+    if "/" not in prefix:
+        return None
+    return prefix[: prefix.rfind("/") + 1] or "/"
+
+
+def _add_word_spellings(spellings: set[str], word: str) -> None:
+    """Add normalised, resolved, and (for opaque-marked words) literal-prefix spellings."""
+    norm = _norm(word)
+    spellings.add(norm)
+    if (prefix := _opaque_prefix(norm)) is not None:
+        prefix_norm = _norm(prefix)
+        spellings.add(prefix_norm)
+        if (prefix_real := _safe_realpath(prefix_norm)) is not None:
+            spellings.add(prefix_real)
+    if (real := _safe_realpath(word)) is not None:
+        spellings.add(real)
+
+
 def _spellings(path: str) -> set[str]:
     """The normalised path and, when it exists, its resolved form (symlinks).
 
@@ -149,12 +204,11 @@ def _spellings(path: str) -> set[str]:
     did not have to resolve, so each existing component is re-cased from its
     directory listing — the on-disk spelling is what the protected roots use.
     """
-    out = {_norm(path)}
-    try:
-        out.add(os.path.realpath(path))
-    except OSError:
-        pass
+    out: set[str] = set()
+    _add_word_spellings(out, path)
     for spelled in list(out):
+        if _has_null(spelled):
+            continue
         cased = _on_disk_case(spelled)
         if cased is not None:
             out.add(cased)
@@ -177,6 +231,8 @@ def _on_disk_case(path: str) -> str | None:
     practice and keep the listing walk, which runs only where a cased name
     exists but is not spelled that way.
     """
+    if _has_null(path):
+        return None
     prefix = path
     rest: list[str] = []
     while prefix not in ("", "/") and not os.path.lexists(prefix):
@@ -191,7 +247,7 @@ def _on_disk_case(path: str) -> str | None:
         leaf = os.path.basename(prefix)
         try:
             names = os.listdir(canonical) if leaf not in os.listdir(canonical) else [leaf]
-        except OSError:
+        except (OSError, ValueError):
             return None
         leaf = next((n for n in names if n.casefold() == leaf.casefold()), leaf)
         canonical = os.path.join(canonical, leaf)
@@ -599,16 +655,27 @@ def _tree_read(
     from local_operator.guardrails import provenance
 
     path = target.path
-    if not path or not session_id or target.pattern is not None or target.opaque:
+    if (
+        not path
+        or not session_id
+        or target.pattern is not None
+        or target.opaque
+        or _has_null(path)
+        or _has_null(target.raw_path)
+    ):
         return ""
     # Review R2-M2: the owner comes from EVERY spelling, the resolved one
     # included. ``<sibling pad>/lnk -> <stranger pad>`` names the sibling
     # lexically but the kernel reads the stranger's file, so a lexical owner
     # alone would carry the tree's LOW to a session outside the tree.
-    spellings = {path, os.path.realpath(path)}
-    if target.raw_path:
-        spellings.add(os.path.realpath(target.raw_path))
-    roots = set(prot.state_roots) | {os.path.realpath(s) for s in prot.state_roots}
+    spellings = {path}
+    if (real := _safe_realpath(path)) is not None:
+        spellings.add(real)
+    if target.raw_path and (raw_real := _safe_realpath(target.raw_path)) is not None:
+        spellings.add(raw_real)
+    roots = set(prot.state_roots) | {
+        r for s in prot.state_roots if (r := _safe_realpath(s)) is not None
+    }
     relations: dict[str, str] = {}
     for spelling in spellings:
         owner = _pad_owner(spelling, roots)
@@ -682,7 +749,7 @@ def _tree_read(
         and not os.path.islink(path)
     ):
         return None
-    owner = _pad_owner(os.path.realpath(path), roots) or ""
+    owner = _pad_owner(_safe_realpath(path) or path, roots) or ""
     shown = f"session {owner} is this session's {relations.get(owner, '')} in one task tree"
     if lineage:
         shown += _lineage_facts(target, only_assigned=only_assigned)
@@ -700,7 +767,7 @@ def _lineage_facts(target: Target, *, only_assigned: bool) -> str:
     and that no recognised delete or write names it (``classify_targets``
     skips a touch whose path a write or delete already ranked).
     """
-    path = os.path.realpath(target.path or "")
+    path = _safe_realpath(target.path) or (target.path or "")
     if (
         os.path.basename(path) == _SCRATCHPAD_DIRNAME
         and os.path.basename(os.path.dirname(os.path.dirname(path))) == "sessions"
@@ -730,9 +797,17 @@ def _lineage_regular_file(path: str, raw_path: str | None) -> bool:
     a link anywhere in the word's own last component, or a directory or a
     missing path, gets no lineage read credit (QA Q1 on PR #3906).
     """
-    spellings = [path, os.path.realpath(path)]
+    if _has_null(path) or _has_null(raw_path):
+        return False
+    real = _safe_realpath(path)
+    if real is None:
+        return False
+    spellings = [path, real]
     if raw_path:
-        spellings += [raw_path, os.path.realpath(raw_path)]
+        raw_real = _safe_realpath(raw_path)
+        if raw_real is None:
+            return False
+        spellings += [raw_path, raw_real]
     return all(os.path.isfile(s) and not os.path.islink(s) for s in spellings)
 
 
@@ -784,11 +859,11 @@ def _hardlinked_file(path: str | None) -> bool:
     """Is ``path`` a regular file with more than one name? ``realpath`` cannot
     see a hardlink, so ``<pad>/h`` linked to a ``transcript.jsonl`` looks like
     scratch; appending to it forges the transcript (review R1-MINOR-1)."""
-    if not path:
+    if not path or _has_null(path):
         return False
     try:
         st = os.lstat(path)
-    except OSError:
+    except (OSError, ValueError):
         return False
     return stat.S_ISREG(st.st_mode) and st.st_nlink > 1
 
@@ -845,7 +920,7 @@ def _own_pad_exemptible(target: Target) -> bool:
     judged by ``_kernel_reason`` instead, and an opaque/globbed one gets no
     exemption (review R1-MAJOR-1). Nor for a hardlinked regular file, whose
     other name may be evidence (R1-MINOR-1)."""
-    if target.dotdot:
+    if target.dotdot or _has_null(target.path) or _has_null(target.raw_path):
         return False
     return not _hardlinked_file(target.raw_path or target.path)
 
@@ -921,17 +996,13 @@ def _policy_reason(target: Target, prot: _Protected) -> str | None:
     for word in (target.path, target.raw_path):
         if not word:
             continue
-        spellings.add(_norm(word))
-        try:
-            spellings.add(os.path.realpath(word))
-        except OSError:
-            pass
+        _add_word_spellings(spellings, word)
     if target.raw_path:
         kernel = kernel_path(target.raw_path)
         if kernel:
             spellings.add(kernel)
     for state in prot.state_roots:
-        if any(_in_policy_region(s, state) for s in spellings):
+        if any(_in_policy_region(s, state) for s in spellings if not _has_null(s)):
             return RESPONDER_POLICY_REASON
         if target.pattern is not None and _policy_by_pattern(_norm(target.pattern), state):
             return RESPONDER_POLICY_REASON
@@ -986,24 +1057,23 @@ def _bulk_reason(target: Target, prot: _Protected) -> tuple[str, Risk] | None:
     if not target.bulk:
         return None
     unknown: tuple[str, Risk] | None = None
+    has_opaque = target.opaque or _has_null(target.path) or _has_null(target.raw_path)
     spellings: set[str] = set()
     for word in (target.path, target.raw_path):
         if not word:
             continue
-        spellings.add(_norm(word))
-        try:
-            spellings.add(os.path.realpath(word))
-        except OSError:
-            pass
+        _add_word_spellings(spellings, word)
     if target.raw_path and (kernel := kernel_path(target.raw_path)):
         spellings.add(kernel)
     for state in prot.state_roots:
         fold = _case_insensitive(state)
         root = state.casefold() if fold else state
         names = None
-        if target.bulk_names is not None:
+        if target.bulk_names is not None and not has_opaque:
             names = {n.casefold() if fold else n for n in target.bulk_names}
         for spelling in spellings:
+            if _has_null(spelling):
+                continue
             dest = (spelling.casefold() if fold else spelling).rstrip("/") or "/"
             if dest == root:
                 return BULK_INTO_STATE_REASON, Risk.CRITICAL
@@ -1049,15 +1119,19 @@ def _touch_reason(target: Target, prot: _Protected, *, globstar: bool = False) -
     for spelled in (path, target.raw_path):
         if not spelled:
             continue
-        try:
-            lexical.add(os.path.realpath(spelled))
-        except OSError:
-            pass
+        _add_word_spellings(lexical, spelled)
     if target.pattern is None and not any(
         _SESSIONS_DIRNAME in p.casefold() or _LEDGER_DIRNAME in p.casefold() for p in lexical
     ):
         return None
-    if target.dotdot and not target.climbs and not target.opaque and target.pattern is None:
+    if (
+        target.dotdot
+        and not target.climbs
+        and not target.opaque
+        and not _has_null(path)
+        and not _has_null(target.raw_path)
+        and target.pattern is None
+    ):
         return _kernel_reason(target, prot)
     exemptible = _pad_exemptible(target)
     own_ok = _own_pad_exemptible(target)
@@ -1211,13 +1285,13 @@ def _expand_glob_uncached(pattern: str, *, globstar: bool = False) -> list[tuple
             continue
         deep = part == "**" and globstar
         if deep:
-            real = os.path.realpath(base)
-            if real in walked:
+            real = _safe_realpath(base)
+            if real is None or real in walked:
                 continue
             walked.add(real)
         try:
             entries = list(os.scandir(base))
-        except OSError:
+        except (OSError, ValueError):
             continue
         visited += len(entries)
         if visited > _GLOB_WALK_CAP:
@@ -1267,7 +1341,9 @@ def _glob_matches_evidence(pattern: str, prot: _Protected, *, globstar: bool = F
         # caller already checked it lexically.
         if not linked:
             continue
-        real = os.path.realpath(match)
+        real = _safe_realpath(match)
+        if real is None:
+            continue
         for state in prot.state_roots:
             if _under_evidence(real, os.path.join(state, _LEDGER_DIRNAME)):
                 return "the guardrail's own records (through a link)"
@@ -1345,7 +1421,7 @@ def _has_git_entry(path: str) -> bool:
     try:
         if os.path.exists(os.path.join(norm, ".git")) or _is_git_dir(norm):
             return True
-    except OSError:
+    except (OSError, ValueError):
         return True
     return False
 
@@ -1432,9 +1508,10 @@ def _is_explicit_scratch_path(path: str, prot: _Protected) -> bool:
     if os.path.isdir(norm) and not os.path.islink(norm):
         from local_operator.guardrails import provenance as prov
 
+        real = _safe_realpath(norm)
         if (
-            prov._nested_repository(os.path.realpath(norm), worktrees=True, bare_repos=True)
-            is not None
+            real is None
+            or prov._nested_repository(real, worktrees=True, bare_repos=True) is not None
         ):
             return False
     return True
@@ -1475,11 +1552,10 @@ def _pattern_matches_regenerable_cache(
             check_paths: set[str] = {match}
             if linked:
                 check_paths |= _spellings(match)
-                try:
-                    parent_real = os.path.realpath(os.path.dirname(match))
-                    check_paths.add(os.path.join(parent_real, os.path.basename(match)))
-                except OSError:
+                parent_real = _safe_realpath(os.path.dirname(match))
+                if parent_real is None:
                     return False
+                check_paths.add(os.path.join(parent_real, os.path.basename(match)))
             if not all(predicate(p, prot, env) for p in check_paths):
                 return False
         return True
@@ -1558,11 +1634,8 @@ def _glob_matches_critical(
         if not linked:
             continue
         candidates = _spellings(match)
-        try:
-            parent_real = os.path.realpath(os.path.dirname(match))
+        if (parent_real := _safe_realpath(os.path.dirname(match))) is not None:
             candidates.add(os.path.join(parent_real, os.path.basename(match)))
-        except OSError:
-            pass
         for cand in candidates:
             reason = _critical_reason(cand, target, prot)
             if reason is not None:
@@ -1671,7 +1744,7 @@ def _high_reason(path: str, target: Target, prot: _Protected, *, link: bool = Fa
         # linked worktree's ``.git`` is a one-line pointer file).
         if _is_git_dir(path):
             return _GIT_DIR_REASON
-    except OSError:
+    except (OSError, ValueError):
         return "an unreadable path"
     return None
 
@@ -1797,7 +1870,7 @@ def _former_worktree_repo(real: str) -> str | None:
         if listed.returncode != 0:
             return None
         for row in listed.stdout.splitlines():
-            if row.startswith("worktree ") and os.path.realpath(row[9:]) == real:
+            if row.startswith("worktree ") and _safe_realpath(row[9:]) == real:
                 return None
         return repo
     try:
@@ -2256,10 +2329,12 @@ _REMNANT_PROOFS: contextvars.ContextVar[dict[str, str | None] | None] = contextv
 
 def _remnant_proof(path: str) -> str | None:
     """:func:`_remnant_proof_uncached`, answered once per :func:`_rank` call."""
+    key = _safe_realpath(path)
+    if key is None:
+        return None
     scope = _REMNANT_PROOFS.get()
     if scope is None:
         return _remnant_proof_uncached(path)
-    key = os.path.realpath(path)
     if key not in scope:
         scope[key] = _remnant_proof_uncached(path)
     return scope[key]
@@ -2310,7 +2385,9 @@ def _remnant_proof_uncached(path: str) -> str | None:
     they claim: only the first is lossless (``REMNANT_REASON``), so only the
     first may ignore a lapsed ask. ``None`` holds.
     """
-    real = os.path.realpath(path)
+    real = _safe_realpath(path)
+    if real is None:
+        return None
     repo = _former_worktree_repo(real)
     if repo is None:
         return None
@@ -2524,7 +2601,7 @@ def _link_spellings(path: str, link: str) -> set[str]:
         cased_parent = _on_disk_case(parent) or parent
         try:
             names = os.listdir(cased_parent)
-        except OSError:
+        except (OSError, ValueError):
             names = []
         if name not in names:
             name = next((n for n in names if n.casefold() == name.casefold()), name)
@@ -2662,14 +2739,16 @@ def _rank_target(
         )
         return max(readings, key=lambda r: r.risk)
     path = target.path
+    has_opaque_mark = _has_null(path) or _has_null(target.raw_path)
+    is_opaque = target.opaque or has_opaque_mark
     notes: list[str] = list(target.empty)
-    link = link_entry(target) if path is not None else None
+    link = None if has_opaque_mark else (link_entry(target) if path is not None else None)
     spellings = _link_spellings(path, link) if path is not None and link else None
     worktree_note = ""
     if target.climbs:
         # S2-5b: say where the ``..`` starts from, not that it is inside it.
         notes.append(f"climbs out of {target.path} by an unknown amount (unresolved)")
-    elif target.opaque:
+    elif is_opaque:
         notes.append("contains an unresolvable substitution or variable (opaque)")
     if target.unknown_cwd:
         notes.append("relative to a working directory that cannot be determined")
@@ -2681,10 +2760,14 @@ def _rank_target(
     if path is None:
         return RankedTarget(target, Risk.HIGH, "; ".join(notes) or "unresolved target")
     ordered = _spelling_order(path, spellings if spellings is not None else _spellings(path))
+    opaque_root = _opaque_prefix(_norm(path)) if has_opaque_mark else None
+    opaque_root_norm = _norm(opaque_root) if opaque_root is not None else None
     # A link's OWN path that is protected (``~/.local-operator``, config.yml,
     # the install layout) is still CRITICAL here: those spellings are lexical.
     for spelling in ordered:
-        if target.glob_children and not target.glob_all and not target.opaque:
+        if _has_null(spelling):
+            continue
+        if target.glob_children and not target.glob_all and not is_opaque:
             # R2-5: ``rm *.log`` at $HOME removes matching CHILDREN; it is
             # CRITICAL only when the pattern itself can reach a protected name.
             reason = _critical_by_pattern(target, prot, globstar=globstar)
@@ -2692,9 +2775,19 @@ def _rank_target(
             reason = _critical_reason(spelling, target, prot) or _critical_by_pattern(
                 target, prot, globstar=globstar
             )
-        if reason is not None and not target.opaque:
+        if reason is not None and not is_opaque:
             return RankedTarget(target, Risk.CRITICAL, "; ".join([reason, *notes]))
-        if reason is not None and target.opaque and path in prot.state_roots | prot.homes:
+        if (
+            reason is not None
+            and is_opaque
+            and (
+                path in prot.state_roots | prot.homes
+                or (
+                    opaque_root_norm is not None
+                    and opaque_root_norm in prot.state_roots | prot.homes
+                )
+            )
+        ):
             # An opaque component directly under a protected root still names
             # something inside it — and may be empty or ``..``: no benefit of doubt.
             return RankedTarget(target, Risk.CRITICAL, "; ".join([reason, *notes]))
@@ -2708,14 +2801,14 @@ def _rank_target(
     # substitution's program cannot print a ``..`` that climbs out of the pad.
     in_own_pad = (
         any(_under(path, pad) for pad in prot.own_scratchpad)
-        and (not target.opaque or target.opaque_contained)
+        and (not is_opaque or (target.opaque_contained and not has_opaque_mark))
         # ``path`` is only the lexical reading of an unpinned ``..``: the
         # missing component may become a link out of the pad (resolve.Target).
         and not target.unpinned
     )
     # R6: ``$(mktemp …)`` names a fresh temp entry — not "unknown" in the sense
     # that matters once CRITICAL ancestry was ruled out above.
-    if target.temp:
+    if target.temp and not has_opaque_mark:
         return RankedTarget(target, Risk.LOW, "fresh temporary path ($(mktemp))")
     if notes and not in_own_pad:
         return RankedTarget(target, Risk.HIGH, "; ".join(notes))
@@ -3097,7 +3190,7 @@ def _rank_target(
                 # Carried to the agent and journaled (``check``) like the
                 # finished-foreign-worktree notice: a LOW resting on facts says so.
                 note = (
-                    f"Guardrail dangerous-delete: {os.path.realpath(path)} removed without "
+                    f"Guardrail dangerous-delete: {_safe_realpath(path) or path} removed without "
                     f"review — {rig}."
                 )
                 if note not in foreign.notices:
@@ -3212,11 +3305,16 @@ def _scratch_location(path: str) -> bool:
     """
     from local_operator.guardrails import provenance as prov
 
-    real = os.path.realpath(path)
+    real = _safe_realpath(path)
+    if real is None:
+        return False
     common = prov._common_dir(real)
     if not common or os.path.basename(common.rstrip(os.sep)) != ".git":
         return False  # a bare common dir has no main checkout to hold ``.worktrees/``
-    holder = os.path.join(os.path.realpath(os.path.dirname(common.rstrip(os.sep))), ".worktrees")
+    parent_real = _safe_realpath(os.path.dirname(common.rstrip(os.sep)))
+    if parent_real is None:
+        return False
+    holder = os.path.join(parent_real, ".worktrees")
     return real.startswith(holder + os.sep)
 
 
@@ -3350,7 +3448,7 @@ def _reached_worktrees(
         # A match that IS a symlink is dropped, as ``linked_worktrees_reached``
         # drops one: ``rm -rf`` removes the link, not what it points at.
         candidates = [
-            os.path.realpath(m) if linked else m
+            (_safe_realpath(m) or m) if linked else m
             for m, linked in matches
             if not (linked and os.path.islink(m))
         ]
@@ -3366,7 +3464,7 @@ def _reached_worktrees(
             # or unrecorded tree behind the link fell to the ledger LOW
             # where #3800 ranks it HIGH. A bare ``rm link`` has a
             # ``link_entry`` and never gets here (only the entry goes).
-            scan = os.path.realpath(path)
+            scan = _safe_realpath(path) or path
         roots = prov.linked_worktrees_reached([scan])
     if roots is None:
         return RankedTarget(target, Risk.HIGH, REACH_TOO_WIDE)
@@ -3485,7 +3583,7 @@ def _reached_worktrees(
         # parent data, other sessions' rows and protected names still count.
         for root in foreign:
             _clear_finished(foreign_rows, root, proven[root])
-        exact = set(candidates) if target.pattern is not None else {os.path.realpath(scan)}
+        exact = set(candidates) if target.pattern is not None else {_safe_realpath(scan) or scan}
         if exact and exact <= set(roots):
             return RankedTarget(target, Risk.LOW, "finished, merged linked git worktrees")
         return None
@@ -3659,7 +3757,7 @@ def _literal_remove_path(
         if not raw.startswith(".worktrees/") or raw.count("/") != 1:
             return None
         raw = os.path.join(cwd, raw)
-    return raw if raw == os.path.normpath(raw) == os.path.realpath(raw) else None
+    return raw if raw == os.path.normpath(raw) == _safe_realpath(raw) else None
 
 
 def _literal_remove_paths(command: str, *, cwd: str | None = None) -> list[str] | None:
@@ -4152,7 +4250,12 @@ def _finished_route_barred(root: str, prot: _Protected) -> bool:
     route there keeps main's rank: the ordinary/foreign ranking runs as before.
     Both the lexical and physical spellings count, as in ``_high_reason``.
     """
-    for spelling in {root.rstrip("/") or "/", os.path.realpath(root)}:
+    if _has_null(root):
+        return True
+    check_spellings = {root.rstrip("/") or "/"}
+    if (real := _safe_realpath(root)) is not None:
+        check_spellings.add(real)
+    for spelling in check_spellings:
         if any(_under(spelling, state) for state in prot.state_roots):
             return True
         if spelling in prot.homes or os.path.dirname(spelling) in prot.homes:
@@ -4181,7 +4284,7 @@ def _finished(
     """
     from local_operator.guardrails import provenance as prov
 
-    real = os.path.realpath(root)
+    real = _safe_realpath(root) or root
     memo = rows.finished if rows is not None else {}
     if real not in memo:
         memo[real] = prov.finished_foreign_worktree(real, session_id, activity=activity)
@@ -4206,7 +4309,7 @@ def _no_ledger_inside(
     downgraded = prov.FinishedForeign(
         "not-safe", ("foreign-ledger-inside",), finished.state, finished.activity
     )
-    rows.finished[os.path.realpath(root)] = downgraded
+    rows.finished[_safe_realpath(root) or root] = downgraded
     return downgraded
 
 
@@ -4215,7 +4318,7 @@ def _clear_finished(rows: ForeignCreations | None, root: str, finished: Finished
     LOW result carries the facts as a warning (``Verdict.warnings``)."""
     if rows is None:
         return
-    real = os.path.realpath(root)
+    real = _safe_realpath(root) or root
     rows.cleared.add(real)
     note = finished.warning(real)
     if note not in rows.notices:
@@ -4249,7 +4352,9 @@ def _foreign_reason(target: Target, path: str, foreign: ForeignCreations | None)
     # m2 (review of PR #3835): on case-insensitive APFS ``~/WORKTREES/x`` IS
     # ``~/worktrees/x``, but ``realpath`` keeps the caller's case; ledger rows
     # hold the on-disk spelling, so match that too.
-    reals = [os.path.realpath(c) for c in candidates]
+    reals = [r for c in candidates if (r := _safe_realpath(c)) is not None]
+    if not reals:
+        return None
     cased = [c for c in map(_on_disk_case, reals) if c is not None]
     hit = foreign.match([*reals, *cased])
     if hit is None:
@@ -4290,7 +4395,14 @@ def _owned_by_session(
     match the session does not own (or no match at all — then it destroys
     nothing the ledger can vouch for).
     """
-    if not session_id or target.credential_derived or target.opaque or target.unknown_cwd:
+    if (
+        not session_id
+        or target.credential_derived
+        or target.opaque
+        or target.unknown_cwd
+        or _has_null(path)
+        or _has_null(target.raw_path)
+    ):
         return None
     from local_operator.guardrails import provenance
 
@@ -4318,7 +4430,9 @@ def _owned_by_session(
     first: str | None = None
     relation = ""
     for candidate in paths:
-        real = os.path.realpath(candidate)
+        real = _safe_realpath(candidate)
+        if real is None:
+            return None
         if any(_under(real, st) for st in prot.state_roots):
             return None
         record = provenance.owned_record(real, session_id, kin=kin and family, family=family)
@@ -4358,7 +4472,7 @@ def _file_shaped(pattern: str | None) -> bool:
 def _is_work_tree(path: str) -> bool:
     try:
         return os.path.isdir(path) and os.path.exists(os.path.join(path, ".git"))
-    except OSError:
+    except (OSError, ValueError):
         return False
 
 
