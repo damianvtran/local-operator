@@ -27,6 +27,7 @@ test below:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 from datetime import datetime, timezone
@@ -36,7 +37,7 @@ from typing import Any, cast
 import pytest
 
 from local_operator.agents import AgentEditFields, AgentRegistry
-from local_operator.harness.types import Message, StreamEndEvent
+from local_operator.harness.types import Message, StreamEndEvent, StreamTextDelta
 from local_operator.resume import (
     ATTACHMENT_SIDECAR_NAME,
     read_session_attachment,
@@ -1306,6 +1307,126 @@ async def test_generic_child_of_moved_team_cannot_gain_tools_or_pins(tmp_path, r
     finally:
         await child.dispose()
         await moved.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    ["packaged", "repaired", "unreadable", "unreadable-brief", "missing", "seed-only", "arrival"],
+)
+async def test_cold_standalone_agent_admission(tmp_path, case):
+    from local_operator.agent_profiles import load_seed
+    from local_operator.profile_scope import scope_session_registries
+    from local_operator.resume import ORIGIN_FORK, mark_session_origin
+    from local_operator.session.errors import AttachmentUnavailable, ProfileRegistryUnavailable
+    from local_operator.session.runtime.serving import ServingSessionHandle
+
+    directory = tmp_path / "sessions" / "51a1da10ae00"
+    name = "missing-role" if case == "missing" else "manager"
+    brief = "Use the operator's saved standalone manager brief."
+    registry = AgentRegistry(tmp_path)
+    metadata = None
+    if case != "packaged":
+        role = registry.create_agent(_role_fields(name=name, tags=["role", "tools:read"]))
+        registry.set_agent_system_prompt(role.id, brief)
+        metadata = registry.agent_dir(role.id) / "agent.yml"
+    else:
+        seed = load_seed(name)
+        assert seed is not None
+        brief = seed.instructions.splitlines()[0]
+
+    def open_session():
+        agents, teams = scope_session_registries(
+            AgentRegistry(tmp_path), TeamRegistry(tmp_path), directory
+        )
+        goal_state = GoalState()
+        stream = ScriptedStream(
+            [[StreamTextDelta(delta="synthetic reply"), StreamEndEvent(stop_reason="stop")]]
+        )
+        session = Session(
+            model=MODEL,
+            tools=[],
+            stream_fn=stream,
+            transcript=Transcript(directory),
+            cwd=str(tmp_path),
+            agent_registry=agents,
+            team_registry=teams,
+            goal_state=goal_state,
+            system_blocks_provider=lambda: ["fixture prefix", goal_state.agent_brief],
+        )
+        return session, stream
+
+    first, _ = open_session()
+    try:
+        first.set_conversation_name("Standalone attachment fixture")
+        assert first.attach_agent_profile(name) == name
+        await first.prompt("Earlier answered turn")
+    finally:
+        await first.dispose()
+    journal = directory / ATTACHMENT_SIDECAR_NAME
+    saved_attachment = journal.read_bytes()
+    if metadata is not None:
+        original = metadata.read_bytes()
+        if case == "missing":
+            metadata.parent.rename(tmp_path / "removed-role")
+        elif case == "unreadable-brief":
+            prompt = metadata.with_name("system_prompt.md")
+            prompt.unlink()
+            prompt.mkdir()  # read fails even as the file's owner
+        else:
+            metadata.write_text("[invalid metadata", encoding="utf-8")
+    if case == "arrival":
+        mark_session_origin(directory, ORIGIN_FORK, source_device="synthetic-source")
+
+    resumed, stream = open_session()
+    owner = ServingSessionHandle(resumed, asyncio.get_running_loop(), cwd=str(tmp_path))
+    followup = "Unique standalone Desktop follow-up"
+    admission = dict(owner_typed=True, input_surface="desktop", wait_complete=True)
+    try:
+        assert resumed.active_team is None
+        assert resumed._transcript_has_assistant_message()
+        if case == "packaged":
+            assert resumed.active_agent == name
+        else:
+            assert not resumed.active_agent
+            assert resumed._unresolved_agent == name
+        if case in {"repaired", "seed-only", "arrival"}:
+            assert metadata is not None
+            if case == "seed-only":
+                metadata.parent.rename(tmp_path / "removed-role")
+            else:
+                root_mtime = registry.agents_dir.stat().st_mtime_ns
+                metadata.write_bytes(original)
+                assert registry.agents_dir.stat().st_mtime_ns == root_mtime
+        if case == "repaired":
+            # Mesh input must not trigger local recovery or consume its signal.
+            with pytest.raises(AttachmentUnavailable):
+                await owner.prompt(followup, mesh_origin={"source_device": "peer"}, **admission)
+            assert not resumed.active_agent and not stream.requests
+        if case in {"packaged", "repaired"}:
+            command_id = "synthetic-desktop-command"
+            await owner.prompt(followup, command_id=command_id, **admission)
+            replay = await owner.prompt(followup, command_id=command_id, **admission)
+            assert replay == "already admitted"
+            assert resumed.active_agent == name and resumed.active_team is None
+            assert resumed._unresolved_agent == "" and resumed.attachment_restore_notice == ""
+            assert len(stream.requests) == 1 and brief in stream.requests[0].model_dump_json()
+            assert sum(
+                entry.payload.get("role") == "user" and followup in json.dumps(entry.payload)
+                for entry in Transcript(directory).entries()
+            ) == 1
+        else:
+            refusal = ProfileRegistryUnavailable if case == "unreadable" else AttachmentUnavailable
+            with pytest.raises(refusal):
+                await owner.prompt(followup, **admission)
+            assert not stream.requests and not resumed.active_agent
+            assert all(
+                followup not in json.dumps(entry.payload)
+                for entry in Transcript(directory).entries()
+            )
+        assert journal.read_bytes() == saved_attachment
+    finally:
+        await owner.dispose()
 
 
 def test_attachment_unavailable_names_the_reattach_remedy_and_keeps_its_code() -> None:

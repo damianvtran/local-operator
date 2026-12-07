@@ -5356,6 +5356,9 @@ class Session:
         #: :meth:`_persist_attachment`.
         self._unresolved_team: str = ""
         self._unresolved_agent: str = ""
+        # A failed completeness check is different from a completed lookup miss:
+        # admission can recover the former when the registry becomes readable.
+        self._standalone_agent_waiting_for_registry = False
         #: Why ``_unresolved_team`` is set: ``"authority"`` when the authority
         #: gate refused the stored name, ``""`` for any other miss (definition
         #: not landed, registry unreadable). Only selects the notice's reason
@@ -10631,6 +10634,7 @@ class Session:
             self._unresolved_team_reason = ""
         else:
             self._unresolved_agent = ""
+            self._standalone_agent_waiting_for_registry = False
 
     def _restore_attachment(self) -> None:
         """Re-attach the team/agent/goal this session was carrying when it closed.
@@ -10749,6 +10753,7 @@ class Session:
                 # fallback while an installed definition was skipped as corrupt.
                 self._unresolved_agent = stored.agent
                 self._unresolved_team = stored.team
+                self._standalone_agent_waiting_for_registry = bool(stored.agent and not stored.team)
                 self.attachment_restore_notice = str(error)
                 return
 
@@ -10879,10 +10884,20 @@ class Session:
         # "did not come back" notice would be about the wrong cause.
         team_owns_slot = self.active_team is not None
         if stored.agent and not team_owns_slot and (not live_agent or live_agent == stored.agent):
+            from local_operator.session.errors import ProfileRegistryUnavailable
+
             resolved = None
             try:
-                resolved = self.attach_agent_profile(stored.agent)
-            except Exception:  # noqa: BLE001 — same contract as the team path
+                resolved = self.attach_agent_profile(stored.agent, _strict_restore=not stored.team)
+            except ProfileRegistryUnavailable as error:
+                # The registry can also become unreadable between restore's
+                # preflight and the strict lookup. Hold the same repair signal.
+                self._unresolved_agent = stored.agent
+                self._standalone_agent_waiting_for_registry = not stored.team
+                self.attachment_restore_notice = str(error)
+                return
+            except Exception:  # noqa: BLE001 — keep the history open but refuse admission
+                logger.debug("stored agent attachment could not be read", exc_info=True)
                 resolved = None
                 looked_up_and_absent = False
             if resolved is None:
@@ -11101,6 +11116,44 @@ class Session:
             return
         self.attachment_restore_notice = ""
 
+    def _retry_standalone_agent_for_admission(self) -> None:
+        """Finish a local, agent-only restore after admission verifies registry repair."""
+        from local_operator.network.move_team import is_local_standalone_attachment
+        from local_operator.session.errors import ProfileRegistryUnavailable
+
+        name = self._unresolved_agent
+        if (
+            not self._standalone_agent_waiting_for_registry
+            or not name
+            or self.active_agent
+            or self.active_team is not None
+            or self._unresolved_team
+        ):
+            return
+        # A successful completeness check is the change signal, even when a
+        # repair overwrote agent.yml in place without touching the directory mtime.
+        # Spend it once: a missing role, unreadable brief or changed journal is
+        # not a reason to try every send (or to apply a same-named seed).
+        self._standalone_agent_waiting_for_registry = False
+        if not is_local_standalone_attachment(self._transcript.directory, name):
+            return
+        self._restoring_attachment = True
+        try:
+            restored = self.attach_agent_profile(
+                name, _strict_restore=True, _require_registered=True
+            )
+        except ProfileRegistryUnavailable:
+            # A fresh read can fail again before the attachment is applied.
+            self._standalone_agent_waiting_for_registry = True
+            raise
+        except Exception:  # noqa: BLE001 — leave the owner admission refusal in force
+            logger.debug("standalone attachment still unavailable at admission", exc_info=True)
+        else:
+            if restored is not None:
+                self.attachment_restore_notice = ""
+        finally:
+            self._restoring_attachment = False
+
     #: Minimum seconds between re-resolves without a change signal, including
     #: a transiently failed scan of one definitions generation. Without a
     #: floor, every provider step or refused send could force a registry scan.
@@ -11230,7 +11283,9 @@ class Session:
             for entry in entries
         )
 
-    def _resolve_profile_or_specialist(self, name: str) -> tuple[str | None, Any, str, str]:
+    def _resolve_profile_or_specialist(
+        self, name: str, *, strict: bool = False
+    ) -> tuple[str | None, Any, str, str]:
         """Resolve a NAME to an attachable profile, priority order fixed here.
 
         The SINGLE source of truth for how ``/agent`` attach and a team's
@@ -11267,7 +11322,7 @@ class Session:
         # bug was that disagreement). This method stays as the session's named
         # entry point — callers here and the tests that pin the order reference
         # it — but the logic lives in one place now.
-        from local_operator.agent_profiles import resolve_profile_or_specialist
+        from local_operator.agent_profiles import resolve_profile_or_specialist_identity
 
         # Resolve only from an authoritative registry read. ``resolve_profile``
         # is deliberately TOLERANT — it falls through to the packaged seed when
@@ -11280,10 +11335,10 @@ class Session:
         # inside also means an explicit repair takes effect immediately rather
         # than after the registry's cache interval elapses.
         complete = getattr(self.agent_registry, "require_complete_metadata", None)
-        if complete is not None:
+        if not strict and complete is not None:
             complete()
-        kind, profile, prompt, display = resolve_profile_or_specialist(
-            name, registry=self.agent_registry
+        kind, profile, prompt, display, _ = resolve_profile_or_specialist_identity(
+            name, registry=self.agent_registry, strict=strict
         )
         # A stale registered engineering role attached here (``/agent`` or a
         # team's manager) runs its old prompt in THIS session exactly like a
@@ -11297,7 +11352,9 @@ class Session:
             profile = with_delivery_pointer(profile)
         return kind, profile, prompt, display
 
-    def attach_agent_profile(self, name: str) -> str | None:
+    def attach_agent_profile(
+        self, name: str, *, _strict_restore: bool = False, _require_registered: bool = False
+    ) -> str | None:
         """Attach a named role/specialist's instructions to THIS session.
 
         The TUI's ``/agent <name>`` surface. Distinct from launching the
@@ -11334,7 +11391,14 @@ class Session:
             from local_operator.session.errors import AgentSlotOwnedByTeam
 
             raise AgentSlotOwnedByTeam(self._team_agent_slot_refusal("attach"))
-        kind, profile, specialist_prompt, display_name = self._resolve_profile_or_specialist(name)
+        kind, profile, specialist_prompt, display_name = self._resolve_profile_or_specialist(
+            name, strict=_strict_restore
+        )
+        # An unreadable snapshot cannot establish that a stored name meant a
+        # packaged seed. Automatic recovery requires an exact registered name;
+        # explicit attach and an ordinary clean restore retain seed precedence.
+        if _require_registered and (kind not in ("role", "specialist") or display_name != name):
+            return None
         if kind in ("role", "seed") and profile is not None:
             # Recorded BEFORE the brief is stamped, and only on a resolved
             # attach: a typo must not half-attach, which includes half-declaring
