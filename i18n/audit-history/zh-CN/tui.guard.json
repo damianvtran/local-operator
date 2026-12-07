@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "zh-CN",
   "namespace": "tui.guard",
-  "history_sha256": "969e53c755a13ff4264cd7b13def08a9e9bddf33673d5c3a6f960847116a8406",
+  "history_sha256": "d22dd4eb4b98a299b614e9d7e7b3ae875160748039e81dde5ccd79874e10435b",
   "entries": [
     {
       "locale": "zh-CN",
@@ -274,6 +274,117 @@
       ],
       "contribution_key_count": 2,
       "note": "Translator-only receipt, round 2 (en sha e4dcc0f4a51c): tui.guard.scope_reports and tui.guard.report_body re-translated for audit finding A1 (named-event sentence now says who sent the report, with name, email and exact time, using the noun for the report); no other key changed. The other keys keep the cc73588cafa translation. Independent audit NOT completed: zh-CN must not be treated as carrying an audited tui.guard at this English hash until independent auditors append passed receipts."
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "tui.guard",
+      "source_sha256": "e4dcc0f4a51ca01673f209143b76ac11ee180e5ab0c9c2752540957e5007be76",
+      "target_sha256": "cdb88ad9f21d0fa24058b53083f4fa2aaff0f853fc329804ba23ffff004a44d7",
+      "translator": {
+        "agent": "coder role acting as i18n translator, round 2 (no translator specialist on the radientdev roster); independent of the English author (coder session da10471141bd) and of the copy-reviewer/security-reviewer who wrote the English",
+        "session": "9c327c8b08e9",
+        "model": "anthropic/claude-sonnet-5-5 (as shown in this session's header; not independently confirmed)",
+        "fallback": "none observed",
+        "date": "2026-12-06"
+      },
+      "auditor": {
+        "agent": "reviewer role acting as i18n translation auditor (no translation-auditor specialist on the radientdev roster)",
+        "session": "a52776c6cc2c",
+        "model": "openai/gpt-6.2-sol",
+        "actual_model_source": "Session header; served identity not independently confirmed",
+        "fallback": "none observed",
+        "date": "2026-12-06",
+        "independent_from_translator_session": "9c327c8b08e9",
+        "result": "passed",
+        "findings": 0,
+        "findings_fixed": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "audit_instance": "first-independent",
+      "second_independent_audit_required": true,
+      "audit_scope": "translation_only",
+      "audit_date": "2026-12-06",
+      "key_count": 94,
+      "keys_read": 8,
+      "previous_receipt_target_sha256": "cdb88ad9f21d0fa24058b53083f4fa2aaff0f853fc329804ba23ffff004a44d7",
+      "auditor_changes": [],
+      "input_hashes": {
+        "en": {
+          "path": "local_operator/i18n/catalogues/en/tui.guard.json",
+          "sha256": "e4dcc0f4a51ca01673f209143b76ac11ee180e5ab0c9c2752540957e5007be76"
+        },
+        "context": {
+          "path": "local_operator/i18n/catalogues/en/tui.guard.context.json",
+          "sha256": "c33ce0c008289db078d0cab5b3d386b1b2f706e48d8f1aa5880727a473a7395a"
+        },
+        "glossary": {
+          "path": "i18n/glossary.md",
+          "sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7"
+        },
+        "style": {
+          "path": "i18n/style-guides/zh-CN.md",
+          "sha256": "6d9b370681d5d7fa19659240c4286a0617b303c44965b5804f4a763a2df17b52"
+        }
+      },
+      "rendered_evidence_executed": true,
+      "note": "Round 2 at 026e1520bdf: reread all 8 locale messages, English and context, compared carried glossary/style guide and nearby Guard vocabulary, and verified 86 unchanged keys. Retained from cc73588cafa: scope_admin_share, prompt_visibility_admin_share, prompt_visibility_admin_share_posture, scope_label_admin_share, prompt_visibility, prompt_visibility_posture. Prior findings resolved by translator, not this auditor. Named Guard disclosure and catalogue pytest files (166 passed); check.py --catalogues-only (0 problems); isolated real GuardScreen Textual capture: 80x24 height/scroll 29/18, 3 vertically in bounds, horizontal overrun 0; 60x20 height/scroll 39/31, 3 vertically in bounds, horizontal overrun 0. No native-speaker or live terminal shaping certification."
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "tui.guard",
+      "source_sha256": "e4dcc0f4a51ca01673f209143b76ac11ee180e5ab0c9c2752540957e5007be76",
+      "target_sha256": "cdb88ad9f21d0fa24058b53083f4fa2aaff0f853fc329804ba23ffff004a44d7",
+      "translator": {
+        "agent": "coder role acting as i18n translator, round 2 (no translator specialist on the radientdev roster); independent of the English author (coder session da10471141bd) and of the copy-reviewer/security-reviewer who wrote the English",
+        "session": "9c327c8b08e9",
+        "model": "anthropic/claude-sonnet-5-5 (as shown in this session's header; not independently confirmed)",
+        "fallback": "none observed",
+        "date": "2026-12-06"
+      },
+      "auditor": {
+        "agent": "security-reviewer role acting as i18n translation auditor #2 (no translation-auditor specialist on the radientdev roster)",
+        "session": "befc17385aea",
+        "model": "openai/gpt-6.2-astra",
+        "actual_model_source": "Session header; served identity not independently confirmed",
+        "fallback": "none observed",
+        "date": "2026-12-06",
+        "independent_from_translator_session": "9c327c8b08e9",
+        "result": "passed",
+        "findings": 0,
+        "findings_fixed": 0,
+        "unresolved_blocker_major": 0,
+        "independent_from_first_auditor_session": "a52776c6cc2c"
+      },
+      "status": "passed",
+      "audit_instance": "second-independent",
+      "audit_scope": "translation_only",
+      "audit_date": "2026-12-06",
+      "key_count": 94,
+      "keys_read": 8,
+      "previous_receipt_target_sha256": "cdb88ad9f21d0fa24058b53083f4fa2aaff0f853fc329804ba23ffff004a44d7",
+      "auditor_changes": [],
+      "input_hashes": {
+        "en": {
+          "path": "local_operator/i18n/catalogues/en/tui.guard.json",
+          "sha256": "e4dcc0f4a51ca01673f209143b76ac11ee180e5ab0c9c2752540957e5007be76"
+        },
+        "context": {
+          "path": "local_operator/i18n/catalogues/en/tui.guard.context.json",
+          "sha256": "c33ce0c008289db078d0cab5b3d386b1b2f706e48d8f1aa5880727a473a7395a"
+        },
+        "glossary": {
+          "path": "i18n/glossary.md",
+          "sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7"
+        },
+        "style": {
+          "path": "i18n/style-guides/zh-CN.md",
+          "sha256": "6d9b370681d5d7fa19659240c4286a0617b303c44965b5804f4a763a2df17b52"
+        }
+      },
+      "rendered_evidence_executed": true,
+      "note": "Fresh semantic reading of 8/94 keys at 026e1520bdf. Checked who sees what, report sender vs contents, event timestamps, thresholds and retention against English; 86 untouched keys byte-identical to origin/main. Independent clocked GuardScreen top/end captures (width,height,scroll,button overrun): [(80, 24, 18, 0), (60, 20, 31, 0)]; all buttons fit vertically. 166 named tests passed; catalogue check 0 problems. Not native-speaker or live terminal shaping certification.",
+      "second_independent_audit_completed": true
     }
   ]
 }
