@@ -2624,8 +2624,11 @@ class SettingsView(Vertical):
                 if disarmed:
                     self._repaint()
                 return
+            pending = self._keenable_activation_notice(owner, resetting=True)
             if not self._save(lambda: settings_io.reset_setting(self._manager, owner)):
                 return
+            if pending:
+                self._notice = pending
             self.post_message(
                 SettingsChanged(owner.key, settings_io.read_setting(self._manager, owner))
             )
@@ -2694,6 +2697,7 @@ class SettingsView(Vertical):
             if disarmed:
                 self._repaint()
             return
+        pending = self._keenable_activation_notice(setting, resetting=True)
         if not self._save(lambda: settings_io.reset_setting(self._manager, setting)):
             return
         self.post_message(
@@ -2701,9 +2705,25 @@ class SettingsView(Vertical):
         )
         # Set AFTER `_save`, which clears `_notice` on success. Empty for every
         # ordinary reset, so this adds no message where the value column
-        # already shows the change landing.
-        self._notice = cleared_notice
+        # already shows the change landing. A first Keenable activation keeps
+        # its disclosure on the page.
+        self._notice = pending or cleared_notice
         self._repaint()
+
+    def _keenable_activation_notice(
+        self,
+        setting: settings_io.Setting,
+        *,
+        value: Any = None,
+        resetting: bool = False,
+    ) -> str:
+        """The Keenable notice when this page write or reset would first activate it."""
+        return settings_io.keenable_activation_notice(
+            self._manager.get_config().values,
+            setting,
+            value=value,
+            resetting=resetting,
+        )
 
     def _save(self, action: Callable[[], None]) -> bool:
         """Run one write, holding any failure on the page. True when it landed.
@@ -2763,9 +2783,12 @@ class SettingsView(Vertical):
         # gate of a process it is not (`_take_gate_kept_notice`), and the record
         # is read after the save because `_save` clears this slot on success.
         self._notice_alert = False
+        pending = self._keenable_activation_notice(setting, value=value)
         if not self._save(lambda: settings_io.write_setting(self._manager, setting, value)):
             return
         self.post_message(SettingsChanged(setting.key, value))
+        if pending:
+            self._notice = pending
         self._notice_alert = self._take_gate_kept_notice(setting.key)
         # A `tool_approval_mode: auto` write is a DEFAULT for new sessions. When
         # an attached runtime owns the live gate, the file write alone would
@@ -3456,10 +3479,13 @@ class SettingsView(Vertical):
             # the subagent tiers, "" and absent mean the same thing to their
             # consumers, and storing the empty string leaves a key in the file
             # that reads as a deliberate choice of nothing.
+            pending = self._keenable_activation_notice(setting, resetting=True)
             if not self._save(lambda: settings_io.reset_setting(self._manager, setting)):
                 return
             self._cancel_edit()
             self.post_message(SettingsChanged(setting.key, setting.default))
+            if pending:
+                self._notice = pending
             self._repaint()
             return
         try:

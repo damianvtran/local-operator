@@ -30,5 +30,14 @@
   "web_search.native.no_credential": "{vendor} सर्च के पास इस चरण के लिए कोई उपयोगी क्रेडेंशियल नहीं है; फिर से साइन इन करें या {vendor} API कुंजी सहेजें।",
   "web_search.native.access_plan": "प्लान साइन-इन / प्लान कुंजी",
   "web_search.native.detail_plan": "{vendor} की बिल्ट-इन वेब सर्च, आपके {plan} में शामिल; कोई अतिरिक्त शुल्क नहीं",
-  "web_search.native.detail_search_api": "{vendor} का सर्च API (कोई मॉडल टर्न नहीं); आपकी {vendor} कुंजी पर प्रति सर्च छोटा शुल्क लगता है"
+  "web_search.native.detail_search_api": "{vendor} का सर्च API (कोई मॉडल टर्न नहीं); आपकी {vendor} कुंजी पर प्रति सर्च छोटा शुल्क लगता है",
+  "web_search.keenable.selection_notice": "Keenable प्रत्येक खोज क्वेरी प्राप्त करता है और उसे तथा लौटाए गए परिणामों को अपनी डिफ़ॉल्ट डेटा नीति ({privacy_url}) के तहत लॉग करता है। keyless leg हमेशा उसी नीति पर रहता है, जिसमें वह पहला प्रयास भी शामिल है जब zero data retention के योग्य कुंजी संग्रहीत हो। रहस्यों या व्यक्तिगत डेटा की खोज न करें। KEENABLE_API_KEY संग्रहीत होने पर, निःशुल्क मासिक भत्ते से अधिक की कुंजी-युक्त खोजों का शुल्क लिया जाता है ({pricing_url})।",
+  "web_search.keenable.not_listed": "keenable बहिष्कृत नहीं है, लेकिन यह केवल opt-in है और अभी खोज श्रृंखला में नहीं है; संग्रहीत कुंजी इसे जोड़ती नहीं। To use it, name it in `search order <providers...> keenable`",
+  "web_search.keenable.detail": "केवल opt-in: इसे `local-operator search order` में नाम दें (जो web_search.providers लिखता है); अकेले `search enable`/`search setup` इसे जोड़ते नहीं। Keyless MCP खोज (मुफ़्त, दर-सीमित); KEENABLE_API_KEY सीमा बढ़ाती है और निःशुल्क मासिक भत्ते के बाद शुल्क लगता है। Keenable प्रत्येक क्वेरी और उसके परिणाम डिफ़ॉल्ट डेटा नीति पर लॉग करता है, keyless हमेशा; रहस्यों या व्यक्तिगत डेटा की खोज न करें।",
+  "web_search.keenable.setup": "keenable opt-in है और बिना कुंजी काम करता है (मुफ़्त MCP स्तर)। Name it with /search order … keenable to add it to the chain; run in a shell: local-operator search setup keenable --api-key to store a key",
+  "web_search.keenable.state_opt_in": "opt-in",
+  "web_search.keenable.meaning_opt_in": "`search order` (web_search.providers) में नाम देने तक उपयोग नहीं होता",
+  "web_search.keenable.how_to": "To use it, name it in `search order <providers...> keenable`",
+  "web_search.keenable.refusal_unlisted": "'keenable' is opt-in only and is not in your search order.",
+  "web_search.keenable.stored_api_key": "KEENABLE_API_KEY संग्रहीत की गई।"
 }

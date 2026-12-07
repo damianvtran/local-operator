@@ -25,7 +25,6 @@ from urllib.parse import parse_qs, urlparse
 import httpx
 
 from local_operator.i18n.keys import web_search as web_search_copy
-from local_operator.i18n.keys import web_search_keenable as keenable_copy
 from local_operator.i18n.messages import Msg
 from local_operator.i18n.text import register_refresh, tr
 from local_operator.web_search.cost import estimate_search_cost
@@ -99,11 +98,8 @@ class ProviderDefinition:
 
 
 def _render_web_search_msg(message: Msg) -> str:
-    """Render a ``web_search`` or ``web_search.keenable`` catalogue message."""
-    namespace = (
-        "web_search.keenable" if message.code.startswith("web_search.keenable.") else "web_search"
-    )
-    return tr(namespace)(message)
+    """Render a ``web_search`` catalogue message."""
+    return tr("web_search")(message)
 
 
 def provider_copy(value: str | Msg) -> str:
@@ -1289,7 +1285,8 @@ async def _mcp_call(
     follow_redirects: bool | None = None,
 ) -> dict[str, Any]:
     """One JSON-RPC ``tools/call`` against an MCP search server."""
-    request = dict(
+    response = await client.post(
+        endpoint,
         headers={
             "Accept": _MCP_ACCEPT,
             "Content-Type": "application/json",
@@ -1302,10 +1299,10 @@ async def _mcp_call(
             "method": "tools/call",
             "params": {"name": tool, "arguments": arguments},
         },
+        follow_redirects=(
+            httpx.USE_CLIENT_DEFAULT if follow_redirects is None else follow_redirects
+        ),
     )
-    if follow_redirects is not None:
-        request["follow_redirects"] = follow_redirects
-    response = await client.post(endpoint, **request)
     _ensure_success(label, response)
     return _mcp_payload(response, label)
 
@@ -1558,6 +1555,33 @@ def keenable_will_become_active(
     return listed and not excluded and not (was_listed and not was_excluded)
 
 
+def keenable_enable_would_activate(settings: WebSearchSettings) -> bool:
+    """True when ``search enable``/``search setup`` would first activate Keenable.
+
+    Those verbs clear an exclusion and never list the provider, so this is only
+    true when Keenable is already listed and currently excluded.
+    """
+    return keenable_will_become_active(
+        was_listed="keenable" in settings.providers,
+        was_excluded="keenable" in settings.excluded_providers,
+        listed="keenable" in settings.providers,
+        excluded=False,
+    )
+
+
+def keenable_order_would_activate(
+    settings: WebSearchSettings, providers: list[SearchProviderId]
+) -> bool:
+    """True when ``search order`` would first activate Keenable."""
+    listed = "keenable" in providers
+    return keenable_will_become_active(
+        was_listed="keenable" in settings.providers,
+        was_excluded="keenable" in settings.excluded_providers,
+        listed=listed,
+        excluded=False if listed else "keenable" in settings.excluded_providers,
+    )
+
+
 KEENABLE_DATA_POLICY_URL = "https://docs.keenable.ai/data-privacy.md"
 KEENABLE_PRICING_URL = "https://docs.keenable.ai/credits"
 
@@ -1569,15 +1593,15 @@ _KEENABLE_HOW_TO = ""
 def _refresh_keenable_copy() -> None:
     """Re-materialize Keenable user copy when the active locale changes."""
     global KEENABLE_SELECTION_NOTICE, KEENABLE_NOT_LISTED_LINE, _KEENABLE_HOW_TO
-    _t = tr("web_search.keenable")
+    _t = tr("web_search")
     KEENABLE_SELECTION_NOTICE = _t(
-        keenable_copy.selection_notice(
+        web_search_copy.keenable_selection_notice(
             privacy_url=KEENABLE_DATA_POLICY_URL,
             pricing_url=KEENABLE_PRICING_URL,
         )
     )
-    KEENABLE_NOT_LISTED_LINE = _t(keenable_copy.not_listed())
-    _KEENABLE_HOW_TO = _t(keenable_copy.how_to())
+    KEENABLE_NOT_LISTED_LINE = _t(web_search_copy.keenable_not_listed())
+    _KEENABLE_HOW_TO = _t(web_search_copy.keenable_how_to())
 
 
 _refresh_keenable_copy()
@@ -1603,8 +1627,15 @@ def parse_keenable_mcp_json(text: str, limit: int) -> list[SearchSource]:
         raise RuntimeError("Keenable MCP returned an unparseable response") from error
     if not isinstance(payload, dict):
         raise RuntimeError("Keenable MCP returned an unparseable response")
+    if limit <= 0:
+        return []
+    results = payload.get("results")
+    if results is None:
+        results = []
+    elif not isinstance(results, list):
+        raise RuntimeError("Keenable MCP returned an unparseable response")
     sources: list[SearchSource] = []
-    for item in payload.get("results") or []:
+    for item in results:
         if not isinstance(item, dict):
             continue
         published = item.get("published_at")
@@ -1613,12 +1644,12 @@ def parse_keenable_mcp_json(text: str, limit: int) -> list[SearchSource]:
         else:
             published = str(published)
         snippet = item.get("snippet")
-        if snippet in ("", None):
+        if snippet is None or not str(snippet).strip():
             snippet = item.get("description")
         source = _source(
             title=item.get("title"),
             url=item.get("url"),
-            snippet=None if snippet in ("", None) else str(snippet),
+            snippet=None if snippet is None or not str(snippet).strip() else str(snippet),
             published_date=published,
         )
         if source is None:
@@ -1817,7 +1848,7 @@ PROVIDERS: dict[SearchProviderId, ProviderDefinition] = {
         "keenable",
         "Keenable",
         "free keyless MCP / API key",
-        keenable_copy.detail(),
+        web_search_copy.keenable_detail(),
         ("KEENABLE_API_KEY",),
         _search_keenable,
     ),
@@ -2396,7 +2427,7 @@ _KEYED_STATE_WORDS: dict[str, Callable[[], Msg]] = {
     "auto free, then key": web_search_copy.state_auto_free_then_key,
     "enabled, then key": web_search_copy.state_enabled_then_key,
     "enabled (credits)": web_search_copy.state_enabled_credits,
-    "opt-in": keenable_copy.state_opt_in,
+    "opt-in": web_search_copy.keenable_state_opt_in,
 }
 
 
@@ -2426,7 +2457,7 @@ STATE_MEANINGS: dict[str, str | Msg] = {
     # so the old wording was a claim the `chain:` line above it disproved
     # (round-1 N5, round-2 Q2-1/D2-2/U2-3).
     "needs setup": "cannot serve yet; a listed one is still tried and reports `not configured`",
-    "opt-in": keenable_copy.meaning_opt_in(),
+    "opt-in": web_search_copy.keenable_meaning_opt_in(),
     # Keyed meanings for the codes the leg split added (rendered by
     # ``state_meaning``; the older English entries predate the catalogue).
     "auto free, then key": web_search_copy.meaning_auto_free_then_key(),
@@ -2523,7 +2554,8 @@ def provider_refusal(
             f"Run `local-operator search enable {provider_id}` to allow it again."
         )
     if provider_id == "keenable" and provider_id not in settings.providers:
-        return f"'keenable' is opt-in only and is not in your search order. {_KEENABLE_HOW_TO}."
+        refused = _render_web_search_msg(web_search_copy.keenable_refusal_unlisted())
+        return f"{refused} {_KEENABLE_HOW_TO}."
     return (
         f"{provider_id!r} cannot serve yet on this install, so it is not in the "
         f"chain. Run {provider_setup_hint(provider_id)}."

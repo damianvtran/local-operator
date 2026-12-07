@@ -104,7 +104,7 @@ _OPERATOR_ONLY_REASONS = {
 }
 
 
-def apply(manager: "ConfigManager", setting: "Setting", value: Any) -> None:
+def apply(manager: "ConfigManager", setting: "Setting", value: Any) -> str | None:
     """Perform one agent-origin settings write, UNATTRIBUTED (see module doc).
 
     The route's semantics, mirrored in one place: cascade keys are refused (the
@@ -112,6 +112,8 @@ def apply(manager: "ConfigManager", setting: "Setting", value: Any) -> None:
     ``empty_unsets`` row is the clear-to-unset gesture, everything else is
     ``write_setting``. Raises ``ConfigUnreadableError`` (file unreadable) and
     ``ValueError`` (the registry's own refusal), so callers catch one surface.
+    Returns the Keenable selection notice when this write or clear first
+    activates that provider; otherwise ``None``.
     """
     if setting.key in OPERATOR_ONLY:
         raise ValueError(
@@ -141,11 +143,17 @@ def apply(manager: "ConfigManager", setting: "Setting", value: Any) -> None:
             "/v1/settings with `base` — the agent write path does not carry the snapshot."
         )
     settings_io._require_readable_config(manager)
+    current = manager.get_config().values
     if setting.empty_unsets and value == "":
         # The clear-to-unset gesture, mirrored from the route and the CLI
         # (their arm is exactly this one: ``empty_unsets`` + the empty string):
         # deleting the key is what makes it read as its default again — storing
         # a literal "" would report a deliberate choice the user never made.
+        notice = settings_io.keenable_activation_notice(
+            current, setting, resetting=True
+        )
         settings_io.reset_setting(manager, setting, notify=False)
-        return
+        return notice or None
+    notice = settings_io.keenable_activation_notice(current, setting, value=value)
     settings_io.write_setting(manager, setting, value, notify=False)
+    return notice or None

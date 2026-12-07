@@ -258,6 +258,15 @@ def _setup_provider(args: argparse.Namespace) -> int:
         # DuckDuckGo, Tavily keyless, and Perplexity anonymous need no secret.
         # Exa/Parallel always SERVED without a key too; `--api-key` only stores
         # the higher-limit credential for them.
+        if provider_id == "keenable":
+            from local_operator.web_search.providers import (
+                KEENABLE_SELECTION_NOTICE,
+                keenable_enable_would_activate,
+            )
+            from local_operator.web_search.service import load_search_settings
+
+            if keenable_enable_would_activate(load_search_settings(manager)):
+                print(KEENABLE_SELECTION_NOTICE)
         settings = set_provider_enabled(manager, provider_id, True)
     except (OSError, ValueError) as error:
         print(f"error: {error}")
@@ -301,13 +310,12 @@ def _print_keenable_status(
     The landing line says whether it is actually in the chain (and names
     `search order` when it is not); the data notice follows once it is.
     """
-    from local_operator.web_search.providers import KEENABLE_SELECTION_NOTICE
+    from local_operator.i18n.keys import web_search as web_search_copy
+    from local_operator.i18n.text import tr
 
     if stored_key:
-        print("Stored KEENABLE_API_KEY.")
+        print(tr("web_search")(web_search_copy.keenable_stored_api_key()))
     _print_landing(settings, config_dir, "keenable")
-    if "keenable" in settings.providers and "keenable" not in settings.excluded_providers:
-        print(KEENABLE_SELECTION_NOTICE)
 
 
 def _print_landing(
@@ -390,12 +398,12 @@ def search_command(args: argparse.Namespace) -> int:
         return 0
     if command in ("enable", "disable"):
         if command == "enable" and args.provider == "keenable":
-            prior = load_search_settings(manager)
-            if "keenable" in prior.providers:
-                from local_operator.web_search.providers import (
-                    KEENABLE_SELECTION_NOTICE,
-                )
+            from local_operator.web_search.providers import (
+                KEENABLE_SELECTION_NOTICE,
+                keenable_enable_would_activate,
+            )
 
+            if keenable_enable_would_activate(load_search_settings(manager)):
                 print(KEENABLE_SELECTION_NOTICE)
         settings = set_provider_enabled(manager, args.provider, command == "enable")
         if command == "disable":
@@ -415,11 +423,15 @@ def search_command(args: argparse.Namespace) -> int:
         print(f"Web search balance strategy: {args.strategy}")
         return 0
     if command == "order":
-        if "keenable" in args.providers:
+        prior = load_search_settings(manager)
+        from local_operator.web_search.providers import (
+            KEENABLE_SELECTION_NOTICE,
+            keenable_order_would_activate,
+        )
+
+        if keenable_order_would_activate(prior, list(args.providers)):
             # The selection point for an explicit-only provider: say what it does
             # with the data before the order is saved and any search can reach it.
-            from local_operator.web_search.providers import KEENABLE_SELECTION_NOTICE
-
             print(KEENABLE_SELECTION_NOTICE)
         settings = set_provider_order(manager, args.providers)
         # The receipt is DERIVED from the resolver, not hardcoded: naming a paid

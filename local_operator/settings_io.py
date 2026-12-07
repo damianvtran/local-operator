@@ -7597,12 +7597,18 @@ def _number(value: float) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _disclose_keenable_settings_write(current: dict, setting: "Setting", value: Any) -> None:
-    """Print the Keenable notice before a Settings write that first activates it."""
-    from local_operator.web_search.providers import (
-        KEENABLE_SELECTION_NOTICE,
-        keenable_will_become_active,
-    )
+def keenable_settings_would_activate(
+    current: dict[str, Any],
+    setting: "Setting",
+    *,
+    value: Any = None,
+    resetting: bool = False,
+) -> bool:
+    """True when this Settings write or reset would first activate Keenable."""
+    from local_operator.web_search.providers import keenable_will_become_active
+
+    if setting.key not in ("web_search.providers", "web_search.excluded_providers"):
+        return False
 
     def as_ids(raw: Any) -> list[str]:
         if raw is None:
@@ -7617,20 +7623,36 @@ def _disclose_keenable_settings_write(current: dict, setting: "Setting", value: 
     web = web if isinstance(web, dict) else {}
     providers = as_ids(web.get("providers") or [])
     excluded = as_ids(web.get("excluded_providers") or [])
+    incoming = as_ids(setting.default if resetting else value)
     new_providers = list(providers)
     new_excluded = list(excluded)
-    ids = as_ids(value)
     if setting.key == "web_search.providers":
-        new_providers = ids
+        new_providers = incoming
     else:
-        new_excluded = ids
-    if keenable_will_become_active(
+        new_excluded = incoming
+    return keenable_will_become_active(
         was_listed="keenable" in providers,
         was_excluded="keenable" in excluded,
         listed="keenable" in new_providers,
         excluded="keenable" in new_excluded,
+    )
+
+
+def keenable_activation_notice(
+    current: dict[str, Any],
+    setting: "Setting",
+    *,
+    value: Any = None,
+    resetting: bool = False,
+) -> str:
+    """The selection notice when a Settings write or reset would first activate Keenable."""
+    if not keenable_settings_would_activate(
+        current, setting, value=value, resetting=resetting
     ):
-        print(KEENABLE_SELECTION_NOTICE)
+        return ""
+    from local_operator.web_search.providers import KEENABLE_SELECTION_NOTICE
+
+    return KEENABLE_SELECTION_NOTICE
 
 
 def write_setting(
@@ -7704,8 +7726,6 @@ def write_setting(
         problem = validate(setting, value, current)
         if problem is not None:
             raise ValueError(problem)
-        if setting.key in ("web_search.providers", "web_search.excluded_providers"):
-            _disclose_keenable_settings_write(current, setting, value)
         if value is None and setting.default is None:
             _delete(manager, setting.path)
         else:

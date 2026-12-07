@@ -23960,7 +23960,7 @@ async def execute_setting(
         # clear-to-unset arm, the readability guard) and the unattributed
         # write; its refusals arrive as ValueError/ConfigUnreadableError and
         # are surfaced verbatim below.
-        settings_control.apply(manager, setting, params.value)
+        notice = settings_control.apply(manager, setting, params.value)
     except settings_control.ConfigUnreadableError:
         return _error(
             tool_call_id,
@@ -23993,6 +23993,8 @@ async def execute_setting(
     }
     if service_sync is not None:
         payload["service_sync"] = service_sync
+    if notice:
+        payload["notice"] = notice
     return _text(
         tool_call_id,
         "setting",

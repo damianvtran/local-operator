@@ -3291,6 +3291,11 @@ def config_edit_command(args: argparse.Namespace) -> int:
             # `settings_get` reported a deliberate choice where the user had asked for
             # the automatic one — the state `reset_setting` exists to avoid, and the
             # reason the flag is on the rows that carry it (review round 1, M4).
+            notice = settings_io.keenable_activation_notice(
+                config_manager.get_config().values, setting, resetting=True
+            )
+            if notice:
+                print(notice)
             settings_io.reset_setting(config_manager, setting)
             if setting.key.startswith("vpn."):
                 from local_operator.vpn.install import sync_vpn_service
@@ -3373,6 +3378,11 @@ def config_edit_command(args: argparse.Namespace) -> int:
         # level of nesting. ``write_setting`` validates as well, so an
         # out-of-range number is now refused here instead of being stored and
         # silently clamped by whichever consumer reads it.
+        notice = settings_io.keenable_activation_notice(
+            config_manager.get_config().values, setting, value=value
+        )
+        if notice:
+            print(notice)
         settings_io.write_setting(config_manager, setting, value)
         if setting.key == "team_bridge.enabled":
             # CLI edits do not visit the desktop settings route. Reconcile at

@@ -53336,12 +53336,12 @@ class OperatorApp(App[None]):
                     notice(f"unknown search provider: {provider}", "warning")
                     return
                 if command == "enable" and provider == "keenable":
-                    prior = load_search_settings(manager)
-                    if "keenable" in prior.providers:
-                        from local_operator.web_search.providers import (
-                            KEENABLE_SELECTION_NOTICE,
-                        )
+                    from local_operator.web_search.providers import (
+                        KEENABLE_SELECTION_NOTICE,
+                        keenable_enable_would_activate,
+                    )
 
+                    if keenable_enable_would_activate(load_search_settings(manager)):
                         notice(KEENABLE_SELECTION_NOTICE)
                 settings = set_provider_enabled(
                     manager,
@@ -53400,13 +53400,14 @@ class OperatorApp(App[None]):
                 providers: list[SearchProviderId] = [
                     cast(SearchProviderId, word) for word in provider_words
                 ]
-                if "keenable" in providers:
+                from local_operator.web_search.providers import (
+                    KEENABLE_SELECTION_NOTICE,
+                    keenable_order_would_activate,
+                )
+
+                if keenable_order_would_activate(load_search_settings(manager), providers):
                     # Selection point for an explicit-only provider: disclose what
                     # it does with the data before the order is saved.
-                    from local_operator.web_search.providers import (
-                        KEENABLE_SELECTION_NOTICE,
-                    )
-
                     notice(KEENABLE_SELECTION_NOTICE)
                 settings = set_provider_order(manager, providers)
                 # The tail is DERIVED from the resolver, word-for-word what the CLI
@@ -53446,12 +53447,10 @@ class OperatorApp(App[None]):
                         "band, after every free provider"
                     )
                 elif provider == "keenable":
-                    from local_operator.i18n.keys import (
-                        web_search_keenable as keenable_copy,
-                    )
+                    from local_operator.i18n.keys import web_search as web_search_copy
                     from local_operator.i18n.text import tr
 
-                    notice(tr("web_search.keenable")(keenable_copy.setup()))
+                    notice(tr("web_search")(web_search_copy.keenable_setup()))
                 elif provider in ("brave", "exa", "serpapi", "parallel", "perplexity"):
                     if provider in ("exa", "parallel"):
                         # Their keyless MCP tier is the default, so `--api-key` is an
