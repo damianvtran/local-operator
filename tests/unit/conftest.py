@@ -2,7 +2,8 @@
 
 import sys
 from collections.abc import Iterator
-from typing import Callable
+from contextlib import nullcontext
+from typing import Any, Callable
 
 import pytest
 import requests
@@ -58,9 +59,12 @@ def _no_borrower_github_revoke_outlives_its_cell() -> Iterator[None]:
     yield
     if "local_operator.network.credentials.github" not in sys.modules:
         return
-    from tests.unit.network.self_revoke_guard import stop_every_borrower_revoke
+    cache_mod: Any = sys.modules.get("tests.ci_test_cache")
+    guard_ctx = cache_mod.suspend_recording() if cache_mod is not None else nullcontext()
+    with guard_ctx:
+        from tests.unit.network.self_revoke_guard import stop_every_borrower_revoke
 
-    stop_every_borrower_revoke()
+        stop_every_borrower_revoke()
 
 
 @pytest.fixture(autouse=True)

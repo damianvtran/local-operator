@@ -1869,3 +1869,373 @@ def test_warm_import_fast_path_scales_and_invalidates_across_files_and_swaps(
     (fx / "top.txt").write_text("v2\n", encoding="utf-8")
     fres_m2 = tc.filter_targets(repo, cache_path, targets[2:])
     assert set(fres_m2.misses) == set(targets[2:])
+
+
+def test_import_frame_does_not_splash_sibling_reads_onto_clean_leaf(tmp_path: Path) -> None:
+    """Outer import frames must not attribute sibling cold-import data reads to clean leaves."""
+    repo = _make_mini_repo(tmp_path)
+    fx = repo / "fixtures"
+    fx.mkdir(parents=True)
+    (fx / "secret.txt").write_text("v1", encoding="utf-8")
+
+    pkg = repo / "local_operator" / "sib"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "clean.py").write_text("CLEAN = 1\n", encoding="utf-8")
+    (pkg / "reader.py").write_text(
+        "from pathlib import Path\n"
+        "DATA = (Path(__file__).resolve().parents[2] / 'fixtures' / 'secret.txt').read_text()\n",
+        encoding="utf-8",
+    )
+    (pkg / "parent.py").write_text(
+        "from local_operator.sib.clean import CLEAN\n"
+        "from local_operator.sib.reader import DATA\n"
+        "OUT = f'{CLEAN}:{DATA}'\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_warm_pkg.py").write_text(
+        "import local_operator.sib\ndef test_w():\n    assert local_operator.sib is not None\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_parent.py").write_text(
+        "def test_p():\n"
+        "    from local_operator.sib import parent\n"
+        "    assert parent.OUT == '1:v1'\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_parent_warm.py").write_text(
+        "def test_pw():\n"
+        "    from local_operator.sib import parent\n"
+        "    assert parent.OUT == '1:v1'\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_clean_only.py").write_text(
+        "def test_c():\n"
+        "    from local_operator.sib.clean import CLEAN\n"
+        "    assert CLEAN == 1\n",
+        encoding="utf-8",
+    )
+
+    cache_path = tmp_path / "cache.json"
+    targets = [
+        "tests/unit/test_warm_pkg.py",
+        "tests/unit/test_parent.py",
+        "tests/unit/test_parent_warm.py",
+        "tests/unit/test_clean_only.py",
+    ]
+    rc, stats = _run_pytest_record(repo, targets, cache_path, workers="0")
+    assert rc == 0 and stats.cached == 4
+    assert set(tc.filter_targets(repo, cache_path, targets).hits) == set(targets)
+
+    # Editing fixtures/secret.txt must invalidate BOTH parent tests, NOT test_clean_only.
+    (fx / "secret.txt").write_text("v2", encoding="utf-8")
+    res = tc.filter_targets(repo, cache_path, targets[1:])
+    assert set(res.misses) == {"tests/unit/test_parent.py", "tests/unit/test_parent_warm.py"}
+    assert res.hits == ("tests/unit/test_clean_only.py",)
+
+
+def test_filefinder_fill_cache_ignores_unrelated_siblings_but_fails_closed(tmp_path: Path) -> None:
+    """Suppressing `FileFinder._fill_cache` keeps sibling additions warm while staying sound."""
+    repo = _make_mini_repo(tmp_path)
+    sub = repo / "local_operator" / "subpkg"
+    sub.mkdir(parents=True)
+    (sub / "__init__.py").write_text("", encoding="utf-8")
+    (sub / "leaf.py").write_text("VAL = 10\n", encoding="utf-8")
+    tdir = repo / "tests" / "unit" / "subt"
+    tdir.mkdir(parents=True)
+
+    (tdir / "test_good.py").write_text(
+        "from local_operator.subpkg.leaf import VAL\ndef test_g():\n    assert VAL == 10\n",
+        encoding="utf-8",
+    )
+    (tdir / "test_neg_import.py").write_text(
+        "def test_neg():\n"
+        "    try:\n"
+        "        import local_operator.subpkg.optional_mod\n"
+        "        found = True\n"
+        "    except ImportError:\n"
+        "        found = False\n"
+        "    assert not found\n",
+        encoding="utf-8",
+    )
+    (tdir / "test_pkgutil.py").write_text(
+        "import pkgutil\n"
+        "import local_operator.subpkg as sp\n"
+        "def test_iter():\n"
+        "    names = {m.name for m in pkgutil.iter_modules(sp.__path__)}\n"
+        "    assert 'leaf' in names\n",
+        encoding="utf-8",
+    )
+    (tdir / "test_find_spec.py").write_text(
+        "import importlib.util\n"
+        "def test_spec():\n"
+        "    assert importlib.util.find_spec('local_operator.subpkg.leaf') is not None\n",
+        encoding="utf-8",
+    )
+
+    cache_path = tmp_path / "cache.json"
+    targets = [
+        "tests/unit/subt/test_good.py",
+        "tests/unit/subt/test_neg_import.py",
+        "tests/unit/subt/test_pkgutil.py",
+        "tests/unit/subt/test_find_spec.py",
+    ]
+    rc, stats = _run_pytest_record(repo, targets, cache_path, workers="0")
+    assert rc == 0 and stats.cached == 4
+
+    # Adding a new unrelated test file in tests/unit/subt/ must NOT invalidate any of the 4!
+    (tdir / "test_brand_new.py").write_text("def test_new(): pass\n", encoding="utf-8")
+    assert set(tc.filter_targets(repo, cache_path, targets).hits) == set(targets)
+
+    # Adding a new module in local_operator/subpkg/ MUST invalidate test_neg_import & test_pkgutil
+    # while keeping test_good warm!
+    opt = sub / "optional_mod.py"
+    opt.write_text("X = 1\n", encoding="utf-8")
+    res_opt = tc.filter_targets(repo, cache_path, targets)
+    assert "tests/unit/subt/test_good.py" in res_opt.hits
+    assert "tests/unit/subt/test_neg_import.py" in res_opt.misses
+    assert "tests/unit/subt/test_pkgutil.py" in res_opt.misses
+    opt.unlink()
+
+    # Creating a shadowing package `leaf/__init__.py` alongside `leaf.py` MUST invalidate test_good.
+    shadow_dir = sub / "leaf"
+    shadow_dir.mkdir()
+    (shadow_dir / "__init__.py").write_text("VAL = 999\n", encoding="utf-8")
+    res_shadow = tc.filter_targets(repo, cache_path, ["tests/unit/subt/test_good.py"])
+    assert res_shadow.misses == ("tests/unit/subt/test_good.py",)
+
+
+def test_precise_pep562_expansion_and_legacy_fallback(tmp_path: Path) -> None:
+    """Ancestor-only PEP 562 packages skip lazy targets; bare/unmapped/chained fail closed."""
+    repo = _make_mini_repo(tmp_path)
+    prov = repo / "local_operator" / "prov"
+    prov.mkdir(parents=True)
+    (prov / "leaf.py").write_text("def g():\n    return 1\n", encoding="utf-8")
+    (prov / "reg.py").write_text("REG = {'k': 1}\n", encoding="utf-8")
+    (prov / "other.py").write_text("OTHER = 2\n", encoding="utf-8")
+    (prov / "secret.py").write_text("DYN = 3\n", encoding="utf-8")
+    chained = prov / "chained"
+    chained.mkdir()
+    (chained / "impl.py").write_text("CHAIN_VAL = 4\n", encoding="utf-8")
+    (chained / "__init__.py").write_text(
+        "import importlib\n"
+        "_MAP = {'CHAIN_VAL': ('.impl', 'CHAIN_VAL')}\n"
+        "def __getattr__(name):\n"
+        "    if name in _MAP:\n"
+        "        m, a = _MAP[name]\n"
+        "        return getattr(importlib.import_module(m, __name__), a)\n"
+        "    raise AttributeError(name)\n",
+        encoding="utf-8",
+    )
+    (prov / "__init__.py").write_text(
+        "import importlib\n"
+        "_UNRELATED_DICT = {'DYN': '.leaf'}\n"
+        "_EXPORTS = {\n"
+        "    'REG': ('.reg', 'REG'),\n"
+        "    'OTHER': ('.other', 'OTHER'),\n"
+        "    'CHAIN_VAL': ('.chained', 'CHAIN_VAL'),\n"
+        "}\n"
+        "def __getattr__(name):\n"
+        "    if name in _EXPORTS:\n"
+        "        m, a = _EXPORTS[name]\n"
+        "        val = getattr(importlib.import_module(m, __name__), a)\n"
+        "        globals()[name] = val\n"
+        "        return val\n"
+        "    if name.startswith('DY'):\n"
+        "        val = getattr(importlib.import_module('.secret', __name__), name)\n"
+        "        globals()[name] = val\n"
+        "        return val\n"
+        "    raise AttributeError(name)\n",
+        encoding="utf-8",
+    )
+
+    (repo / "tests" / "unit" / "test_leaf_only.py").write_text(
+        "from local_operator.prov.leaf import g\ndef test_l():\n    assert g() == 1\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_reg_only.py").write_text(
+        "def test_r():\n    from local_operator.prov import REG\n    assert REG['k'] == 1\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_bare_pkg.py").write_text(
+        "import local_operator.prov as p\ndef test_b():\n    assert p.OTHER == 2\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_unmapped.py").write_text(
+        "def test_u():\n    from local_operator.prov import DYN\n    assert DYN == 3\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_chained.py").write_text(
+        "def test_ch():\n"
+        "    from local_operator.prov import CHAIN_VAL\n"
+        "    assert CHAIN_VAL == 4\n",
+        encoding="utf-8",
+    )
+
+    cache_path = tmp_path / "cache.json"
+    targets = [
+        "tests/unit/test_leaf_only.py",
+        "tests/unit/test_reg_only.py",
+        "tests/unit/test_bare_pkg.py",
+        "tests/unit/test_unmapped.py",
+        "tests/unit/test_chained.py",
+    ]
+    rc, stats = _run_pytest_record(repo, targets, cache_path, workers="0")
+    assert rc == 0 and stats.cached == 5
+
+    # Editing other.py must NOT invalidate test_leaf_only, test_reg_only, or test_chained,
+    # MUST invalidate test_bare_pkg and (via fail-closed unmapped DYN) test_unmapped!
+    (prov / "other.py").write_text("OTHER = 22\n", encoding="utf-8")
+    res_other = tc.filter_targets(repo, cache_path, targets)
+    assert set(res_other.hits) == {
+        "tests/unit/test_leaf_only.py",
+        "tests/unit/test_reg_only.py",
+        "tests/unit/test_chained.py",
+    }
+    assert set(res_other.misses) == {
+        "tests/unit/test_bare_pkg.py",
+        "tests/unit/test_unmapped.py",
+    }
+    (prov / "other.py").write_text("OTHER = 2\n", encoding="utf-8")
+
+    # Editing chained/impl.py MUST invalidate test_chained (and bare/unmapped), NOT test_leaf_only.
+    (chained / "impl.py").write_text("CHAIN_VAL = 44\n", encoding="utf-8")
+    res_chain = tc.filter_targets(repo, cache_path, targets)
+    assert "tests/unit/test_chained.py" in res_chain.misses
+    assert "tests/unit/test_leaf_only.py" in res_chain.hits
+    (chained / "impl.py").write_text("CHAIN_VAL = 4\n", encoding="utf-8")
+
+    # Editing prov/__init__.py MUST still invalidate every consumer including test_leaf_only.
+    orig_init = (prov / "__init__.py").read_text(encoding="utf-8")
+    (prov / "__init__.py").write_text(orig_init + "\n# touch\n", encoding="utf-8")
+    assert set(tc.filter_targets(repo, cache_path, targets).misses) == set(targets)
+    (prov / "__init__.py").write_text(orig_init, encoding="utf-8")
+
+    # Legacy fragments without `pep562_roots` fail closed to full expansion.
+    legacy_dir = tmp_path / "legacy_frags"
+    legacy_dir.mkdir()
+    (legacy_dir / "fragment-main-1.json").write_text(
+        json.dumps(
+            {
+                "schema": 1,
+                "is_controller": False,
+                "collected_counts": {"tests/unit/test_leaf_only.py": 1},
+                "files": {
+                    "tests/unit/test_leaf_only.py": {
+                        "py_files": [
+                            "tests/unit/test_leaf_only.py",
+                            "local_operator/prov/leaf.py",
+                            "local_operator/prov/__init__.py",
+                        ],
+                        "data_files": [],
+                        "dir_deps": [],
+                        "tainted": False,
+                        "passed_nodes": ["tests/unit/test_leaf_only.py::test_l"],
+                        "skipped_nodes": [],
+                        "failed_nodes": [],
+                        "duration_s": 0.01,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    legacy_cache = tmp_path / "legacy_cache.json"
+    tc.merge_fragments(repo, legacy_cache, legacy_dir)
+    (prov / "other.py").write_text("OTHER = 99\n", encoding="utf-8")
+    assert tc.filter_targets(repo, legacy_cache, ["tests/unit/test_leaf_only.py"]).misses == (
+        "tests/unit/test_leaf_only.py",
+    )
+
+
+def test_suspend_recording_isolates_ambient_resets_but_keeps_real_calls_and_taints(
+    tmp_path: Path,
+) -> None:
+    """`suspend_recording()` drops ambient reset reads while preserving real calls and taints."""
+    repo = _make_mini_repo(tmp_path)
+    (repo / "local_operator" / "stateful.py").write_text(
+        "STATE = []\n"
+        "def reset():\n"
+        "    STATE.clear()\n"
+        "def record(v):\n"
+        "    STATE.append(v)\n"
+        "    return len(STATE)\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "conftest.py").write_text(
+        "import sys\n"
+        "from contextlib import nullcontext\n"
+        "import pytest\n"
+        "@pytest.fixture(autouse=True)\n"
+        "def _reset_stateful():\n"
+        "    mod = sys.modules.get('local_operator.stateful')\n"
+        "    tc_mod = sys.modules.get('tests.ci_test_cache')\n"
+        "    if mod is not None:\n"
+        "        with (tc_mod.suspend_recording() if tc_mod else nullcontext()):\n"
+        "            mod.reset()\n"
+        "    yield\n"
+        "    mod = sys.modules.get('local_operator.stateful')\n"
+        "    if mod is not None:\n"
+        "        with (tc_mod.suspend_recording() if tc_mod else nullcontext()):\n"
+        "            mod.reset()\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_1_warmer.py").write_text(
+        "from local_operator import stateful\n"
+        "def test_w():\n"
+        "    assert stateful.record('a') == 1\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_2_clean.py").write_text(
+        "def test_clean():\n    assert 2 + 2 == 4\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_3_uses_reset.py").write_text(
+        "import sys\n"
+        "def test_calls_reset_itself():\n"
+        "    # Calls reset() directly after setup already called it while suspended.\n"
+        "    sys.modules['local_operator.stateful'].reset()\n"
+        "    assert True\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_4_write_while_suspended.py").write_text(
+        "from pathlib import Path\n"
+        "import sys\n"
+        "def test_dirty():\n"
+        "    tc_mod = sys.modules.get('tests.ci_test_cache')\n"
+        "    p = Path(__file__).resolve().parents[2] / 'dirty.tmp'\n"
+        "    with tc_mod.suspend_recording():\n"
+        "        p.write_text('x', encoding='utf-8')\n"
+        "    p.unlink()\n",
+        encoding="utf-8",
+    )
+
+    cache_path = tmp_path / "cache.json"
+    targets = [
+        "tests/unit/test_1_warmer.py",
+        "tests/unit/test_2_clean.py",
+        "tests/unit/test_3_uses_reset.py",
+        "tests/unit/test_4_write_while_suspended.py",
+    ]
+    rc, stats = _run_pytest_record(repo, targets, cache_path, workers="0")
+    assert rc == 0
+    assert stats.cached == 3
+    assert stats.skipped_tainted == 1
+
+    # Editing stateful.py MUST invalidate warmer AND test_3_uses_reset (PY_START stayed armed),
+    # while leaving test_2_clean cached!
+    (repo / "local_operator" / "stateful.py").write_text(
+        "STATE = []\n"
+        "def reset():\n"
+        "    STATE.clear()\n"
+        "def record(v):\n"
+        "    STATE.append(v)\n"
+        "    return len(STATE) + 0\n",
+        encoding="utf-8",
+    )
+    res = tc.filter_targets(repo, cache_path, targets[:3])
+    assert set(res.misses) == {
+        "tests/unit/test_1_warmer.py",
+        "tests/unit/test_3_uses_reset.py",
+    }
+    assert res.hits == ("tests/unit/test_2_clean.py",)
