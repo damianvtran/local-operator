@@ -4444,7 +4444,7 @@ class TestMatchedEvaluationHooks:
 
         def fast_loop_runner(
             config: GuestWorkerConfig, **kwargs: Any
-        ) -> tuple[dict[str, Any], bool]:
+        ) -> tuple[dict[str, Any] | None, int | None, bool]:
             kwargs.setdefault("loop_shutdown_timeout_s", 0.1)
             return orig_loop_runner(config, **kwargs)
 
@@ -4466,3 +4466,181 @@ class TestMatchedEvaluationHooks:
         assert persisted["terminal_reason"] == "wall-timeout"
         assert persisted["events_file"] == "events.jsonl.gz"
         assert (out_dir / "events.jsonl.gz").exists()
+
+    def test_sigint_runs_full_bounded_teardown_and_persists_outcome_with_exit_130(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """BLOCKER-1 regression: first SIGINT cancels main_task cleanly so
+        run_guest_worker runs its full teardown (even when teardown exceeds
+        loop_shutdown_timeout_s), writes outcome.json + events.jsonl.gz,
+        returns (130, False), and restores default_int_handler."""
+        import os
+        import signal
+
+        from local_operator.evaluation import guest_worker as gw_mod
+
+        async def interruptible_prompt(
+            sess: FakeSession, text: str, images: Sequence[ImageContent] | None
+        ) -> None:
+            del sess, text, images
+            loop = asyncio.get_running_loop()
+            loop.call_later(0.05, lambda: os.kill(os.getpid(), signal.SIGINT))
+            await asyncio.sleep(30.0)
+
+        fake = FakeSession(on_prompt=interruptible_prompt)
+
+        class SlowCleanContext:
+            async def __aenter__(self) -> FakeSession:
+                return fake
+
+            async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+                del exc_type, exc, tb
+                # Deliberately longer than loop_shutdown_timeout_s (0.05s) so
+                # interrupting run_until_complete would drop outcome.json.
+                await asyncio.sleep(0.25)
+
+        out_dir = tmp_path / "sigint_out"
+        cfg_dir = tmp_path / "sigint_cfg"
+        cfg_file = tmp_path / "sigint_cfg.json"
+        cfg_file.write_text(
+            json.dumps(
+                {
+                    "instruction": "Handle SIGINT cleanly.",
+                    "provider": "openai",
+                    "model": "gpt-6.2-sol",
+                    "output_dir": str(out_dir),
+                    "config_dir": str(cfg_dir),
+                    "cwd": str(tmp_path),
+                    "wall_s": 30.0,
+                    "verifier_rounds": 0,
+                    "warm_audit_rounds": 0,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        orig_run = gw_mod.run_guest_worker
+        orig_loop_runner = gw_mod._run_cli_with_bounded_loop_shutdown
+
+        async def fast_run(config: GuestWorkerConfig, **kwargs: Any) -> dict[str, Any]:
+            kwargs.setdefault("teardown_timeout_s", 2.0)
+            return await orig_run(config, **kwargs)
+
+        def short_loop_runner(
+            config: GuestWorkerConfig, **kwargs: Any
+        ) -> tuple[dict[str, Any] | None, int | None, bool]:
+            kwargs.setdefault("loop_shutdown_timeout_s", 0.05)
+            return orig_loop_runner(config, **kwargs)
+
+        png_payload = _png_bytes(64, 64)
+        monkeypatch.setattr(gw_mod.sdk, "open_session", lambda *_a, **_kw: SlowCleanContext())
+        monkeypatch.setattr(gw_mod, "capture_screen_local", lambda: png_payload)
+        monkeypatch.setattr(gw_mod, "run_guest_worker", fast_run)
+        monkeypatch.setattr(gw_mod, "_run_cli_with_bounded_loop_shutdown", short_loop_runner)
+
+        exit_code, had_wedged = gw_mod._main_with_wedged_status(["--config", str(cfg_file)])
+        assert exit_code == 130
+        assert had_wedged is False
+        assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+        persisted = json.loads((out_dir / "outcome.json").read_text(encoding="utf-8"))
+        assert persisted["status"] == "cancelled"
+        assert persisted["events_file"] == "events.jsonl.gz"
+        assert (out_dir / "events.jsonl.gz").exists()
+
+    def test_sigterm_on_wedged_run_preserves_had_wedged_tasks_with_exit_143(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """MAJOR-2 regression: SIGTERM during a wedged uninterruptible teardown
+        must return (143, True) so __main__ exits immediately instead of hanging
+        on orphaned non-daemon threads, while still persisting outcome.json."""
+        import os
+        import signal
+        import time
+
+        from local_operator.evaluation import guest_worker as gw_mod
+
+        async def _uninterruptible_hang() -> None:
+            while True:
+                try:
+                    await asyncio.sleep(60.0)
+                except asyncio.CancelledError:
+                    continue
+
+        async def wedged_prompt(
+            sess: FakeSession, text: str, images: Sequence[ImageContent] | None
+        ) -> None:
+            del sess, text, images
+            loop = asyncio.get_running_loop()
+            loop.call_later(0.05, lambda: os.kill(os.getpid(), signal.SIGTERM))
+            await _uninterruptible_hang()
+
+        fake = FakeSession(on_prompt=wedged_prompt)
+
+        class WedgedContext:
+            async def __aenter__(self) -> FakeSession:
+                return fake
+
+            async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+                del exc_type, exc, tb
+                await _uninterruptible_hang()
+
+        out_dir = tmp_path / "sigterm_wedged_out"
+        cfg_dir = tmp_path / "sigterm_wedged_cfg"
+        cfg_file = tmp_path / "sigterm_wedged_cfg.json"
+        cfg_file.write_text(
+            json.dumps(
+                {
+                    "instruction": "Handle SIGTERM during wedged teardown.",
+                    "provider": "openai",
+                    "model": "gpt-6.2-sol",
+                    "output_dir": str(out_dir),
+                    "config_dir": str(cfg_dir),
+                    "cwd": str(tmp_path),
+                    "wall_s": 30.0,
+                    "verifier_rounds": 0,
+                    "warm_audit_rounds": 0,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        orig_run = gw_mod.run_guest_worker
+        orig_loop_runner = gw_mod._run_cli_with_bounded_loop_shutdown
+
+        async def fast_run(config: GuestWorkerConfig, **kwargs: Any) -> dict[str, Any]:
+            kwargs.setdefault("wall_abort_grace_s", 0.06)
+            kwargs.setdefault("teardown_timeout_s", 0.06)
+            return await orig_run(config, **kwargs)
+
+        def fast_loop_runner(
+            config: GuestWorkerConfig, **kwargs: Any
+        ) -> tuple[dict[str, Any] | None, int | None, bool]:
+            kwargs.setdefault("loop_shutdown_timeout_s", 0.08)
+            return orig_loop_runner(config, **kwargs)
+
+        png_payload = _png_bytes(64, 64)
+        monkeypatch.setattr(gw_mod.sdk, "open_session", lambda *_a, **_kw: WedgedContext())
+        monkeypatch.setattr(gw_mod, "capture_screen_local", lambda: png_payload)
+        monkeypatch.setattr(gw_mod, "run_guest_worker", fast_run)
+        monkeypatch.setattr(gw_mod, "_run_cli_with_bounded_loop_shutdown", fast_loop_runner)
+
+        started = time.monotonic()
+        exit_code, had_wedged = gw_mod._main_with_wedged_status(["--config", str(cfg_file)])
+        elapsed = time.monotonic() - started
+
+        assert exit_code == 143
+        assert had_wedged is True
+        assert elapsed < 3.0, f"SIGTERM on wedged run hung for {elapsed:.2f}s"
+        persisted = json.loads((out_dir / "outcome.json").read_text(encoding="utf-8"))
+        assert persisted["status"] == "cancelled"
+        assert persisted["events_file"] == "events.jsonl.gz"
+        assert (out_dir / "events.jsonl.gz").exists()
+
+    def test_kickoff_prompt_distinguishes_local_cli_open_web_apps_inplace_and_preferences(
+        self, tmp_path: Path
+    ) -> None:
+        cfg = _base_config(tmp_path / "kickoff_guidance")
+        kickoff = build_kickoff_prompt(cfg)
+        assert "drive interactive web apps already open in a browser" in kickoff
+        assert "update it in place" in kickoff
+        assert "best-effort preferences" in kickoff

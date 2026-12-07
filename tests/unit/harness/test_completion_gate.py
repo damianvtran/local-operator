@@ -81,6 +81,13 @@ class TestDetectSelfReportedCaveats:
             "Verified the rendered visual output matches every requirement.",
             "No media file was exported.",
             "No items were left in local storage.",
+            "Nothing is left in local storage.",
+            "Nothing was left in local storage.",
+            "Data is not left in local storage.",
+            "Unrelated files were not modified.",
+            "Other files were not changed.",
+            "Existing settings were not modified.",
+            "Other slides were not updated.",
         ],
     )
     def test_zero_false_positives_on_clean_summaries(self, clean_summary: str) -> None:
@@ -256,12 +263,11 @@ class TestAutonomousSystemPromptGuidance:
             {"has_ask": False, "no_ask": True, "has_workspace": True, "no_workspace": False},
         )
         assert "**Fix before stopping.**" in autonomous_workspace
-        assert "update it in place" in autonomous_workspace
+        assert "update\n  existing target files in place" in autonomous_workspace
         assert "**Programmatic-first, batched work & zero polling churn.**" in autonomous_workspace
-        assert "drive the live" in autonomous_workspace
-        assert "browser UI directly" in autonomous_workspace
-        assert "short `sleep` turns" in autonomous_workspace
-        assert "best-effort preferences" in autonomous_workspace
+        assert "drive open web apps via" in autonomous_workspace
+        assert "live browser UI" in autonomous_workspace
+        assert "`sleep` turns" in autonomous_workspace
 
         # Non-workspace autonomous sessions keep fix-before-stopping without shell-only guidance.
         autonomous_mcp_only = render_template(
@@ -280,4 +286,3 @@ class TestAutonomousSystemPromptGuidance:
         )
         assert "**Fix before stopping.**" not in interactive
         assert "**Programmatic-first, batched work & zero polling churn.**" not in interactive
-        assert "best-effort preferences" not in interactive

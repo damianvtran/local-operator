@@ -825,8 +825,12 @@ def build_kickoff_prompt(config: GuestWorkerConfig) -> str:
                 "Use direct native file/shell/Python tools for local files, code, documents, "
                 "spreadsheets, media, and deterministic checks; drive interactive web apps "
                 "already open in a browser through the desktop tools rather than calling "
-                "guessed backend APIs out-of-band. Verify every requirement on the persisted "
-                "deliverables before giving your final answer."
+                "guessed backend APIs out-of-band. When updating an existing file without a "
+                "new output name, update it in place. When a requested UI or service only "
+                "supports best-effort preferences for a soft constraint rather than "
+                "guaranteeing it pre-confirmation, apply the closest supported setting and "
+                "complete the requested action instead of abandoning it. Verify every "
+                "requirement on the persisted deliverables before giving your final answer."
             ),
         ]
     )
@@ -1280,9 +1284,12 @@ async def _await_with_hard_timeout(
     try:
         done, _pending = await asyncio.wait({task}, timeout=budget)
     except asyncio.CancelledError:
-        if cancel_on_timeout and not task.done():
-            task.cancel()
-            task.add_done_callback(_consume_detached_task_exception)
+        if cancel_on_timeout:
+            if not task.done():
+                task.cancel()
+                task.add_done_callback(_consume_detached_task_exception)
+            else:
+                _consume_detached_task_exception(task)
         raise
     if task in done:
         return True, task.result()
@@ -1295,6 +1302,8 @@ async def _await_with_hard_timeout(
             except asyncio.CancelledError:
                 if not task.done():
                     task.add_done_callback(_consume_detached_task_exception)
+                else:
+                    _consume_detached_task_exception(task)
                 raise
         if not task.done():
             task.add_done_callback(_consume_detached_task_exception)
@@ -2089,17 +2098,8 @@ async def run_guest_worker(
                     except asyncio.CancelledError:
                         current = asyncio.current_task()
                         if current is not None and current.cancelling() > 0:
-                            prompt_task.cancel()
-                            try:
-                                await _await_with_hard_timeout(
-                                    prompt_task,
-                                    timeout_s=cancel_drain_s,
-                                    cancel_on_timeout=True,
-                                )
-                            except (asyncio.CancelledError, Exception):
-                                pass
-                            if not prompt_task.done():
-                                prompt_task.add_done_callback(_consume_detached_task_exception)
+                            # Defer cancellation + single bounded drain to the outer
+                            # CancelledError handler so we never drain twice.
                             raise
                         # Prompt cancelled itself in response to session.abort().
                         finished = True
@@ -2120,8 +2120,6 @@ async def run_guest_worker(
                         except asyncio.CancelledError:
                             current = asyncio.current_task()
                             if current is not None and current.cancelling() > 0:
-                                if not prompt_task.done():
-                                    prompt_task.add_done_callback(_consume_detached_task_exception)
                                 raise
                             # Prompt finished cancelling after wall grace timeout.
                         except Exception:  # noqa: BLE001
@@ -2129,15 +2127,16 @@ async def run_guest_worker(
                         if not prompt_task.done():
                             prompt_task.add_done_callback(_consume_detached_task_exception)
                 except asyncio.CancelledError:
-                    prompt_task.cancel()
-                    try:
-                        await _await_with_hard_timeout(
-                            prompt_task,
-                            timeout_s=cancel_drain_s,
-                            cancel_on_timeout=True,
-                        )
-                    except (asyncio.CancelledError, Exception):
-                        pass
+                    if not prompt_task.done():
+                        prompt_task.cancel()
+                        try:
+                            await _await_with_hard_timeout(
+                                prompt_task,
+                                timeout_s=cancel_drain_s,
+                                cancel_on_timeout=True,
+                            )
+                        except (asyncio.CancelledError, Exception):
+                            pass
                     if not prompt_task.done():
                         prompt_task.add_done_callback(_consume_detached_task_exception)
                     raise
@@ -2674,24 +2673,59 @@ def _run_cli_with_bounded_loop_shutdown(
     config: GuestWorkerConfig,
     *,
     loop_shutdown_timeout_s: float = 2.0,
-) -> tuple[dict[str, Any], bool]:
+) -> tuple[dict[str, Any] | None, int | None, bool]:
     """Run ``_run_with_sigterm`` on a dedicated loop that cannot hang on wedged tasks.
 
-    Unlike ``asyncio.run`` — which unconditionally awaits every remaining
-    background task and waits up to 300s in ``shutdown_default_executor`` — this
-    helper guarantees that once ``run_guest_worker`` has durably written
-    ``outcome.json``, any orphaned uninterruptible teardown task is bounded to
-    ``loop_shutdown_timeout_s`` before returning ``(outcome, had_wedged_tasks)``.
-    When no wedged tasks remain (the standard path), full asyncgen and default
-    executor shutdown runs identically to ``asyncio.run``.
+    Mirrors ``asyncio.Runner``'s ``SIGINT`` cancellation semantics (first ``SIGINT``
+    cancels ``main_task`` so ``run_guest_worker`` runs its full bounded teardown
+    and persists ``outcome.json`` + ``events.jsonl.gz``; a second ``SIGINT``
+    raises ``KeyboardInterrupt`` immediately), while bounding orphaned-task and
+    executor teardown to ``loop_shutdown_timeout_s``.
+
+    Returns ``(outcome, signal_exit_code, had_wedged_tasks)`` so callers preserve
+    ``had_wedged_tasks`` even on ``SIGTERM`` (``143``) and ``SIGINT`` (``130``).
     """
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     had_wedged_tasks = False
-    outcome: dict[str, Any]
+    outcome: dict[str, Any] | None = None
+    signal_exit_code: int | None = None
+    interrupt_count = 0
+    installed_sigint = False
+    main_task = loop.create_task(_run_with_sigterm(config))
+
+    def _on_sigint(_signum: int, _frame: Any) -> None:
+        nonlocal interrupt_count
+        interrupt_count += 1
+        if interrupt_count == 1 and not main_task.done():
+            # Cancel main_task on the loop thread and wake the selector so
+            # run_guest_worker runs its full bounded teardown and writes
+            # outcome.json + events.jsonl.gz cleanly.
+            loop.call_soon_threadsafe(main_task.cancel)
+            return
+        raise KeyboardInterrupt()
+
+    if (
+        threading.current_thread() is threading.main_thread()
+        and hasattr(signal, "SIGINT")
+        and signal.getsignal(signal.SIGINT) is signal.default_int_handler
+    ):
+        signal.signal(signal.SIGINT, _on_sigint)
+        installed_sigint = True
+
     try:
-        outcome = loop.run_until_complete(_run_with_sigterm(config))
+        try:
+            outcome = loop.run_until_complete(main_task)
+        except asyncio.CancelledError:
+            if interrupt_count > 0 and main_task.uncancel() == 0:
+                signal_exit_code = 130
+            else:
+                signal_exit_code = 143
+        except KeyboardInterrupt:
+            signal_exit_code = 130
     finally:
+        if installed_sigint and signal.getsignal(signal.SIGINT) is _on_sigint:
+            signal.signal(signal.SIGINT, signal.default_int_handler)
         try:
             pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
             if pending:
@@ -2726,14 +2760,12 @@ def _run_cli_with_bounded_loop_shutdown(
             except Exception:  # noqa: BLE001
                 pass
             try:
-                try:
-                    shutdown_fn: Any = loop.shutdown_default_executor
-                    shutdown_coro = shutdown_fn(timeout=shutdown_slice)
-                except TypeError:
-                    shutdown_coro = loop.shutdown_default_executor()
+                # Let _await_with_hard_timeout own the timeout exclusively (no
+                # timeout= kwarg on shutdown_default_executor) so CPython 3.12's
+                # internal timeout never swallows TimeoutError into return None.
                 completed_exec, _ = loop.run_until_complete(
                     _await_with_hard_timeout(
-                        shutdown_coro,
+                        loop.shutdown_default_executor(),
                         timeout_s=shutdown_slice,
                     )
                 )
@@ -2744,7 +2776,7 @@ def _run_cli_with_bounded_loop_shutdown(
         finally:
             asyncio.set_event_loop(None)
             loop.close()
-    return outcome, had_wedged_tasks
+    return outcome, signal_exit_code, had_wedged_tasks
 
 
 def _main_with_wedged_status(argv: Sequence[str] | None = None) -> tuple[int, bool]:
@@ -2764,13 +2796,10 @@ def _main_with_wedged_status(argv: Sequence[str] | None = None) -> tuple[int, bo
         updates["warm_audit_rounds"] = int(args.warm_audit_rounds)
     if updates:
         config = config.model_copy(update=updates)
-    try:
-        outcome, had_wedged_tasks = _run_cli_with_bounded_loop_shutdown(config)
-    except asyncio.CancelledError:
-        return 143, False
-    except KeyboardInterrupt:
-        return 130, False
-    if outcome.get("status") in {"completed", "wall_timeout", "budget_cap"}:
+    outcome, signal_exit_code, had_wedged_tasks = _run_cli_with_bounded_loop_shutdown(config)
+    if signal_exit_code is not None:
+        return signal_exit_code, had_wedged_tasks
+    if outcome is not None and outcome.get("status") in {"completed", "wall_timeout", "budget_cap"}:
         return 0, had_wedged_tasks
     return 1, had_wedged_tasks
 

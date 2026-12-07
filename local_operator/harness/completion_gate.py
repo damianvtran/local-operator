@@ -43,21 +43,34 @@ MAX_AUDIT_PROMPT_TOKENS = 140
 
 # Guard for patterns whose negation can include intermediate modifiers or a
 # negated subject + auxiliary (e.g. "no remaining unsaved changes", "without
-# any remaining unsaved work", "no items were left in local storage").
+# any remaining unsaved work", "no items were left in local storage",
+# "nothing is left in local storage", "data is not left in local storage").
 _NEGATED_PREFIX_RE = re.compile(
     r"(?:\b(?:no|zero|nothing|without|not\s+any|aren't\s+any|are\s+no|is\s+no|free\s+of)\s+"
     r"(?:(?:any|remaining|other|further|lingering|pending|leftover|open)\s+)*"
-    r"|\b(?:no|zero)\s+(?:\w+\s+){1,2}(?:is|are|was|were)\s+(?:still\s+)?)$",
+    r"|\b(?:no|zero)\s+(?:\w+\s+){1,2}(?:is|are|was|were)\s+(?:still\s+)?"
+    r"|\bnothing\s+(?:is|are|was|were)\s+(?:still\s+)?"
+    r"|\b(?:is|are|was|were)\s+not\s+(?:still\s+)?)$",
+    re.IGNORECASE,
+)
+
+# Guard for passive "was/were not <verb>" or "not <verb>" statements expressing
+# intentional restraint on unrelated/other/existing/optional artifacts
+# (mirroring the active-voice guard below).
+_RESTRAINT_SUBJECT_RE = re.compile(
+    r"\b(?:unrelated|other|existing|optional)\s+(?:[\w'-]+\s+){0,3}(?:(?:is|are|was|were)\s+)?$",
     re.IGNORECASE,
 )
 
 # Broad, domain-agnostic patterns identifying places where an agent's draft
 # completion summary admits an unresolved fixable defect, unpersisted state,
-# partial edit, or skipped verification. Each entry is ``(pattern, guard_negated)``:
-# when ``guard_negated`` is True, matches immediately preceded by
-# ``_NEGATED_PREFIX_RE`` (such as "no remaining unsaved changes" or "zero
-# remaining defects") are ignored.
-_CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool], ...] = (
+# partial edit, or skipped verification. Each entry is
+# ``(pattern, guard_negated, guard_restraint)``: when ``guard_negated`` is
+# True, matches immediately preceded by ``_NEGATED_PREFIX_RE`` are ignored;
+# when ``guard_restraint`` is True, matches preceded by
+# ``_RESTRAINT_SUBJECT_RE`` (such as "unrelated files were not modified") are
+# ignored.
+_CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool], ...] = (
     # Lingering visual or rendering defects.
     (
         re.compile(
@@ -67,6 +80,7 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool], ...] = (
             re.IGNORECASE,
         ),
         False,
+        False,
     ),
     (
         re.compile(
@@ -74,6 +88,7 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool], ...] = (
             re.IGNORECASE,
         ),
         True,
+        False,
     ),
     # Stale, outdated, unchanged, or erroneous retained state/values. Requires an
     # explicit stale/negative indicator (or bleed-through "shows through") so
@@ -89,6 +104,7 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool], ...] = (
             re.IGNORECASE,
         ),
         False,
+        False,
     ),
     (
         re.compile(
@@ -96,6 +112,7 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool], ...] = (
             re.IGNORECASE,
         ),
         True,
+        False,
     ),
     (
         re.compile(
@@ -105,8 +122,10 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool], ...] = (
             re.IGNORECASE,
         ),
         False,
+        False,
     ),
-    # Passive admission that a target item was/were not updated or verified.
+    # Passive admission that a target item was/were not updated or verified
+    # (guarded against intentional restraint on unrelated/other/existing items).
     (
         re.compile(
             r"\b(?:was|were)\s+not\s+"
@@ -115,6 +134,7 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool], ...] = (
             re.IGNORECASE,
         ),
         False,
+        True,
     ),
     # State left only in volatile/browser/local storage instead of persisted output.
     (
@@ -123,6 +143,7 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool], ...] = (
             re.IGNORECASE,
         ),
         True,
+        False,
     ),
     # Explicitly skipped or failed edits/actions (excluding intentional restraint
     # on unrelated/other/existing artifacts).
@@ -137,6 +158,7 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool], ...] = (
             re.IGNORECASE,
         ),
         False,
+        False,
     ),
     (
         re.compile(
@@ -144,6 +166,7 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool], ...] = (
             r"(?!unrelated\b|optional\b|already[- ]done\b)\w+\b",
             re.IGNORECASE,
         ),
+        False,
         False,
     ),
     # Changes that failed to propagate or appear.
@@ -153,6 +176,7 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool], ...] = (
             r"(?:show\s+up|appear|render|reflect|update|save|persist|take\s+effect|apply|reload)\b",
             re.IGNORECASE,
         ),
+        False,
         False,
     ),
     # Deliberately abandoned defects ("left it alone", "left them unfixed").
@@ -164,15 +188,18 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool], ...] = (
             re.IGNORECASE,
         ),
         False,
+        False,
     ),
     # Unpersisted / unsaved / unverified state (guarded against negated prefixes
-    # like "no remaining unsaved changes" or "without any unsaved edits").
+    # like "no remaining unsaved changes" or "without any unsaved edits", and
+    # against intentional restraint like "other slides were not updated").
     (
         re.compile(
             r"\b(?:not\s+(?:persisted|saved|committed|applied|written|synced|updated|"
             r"verified|checked|reflected)|unpersisted|unsaved)\b",
             re.IGNORECASE,
         ),
+        True,
         True,
     ),
     # Partial completion / partial trimming.
@@ -184,6 +211,7 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool], ...] = (
             re.IGNORECASE,
         ),
         False,
+        False,
     ),
     # Partial property update ("only their labels changed", "only the title updated").
     (
@@ -191,6 +219,7 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool], ...] = (
             r"\bonly\s+(?:their|its|the)\s+\w+\s+(?:changed|updated|(?:was|were)\s+updated)\b",
             re.IGNORECASE,
         ),
+        False,
         False,
     ),
     # Skipped verification or inspection ("didn't verify", "did not scroll", "didn't compare").
@@ -203,6 +232,7 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool], ...] = (
             re.IGNORECASE,
         ),
         False,
+        False,
     ),
     # Explicit "I never <action>" omission ("I never opened", "I also never verified").
     (
@@ -213,6 +243,7 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool], ...] = (
             re.IGNORECASE,
         ),
         False,
+        False,
     ),
     # Explicit caveat or remaining defect callouts.
     (
@@ -222,12 +253,14 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool], ...] = (
             re.IGNORECASE,
         ),
         True,
+        False,
     ),
     (
         re.compile(
             r"\b(?:one\s+(?:minor\s+)?caveat|caveat\s*:)",
             re.IGNORECASE,
         ),
+        False,
         False,
     ),
 )
@@ -247,11 +280,13 @@ def detect_self_reported_caveats(text: str) -> list[str]:
     # typographic quotes never defeat matching.
     normalized = _WHITESPACE_RE.sub(" ", text.replace("\u2019", "'").replace("\u2018", "'")).strip()
     matches: list[tuple[int, int, str]] = []
-    for pattern, guard_negated in _CAVEAT_PATTERNS:
+    for pattern, guard_negated, guard_restraint in _CAVEAT_PATTERNS:
         for match in pattern.finditer(normalized):
-            if guard_negated:
-                prefix = normalized[max(0, match.start() - 40) : match.start()]
-                if _NEGATED_PREFIX_RE.search(prefix) is not None:
+            if guard_negated or guard_restraint:
+                prefix = normalized[max(0, match.start() - 48) : match.start()]
+                if guard_negated and _NEGATED_PREFIX_RE.search(prefix) is not None:
+                    continue
+                if guard_restraint and _RESTRAINT_SUBJECT_RE.search(prefix) is not None:
                     continue
             phrase = match.group(0).strip().lower()
             if phrase:
