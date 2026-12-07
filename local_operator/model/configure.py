@@ -6012,20 +6012,21 @@ class SessionStreamFn:
         errands and other auxiliary purposes do not refresh this conversation's
         prefix.
         """
-        previously_latched = self._had_long_gap
+        previously_latched = bool(getattr(self, "_had_long_gap", False))
         if request.purpose != "turn" or request.isolated:
-            return (self._had_long_gap, False, previously_latched)
+            return (previously_latched, False, previously_latched)
         from local_operator.providers.anthropic_cache_ttl import (
             AUTOMATION_LONG_GAP_1H_THRESHOLD_S,
         )
 
         now = time.monotonic()
-        previous, self._last_turn_started = self._last_turn_started, now
+        previous = getattr(self, "_last_turn_started", None)
+        self._last_turn_started = now
         gap_was_long = previous is not None and now - previous >= AUTOMATION_LONG_GAP_1H_THRESHOLD_S
         if gap_was_long:
             self._had_long_gap = True
             self._warm_5m_streak = 0
-        return (self._had_long_gap, gap_was_long, previously_latched)
+        return (bool(getattr(self, "_had_long_gap", False)), gap_was_long, previously_latched)
 
     def _observe_turn_gap(self, request: ChatRequest) -> bool:
         """Record a turn request's start; whether a long start-to-start gap is active."""
@@ -8856,6 +8857,7 @@ class SessionStreamFn:
                 # early (paying the 1h premium, never losing a cache), and the
                 # prefix's write already started ageing at the first attempt.
                 self._had_long_call = True
+            last_turn_started = getattr(self, "_last_turn_started", None)
             if (
                 ok
                 and outcome != "incomplete"
@@ -8864,7 +8866,7 @@ class SessionStreamFn:
                 and not usage_estimated
                 and final_usage is not None
                 and _is_warm_keepalive_cache_hit(final_usage, request.model.provider)
-                and (self._last_turn_started is None or started_at > self._last_turn_started)
+                and (last_turn_started is None or started_at > last_turn_started)
             ):
                 # A completed, non-isolated keep-alive with a provider-reported
                 # warm cache hit (>= 50% of prompt context read from cache,
@@ -8894,17 +8896,23 @@ class SessionStreamFn:
                         update_automation_long_gap,
                     )
 
-                    configured_min = _anthropic_cache_ttl_1h_min_context_tokens(self._settings)
+                    # Bare ``SessionStreamFn.__new__`` test stubs omit ``__init__``
+                    # attributes such as ``_settings`` / ``_had_long_gap`` /
+                    # ``_warm_5m_streak``; read defensively so recorder tests
+                    # exercising ``_record_stream`` directly never raise.
+                    configured_min = _anthropic_cache_ttl_1h_min_context_tokens(
+                        getattr(self, "_settings", None)
+                    )
                     min_context = (
                         configured_min
                         if configured_min > 0
                         else AUTOMATION_LONG_GAP_MIN_CONTEXT_TOKENS
                     )
                     self._had_long_gap, self._warm_5m_streak = update_automation_long_gap(
-                        had_long_gap=self._had_long_gap,
+                        had_long_gap=bool(getattr(self, "_had_long_gap", False)),
                         previously_latched=previously_latched_long_gap,
                         gap_was_long=gap_was_long,
-                        warm_5m_streak=self._warm_5m_streak,
+                        warm_5m_streak=int(getattr(self, "_warm_5m_streak", 0)),
                         prompt_tokens=prompt_tokens,
                         cache_read_tokens=int(final_usage.cache_read_tokens or 0),
                         warm_cache_hit=_is_warm_keepalive_cache_hit(
