@@ -221,7 +221,11 @@ def test_an_idle_flood_from_one_source_cannot_starve_a_member_dial_from_another(
 
         member = _connect(host, port, source=SECOND_SOURCE)
         link, reason = server_b.dial(
-            record.network_id, host=f"{host}:{port}", epoch=record.epoch, connected=member
+            record.network_id,
+            host=f"{host}:{port}",
+            epoch=record.epoch,
+            connected=member,
+            expected_device=server_a.identity.device_id,
         )
         assert link is not None, f"a member dial from a second source was starved: {reason}"
         reply = link.request({"op": "net_catalog", "req": 7, "locality": "remote"})
@@ -290,7 +294,11 @@ def test_a_member_whose_first_byte_is_late_but_inside_the_deadline_still_links(
     member = _connect(host, port, source=SECOND_SOURCE)
     time.sleep(1.0)
     link, reason = server_b.dial(
-        record.network_id, host=f"{host}:{port}", epoch=record.epoch, connected=member
+        record.network_id,
+        host=f"{host}:{port}",
+        epoch=record.epoch,
+        connected=member,
+        expected_device=server_a.identity.device_id,
     )
     assert link is not None, f"a late-first-byte member was cut: {reason}"
     assert not _refusals(server_a, "first_byte_timeout")
@@ -327,7 +335,12 @@ def test_an_established_link_is_unaffected_by_a_later_flood_from_its_own_address
     two_relays = request.getfixturevalue("devices")
     server_a, server_b, host, port = two_relays
     record, _host, _port = _pair(two_relays, monkeypatch)
-    link, reason = server_b.dial(record.network_id, host=f"{host}:{port}", epoch=record.epoch)
+    link, reason = server_b.dial(
+        record.network_id,
+        host=f"{host}:{port}",
+        epoch=record.epoch,
+        expected_device=server_a.identity.device_id,
+    )
     assert link is not None, reason
     flood = [_connect(host, port) for _ in range(20)]
     try:

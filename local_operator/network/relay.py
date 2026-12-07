@@ -19566,7 +19566,7 @@ def _not_implemented(op: str, owner: str) -> Any:
     )
 
 
-def _close_quietly(sock: socket.socket) -> None:
+def _close_quietly(sock: socket.socket | ws.WebSocketPeerSocket) -> None:
     try:
         sock.close()
     except OSError:
