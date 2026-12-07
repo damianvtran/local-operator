@@ -3201,7 +3201,17 @@ class AgentLoop:
         if config.drain_steering_on_open:
             if config.get_steering_messages is not None:
                 pending.extend(await config.get_steering_messages())
-            if not pending and not initial_messages:
+            if (
+                not pending
+                and not initial_messages
+                # Empty because the host de-duplicated a held row the model has
+                # not answered: the context already carries it, so the run
+                # continues on that context instead of retiring.
+                and not (
+                    config.opening_drain_held_input is not None
+                    and config.opening_drain_held_input()
+                )
+            ):
                 return
         signal, deadline_task = self._wire_deadline(config, signal)
         new_messages: list[AgentMessage] = []

@@ -26,6 +26,7 @@ import pytest
 from local_operator.harness.message_types import PEER_MESSAGE_MESSAGE_TYPE
 from local_operator.harness.types import (
     AgentEndEvent,
+    AgentStartEvent,
     StreamEndEvent,
     StreamEvent,
     StreamTextDelta,
@@ -277,5 +278,142 @@ async def test_held_but_unanswered_row_handed_as_input_still_gets_its_turn(tmp_p
         assert _count(stream.requests[0], CANARY) == 1
         assert _in_context(session, PEER_ID) == 1
         assert _rows(session, PEER_ID) == 1
+    finally:
+        await session.dispose()
+
+
+# -- agent review round 1 (PR #4937): the held-but-UNANSWERED branch ----------
+
+
+def _spy_notify(session) -> list[dict[str, Any]]:
+    """Record each run's attribution as ``_finalize_attention_notify`` reads it."""
+    seen: list[dict[str, Any]] = []
+    original = session._finalize_attention_notify
+
+    def spy(event):
+        triggers = sorted(session._run_triggers)
+        input_types = sorted(session._run_input_types)
+        notify = original(event)
+        seen.append({"notify": notify, "triggers": triggers, "input_types": input_types})
+        return notify
+
+    session._finalize_attention_notify = spy
+    return seen
+
+
+async def _cut_off_peer_turn(tmp_path) -> None:
+    first = BlockingStream()
+    a = make_session(tmp_path, first)
+    await a.receive_peer_message(
+        CANARY + " please review", mode="mailbox", wake=True, message_id=PEER_ID
+    )
+    for _ in range(200):
+        await asyncio.sleep(0.01)
+        if first.requests:
+            break
+    assert len(first.requests) == 1
+    await a.dispose()  # cut off mid-request: the model never answered
+
+
+@pytest.mark.asyncio
+async def test_successor_answering_replayed_peer_row_keeps_peer_attribution(tmp_path):
+    """MAJOR-1: the run kept alive for a held, unanswered peer row is a
+    peer-only run -- same triggers as a fresh peer row, and it does not notify."""
+    await _cut_off_peer_turn(tmp_path)
+    second = RepeatingStream([_answer()])
+    b = make_session(tmp_path, second)
+    seen = _spy_notify(b)
+    try:
+        replayed = next(m for m in b._context.messages if m.id == PEER_ID)
+        await b._prompt_messages([replayed], carried_prompt=True, opener="peer_wake")
+        await _settle(b)
+        assert len(second.requests) == 1
+        assert _count(second.requests[0], CANARY) == 1
+        assert _in_context(b, PEER_ID) == 1
+        assert seen == [
+            {"notify": False, "triggers": ["internal"], "input_types": [PEER_MESSAGE_MESSAGE_TYPE]}
+        ]
+        assert b._run_untrusted_input is True
+        # The row counts as the run's input; ``held_count`` says the context
+        # already held it. Integers only -- never content.
+        row = _opener_rows(b)[-1]
+        assert (row["opener"], row["input_count"], row["held_count"]) == ("peer_wake", 1, 1)
+        assert CANARY not in json.dumps(row)
+    finally:
+        await b.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("door", ["prompt_messages", "steering_wake"])
+async def test_unanswered_held_row_gets_its_turn_through_both_doors(tmp_path, door):
+    """MINOR-1: both seams apply one rule -- an unanswered held row keeps its
+    turn (one request, carried once); only answered rows skip."""
+    stream = RepeatingStream([_answer()])
+    session = make_session(tmp_path, stream)
+    seen = _spy_notify(session)
+    try:
+        await session.receive_peer_message(
+            CANARY + " noted", mode="mailbox", wake=False, message_id=PEER_ID
+        )
+        assert stream.requests == []
+        held = next(m for m in session._context.messages if m.id == PEER_ID)
+        if door == "prompt_messages":
+            await session._prompt_messages([held], carried_prompt=True, opener="peer_wake")
+        else:
+            session._steering_queue.put_nowait(held)
+            session._ensure_steering_wake()
+        await _settle(session)
+        assert len(stream.requests) == 1
+        assert _count(stream.requests[0], CANARY) == 1
+        assert _in_context(session, PEER_ID) == 1
+        assert _rows(session, PEER_ID) == 1
+        assert [(s["notify"], s["triggers"]) for s in seen] == [(False, ["internal"])]
+        # Now answered: the same hand-off through either door spends nothing.
+        if door == "prompt_messages":
+            await session._prompt_messages([held], carried_prompt=True, opener="peer_wake")
+        else:
+            session._steering_queue.put_nowait(held)
+            session._ensure_steering_wake()
+        await _settle(session)
+        assert len(stream.requests) == 1
+        assert _in_context(session, PEER_ID) == 1
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_typed_prompt_with_answered_id_resolves_admission_and_runs_visibly(tmp_path):
+    """MINOR-2/3: a typed prompt whose id the context already holds (answered)
+    resolves its producer's ``admitted`` future and never vanishes silently:
+    the turn runs on the existing context, with its start/end pair."""
+    stream = RepeatingStream([_answer()])
+    session = make_session(tmp_path, stream)
+    events: list[Any] = []
+    session.subscribe(events.append)
+    try:
+        await session.prompt("TYPED-CANARY once", message_id="dup-1")
+        await _settle(session)
+        assert len(stream.requests) == 1
+        starts = sum(isinstance(e, AgentStartEvent) for e in events)
+        ends = sum(isinstance(e, AgentEndEvent) for e in events)
+        admitted: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        await asyncio.wait_for(
+            session.prompt(
+                "TYPED-CANARY once",
+                message_id="dup-1",
+                producer_command_id="cmd-dup",
+                admitted=admitted,
+            ),
+            timeout=10,
+        )
+        await _settle(session)
+        assert admitted.done() and admitted.exception() is None
+        assert sum(isinstance(e, AgentStartEvent) for e in events) == starts + 1
+        assert sum(isinstance(e, AgentEndEvent) for e in events) == ends + 1
+        # It ran on the context that already holds the row: one copy, one row.
+        assert len(stream.requests) == 2
+        assert _count(stream.requests[1], "TYPED-CANARY") == 1
+        assert _in_context(session, "dup-1") == 1
+        assert _rows(session, "dup-1") == 1
     finally:
         await session.dispose()

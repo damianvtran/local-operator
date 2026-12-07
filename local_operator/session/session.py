@@ -71,7 +71,7 @@ from dataclasses import field as dataclass_field
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import TYPE_CHECKING, AbstractSet, Any, Literal, TypedDict, cast
+from typing import TYPE_CHECKING, AbstractSet, Any, Literal, NamedTuple, TypedDict, cast
 
 from local_operator.asks.surfaces import PROFILE_CONSENT_SURFACES
 from local_operator.compaction.carry import (
@@ -1101,6 +1101,34 @@ _UNANSWERED_STOP_REASONS = frozenset({"aborted", "error"})
 def _turn_opener(opener: str | None) -> str:
     """Clamp a caller-supplied opener onto :data:`TURN_OPENERS`."""
     return opener if opener in TURN_OPENERS else "other"
+
+
+class _HeldInputSplit(NamedTuple):
+    """What :meth:`Session._drop_already_held_input` did with one batch of input.
+
+    ``kept`` goes to the loop. ``unanswered`` and ``answered`` were both
+    dropped as input because the live context already holds them, and they
+    differ in what the run owes them. A held-but-UNANSWERED row is still this
+    run's input: the run exists to answer it, so it is noted (trigger, input
+    type, untrusted flag) and counted exactly like a fresh row, and only the
+    hand-off is suppressed (agent review round 1, MAJOR-1: noting nothing made a
+    peer-only run notify the operator). An ANSWERED row caused nothing new.
+    """
+
+    kept: list[AgentMessage]
+    unanswered: list[AgentMessage]
+    answered: list[AgentMessage]
+
+    @property
+    def retire_if_idle(self) -> bool:
+        """True when the batch was ONLY rows the model already answered."""
+        return bool(self.answered) and not self.kept and not self.unanswered
+
+    def holds(self, message_id: str | None) -> bool:
+        """Whether ``message_id`` was dropped (answered or not)."""
+        return message_id is not None and any(
+            m.id == message_id for m in (*self.unanswered, *self.answered)
+        )
 
 
 #: How many admitted operator messages the ask card's context line can count
@@ -4846,6 +4874,10 @@ class Session:
         #: (a continuation/correction ``_run_turn`` relabels it). Read only by
         #: the already-held-input WARNING, so the next re-feed names its caller.
         self._turn_opener: str = "other"
+        #: Set when a steering drain dropped a held row the model has NOT yet
+        #: answered; reset at each ``_run_turn``. Read by the loop's opening
+        #: drain (``_opening_drain_held_input``) so such a run keeps its call.
+        self._steering_held_unanswered: bool = False
         self._run_notify_requested: bool = False
         #: Set when THIS run posted an inbox item through ``notify`` (any
         #: priority; ``docs/design/notifications-inbox.md`` §3.4). Reset with
@@ -25200,8 +25232,16 @@ class Session:
         # at the choke point every opened run passes, BEFORE the inputs are
         # noted as this run's triggers: a re-fed row must not label (or notify
         # for) a run it did not cause. See ``_drop_already_held_input``.
-        initial, retire_if_idle = self._drop_already_held_input(initial, seam="turn_open")
-        if retire_if_idle and opened_body is None:
+        held = self._drop_already_held_input(initial, seam="turn_open")
+        initial = held.kept
+        self._resolve_admitted_for_held(held, admitted, admitted_id)
+        # A row the model already answered retires the run ONLY when nobody is
+        # waiting on it (``may_drop``). A typed prompt must run or be VISIBLY
+        # interrupted, never vanish (agent review round 1, MINOR-3), so a
+        # ``may_drop=False`` run keeps its turn on the existing context and its
+        # dropped rows are what it answers.
+        retire = held.retire_if_idle and opened_body is None and may_drop
+        if retire:
             # Opened ONLY to re-present an answered row: run the same silent
             # retire an empty steering wake takes. The loop's opening drain
             # still takes anything genuinely queued (and then runs on it);
@@ -25209,7 +25249,14 @@ class Session:
             # provider request is spent. A body-carrying run keeps its turn:
             # its input rides the request transform, not ``initial``.
             drain_steering_on_open = True
-        for message in initial:
+        # The run's inputs for attribution: what it hands the loop PLUS the
+        # held rows it exists to answer. A held-unanswered row is noted like a
+        # fresh one (MAJOR-1: else a peer-only run had no trigger and notified
+        # the operator); an answered row only when it alone keeps the run.
+        presented = [*held.unanswered]
+        if not retire and not initial and not held.unanswered:
+            presented.extend(held.answered)
+        for message in (*initial, *presented):
             self._note_run_input(message)
         # Cleared at the head of EVERY turn, alongside the outcome, so a cause
         # noted for a previous turn cannot label this one: the end event that
@@ -25238,7 +25285,11 @@ class Session:
                 # their content. The live re-feed defect could not be traced
                 # because this row named no caller.
                 "opener": self._turn_opener,
-                "input_count": len(initial),
+                # ``input_count`` counts every input the run answers;
+                # ``held_count`` is how many of them the live context already
+                # held (dropped as hand-off, still this run's input).
+                "input_count": len(initial) + len(presented),
+                "held_count": len(presented),
             },
         )
         if not initial:
@@ -26199,9 +26250,15 @@ class Session:
         # not pass through it (continuation, quiet-refusal correction): a row
         # the live context already holds is never extended into it again. A
         # no-op for pipeline runs, which arrive already filtered.
-        initial, retire_if_idle = self._drop_already_held_input(initial, seam="turn_open")
-        if retire_if_idle and opened_body is None:
+        held = self._drop_already_held_input(initial, seam="turn_open")
+        initial = held.kept
+        self._resolve_admitted_for_held(held, admitted, admitted_id)
+        if held.retire_if_idle and opened_body is None and may_drop:
             drain_steering_on_open = True
+        # Reset per run: set by the OPENING drain when it dropped a held row the
+        # model has not answered, which keeps the run alive (see
+        # ``_opening_drain_held_input``).
+        self._steering_held_unanswered = False
         # A turn is really running, so any run of drops has ended; the next one
         # earns a fresh notice.
         self._pre_aborted_drops = 0
@@ -26737,6 +26794,7 @@ class Session:
                 # paid no-op call (see ``_ensure_steering_wake`` and the loop's
                 # opening-drain comment).
                 drain_steering_on_open=drain_steering_on_open,
+                opening_drain_held_input=self._opening_drain_held_input,
                 # A body-carrying turn also stops at the next safe boundary
                 # when a person is waiting AND another model call is coming:
                 # their words are held off this turn (``_drain_steering``) and
@@ -31976,9 +32034,36 @@ class Session:
         except Exception:  # noqa: BLE001 - a stale spool row is deduped at replay
             logger.warning("could not drop the spooled copy of steer %s", command_id, exc_info=True)
 
+    def _opening_drain_held_input(self) -> bool:
+        """The loop's opening-drain question: did it drop held, UNANSWERED input?
+
+        An opening drain that returns nothing normally retires its run. When it
+        returned nothing only because a held row was de-duplicated, the run
+        exists to answer that row: it must continue on the context that already
+        carries it (one request), exactly as the turn-opening door does.
+        """
+        return self._steering_held_unanswered
+
+    @staticmethod
+    def _resolve_admitted_for_held(
+        held: _HeldInputSplit,
+        admitted: asyncio.Future[None] | None,
+        admitted_id: str | None,
+    ) -> None:
+        """Resolve a producer's admission future when its row was dropped as held.
+
+        The append loop resolves ``admitted`` only for rows it walks; a row the
+        live context already holds never reaches it, and the producer awaited
+        forever (agent review round 1, MINOR-2; ``TuiSessionHandle.prompt``
+        awaits with no timeout). The row is DURABLE -- that is what made it
+        droppable -- which is exactly the producer's admission contract.
+        """
+        if admitted is not None and not admitted.done() and held.holds(admitted_id):
+            admitted.set_result(None)
+
     def _drop_already_held_input(
         self, messages: list[AgentMessage], *, seam: str
-    ) -> tuple[list[AgentMessage], bool]:
+    ) -> _HeldInputSplit:
         """Remove turn input the live context already holds; say if it was all answered.
 
         THE INVARIANT: a message that is already DURABLE and already in
@@ -31996,18 +32081,19 @@ class Session:
         caller that legitimately re-presents a row (the bridge card fallback,
         held job results) moves it OUT of the context first, so it passes.
 
-        Returns ``(kept, retire_if_idle)``. ``retire_if_idle`` is True only when
-        something was dropped, nothing was kept, and every dropped row is
+        Returns a :class:`_HeldInputSplit`. Its ``retire_if_idle`` is True only
+        when something was dropped, nothing was kept, and every dropped row is
         already ANSWERED -- a completed assistant message follows it in the
         context, so the model has seen it and replied (a quiet ``no_reply`` is
         such a reply; an ``aborted``/``error`` stub left by a cut-off is not).
         A row that is held but unanswered (a record-only delivery, a
         successor's replay of a row whose turn was cut off) is still dropped as
         input -- the next request carries it once from the context -- but the
-        run keeps its model call, or the model would never answer it.
+        run keeps its model call and notes the row as its input, or the model
+        would never answer it. Every seam applies this same rule.
         """
         if not messages:
-            return messages, False
+            return _HeldInputSplit(messages, [], [])
         history = self._context.messages
         position: dict[str, int] = {}
         last_assistant = -1
@@ -32019,16 +32105,15 @@ class Session:
             ):
                 last_assistant = index
         kept: list[AgentMessage] = []
-        dropped = 0
-        unanswered = False
+        unanswered: list[AgentMessage] = []
+        answered_rows: list[AgentMessage] = []
         for message in messages:
             index = position.get(message.id)
             if index is None or not self._transcript.has_entry(message.id):
                 kept.append(message)
                 continue
             answered = last_assistant > index
-            dropped += 1
-            unanswered = unanswered or not answered
+            (answered_rows if answered else unanswered).append(message)
             # Names the caller, the id and the type -- never the body.
             logger.warning(
                 "turn input %s (%s) is already in live context (%s); not handing it"
@@ -32039,9 +32124,9 @@ class Session:
                 self._turn_opener,
                 seam,
             )
-        if not dropped:
-            return messages, False
-        return kept, not kept and not unanswered
+        if not unanswered and not answered_rows:
+            return _HeldInputSplit(messages, [], [])
+        return _HeldInputSplit(kept, unanswered, answered_rows)
 
     async def _drain_steering(self) -> list[AgentMessage]:
         """Consume the steering queue. Steering messages are real injected
@@ -32109,11 +32194,17 @@ class Session:
                 # Durable AND already in live context: consumed, not returned
                 # (see ``_drop_already_held_input``). Returning it made the loop
                 # extend the context with a second copy and buy a call for it.
-                # Unlike a turn opening, a drain never keeps a held row alive
-                # for an unanswered reason: the context already carries it on
-                # the next request, which is the record-only contract.
-                if self._drop_already_held_input([message], seam="steering_drain")[0]:
+                # THE SAME RULE AS THE TURN-OPENING DOOR (agent review round 1,
+                # MINOR-1): a held row the model has NOT answered is still this
+                # run's input -- noted for attribution, and flagged so an
+                # opening drain keeps its run (``_opening_drain_held_input``)
+                # instead of retiring with the row unanswered.
+                held = self._drop_already_held_input([message], seam="steering_drain")
+                if held.kept:
                     messages.append(message)
+                elif held.unanswered:
+                    self._steering_held_unanswered = True
+                    self._note_run_input(message)
                 continue
             try:
                 message = await self._append_injected_message(
