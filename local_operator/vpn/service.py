@@ -24,13 +24,43 @@ from pathlib import Path
 from typing import Any
 
 from local_operator.paths import config_dir as default_config_dir
-from local_operator.vpn.coordinator import VpnCoordinator, build_coordinator
+from local_operator.vpn.coordinator import (
+    ProbeReport,
+    VpnCoordinator,
+    build_coordinator,
+)
 from local_operator.vpn.settings import VpnSettings, build_requirements
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_POLL_INTERVAL_S: float = 30.0
 DEFAULT_AUTH_TIMEOUT_S: float = 35.0
+
+
+def _log_state_key(rep: ProbeReport) -> tuple[str, str, str | None]:
+    """Return a stable log-dedup key preserving meaningful deferral transitions.
+
+    Adapter errors carry stable, sanitized diagnoses; disconnected deferrals
+    collapse varying numeric fields (like idle seconds) into fixed categories
+    so transitions such as ``focus_deferred -> peer_busy`` still log without
+    poll-by-poll log spam.
+    """
+    detail_key: str | None = None
+    if rep.verdict == "error":
+        detail_key = rep.detail
+    elif rep.verdict == "disconnected":
+        detail = rep.detail or ""
+        if "unable to read macOS idle time" in detail:
+            detail_key = "idle_unknown"
+        elif detail.startswith("Deferred reconnect to avoid browser focus theft"):
+            detail_key = "focus_deferred"
+        elif detail.startswith("Deferred reconnect while another VPN profile"):
+            detail_key = "peer_busy"
+        elif detail.startswith("Cancelled orphaned WaitingForIdentity"):
+            detail_key = "cancelled_orphaned_identity"
+        elif "; retrying automatically" in detail:
+            detail_key = "retry_scheduled"
+    return (rep.verdict, rep.vendor_status, detail_key)
 
 
 def _start_caffeinate() -> subprocess.Popen[bytes] | None:
@@ -139,13 +169,7 @@ def run_service(
                     peer_profiles=peer_profiles,
                 )
                 coord.check_pre_expiry_warning(req, rep)
-                # Adapter errors carry stable, sanitized diagnoses. Other
-                # details can vary on each poll (e.g. time since last input).
-                state = (
-                    rep.verdict,
-                    rep.vendor_status,
-                    rep.detail if rep.verdict == "error" else None,
-                )
+                state = _log_state_key(rep)
                 current_states[req.name] = state
                 if previous_states.get(req.name) != state:
                     logger.info(

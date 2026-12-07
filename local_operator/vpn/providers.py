@@ -50,6 +50,7 @@ INTERNAL_ERROR_MESSAGES: dict[str, str] = {
     "cli_timeout": "AWS VPN Client CLI timed out",
     "invalid_json": "AWS VPN Client returned invalid JSON",
     "cli_failed": "AWS VPN Client CLI returned an error",
+    "not_waiting_for_identity": "AWS VPN Client profile is not waiting for identity",
 }
 
 #: Verified AWS VPN Client 6.3.3 ``MSG_*`` error keys -> allowlisted codes.
@@ -457,6 +458,35 @@ class AwsVpnClientAdapter:
         data = res.get("data")
         status = _sanitize_status(data.get("status")) if isinstance(data, dict) else "Unknown"
         return {"ok": True, "status": status}
+
+    def cancel_waiting_for_identity(self, profile_name: str) -> dict[str, Any]:
+        """Cancel a stranded ``WaitingForIdentity`` attempt after re-checking live state.
+
+        SAFETY INVARIANT: Re-observes the profile first and refuses to invoke
+        ``disconnect`` unless the fresh vendor status is strictly
+        ``WaitingForIdentity``. Never disconnects ``Connected``, ``Connecting``,
+        ``Reconnecting``, or unknown/errored tunnels.
+        """
+        obs = self.observe(profile_name)
+        live_status = str(obs.get("status", "Unknown"))
+        if live_status != "WaitingForIdentity":
+            return {
+                "ok": False,
+                "error_code": "not_waiting_for_identity",
+                "error": INTERNAL_ERROR_MESSAGES["not_waiting_for_identity"],
+                "status": live_status,
+            }
+        res = self._run_json(
+            ["disconnect", "--profile-name", profile_name],
+            timeout_s=15.0,
+        )
+        if not res["ok"]:
+            return {
+                "ok": False,
+                "error_code": res.get("error_code", "cli_failed"),
+                "error": res.get("error", INTERNAL_ERROR_MESSAGES["cli_failed"]),
+            }
+        return {"ok": True}
 
 
 class TailscaleAdapter:
