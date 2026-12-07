@@ -11,16 +11,19 @@ Key properties:
   hints, or evaluator dependencies.
 * **Native + GUI hybrid surface.** Pins ``SessionSpec.tools`` to the native
   local execution surface (``read``, ``write``, ``edit``, ``glob``, ``grep``,
-  ``bash``, ``eval``, ``todo``) plus the declared ``desktop`` MCP tools from
+  ``bash``, ``eval``) plus the declared ``desktop`` MCP tools from
   :mod:`local_operator.evaluation.desktop_mcp`, excluding host-only,
-  delegation/polling, multi-agent-catalog, and interactive-only tools.
-* **Spend & wall-time guardrails.** Enforces ``wall_s`` via ``session.abort``
-  and optional ``max_usd`` via :class:`CappedAllowance` + ``RequestAdmission``.
-* **Native completion verification.** Runs up to ``verifier_rounds`` (0..2)
-  fresh-context :meth:`Session.verify_completion` checks with visual evidence,
-  challenging the same session via :func:`build_verdict_challenge` on
-  ``FAIL`` verdicts and (when ``verifier_challenge_on_inconclusive`` is true)
-  on ``INCONCLUSIVE`` verdicts.
+  delegation/polling, multi-agent-catalog, headless-overhead (``todo``), and
+  interactive-only tools.
+* **Spend & wall-time guardrails.** Enforces ``wall_s`` via soft wrap-up
+  steering, ``session.abort``, and bounded teardown timeouts, and optional
+  ``max_usd`` via :class:`CappedAllowance` + ``RequestAdmission``.
+* **Completion assurance.** Supports warm-cache in-session adversarial audits
+  (``warm_audit_rounds`` 0..2, running automatically when ``verifier_rounds == 0``)
+  and cold fresh-context :meth:`Session.verify_completion` checks
+  (``verifier_rounds`` 0..2) with visual evidence, challenging the same session
+  via :func:`build_verdict_challenge` on ``FAIL`` verdicts and (when
+  ``verifier_challenge_on_inconclusive`` is true) on ``INCONCLUSIVE`` verdicts.
 * **Secret hygiene.** Reads only the named ``api_key_env`` variable, scrubs
   credential values from every persisted artifact (``events.jsonl.gz``,
   ``outcome.json``, ``verifier/*.jsonl``), and removes sensitive auth files on
@@ -41,6 +44,7 @@ import os
 import re
 import signal
 import sys
+import threading
 import time
 import urllib.parse
 import uuid
@@ -83,6 +87,11 @@ from local_operator.evaluation.desktop_mcp import (
     validate_service_prefix,
 )
 from local_operator.evaluation.receipts import CappedAllowance
+from local_operator.harness.completion_gate import (
+    build_warm_completion_audit_prompt,
+    detect_self_reported_caveats,
+    should_run_warm_completion_audit,
+)
 from local_operator.harness.request_admission import (
     RequestAdmissionRefused,
     ScopedRequestBudget,
@@ -95,6 +104,7 @@ from local_operator.harness.types import (
     ImageContent,
     MessageEndEvent,
     TextContent,
+    ToolExecutionEndEvent,
     ToolResult,
 )
 from local_operator.harness.verifier import (
@@ -137,9 +147,10 @@ from local_operator.tools.shell_env import (
 #: ``task``, ``jobs``, ``wait``, ``agent``, ``hub``, ``team``,
 #: ``web_search``, ``web_read``, ``web_fetch``, ``browser``, ``bridge``,
 #: ``network``, ``sessions``, ``send``, ``wake``, ``monitor``, ``notify``,
-#: ``ask``, and ``ask_withdraw``. Persistent daemons use
-#: ``mcp__desktop_start_service`` and long commands run synchronously via
-#: ``bash(timeout=...)``.
+#: ``ask``, ``ask_withdraw``, and ``todo`` (pruned on autonomous single-task
+#: headless runs to avoid wasted checklist turns and turn-1 schema tokens).
+#: Persistent daemons use ``mcp__desktop_start_service`` and long commands run
+#: synchronously via ``bash(timeout=...)``.
 GUEST_WORKER_NATIVE_TOOLS: tuple[str, ...] = (
     "read",
     "write",
@@ -148,7 +159,6 @@ GUEST_WORKER_NATIVE_TOOLS: tuple[str, ...] = (
     "grep",
     "bash",
     "eval",
-    "todo",
 )
 
 #: Per-server MCP client request timeout (milliseconds). Sized above the 300 s
@@ -173,6 +183,25 @@ _DEDICATED_VM_MEMORY_PHYSICAL_CAP_FRACTION = 0.75
 
 #: Bounded shutdown timeout when draining owned child/subagent work at exit.
 DEFAULT_SHUTDOWN_TIMEOUT_S = 30.0
+
+#: Grace window (seconds) after ``wall_s`` fires ``session.abort(...)`` before
+#: force-cancelling a wedged ``session.prompt(...)`` task.
+WALL_ABORT_GRACE_S = 30.0
+
+#: Explicit per-step timeout (seconds) for exit teardown (``shutdown_owned_work``,
+#: ``context.__aexit__``, and bounded screenshot capture) so a hung MCP server
+#: or X11 display never stalls a wall-timeout exit past host kill thresholds.
+TEARDOWN_STEP_TIMEOUT_S = 20.0
+
+#: Soft wrap-up steering lead time (seconds before ``wall_s``) and minimum wall
+#: budget required to arm it.
+WRAPUP_STEER_LEAD_S = 180.0
+MIN_WALL_FOR_WRAPUP_STEER_S = 300.0
+
+_WRAPUP_STEER_PROMPT = (
+    "Approaching time limit (~3 min left): immediately save/flush all open "
+    "deliverables to disk, verify persisted state, and conclude cleanly."
+)
 
 #: Maximum bounded continuation prompts issued after a turn ends in a
 #: recoverable request-size/context/image error where the session compacted or
@@ -352,6 +381,8 @@ class GuestWorkerConfig(BaseModel):
     wall_s: float = Field(default=3600.0, gt=0.0)
     max_usd: float | None = Field(default=None, gt=0.0)
     verifier_rounds: int = Field(default=1, ge=0, le=2)
+    warm_audit_rounds: int = Field(default=1, ge=0, le=2)
+    warm_audit_max_requests: int = Field(default=10, ge=1, le=24)
     verifier_challenge_on_inconclusive: bool = False
     verifier_max_commands: int = Field(default=3, ge=1)
     verifier_wall_s: float = Field(default=300.0, gt=0.0)
@@ -466,14 +497,16 @@ class GuestWorkerConfig(BaseModel):
         "compaction_threshold_tokens",
         "verifier_repair_max_requests",
         "subagent_max_requests",
+        "warm_audit_rounds",
+        "warm_audit_max_requests",
         mode="before",
     )
     @classmethod
     def _reject_bool_positive_int(cls, value: Any) -> Any:
         # Pydantic v2 coerces bool -> int in non-strict mode (True -> 1), which
-        # would silently pass ge=1/gt=0; reject booleans explicitly.
+        # would silently pass ge=0/ge=1/gt=0; reject booleans explicitly.
         if isinstance(value, bool):
-            raise ValueError("integer budget field must be a positive integer, not bool")
+            raise ValueError("integer budget/round field must be an integer, not bool")
         return value
 
 
@@ -652,8 +685,14 @@ def _seed_config_dir(config: GuestWorkerConfig, config_dir: Path) -> DesktopMcpD
             values["compaction"] = {
                 "threshold_tokens": int(config.compaction_threshold_tokens),
             }
+        # Single-run continuous autonomous sessions stay active between turns,
+        # so disable 1h Anthropic cache TTL writes (2x write cost) in favor of 5m.
+        providers_block: dict[str, Any] = {
+            "anthropic": {"cache_ttl_1h_min_context_tokens": 0},
+        }
         if effective_openai_api is not None:
-            values["providers"] = {"openai": {"api": effective_openai_api}}
+            providers_block["openai"] = {"api": effective_openai_api}
+        values["providers"] = providers_block
         doc: dict[str, Any] = {"values": values}
         config_yml.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
     else:
@@ -697,16 +736,24 @@ def _seed_config_dir(config: GuestWorkerConfig, config_dir: Path) -> DesktopMcpD
                 if type(existing_threshold) is not int or existing_threshold != threshold:
                     compaction_block["threshold_tokens"] = threshold
                     changed = True
+            existing_providers = values.get("providers")
+            if not isinstance(existing_providers, dict):
+                existing_providers = {}
+                values["providers"] = existing_providers
+                changed = True
+            anthropic_block = existing_providers.get("anthropic")
+            if not isinstance(anthropic_block, dict):
+                anthropic_block = {}
+                existing_providers["anthropic"] = anthropic_block
+                changed = True
+            if "cache_ttl_1h_min_context_tokens" not in anthropic_block:
+                anthropic_block["cache_ttl_1h_min_context_tokens"] = 0
+                changed = True
             if effective_openai_api is not None:
-                providers_block = values.get("providers")
-                if not isinstance(providers_block, dict):
-                    providers_block = {}
-                    values["providers"] = providers_block
-                    changed = True
-                openai_block = providers_block.get("openai")
+                openai_block = existing_providers.get("openai")
                 if not isinstance(openai_block, dict):
                     openai_block = {}
-                    providers_block["openai"] = openai_block
+                    existing_providers["openai"] = openai_block
                     changed = True
                 if openai_block.get("api") != effective_openai_api:
                     openai_block["api"] = effective_openai_api
@@ -735,8 +782,8 @@ def build_kickoff_prompt(config: GuestWorkerConfig) -> str:
     lines = [
         "You are operating directly inside the target desktop machine.",
         (
-            "You have your native local tools (read, write, edit, glob, grep, bash, eval, "
-            "todo) for direct file, shell, and Python work alongside desktop GUI MCP tools:"
+            "You have your native local tools (read, write, edit, glob, grep, bash, eval) "
+            "for direct file, shell, and Python work alongside desktop GUI MCP tools:"
         ),
         (
             f"- `{actions_tool}`: drive mouse/keyboard actions in model_visible coordinates "
@@ -816,6 +863,13 @@ class UsdSpendAdmission:
             or not self._cost_known
             or self._recorded_micros >= self.cap_micros
         )
+
+    def remaining_usd(self) -> float:
+        """Return remaining USD budget, or ``0.0`` when exhausted or cost is unknown."""
+        if self.is_exhausted():
+            return 0.0
+        remaining_micros = max(Fraction(0), Fraction(self.cap_micros) - self._recorded_micros)
+        return float(remaining_micros) / 1_000_000.0
 
     def admit(self, request_id: str) -> Callable[[], None]:
         if self.stop is not None:
@@ -1155,6 +1209,47 @@ def _capture_bounded_screenshot(
         f"bytes={len(raw_bytes)})."
     )
     return raw_bytes, img, summary
+
+
+async def _capture_bounded_screenshot_async(
+    capture_fn: Callable[[], bytes] | None,
+    *,
+    timeout_s: float = TEARDOWN_STEP_TIMEOUT_S,
+) -> tuple[bytes | None, ImageContent | None, str | None]:
+    """Capture a bounded screenshot in a daemon thread with an explicit timeout.
+
+    Running the synchronous screenshot callable on a daemon thread (rather than
+    the loop's default executor) guarantees that a wedged X11 server or HTTP
+    screenshot endpoint times out cleanly AND never blocks ``asyncio.run``'s
+    ``shutdown_default_executor(wait=True)`` on process exit.
+    """
+    if capture_fn is None:
+        return None, None, None
+    loop = asyncio.get_running_loop()
+    future: asyncio.Future[tuple[bytes | None, ImageContent | None, str | None]] = (
+        loop.create_future()
+    )
+
+    def _worker() -> None:
+        result = _capture_bounded_screenshot(capture_fn)
+        if not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(
+                    lambda: future.set_result(result) if not future.done() else None
+                )
+            except RuntimeError:
+                pass
+
+    thread = threading.Thread(
+        target=_worker,
+        name="guest-worker-screenshot",
+        daemon=True,
+    )
+    thread.start()
+    try:
+        return await asyncio.wait_for(future, timeout=timeout_s)
+    except asyncio.TimeoutError:
+        return None, None, None
 
 
 def build_local_verifier_inspector(
@@ -1605,6 +1700,10 @@ async def run_guest_worker(
     session_opener: Callable[..., Any] | None = None,
     capture_screen_fn: Callable[[], bytes] | None = None,
     min_verifier_remaining_s: float = MIN_VERIFIER_REMAINING_WALL_S,
+    wall_abort_grace_s: float = WALL_ABORT_GRACE_S,
+    teardown_timeout_s: float = TEARDOWN_STEP_TIMEOUT_S,
+    wrapup_steer_lead_s: float = WRAPUP_STEER_LEAD_S,
+    min_wall_for_wrapup_steer_s: float = MIN_WALL_FOR_WRAPUP_STEER_S,
 ) -> dict[str, Any]:
     """Run one desktop task episode through ``sdk.open_session`` and write artifacts.
 
@@ -1662,6 +1761,10 @@ async def run_guest_worker(
 
     verifier_verdicts: list[dict[str, Any]] = []
     verifier_transcript_dirs: dict[str, str] = {}
+    executed_tool_calls = 0
+    warm_audit_triggered = False
+    warm_audit_rounds_completed = 0
+    warm_audit_caveats_detected: list[str] = []
     final_text = ""
     last_agent_end: AgentEndEvent | None = None
     compaction_after_error = False
@@ -1717,6 +1820,7 @@ async def run_guest_worker(
         admission_uninstall: Callable[[], None] | None = None
         event_unsubscribe: Callable[[], None] | None = None
         wall_timer: asyncio.TimerHandle | None = None
+        wrapup_timer: asyncio.TimerHandle | None = None
 
         session: Any = await context.__aenter__()
         try:
@@ -1730,6 +1834,7 @@ async def run_guest_worker(
 
             def _on_event(event: AgentEvent) -> None:
                 nonlocal final_text, last_agent_end, compaction_after_error
+                nonlocal executed_tool_calls
                 if (
                     isinstance(event, MessageEndEvent)
                     and getattr(event.message, "role", None) == "assistant"
@@ -1748,6 +1853,11 @@ async def run_guest_worker(
                             if text:
                                 final_text = text
                             break
+                elif (
+                    isinstance(event, ToolExecutionEndEvent)
+                    or getattr(event, "type", None) == "tool_execution_end"
+                ):
+                    executed_tool_calls += 1
                 elif (
                     isinstance(event, CompactionEndEvent)
                     or getattr(event, "type", None) == "compaction_end"
@@ -1788,15 +1898,157 @@ async def run_guest_worker(
             if admission is not None and hasattr(session, "install_request_admission"):
                 admission_uninstall = session.install_request_admission(admission.admit)
 
+            wall_event = asyncio.Event()
+            in_active_prompt = False
+
+            def _on_wrapup_steer() -> None:
+                # Only steer a currently active, streaming turn; calling
+                # Session.steer on an idle session (e.g. right as a turn
+                # finishes) would spawn a new turn during teardown.
+                if (
+                    wall_fired
+                    or not in_active_prompt
+                    or not getattr(session, "_is_streaming", True)
+                    or not hasattr(session, "steer")
+                ):
+                    return
+                try:
+                    try:
+                        session.steer(
+                            _WRAPUP_STEER_PROMPT,
+                            harness_injected=True,
+                            owner_typed=False,
+                            delivery="queue",
+                        )
+                    except TypeError:
+                        session.steer(_WRAPUP_STEER_PROMPT)
+                except Exception:  # noqa: BLE001 — best-effort soft wrap-up nudge
+                    pass
+
             def _on_wall() -> None:
                 nonlocal wall_fired
                 wall_fired = True
+                wall_event.set()
                 if hasattr(session, "abort"):
-                    session.abort("guest worker wall budget")
+                    try:
+                        session.abort("guest worker wall budget")
+                    except Exception:  # noqa: BLE001 — grace timeout will still cancel
+                        pass
 
             loop = asyncio.get_running_loop()
             remaining_initial = max(0.0, deadline - time.monotonic())
             wall_timer = loop.call_later(remaining_initial, _on_wall)
+            if float(
+                config.wall_s
+            ) >= min_wall_for_wrapup_steer_s and 0.0 <= wrapup_steer_lead_s < float(config.wall_s):
+                wrapup_delay = max(0.0, (deadline - wrapup_steer_lead_s) - time.monotonic())
+                wrapup_timer = loop.call_later(wrapup_delay, _on_wrapup_steer)
+
+            async def _await_bounded_prompt(
+                text: str,
+                *,
+                images: Sequence[ImageContent] | None = None,
+            ) -> None:
+                """Run ``session.prompt`` bounded by ``wall_event`` + ``wall_abort_grace_s``.
+
+                When ``wall_s`` fires, ``_on_wall`` calls ``session.abort(...)``
+                and sets ``wall_event``. If ``session.prompt`` fails to unwind
+                within ``wall_abort_grace_s`` (e.g. a wedged MCP tool or HTTP
+                stream), we cancel the prompt task cleanly and proceed to
+                bounded teardown so the worker always writes ``outcome.json``
+                and exits cleanly.
+                """
+                nonlocal in_active_prompt
+                prompt_task: asyncio.Task[Any] = asyncio.create_task(
+                    session.prompt(text, images=images)
+                )
+                wall_wait_task: asyncio.Task[bool] = asyncio.create_task(wall_event.wait())
+                cancel_drain_s = min(5.0, teardown_timeout_s)
+                in_active_prompt = True
+                try:
+                    done, _ = await asyncio.wait(
+                        {prompt_task, wall_wait_task},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if prompt_task in done:
+                        try:
+                            prompt_task.result()
+                        except asyncio.CancelledError:
+                            current = asyncio.current_task()
+                            if not wall_fired or (current is not None and current.cancelling() > 0):
+                                raise
+                            # Prompt was cancelled synchronously by session.abort() on wall timeout.
+                        except RequestAdmissionRefused:
+                            raise
+                        except Exception:  # noqa: BLE001 — preserve wall-timeout status
+                            if not wall_fired:
+                                raise
+                        return
+                    # Wall deadline fired while prompt is still running: allow
+                    # session.abort() up to wall_abort_grace_s to unwind cleanly.
+                    try:
+                        await asyncio.wait_for(
+                            asyncio.shield(prompt_task), timeout=wall_abort_grace_s
+                        )
+                    except asyncio.TimeoutError:
+                        prompt_task.cancel()
+                        try:
+                            await asyncio.wait_for(prompt_task, timeout=cancel_drain_s)
+                        except asyncio.CancelledError:
+                            current = asyncio.current_task()
+                            if current is not None and current.cancelling() > 0:
+                                if not prompt_task.done():
+                                    prompt_task.add_done_callback(
+                                        lambda task: (
+                                            None if task.cancelled() else task.exception()
+                                        )
+                                    )
+                                raise
+                            # Prompt finished cancelling after wall grace timeout.
+                        except (asyncio.TimeoutError, Exception):
+                            pass
+                        if not prompt_task.done():
+                            prompt_task.add_done_callback(
+                                lambda task: None if task.cancelled() else task.exception()
+                            )
+                    except asyncio.CancelledError:
+                        current = asyncio.current_task()
+                        if current is not None and current.cancelling() > 0:
+                            prompt_task.cancel()
+                            try:
+                                await asyncio.wait_for(prompt_task, timeout=cancel_drain_s)
+                            except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
+                                pass
+                            if not prompt_task.done():
+                                prompt_task.add_done_callback(
+                                    lambda task: None if task.cancelled() else task.exception()
+                                )
+                            raise
+                        # Prompt cancelled itself in response to session.abort().
+                    except RequestAdmissionRefused:
+                        raise
+                    except Exception:  # noqa: BLE001 — preserve wall-timeout status
+                        if not wall_fired:
+                            raise
+                except asyncio.CancelledError:
+                    prompt_task.cancel()
+                    try:
+                        await asyncio.wait_for(prompt_task, timeout=cancel_drain_s)
+                    except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
+                        pass
+                    if not prompt_task.done():
+                        prompt_task.add_done_callback(
+                            lambda task: None if task.cancelled() else task.exception()
+                        )
+                    raise
+                finally:
+                    in_active_prompt = False
+                    if not wall_wait_task.done():
+                        wall_wait_task.cancel()
+                        try:
+                            await wall_wait_task
+                        except asyncio.CancelledError:
+                            pass
 
             async def _prompt_with_recovery(
                 prompt_text: str,
@@ -1813,11 +2065,13 @@ async def run_guest_worker(
                 current_images = list(images) if images is not None else None
                 retries = 0
                 while True:
+                    if wall_fired:
+                        return
                     last_agent_end = None
                     compaction_after_error = False
                     wire_budget_before = getattr(session, "_wire_budget_override", None)
                     images_rejected_before = bool(getattr(session, "_images_rejected", False))
-                    await session.prompt(current_text, images=current_images)
+                    await _await_bounded_prompt(current_text, images=current_images)
                     if (
                         _turn_ended_cleanly(last_agent_end)
                         or _extract_stop_reason(last_agent_end) != "error"
@@ -1880,15 +2134,84 @@ async def run_guest_worker(
                     # Do not re-attach the original frame on continuation prompts.
                     current_images = None
 
-            # Capture initial desktop screenshot before turn 1 (best-effort).
-            _, initial_image, _ = _capture_bounded_screenshot(capture_fn)
+            # Capture initial desktop screenshot before turn 1 (best-effort, bounded).
+            _, initial_image, _ = await _capture_bounded_screenshot_async(
+                capture_fn, timeout_s=teardown_timeout_s
+            )
             kickoff = build_kickoff_prompt(config)
             repair_stopped_at_budget = False
+            warm_audit_stopped_at_budget = False
             try:
                 await _prompt_with_recovery(
                     kickoff,
                     images=[initial_image] if initial_image is not None else None,
                 )
+
+                # Warm-cache in-session adversarial completion audit (0..warm_audit_rounds).
+                # Automatically skipped when cold verifier_rounds > 0 so both
+                # never double-fire on the same episode.
+                has_visual_surface = any(
+                    name.startswith(f"mcp__{DESKTOP_SERVER_NAME}_") for name in tool_surface
+                )
+                while (
+                    config.warm_audit_rounds > 0
+                    and config.verifier_rounds == 0
+                    and not wall_fired
+                    and (admission is None or admission.stop is None)
+                    and _turn_ended_cleanly(last_agent_end)
+                ):
+                    remaining_wall_s = max(0.0, deadline - time.monotonic())
+                    remaining_usd = admission.remaining_usd() if admission is not None else None
+                    should_audit, _audit_reason = should_run_warm_completion_audit(
+                        tool_calls=executed_tool_calls,
+                        remaining_wall_s=remaining_wall_s,
+                        remaining_usd=remaining_usd,
+                        rounds_completed=warm_audit_rounds_completed,
+                        max_rounds=config.warm_audit_rounds,
+                        aborted=wall_fired,
+                        last_assistant_text=final_text,
+                    )
+                    if not should_audit:
+                        break
+                    caveat_signals = detect_self_reported_caveats(final_text)
+                    for signal_phrase in caveat_signals:
+                        if signal_phrase not in warm_audit_caveats_detected:
+                            warm_audit_caveats_detected.append(signal_phrase)
+                    audit_prompt = build_warm_completion_audit_prompt(
+                        caveat_signals=caveat_signals,
+                        has_visual_surface=has_visual_surface,
+                    )
+                    warm_audit_triggered = True
+                    tool_calls_before_audit = executed_tool_calls
+                    # Reuse parent-turn "verifier-repair" scope so the reserve-handoff
+                    # cue directs the parent session to report fixes/verification
+                    # rather than printing a subagent handoff cue.
+                    audit_budget = ScopedRequestBudget(
+                        config.warm_audit_max_requests,
+                        scope="verifier-repair",
+                    )
+                    audit_uninstall: Callable[[], None] | None = None
+                    if hasattr(session, "install_scoped_request_budget"):
+                        audit_uninstall = session.install_scoped_request_budget(audit_budget)
+                    try:
+                        await _prompt_with_recovery(
+                            audit_prompt,
+                            repair_budget=audit_budget,
+                        )
+                    finally:
+                        if audit_uninstall is not None:
+                            audit_uninstall()
+                    warm_audit_rounds_completed += 1
+                    if audit_budget.exhausted:
+                        warm_audit_stopped_at_budget = True
+                        break
+                    # Fast-exit when the audit turn verified clean with zero tool
+                    # calls and left no new caveats in its final summary.
+                    if (
+                        executed_tool_calls == tool_calls_before_audit
+                        and not detect_self_reported_caveats(final_text)
+                    ):
+                        break
 
                 # Native Session.verify_completion loop (0..verifier_rounds).
                 # Inspections and repair permission are DECOUPLED:
@@ -1919,7 +2242,9 @@ async def run_guest_worker(
                         )
                         break
 
-                    _, screen_img, obs_summary = _capture_bounded_screenshot(capture_fn)
+                    _, screen_img, obs_summary = await _capture_bounded_screenshot_async(
+                        capture_fn, timeout_s=teardown_timeout_s
+                    )
                     evidence_items: tuple[VerifierEvidenceItem, ...] = (
                         (VerifierEvidenceItem("frame:final_screen", screen_img),)
                         if screen_img is not None
@@ -1947,19 +2272,27 @@ async def run_guest_worker(
                     # Host-inspector-only surface withdraws local tools
                     # (``verifier_ceiling``), so set ``local_tool_allowance=0``
                     # instead of padding the request cap for unavailable tools.
-                    verdict = await session.verify_completion(
-                        request=config.instruction,
-                        claim=final_text,
-                        observation=obs_summary,
-                        typed_evidence=typed_evidence,
-                        host_tools=[inspector_tool],
-                        limits=VerifierLimits(
-                            max_commands=config.verifier_max_commands,
-                            local_tool_allowance=0,
-                            wall_s=round_wall_s,
-                        ),
-                        reasoning_effort=config.verifier_reasoning_effort,
-                    )
+                    try:
+                        verdict = await asyncio.wait_for(
+                            session.verify_completion(
+                                request=config.instruction,
+                                claim=final_text,
+                                observation=obs_summary,
+                                typed_evidence=typed_evidence,
+                                host_tools=[inspector_tool],
+                                limits=VerifierLimits(
+                                    max_commands=config.verifier_max_commands,
+                                    local_tool_allowance=0,
+                                    wall_s=round_wall_s,
+                                ),
+                                reasoning_effort=config.verifier_reasoning_effort,
+                            ),
+                            timeout=round_wall_s + wall_abort_grace_s,
+                        )
+                    except asyncio.TimeoutError:
+                        if wall_fired:
+                            break
+                        raise
                     verdict_record: dict[str, Any] = {"round": round_idx + 1, **verdict.as_record()}
                     verifier_verdicts.append(verdict_record)
                     if verdict.job_id and verdict.transcript_dir:
@@ -2029,22 +2362,44 @@ async def run_guest_worker(
                 terminal_reason = refusal.reason
                 status = "budget_cap"
             finally:
+                if wrapup_timer is not None:
+                    wrapup_timer.cancel()
+                    wrapup_timer = None
                 if wall_timer is not None:
                     wall_timer.cancel()
                     wall_timer = None
                 if hasattr(session, "shutdown_owned_work"):
                     try:
-                        await session.shutdown_owned_work(
-                            "guest-worker-complete", timeout_s=DEFAULT_SHUTDOWN_TIMEOUT_S
+                        await asyncio.wait_for(
+                            session.shutdown_owned_work(
+                                "guest-worker-complete",
+                                timeout_s=min(DEFAULT_SHUTDOWN_TIMEOUT_S, teardown_timeout_s),
+                            ),
+                            timeout=teardown_timeout_s,
                         )
-                    except Exception:  # noqa: BLE001 — proceed to SDK context exit
+                    except (asyncio.TimeoutError, Exception):  # noqa: BLE001
                         pass
         finally:
+            # Unconditionally cancel timers even if cancellation or an error
+            # struck before the inner prompt try-block (e.g. initial screenshot).
+            if wrapup_timer is not None:
+                wrapup_timer.cancel()
+                wrapup_timer = None
+            if wall_timer is not None:
+                wall_timer.cancel()
+                wall_timer = None
             if event_unsubscribe is not None:
                 event_unsubscribe()
                 event_unsubscribe = None
             try:
-                await context.__aexit__(None, None, None)
+                await asyncio.wait_for(
+                    context.__aexit__(None, None, None),
+                    timeout=teardown_timeout_s,
+                )
+            except asyncio.TimeoutError:
+                # Bound SDK/MCP disposal so a hung child transport never delays
+                # wall-timeout exit past host kill thresholds.
+                pass
             finally:
                 # Detach request observer and admission AFTER context exit so
                 # cancellation/shutdown finals arriving during disposal are counted.
@@ -2064,6 +2419,9 @@ async def run_guest_worker(
         elif repair_stopped_at_budget:
             status = "completed"
             terminal_reason = "repair-request-budget"
+        elif warm_audit_stopped_at_budget:
+            status = "completed"
+            terminal_reason = "warm-audit-request-budget"
         elif not _turn_ended_cleanly(last_agent_end):
             status = "failed"
             terminal_reason = _extract_stop_reason(last_agent_end) or "turn-error"
@@ -2085,8 +2443,11 @@ async def run_guest_worker(
         try:
             artifact_errors: dict[str, dict[str, Any]] = {}
 
-            # Capture final desktop screenshot before restoring/cleaning config.
-            raw_final, _, _ = _capture_bounded_screenshot(capture_fn)
+            # Capture final desktop screenshot before restoring/cleaning config,
+            # bounded so a hung display/HTTP screenshot endpoint never stalls exit.
+            raw_final, _, _ = await _capture_bounded_screenshot_async(
+                capture_fn, timeout_s=teardown_timeout_s
+            )
             if raw_final is not None:
                 try:
                     final_screen_path = output_dir / "final_screen.png"
@@ -2141,6 +2502,9 @@ async def run_guest_worker(
                 "final_text": final_text,
                 "verifier_verdicts": verifier_verdicts,
                 "verifier_transcripts": copied_transcripts,
+                "warm_audit_triggered": warm_audit_triggered,
+                "warm_audit_rounds_completed": warm_audit_rounds_completed,
+                "warm_audit_caveats_detected": warm_audit_caveats_detected,
                 "final_screen": final_screen_rel,
                 "events_file": events_file,
                 "artifact_errors": artifact_errors,
@@ -2195,6 +2559,16 @@ def build_parser() -> argparse.ArgumentParser:
             "while still challenging FAIL)."
         ),
     )
+    parser.add_argument(
+        "--warm-audit-rounds",
+        type=int,
+        default=None,
+        choices=(0, 1, 2),
+        help=(
+            "Override config.warm_audit_rounds (0..2; default 1 in GuestWorkerConfig). "
+            "Runs an in-session warm-cache completion audit when verifier_rounds == 0."
+        ),
+    )
     return parser
 
 
@@ -2214,12 +2588,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     except Exception as error:  # noqa: BLE001 — clean CLI error exit
         print(f"guest_worker: invalid config: {type(error).__name__}: {error}", file=sys.stderr)
         return 2
+    updates: dict[str, Any] = {}
     if args.verifier_challenge_on_inconclusive is not None:
-        config = config.model_copy(
-            update={
-                "verifier_challenge_on_inconclusive": bool(args.verifier_challenge_on_inconclusive)
-            }
+        updates["verifier_challenge_on_inconclusive"] = bool(
+            args.verifier_challenge_on_inconclusive
         )
+    if args.warm_audit_rounds is not None:
+        updates["warm_audit_rounds"] = int(args.warm_audit_rounds)
+    if updates:
+        config = config.model_copy(update=updates)
     try:
         outcome = asyncio.run(_run_with_sigterm(config))
     except asyncio.CancelledError:

@@ -1,0 +1,245 @@
+"""Unit tests for ``local_operator.harness.completion_gate``."""
+
+from __future__ import annotations
+
+import math
+from typing import Any, cast
+
+import pytest
+import tiktoken
+
+from local_operator.harness.completion_gate import (
+    DEFAULT_MIN_REMAINING_USD,
+    DEFAULT_MIN_REMAINING_WALL_S,
+    DEFAULT_MIN_TOOL_CALLS,
+    MAX_AUDIT_PROMPT_TOKENS,
+    build_warm_completion_audit_prompt,
+    detect_self_reported_caveats,
+    should_run_warm_completion_audit,
+)
+
+
+class TestDetectSelfReportedCaveats:
+    @pytest.mark.parametrize(
+        "draft",
+        [
+            "The layout still looks off after resizing.",
+            "The chart bars still have their old series names.",
+            "The summary cell still shows the previous quarter total.",
+            "I updated the header but didn't add the footer.",
+            "I did not add the extra column requested.",
+            "The new entry won't show up until the app restarts.",
+            "The secondary graphic was misaligned so I left it alone.",
+            "Settings were changed in memory but not persisted to disk.",
+            "The clip was only partially trimmed at the end.",
+            "Only their labels changed; the underlying series stayed stale.",
+            "I didn't verify the exported file after writing it.",
+            "I did not scroll down to check the bottom section.",
+            "I couldn't verify whether the service stayed running.",
+            "I didn\u2019t\nverify the final table formatting.",
+            "Changes remain unsaved in the open editor.",
+            "One caveat: the exported PDF was not checked.",
+            "The cropped region looks unnatural around the edges.",
+            "The title looks cut off at the right margin.",
+            "The audio was partly trimmed at the end.",
+            "The background shows through around the edges.",
+            "The table still has its outdated values.",
+            "The bars still have their stale proportions.",
+            "The pie still has its previous proportions.",
+            "I skipped the second tab because it did not update.",
+            "I couldn't fix the chart overlap.",
+        ],
+    )
+    def test_catches_self_reported_defect_and_unverified_phrases(self, draft: str) -> None:
+        signals = detect_self_reported_caveats(draft)
+        assert signals, f"expected caveat signal for: {draft!r}"
+
+    @pytest.mark.parametrize(
+        "clean_summary",
+        [
+            "",
+            "   \n\t  ",
+            "Completed all requested edits and verified the persisted file on disk.",
+            "Updated every formula, recalculated totals, and confirmed all checks pass.",
+            "Saved the workbook cleanly with no unsaved changes.",
+            "Saved cleanly with no remaining unsaved changes.",
+            "Exported cleanly without any remaining unsaved work.",
+            "Confirmed zero remaining defects and no remaining issues across all outputs.",
+            "The status check still shows no errors.",
+            "The script still has its original permissions.",
+            "The paragraphs still have their original formatting.",
+            "The summary cell still shows the expected total.",
+            "The page still displays the updated header.",
+            "I did not modify unrelated files in the workspace.",
+            "Verified the rendered visual output matches every requirement.",
+        ],
+    )
+    def test_zero_false_positives_on_clean_summaries(self, clean_summary: str) -> None:
+        assert detect_self_reported_caveats(clean_summary) == []
+
+    @pytest.mark.parametrize("bad_input", [None, 123, True, ["still looks off"], {"caveat": True}])
+    def test_non_string_inputs_return_empty_without_raising(self, bad_input: Any) -> None:
+        assert detect_self_reported_caveats(cast(str, bad_input)) == []
+
+    def test_deduplicates_and_preserves_appearance_order(self) -> None:
+        draft = (
+            "The chart still looks off, I didn't verify the output, and the header "
+            "still looks off on page two."
+        )
+        signals = detect_self_reported_caveats(draft)
+        assert signals == ["still looks off", "didn't verify"]
+
+
+class TestShouldRunWarmCompletionAudit:
+    def test_triggers_on_multi_step_boundary_with_and_without_caveats(self) -> None:
+        run_clean, reason_clean = should_run_warm_completion_audit(
+            tool_calls=DEFAULT_MIN_TOOL_CALLS,
+            remaining_wall_s=DEFAULT_MIN_REMAINING_WALL_S,
+            remaining_usd=DEFAULT_MIN_REMAINING_USD,
+            rounds_completed=0,
+            max_rounds=1,
+            aborted=False,
+            last_assistant_text="All files updated and verified.",
+        )
+        assert (run_clean, reason_clean) == (True, "multi-step-audit")
+
+        run_caveat, reason_caveat = should_run_warm_completion_audit(
+            tool_calls=5,
+            remaining_wall_s=300.0,
+            remaining_usd=None,
+            rounds_completed=0,
+            max_rounds=1,
+            aborted=False,
+            last_assistant_text="Done, though I didn't verify the export.",
+        )
+        assert (run_caveat, reason_caveat) == (True, "self-reported-caveats")
+
+    @pytest.mark.parametrize("tool_calls", [0, 1, 2])
+    def test_skips_trivial_zero_to_two_tool_call_answers(self, tool_calls: int) -> None:
+        should_run, reason = should_run_warm_completion_audit(
+            tool_calls=tool_calls,
+            remaining_wall_s=500.0,
+            remaining_usd=5.0,
+            rounds_completed=0,
+            max_rounds=1,
+            aborted=False,
+            last_assistant_text="I didn't verify it.",
+        )
+        assert (should_run, reason) == (False, "trivial-task")
+
+    def test_skips_when_aborted_disabled_or_max_rounds_reached(self) -> None:
+        assert should_run_warm_completion_audit(
+            tool_calls=10,
+            remaining_wall_s=500.0,
+            remaining_usd=5.0,
+            rounds_completed=0,
+            max_rounds=1,
+            aborted=True,
+            last_assistant_text="Partial result.",
+        ) == (False, "aborted")
+
+        assert should_run_warm_completion_audit(
+            tool_calls=10,
+            remaining_wall_s=500.0,
+            remaining_usd=5.0,
+            rounds_completed=0,
+            max_rounds=0,
+            aborted=False,
+            last_assistant_text="Done.",
+        ) == (False, "disabled")
+
+        assert should_run_warm_completion_audit(
+            tool_calls=10,
+            remaining_wall_s=500.0,
+            remaining_usd=5.0,
+            rounds_completed=1,
+            max_rounds=1,
+            aborted=False,
+            last_assistant_text="Done.",
+        ) == (False, "max-rounds-reached")
+
+    @pytest.mark.parametrize("remaining_wall_s", [89.99, 30.0, 0.0, -10.0, math.nan])
+    def test_skips_on_insufficient_or_nan_wall_time(self, remaining_wall_s: float) -> None:
+        assert should_run_warm_completion_audit(
+            tool_calls=6,
+            remaining_wall_s=remaining_wall_s,
+            remaining_usd=2.0,
+            rounds_completed=0,
+            max_rounds=1,
+            aborted=False,
+            last_assistant_text="Done.",
+        ) == (False, "insufficient-wall-time")
+
+    @pytest.mark.parametrize("remaining_usd", [0.34, 0.10, 0.0, -0.5, math.nan])
+    def test_skips_on_insufficient_or_nan_usd_budget(self, remaining_usd: float) -> None:
+        assert should_run_warm_completion_audit(
+            tool_calls=6,
+            remaining_wall_s=300.0,
+            remaining_usd=remaining_usd,
+            rounds_completed=0,
+            max_rounds=1,
+            aborted=False,
+            last_assistant_text="Done.",
+        ) == (False, "insufficient-usd-budget")
+
+
+class TestBuildWarmCompletionAuditPrompt:
+    @pytest.mark.parametrize("caveat_signals", [(), ("still looks off", "didn't verify")])
+    @pytest.mark.parametrize("has_visual_surface", [False, True])
+    def test_stays_within_140_token_budget_and_toggles_clauses(
+        self,
+        caveat_signals: tuple[str, ...],
+        has_visual_surface: bool,
+    ) -> None:
+        prompt = build_warm_completion_audit_prompt(
+            caveat_signals=caveat_signals,
+            has_visual_surface=has_visual_surface,
+        )
+        for encoding_name in ("cl100k_base", "o200k_base"):
+            token_count = len(tiktoken.get_encoding(encoding_name).encode(prompt))
+            assert (
+                token_count <= MAX_AUDIT_PROMPT_TOKENS
+            ), f"{encoding_name} token count {token_count} exceeded {MAX_AUDIT_PROMPT_TOKENS}"
+
+        caveat_line = (
+            "Your draft appears to leave unresolved defect(s)/unverified item(s) — "
+            "resolve every fixable in-scope gap before concluding."
+        )
+        assert (caveat_line in prompt) is bool(caveat_signals)
+        assert ("screenshot" in prompt.lower()) is has_visual_surface
+        assert "Fix, do not caveat" in prompt
+        assert "ONE compound check" in prompt
+        assert "no tool calls" in prompt
+        # Strictly benchmark- and app-agnostic.
+        lowered = prompt.lower()
+        for forbidden in ("osworld", "libreoffice", "gimp", "chrome", "vlc", "thunderbird"):
+            assert forbidden not in lowered
+
+
+class TestAutonomousSystemPromptGuidance:
+    def test_no_ask_system_prompt_carries_fix_before_stopping_and_programmatic_first(self) -> None:
+        from local_operator.prompts_api import render_template
+
+        autonomous_workspace = render_template(
+            "system.md",
+            {"has_ask": False, "no_ask": True, "has_workspace": True, "no_workspace": False},
+        )
+        assert "**Fix before stopping.**" in autonomous_workspace
+        assert "**Programmatic-first & zero polling churn.**" in autonomous_workspace
+        assert "short `sleep` turns" in autonomous_workspace
+
+        # Non-workspace autonomous sessions keep fix-before-stopping without shell-only guidance.
+        autonomous_mcp_only = render_template(
+            "system.md",
+            {"has_ask": False, "no_ask": True, "has_workspace": False, "no_workspace": True},
+        )
+        assert "**Fix before stopping.**" in autonomous_mcp_only
+        assert "**Programmatic-first & zero polling churn.**" not in autonomous_mcp_only
+
+        # Interactive sessions (has_ask=True) omit both no_ask bullets so context stays tight.
+        interactive = render_template(
+            "system.md",
+            {"has_ask": True, "no_ask": False, "has_workspace": True, "no_workspace": False},
+        )
+        assert "**Fix before stopping.**" not in interactive
+        assert "**Programmatic-first & zero polling churn.**" not in interactive
