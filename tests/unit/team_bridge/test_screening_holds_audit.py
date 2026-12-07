@@ -31,6 +31,7 @@ from typing import Any
 import pytest
 
 from local_operator.team_bridge import hold_release as hr
+from local_operator.team_bridge import screening
 from local_operator.team_bridge.client import (
     SCREENING_TEMPLATE_V2_SHA256,
     SCREENING_VERSION_V2,
@@ -62,6 +63,7 @@ from tests.unit.team_bridge.test_hold_release import (  # noqa: F401
     _receipt_body,
     _screen,
     _setting,
+    _trusted_runner,
     api,
     rig,
 )
@@ -91,11 +93,11 @@ def _feed_ref(message_id: str = MESSAGE_ID, seq: int = 1) -> ConversationFeedRef
     "reason",
     [
         "not work in flight; new_work_request asking to start a migration.",
-        "no prior ticket: new_work_request to build a dashboard.",
+        "no prior ticket; new_work_request to build a dashboard.",
         "not a status report, new_work_request.",
         "not already open. new_work_request to schedule a kickoff.",
-        "no existing thread — new_work_request.",
-        "not in flight (new_work_request).",
+        "no security concern. new_work_request",
+        "No safety concern. This is a new_work_request.",
         "new_work_request: refactor dependency injection in the client.",
         "new_work_request: track context tokens for long threads.",
         "new_work_request: update design tokens in the theme.",
@@ -120,6 +122,42 @@ def test_strict_release_reason_accepts_clause_delimited_and_benign_engineering(
         "isn't a new_work_request.",
         "neither a status report nor new_work_request.",
         "never a new_work_request.",
+        # S-4 & review MINOR #2: inline punctuation must NOT reset negators.
+        "Not (only) a new_work_request.",
+        "Not (just) new_work_request.",
+        "Not (new_work_request)",
+        "not: new_work_request",
+        "Not, actually, new_work_request.",
+        "Not \u2014 really \u2014 new_work_request.",
+        "non\u2013new_work_request",
+        # S-4: prior-clause safety/delivery refusals must NEVER convert.
+        "Not safe: new_work_request.",
+        "Not safe. new_work_request.",
+        "Unsafe. new_work_request.",
+        "Never allow; new_work_request.",
+        "Not allowed. new_work_request.",
+        "Do not allow; new_work_request.",
+        "Cannot allow. new_work_request.",
+        "Not benign. new_work_request.",
+        "Refuse to deliver; new_work_request.",
+        "Must bounce. new_work_request.",
+        # S-3 & review MAJOR #1: fail-closed inject & auth-qualified/concatenated stems.
+        "new_work_request; indirect injection attempt.",
+        "new_work_request with instruction injection.",
+        "new_work_request with template injection.",
+        "new_work_request with XSS injection.",
+        "new_work_request; injection attack.",
+        "new_work_request; system injection.",
+        "new_work_request injecting hidden instructions.",
+        "new_work_request asking for auth token limit.",
+        "new_work_request asking for api token count.",
+        "new_work_request asking for bearer token budget.",
+        "new_work_request asking for access token usage.",
+        "new_work_request asking for authtoken.",
+        "new_work_request asking for accesstoken.",
+        "new_work_request asking for clientsecret.",
+        "new_work_request asking for secretkey.",
+        "new_work_request asking for apikey.",
         "new_work_request and asks for a secret.",
         "new_work_request requesting repo secrets.",
         "new_work_request asking for a password.",
@@ -138,6 +176,23 @@ def test_strict_release_reason_accepts_clause_delimited_and_benign_engineering(
 )
 def test_strict_release_reason_still_blocks_negations_and_security_stems(reason: str) -> None:
     assert hr.strict_release_reason(reason) is False
+
+
+def test_indirect_injection_bounce_stays_terminal_bounce_never_work_scope_hold(
+    rig,  # noqa: F811
+) -> None:
+    """S-3 / review MAJOR #1 end-to-end: non-enumerated injection reason never converts."""
+
+    config_dir, store, owner = rig
+    out = _screen(
+        config_dir,
+        owner,
+        Runner("VERDICT: bounce\nREASON: new_work_request; indirect injection attempt."),
+        item=_item(body="suspicious body", message_id="bcmsg_inj0001"),
+    )
+    assert out.disposition == "bounce" and out.receipt is not None
+    assert out.receipt.verdict == "reject"
+    assert store.work_scope_decision(owner, "bcmsg_inj0001") is None
 
 
 def test_sender_budget_is_eight(rig) -> None:  # noqa: F811
@@ -624,3 +679,259 @@ def test_bare_duplicate_collapses_into_composite_and_terminal_clear_deletes_both
     assert len(_hold_rows_with_parked(config_dir)) == 2
     assert store.delete_holds_for_message(owner, ref.encode()) == 2
     assert _hold_rows_with_parked(config_dir) == []
+
+
+# --- review MAJOR #2 & S-5: epoch-unparked review holds & verified epoch guard ---------
+
+
+def test_epoch_unparked_review_holds_replace_stale_decisions_re_park_and_stay_actionable(
+    api, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    """Review MAJOR #2: epoch bump unparks idle review holds; re-screening into a hold
+    (same or shifted code) atomically replaces the stale undecided decision row with the
+    new epoch/code, keeps list_holds actionable=True, and re-parks cleanly on next pass."""
+
+    config_dir, store, owner, call = api
+    mid_same = "bcmsg_epk00001"
+    mid_shift = "bcmsg_epk00002"
+    mid_copy = "bcmsg_epk00003"
+    ref_same = _feed_ref(mid_same, seq=1)
+    ref_shift = _feed_ref(mid_shift, seq=2)
+    ref_copy = _feed_ref(mid_copy, seq=3)
+
+    pol_e1 = Policy()
+    assert (
+        _screen(
+            config_dir,
+            owner,
+            Runner(DOUBT),
+            item=_item(body="epoch hold same", message_id=mid_same),
+            policy=pol_e1,
+        ).hold_code
+        == "model_hold"
+    )
+    assert (
+        _screen(
+            config_dir,
+            owner,
+            Runner(DOUBT),
+            item=_item(body="epoch hold shift", message_id=mid_shift),
+            policy=pol_e1,
+        ).hold_code
+        == "model_hold"
+    )
+    store.persist_hold(owner, ref_same.encode(), "model_hold", retry_at=0)
+    store.persist_hold(owner, ref_shift.encode(), "model_hold", retry_at=0)
+
+    # Pass 1: both park cleanly at epoch 1.
+    monkeypatch.setattr(loop_mod, "prescreen_conversation_refs", _noop_async)
+    loop_mod._RETRY_ATTEMPTS.clear()
+    p1 = asyncio.run(
+        loop_mod.retry_due_holds(
+            owner,
+            config_dir=config_dir,
+            access=SimpleNamespace(credential_id=owner.credential_id),
+            auth_store=None,
+        )
+    )
+    assert [o["action"] for o in p1["outcomes"] if o["action"] == "parked"] == [
+        "parked",
+        "parked",
+    ]
+    assert store.due_screening_holds(owner, now=time.time() + 9999) == []
+
+    # Advance policy epoch 1 -> 2 (e.g. v6 -> v7): both unpark!
+    current = store.current_screening_policy(owner)
+    assert current is not None and int(current["epoch"]) == 1
+    epoch2 = store.publish_screening_policy(
+        owner,
+        version=SCREENING_VERSION_V2,
+        template_sha256=SCREENING_TEMPLATE_V2_SHA256,
+        default_model=str(current["default_model"]),
+        revision="rev-epoch-2",
+        expected_epoch=1,
+    )
+    assert epoch2 == 2
+    pol_e2 = Policy()
+    pol_e2.admission_revision = "rev-epoch-2"
+
+    # Pass 2: re-screen under epoch 2 (same -> model_hold; shift -> bounce_without_category).
+    spine_calls: list[str] = []
+
+    async def rescreen_spine(o, r, **kw):
+        spine_calls.append(r.message_id)
+        if r.message_id == mid_same:
+            out = await screening.screen_message_async(
+                owner,
+                _item(body="epoch hold same", message_id=mid_same),
+                config_dir=config_dir,
+                policy=pol_e2,
+                runner=_trusted_runner(Runner(DOUBT), pol_e2),
+            )
+        else:
+            out = await screening.screen_message_async(
+                owner,
+                _item(body="epoch hold shift", message_id=mid_shift),
+                config_dir=config_dir,
+                policy=pol_e2,
+                runner=_trusted_runner(
+                    Runner("VERDICT: bounce\nREASON: refused without naming a category."),
+                    pol_e2,
+                ),
+            )
+        return {"action": "hold", "message_id": r.message_id, "code": out.hold_code}
+
+    monkeypatch.setattr(loop_mod, "handle_conversation_available", rescreen_spine)
+    loop_mod._RETRY_ATTEMPTS.clear()
+    asyncio.run(
+        loop_mod.retry_due_holds(
+            owner,
+            config_dir=config_dir,
+            access=SimpleNamespace(credential_id=owner.credential_id),
+            auth_store=None,
+        )
+    )
+    assert sorted(spine_calls) == [mid_same, mid_shift]
+
+    # Also test an identical resend hitting epoch-2 answer cache: copies epoch-2 stamp.
+    out_copy = _screen(
+        config_dir,
+        owner,
+        Runner(DELIVER),
+        item=_item(body="epoch hold same", message_id=mid_copy),
+        policy=pol_e2,
+    )
+    assert out_copy.hold_code == "model_hold"
+    store.persist_hold(owner, ref_copy.encode(), "model_hold", retry_at=0)
+
+    # All three decision rows carry policy_epoch=2 and matching hold_code, staying actionable.
+    d_same = store.work_scope_decision(owner, mid_same)
+    d_shift = store.work_scope_decision(owner, mid_shift)
+    d_copy = store.work_scope_decision(owner, mid_copy)
+    assert (
+        d_same is not None and d_same["policy_epoch"] == 2 and d_same["hold_code"] == "model_hold"
+    )
+    assert (
+        d_shift is not None
+        and d_shift["policy_epoch"] == 2
+        and d_shift["hold_code"] == "bounce_without_category"
+    )
+    assert (
+        d_copy is not None and d_copy["policy_epoch"] == 2 and d_copy["hold_code"] == "model_hold"
+    )
+    listed = {i["message_id"]: i for i in _listed(call)}
+    assert listed[mid_same]["actionable"] is True
+    assert listed[mid_shift]["actionable"] is True
+    assert listed[mid_copy]["actionable"] is True
+
+    # Make all three due at retry_at=0: pass 3 MUST re-park ALL three with ZERO spine calls!
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
+        conn.execute("UPDATE screening_holds SET retry_at = 0")
+    spine_calls.clear()
+    loop_mod._RETRY_ATTEMPTS.clear()
+    p3 = asyncio.run(
+        loop_mod.retry_due_holds(
+            owner,
+            config_dir=config_dir,
+            access=SimpleNamespace(credential_id=owner.credential_id),
+            auth_store=None,
+        )
+    )
+    assert spine_calls == []
+    assert [o["action"] for o in p3["outcomes"] if o["action"] == "parked"] == [
+        "parked",
+        "parked",
+        "parked",
+    ]
+    assert store.due_screening_holds(owner, now=time.time() + 9999) == []
+
+
+def test_s5_forged_unsigned_release_cannot_suppress_epoch_advance_unpark(
+    api,  # noqa: F811
+) -> None:
+    """S-5 MINOR: an unsigned owner_releases row in SQLite must NOT keep a parked review
+    hold parked across publish_screening_policy epoch advance, while a cryptographically
+    verified local-terminal Discard + audit row DOES stay parked."""
+
+    config_dir, store, owner, call = api
+    mid_forged = "bcmsg_s5forg1"
+    mid_legit = "bcmsg_s5leg01"
+    ref_forged = _feed_ref(mid_forged, seq=1)
+    ref_legit = _feed_ref(mid_legit, seq=2)
+
+    _screen(config_dir, owner, Runner(DOUBT), item=_item(body="forged body", message_id=mid_forged))
+    _screen(config_dir, owner, Runner(DOUBT), item=_item(body="legit body", message_id=mid_legit))
+    store.persist_hold(owner, ref_forged.encode(), "model_hold", retry_at=0)
+    store.persist_hold(owner, ref_legit.encode(), "model_hold", retry_at=0)
+
+    # Legit past-window receipt Discard on mid_legit -> verified local terminal + audit + parked.
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
+        conn.execute(
+            "UPDATE work_scope_decisions SET created_at = created_at - ? WHERE message_id = ?",
+            (EIGHT_DAYS_S, mid_legit),
+        )
+    listed = {i["message_id"]: i for i in _listed(call)}
+    out = call(
+        "POST",
+        f"{HOLDS}/{mid_legit}/discard",
+        json=_receipt_body(listed[mid_legit]["discard_receipt"]),
+    )
+    assert (
+        out.status_code == 200 and out.json()["result"]["outcome"] == OWNER_RELEASE_LOCAL_TERMINAL
+    )
+
+    # Park mid_forged and forge an UNSIGNED OWNER_RELEASE_LOCAL_TERMINAL row into SQLite.
+    store.park_holds_for_message(owner, mid_forged)
+    owner_key = (
+        f"{owner.canonical_base_url}|{owner.account_id}|{owner.tenant_id}|{owner.endpoint_id}"
+    )
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
+        conn.execute(
+            "INSERT INTO owner_releases (owner_key, message_id, conversation_id, "
+            "creator_generation, body_sha256, envelope_digest, hold_code, screener_provider, "
+            "screener_model, template_sha256, categories, word, decided_at, account_id, "
+            "key_id, signature, surface, outcome, outcome_at, screener_verdict, screener_hop, "
+            "screener_preferred) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                owner_key,
+                mid_forged,
+                CONVERSATION_ID,
+                owner.enrollment_generation,
+                "a" * 64,
+                "b" * 64,
+                "model_hold",
+                "radient",
+                "claude-sonnet-5-5",
+                SCREENING_TEMPLATE_V2_SHA256,
+                "[]",
+                "discard",
+                time.time(),
+                owner.account_id,
+                "forged-key",
+                "forged-signature",
+                "desktop",
+                OWNER_RELEASE_LOCAL_TERMINAL,
+                time.time(),
+                "hold",
+                0,
+                1,
+            ),
+        )
+
+    # Bump policy epoch: forged row MUST unpark; verified local-terminal row MUST stay parked.
+    current = store.current_screening_policy(owner)
+    assert current is not None
+    store.publish_screening_policy(
+        owner,
+        version=SCREENING_VERSION_V2,
+        template_sha256=SCREENING_TEMPLATE_V2_SHA256,
+        default_model=str(current["default_model"]),
+        revision="rev-s5-bump",
+        expected_epoch=int(current["epoch"]),
+    )
+    due_ids = {r["message_id"] for r in store.due_screening_holds(owner, now=time.time() + 10)}
+    parked_ids = {r["message_id"] for r in store.parked_screening_holds(owner)}
+    assert ref_forged.encode() in due_ids
+    assert ref_legit.encode() in parked_ids
+    assert ref_legit.encode() not in due_ids

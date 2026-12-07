@@ -882,7 +882,10 @@ def _match_addressed_slot(slot: Any) -> str:
     template = slot.get("template")
     if not isinstance(version, str) or not isinstance(template, str):
         return ""
-    if len(template.encode("utf-8")) > TEXT_CAP_BYTES:
+    try:
+        if len(template.encode("utf-8")) > TEXT_CAP_BYTES:
+            return ""
+    except UnicodeEncodeError:
         return ""
     if version == SCREENING_VERSION_V7:
         embedded, usable = SCREENING_TEMPLATE_V7, screening_template_v7_usable()

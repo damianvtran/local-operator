@@ -451,6 +451,7 @@ CREATE TABLE IF NOT EXISTS screening_answer_holds (
     -- cut reply) must invalidate the artefact it produced, and no republish is
     -- involved in that kind of fix.
     engine_version TEXT NOT NULL DEFAULT '',
+    rendered_template_sha256 TEXT NOT NULL DEFAULT '',
     -- The closed failure class the receiver status shows for this hold
     -- (``stream_refused`` for an answered refusal). Without it a replay would
     -- have to re-derive a class from a failure it no longer has.
@@ -637,31 +638,32 @@ _SCREENING_HOLD_ADDED = (
 def _rendered_template_matches(
     row_rendered: Any,
     *,
-    template_sha256: str,
-    expected_rendered_sha256: str | None,
+    expected_rendered_sha256: str | Collection[str] | None,
 ) -> bool:
-    """Whether a stored receipt's rendered prompt hash matches what this screen expects.
+    """Whether a stored receipt/hold's rendered prompt hash matches what this screen expects.
 
     S-20iv cache isolation: addressed-aware templates (v5/v6/v7), attachment templates
-    (v3/v4), and the batch template share the policy template hash (v2) on ``template_sha256``.
-    Reusing a receipt across different rendered templates would silently serve a verdict from
-    another prompt (e.g. a v7 allow replayed after a rollback to v6, or a v6 allow replayed
-    after upgrading to v7).
+    (v3/v4), and the batch templates share the policy template hash (v2) on
+    ``template_sha256``. Requiring exact non-empty membership in
+    ``expected_rendered_sha256`` (never matching NULL/empty legacy rows, S-7) ensures
+    switching prompts (v6 <-> v7 <-> v2) never replays another prompt's verdict or hold.
 
     * ``expected_rendered_sha256 is None``: caller did not ask to filter by rendered template.
-    * When ``expected_rendered_sha256 != template_sha256`` (v3/v4/v5/v6/v7/batch): strict
-      exact equality only — NULL/empty legacy rows and any other template hash MISS fail-closed.
-    * When ``expected_rendered_sha256 == template_sha256`` (policy v1/v2 itself): exact match,
-      plus NULL/empty legacy rows written before ``rendered_template_sha256`` existed (rows
-      stamped with v5/v6/v7/v3/v4/batch still MISS fail-closed on rollback to v2).
+    * ``str``: exact non-empty match (single-message screening).
+    * ``Collection[str]``: exact non-empty match against any allowed hash (batch screening
+      accepts BOTH the active batch template hash and the active single-message template hash
+      so solo ``reject`` receipts and ``screening_answer_holds`` are honored inside batches
+      without cross-hitting older prompt versions, S-1).
     """
 
     if expected_rendered_sha256 is None:
         return True
     actual = row_rendered if isinstance(row_rendered, str) else ""
-    if actual == expected_rendered_sha256:
-        return True
-    return expected_rendered_sha256 == template_sha256 and actual == ""
+    if not actual:
+        return False
+    if isinstance(expected_rendered_sha256, str):
+        return actual == expected_rendered_sha256
+    return actual in expected_rendered_sha256
 
 
 def _ensure_answer_hold_table(conn: sqlite3.Connection) -> None:
@@ -4877,11 +4879,15 @@ class Store:
             parked += int(cur.rowcount or 0)
         return parked
 
-    @staticmethod
     def _unpark_review_holds_on_epoch_advance(
-        conn: sqlite3.Connection, owner: OwnerSnapshot, key: str, *, now: float
+        self, conn: sqlite3.Connection, owner: OwnerSnapshot, key: str, *, now: float
     ) -> None:
-        """Unpark undecided review holds when policy_epoch advances so they re-screen."""
+        """Unpark undecided review holds when policy_epoch advances so they re-screen.
+
+        S-5: verifies ``owner_releases`` cryptographically (and corroborates
+        ``owner_release_local_terminals`` for ``OWNER_RELEASE_LOCAL_TERMINAL``)
+        so an unsigned/forged SQLite row cannot suppress unparking on epoch advance.
+        """
 
         columns = {r[1] for r in conn.execute("PRAGMA table_info(screening_holds)")}
         if "parked" not in columns:
@@ -4897,26 +4903,42 @@ class Store:
         ).fetchall()
         if not rows:
             return
-        has_releases = (
+        has_terminals = (
             conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'owner_releases'"
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                "AND name = 'owner_release_local_terminals'"
             ).fetchone()
             is not None
         )
         for held in rows:
             stored = str(held["message_id"])
             bare = screening_hold_message_id(stored)
-            if has_releases:
-                rel = conn.execute(
-                    "SELECT outcome FROM owner_releases WHERE owner_key = ? "
-                    "AND message_id = ? AND creator_generation = ?",
-                    (key, bare, owner.enrollment_generation),
-                ).fetchone()
-                if rel is not None and str(rel["outcome"] or "") in (
-                    OWNER_RELEASE_LOCAL_TERMINAL,
-                    "refused:body_hash_mismatch",
-                ):
+            rel = self._verified_release(conn, key, bare)
+            if (
+                rel is not None
+                and rel.get("verified") is True
+                and int(rel.get("creator_generation") or -1) == int(owner.enrollment_generation)
+            ):
+                outcome = str(rel.get("outcome") or "")
+                if outcome == "refused:body_hash_mismatch":
                     continue
+                if (
+                    outcome == OWNER_RELEASE_LOCAL_TERMINAL
+                    and rel.get("word") == "discard"
+                    and has_terminals
+                ):
+                    audit = conn.execute(
+                        "SELECT outcome, creator_generation FROM owner_release_local_terminals "
+                        "WHERE owner_key = ? AND message_id = ?",
+                        (key, bare),
+                    ).fetchone()
+                    if (
+                        audit is not None
+                        and str(audit["outcome"] or "") == OWNER_RELEASE_LOCAL_TERMINAL
+                        and int(audit["creator_generation"] or -1)
+                        == int(owner.enrollment_generation)
+                    ):
+                        continue
             conn.execute(
                 "UPDATE screening_holds SET parked = 0, retry_at = ? "
                 "WHERE owner_key = ? AND message_id = ?",
@@ -7455,7 +7477,7 @@ class Store:
         model: str,
         admission_revision: str,
         envelope_digest: str,
-        rendered_template_sha256: str | None = None,
+        rendered_template_sha256: str | Collection[str] | None = None,
     ) -> dict[str, Any]:
         """Record a reuse-cache verdict as THIS message's own receipt.
 
@@ -7523,7 +7545,6 @@ class Store:
                 raise StoreRefused("policy_stale", "the cached verdict is gone")
             if not _rendered_template_matches(
                 source["rendered_template_sha256"],
-                template_sha256=template_sha256,
                 expected_rendered_sha256=rendered_template_sha256,
             ):
                 raise StoreRefused(
@@ -7611,7 +7632,7 @@ class Store:
         model: str,
         admission_revision: str,
         envelope_digest: str,
-        rendered_template_sha256: str | None = None,
+        rendered_template_sha256: str | Collection[str] | None = None,
     ) -> dict[str, Any] | None:
         """Reuse cache, keyed by the EXACT full admission fingerprint.
 
@@ -7649,7 +7670,6 @@ class Store:
                 for row in rows:
                     if not _rendered_template_matches(
                         row["rendered_template_sha256"],
-                        template_sha256=template_sha256,
                         expected_rendered_sha256=rendered_template_sha256,
                     ):
                         continue
@@ -9095,7 +9115,7 @@ class Store:
         model: str,
         admission_revision: str,
         envelope_digest: str,
-        rendered_template_sha256: str | None = None,
+        rendered_template_sha256: str | Collection[str] | None = None,
     ) -> dict[str, Any] | None:
         """ONE native consumption point for a cached verdict (A2/A3).
 
@@ -9155,7 +9175,6 @@ class Store:
                 for row in rows:
                     if not _rendered_template_matches(
                         row["rendered_template_sha256"],
-                        template_sha256=template_sha256,
                         expected_rendered_sha256=rendered_template_sha256,
                     ):
                         continue
@@ -9219,7 +9238,7 @@ class Store:
         admission_revision: str,
         envelope_digest: str,
         engine_version: str,
-        rendered_template_sha256: str | None = None,
+        rendered_template_sha256: str | Collection[str] | None = None,
     ) -> tuple[str, str | None] | None:
         """The model ANSWER already cached for this screening tuple, or None.
 
@@ -9279,9 +9298,9 @@ class Store:
                         ),
                     )
                     return None
-                if (
-                    rendered_template_sha256 is not None
-                    and str(row["rendered_template_sha256"] or "") != rendered_template_sha256
+                if not _rendered_template_matches(
+                    row["rendered_template_sha256"],
+                    expected_rendered_sha256=rendered_template_sha256,
                 ):
                     return None
                 if (
@@ -10437,6 +10456,76 @@ class Store:
         # Closed words only: no id, owner or content (DESIGN §2.2).
         logger.warning(
             "bridge: undecided review drop refused code=busy attempts=%d",
+            self._UNDECIDED_DROP_ATTEMPTS,
+        )
+        return False
+
+    def drop_stale_undecided_review_decision(
+        self,
+        owner: OwnerSnapshot,
+        message_id: str,
+        *,
+        current_epoch: int,
+        current_template_sha256: str,
+    ) -> bool:
+        """Atomically drop a stale-epoch/template undecided ``REVIEW_HOLD_CODES`` row.
+
+        Review MAJOR #2: when ``publish_screening_policy`` advances ``policy_epoch``
+        (e.g., ``v6 -> v7``), parked review holds unpark and re-screen. If the new
+        epoch holds again, the write-once ``work_scope_decisions`` row from the prior
+        epoch would otherwise stay pinned at the old epoch/hold_code — preventing
+        re-parking and hiding Deliver/Discard buttons when the hold code shifts.
+
+        Preserves the same atomic ``BEGIN IMMEDIATE`` + ``NOT EXISTS (owner_releases)``
+        invariant as :meth:`drop_undecided_review_decision`: a decided row is NEVER
+        deleted, ``owner_releases`` is never touched, and ``WRITE_ONCE_CONFLICT_HOLD``
+        keeps its own dedicated narrowing rules.
+        """
+
+        from local_operator.team_bridge.hold_release import (
+            REVIEW_HOLD_CODES,
+            WRITE_ONCE_CONFLICT_HOLD,
+        )
+
+        codes = sorted(REVIEW_HOLD_CODES - {WRITE_ONCE_CONFLICT_HOLD})
+        if not codes:
+            return False
+        key = _owner_key(owner)
+        placeholders = ",".join("?" * len(codes))
+        sql = (
+            "DELETE FROM work_scope_decisions WHERE owner_key = ? AND message_id = ? "
+            f"AND hold_code IN ({placeholders}) "
+            "AND (policy_epoch <> ? OR template_sha256 <> ?) "
+            "AND NOT EXISTS (SELECT 1 FROM owner_releases r "
+            "WHERE r.owner_key = ? AND r.message_id = ?)"
+        )
+        params: list[Any] = [
+            key,
+            message_id,
+            *codes,
+            int(current_epoch),
+            current_template_sha256,
+            key,
+            message_id,
+        ]
+        for _attempt in range(self._UNDECIDED_DROP_ATTEMPTS):
+            try:
+                with self._connect() as conn:
+                    self._init(conn)
+                    self._begin_write(conn)
+                    self._require_live(conn, owner)
+                    self._ensure_work_scope_tables(conn)
+                    return conn.execute(sql, params).rowcount > 0
+            except StoreRefused as refused:
+                if refused.code != "busy":
+                    return False
+            except sqlite3.OperationalError as error:
+                if "locked" not in str(error) and "busy" not in str(error):
+                    return False
+            except sqlite3.Error:
+                return False
+        logger.warning(
+            "bridge: stale review drop refused code=busy attempts=%d",
             self._UNDECIDED_DROP_ATTEMPTS,
         )
         return False
@@ -11608,15 +11697,41 @@ class Store:
         return rows[0] if rows else None
 
     def work_scope_decision_for_content(
-        self, owner: OwnerSnapshot, *, body_sha256: str, envelope_digest: str
+        self,
+        owner: OwnerSnapshot,
+        *,
+        body_sha256: str,
+        envelope_digest: str,
+        hold_code: str | None = None,
+        policy_epoch: int | None = None,
+        template_sha256: str | None = None,
     ) -> dict[str, Any] | None:
-        """The OLDEST decision for this exact body + envelope under the live generation.
+        """The source decision for this exact body + envelope under the live generation.
 
-        The source an identical re-send copies its own row from (code review
-        #3443 M2): the oldest, so a chain of copies always describes the screener
-        that actually answered, never another copy.
+        Prefers the oldest row matching the current ``(hold_code, policy_epoch,
+        template_sha256)`` when supplied (so an epoch-2 answer-cache hit copies
+        the epoch-2 decision rather than a stale epoch-1 row, review MAJOR #2),
+        falling back to the oldest matching row under the live generation.
         """
 
+        if hold_code is not None and policy_epoch is not None and template_sha256 is not None:
+            current = self._work_scope_rows(
+                "SELECT * FROM work_scope_decisions WHERE owner_key = ? "
+                "AND creator_generation = ? AND body_sha256 = ? AND envelope_digest = ? "
+                "AND hold_code = ? AND policy_epoch = ? AND template_sha256 = ? "
+                "ORDER BY created_at LIMIT 1",
+                (
+                    _owner_key(owner),
+                    owner.enrollment_generation,
+                    body_sha256,
+                    envelope_digest,
+                    hold_code,
+                    int(policy_epoch),
+                    template_sha256,
+                ),
+            )
+            if current:
+                return current[0]
         rows = self._work_scope_rows(
             "SELECT * FROM work_scope_decisions WHERE owner_key = ? AND creator_generation = ? "
             "AND body_sha256 = ? AND envelope_digest = ? ORDER BY created_at LIMIT 1",
